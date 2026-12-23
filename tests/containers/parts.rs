@@ -8,28 +8,29 @@ use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::catalog::traefik::{FRONTS, USER};
-use zirbana::catalog::{InstancePort, Member, Service, Upload};
-use zirbana::category::Category;
+use zirbana::app::process::{Http, HttpPath, Probe, Ready, Restart, Signal, Start, Stop, Supervision};
+use zirbana::container::Container;
+use zirbana::decoding::read;
 use zirbana::errors::{Refusal, Rule, Subject};
 use zirbana::host::Os;
 use zirbana::host::paths::EngineHome;
-use zirbana::identity::Kind;
-use zirbana::local::Container;
-use zirbana::measure::Duration;
 use zirbana::names::Name;
-use zirbana::process::{Http, HttpPath, Keep, Probe, Ready, Restart, Signal, Start, Stop};
-use zirbana::secret::Generated;
-use zirbana::wire::read;
+use zirbana::quantities::Duration;
+use zirbana::reference::Kind;
+use zirbana::service::ServiceKind;
 use zirbana_build::acquisition::{Image, select_acquisitions};
+use zirbana_deployment::ingress::proxies::listeners;
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
+use zirbana_deployment::services::definitions::ServiceDefinition;
+use zirbana_deployment::services::definitions::traefik::{FRONTS, USER};
 use zirbana_docker::container::{Gate, Wanted, published};
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::endpoint::{Daemon, Gateway, Store};
 use zirbana_docker::project::{Project, SessionHome};
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
 use zirbana_docker::{DockerError, Held, Holder, readiness};
-use zirbana_leases::Label;
-use zirbana_shares::traefik::fronted;
+use zirbana_leases::LeaseKey;
+use zirbana_placement::catalog::{Generated, InstancePort, Member};
 
 use super::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
 
@@ -47,8 +48,8 @@ const S3: NonZero<u16> = NonZero::new(8333).unwrap();
 
 // --- [FIXTURES]
 
-fn server() -> Service {
-    Service {
+fn server() -> ServiceDefinition {
+    ServiceDefinition {
         command: nev!["valkey-server".to_owned()],
         env: BTreeMap::from([(Generated::Password, ("VALKEYCLI_AUTH", SecretString::from(PASSWORD)))]),
         port: SERVED,
@@ -59,30 +60,30 @@ fn server() -> Service {
     }
 }
 
-fn pooler() -> Service {
-    Service {
+fn pooler() -> ServiceDefinition {
+    ServiceDefinition {
         name: Some("pooler"),
         command: nev!["pooler".to_owned()],
         user: Some("valkey"),
         port: POOLED,
         ready: Ready::Probe { probe: Probe::Tcp(POOLED), .. },
         stop: Stop { .. },
-        uploads: vec![Upload { path: "/etc/pooler/users.txt", uid: 70, gid: 71, bytes: b"ab".to_vec().into() }],
+        uploads: vec![Upload { path: "/etc/pooler/users.txt".to_owned(), uid: 70, gid: 71, bytes: b"ab".to_vec().into(), .. }],
         ..
     }
 }
 
-fn storage() -> Service { Service { command: nev!["weed".to_owned()], port: S3, ready: Ready::Probe { probe: Probe::Tcp(S3), .. }, stop: Stop { .. }, .. } }
+fn storage() -> ServiceDefinition { ServiceDefinition { command: nev!["weed".to_owned()], port: S3, ready: Ready::Probe { probe: Probe::Tcp(S3), .. }, stop: Stop { .. }, .. } }
 
-fn proxy() -> Service {
+fn proxy() -> ServiceDefinition {
     const PING: NonZero<u16> = NonZero::new(8080).unwrap();
     let ping = Http { port: PING, path: const { HttpPath::from_static("/ping") } };
-    Service { command: nev!["traefik".to_owned()], port: PING, ready: Ready::Probe { probe: Probe::Http(ping), .. }, stop: Stop { .. }, .. }
+    ServiceDefinition { command: nev!["traefik".to_owned()], port: PING, ready: Ready::Probe { probe: Probe::Http(ping), .. }, stop: Stop { .. }, .. }
 }
 
 fn kept(ports: &[(NonZero<u16>, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|&(container, host)| Some((container, NonZero::new(host)?))).collect() }
 
-fn formed<'record>(instance: &str, category: Category, member: Member, units: NEVec<Service>, ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<Formed<'record>, Failure> {
+fn formed<'record>(instance: &str, category: ServiceKind, member: Member, units: NEVec<ServiceDefinition>, ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<Formed<'record>, Failure> {
     Ok(Formed { instance: Name::try_new(instance)?, image: Image::resolve(member).selector(), category, member, services: units, ports })
 }
 
@@ -90,12 +91,12 @@ fn assembled(
     home: &TempDir,
     project: &Project,
     formed: Vec<Formed<'_>>,
-    containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
+    containers: &[Container<Supervision<Start, Restart, NonZero<u16>>>],
 ) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
     let ports = fronts(&formed)?;
-    let (flags, bytes) = fronted(ports.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+    let (flags, bytes) = listeners(ports.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
     let (uid, gid) = USER;
-    let upload = Upload { path: FRONTS, uid, gid, bytes: bytes.into() };
+    let upload = Upload { path: FRONTS.to_owned(), uid, gid, bytes: bytes.into(), .. };
     Ok(parts(
         project,
         formed,
@@ -110,12 +111,12 @@ fn assembled(
 fn parted(
     home: &TempDir,
     instance: &str,
-    units: NEVec<Service>,
+    units: NEVec<ServiceDefinition>,
     ports: &[(NonZero<u16>, u16)],
-    containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
+    containers: &[Container<Supervision<Start, Restart, NonZero<u16>>>],
 ) -> Result<Result<NEVec<Wanted>, NEVec<DockerError>>, Failure> {
     let ports = kept(ports);
-    match assembled(home, &tools()?, vec![formed(instance, Category::Cache, Member::Valkey, units, &ports)?], containers)? {
+    match assembled(home, &tools()?, vec![formed(instance, ServiceKind::Cache, Member::Valkey, units, &ports)?], containers)? {
         Ok(machines) => Ok(Ok(machines.into_iter().next().ok_or(Failure::Machineless)?)),
         Err(refusals) => Ok(Err(refusals)),
     }
@@ -178,9 +179,9 @@ fn object_stores_share_the_proxy_with_independent_networks_listeners_and_upstrea
     let home = TempDir::new()?;
     let (stored, archived, none) = (kept(&[(S3, 49160)]), kept(&[(S3, 49161)]), BTreeMap::new());
     let formed = vec![
-        formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?,
-        formed("archive", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &archived)?,
-        formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?,
+        formed("object-storage", ServiceKind::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?,
+        formed("archive", ServiceKind::ObjectStorage, Member::Seaweedfs, nev![storage()], &archived)?,
+        formed("reverse-proxy", ServiceKind::ReverseProxy, Member::Traefik, nev![proxy()], &none)?,
     ];
     let assembled = assembled(&home, &tools()?, formed, &[])??;
     let [primary, secondary, proxy] = assembled.as_slice() else { return Err(Failure::Containers(assembled.len())) };
@@ -260,7 +261,7 @@ fn part_printed_for_debugging_names_its_variables_and_shows_none_of_their_secret
     let second = parted(
         &home,
         "cache",
-        nev![Service { env: BTreeMap::from([(Generated::Password, ("VALKEYCLI_AUTH", SecretString::from("another-fixture-password")))]), ..server() }],
+        nev![ServiceDefinition { env: BTreeMap::from([(Generated::Password, ("VALKEYCLI_AUTH", SecretString::from("another-fixture-password")))]), ..server() }],
         &[(SERVED, 49155)],
         &[],
     )??;
@@ -356,10 +357,10 @@ fn a_network_is_scoped_to_a_session_only_when_every_part_has_that_session() -> R
     let created = |steps| created_networks(steps).filter_map(|network| network.labels).collect::<Vec<_>>();
     let session_home = SessionHome::new(EngineHome::User(home.path()))?;
     let fingerprint = session_home.to_string();
-    let (laptop, ports) = (Project::Fixture { label: read::<Label>(br#""laptop""#)?, home: Some(session_home), scope: None }, kept(&[(SERVED, 49155)]));
+    let (laptop, ports) = (Project::Fixture { label: read::<LeaseKey>(br#""laptop""#)?, home: Some(session_home), scope: None }, kept(&[(SERVED, 49155)]));
     let fixture_project = format!("fixture.laptop.{fingerprint}");
     let sessioned = |project, session| labels([("zirbana.project", project), ("zirbana.session", session), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())]);
-    let held = assembled(&home, &laptop, vec![formed("cache", Category::Cache, Member::Valkey, nev![server()], &ports)?], &[])??;
+    let held = assembled(&home, &laptop, vec![formed("cache", ServiceKind::Cache, Member::Valkey, nev![server()], &ports)?], &[])??;
     let fixture = planned(&laptop, &[], &held, &ProjectObservation::default())?;
     assert_eq!(created(fixture), [sessioned(&fixture_project, "laptop")], "a fixture's project of one part, which its session holds");
     let alone = planned(&tools()?, &[], slice::from_ref(&cache), &ProjectObservation::default())?;
@@ -374,8 +375,10 @@ fn a_network_is_scoped_to_a_session_only_when_every_part_has_that_session() -> R
 fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_while_a_session_held_part_joins_it() -> Result<(), Failure> {
     let home = TempDir::new()?;
     let (stored, none) = (kept(&[(S3, 49160)]), BTreeMap::new());
-    let formed =
-        vec![formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?, formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?];
+    let formed = vec![
+        formed("object-storage", ServiceKind::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?,
+        formed("reverse-proxy", ServiceKind::ReverseProxy, Member::Traefik, nev![proxy()], &none)?,
+    ];
     let made = assembled(&home, &tools()?, formed, &[])??;
     let created = created_networks(planned(&tools()?, &[], &made, &ProjectObservation::default())?).map(|network| (network.name, network.labels));
     let fingerprint = SessionHome::new(EngineHome::User(home.path()))?.to_string();

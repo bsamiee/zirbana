@@ -17,10 +17,10 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana::host::paths::{EngineHome, Location};
-use zirbana_deployment::session::VERSION;
+use zirbana_deployment::development::sessions::VERSION;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::session_labels;
-use zirbana_leases::{Client, Label, LeaseState};
+use zirbana_leases::{Client, LeaseKey, LeaseState};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -30,9 +30,9 @@ const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a
 const WAIT: Duration = Duration::from_secs(30);
 const GRACE: Duration = Duration::from_secs(2);
 
-async fn attach(engine: &Path, home: &Path) -> Result<(Child, Label), Box<dyn core::error::Error>> {
+async fn attach(engine: &Path, home: &Path) -> Result<(Child, LeaseKey), Box<dyn core::error::Error>> {
     let mut child = Command::new(engine)
-        .args(["session", "attach"])
+        .args(["internal", "hold"])
         .env("HOME", home)
         .env("DOCKER_HOST", docker_host()?)
         .process_group(0)
@@ -43,7 +43,7 @@ async fn attach(engine: &Path, home: &Path) -> Result<(Child, Label), Box<dyn co
         .spawn()?;
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("attach opened no acknowledgement stream"))?;
     let line = time::timeout(WAIT, BufReader::new(stdout).lines().next_line()).await??.ok_or_else(|| io::Error::other("attach exited before returning a lease"))?;
-    match serde_json::from_str::<Response<'_, Label>>(&line)? {
+    match serde_json::from_str::<Response<'_, LeaseKey>>(&line)? {
         Response { jsonrpc: Some(TwoPointZero), id: Id::Number(0), payload: ResponsePayload::Success(label), .. } => Ok((child, label.into_owned())),
         response => Err(io::Error::other(format!("session attach returned an invalid hold acknowledgement: {response:?}")).into()),
     }
@@ -110,7 +110,7 @@ async fn release(docker: &Docker, name: &str, anonymous: &str) -> Result<(), Box
     Ok(())
 }
 
-async fn lease_state(observer: &mut Client<UnixStream>, label: &Label, expected: impl Fn(Option<&LeaseState>) -> bool) -> Result<(), Box<dyn core::error::Error>> {
+async fn lease_state(observer: &mut Client<UnixStream>, label: &LeaseKey, expected: impl Fn(Option<&LeaseState>) -> bool) -> Result<(), Box<dyn core::error::Error>> {
     let mut interval = time::interval(Duration::from_millis(20));
     let mut last = None;
     time::timeout(WAIT, async {
@@ -118,7 +118,7 @@ async fn lease_state(observer: &mut Client<UnixStream>, label: &Label, expected:
             interval.tick().await;
             last = observer.status().await?.leases.remove(label);
             match expected(last.as_ref()) {
-                true => break Ok::<_, zirbana_leases::SessionError>(()),
+                true => break Ok::<_, zirbana_leases::LeaseError>(()),
                 false => (),
             }
         }
@@ -141,7 +141,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
     let result = async {
         let session_home = EngineHome::User(home.path());
         let socket = session_home.path(Location::Socket { version: VERSION });
-        let hold = async |label: &Label| {
+        let hold = async |label: &LeaseKey| {
             let mut session = Client::new(UnixStream::connect(&socket).await?);
             session.hold(label).await.map_err(io::Error::other)?;
             Ok::<_, io::Error>(session)
@@ -149,7 +149,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         let (mut attach, label) = attach(engine, home.path()).await?;
         let mut observer = Client::new(UnixStream::connect(&socket).await?);
         let same = time::timeout(WAIT, hold(&label)).await??;
-        let peer_label = Label::try_new(format!("{label}-other"))?;
+        let peer_label = LeaseKey::try_new(format!("{label}-other"))?;
         let other = time::timeout(WAIT, hold(&peer_label)).await??;
         let holders = |holders| LeaseState::Held { holders, expires_in_ms: None };
         let status = time::timeout(WAIT, observer.status()).await??;

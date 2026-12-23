@@ -5,23 +5,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use validated::Validated;
-use zirbana::definition::Document;
-use zirbana::environment::{Environment, Visibility};
-use zirbana::identity::{Id, Kind};
+use zirbana::environment::Environment;
 use zirbana::names::{Domain, Name};
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::project::Project;
-use zirbana_docker::rollout::{ProjectObservation, observe_project};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind};
+use zirbana::route::Visibility;
+use zirbana_dns::{RecordChange, RecordPlan};
+use zirbana_docker::projects::Observation;
+use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::dns::{Edit, Plan};
-use zirbana_vendors::doppler::Secrets;
 
 use super::observation::{Desired, observed, protected};
 use super::report::{Effect, Location, Outcome, Retained, Stage};
 use super::{RemovalError, Selection, provider, unavailable};
+use crate::accounts::{Accounts, Secrets};
 use crate::host::Host;
 use crate::ingress::dns;
 use crate::inventory::access_inputs;
@@ -64,7 +63,7 @@ impl<'definition> Inputs<'definition> {
 pub(super) struct Runtime {
     pub(super) docker: Docker,
     pub(super) engine: String,
-    pub(super) view: ProjectObservation,
+    pub(super) view: Observation,
     pub(super) upstreams: BTreeSet<SocketAddr>,
 }
 
@@ -72,7 +71,7 @@ pub(super) struct Discovery {
     pub(super) machines: BTreeMap<Id<{ Kind::Machine }>, Runtime>,
     pub(super) actions: Vec<(OperationTarget, Effect)>,
     pub(super) outcomes: Vec<Outcome>,
-    pub(super) proposals: BTreeMap<Domain, Plan>,
+    pub(super) proposals: BTreeMap<Domain, RecordPlan>,
 }
 
 impl Inputs<'_> {
@@ -90,8 +89,8 @@ impl Inputs<'_> {
             .map(async |machine| {
                 let runtime = async {
                     let access = server::observe(project, machine, accounts, &self.held.names, state).await?;
-                    let docker = dialed(&access.connected(machine.id.name())?)?;
-                    let (identity, view, live) = tokio::join!(docker.info(), Box::pin(observe_project(&docker, project, bound)), crate::ingress::live_backends(&docker, project));
+                    let docker = Docker::connect(zirbana_docker::Host::from(&access.connected(machine.id.name())?))?;
+                    let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), crate::ingress::live_backends(&docker, project));
                     let engine = identity
                         .map_err(|error| DeploymentError::from(DriverError::from(error)))
                         .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::UnknownEngine.into()));
@@ -130,10 +129,10 @@ impl Inputs<'_> {
                         let docker = &machines.get(&publication.owner).ok_or(RemovalError::UnknownIngress)?.docker;
                         let proposal = publication.proposal(named, docker, project, accounts, state).await?;
                         let records = proposal
-                            .edits()
+                            .changes()
                             .iter()
-                            .filter_map(|edit| match edit {
-                                Edit::Retire(record) => Some(record.clone()),
+                            .filter_map(|change| match change {
+                                RecordChange::Delete(record) => Some(record.clone()),
                                 _ => None,
                             })
                             .collect();

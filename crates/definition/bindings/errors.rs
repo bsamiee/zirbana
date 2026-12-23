@@ -1,16 +1,34 @@
-#[cfg(feature = "application")]
-use std::path::PathBuf;
-#[cfg(feature = "application")]
-use std::process::ExitStatus;
+use nonempty_collections::NEVec;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg(feature = "declaration")]
+#[derive(Debug, thiserror::Error)]
+pub enum DeclarationError {
+    #[error("the description{} holds a shape no generator reads", definition.as_ref().map_or_else(String::new, |name| format!(" at `$defs.{name}`")))]
+    Shape {
+        definition: Option<String>,
+        #[source]
+        source: serde_path_to_error::Error<serde_json::Error>,
+    },
+    #[error("field `{field}` of builder `{builder}` {fault}")]
+    Field { builder: String, field: String, fault: FieldFault },
+    #[error("builder `{builder}` {fault}")]
+    Builder { builder: String, fault: BuilderFault },
+    #[error("the description declares kind `{kind}`, and {fault}")]
+    Kind { kind: String, fault: KindFault },
+    #[error("name `{name}` {fault}")]
+    Name { name: String, fault: NameFault },
+}
+
+impl From<DeclarationError> for NEVec<DeclarationError> {
+    fn from(value: DeclarationError) -> Self { Self::new(value) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum FieldFault {
     #[display("is taken by position, and the shape holds no such field")]
     Absent,
-    #[display("is taken by position, and the kernel fills it too")]
+    #[display("is taken by position, and the builder fills it too")]
     Filled,
     #[display("is an identity, and the builder does not take it by position")]
     Unnamed,
@@ -32,11 +50,10 @@ pub enum FieldFault {
     Uncalled,
     #[display("is a parameter, and its key spells no parameter of some language")]
     Unspelled,
-    #[display("is a parameter, and some language names it as it names another parameter, its kernel, or a generated binding")]
+    #[display("is a parameter, and some language names it as it names another parameter, its values module, or a generated binding")]
     Collides,
 }
 
-#[cfg(feature = "declaration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum BuilderFault {
     #[display("makes a shape that is neither a record nor a word")]
@@ -47,18 +64,16 @@ pub enum BuilderFault {
     Unspelled,
 }
 
-#[cfg(feature = "declaration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum KindFault {
     #[display("no builder makes a thing of that kind")]
     Absent,
-    #[display("a field refers to it, and a builder holds its identity elsewhere than field `id` of the untagged record it makes, the one place each kernel reads a reference")]
+    #[display("a field refers to it, and a builder holds its identity elsewhere than field `id` of the untagged record it makes, the one place each language reads a reference")]
     Misplaced,
     #[display("its builders make things of different shapes")]
     Split,
 }
 
-#[cfg(feature = "declaration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum NameFault {
     #[display("is referred to, and the description names no shape by it")]
@@ -73,41 +88,10 @@ pub enum NameFault {
     Shared,
     #[display("is referred to as requiring a field it holds as no optional field")]
     Narrowed,
-    #[display("is the name a generated module binds its kernel under")]
-    Kernel,
+    #[display("is the name a generated module binds its values module under")]
+    Values,
 }
 
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[cfg(feature = "application")]
-#[derive(Debug, thiserror::Error)]
-pub enum ToolFailure {
-    #[error("unavailable: {0}")]
-    Unavailable(String),
-    #[error("exited with {status}: {diagnostic}")]
-    Exited { status: ExitStatus, diagnostic: String },
-    #[error("{0}")]
-    Diagnostic(String),
-    #[error("printed malformed project data")]
-    Output(#[source] serde_path_to_error::Error<serde_json::Error>),
-    #[error("could not encode project input")]
-    Input(#[source] serde_json::Error),
-    #[error("printed an incomplete result: {0}")]
-    Incomplete(&'static str),
-}
-
-#[cfg(feature = "application")]
-#[derive(Debug, derive_more::Display)]
-pub enum RustModuleHolder {
-    #[display("its library")]
-    Library,
-    #[display("its dependency `{_0}`")]
-    Dependency(String),
-    #[display("its own module `{}`", _0.display())]
-    Module(PathBuf),
-}
-
-#[cfg(feature = "declaration")]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SchemaFault {
     #[error("expected a root schema title")]

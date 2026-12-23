@@ -1,6 +1,5 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
-use std::io;
 use std::time::Instant;
 
 use bollard::query_parameters::InspectImageOptions;
@@ -12,29 +11,21 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
-use zirbana::catalog::postgres::PORT;
-use zirbana::secret::Generated;
-use zirbana_build::ImageError;
-use zirbana_build::acquisition::observe_image;
-use zirbana_docker::endpoint::{Docker, observe_daemon};
-use zirbana_docker::project::Project;
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
-use zirbana_shares::errors::ShareFailure;
-use zirbana_shares::postgres::recovery::{INVENTORY, Restored, Snapshot};
-use zirbana_ssh::connection::Connection;
-use zirbana_ssh::forward::Forward;
+use zirbana_placement::catalog::Generated;
+use zirbana_placement::catalog::postgres::PORT;
+use zirbana_postgres::PostgresError;
+use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
+use zirbana_postgres::configuration::SettingsError;
+use zirbana_ssh::forwarding::Forward;
 use zirbana_state::record::{Instance, draw};
 
 use super::{BackupError, Database, remaining};
 use crate::continuity::Recovery;
+use crate::services::postgres::tools::{HelperMode, WORKING_DIRECTORY, with_helper, with_restoration};
 use crate::shares::{container, postgres_admin, postgres_port};
-use crate::structure::{HelperMode, with_helper, with_restoration};
 use crate::{DeploymentError, DriverError};
-
-const DIRECTORY: &str = "/tmp/zirbana-postgres-snapshot";
-const DUMP: &str = "/tmp/zirbana-postgres-snapshot/database.dump";
-const EVIDENCE: &str = "/tmp/zirbana-postgres-snapshot/inventory";
-const ROLES: &str = "/tmp/zirbana-postgres-snapshot/roles.sql";
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Metadata {
@@ -56,15 +47,15 @@ pub(crate) async fn capture(
     project: &Project,
     database: &Database,
     record: &Instance,
-    remote: Option<&Connection>,
+    remote: Option<&zirbana_ssh::Client>,
     deadline: Option<Instant>,
 ) -> Result<(Metadata, NamedTempFile), DeploymentError> {
     let remote_port = postgres_port(record, &database.instance, PORT)?;
     let expected = record.system_identifier.ok_or_else(|| PlanError::Unrecorded { instance: database.instance.clone() })?;
     let administrator = postgres_admin(record, &database.instance)?;
     let container = container(project, &database.instance, None)?;
-    let docker_image = docker.inspect_container(&container, None).await.map_err(DriverError::from)?.image.ok_or(BackupError::Image(container))?;
-    let image = docker.inspect_image(&docker_image, None::<InspectImageOptions>).await.map_err(DriverError::from)?;
+    let docker_image = docker.api().inspect_container(&container, None).await.map_err(DriverError::from)?.image.ok_or(BackupError::Image(container))?;
+    let image = docker.api().inspect_image(&docker_image, None::<InspectImageOptions>).await.map_err(DriverError::from)?;
     let image = image.repo_digests.into_iter().flatten().find(|value| portable_reference(value).is_ok()).unwrap_or(docker_image);
     let file = NamedTempFile::new()?;
     let forward =
@@ -74,26 +65,16 @@ pub(crate) async fn capture(
     let port = forward.as_ref().map_or(remote_port, Forward::port);
     let captured = with_helper(docker, project, &database.instance, HelperMode::Client, remaining(deadline), async |helper| {
         let name = database.name.as_str();
-        let client = helper.postgres(database.instance.as_ref(), name, administrator);
-        client.run("mkdir", &["-m", "700", DIRECTORY]).await?;
-        let captured = Snapshot::read(port, administrator, name, async |snapshot| {
-            (snapshot.system == expected).then_some(()).ok_or_else(|| ShareFailure::ClusterMismatch { server: database.instance.to_string(), expected, found: snapshot.system })?;
-            client.run("pg_dump", &["--format=custom", "--snapshot", snapshot.identity, "--file", DUMP]).await?;
-            client.psql(INVENTORY.as_bytes(), &["-v", &format!("snapshot={}", snapshot.identity), "-o", EVIDENCE]).await?;
-            client
-                .psql(
-                    b"SELECT pg_catalog.format('CREATE ROLE %I NOLOGIN;', rolname)
-                 FROM pg_catalog.pg_roles
-                 WHERE rolname <> current_user AND NOT pg_catalog.starts_with(rolname, 'pg_')
-                 ORDER BY rolname",
-                    &["-o", ROLES],
-                )
-                .await?;
+        let session = helper.administrator(database.instance.as_ref(), name, administrator);
+        let captured = Snapshot::hold(port, administrator, name, async |snapshot| {
+            let mismatch = || SettingsError::ClusterMismatch { server: database.instance.to_string(), expected, found: snapshot.system };
+            (snapshot.system == expected).then_some(()).ok_or_else(|| PostgresError::from(mismatch()))?;
+            snapshot.dump(session).await?;
             Ok::<_, DriverError>(snapshot.captured)
         })
         .await?;
         let mut target = tokio::fs::File::from_std(file.reopen()?);
-        docker.download_archive(helper.id, DIRECTORY, &mut target).await?;
+        docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), &mut target).await?;
         target.flush().await?;
         Ok(captured)
     })
@@ -112,34 +93,22 @@ pub(crate) async fn restore(
     auth: Option<&SecretString>,
 ) -> Result<Recovery, DeploymentError> {
     let image = &metadata.image;
-    let platform = observe_daemon(docker).await?.platform;
-    let acquired = match observe_image(docker, image, Some(&platform)).await? {
+    let platform = docker.daemon().await?.platform;
+    let acquired = match docker.image(image, Some(&platform)).await? {
         Some(found) => found,
         None => {
             let reference = portable_reference(image)?;
-            let resolved = crate::plan::pulls([&reference], auth, NonZero::<usize>::MIN).await?.remove(&reference).ok_or_else(|| ImageError::Unanswered { subject: image.clone() })?;
-            resolved.acquire_for(docker, &platform).await?
+            let resolved = crate::plan::pulls([&reference], auth, NonZero::<usize>::MIN).await?.remove(&reference).ok_or_else(|| DockerError::Missing { subject: image.clone() })?;
+            docker.acquire(&resolved, Some(&platform)).await?
         }
     };
     let password = draw(Generated::Password, &mut UnwrapErr(SysRng));
     with_restoration(docker, acquired.id.as_ref(), &password, remaining(deadline), async |helper| {
         let file = tokio::fs::File::from_std(file.reopen()?);
-        docker.upload_archive(helper.id, "/tmp", file).await?;
-        let evidence = zirbana_docker::archive::read(docker, helper.id, EVIDENCE).await?.ok_or_else(|| io::Error::other("the PostgreSQL archive has no snapshot inventory"))?;
-        let host = Ipv4Addr::LOCALHOST.to_string();
-        let maintenance = helper.postgres(&host, "postgres", &password);
-        maintenance.psql(&[], &["-f", ROLES]).await?;
-        maintenance.run("pg_restore", &["--dbname=postgres", "--create", "--no-owner", "--no-privileges", "--no-tablespaces", "--exit-on-error", DUMP]).await?;
-        let client = helper.postgres(&host, &database.name, &password);
-        let catalog = client.psql(INVENTORY.as_bytes(), &[]).await?;
-        match Restored::compare(&evidence, &catalog) {
-            Ok(restored) => {
-                client.run("pg_amcheck", &["--install-missing", "--heapallindexed", "--checkunique"]).await?;
-                Ok(Ok(Recovery { instance: database.instance.clone(), database: database.name.clone(), captured: metadata.captured, source_system: metadata.source_system, restored }))
-            }
-            Err(failures) => Ok(Err(failures)),
-        }
+        docker.upload_archive(helper.id, WORKING_DIRECTORY, file).await?;
+        let restored = backup::restore(helper.administrator("127.0.0.1", "postgres", &password), &database.name).await?;
+        Ok(Recovery { instance: database.instance.clone(), database: database.name.clone(), captured: metadata.captured, source_system: metadata.source_system, restored })
     })
-    .await?
+    .await
     .map_err(DeploymentError::from)
 }

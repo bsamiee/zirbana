@@ -10,19 +10,19 @@ use petgraph::graphmap::DiGraphMap;
 use petgraph::visit::{Dfs, Visitable, Walker};
 use secrecy::{ExposeSecret, SecretString};
 use url::{Host, Url};
-use zirbana::application::App;
-use zirbana::catalog::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
-use zirbana::catalog::seaweedfs::REGION;
-use zirbana::catalog::{InstancePort, Member, Property, Routing, interface, ports};
-use zirbana::category::Category;
-use zirbana::definition::Document;
+use zirbana::app::App;
 use zirbana::errors::Subject;
-use zirbana::identity::{Owner, ProcessReference};
 use zirbana::names::{Key, Name, VariableName};
-use zirbana::provider::Form;
-use zirbana::service::{QueueRole, Request, shared};
+use zirbana::project::Document;
+use zirbana::reference::{Owner, ProcessReference};
+use zirbana::resource::connection::{Property, properties};
+use zirbana::resource::queue::Role;
+use zirbana::resource::{Request, shared};
+use zirbana::service::{Form, ServiceKind};
 
 use crate::PlanError;
+use crate::catalog::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
+use crate::catalog::{InstancePort, Member, REGION, Routing, interface, ports};
 use crate::services::{Home, Instance, InstanceForm, Share, Work, spelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -199,7 +199,7 @@ impl<'definition, P> Bindings<'definition, P> {
     pub fn resolve(
         &self,
         app: &'definition App,
-    ) -> impl ExactSizeIterator<Item = (&'definition Key, zirbana::application::connection::Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
+    ) -> impl ExactSizeIterator<Item = (&'definition Key, zirbana::resource::connection::Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
         app.connections().map(move |(key, need)| {
             let binding = self.bind(app, key, need.request);
             (key, need, binding)
@@ -213,7 +213,7 @@ impl<'definition, P> Bindings<'definition, P> {
         let owner = Owner::App { app: app.id.clone(), key: key.clone() };
         let named = shared(request).map_or_else(|| owner.clone(), |name| Owner::Backend { name: name.clone() });
         let service = || {
-            let sends = request.queue_role() == Some(QueueRole::Sender);
+            let sends = request.queue_role() == Some(Role::Sender);
             let queue = match request {
                 Request::Queue(_) | Request::Receive(_) => {
                     let sender = sends
@@ -261,7 +261,7 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
         self.instances
             .iter()
             .copied()
-            .filter(|instance| reachable.contains(instance.name()) || instance.category == Category::ReverseProxy && proxied.clone().any(|service| service.placed.shares_host(&instance.placed)))
+            .filter(|instance| reachable.contains(instance.name()) || instance.category == ServiceKind::ReverseProxy && proxied.clone().any(|service| service.placed.shares_host(&instance.placed)))
             .collect()
     }
 
@@ -274,7 +274,7 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
         processes: &BTreeMap<ProcessReference, SocketAddr>,
     ) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
         let outcomes = self.resolve(app).map(|(_, need, binding)| {
-            let category = need.category;
+            let category = need.kind;
             let variables = need.fields.into_iter().map(|field| (field.property, field.variable));
             let ServiceBinding { instance: selected, share, queue } = match binding? {
                 Binding::Service(service) => service,
@@ -327,7 +327,7 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
                 Request::Stream(_) => Ok(Connection::Stream { spelling, app: app.id.name(), password: password(spelling)? }),
                 Request::Queue(_) | Request::Receive(_) => queue.as_ref().map_or_else(
                     || Err(PlanError::Unvalued { instance: instance.clone(), category }),
-                    |QueueBinding { name, role, database }| Ok(Connection::Queue { name, role, database, password: password(&spelled(role, Category::RelationalDatabase))? }),
+                    |QueueBinding { name, role, database }| Ok(Connection::Queue { name, role, database, password: password(&spelled(role, ServiceKind::RelationalDatabase))? }),
                 ),
                 Request::Identity(_) => match served.credentials.get(spelling) {
                     Some(Credential::Identity(endpoint)) => Ok(Connection::Identity(*endpoint)),
@@ -342,13 +342,19 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
     }
 }
 
-pub fn outputs(connection: Connection<'_>, category: Category, instance: &Name, member: Member, loopback: &BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<Vec<(Property, SecretString)>, PlanError> {
-    addressed(connection, category, instance, &member, ServiceEndpoint::Machine(loopback), Access::Loopback, interface(category).properties.iter().map(|&property| (property, property)))
+pub fn outputs(
+    connection: Connection<'_>,
+    category: ServiceKind,
+    instance: &Name,
+    member: Member,
+    loopback: &BTreeMap<NonZero<u16>, NonZero<u16>>,
+) -> Result<Vec<(Property, SecretString)>, PlanError> {
+    addressed(connection, category, instance, &member, ServiceEndpoint::Machine(loopback), Access::Loopback, properties(category).iter().map(|&property| (property, property)))
 }
 
 fn addressed<K>(
     connection: Connection<'_>,
-    category: Category,
+    category: ServiceKind,
     instance: &Name,
     form: &impl InstanceForm,
     target: ServiceEndpoint<'_>,
@@ -423,8 +429,8 @@ fn addressed<K>(
             })),
             (Connection::Queue { .. } | Connection::Stream { .. }, Property::Store) =>
                 member.or_else(|| interface(category).instance.map(|(_, default)| default)).map(|selected| SecretString::from(selected.to_string())).ok_or_else(|| absent(property)),
-            (Connection::Queue { role, database, password, .. }, Property::Url) => pg(&spelled(role, Category::RelationalDatabase), password, &spelled(database, Category::RelationalDatabase)),
-            (Connection::Queue { name, .. }, Property::Name) => Ok(SecretString::from(spelled(name, Category::Queue))),
+            (Connection::Queue { role, database, password, .. }, Property::Url) => pg(&spelled(role, ServiceKind::RelationalDatabase), password, &spelled(database, ServiceKind::RelationalDatabase)),
+            (Connection::Queue { name, .. }, Property::Name) => Ok(SecretString::from(spelled(name, ServiceKind::Queue))),
             (Connection::Stream { app, .. }, Property::App) => Ok(SecretString::from(app.to_string())),
             _ => Err(absent(property)),
         }
@@ -447,7 +453,7 @@ const fn ip_host(address: IpAddr) -> Host<String> {
     }
 }
 
-fn endpoint<'target>(category: Category, instance: &Name, member: Option<Member>, target: ServiceEndpoint<'target>, access: Access<'_>) -> Result<Cow<'target, HostedEndpoint>, PlanError> {
+fn endpoint<'target>(category: ServiceKind, instance: &Name, member: Option<Member>, target: ServiceEndpoint<'target>, access: Access<'_>) -> Result<Cow<'target, HostedEndpoint>, PlanError> {
     let absent = || PlanError::Unvalued { instance: instance.clone(), category };
     let published = match target {
         ServiceEndpoint::Hosted(endpoint) => return Ok(Cow::Borrowed(endpoint)),

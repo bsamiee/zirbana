@@ -3,13 +3,14 @@ use core::num::NonZero;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::definition::{Document, DocumentError};
+use zirbana::app::process::{Attempts, Ready, Restart, Start, Stop, Supervision};
+use zirbana::daemon::{Scope, Supervisor};
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::host::{Os, Scope, Supervisor};
-use zirbana::identity::{Id, Kind};
-use zirbana::measure::Duration;
+use zirbana::host::Os;
 use zirbana::names::Name;
-use zirbana::process::{Attempts, Keep, Ready, Restart, Start, Stop};
+use zirbana::project::{Document, DocumentError};
+use zirbana::quantities::Duration;
+use zirbana::reference::{Id, Kind};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 
@@ -76,8 +77,8 @@ fn unhonored(kind: Kind, name: &str, fields: &[Field], supervisor: Supervisor, w
     Ok(want)
 }
 
-const fn kept(start: Start, restart: Restart) -> Keep<Start, Restart, NonZero<u16>> {
-    Keep { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }
+const fn kept(start: Start, restart: Restart) -> Supervision<Start, Restart, NonZero<u16>> {
+    Supervision { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }
 }
 
 // --- [CONTAINERS]
@@ -205,6 +206,6 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(),
 #[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
 fn readiness_wire_preserves_its_kind_endpoint_and_deadline(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
     let ready = stated.parse::<Ready>()?;
-    assert_eq!(serde_json::to_value(&ready)?, zirbana::wire::read::<serde_json::Value>(want.as_bytes())?, "ready {stated}");
+    assert_eq!(serde_json::to_value(&ready)?, zirbana::decoding::read::<serde_json::Value>(want.as_bytes())?, "ready {stated}");
     Ok(())
 }

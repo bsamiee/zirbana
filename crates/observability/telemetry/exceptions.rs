@@ -1,21 +1,29 @@
 use core::cmp::Ordering;
+use core::fmt;
 use core::ops::RangeInclusive;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 
 use jiff::Timestamp;
+use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry_proto::tonic::common::v1::KeyValue;
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_semantic_conventions::attribute::{CODE_FILE_PATH, CODE_FUNCTION_NAME, DEPLOYMENT_ID, EXCEPTION_MESSAGE, EXCEPTION_STACKTRACE, EXCEPTION_TYPE};
 use serde::Serialize;
 
-use crate::otlp::{Batch, Signal};
-use crate::records::{Service, first_span, string_attribute, timestamp, trace_id};
+use crate::logs::record_time;
+use crate::resources::{ServiceIdentity, string_attribute};
+use crate::signals::{Batch, Signal, timestamp};
+use crate::traces::{is_failed, is_first_span, trace_id};
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct ExceptionIdentity {
     #[serde(flatten)]
-    resource: Service,
+    resource: ServiceIdentity,
     kind: String,
     function: Option<String>,
     file: Option<String>,
@@ -35,31 +43,108 @@ pub struct ExceptionGroup {
     pub first_deployment: Option<String>,
 }
 
-impl ExceptionGroup {
-    #[cfg(feature = "history")]
-    pub(super) fn kind(&self) -> &str { &self.identity.kind }
+#[derive(Debug, Default)]
+struct Exceptions(BTreeMap<ExceptionIdentity, ExceptionGroup>);
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "evidence", rename_all = "snake_case")]
+pub enum ErrorEvent {
+    Exception(Box<ExceptionGroup>),
+    FailedSpan { at: Timestamp, resource: Vec<KeyValue>, span: Box<Span> },
+    ErrorLog { at: Timestamp, resource: Vec<KeyValue>, log: Box<LogRecord> },
 }
 
-pub fn exceptions<'input>(batches: impl IntoIterator<Item = (Timestamp, &'input Batch)>, range: RangeInclusive<Timestamp>) -> Vec<ExceptionGroup> {
-    let mut groups = Exceptions::default();
-    let mut seen = HashSet::new();
-    batches.into_iter().for_each(|(received, batch)| {
+#[derive(Debug)]
+pub struct ErrorEvents {
+    range: RangeInclusive<Timestamp>,
+    limit: usize,
+    count: usize,
+    seen: HashSet<(TraceId, SpanId)>,
+    exceptions: Exceptions,
+    latest: BTreeMap<(Timestamp, usize), ErrorEvent>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [EVENTS]
+
+impl ErrorEvents {
+    #[must_use]
+    pub fn new(range: RangeInclusive<Timestamp>, limit: usize) -> Self { Self { range, limit, count: 0, seen: HashSet::new(), exceptions: Exceptions::default(), latest: BTreeMap::new() } }
+
+    pub fn record(&mut self, received: Timestamp, batch: &Batch) {
         batch.logs().for_each(|(resource, log)| {
-            let at = Batch::log_time(log, received);
-            range.contains(&at).then(|| groups.record(resource, &log.attributes, &log.trace_id, at, Signal::Logs));
+            let at = record_time(log, received);
+            if self.range.contains(&at) && !self.exceptions.record(resource, &log.attributes, &log.trace_id, at, Signal::Logs) && log.severity_number >= i32::from(SeverityNumber::Error) {
+                self.add(at, || ErrorEvent::ErrorLog { at, resource: resource.to_vec(), log: Box::new(log.clone()) });
+            }
         });
-        batch.spans().filter(|(_, span)| first_span(&mut seen, span)).for_each(|(resource, span)| {
-            groups.span(resource, span, &range);
+        batch.spans().for_each(|(resource, span)| {
+            if is_first_span(&mut self.seen, span) && !self.exceptions.span(resource, span, &self.range) && is_failed(span) {
+                let at = timestamp(span.end_time_unix_nano).or_else(|| timestamp(span.start_time_unix_nano)).unwrap_or(received);
+                self.range.contains(&at).then(|| self.add(at, || ErrorEvent::FailedSpan { at, resource: resource.to_vec(), span: Box::new(span.clone()) }));
+            }
         });
-    });
-    groups.groups().collect()
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> (Vec<ErrorEvent>, usize) {
+        core::mem::take(&mut self.exceptions).groups().for_each(|group| self.add(group.last, || ErrorEvent::Exception(Box::new(group))));
+        let omitted = self.count - self.latest.len();
+        (self.latest.into_values().rev().collect(), omitted)
+    }
+
+    fn add(&mut self, at: Timestamp, event: impl FnOnce() -> ErrorEvent) {
+        self.count += 1;
+        let key = (at, self.count);
+        if self.latest.len() < self.limit || self.latest.first_key_value().is_some_and(|(first, _)| key > *first) {
+            self.latest.insert(key, event());
+            (self.latest.len() > self.limit).then(|| self.latest.pop_first());
+        }
+    }
 }
 
-#[derive(Default)]
-pub(super) struct Exceptions(BTreeMap<ExceptionIdentity, ExceptionGroup>);
+impl fmt::Display for ErrorEvent {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exception(group) => write!(out, "{} · {} · {} span events and {} log records", group.last, group.identity.kind, group.span_events, group.log_records),
+            Self::FailedSpan { at, span, .. } => write!(out, "{at} · failed span {}", span.name),
+            Self::ErrorLog { at, log, .. } => {
+                let severity = Some(log.severity_text.as_str()).filter(|text| !text.is_empty()).unwrap_or_else(|| log.severity_number().as_str_name());
+                let detail = Some(log.event_name.as_str())
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| match log.body.as_ref()?.value.as_ref()? {
+                        Value::StringValue(text) if !text.is_empty() => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("log");
+                write!(out, "{at} · {severity} {detail}")
+            }
+        }
+    }
+}
+
+// --- [GROUPS]
+
+impl ExceptionGroup {
+    pub fn from_batches<'input>(batches: impl IntoIterator<Item = (Timestamp, &'input Batch)>, range: RangeInclusive<Timestamp>) -> Vec<Self> {
+        let mut groups = Exceptions::default();
+        let mut seen = HashSet::new();
+        batches.into_iter().for_each(|(received, batch)| {
+            batch.logs().for_each(|(resource, log)| {
+                let at = record_time(log, received);
+                range.contains(&at).then(|| groups.record(resource, &log.attributes, &log.trace_id, at, Signal::Logs));
+            });
+            batch.spans().filter(|(_, span)| is_first_span(&mut seen, span)).for_each(|(resource, span)| {
+                groups.span(resource, span, &range);
+            });
+        });
+        groups.groups().collect()
+    }
+}
 
 impl Exceptions {
-    pub(super) fn record(&mut self, resource: &[KeyValue], attrs: &[KeyValue], trace: &[u8], at: Timestamp, signal: Signal) -> bool { self.insert(resource, attrs, &[], trace, at, signal) }
+    fn record(&mut self, resource: &[KeyValue], attrs: &[KeyValue], trace: &[u8], at: Timestamp, signal: Signal) -> bool { self.insert(resource, attrs, &[], trace, at, signal) }
 
     fn insert(&mut self, resource: &[KeyValue], attrs: &[KeyValue], context: &[KeyValue], trace: &[u8], at: Timestamp, signal: Signal) -> bool {
         let read = |key| non_empty(attrs, key);
@@ -67,8 +152,13 @@ impl Exceptions {
         let code = |key| read(key).or_else(|| non_empty(context, key));
         let (function, file) = (code(CODE_FUNCTION_NAME), code(CODE_FILE_PATH));
         let frame = (function.is_none() && file.is_none()).then(|| first_frame(read(EXCEPTION_STACKTRACE)?)).flatten();
-        let identity =
-            ExceptionIdentity { resource: Service::read(resource), kind: kind.to_owned(), function: function.map(str::to_owned), file: file.map(str::to_owned), frame: frame.map(str::to_owned) };
+        let identity = ExceptionIdentity {
+            resource: ServiceIdentity::from_resource(resource),
+            kind: kind.to_owned(),
+            function: function.map(str::to_owned),
+            file: file.map(str::to_owned),
+            frame: frame.map(str::to_owned),
+        };
         let trace = trace_id(trace).map(|id| id.to_string());
         let deployment = || non_empty(resource, DEPLOYMENT_ID).map(str::to_owned);
         let message = || read(EXCEPTION_MESSAGE).map(str::to_owned);
@@ -102,9 +192,9 @@ impl Exceptions {
         true
     }
 
-    pub(super) fn groups(self) -> impl Iterator<Item = ExceptionGroup> { self.0.into_values() }
+    fn groups(self) -> impl Iterator<Item = ExceptionGroup> { self.0.into_values() }
 
-    pub(super) fn span(&mut self, resource: &[KeyValue], span: &Span, range: &RangeInclusive<Timestamp>) -> bool {
+    fn span(&mut self, resource: &[KeyValue], span: &Span, range: &RangeInclusive<Timestamp>) -> bool {
         span.events
             .iter()
             .filter(|event| event.name == "exception")

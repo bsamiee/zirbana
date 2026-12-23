@@ -16,7 +16,7 @@ fn a_seed_settles_only_from_its_own_container_and_database() -> Result<(), Box<d
     let next = Revision::new(restarted);
     let app = "app:portfolio".parse()?;
     let process = Name::try_new("seed")?;
-    let machine = "machine:db-west".parse::<zirbana::identity::Id<{ zirbana::identity::Kind::Machine }>>()?;
+    let machine = "machine:db-west".parse::<zirbana::reference::Id<{ zirbana::reference::Kind::Machine }>>()?;
     let original = OperationId { revision: release, target: OperationTarget::Seed { app, process, database: DatabaseIdentity { cluster: 7345, oid: 16_391 } }, action: OperationAction::Run };
     let replaced = OperationId {
         revision: next,

@@ -4,28 +4,27 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use jiff::Timestamp;
-use nonempty_collections::{NEVec, NonEmptyIterator};
+use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::OnceCell;
-use zirbana::application::source::Source;
-use zirbana::application::{App, Once, Setting, app_secret};
-use zirbana::definition::Document;
+use zirbana::app::process::Once;
+use zirbana::app::source::Source;
+use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::identity::{Id, Kind};
 use zirbana::names::Name;
-use zirbana_build::ImageError;
-use zirbana_build::acquisition::Image;
-use zirbana_build::transfer::Archive;
-use zirbana_docker::endpoint::{Daemon, Docker};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind};
+use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_placement::resources::Run;
-use zirbana_ssh::connection::Connection;
+use zirbana_registry::PinnedImage;
 use zirbana_state::environment::{Claim, DeploymentIdentity, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
 use zirbana_state::unit::Revision;
 
 use crate::DeploymentError;
+use crate::accounts::credentials::app_variable;
 use crate::application::image::{self, BuildInput, Runnable};
 use crate::application::{LaunchFailure, plain};
 use crate::host::Host;
@@ -54,7 +53,7 @@ impl<'definition> Release<'definition> {
             .flat_map(|app| {
                 app.settings.iter().filter_map(|(key, setting)| match setting {
                     Setting::Secret => {
-                        let key = app_secret(&app.id, key);
+                        let key = app_variable(&app.id, key);
                         let value = names.get(key.as_ref()).map(ExposeSecret::expose_secret);
                         Some((key, value))
                     }
@@ -85,8 +84,8 @@ impl<'definition> Release<'definition> {
         &mut self,
         host: &Host,
         runs: &[Run],
-        engines: &BTreeMap<Name, (Connection, Docker, Daemon)>,
-        images: &HashMap<Reference, Image>,
+        engines: &BTreeMap<Name, (zirbana_ssh::Client, Docker, Daemon)>,
+        images: &HashMap<Reference, PinnedImage>,
         bound: NonZero<usize>,
         claim: &mut Claim<'_>,
     ) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
@@ -124,7 +123,7 @@ impl<'definition> Release<'definition> {
                         None => {
                             let image = image::image((builder, platform_host), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound)).await?;
                             match recorded_digest.as_ref() {
-                                Some(digest) if digest != &image.selector.digest => Err(ImageError::Moved { image: app.id.to_string(), digest: digest.clone() }.into()),
+                                Some(digest) if digest != &image.reference.digest => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: digest.clone() }.into()),
                                 _ => Ok((builder, image)),
                             }
                         }
@@ -138,31 +137,31 @@ impl<'definition> Release<'definition> {
                         continue;
                     }
                 };
-                let digest = &image.selector.digest;
+                let digest = &image.reference.digest;
                 claim.complete(&build, NativeReceipt::Artifact { digest: recorded_digest.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
                 for (machine, _, _, operation, _) in &replicas {
                     claim.intend(operation, Timestamp::now(), Some((*machine).clone())).await?;
                 }
-                let archive = OnceCell::new();
+                let (layout, platforms) = (OnceCell::new(), nev![platform.clone()]);
                 let replicated = stream::iter(replicas)
                     .map(async |(machine, destination, daemon, operation, saved)| {
-                        let resident: Result<_, ImageError> = try {
+                        let resident: Result<_, DockerError> = try {
                             let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
                             let runnable = match (known, &app.source) {
                                 (Some(held), _) => held,
                                 (None, _) if core::ptr::eq(source, destination) => image.clone(),
                                 (None, Source::Image(declared)) => {
                                     let reference = declared.reference();
-                                    let pinned = images.get(reference).ok_or_else(|| ImageError::Unanswered { subject: reference.to_string() })?;
-                                    image::selected(pinned.acquire_for(destination, platform).await?)
+                                    let pinned = images.get(reference).ok_or_else(|| DockerError::Missing { subject: reference.to_string() })?;
+                                    destination.acquire(pinned, Some(platform)).await?.into()
                                 }
                                 (None, _) => {
-                                    let archive = archive.get_or_try_init(|| Archive::export(source, platform, digest)).await?;
-                                    image::selected(archive.import(destination, daemon).await?)
+                                    let layout = layout.get_or_try_init(|| source.export_image(digest, &platforms, None)).await?;
+                                    destination.import_image(layout, daemon).await?.into()
                                 }
                             };
                             match saved {
-                                Some(expected) if runnable.selector.digest != expected => Err(ImageError::Moved { image: app.id.to_string(), digest: expected }),
+                                Some(expected) if runnable.reference.digest != expected => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: expected }),
                                 _ => Ok(runnable),
                             }?
                         };
@@ -174,7 +173,7 @@ impl<'definition> Release<'definition> {
                 while let Some((machine, operation, resident)) = replicated.next().await {
                     match resident {
                         Ok(runnable) => {
-                            claim.complete(&operation, NativeReceipt::Artifact { digest: runnable.selector.digest.clone() }, Timestamp::now()).await?;
+                            claim.complete(&operation, NativeReceipt::Artifact { digest: runnable.reference.digest.clone() }, Timestamp::now()).await?;
                             self.runnable.entry(machine.name().clone()).or_default().insert(app.id.clone(), runnable);
                         }
                         Err(error) => rejected.push((machine.name().clone(), app_failure(app, error.into()))),
@@ -217,7 +216,7 @@ fn artifact(state: &Snapshot, id: &OperationId) -> Option<Digest> {
     }
 }
 
-async fn resident<'docker, 'digest>(platform: &Platform, sources: impl IntoIterator<Item = (&'docker Docker, &'digest Digest)>) -> Result<Option<(&'docker Docker, Runnable)>, ImageError> {
+async fn resident<'docker, 'digest>(platform: &Platform, sources: impl IntoIterator<Item = (&'docker Docker, &'digest Digest)>) -> Result<Option<(&'docker Docker, Runnable)>, DockerError> {
     let mut unobserved = None;
     for (docker, digest) in sources {
         match image::resident(docker, digest, platform).await {

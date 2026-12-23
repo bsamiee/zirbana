@@ -5,16 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, nev};
 use rstest::rstest;
-use zirbana::application::Once;
-use zirbana::catalog::Member;
-use zirbana::category::Category;
-use zirbana::definition::{Document, DocumentError};
-use zirbana::environment::{Route, Target};
+use zirbana::app::process::{HttpPath, Once, Probe, Ready, Restart, Start, Supervision};
 use zirbana::errors::{Refusal, Row, Subject};
-use zirbana::identity::{Id, Kind, ZoneId};
-use zirbana::measure::Size;
 use zirbana::names::{Domain, Name};
-use zirbana::process::{HttpPath, Keep, Probe, Ready, Restart, Start};
+use zirbana::project::{Document, DocumentError};
+use zirbana::quantities::Size;
+use zirbana::reference::{Id, Kind, ZoneId};
+use zirbana::route::{Route, Target};
+use zirbana::service::ServiceKind;
+use zirbana_placement::catalog::Member;
 use zirbana_placement::placement::{Routed, placed};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::Hosting;
@@ -81,7 +80,7 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
             path: path.map(str::parse::<HttpPath>).transpose()?,
             timeout: None,
             zone: None,
-            visibility: zirbana::environment::Visibility::Public,
+            visibility: zirbana::route::Visibility::Public,
             edge: None,
         };
         let fqdn = Domain::try_new(host.map_or_else(|| "example.com".to_owned(), |host| format!("{host}.example.com")))?;
@@ -183,7 +182,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         gpus: Some(NonZero::<u16>::MIN),
         once: Once::Continuous,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
-        keep: Keep { start: Start::Boot, restart: Restart::Always, .. },
+        keep: Supervision { start: Start::Boot, restart: Restart::Always, .. },
     })
 )]
 #[case::once_a_release_starts_it_and_never_again(
@@ -199,7 +198,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         gpus: None,
         once: Once::Release,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
-        keep: Keep { start: Start::Manual, restart: Restart::Never, .. },
+        keep: Supervision { start: Start::Manual, restart: Restart::Never, .. },
     })
 )]
 #[case::implied_web_of_an_app_stating_none(
@@ -215,7 +214,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         gpus: None,
         once: Once::Continuous,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
-        keep: Keep { start: Start::Boot, restart: Restart::Always, .. },
+        keep: Supervision { start: Start::Boot, restart: Restart::Always, .. },
     })
 )]
 #[case::file_server_has_an_internal_ready_port_without_publishing_it(
@@ -231,7 +230,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         gpus: None,
         once: Once::Continuous,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
-        keep: Keep { start: Start::Boot, restart: Restart::Always, ready: Some(Ready::Probe { probe: Probe::Tcp(const { NonZero::new(8787).unwrap() }), within: "60s".parse()? }), .. },
+        keep: Supervision { start: Start::Boot, restart: Restart::Always, ready: Some(Ready::Probe { probe: Probe::Tcp(const { NonZero::new(8787).unwrap() }), within: "60s".parse()? }), .. },
     })
 )]
 fn process_runs_as_its_writer_states_each_copy(#[case] source: &str, #[case] processes: &str, #[case] want: fn() -> Result<Run, Refusal>) -> Result<(), Failure> {
@@ -262,7 +261,7 @@ fn storage_proxy_follows_the_bucket_home(#[case] needs: &str, #[case] placement:
     let (web, box_host) = (machine("web")?, machine("box")?);
     evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (box_host.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let plan = solved(&document, environment, evidence)?;
-    let proxies = plan.resources.instances.iter().filter(|instance| instance.category == Category::ReverseProxy).map(|instance| &instance.placed.form).collect::<Vec<_>>();
+    let proxies = plan.resources.instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy).map(|instance| &instance.placed.form).collect::<Vec<_>>();
     let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { member: Member::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, Refusal>>()?;
     assert_eq!(proxies, expected_proxies.iter().collect::<Vec<_>>());
     let addresses = plan.routes.iter().map(|route| (route.fqdn.as_ref(), route.route.path.as_ref(), &route.route.target)).collect::<Vec<_>>();

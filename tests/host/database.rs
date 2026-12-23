@@ -1,3 +1,4 @@
+mod comparison;
 mod fixture;
 mod grants;
 mod image;

@@ -7,7 +7,6 @@ node_22 = "public.ecr.aws/docker/library/node:22.24.0-trixie-slim@sha256:45721e2
 node_24 = "public.ecr.aws/docker/library/node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6"
 node_26 = "public.ecr.aws/docker/library/node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e"
 node_27 = "public.ecr.aws/docker/library/node:27.0.0-alpha.0.4.0-trixie-slim@sha256:be9f3ede0863c9984ebb6cd059913b5309e7fd2a8d5f72888ce5537d3ca3b45f"
-registry = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9"
 rust = "public.ecr.aws/docker/library/rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819"
 static_web_server = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717"
 uv = "ghcr.io/astral-sh/uv:0.14.0-trixie-slim@sha256:0b87012c8205662b20c0bd21ac93d06455e7b1d44a2c9a07ff41c02c397ce7c8"

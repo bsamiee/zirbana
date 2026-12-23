@@ -6,24 +6,23 @@ use std::error::Report;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::Serialize;
-use zirbana::definition::Document;
+use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
-use zirbana::identity::{Id, Kind};
 use zirbana::machine::{Machine, Server};
 use zirbana::names::Name;
-use zirbana::process::Ready;
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::project::{Project, project};
-use zirbana_docker::replacement::recover_project;
-use zirbana_placement::secrets::{Scope, required};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind};
+use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::{Claim, DeploymentIdentity};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::{Holder, Revision};
-use zirbana_vendors::account::Accounts;
 
 use super::receipts;
-use crate::host::{Host, Run, processors, released};
+use crate::accounts::Accounts;
+use crate::accounts::requirements::{Scope, required};
+use crate::host::{Host, Run, released};
 use crate::inventory::load_inputs;
+use crate::ownership::project;
 use crate::remote::{environment_store, server};
 use crate::{DeploymentError, application, ingress, network, retirement, storage};
 
@@ -97,7 +96,6 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
     let owner = host.claimant(format_args!("state repair {environment}"))?;
     let deadline = run.readiness_deadline(document.timeout);
     locked(run, (document, named, host), owner, Scope::Repair, async |claim, accounts, names| {
-        let bound = processors()?;
         let mut queued = claim
             .state()
             .journal()
@@ -147,16 +145,15 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
                 let observed = server::repair(&project, target, accounts, names, claim, deadline).await?;
                 let connection = match observed.connection {
                     Ok(Some(connection)) => connection,
-                    _ if observed.instance.as_ref().is_some_and(zirbana_vendors::compute::Instance::stopped) => return Ok(true),
+                    _ if observed.instance.as_ref().is_some_and(zirbana_compute::machines::Machine::is_stopped) => return Ok(true),
                     Ok(None) => return Err(DeploymentError::Unsupported { target: name.clone(), reason: "awaiting native allocation evidence".to_owned() }),
                     Err(error) => return Err(error),
                 };
-                let docker = dialed(&connection)?;
+                let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 claim.require_current().await?;
-                let (groups, apps) = tokio::join!(recover_project(&docker, &project), Box::pin(application::replacement::recover(&docker, &project, bound)));
+                let recovered = docker.recover_replacements(&project).await;
                 engines.insert(name.clone(), docker);
-                let failures = groups.err().map(DeploymentError::from).into_iter().chain(apps.err()).map(|error| (name.clone(), error)).collect();
-                nonempty_collections::NEVec::try_from_vec(failures).map_or(Ok(true), |errors| Err(DeploymentError::Machines(errors)))
+                recovered.map(|()| true).map_err(|failures| DeploymentError::Machines(nonempty_collections::nev![(name.clone(), failures.into())]))
             }
             .await;
             machines.insert(name.clone(), isolated(connected)?);
@@ -233,8 +230,8 @@ impl Recovery<'_> {
                 | OperationTarget::Nat { .. },
                 _,
             ) => {
-                let connection = match docker.map(Docker::reach) {
-                    Some(zirbana_docker::endpoint::Reach::Machine(connection)) => Some(connection),
+                let connection = match docker.map(Docker::host) {
+                    Some(zirbana_docker::Host::Ssh(connection)) => Some(connection),
                     _ => None,
                 };
                 network::repair(self.backend, self.named, self.accounts, claim, id, connection).await

@@ -1,5 +1,6 @@
 mod homes;
 mod placement;
+mod queues;
 mod resolver;
 mod routes;
 mod secrets;
@@ -12,15 +13,15 @@ use core::num::NonZero;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
-use zirbana::catalog::Member;
-use zirbana::category::Category;
-use zirbana::definition::Document;
-use zirbana::environment::{Environment, Move};
+use zirbana::environment::Environment;
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::identity::{Id, Kind, Owner, ProcessReference};
 use zirbana::names::Name;
-use zirbana::provider::{Form, aws};
+use zirbana::project::Document;
+use zirbana::provider::aws;
+use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::service::{Form, Move, ServiceKind};
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::scheduling::{Evidence, Limits};
@@ -37,7 +38,7 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Document(#[from] zirbana::definition::DocumentError),
+    Document(#[from] zirbana::project::DocumentError),
     #[error("placement refused: {0:?}")]
     Declaration(NEVec<Refusal>),
     #[error(transparent)]
@@ -188,7 +189,7 @@ fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[c
             (ledger.name().as_ref(), ledger.category, &ledger.placed.form, ledger.placed.major, ledger.placed.r#move, ledger.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>())
         })
         .collect::<Vec<_>>();
-    assert_eq!(actual, [("ledger", Category::RelationalDatabase, &want()?, NonZero::new(major), Some(Move::Logical), vec!["portfolio.db".to_owned()])]);
+    assert_eq!(actual, [("ledger", ServiceKind::RelationalDatabase, &want()?, NonZero::new(major), Some(Move::Logical), vec!["portfolio.db".to_owned()])]);
     Ok(())
 }
 

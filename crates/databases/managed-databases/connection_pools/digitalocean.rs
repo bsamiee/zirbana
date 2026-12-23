@@ -1,0 +1,78 @@
+use core::num::NonZero;
+
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zirbana_accounts::ProviderError;
+
+use super::{Pool, PoolSpec};
+use crate::servers::Role;
+use crate::servers::digitalocean::{Access, Servers, refused};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ConnectionPools {
+    pub servers: Servers,
+}
+
+impl ConnectionPools {
+    pub async fn apply(&self, server: &str, request: Uuid, spec: &PoolSpec<'_>) -> Result<Pool, ProviderError> {
+        let client = &self.servers.client;
+        let cluster = self.servers.owned(server, request).await?.ok_or_else(|| refused(server, "the recorded cluster is absent"))?;
+        cluster.has_pools().ok_or_else(|| refused(server, "connection pools require a PostgreSQL cluster"))?;
+        let key = Uuid::new_v5(&request, format!("{}\0{}", spec.database, spec.user).as_bytes());
+        let name = format!("pool-{}", key.simple());
+        let settings = Settings { mode: "transaction", db: spec.database, user: spec.user, size: spec.size };
+        let fulfils = |pool: &NativePool| pool.name == name && pool.mode == settings.mode && pool.db == spec.database && pool.user.as_deref() == Some(spec.user);
+        let pool = match client.find::<Answer>(["databases", server, "pools", &name]).await? {
+            Some(Answer { pool }) if fulfils(&pool) => {
+                if pool.size != spec.size {
+                    client.submit(Method::PUT, ["databases", server, "pools", &name], Some(&settings)).await?;
+                }
+                pool
+            }
+            Some(_) => return Err(refused(server, "the pool points to another database, role, or mode")),
+            None => {
+                let Answer { pool } = client.write::<Answer>(Method::POST, ["databases", server, "pools"], &Create { name: &name, settings }).await?;
+                (fulfils(&pool) && pool.size == spec.size).then_some(pool).ok_or_else(|| refused(server, "the provider returned a different pool").unconfirmed())?
+            }
+        };
+        let access = if spec.private { pool.private_connection } else { pool.connection };
+        access
+            .and_then(|access| Some((access.endpoint(Role::Primary, spec.private)?, access.database)))
+            .map(|(endpoint, database)| Pool { endpoint, database: database.filter(|database| !database.is_empty()).unwrap_or(pool.name) })
+            .ok_or_else(|| refused(server, "the pool has no connection on the selected network"))
+    }
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    pool: NativePool,
+}
+
+#[derive(Deserialize)]
+struct NativePool {
+    name: String,
+    mode: String,
+    db: String,
+    user: Option<String>,
+    size: NonZero<u32>,
+    connection: Option<Access>,
+    private_connection: Option<Access>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Settings<'input> {
+    mode: &'static str,
+    db: &'input str,
+    user: &'input str,
+    size: NonZero<u32>,
+}
+
+#[derive(Serialize)]
+struct Create<'input> {
+    name: &'input str,
+    #[serde(flatten)]
+    settings: Settings<'input>,
+}

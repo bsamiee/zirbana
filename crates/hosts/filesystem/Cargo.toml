@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Durable directories and atomic file replacement on Linux and macOS"
-keywords = ["filesystem", "atomic", "unix"]
+description = "Durable directories, atomic replacement, advisory locks, verified downloads and expiring caches"
+keywords = ["filesystem", "atomic", "lock", "download", "cache"]
 categories = ["filesystem", "os::unix-apis"]
 
 [lib]
@@ -14,9 +14,24 @@ test = false
 doctest = false
 bench = false
 
+[features]
+archives = ["dep:flate2", "dep:tar", "dep:tempfile"]
+cache = ["dep:itertools", "dep:jiff", "dep:tokio"]
+downloads = ["archives", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:thiserror", "dep:tokio"]
+
 [dependencies]
 atomic-write-file.workspace = true
+flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
+hex = { workspace = true, optional = true }
+hmac-sha256 = { workspace = true, optional = true }
+itertools = { workspace = true, features = ["use_alloc"], optional = true }
+jiff = { workspace = true, features = ["std"], optional = true }
+reqwest = { workspace = true, features = ["rustls"], optional = true }
+tar = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"], optional = true }
 
 [lints]
 workspace = true

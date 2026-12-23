@@ -1,11 +1,14 @@
 #![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
-pub mod connection;
+pub mod authentication;
+mod client;
+pub mod commands;
 mod errors;
-pub mod exec;
-pub mod file;
-pub mod forward;
+pub mod files;
+pub mod forwarding;
+pub mod host_keys;
 #[cfg(feature = "terminal")]
-mod shell;
+mod terminal;
 
-pub use errors::{SignalExit, SshError, Unended};
+pub use client::{Client, ClientConfig};
+pub use errors::{ExitSignal, NoExitStatus, SshError};

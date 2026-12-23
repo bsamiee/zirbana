@@ -8,24 +8,22 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
-use zirbana::application::{Once, ROOT_KEY};
-use zirbana::definition::Document;
+use zirbana::app::process::Once;
 use zirbana::environment::Environment;
 use zirbana::host::paths::{Directory, EngineHome, Location};
-use zirbana::identity::{Id, Kind, ProcessReference};
 use zirbana::machine::Machine;
 use zirbana::names::Name;
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Hosting;
-use zirbana_ssh::connection::Connection;
 use zirbana_state::bucket::StateKey;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, ReleaseSource};
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::doppler::Secrets;
 
-use crate::DeploymentError;
+use crate::accounts::credentials::ROOT_KEY;
+use crate::accounts::{Accounts, Secrets};
 use crate::application::{Runtime, seeds};
 use crate::host::{Host, Run, store};
 use crate::plan::Deployment;
@@ -33,6 +31,7 @@ use crate::release::{Release, app_failure};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Promotion, PublishedService};
 use crate::services::{SchemaInputs, Services};
+use crate::{DeploymentError, machines};
 
 // --- [SERVICES] ------------------------------------------------------------------------
 
@@ -65,7 +64,7 @@ pub(crate) async fn access<'machine>(
     let machines = machines.into_iter().filter(|machine| machine.uses_ssh());
     let storage = environment_store(document, host, held).await?;
     let state = storage.read(named.id.name()).await?;
-    let project = zirbana_docker::project::project(&document.backend, named.id.name());
+    let project = crate::ownership::project(&document.backend, named.id.name());
     let reached = stream::iter(machines)
         .map(async |machine| {
             let opened = server::observe(&project, machine, accounts, &held.names, &state).await;
@@ -84,8 +83,8 @@ pub(crate) async fn apply(run: &mut Run, plan: Plan, deployment: Deployment<'_>,
     let storage = run.bounded(async || environment_store(document, host, &held).await).await?;
     let mut claim = storage.open(target, &holder).await?;
     let authenticated = Host { auth_config: held.docker_auth_config, ..host.clone() };
-    let project = zirbana_docker::project::project(&document.backend, target);
-    let mut work = machine::Work {
+    let project = crate::ownership::project(&document.backend, target);
+    let mut work = machines::Work {
         project: &project,
         document,
         environment: named,
@@ -116,10 +115,10 @@ pub(crate) async fn apply(run: &mut Run, plan: Plan, deployment: Deployment<'_>,
 }
 
 async fn deploy(
-    work: &mut machine::Work<'_>,
+    work: &mut machines::Work<'_>,
     plan: &Plan,
     placement: &zirbana_placement::placement::Placement,
-    mut machines: BTreeMap<Name, Connection>,
+    mut machines: BTreeMap<Name, zirbana_ssh::Client>,
     (input, captured): (Option<crate::application::image::BuildInput>, SchemaInputs),
     source: Option<ReleaseSource>,
     claim: &mut Claim<'_>,
@@ -128,8 +127,8 @@ async fn deploy(
     let target = named.id.name();
     let Resources { instances, containers, daemons } = &placement.resources;
     let applications = placement.applications(document).map_err(|error| DeploymentError::Unsupported { target: target.clone(), reason: error.to_string() })?;
-    daemons::dependencies(target, daemons)?;
-    let mut targets = named.machines.iter().map(|machine| (machine.id.name(), machine::Target::default())).collect::<BTreeMap<_, _>>();
+    machines::daemons::dependencies(target, daemons)?;
+    let mut targets = named.machines.iter().map(|machine| (machine.id.name(), machines::Target::default())).collect::<BTreeMap<_, _>>();
     for instance in instances {
         let Hosting::Machine { member, on } = &instance.placed.form else { continue };
         if let Some(prior) = claim.state().volumes.get(instance.name())
@@ -142,7 +141,7 @@ async fn deploy(
     }
     for container in containers {
         let assigned = targets.get_mut(container.on.name()).ok_or_else(|| DeploymentError::Unplaced { environment: container.on.name().clone() })?;
-        assigned.containers.push(zirbana::local::Container { on: (), ..container.clone() });
+        assigned.containers.push(zirbana::container::Container { on: (), ..container.clone() });
     }
     let project = work.project;
     let (mut reviewed, mut failures): (BTreeMap<_, _>, Vec<_>) = targets.iter().partition_map(|(&id, assigned)| {
@@ -182,7 +181,7 @@ async fn deploy(
         claim.intend(&active, Timestamp::now(), Some(id.clone())).await?;
         let reached = async {
             let ready = server::initialized(machine, connection, claim, work.deadline).await?;
-            machine::engine(ready).await
+            machines::engine(ready).await
         }
         .await;
         match reached {
@@ -192,7 +191,7 @@ async fn deploy(
             Err(error) => failed(id.name(), error, &mut failures)?,
         }
     }
-    let machine::Admission { mut devices, interfaces, routes, failures: inadmissible } = work.admit(placement, &engines).await;
+    let machines::Admission { mut devices, interfaces, routes, failures: inadmissible } = work.admit(placement, &engines).await;
     for (id, error) in inadmissible {
         engines.remove(&id);
         failures.push((id, error));
@@ -212,7 +211,7 @@ async fn deploy(
         .routes
         .iter()
         .filter_map(|route| match &route.route.target {
-            zirbana::environment::Target::Container(id) => Some(id.clone()),
+            zirbana::route::Target::Container(id) => Some(id.clone()),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
@@ -225,7 +224,7 @@ async fn deploy(
         let id = &machine.id;
         let (Some(engine), Some((workers, requirements)), Some(destination)) = (engines.get(id.name()), reviewed.remove(id.name()), targets.get(id.name())) else { continue };
         let result = async {
-            let allocation = machine::Allocation {
+            let allocation = machines::Allocation {
                 ingress: container_scope(id.name()),
                 private: private.publications(id),
                 devices: devices.remove(id.name()).unwrap_or_default(),
@@ -238,16 +237,16 @@ async fn deploy(
                 outcome.failures.into_iter().try_for_each(|error| failed(id.name(), error, &mut failures))?;
                 return Ok(None);
             }
-            crate::application::replacement::recover(&outcome.docker, project, bound).await?;
+            outcome.docker.recover_replacements(project).await?;
             if has_apps {
                 crate::application::ready_bridge(&outcome.docker, project).await?;
             }
             let mover = workers.daemon(id, &claim.state().record)?;
             if mover.is_some() {
-                daemons::install(&outcome.connection, id, &work.host.engine).await?;
+                machines::bootstrap::install_remote(&outcome.connection.clone().into(), id.name(), &work.host.engine, zirbana::daemon::Scope::System).await?;
             }
             let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
-            Box::pin(daemons::reconcile(&outcome.connection, document, named, id, &desired, bound, &work.host.engine)).await?;
+            Box::pin(machines::daemons::reconcile(&outcome.connection, document, named, id, &desired, bound, &work.host.engine)).await?;
             let services = destination
                 .instances
                 .iter()
@@ -320,7 +319,7 @@ async fn deploy(
         .routes
         .iter()
         .filter_map(|route| match &route.route.target {
-            zirbana::environment::Target::Process(process) => Some(process.clone()),
+            zirbana::route::Target::Process(process) => Some(process.clone()),
             _ => None,
         })
         .collect();
@@ -439,14 +438,15 @@ async fn deploy(
                     let result = async {
                         for process in &report.processes {
                             if let Some(previous) = &process.predecessor {
-                                crate::application::replacement::retain(&outcome.docker, project, previous).await?;
+                                outcome.docker.retain(project, previous).await?;
                             }
                         }
-                        crate::application::promoted(&outcome.docker, project, &report.processes, bound).await?;
+                        crate::application::promote(&outcome.docker, project, &report.processes, bound).await?;
                         let declared = targets.get(id.name()).into_iter().flat_map(|resident| resident.containers.iter().map(|container| &container.id)).collect();
                         container_scope(id.name()).completed(&outcome.docker, project, &declared).await?;
                         let active = release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply);
-                        let native = outcome.docker.info().await.map_err(zirbana_docker::DockerError::from)?.id.ok_or_else(|| zirbana_docker::DockerError::Unanswered { subject: id.to_string() })?;
+                        let native =
+                            outcome.docker.api().info().await.map_err(zirbana_docker::DockerError::from)?.id.ok_or_else(|| zirbana_docker::DockerError::Missing { subject: id.to_string() })?;
                         claim.complete(&active, NativeReceipt::Machine { identity: native, action: None }, Timestamp::now()).await?;
                         work.unsettled.remove(id.name());
                         Ok::<_, DeploymentError>(())
@@ -482,11 +482,11 @@ fn failed(target: &Name, error: DeploymentError, failures: &mut Vec<(Name, Deplo
 }
 
 async fn tasks(
-    work: &machine::Work<'_>,
+    work: &machines::Work<'_>,
     wave: &[Id<{ Kind::App }>],
     release: &Release<'_>,
-    targets: &BTreeMap<&Name, machine::Target>,
-    prepared: &BTreeMap<Name, machine::Outcome>,
+    targets: &BTreeMap<&Name, machines::Target>,
+    prepared: &BTreeMap<Name, machines::Outcome>,
     claim: &mut Claim<'_>,
     failures: &mut Vec<(Name, DeploymentError)>,
 ) -> Result<BTreeSet<Id<{ Kind::App }>>, DeploymentError> {
@@ -520,7 +520,7 @@ async fn tasks(
                     Once::Continuous => return Ok(()),
                 };
                 let prepare = async {
-                    let artifact = release.runnable.get(id).and_then(|images| images.get(&app.id)).ok_or_else(|| zirbana_build::ImageError::Unanswered { subject: app.id.to_string() })?;
+                    let artifact = release.runnable.get(id).and_then(|images| images.get(&app.id)).ok_or_else(|| zirbana_docker::DockerError::Missing { subject: app.id.to_string() })?;
                     let provided = outcome.values.get(&app.id).cloned().ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
                     let (variables, _) = crate::application::deployment_configuration(app, &crate::application::plain(app, Some(work.environment)), provided)?;
                     Ok((artifact, variables))
@@ -543,19 +543,16 @@ async fn tasks(
     Ok(blocked)
 }
 
-async fn recover_machine(project: &zirbana_docker::project::Project, machine: &Name, docker: zirbana_docker::endpoint::Docker) -> bool {
-    let docker = docker.with_request_timeout(core::time::Duration::from(zirbana::process::Ready::within()));
-    let (services, applications) = tokio::join!(zirbana_docker::replacement::recover_project(&docker, project), crate::application::replacement::recover(&docker, project, NonZero::<usize>::MIN),);
-    if let Err(errors) = &services {
-        errors.iter().for_each(|error| tracing::error!(%machine, %error, "service recovery failed"));
+async fn recover_machine(project: &zirbana_docker::Project, machine: &Name, docker: zirbana_docker::Docker) -> bool {
+    let docker = docker.with_request_timeout(core::time::Duration::from(zirbana::app::process::Ready::within()));
+    let recovered = docker.recover_replacements(project).await;
+    if let Err(errors) = &recovered {
+        errors.iter().for_each(|error| tracing::error!(%machine, %error, "container recovery failed"));
     }
-    if let Err(error) = &applications {
-        tracing::error!(%machine, %error, "application recovery failed");
-    }
-    services.is_ok() && applications.is_ok()
+    recovered.is_ok()
 }
 
-async fn recover(work: &mut machine::Work<'_>) {
+async fn recover(work: &mut machines::Work<'_>) {
     let (project, bound) = (work.project, work.bound);
     let recovering = stream::iter(core::mem::take(&mut work.unsettled))
         .map(async |(machine, docker)| {
@@ -567,6 +564,4 @@ async fn recover(work: &mut machine::Work<'_>) {
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-mod daemons;
-mod machine;
 pub(crate) mod server;

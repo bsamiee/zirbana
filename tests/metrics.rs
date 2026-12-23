@@ -27,12 +27,12 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tonic_types::Status;
 use uuid::Uuid;
-use zirbana_telemetry::errors::{ExportFailure, HistoryFailure, ScrapeFailure};
-use zirbana_telemetry::history::{History, Retention};
-use zirbana_telemetry::otlp::{Batch, Collector, Delivery, Destination, Protocol};
-use zirbana_telemetry::prometheus::scrape;
-use zirbana_telemetry::receiver::{Limits, serve};
-use zirbana_telemetry::report::{Filter, View};
+use zirbana_monitoring::MonitoringStore;
+use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations, Protocol};
+use zirbana_telemetry::metrics::prometheus::{ScrapeError, scrape};
+use zirbana_telemetry::receive::Limits;
+use zirbana_telemetry::storage::{Query, QueryKind, Retention, StoreError};
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, TelemetryStore};
 
 const DEADLINE: Duration = Duration::from_secs(8);
 const PROTOBUF: &str = "application/x-protobuf";
@@ -73,7 +73,7 @@ async fn exporter_preserves_the_request_and_distinguishes_collector_receipts() -
             })
             .collect::<Result<Vec<_>, _>>()
     });
-    let collector = Collector::new(Client::new(), Destination { endpoint, protocol: Some(Protocol::HttpProtobuf) }, HeaderMap::new(), DEADLINE);
+    let collector = OtlpExporter::new(Client::new(), &Destinations::from(Destination { endpoint, protocol: Some(Protocol::HttpProtobuf) }), HeaderMap::new(), DEADLINE);
     let accepted = collector.send(&batch).await;
     let untyped = collector.send(&batch).await;
     let warning = collector.send(&batch).await;
@@ -86,21 +86,21 @@ async fn exporter_preserves_the_request_and_distinguishes_collector_receipts() -
         (accepted?, warning?, rejected?),
         (Delivery::Accepted { warning: None }, Delivery::Accepted { warning: Some("retention shortened".to_owned()) }, Delivery::Rejected { records: 1, reason: "series limit".to_owned() },),
     );
-    assert_matches!(untyped, Err(ExportFailure::ContentType { actual: None, expected: PROTOBUF }));
-    assert_matches!(impossible, Err(ExportFailure::Count { reported: 3, sent: 2 }));
-    assert_matches!(unavailable, Err(ExportFailure::Status { status: StatusCode::SERVICE_UNAVAILABLE, retry_after: Some(value), message: None }) if value == Duration::from_secs(60));
+    assert_matches!(untyped, Err(DeliveryError::ContentType { actual: None, expected: PROTOBUF }));
+    assert_matches!(impossible, Err(DeliveryError::Count { reported: 3, sent: 2 }));
+    assert_matches!(unavailable, Err(DeliveryError::Status { status: StatusCode::SERVICE_UNAVAILABLE, retry_after: Some(value), message: None }) if value == Duration::from_secs(60));
     Ok(())
 }
 
 #[tokio::test]
 async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evictions() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let history = History::open(&directory.path().join("events.sqlite"), Retention { batches: NonZero::<u32>::MIN, ..retention() }).await?;
+    let history = TelemetryStore::open(&directory.path().join("events.sqlite"), Retention { batches: NonZero::<u32>::MIN, ..retention() }).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let base = format!("http://{}", listener.local_addr()?);
     let (shutdown, closed) = oneshot::channel::<()>();
     let limits = Limits { body_bytes: 4096.try_into()?, requests: NonZero::<u16>::MIN, body_timeout: DEADLINE };
-    let receiver = serve(listener, history.clone(), limits, async move { closed.await.unwrap_or_default() });
+    let receiver = OtlpReceiver::new(history.clone(), limits).serve(listener, async move { closed.await.unwrap_or_default() });
     let observe = async {
         let _shutdown = shutdown;
         let client = Client::builder().timeout(DEADLINE).build()?;
@@ -187,7 +187,7 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
                     && point.bucket_counts.iter().sum::<u64>() == 3
                     && point.sum.is_some_and(|sum| sum.is_finite() && sum >= 0.0)));
 
-        let report = Filter { since: Some(Timestamp::UNIX_EPOCH), ..Filter::default() }.read(&history, View::Metrics.signals(), Timestamp::now()).await?;
+        let report = history.batches(&Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, QueryKind::Metrics.signals(), Timestamp::now()).await?;
         assert_matches!(report.records.as_slice(), [record] if matches!(&record.batch, Batch::Metrics(stored) if *stored == latest));
         Ok::<_, Box<dyn Error>>(())
     };
@@ -203,32 +203,46 @@ async fn read_only_history_observes_commits_and_leaves_an_absent_database_absent
     let directory = TempDir::new()?;
     let path = directory.path().join("events.sqlite");
     let at = Timestamp::from_second(24)?;
-    let query = Filter { since: Some(Timestamp::from_second(19)?), until: Some(at), ..Filter::default() };
-    let absent = History::open_read_only(&path).await?;
-    let empty_page = query.read(&absent, View::Metrics.signals(), at).await?;
-    let alert = "cart/availability";
-    assert_matches!((empty_page.before, empty_page.records.as_slice(), absent.pending_alert(alert).await?), (None, [], None));
+    let query = Query { since: Some(Timestamp::from_second(19)?), until: Some(at), ..Query::default() };
+    let absent = TelemetryStore::open_read_only(&path).await?;
+    let empty_page = absent.batches(&query, QueryKind::Metrics.signals(), at).await?;
+    assert_matches!((empty_page.before, empty_page.records.as_slice()), (None, []));
     assert_matches!(fs_err::read_dir(directory.path())?.next(), None, "reading an absent history created files");
 
-    let writer = History::open(&path, retention()).await?;
-    let reader = History::open_read_only(&path).await?;
+    let writer = TelemetryStore::open(&path, retention()).await?;
+    let reader = TelemetryStore::open_read_only(&path).await?;
     let request = gauge("cart", [(20_000_000_000, 13)]);
     let retained = writer.record(&Batch::Metrics(request.clone()), at, None).await?;
-    let payload = r#"{"status":"firing"}"#;
-    writer.advance_alert(alert, at, true, payload).await?;
-    let notification = reader.pending_alert(alert).await?.ok_or_else(|| io::Error::other("committed alert delivery missing from reader"))?;
-    assert_eq!(notification.payload, payload);
 
     let changed = gauge("cart", [(20_000_000_000, 21)]);
-    assert_matches!(reader.record(&Batch::Metrics(changed), at, None).await, Err(HistoryFailure::ReadOnly));
-    assert_matches!(reader.advance_alert(alert, Timestamp::from_second(25)?, false, r#"{"status":"resolved"}"#).await, Err(HistoryFailure::ReadOnly));
-    assert_matches!(reader.acknowledge_alert(notification.sequence).await, Err(HistoryFailure::ReadOnly));
+    assert_matches!(reader.record(&Batch::Metrics(changed), at, None).await, Err(StoreError::ReadOnly));
 
-    let committed_page = query.read(&reader, View::Metrics.signals(), at).await?;
+    let committed_page = reader.batches(&query, QueryKind::Metrics.signals(), at).await?;
     assert_matches!(committed_page.records.as_slice(), [record] if Some(record.sequence) == retained.sequence && record.received == at && matches!(&record.batch, Batch::Metrics(batch) if *batch == request));
-    assert_matches!(reader.pending_alert(alert).await?, Some(pending) if pending.sequence == notification.sequence && pending.delivery == notification.delivery && pending.payload == payload);
-    writer.acknowledge_alert(notification.sequence).await?;
-    assert_matches!(reader.pending_alert(alert).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_alert_change_queues_one_notification_until_it_is_acknowledged() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let path = directory.path().join("checks.sqlite");
+    let at = Timestamp::from_second(24)?;
+    let alert = "cart/availability";
+    assert_matches!(MonitoringStore::open_read_only(&path).await?.pending_notification(alert).await?, None);
+    assert_matches!(fs_err::read_dir(directory.path())?.next(), None, "reading an absent store created files");
+
+    let writer = MonitoringStore::open(&path).await?;
+    let reader = MonitoringStore::open_read_only(&path).await?;
+    let payload = r#"{"status":"firing"}"#;
+    writer.record_alert(alert, at, true, payload).await?;
+    writer.record_alert(alert, Timestamp::from_second(25)?, true, r#"{"status":"still firing"}"#).await?;
+    let notification = reader.pending_notification(alert).await?.ok_or_else(|| io::Error::other("committed notification missing from reader"))?;
+    assert_eq!(notification.payload, payload);
+    assert_matches!(reader.record_alert(alert, Timestamp::from_second(26)?, false, r#"{"status":"resolved"}"#).await, Err(zirbana_monitoring::storage::StoreError::ReadOnly));
+    assert_matches!(reader.acknowledge_notification(notification.sequence).await, Err(zirbana_monitoring::storage::StoreError::ReadOnly));
+    assert_matches!(reader.pending_notification(alert).await?, Some(pending) if pending.sequence == notification.sequence && pending.delivery == notification.delivery && pending.payload == payload);
+    writer.acknowledge_notification(notification.sequence).await?;
+    assert_matches!(reader.pending_notification(alert).await?, None);
     Ok(())
 }
 
@@ -242,7 +256,7 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     let mut newer = gauge("ship", [(20_000_000_000, 34)]);
     newer.resource_metrics.first_mut().and_then(|metric| metric.resource.as_mut()).ok_or_else(|| io::Error::other("missing resource on fixture"))?.attributes.push(attribute("host.name", "cart"));
     let keep = Retention { bytes: u64::try_from(changed.encoded_len() + newer.encoded_len())?.try_into()?, ..retention() };
-    let history = History::open(&path, keep).await?;
+    let history = TelemetryStore::open(&path, keep).await?;
     let identity = Some(Uuid::from_u128(31));
     let at = Timestamp::from_second;
     let original = history.record(&Batch::Metrics(first.clone()), at(30)?, identity).await?;
@@ -258,33 +272,33 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     assert_eq!(shipped.evicted, 1);
     drop(history);
 
-    let reopened = History::open(&path, keep).await?;
+    let reopened = TelemetryStore::open(&path, keep).await?;
     let time = at(20)?;
-    let filter = Filter { since: Some(time), until: Some(time), limit: Some(NonZero::<u32>::MIN), ..Filter::default() };
-    let first_page = filter.read(&reopened, View::Metrics.signals(), arrival).await?;
+    let filter = Query { since: Some(time), until: Some(time), limit: Some(NonZero::<u32>::MIN), ..Query::default() };
+    let first_page = reopened.batches(&filter, QueryKind::Metrics.signals(), arrival).await?;
     assert_eq!((first_page.since, first_page.until, first_page.before), (time, time, shipped.sequence));
     assert_matches!(first_page.records.as_slice(), [record] if record.received == arrival && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == newer));
-    let filter = Filter { before: first_page.before, ..filter };
-    let earlier = filter.read(&reopened, View::Metrics.signals(), arrival).await?;
-    assert_matches!(filter.services(&reopened, arrival).await, Err(HistoryFailure::Cursor(sequence)) if Some(sequence) == shipped.sequence);
+    let filter = Query { before: first_page.before, ..filter };
+    let earlier = reopened.batches(&filter, QueryKind::Metrics.signals(), arrival).await?;
+    assert_matches!(reopened.latencies(&filter, arrival).await, Err(StoreError::Cursor(sequence)) if Some(sequence) == shipped.sequence);
     let remaining = gauge("cart", [(20_000_000_000, 13)]);
     assert_eq!(earlier.before, None);
     assert_matches!(earlier.records.as_slice(), [record] if Some(record.sequence) == current.sequence && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == remaining));
 
-    let selected = Filter { before: None, service: Some("cart".to_owned()), ..filter.clone() };
-    let cart_page = selected.read(&reopened, View::Metrics.signals(), arrival).await?;
+    let selected = Query { before: None, service: Some("cart".to_owned()), ..filter.clone() };
+    let cart_page = reopened.batches(&selected, QueryKind::Metrics.signals(), arrival).await?;
     assert_matches!(cart_page.records.as_slice(), [record] if Some(record.sequence) == current.sequence);
 
     let later = at(95)?;
     let oversized = gauge("cart", [(20_000_000_000, 55); 16]);
     let bytes = oversized.encoded_len();
-    assert_matches!(reopened.record(&Batch::Metrics(oversized), later, identity).await, Err(HistoryFailure::TooLarge { bytes: found, limit }) if found == bytes && limit == keep.bytes.get());
-    let survivors = Filter { limit: None, before: None, ..filter }.read(&reopened, View::Metrics.signals(), arrival).await?;
+    assert_matches!(reopened.record(&Batch::Metrics(oversized), later, identity).await, Err(StoreError::TooLarge { bytes: found, limit }) if found == bytes && limit == keep.bytes.get());
+    let survivors = reopened.batches(&Query { limit: None, before: None, ..filter }, QueryKind::Metrics.signals(), arrival).await?;
     assert_matches!(survivors.records.as_slice(), [ship, cart] if [Some(ship.sequence), Some(cart.sequence)] == [shipped.sequence, current.sequence]);
     let refreshed = reopened.record(&Batch::Metrics(changed), later, None).await?;
     assert_eq!(refreshed.evicted, 2);
     assert!(refreshed.sequence > shipped.sequence);
-    let refreshed_page = selected.read(&reopened, View::Metrics.signals(), later).await?;
+    let refreshed_page = reopened.batches(&selected, QueryKind::Metrics.signals(), later).await?;
     assert_matches!(refreshed_page.records.as_slice(), [record] if Some(record.sequence) == refreshed.sequence && record.received == later);
     Ok(())
 }
@@ -292,7 +306,7 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
 #[tokio::test]
 async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measurement_window() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let history = History::open(&directory.path().join("events.sqlite"), retention()).await?;
+    let history = TelemetryStore::open(&directory.path().join("events.sqlite"), retention()).await?;
     let trace_id = [0x13; 16];
     let resource = Some(Resource { attributes: vec![attribute("service.name", "cart")], ..Resource::default() });
     let log = |trace: [u8; 16], time_unix_nano, observed_time_unix_nano, event: &str| LogRecord {
@@ -318,10 +332,10 @@ async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measureme
     let recorded_trace = history.record(&Batch::Traces(span_batch), at(24)?, None).await?;
     let selected_trace = spans(vec![span]);
 
-    let query = Filter { since: Some(at(20)?), until: Some(at(22)?), service: Some("cart".to_owned()), trace: Some(hex::encode(trace_id)), ..Filter::default() };
-    let as_of_logs = query.read(&history, View::All.signals(), at(23)?).await?;
+    let query = Query { since: Some(at(20)?), until: Some(at(22)?), service: Some("cart".to_owned()), trace: Some(hex::encode(trace_id)), ..Query::default() };
+    let as_of_logs = history.batches(&query, QueryKind::All.signals(), at(23)?).await?;
     assert_matches!(as_of_logs.records.as_slice(), [record] if Some(record.sequence) == recorded_logs.sequence && matches!(&record.batch, Batch::Logs(matched_logs) if *matched_logs == selected_logs));
-    let later = query.read(&history, View::All.signals(), at(24)?).await?;
+    let later = history.batches(&query, QueryKind::All.signals(), at(24)?).await?;
     assert_matches!(later.records.as_slice(), [trace_record, log_record]
         if (Some(trace_record.sequence), Some(log_record.sequence)) == (recorded_trace.sequence, recorded_logs.sequence)
         && matches!((&trace_record.batch, &log_record.batch), (Batch::Traces(matched_trace), Batch::Logs(matched_logs)) if (matched_trace, matched_logs) == (&selected_trace, &selected_logs)));
@@ -369,7 +383,7 @@ checkout_duration_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scop
         })
         .collect::<Vec<_>>();
     assert_eq!(offers, vec![(Method::Get, "/custom/metrics?view=cart".to_owned(), true, true); 2]);
-    assert_matches!(refused, Err(ScrapeFailure::Size(limit)) if limit == bytes - 1);
+    assert_matches!(refused, Err(ScrapeError::Size(limit)) if limit == bytes - 1);
 
     let Batch::Metrics(request) = accepted? else { return Err(io::Error::other("scrape produced a non-metric signal").into()) };
     let [group] = request.resource_metrics.as_slice() else { return Err(io::Error::other("expected one scraped resource").into()) };

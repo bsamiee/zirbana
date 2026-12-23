@@ -1,0 +1,90 @@
+use core::error::Error;
+use core::time::Duration;
+use std::collections::BTreeMap;
+
+use rstest::rstest;
+use zirbana::errors::Refusal;
+use zirbana::names::Name;
+use zirbana::reference::{Id, Owner};
+use zirbana_deployment::services::queues::{QueueChange, QueueState, changes, queue_definitions};
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation};
+use zirbana_jobs::{PositiveDuration, QueueKind};
+use zirbana_placement::services::{Home, Work};
+use zirbana_postgres::roles::RoleNames;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DATABASE: &str = "api_db";
+const RELAY: &str = "api_db_mover";
+const SENDER: &str = "media_transcodejobs";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn names() -> RoleNames { RoleNames { writer: DATABASE.to_owned(), reader: "api_db_read".to_owned(), owner: "api_db_owner".to_owned(), additional: vec![RELAY.to_owned()] } }
+
+fn local(hours: u64, senders: &[&str]) -> Result<QueueLocation, Box<dyn Error>> {
+    let retention = PositiveDuration::new(Duration::from_hours(hours)).ok_or("a positive retention")?;
+    Ok(QueueLocation::Local { retention, senders: senders.iter().map(|&sender| sender.to_owned()).collect() })
+}
+
+fn queue(name: &str, kind: QueueKind, location: QueueLocation) -> QueueDefinition { QueueDefinition { name: name.to_owned(), kind, location } }
+
+fn wanted() -> Result<[QueueDefinition; 3], Box<dyn Error>> {
+    Ok([
+        queue("transcoded", QueueKind::Queue, local(24, &[SENDER])?),
+        queue("uploads", QueueKind::Queue, QueueLocation::Remote { app: "media".to_owned() }),
+        queue("api_events", QueueKind::Stream, QueueLocation::Remote { app: "api".to_owned() }),
+    ])
+}
+
+fn define(queue: &QueueDefinition) -> QueueChange { QueueChange::Define { database: DATABASE.to_owned(), queue: queue.clone() } }
+
+fn grant_worker() -> QueueChange { QueueChange::GrantWorker { database: DATABASE.to_owned(), role: DATABASE.to_owned() } }
+
+fn grant_producer() -> QueueChange { QueueChange::GrantProducer { database: DATABASE.to_owned(), role: SENDER.to_owned() } }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[test]
+fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use() -> Result<(), Box<dyn Error>> {
+    let declared = || -> Result<_, Refusal> {
+        let [transcoded, uploads] = ["transcoded", "uploads"].map(Name::try_new);
+        let senders = BTreeMap::from([(Owner::App { app: Id::parse_name("media")?, key: "transcodeJobs".parse()? }, 2)]);
+        let queues = [
+            Work { name: Owner::Backend { name: transcoded? }, home: Home::Here { retention: "1d".parse()?, senders } },
+            Work { name: Owner::Backend { name: uploads? }, home: Home::There(Id::parse_name("media")?) },
+        ];
+        let streams = [Work { name: Owner::App { app: Id::parse_name("api")?, key: "events".parse()? }, home: Home::There(Id::parse_name("api")?) }];
+        Ok(queue_definitions(&queues.into(), &streams.into()))
+    };
+    let (definitions, producers) = declared()?;
+    let expected = wanted()?;
+    assert_eq!((definitions.as_slice(), producers), (expected.as_slice(), [(SENDER.to_owned(), 2)].into()), "the sender's process demand travels with its database role");
+    let installed = QueueChange::ReconcileSchema { database: DATABASE.to_owned(), relay: RELAY.to_owned() };
+    let all = core::iter::once(installed).chain(expected.iter().map(define)).chain([grant_worker(), grant_producer()]).collect::<Vec<_>>();
+    assert_eq!(changes(&names(), &definitions, None), all);
+    Ok(())
+}
+
+#[rstest]
+#[case::intact(|_| Ok(()), |_| vec![])]
+#[case::queue_removed(|state| { state.queues.retain(|queue| queue.name != "uploads"); Ok(()) }, |wanted| vec![define(&wanted[1])])]
+#[case::retention_changed(|state| { state.queues[0].location = local(48, &[SENDER])?; Ok(()) }, |wanted| vec![define(&wanted[0])])]
+#[case::sender_omitted(|state| { state.queues[0].location = local(24, &[])?; Ok(()) }, |wanted| vec![define(&wanted[0])])]
+#[case::receiver_changed(|state| { state.queues[1].location = QueueLocation::Remote { app: "old".to_owned() }; Ok(()) }, |wanted| vec![define(&wanted[1])])]
+#[case::worker_use_revoked(|state| { state.workers.clear(); Ok(()) }, |_| vec![grant_worker()])]
+#[case::sender_grant_revoked(|state| { state.producers.clear(); state.grantees.clear(); Ok(()) }, |_| vec![grant_producer()])]
+#[case::a_former_sender_keeps_a_grant_while_the_current_one_loses_its_own(
+    |state| { state.producers = vec!["media_former".to_owned()]; state.grantees = vec!["media_former".to_owned()]; Ok(()) },
+    |_| vec![QueueChange::RevokeProducer { database: DATABASE.to_owned(), role: "media_former".to_owned() }, grant_producer()]
+)]
+fn queue_drift_is_repaired_at_the_affected_queue_or_grant(
+    #[case] edit: fn(&mut QueueState) -> Result<(), Box<dyn Error>>,
+    #[case] expected: fn(&[QueueDefinition]) -> Vec<QueueChange>,
+) -> Result<(), Box<dyn Error>> {
+    let wanted = wanted()?;
+    let mut state = QueueState { queues: wanted.to_vec(), workers: vec![DATABASE.to_owned()], producers: vec![SENDER.to_owned()], grantees: vec![DATABASE.to_owned(), SENDER.to_owned()] };
+    edit(&mut state)?;
+    assert_eq!(changes(&names(), &wanted, Some(&state)), expected(&wanted));
+    Ok(())
+}

@@ -4,21 +4,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
-use zirbana::application::source::Source;
-use zirbana::application::{App, Once, sharing_refusals};
-use zirbana::catalog::postgres::installation::Installation;
-use zirbana::catalog::postgres::{Extension, InstallationError, MAX_IDENTIFIER_LENGTH, Setting, Structure};
-use zirbana::catalog::{Member, MemberOverride, interface};
-use zirbana::category::{Category, Served};
-use zirbana::definition::Document;
-use zirbana::environment::{Environment, Move, On, Place, Serve};
+use zirbana::app::process::Once;
+use zirbana::app::source::Source;
+use zirbana::app::{App, check_sharing};
+use zirbana::environment::Environment;
 use zirbana::errors::{By, Field, Refusal, Subject, grouped, repeated};
-use zirbana::identity::{Id, Kind, Owner, Thing};
-use zirbana::measure::{Days, Duration};
 use zirbana::names::Name;
-use zirbana::provider::Form;
-use zirbana::service::{Identity, Objects, Queue, Receive, Request};
+use zirbana::project::Document;
+use zirbana::quantities::{Days, Duration};
+use zirbana::reference::{Id, Kind, Owner};
+use zirbana::resource::Request;
+use zirbana::resource::bucket::Bucket;
+use zirbana::resource::identity::Identity;
+use zirbana::resource::postgres::{Extension, Setting, Structure};
+use zirbana::resource::queue::{Queue, Receive};
+use zirbana::service::self_hosted::SelfHosted;
+use zirbana::service::{Form, Move, On, Place, Serve, Served, ServiceKind, Thing};
 
+use crate::catalog::postgres::installation::Installation;
+use crate::catalog::postgres::{InstallationError, MAX_IDENTIFIER_LENGTH};
+use crate::catalog::{Member, engines, interface};
 use crate::placement::{Candidates, landed_on, serving};
 
 // --- [INSTANCES] --------------------------------------------------------------------------
@@ -26,7 +31,7 @@ use crate::placement::{Candidates, landed_on, serving};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance<P = Member> {
     pub identity: InstanceIdentity,
-    pub category: Category,
+    pub category: ServiceKind,
     pub shares: Vec<Share>,
     pub placed: P,
 }
@@ -38,7 +43,7 @@ pub enum InstanceIdentity {
 }
 
 impl<P> Instance<P> {
-    pub(crate) fn new(id: Option<Id<{ Kind::Instance }>>, category: Category, shares: Vec<Share>, placed: P) -> Result<Self, Refusal> {
+    pub(crate) fn new(id: Option<Id<{ Kind::Instance }>>, category: ServiceKind, shares: Vec<Share>, placed: P) -> Result<Self, Refusal> {
         let identity = match id {
             Some(id) => InstanceIdentity::Declared(id),
             None => InstanceIdentity::Derived(derived(category, shares.first().map(|share| &share.owner))?),
@@ -125,16 +130,16 @@ impl<P: InstanceForm> Instance<P> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn pooler(category: Category, name: &str) -> Option<String> { (category == Category::RelationalDatabase).then(|| format!("{name}-{}", zirbana::catalog::postgres::POOLER)) }
+fn pooler(category: ServiceKind, name: &str) -> Option<String> { (category == ServiceKind::RelationalDatabase).then(|| format!("{name}-{}", crate::catalog::postgres::POOLER)) }
 
-fn derived(category: Category, owner: Option<&Owner>) -> Result<Name, Refusal> {
-    let service = zirbana::catalog::instance(category);
+fn derived(category: ServiceKind, owner: Option<&Owner>) -> Result<Name, Refusal> {
+    let service = crate::catalog::instance(category);
     let Some(owner) = owner else { return Ok(service) };
     let claim = match owner {
         Owner::App { app, key } => format!("app-{}-{}", app.name(), key.as_ref().to_ascii_lowercase()),
         Owner::Backend { name } => format!("shared-{name}"),
     };
-    Name::derived(&service, &claim, (category == Category::RelationalDatabase).then_some(zirbana::catalog::postgres::POOLER))
+    Name::derived(&service, &claim, (category == ServiceKind::RelationalDatabase).then_some(crate::catalog::postgres::POOLER))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -155,7 +160,7 @@ pub(crate) fn collisions<P: InstanceForm>(instances: &[Instance<P>], within: &Su
     let (claims, invalid): (Vec<_>, Vec<_>) = claims.partition_result();
     let duplicates = repeated(claims).into_iter().map(|(name, by)| Refusal::Duplicate { subject: Subject::Thing { kind: Kind::Instance, name }, by });
     let spellings = instances.iter().flat_map(|instance| {
-        let namespace = match instance.placed.vendor().filter(|_| instance.category == Category::ObjectStorage) {
+        let namespace = match instance.placed.vendor().filter(|_| instance.category == ServiceKind::ObjectStorage) {
             Some(Form::AwsObjectStorage(_)) => ShareNamespace::AwsObjectStorage,
             Some(Form::DigitaloceanSpaces(spaces)) => ShareNamespace::DigitaloceanSpaces(spaces.region.as_str()),
             Some(vendor) => ShareNamespace::Vendor(vendor),
@@ -179,10 +184,10 @@ pub fn form<'scope>(document: &'scope Document, environment: &'scope Environment
 }
 
 pub(crate) fn front<P>(machine: Option<&Name>, placed: impl FnOnce(Member) -> P) -> Result<Option<Instance<P>>, Refusal> {
-    interface(Category::ReverseProxy)
+    interface(ServiceKind::ReverseProxy)
         .instance
         .map(|(category, member)| {
-            let base = zirbana::catalog::instance(category);
+            let base = crate::catalog::instance(category);
             let name = machine.map_or_else(|| Ok(base.clone()), |machine| Name::derived(&base, machine.as_ref(), None))?;
             Ok(Instance { identity: InstanceIdentity::Derived(name), category, shares: Vec::new(), placed: placed(member) })
         })
@@ -190,17 +195,17 @@ pub(crate) fn front<P>(machine: Option<&Name>, placed: impl FnOnce(Member) -> P)
 }
 
 pub(crate) fn landed<'environment>(
-    shares: BTreeSet<(Category, Share)>,
-    members: &[MemberOverride],
-    written: &'environment [zirbana::environment::Instance],
+    shares: BTreeSet<(ServiceKind, Share)>,
+    members: &[SelfHosted],
+    written: &'environment [zirbana::service::Instance],
     within: &Subject,
-) -> (impl Iterator<Item = ((Category, Member), Category, Option<&'environment zirbana::environment::Instance>, Vec<Share>)>, Vec<Refusal>) {
-    let keyed = move |category: Category| serving(members, interface(category).instance?.0);
-    let written = written.iter().map(|instance| (Category::from(instance.part), instance)).collect::<Vec<_>>();
+) -> (impl Iterator<Item = ((ServiceKind, Member), ServiceKind, Option<&'environment zirbana::service::Instance>, Vec<Share>)>, Vec<Refusal>) {
+    let keyed = move |category: ServiceKind| serving(members, interface(category).instance?.0);
+    let written = written.iter().map(|instance| (ServiceKind::from(instance.part), instance)).collect::<Vec<_>>();
     let unserving = grouped::<_, _, Vec<_>>(written.iter().filter(|(_, instance)| instance.serves.is_none()).map(|&(origin, instance)| (origin, [instance])));
     let second = unserving.values().flat_map(|held| held.iter().skip(1)).map(|instance| (Subject::from(&instance.id), By::Second));
     let queue = |origin, share: &Share| {
-        (origin == Category::Queue)
+        (origin == ServiceKind::Queue)
             .then(|| {
                 share.kind.homed().find_map(|(queue, _)| match queue {
                     Owner::Backend { name } => Some(name.clone()),
@@ -219,7 +224,7 @@ pub(crate) fn landed<'environment>(
     let queues_by_name = grouped::<_, _, Vec<_>>(queues_by_name);
     let embedded = queues_by_name
         .iter()
-        .filter(|((origin, name), _)| *origin != Category::RelationalDatabase || !queues.contains(*name))
+        .filter(|((origin, name), _)| *origin != ServiceKind::RelationalDatabase || !queues.contains(*name))
         .flat_map(|(_, instances)| instances.iter().map(|instance| (Subject::from(&instance.id), By::Homed)))
         .sorted_by(|(left, _), (right, _)| left.cmp(right))
         .dedup_by(|(left, _), (right, _)| left == right);
@@ -230,8 +235,8 @@ pub(crate) fn landed<'environment>(
             Owner::App { app, .. } => applications.get(&(category, app)),
             Owner::Backend { .. } => None,
         };
-        let named = home.as_ref().and_then(|name| queues_by_name.get(&(Category::RelationalDatabase, name)));
-        let default = matches!(origin, Category::Stream | Category::Queue).then(|| application(Category::RelationalDatabase)).flatten();
+        let named = home.as_ref().and_then(|name| queues_by_name.get(&(ServiceKind::RelationalDatabase, name)));
+        let default = matches!(origin, ServiceKind::Stream | ServiceKind::Queue).then(|| application(ServiceKind::RelationalDatabase)).flatten();
         iter::chain(application(origin).or(default).into_iter().flatten(), named.into_iter().flatten()).copied().unique_by(|instance| instance.id.name().clone()).collect::<Vec<_>>()
     };
     let (selected, faults): (Vec<_>, Vec<_>) = shares
@@ -262,8 +267,8 @@ pub(crate) fn landed<'environment>(
     (placed, refusals)
 }
 
-pub(crate) fn instances(document: &Document, environment: &Environment, shares: BTreeSet<(Category, Share)>) -> (Vec<Instance<Placed<Candidates>>>, Vec<Refusal>) {
-    let stated_form = |category: Category| form(document, environment, Served::Category(category));
+pub(crate) fn instances(document: &Document, environment: &Environment, shares: BTreeSet<(ServiceKind, Share)>) -> (Vec<Instance<Placed<Candidates>>>, Vec<Refusal>) {
+    let stated_form = |category: ServiceKind| form(document, environment, Served::Kind(category));
     let within = Subject::from(&environment.id);
     let (found, served) = landed(shares, &environment.members, &environment.instances, &within);
     let by_instance = grouped::<_, _, Vec<_>>(environment.place.iter().filter_map(|row| match &row.thing {
@@ -271,7 +276,7 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         _ => None,
     }));
     let by_category = grouped::<_, _, Vec<_>>(environment.place.iter().filter_map(|row| match &row.thing {
-        Thing::Part(part) => Some((Category::from(*part), [row])),
+        Thing::Part(part) => Some((ServiceKind::from(*part), [row])),
         _ => None,
     }));
     let placed = found.map(|((category, member), origin, stated, held)| {
@@ -282,7 +287,7 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         let default_part = stated.is_none_or(|instance| instance.serves.is_none());
         let exact = by_category.get(&origin);
         let placed_part = match (origin, exact) {
-            (Category::Stream | Category::Queue, None) => by_category.get(&category),
+            (ServiceKind::Stream | ServiceKind::Queue, None) => by_category.get(&category),
             (_, exact) => exact,
         };
         let specific = stated.and_then(|instance| by_instance.get(&instance.id));
@@ -298,8 +303,8 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
             Some(Place { on: None, .. }) | None => stated_form(category),
         };
         let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));
-        let uncataloged = major.filter(|&holding| hosted.is_none() && holding != zirbana::catalog::major(member)).map(|_| refuse(Field::Major, By::Catalog));
-        let unformed = (hosted.is_none() && zirbana::catalog::form(category, member).is_none()).then(|| refuse(Field::Forms, By::Unformed(member.into())));
+        let uncataloged = major.filter(|&holding| hosted.is_none() && holding != crate::catalog::major(member)).map(|_| refuse(Field::Major, By::Catalog));
+        let unformed = (hosted.is_none() && crate::catalog::requirements(category, member).is_none()).then(|| refuse(Field::Forms, By::Unformed(member.into())));
         let landing = match hosted {
             Some(vendor) => Ok(Hosting::Vendor(vendor.clone())),
             None => landed_on(environment, placing, refuse).map(|on| Hosting::Machine { member, on }),
@@ -316,11 +321,8 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
     let (machine_members, instances): (Vec<_>, Vec<_>) = placed.unzip();
     let (instances, placing): (Vec<_>, Vec<_>) = instances.into_iter().partition_result();
     let selected = machine_members.into_iter().flatten().collect::<BTreeSet<_>>();
-    let dropped = environment.members.iter().unique_by(|value| core::mem::discriminant(*value)).filter(|value| !value.targets().iter().any(|target| selected.contains(target))).filter_map(|value| {
-        let hosted = value
-            .targets()
-            .iter()
-            .find_map(|&(category, _)| instances.iter().filter(|instance| instance.category == category).find_map(|instance| instance.placed.vendor()).or_else(|| stated_form(category)));
+    let dropped = environment.members.iter().unique_by(|value| core::mem::discriminant(*value)).filter(|value| !engines(**value).any(|target| selected.contains(&target))).filter_map(|value| {
+        let hosted = engines(*value).find_map(|(category, _)| instances.iter().filter(|instance| instance.category == category).find_map(|instance| instance.placed.vendor()).or_else(|| stated_form(category)));
         hosted.map(|vendor| Refusal::Unhonored { subject: within.clone().into(), field: Field::Members, by: By::Form(Box::new(vendor.clone())), within: Subject::Backend.into() })
     });
     let refused = served.into_iter().chain(placing.into_iter().flatten()).chain(dropped).collect();
@@ -395,13 +397,13 @@ pub enum Home {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn spelled(owner: &Owner, category: Category) -> String {
+pub fn spelled(owner: &Owner, category: ServiceKind) -> String {
     let spelling = match owner {
         Owner::App { app, key } => format!("{}{}{}", app.name(), interface(category).dot, key.as_ref().to_ascii_lowercase()),
         Owner::Backend { name } => name.to_string(),
     };
     match (category, spelling.strip_prefix("pg_")) {
-        (Category::RelationalDatabase | Category::Stream, Some(name)) => format!("_pg{name}"),
+        (ServiceKind::RelationalDatabase | ServiceKind::Stream, Some(name)) => format!("_pg{name}"),
         _ => spelling,
     }
 }
@@ -414,9 +416,9 @@ pub(crate) fn connection_copies<'run>(runs: impl IntoIterator<Item = (&'run Once
     continuous.saturating_add(usize::from(tasks))
 }
 
-pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, weight: impl Fn(&App) -> usize) -> (BTreeSet<(Category, Share)>, Vec<Refusal>) {
+pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, weight: impl Fn(&App) -> usize) -> (BTreeSet<(ServiceKind, Share)>, Vec<Refusal>) {
     let apps = apps.into_iter().collect::<Vec<_>>();
-    let conflicts = sharing_refusals(apps.iter().copied(), within);
+    let conflicts = check_sharing(apps.iter().copied(), within);
     let needs = apps.iter().flat_map(|&app| {
         let replicas = match &app.source {
             Source::Files(_) => 0,
@@ -443,22 +445,22 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
             Request::Receive(Receive { queue, .. }) => app.queue_database(key, within).map(|selected| home(Owner::Backend { name: queue.name.clone() }, selected.map(database), queue.retention)),
             Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Identity(_) | Request::Process(_) => return None,
         };
-        Some(location.map(|(name, source, retention)| (name, owner, source, retention, Category::from(request), replicas, &app.id)))
+        Some(location.map(|(name, source, retention)| (name, owner, source, retention, ServiceKind::from(request), replicas, &app.id)))
     });
     let (work, refused): (Vec<_>, Vec<_>) = work.partition_result();
     let work = grouped::<_, _, Vec<_>>(work.into_iter().map(|row| (row.0.clone(), [row])));
-    let mut databases = BTreeMap::<_, (ShareKind, usize, Category)>::new();
+    let mut databases = BTreeMap::<_, (ShareKind, usize, ServiceKind)>::new();
     let mut direct = BTreeMap::new();
     for (app, key, request, replicas) in needs {
         let owner = Owner::App { app: app.id.clone(), key: key.clone() };
-        let category = Category::from(request);
+        let category = ServiceKind::from(request);
         let (owner, kind) = match request {
             Request::Postgres(postgres) => {
                 databases
                     .insert(owner, (ShareKind::Database { extensions: postgres.extensions.clone(), settings: postgres.settings.clone(), structure: app.structure(postgres), .. }, replicas, category));
                 continue;
             }
-            Request::Bucket(Objects { name, public, expire, lock }) =>
+            Request::Bucket(Bucket { name, public, expire, lock }) =>
                 (name.as_ref().map_or(owner, |name| Owner::Backend { name: name.clone() }), ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock })),
             Request::Cache | Request::Kv => (owner, ShareKind::Prefix),
             Request::Identity(identity) => (owner, ShareKind::Identity(identity.clone())),
@@ -470,7 +472,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     for (name, requests) in work {
         let Some((_, owner, database, Some(retention), category, replicas, receiver)) = requests.iter().find(|(_, _, _, retention, ..)| retention.is_some()) else { continue };
         let target = match category {
-            Category::Stream => owner,
+            ServiceKind::Stream => owner,
             _ => database.as_ref().unwrap_or(owner),
         };
         let senders = requests.iter().filter(|(_, _, from, duration, _, _, _)| from.is_none() && duration.is_none()).map(|(_, sender, _, _, _, copies, _)| (sender.clone(), *copies)).collect();
@@ -478,7 +480,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         add_work(&mut attached.0, *category, Work { name: name.clone(), home: Home::Here { retention: *retention, senders } });
         let sources = requests
             .iter()
-            .filter_map(|(_, _, source, retained, _, _, _)| (retained.is_none() || *category == Category::Stream).then_some(source.as_ref()).flatten().filter(|&source| source != target));
+            .filter_map(|(_, _, source, retained, _, _, _)| (retained.is_none() || *category == ServiceKind::Stream).then_some(source.as_ref()).flatten().filter(|&source| source != target));
         for source in sources.sorted_unstable().dedup() {
             databases.get_mut(source).into_iter().for_each(|(kind, ..)| add_work(kind, *category, Work { name: name.clone(), home: Home::There((*receiver).clone()) }));
         }
@@ -497,7 +499,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         let roles = kind
             .homed()
             .flat_map(|(_, senders)| senders.keys())
-            .filter(|sender| spelled(sender, Category::RelationalDatabase).len() > MAX_IDENTIFIER_LENGTH)
+            .filter(|sender| spelled(sender, ServiceKind::RelationalDatabase).len() > MAX_IDENTIFIER_LENGTH)
             .map(move |sender| limited(sender, MAX_IDENTIFIER_LENGTH));
         iter::chain(past, reserved).chain(roles).map(|(subject, by)| Refusal::Unhonored { subject: Subject::Owner(subject.clone()).into(), field: Field::Name, by, within: within.clone().into() })
     });
@@ -505,10 +507,10 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     (shares, refused)
 }
 
-fn add_work(database: &mut ShareKind, category: Category, work: Work) {
+fn add_work(database: &mut ShareKind, category: ServiceKind, work: Work) {
     match (database, category) {
-        (ShareKind::Database { queues, .. }, Category::Queue) => _ = queues.insert(work),
-        (ShareKind::Database { streams, .. }, Category::Stream) => _ = streams.insert(work),
+        (ShareKind::Database { queues, .. }, ServiceKind::Queue) => _ = queues.insert(work),
+        (ShareKind::Database { streams, .. }, ServiceKind::Stream) => _ = streams.insert(work),
         _ => {}
     }
 }

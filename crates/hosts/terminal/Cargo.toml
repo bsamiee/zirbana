@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Cancellable Unix standard streams and scoped terminal modes"
+description = "Cancellable standard streams, raw mode, pseudoterminals and process groups on Unix"
 keywords = ["terminal", "pty", "subprocess"]
 categories = ["command-line-interface", "os::unix-apis"]
 
@@ -14,12 +14,22 @@ test = false
 doctest = false
 bench = false
 
+[features]
+program = ["dep:clap", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
+
 [dependencies]
+clap = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["display"] }
 rustix = { workspace = true, features = ["param", "pty", "termios"] }
+sysexits = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sysctl.workspace = true
 
 [lints]
 workspace = true

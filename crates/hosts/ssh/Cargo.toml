@@ -25,7 +25,6 @@ russh.workspace = true
 rustix = { workspace = true, features = ["net"] }
 secrecy.workspace = true
 shlex.workspace = true
-sysexits.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }

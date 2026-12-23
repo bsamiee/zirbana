@@ -13,23 +13,25 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::machine::assets::{AddressSource, Asset, AssetKey, DiskPlacement, DiskSlot, DiskSource, SnapshotSource};
-use zirbana::machine::{Capacity, Machine, Server};
-use zirbana::names::Name;
+use zirbana::machine::{AddressFamily, AddressSource, Asset, AssetKey, Capacity, DiskPlacement, DiskSlot, DiskSource, Machine, ProviderScope, Server, SnapshotSource};
+use zirbana::names::{Name, VariableName};
+use zirbana_accounts::Progress;
+use zirbana_compute::disks::Disk;
+use zirbana_compute::machines::{self, MachineIdentity};
+use zirbana_compute::{Found, Identity, Lookup, Submitted, addresses};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::compute::Instance;
-use zirbana_vendors::compute::assets::{Assets, Change, Details, Identity, Lookup, Object, Receipt, Resource};
-use zirbana_vendors::compute::lifecycle::{Completion, OwnedInstance};
 
 use crate::DeploymentError;
+use crate::accounts::Accounts;
+use crate::accounts::compute::{AssetChange, AssetDetails, AssetKind, Assets};
+use crate::remote::server::located;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Evidence {
     scope: serde_json::Value,
-    submitted: Option<Receipt>,
+    submitted: Option<Submitted>,
     observed: Option<Identity>,
 }
 
@@ -66,13 +68,34 @@ impl<'definition> AssetWork<'definition> {
             (_, Some(Server::Incus(spec))) => spec.pool.clone().map(DiskPlacement::StoragePool),
             _ => None,
         });
-        Ok(Self { asset, scope, api: Assets::new(&scope.capacity, placement, location.credential_scope(), accounts), environment, deadline })
+        Ok(Self { asset, scope, api: accounts.assets(&scope.capacity, placement, location.credential_scope()), environment, deadline })
+    }
+
+    const fn kind(&self) -> AssetKind {
+        match self.asset {
+            Asset::Disk(_) => AssetKind::Disk,
+            Asset::Snapshot(_) => AssetKind::Snapshot,
+            Asset::Address(_) => AssetKind::Address,
+            Asset::Image(_) => AssetKind::Image,
+        }
+    }
+
+    fn location(&self) -> (Option<ProviderScope<'_>>, Option<&DiskPlacement>) {
+        let selected = self.scope.capacity.provider_scope().map(|scope| ProviderScope { credential: self.api.accounts.prefix(), ..scope });
+        (selected, self.api.placement.as_ref())
+    }
+
+    fn accepts(&self, capacity: &Capacity, asset: &Asset, credential: Option<&VariableName>) -> bool {
+        self.location()
+            .0
+            .zip(capacity.provider_scope())
+            .is_some_and(|(source, target)| source.credential == credential.or(target.credential) && asset.compatible_with(source.location, target.location))
     }
 
     fn target(&self) -> OperationTarget { target(self.asset.key()) }
 
     fn fingerprint(&self, action: OperationAction) -> Result<serde_json::Value, DeploymentError> {
-        let identity = (self.api.scope(), self.asset.scope(), self.asset.dependency(), self.native_id());
+        let identity = (self.location(), self.asset.scope(), self.asset.dependency(), self.native_id());
         match (action, self.asset) {
             (OperationAction::Create, Asset::Address(address)) if let AddressSource::Allocate { family } = &address.source => Ok(serde_json::to_value((identity, family))?),
             (OperationAction::Attach | OperationAction::Detach, Asset::Disk(disk)) => Ok(serde_json::to_value((identity, &disk.attachment))?),
@@ -103,7 +126,7 @@ impl<'definition> AssetWork<'definition> {
         let source_scope = located.scope();
         let source_machine =
             source_scope.and_then(|id| self.environment.machines.iter().find(|machine| machine.id == *id)).ok_or_else(|| self.refuse("the source has no configured provider location"))?;
-        self.api.accepts(&source_machine.capacity, declared, located.credential_scope()).then_some(()).ok_or_else(|| self.refuse("the source and destination have incompatible provider locations"))?;
+        self.accepts(&source_machine.capacity, declared, located.credential_scope()).then_some(()).ok_or_else(|| self.refuse("the source and destination have incompatible provider locations"))?;
         let operation = birth(state, &target(source));
         let held = operation.and_then(|(_, operation)| operation.receipts().last());
         held.map(|receipt| match receipt {
@@ -123,33 +146,22 @@ impl<'definition> AssetWork<'definition> {
         }
     }
 
-    async fn read(&self, state: &Snapshot) -> Result<Option<Resource>, DeploymentError> {
+    async fn read(&self, state: &Snapshot) -> Result<Option<Found<AssetDetails>>, DeploymentError> {
         let held = self.birth(state);
         let evidence = held.map(|(id, operation)| self.evidence(id, Some(operation))).transpose()?.flatten();
         let submitted = evidence.as_ref().and_then(|evidence| evidence.submitted.as_ref());
         let observed = evidence.as_ref().and_then(|evidence| evidence.observed.as_ref());
         let known = observed.map(|identity| identity.id.as_str()).or_else(|| submitted.and_then(|receipt| receipt.id.as_deref()));
         let declared = self.native_id();
-        let lookup = known.or(declared).map(Lookup::Native).or_else(|| held.map(|(_, operation)| Lookup::Attempt(operation.request())));
+        let lookup = known.or(declared).map(Lookup::Id).or_else(|| held.map(|(_, operation)| Lookup::Owner(operation.request())));
         let Some(lookup) = lookup else { return Ok(None) };
         let disk = self.source_identity(state)?;
         let machine = managed(self.scope, state);
-        let found = self
-            .api
-            .find(
-                match self.asset {
-                    Asset::Disk(_) => Object::Disk,
-                    Asset::Snapshot(_) => Object::Snapshot { disk: disk.as_ref() },
-                    Asset::Address(_) => Object::Address,
-                    Asset::Image(_) => Object::Image { machine },
-                },
-                lookup,
-            )
-            .await?;
+        let found = self.api.read(self.kind(), lookup, disk.as_ref(), machine).await?;
         match &found {
-            Some(found) if observed.is_some_and(|identity| !self.api.same_id(&identity.id, &found.identity.id) || !self.api.same_id(&identity.immutable, &found.identity.immutable)) =>
+            Some(found) if observed.is_some_and(|identity| !self.api.is_same(&identity.id, &found.identity.id) || !self.api.is_same(&identity.immutable, &found.identity.immutable)) =>
                 Err(self.refuse("the native resource identity changed")),
-            Some(found) if declared.zip(known).is_some_and(|(declared, known)| !self.api.same_id(declared, known)) =>
+            Some(found) if declared.zip(known).is_some_and(|(declared, known)| !self.api.is_same(declared, known)) =>
                 Err(self.refuse(format!("the declared ID differs from the recorded resource {}", found.identity.id))),
             _ => Ok(found),
         }
@@ -161,33 +173,41 @@ impl<'definition> AssetWork<'definition> {
         let source = self.source_identity(claim.state())?;
         let source_owner = self.asset.dependency().and_then(|dependency| birth(claim.state(), &target(dependency))).map(|(_, operation)| operation.request());
         let image_source =
-            matches!(self.asset, Asset::Image(_)).then(|| managed(self.scope, claim.state())).flatten().map(|machine| (machine.id.to_owned(), machine.immutable_id.to_owned(), machine.allocation));
+            matches!(self.asset, Asset::Image(_)).then(|| managed(self.scope, claim.state())).flatten().map(|machine| (machine.id.to_owned(), machine.immutable.to_owned(), machine.owner));
         let (action, change) = match self.asset {
             Asset::Disk(disk) => match &disk.source {
-                DiskSource::New { size } => (OperationAction::Create, Some(Change::CreateDisk { size: *size, snapshot: None })),
+                DiskSource::New { size } => (OperationAction::Create, Some(AssetChange::CreateDisk { bytes: size.0, snapshot: None })),
                 DiskSource::Restore { size, .. } =>
-                    (OperationAction::Create, Some(Change::CreateDisk { size: *size, snapshot: Some(source.as_ref().ok_or_else(|| self.refuse("the source snapshot is not ready"))?) })),
-                DiskSource::Adopt { .. } => (OperationAction::Adopt, Some(Change::AdoptDisk { disk: &found.as_ref().ok_or_else(|| self.refuse("the declared disk was not found"))?.identity })),
+                    (OperationAction::Create, Some(AssetChange::CreateDisk { bytes: size.0, snapshot: Some(source.as_ref().ok_or_else(|| self.refuse("the source snapshot is not ready"))?) })),
+                DiskSource::Adopt { .. } => (OperationAction::Adopt, Some(AssetChange::AdoptDisk { disk: &found.as_ref().ok_or_else(|| self.refuse("the declared disk was not found"))?.identity })),
             },
             Asset::Snapshot(snapshot) => match snapshot.source {
                 SnapshotSource::AdoptSnapshot { .. } => (OperationAction::Adopt, None),
                 SnapshotSource::CopyDisk { .. } =>
-                    (OperationAction::Capture, Some(Change::CaptureSnapshot { disk: source.as_ref().ok_or_else(|| self.refuse("the source disk is not ready"))?, owner: source_owner })),
+                    (OperationAction::Capture, Some(AssetChange::CreateSnapshot { disk: source.as_ref().ok_or_else(|| self.refuse("the source disk is not ready"))?, owner: source_owner })),
             },
             Asset::Address(address) => match address.source {
                 AddressSource::Adopt { .. } => (OperationAction::Adopt, None),
-                AddressSource::Allocate { family } => (OperationAction::Create, Some(Change::ReserveAddress { family })),
+                AddressSource::Allocate { family } => (
+                    OperationAction::Create,
+                    Some(AssetChange::CreateAddress {
+                        family: match family {
+                            AddressFamily::Ipv4 => addresses::AddressFamily::Ipv4,
+                            AddressFamily::Ipv6 => addresses::AddressFamily::Ipv6,
+                        },
+                    }),
+                ),
             },
             Asset::Image(_) => {
-                let (id, immutable_id, allocation) = image_source.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
-                let machine = OwnedInstance { id, immutable_id, allocation: *allocation };
+                let (id, immutable, owner) = image_source.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
+                let machine = MachineIdentity { id, immutable, owner: *owner };
                 if prior.is_none() {
-                    let observed = accounts.locate(&self.scope.capacity, machine.id).await?;
-                    (self.api.same_id(&observed.id, machine.immutable_id) && observed.stopped())
+                    let observed = located(accounts, &self.scope.capacity, machine.id).await?;
+                    (self.api.is_same(&observed.id, machine.immutable) && observed.is_stopped())
                         .then_some(())
                         .ok_or_else(|| self.refuse("capture requires the recorded source machine to be stopped"))?;
                 }
-                (OperationAction::Capture, Some(Change::CaptureImage { machine }))
+                (OperationAction::Capture, Some(AssetChange::CreateImage { machine }))
             }
         };
         let operation = match prior {
@@ -202,13 +222,14 @@ impl<'definition> AssetWork<'definition> {
         if let Asset::Disk(disk) = self.asset {
             let grow = self.operation(claim.state(), revision, OperationAction::Grow);
             let size = disk.source.size();
-            let sufficient = |resource: &Resource| matches!(resource.details, Details::Disk { bytes: Some(bytes), .. } if resource.ready && size.is_some_and(|size| bytes >= size.0.get()));
+            let sufficient =
+                |resource: &Found<AssetDetails>| matches!(resource.observed, AssetDetails::Disk(Disk { bytes: Some(bytes), .. }) if resource.ready && size.is_some_and(|size| bytes >= size.0.get()));
             let pending = claim.state().journal().get(&grow).is_some_and(|held| held.outcome().is_none());
             match size {
-                Some(_) if matches!(detached.details, Details::Disk { bytes: None, .. }) => return Err(self.refuse("the provider did not report the recorded disk's capacity")),
+                Some(_) if matches!(detached.observed, AssetDetails::Disk(Disk { bytes: None, .. })) => return Err(self.refuse("the provider did not report the recorded disk's capacity")),
                 Some(size) if !sufficient(&detached) || pending => {
                     let identity = detached.identity.clone();
-                    let growth = Change::GrowDisk { disk: &identity, size, owner };
+                    let growth = AssetChange::GrowDisk { disk: &identity, bytes: size.0, owner };
                     self.transition(&grow, Some(growth), Some(detached), |resource, _| sufficient(resource), claim).await?;
                 }
                 None if pending => return Err(self.refuse("the pending growth's requested size was removed")),
@@ -223,10 +244,10 @@ impl<'definition> AssetWork<'definition> {
         state.journal().unsettled_for(&target, action).map(|(id, _)| id.clone()).unwrap_or(OperationId { revision, target, action })
     }
 
-    async fn detach(&self, found: Resource, owner: Option<Uuid>, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_>) -> Result<Resource, DeploymentError> {
-        let Some(writers) = found.details.attachments() else { return Ok(found) };
+    async fn detach(&self, found: Found<AssetDetails>, owner: Option<Uuid>, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_>) -> Result<Found<AssetDetails>, DeploymentError> {
+        let Some(writers) = found.observed.attachments() else { return Ok(found) };
         let operation = self.operation(claim.state(), revision, OperationAction::Detach);
-        let detached = |resource: &Resource, _| resource.ready && resource.details.attachments().is_some_and(<[_]>::is_empty);
+        let detached = |resource: &Found<AssetDetails>, _| resource.ready && resource.observed.attachments().is_some_and(<[_]>::is_empty);
         let same = self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)).and_then(|machine| {
             managed(machine, claim.state()).map(|held| held.id).or(match &machine.server {
                 Some(Server::Existing { id, .. }) => Some(id.as_str()),
@@ -242,8 +263,8 @@ impl<'definition> AssetWork<'definition> {
             ([writer], _) => writer,
             _ => return Err(self.refuse("the resource has multiple provider attachments")),
         };
-        let original = match found.details {
-            Details::Disk { .. } => OperationAction::Attach,
+        let original = match found.observed {
+            AssetDetails::Disk(_) => OperationAction::Attach,
             _ => OperationAction::Assign,
         };
         let target = self.target();
@@ -256,15 +277,15 @@ impl<'definition> AssetWork<'definition> {
             };
         };
         let recorded =
-            managed(previous, claim.state()).filter(|machine| self.api.same_id(machine.id, &writer.machine)).ok_or_else(|| self.refuse("the current machine differs from the recorded attachment"))?;
-        let observed = accounts.locate(&previous.capacity, recorded.id).await?;
-        (self.api.same_id(&observed.id, recorded.immutable_id) && observed.stopped()).then_some(()).ok_or_else(|| self.refuse("the recorded machine must be stopped before moving its attachment"))?;
-        let (id, immutable_id, allocation) = (recorded.id.to_owned(), recorded.immutable_id.to_owned(), recorded.allocation);
-        let machine = OwnedInstance { id: &id, immutable_id: &immutable_id, allocation };
+            managed(previous, claim.state()).filter(|machine| self.api.is_same(machine.id, &writer.machine)).ok_or_else(|| self.refuse("the current machine differs from the recorded attachment"))?;
+        let observed = located(accounts, &previous.capacity, recorded.id).await?;
+        (self.api.is_same(&observed.id, recorded.immutable) && observed.is_stopped()).then_some(()).ok_or_else(|| self.refuse("the recorded machine must be stopped before moving its attachment"))?;
+        let (id, immutable, machine_owner) = (recorded.id.to_owned(), recorded.immutable.to_owned(), recorded.owner);
+        let machine = MachineIdentity { id: &id, immutable: &immutable, owner: machine_owner };
         let (identity, device) = (found.identity.clone(), writer.interface.clone());
         let change = match original {
-            OperationAction::Attach => Change::DetachDisk { disk: &identity, machine, interface: device.as_deref(), owner },
-            _ => Change::UnassignAddress { address: &identity, machine, interface: device.as_deref() },
+            OperationAction::Attach => AssetChange::DetachDisk { disk: &identity, machine, interface: device.as_deref(), owner },
+            _ => AssetChange::UnassignAddress { address: &identity, machine, interface: device.as_deref() },
         };
         self.transition(&operation, Some(change), Some(found), detached, claim).await
     }
@@ -272,11 +293,11 @@ impl<'definition> AssetWork<'definition> {
     async fn transition(
         &self,
         operation: &OperationId,
-        change: Option<Change<'_>>,
-        found: Option<Resource>,
-        reached: impl Fn(&Resource, Uuid) -> bool,
+        change: Option<AssetChange<'_>>,
+        found: Option<Found<AssetDetails>>,
+        reached: impl Fn(&Found<AssetDetails>, Uuid) -> bool,
         claim: &mut Claim<'_>,
-    ) -> Result<Resource, DeploymentError> {
+    ) -> Result<Found<AssetDetails>, DeploymentError> {
         let held = claim.state().journal().get(operation);
         let evidence = self.evidence(operation, held)?;
         let dispatched = evidence.as_ref().and_then(|evidence| evidence.submitted.clone());
@@ -312,7 +333,7 @@ impl<'definition> AssetWork<'definition> {
             _ => dispatched,
         };
         let settle = async || match sent.as_ref() {
-            Some(receipt) if self.api.ready(receipt).await.map_err(DeploymentError::from)? == Completion::Pending => Err(WaitError::Pending),
+            Some(receipt) if self.progress(receipt).await? == Progress::Pending => Err(WaitError::Pending),
             _ => self.read(claim.state()).await?.filter(|resource| reached(resource, attempt)).ok_or(WaitError::Pending),
         };
         let current = match self.deadline {
@@ -330,7 +351,14 @@ impl<'definition> AssetWork<'definition> {
         Ok(current)
     }
 
-    fn receipt(&self, action: OperationAction, attempt: Uuid, submitted: Option<Receipt>, observed: Option<Identity>) -> Result<NativeReceipt, DeploymentError> {
+    async fn progress(&self, submitted: &Submitted) -> Result<Progress, DeploymentError> {
+        match &submitted.operation {
+            Some(operation) => Ok(self.api.status(self.kind(), operation).await?),
+            None => Ok(Progress::Finished),
+        }
+    }
+
+    fn receipt(&self, action: OperationAction, attempt: Uuid, submitted: Option<Submitted>, observed: Option<Identity>) -> Result<NativeReceipt, DeploymentError> {
         let evidence = Evidence { scope: self.fingerprint(action)?, submitted, observed };
         Ok(NativeReceipt::ProviderAllocation { identity: attempt.to_string(), receipt: serde_json::to_value(evidence)? })
     }
@@ -338,7 +366,7 @@ impl<'definition> AssetWork<'definition> {
     fn refuse(&self, reason: impl core::fmt::Display) -> DeploymentError { refused(self.scope.id.name(), format!("{}: {reason}", self.asset.key())) }
 }
 
-pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Vec<(AssetKey, Result<Option<Resource>, DeploymentError>)> {
+pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Vec<(AssetKey, Result<Option<Found<AssetDetails>>, DeploymentError>)> {
     stream::iter(environment.machine_assets.assets())
         .map(async |asset| {
             let found = match AssetWork::open(asset, environment, accounts, None) {
@@ -355,7 +383,7 @@ pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, stat
 pub(crate) async fn prepare(
     environment: &Environment,
     accounts: &Accounts,
-    planned: &[(AssetKey, Option<Resource>)],
+    planned: &[(AssetKey, Option<Found<AssetDetails>>)],
     revision: Revision,
     claim: &mut Claim<'_>,
     (bound, deadline): (NonZero<usize>, Instant),
@@ -398,7 +426,7 @@ pub(crate) async fn prepare(
 pub(crate) async fn reconcile_machine(
     environment: &Environment,
     machine: &Machine,
-    instance: &Instance,
+    instance: &machines::Machine,
     accounts: &Accounts,
     claim: &mut Claim<'_>,
     (revision, deadline): (Revision, Instant),
@@ -406,28 +434,28 @@ pub(crate) async fn reconcile_machine(
     let mut assigned = false;
     for asset in environment.machine_assets.assets().filter(|asset| asset.attachment() == Some(&machine.id)) {
         let work = AssetWork::open(asset, environment, accounts, Some(deadline))?;
-        work.api.accepts(&machine.capacity, asset, None).then_some(()).ok_or_else(|| work.refuse("the asset and its attachment target have incompatible provider locations"))?;
+        work.accepts(&machine.capacity, asset, None).then_some(()).ok_or_else(|| work.refuse("the asset and its attachment target have incompatible provider locations"))?;
         let found = work.read(claim.state()).await?.ok_or_else(|| work.refuse("the requested attachment has no observed asset"))?;
         let recorded = managed(machine, claim.state())
-            .filter(|target| work.api.same_id(target.immutable_id, &instance.id))
+            .filter(|target| work.api.is_same(target.immutable, &instance.id))
             .ok_or_else(|| work.refuse("the attachment target has no verified provider allocation"))?;
-        let reference = (recorded.id.to_owned(), recorded.immutable_id.to_owned(), recorded.allocation);
-        let target = OwnedInstance { id: &reference.0, immutable_id: &reference.1, allocation: reference.2 };
+        let reference = (recorded.id.to_owned(), recorded.immutable.to_owned(), recorded.owner);
+        let target = MachineIdentity { id: &reference.0, immutable: &reference.1, owner: reference.2 };
         let owner = work.birth(claim.state()).map(|(_, operation)| operation.request());
         let identity = found.identity.clone();
         let (action, change) = match asset {
             Asset::Disk(disk) => {
                 let slot = disk.attachment.as_ref().and_then(|attachment| attachment.slot.as_ref());
-                (OperationAction::Attach, Change::AttachDisk { disk: &identity, machine: target, slot, owner })
+                (OperationAction::Attach, AssetChange::AttachDisk { disk: &identity, machine: target, slot, owner })
             }
             Asset::Address(address) => {
                 let interface = address.attachment.as_ref().and_then(|attachment| attachment.interface.as_deref());
-                (OperationAction::Assign, Change::AssignAddress { address: &identity, machine: target, interface, configuration: None })
+                (OperationAction::Assign, AssetChange::AssignAddress { address: &identity, machine: target, interface })
             }
             Asset::Image(_) | Asset::Snapshot(_) => return Err(work.refuse("this asset cannot attach to a machine")),
         };
         let interface = interface(asset);
-        let reached = |resource: &Resource| attached(&work.api, resource, target.id, interface.as_deref());
+        let reached = |resource: &Found<AssetDetails>| attached(&work.api, resource, target.id, interface.as_deref());
         let operation = work.operation(claim.state(), revision, action);
         let attached = claim
             .state()
@@ -450,15 +478,15 @@ pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim
     let evidence = work.evidence(id, Some(held))?;
     let sent = evidence.as_ref().and_then(|evidence| evidence.submitted.as_ref());
     match sent {
-        Some(receipt) if work.api.ready(receipt).await? == Completion::Pending => return Ok(false),
+        Some(receipt) if work.progress(receipt).await? == Progress::Pending => return Ok(false),
         _ => (),
     }
     let Some(found) = work.read(claim.state()).await?.filter(|found| found.ready) else { return Ok(false) };
     let attempt = held.request();
-    let confirmed = match (asset, id.action, &found.details) {
+    let confirmed = match (asset, id.action, &found.observed) {
         (Asset::Disk(_), OperationAction::Create | OperationAction::Adopt, _) => found.owner == Some(attempt),
         (_, OperationAction::Create | OperationAction::Adopt | OperationAction::Capture, _) => true,
-        (Asset::Disk(disk), OperationAction::Grow, Details::Disk { bytes: Some(bytes), .. }) => disk.source.size().is_some_and(|size| size.0.get() <= *bytes),
+        (Asset::Disk(disk), OperationAction::Grow, AssetDetails::Disk(Disk { bytes: Some(bytes), .. })) => disk.source.size().is_some_and(|size| size.0.get() <= *bytes),
         (_, OperationAction::Detach, details) => details.attachments().is_some_and(<[_]>::is_empty),
         (_, OperationAction::Attach | OperationAction::Assign, _) => {
             let destination = asset.attachment().and_then(|wanted| environment.machines.iter().find(|machine| machine.id == *wanted)).and_then(|machine| managed(machine, claim.state()));
@@ -487,14 +515,14 @@ fn interface(asset: &Asset) -> Option<Cow<'_, str>> {
     }
 }
 
-fn attached(api: &Assets<'_>, resource: &Resource, machine: &str, interface: Option<&str>) -> bool {
+fn attached(api: &Assets<'_>, resource: &Found<AssetDetails>, machine: &str, interface: Option<&str>) -> bool {
     resource.ready
         && resource
-            .details
+            .observed
             .attachments()
             .into_iter()
             .flatten()
-            .any(|attached| api.same_id(&attached.machine, machine) && interface.is_none_or(|desired| attached.interface.as_deref().is_some_and(|observed| api.same_id(observed, desired))))
+            .any(|attached| api.is_same(&attached.machine, machine) && interface.is_none_or(|desired| attached.interface.as_deref().is_some_and(|observed| api.is_same(observed, desired))))
 }
 
 fn birth<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
@@ -505,16 +533,16 @@ fn birth<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&
 
 fn scope_asset<'definition>(environment: &'definition Environment, asset: &'definition Asset) -> Result<&'definition Asset, DeploymentError> {
     match asset {
-        Asset::Snapshot(zirbana::machine::assets::DiskSnapshot { source: SnapshotSource::CopyDisk { disk }, .. }) =>
+        Asset::Snapshot(zirbana::machine::DiskSnapshot { source: SnapshotSource::CopyDisk { disk }, .. }) =>
             environment.machine_assets.assets().find(|candidate| matches!(candidate, Asset::Disk(source) if source.name == *disk)).ok_or_else(|| refused(disk, "the source disk is missing")),
         _ => Ok(asset),
     }
 }
 
-fn managed<'state>(machine: &Machine, state: &'state Snapshot) -> Option<OwnedInstance<'state>> {
+fn managed<'state>(machine: &Machine, state: &'state Snapshot) -> Option<MachineIdentity<'state>> {
     let held = state.servers.get(machine.id.name())?;
     let operation = held.operation.as_ref().and_then(|id| state.journal().get(id))?;
-    Some(OwnedInstance { id: held.id.as_deref()?, immutable_id: held.immutable_id.as_deref()?, allocation: Some(operation.request()) })
+    Some(MachineIdentity { id: held.id.as_deref()?, immutable: held.immutable_id.as_deref()?, owner: Some(operation.request()) })
 }
 
 fn target(key: AssetKey) -> OperationTarget {

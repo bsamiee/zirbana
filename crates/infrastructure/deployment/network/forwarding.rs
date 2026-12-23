@@ -3,23 +3,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana_machine::network::{forwarding_key, reconcile_sysctl, sysctl_matches};
-use zirbana_ssh::connection::Connection;
+use zirbana_compute::machines::NetworkAttachment;
+use zirbana_machine::Machine;
+use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::network::Attachment;
 
 use super::{latest, ownership, refuse};
-use crate::{DeploymentError, DriverError};
+use crate::DeploymentError;
 
 // --- [KERNEL] --------------------------------------------------------------------------
 
 pub(super) async fn reconcile(
     backend: &Name,
     environment: &Environment,
-    connections: &BTreeMap<Name, Connection>,
-    attachments: &BTreeMap<Name, Attachment>,
+    connections: &BTreeMap<Name, zirbana_ssh::Client>,
+    attachments: &BTreeMap<Name, NetworkAttachment>,
     revision: Revision,
     claim: &mut Claim<'_>,
 ) -> Result<(), DeploymentError> {
@@ -29,13 +29,13 @@ pub(super) async fn reconcile(
         let owner = ownership(backend, environment, network);
         for (id, keys) in forwarding {
             let name = id.name();
-            if attachments.get(name).is_none_or(|attachment| !attachment.forwarding) {
+            if attachments.get(name).is_none_or(|attachment| !attachment.ip_forwarding) {
                 continue;
             }
-            let ssh = connections.get(name).ok_or_else(|| refuse(name, "the gateway cannot be reached to configure its guest kernel"))?;
+            let host = connections.get(name).cloned().map(Machine::from).ok_or_else(|| refuse(name, "the gateway cannot be reached to configure its guest kernel"))?;
             let identity = identity(claim.state(), name)?;
             let settings = settings(&keys);
-            let enabled = sysctl_matches(ssh, &settings).await.map_err(DriverError::from)?;
+            let enabled = sysctl::matches(&host, &settings).await?;
             let target = OperationTarget::GuestForwarding(id.clone());
             let (prior, persisted) = match latest(claim.state(), &target) {
                 Some((attempt, held)) if held.outcome().is_none() => {
@@ -50,7 +50,7 @@ pub(super) async fn reconcile(
             if prior.is_some() || !enabled || !persisted {
                 let operation = prior.unwrap_or(OperationId { revision, target, action: OperationAction::Attach });
                 claim.dispatch(&operation, Timestamp::now(), Some(id), receipt(identity.clone(), &keys, enabled)?).await?;
-                reconcile_sysctl(ssh, &owner, &settings).await.map_err(DriverError::from)?;
+                sysctl::reconcile(&host, &owner, &settings).await?;
                 claim.complete(&operation, receipt(identity, &keys, true)?, Timestamp::now()).await?;
             }
         }
@@ -58,7 +58,7 @@ pub(super) async fn reconcile(
     Ok(())
 }
 
-pub(super) async fn repair(backend: &Name, environment: &Environment, ssh: &Connection, operation: &OperationId, claim: &mut Claim<'_>) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(backend: &Name, environment: &Environment, ssh: &zirbana_ssh::Client, operation: &OperationId, claim: &mut Claim<'_>) -> Result<bool, DeploymentError> {
     let OperationTarget::GuestForwarding(machine) = &operation.target else { return Ok(false) };
     if operation.action != OperationAction::Attach {
         return Ok(false);
@@ -73,7 +73,7 @@ pub(super) async fn repair(backend: &Name, environment: &Environment, ssh: &Conn
     });
     let Some((network, keys)) = request.filter(|_| native == identity) else { return Ok(false) };
     let owner = ownership(backend, environment, network);
-    reconcile_sysctl(ssh, &owner, &settings(&keys)).await.map_err(DriverError::from)?;
+    sysctl::reconcile(&Machine::from(ssh.clone()), &owner, &settings(&keys)).await?;
     claim.complete(operation, receipt(identity, &keys, true)?, Timestamp::now()).await?;
     Ok(true)
 }

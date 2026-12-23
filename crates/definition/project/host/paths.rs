@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use hmac_sha256::Hash;
 
-use super::Scope;
+use crate::daemon::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

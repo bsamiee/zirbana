@@ -1,0 +1,35 @@
+# Cloud costs
+
+`zirbana-costs` reads what cloud and hosting accounts were charged and what a provider's catalog asks. Charges of every provider arrive in one record whose fields carry the column names of the [FOCUS](https://focus.finops.org) billing specification.
+
+Each provider is a feature: `aws`, `azure`, `digitalocean`, `google` and `hostinger`. No feature is on by default.
+
+## Read charges
+
+```toml
+[dependencies]
+jiff = "1"
+zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-costs = { version = "0.0.0", features = ["digitalocean"] }
+```
+
+```rust
+use jiff::civil::date;
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::digitalocean::Client;
+use zirbana_costs::charges::digitalocean::BillingAccount;
+use zirbana_costs::charges::Statement;
+
+pub async fn november(token: &str) -> Result<Statement, ProviderError> {
+    let account = BillingAccount { client: Client::connect(token)? };
+    account.read(date(2026, 11, 1)..date(2026, 12, 1)).await
+}
+```
+
+A `Statement` holds the charges of the period, warnings for rows or pages the provider left incomplete, and details one provider alone reports: a DigitalOcean balance, the billing account linked to a Google Cloud project, Hostinger subscriptions. `charges::BillingAccount` holds any provider's account behind one type.
+
+Google Cloud publishes charge rows through a BigQuery export, so its statement names the linked billing account and holds no charge.
+
+## Read prices
+
+`prices::google::Skus` lists the SKUs of a Google Cloud service with their price tiers, filtered by region and quoted in a chosen currency.

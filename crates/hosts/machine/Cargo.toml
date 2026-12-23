@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Observe local and remote hosts and reconcile Linux prerequisites over SSH"
+description = "Run commands, handle files, read facts and prepare hosts, here or over SSH"
 keywords = ["linux", "provisioning", "inventory", "ssh"]
 categories = ["os", "asynchronous"]
 
@@ -14,13 +14,27 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = ["ssh"]
+opentelemetry = ["dep:jiff", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+ssh = ["dep:zirbana-ssh"]
+
 [dependencies]
 backon.workspace = true
-bollard.workspace = true
+base64 = { workspace = true, features = ["std"] }
+bytes.workspace = true
 bytesize.workspace = true
+fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
+hex = { workspace = true, features = ["std"] }
+hex-literal.workspace = true
+hmac-sha256.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, optional = true }
 oci-spec.workspace = true
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 rustix = { workspace = true, features = ["system"] }
 semver = { workspace = true, features = ["std"] }
 serde.workspace = true
@@ -29,14 +43,13 @@ serde_path_to_error.workspace = true
 serde_with = { workspace = true, features = ["json"] }
 shlex.workspace = true
 strum.workspace = true
-sysexits.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
 uuid = { workspace = true, features = ["serde"] }
-zirbana-ssh.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-fs-err.workspace = true
+zirbana-filesystem = { workspace = true, features = ["downloads"] }
+zirbana-ssh = { workspace = true, optional = true }
+zirbana-telemetry = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl.workspace = true

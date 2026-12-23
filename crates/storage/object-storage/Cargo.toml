@@ -1,0 +1,56 @@
+[package]
+name = "zirbana-object-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Buckets, access, lifecycle, transfers and signed URLs on S3 and compatible stores, with SeaweedFS identities"
+keywords = ["s3", "storage", "buckets", "seaweedfs", "r2"]
+categories = ["filesystem", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "object_storage"
+path = "../../../tests/crates/storage/object-storage/main.rs"
+
+[features]
+backblaze = ["dep:reqwest", "dep:zirbana-accounts"]
+seaweedfs = ["dep:aws-sdk-iam"]
+transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
+
+[dependencies]
+aws-s3-transfer = { workspace = true, optional = true }
+aws-sdk-iam = { workspace = true, optional = true }
+aws-sdk-s3.workspace = true
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
+aws-types.workspace = true
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["alloc"] }
+http.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+nonempty-collections.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "std"] }
+validated.workspace = true
+zirbana-accounts = { workspace = true, optional = true }
+
+[dev-dependencies]
+rstest.workspace = true
+tiny_http.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

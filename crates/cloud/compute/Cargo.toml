@@ -1,0 +1,54 @@
+[package]
+name = "zirbana-compute"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Machines, disks, images, addresses, offers and quotas of cloud and hosting providers"
+keywords = ["cloud", "vm", "provisioning", "compute", "disk"]
+categories = ["api-bindings", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+aws = ["dep:aws-sdk-cloudwatch", "dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-types", "dep:base64", "dep:ipnet", "zirbana-accounts/aws-pricing"]
+azure = ["dep:azure_core", "zirbana-accounts/azure"]
+digitalocean = ["zirbana-accounts/digitalocean"]
+google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-compute"]
+hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
+incus = ["dep:serde_with", "zirbana-accounts/incus"]
+
+[dependencies]
+aws-sdk-cloudwatch = { workspace = true, optional = true }
+aws-sdk-ec2 = { workspace = true, optional = true }
+aws-sdk-servicequotas = { workspace = true, optional = true }
+aws-types = { workspace = true, optional = true }
+azure_core = { workspace = true, optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "images", "instances", "machine-types", "projects", "regions", "reservations", "snapshots", "zone-operations", "zones"], optional = true }
+google-cloud-gax = { workspace = true, optional = true }
+google-cloud-monitoring-v3 = { workspace = true, optional = true }
+google-cloud-wkt = { workspace = true, optional = true }
+
+base64 = { workspace = true, optional = true }
+bytesize.workspace = true
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["async-await", "std"] }
+ipnet = { workspace = true, optional = true }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+oci-spec.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_with = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync"] }
+uuid = { workspace = true, features = ["serde"] }
+zirbana-accounts.workspace = true
+
+[lints]
+workspace = true

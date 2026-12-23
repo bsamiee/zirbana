@@ -1,13 +1,22 @@
-# Durable file writes
+# Files that survive a crash
 
-`zirbana-filesystem` publishes individual files on Linux and macOS. It creates missing parent directories and syncs the directories that gained entries.
+`zirbana-filesystem` creates directories durably, replaces files atomically, holds advisory locks, installs verified downloads and keeps expiring caches on Linux and macOS.
 
-```rust
+```rust,no_run
 use std::path::Path;
 
-zirbana_filesystem::replace(Path::new("plans/release.json"), 0o600, contents.as_slice())?;
+use zirbana_filesystem::locks::{Access, Lock};
+
+fn publish(plan: &[u8]) -> std::io::Result<()> {
+    let _held = Lock::acquire(Path::new("plans/release.lock"), Access::Exclusive)?;
+    zirbana_filesystem::replace(Path::new("plans/release.json"), 0o600, plan)
+}
 ```
 
-`replace` accepts any reader and installs the exact requested mode before committing the file. Use `stage` to write incrementally or finish other work before publication. The returned `AtomicWriteFile` uses the requested creation mode subject to the process umask. Call its `commit` method to publish the staged contents. Dropping it before that leaves the destination unchanged.
+`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them.
 
-Use `create_dir_all` on its own when a directory will hold several files or an extracted archive. All three operations use blocking filesystem calls.
+| Feature     | Adds                                                                                                  |
+| ----------- | ----------------------------------------------------------------------------------------------------- |
+| `downloads` | `Download` checks a SHA-256 while streaming and skips a file whose receipt already names that digest  |
+| `archives`  | `archives::Unpacked` extracts a gzip tar beside its destination and moves the files into place        |
+| `cache`     | `Cache` runs one producer per key. `cache::prune` removes orphaned entries and entries past their age |

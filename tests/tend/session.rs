@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
-use zirbana::wire::read;
+use zirbana::decoding::read;
 use zirbana_leases::server::{Outcome, Policy, Readiness, Stop, serve, wait_ready};
-use zirbana_leases::{Client, Label, LeaseState, Process, SessionError};
+use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState, Process};
 
 // --- [TRANSPORT] -----------------------------------------------------------------------
 
@@ -30,7 +30,7 @@ const POLICY: Policy = Policy { grace: GRACE, idle: Some(IDLE), .. };
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
-    Session(#[from] SessionError),
+    Session(#[from] LeaseError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -41,7 +41,7 @@ enum Failure {
 
 #[derive(Debug)]
 struct Cleanup {
-    label: Label,
+    label: LeaseKey,
     finish: oneshot::Sender<io::Result<()>>,
 }
 
@@ -97,9 +97,9 @@ async fn response(peer: &mut BufReader<DuplexStream>) -> Result<Value, Failure> 
 
 async fn send(peer: &mut BufReader<DuplexStream>, request: &Value) -> io::Result<()> { peer.get_mut().write_all(format!("{request}\n").as_bytes()).await }
 
-async fn waiting_for_hold(listener: &mpsc::Sender<DuplexStream>, id: &str, label: &Label) -> Result<BufReader<DuplexStream>, Failure> {
+async fn waiting_for_hold(listener: &mpsc::Sender<DuplexStream>, id: &str, label: &LeaseKey) -> Result<BufReader<DuplexStream>, Failure> {
     let mut peer = BufReader::new(connect(listener).await?);
-    send(&mut peer, &json!({"jsonrpc":"2.0", "id":id, "method":"hold", "params":{"label":label}})).await?;
+    send(&mut peer, &json!({"jsonrpc":"2.0", "id":id, "method":"hold", "params":{"key":label}})).await?;
     send(&mut peer, &json!({"jsonrpc":"2.0", "id":"ping", "method":"ping"})).await?;
     assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":"ping", "result":null}), "the hold waits for cleanup while requests on the same connection continue");
     Ok(peer)
@@ -118,23 +118,23 @@ async fn next_cleanup(cleaning: &mut mpsc::UnboundedReceiver<Cleanup>) -> io::Re
 #[case::without_a_namespace(None, "37ce72412d54753578f0a288dd1c77b5bc7885fc50b103d3d5903b4d8471b206")]
 #[case::in_a_pid_namespace(Some(4_026_531_836), "b516dac7c9fbff7c5f1f727f359990459d86d23e458e3f9839938613f9ee5c86")]
 fn caller_label_matches_persisted_docker_labels(#[case] pid_namespace: Option<u64>, #[case] expected: &str) {
-    assert_eq!(Label::from(Process { pid: 71_692, started_at: 1_764_000_000, group: 4242, pid_namespace }).as_ref(), expected);
+    assert_eq!(LeaseKey::from(Process { pid: 71_692, started_at: 1_764_000_000, group: 4242, pid_namespace }).as_ref(), expected);
 }
 
 #[rstest]
-#[case::eof(b"", |error| assert_matches!(error, SessionError::Closed))]
-#[case::unsolicited(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"billing\"}\n", |error| assert_matches!(error, SessionError::Unexpected))]
-#[case::partial(b"{\"jsonrpc\":\"2.0\"", |error| assert_matches!(error, SessionError::Unterminated))]
+#[case::eof(b"", |error| assert_matches!(error, LeaseError::Closed))]
+#[case::unsolicited(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"billing\"}\n", |error| assert_matches!(error, LeaseError::Unexpected))]
+#[case::partial(b"{\"jsonrpc\":\"2.0\"", |error| assert_matches!(error, LeaseError::Unterminated))]
 #[tokio::test(start_paused = true)]
-async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[case] trailing: &[u8], #[case] ended: fn(SessionError)) -> Result<(), Failure> {
-    let requested = Label::try_new("catalog")?;
+async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[case] trailing: &[u8], #[case] ended: fn(LeaseError)) -> Result<(), Failure> {
+    let requested = LeaseKey::try_new("catalog")?;
     let (connection, peer) = duplex(4096);
     let mut client = Client::new(connection);
     let exchange = async {
         let mut peer = BufReader::new(peer);
-        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":0, "method":"hold", "params":{"label":"catalog"}}));
+        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":0, "method":"hold", "params":{"key":"catalog"}}));
         send(&mut peer, &json!({"jsonrpc":"2.0", "id":0, "result":"catalog"})).await?;
-        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":1, "method":"release", "params":{"label":"catalog","mode":"grace"}}));
+        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":1, "method":"release", "params":{"key":"catalog","mode":"grace"}}));
         send(&mut peer, &json!({"jsonrpc":"2.0", "id":1, "result":null})).await?;
         peer.get_mut().write_all(trailing).await?;
         Ok::<_, Failure>(())
@@ -153,20 +153,20 @@ async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[
 
 #[rstest]
 #[case::wrong_id(json!({"jsonrpc":"2.0", "id":"0", "result":"catalog"}), |result| {
-    assert_matches!(result, Err(SessionError::Identity { expected, received }) if expected == "0" && received == "\"0\"");
+    assert_matches!(result, Err(LeaseError::Identity { expected, received }) if expected == "0" && received == "\"0\"");
 })]
 #[case::wrong_label(json!({"jsonrpc":"2.0", "id":0, "result":"billing"}), |result| {
-    assert_matches!(result, Err(SessionError::Mismatch { expected, received }) if expected.as_ref() == "catalog" && received.as_ref() == "billing");
+    assert_matches!(result, Err(LeaseError::Mismatch { expected, received }) if expected.as_ref() == "catalog" && received.as_ref() == "billing");
 })]
 #[case::missing_version(json!({"id":0, "result":"catalog"}), |result| {
-    assert_matches!(result, Err(SessionError::Version));
+    assert_matches!(result, Err(LeaseError::Version));
 })]
-#[case::refused(json!({"jsonrpc":"2.0", "id":0, "error":{"code":-32603,"message":"directory busy","data":{"label":"catalog"}}}), |result| {
-    assert_matches!(result, Err(SessionError::Refused(error)) if error.code == -32603 && error.message == "directory busy" && error.data.as_deref() == Some(r#"{"label":"catalog"}"#));
+#[case::refused(json!({"jsonrpc":"2.0", "id":0, "error":{"code":-32603,"message":"directory busy","data":{"key":"catalog"}}}), |result| {
+    assert_matches!(result, Err(LeaseError::Refused(error)) if error.code == -32603 && error.message == "directory busy" && error.data.as_deref() == Some(r#"{"key":"catalog"}"#));
 })]
 #[tokio::test(start_paused = true)]
-async fn client_keeps_the_peer_failure(#[case] reply: Value, #[case] refused: fn(Result<(), SessionError>)) -> Result<(), Failure> {
-    let requested = Label::try_new("catalog")?;
+async fn client_keeps_the_peer_failure(#[case] reply: Value, #[case] refused: fn(Result<(), LeaseError>)) -> Result<(), Failure> {
+    let requested = LeaseKey::try_new("catalog")?;
     let (client, peer) = duplex(4096);
     let mut client = Client::new(client);
     let mut peer = BufReader::new(peer);
@@ -177,17 +177,17 @@ async fn client_keeps_the_peer_failure(#[case] reply: Value, #[case] refused: fn
 
 #[tokio::test(start_paused = true)]
 async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Result<(), Failure> {
-    let label = Label::try_new("catalog")?;
+    let label = LeaseKey::try_new("catalog")?;
     let outcome = with_server(Policy { frame_limit: FRAME_LIMIT, ..POLICY }, async |listener, cleaning, _| {
         let mut client = BufReader::new(connect(listener).await?);
         let oversized = format!("{}\n", " ".repeat(FRAME_LIMIT.get() + 1));
         let batch = [
             oversized.as_bytes(),
             b"\xff\n{\n",
-            b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"hold\",\"params\":{\"label\":\"unowned\",\"grace\":0}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"hold\",\"params\":{\"key\":\"unowned\",\"grace\":0}}\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"unknown\"}\n",
             b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n",
-            b"{\"jsonrpc\":\"2.0\",\"id\":\"hold-catalog\",\"method\":\"hold\",\"params\":{\"label\":\"catalog\"}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":\"hold-catalog\",\"method\":\"hold\",\"params\":{\"key\":\"catalog\"}}\n",
         ];
         client.get_mut().write_all(&batch.concat()).await?;
         for expected in [
@@ -217,8 +217,8 @@ async fn startup_reports_readiness_and_preserves_the_childs_refusal() -> Result<
     let refusal: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"address already in use\"}}\n";
     let stale: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":\"listening\"}\n";
     wait_ready(listening).await?;
-    assert_matches!(wait_ready(refusal).await, Err(SessionError::Refused(error)) if error.code == -32603 && error.message == "address already in use" && error.data.is_none());
-    assert_matches!(wait_ready(stale).await, Err(SessionError::Identity { expected, received }) if expected == "null" && received == "0");
+    assert_matches!(wait_ready(refusal).await, Err(LeaseError::Refused(error)) if error.code == -32603 && error.message == "address already in use" && error.data.is_none());
+    assert_matches!(wait_ready(stale).await, Err(LeaseError::Identity { expected, received }) if expected == "null" && received == "0");
 
     let mut success = Vec::new();
     let mut failure = Vec::new();
@@ -233,7 +233,7 @@ async fn startup_reports_readiness_and_preserves_the_childs_refusal() -> Result<
 
 #[tokio::test(start_paused = true)]
 async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline() -> Result<(), Failure> {
-    let (shared, separate) = (Label::try_new("shared")?, Label::try_new("separate")?);
+    let (shared, separate) = (LeaseKey::try_new("shared")?, LeaseKey::try_new("separate")?);
     let outcome = with_server(POLICY, async |listener, cleaning, _| {
         let mut first = Client::new(connect(listener).await?);
         let mut last = Client::new(connect(listener).await?);
@@ -276,7 +276,7 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
 
 #[tokio::test(start_paused = true)]
 async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders() -> Result<(), Failure> {
-    let (fixture, unrelated) = (Label::try_new("fixture")?, Label::try_new("unrelated")?);
+    let (fixture, unrelated) = (LeaseKey::try_new("fixture")?, LeaseKey::try_new("unrelated")?);
     let cause = "fixture directory remained busy";
     let outcome = with_server(POLICY, async |listener, cleaning, _| {
         let mut owner = Client::new(connect(listener).await?);
@@ -286,7 +286,7 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
 
         let release = async {
             assert_matches!(owner.release_now(&fixture).await,
-                Err(SessionError::Refused(error)) if error.code == -32603 && error.message == format!("could not clean session `fixture`: {cause}") && error.data.is_none());
+                Err(LeaseError::Refused(error)) if error.code == -32603 && error.message == format!("could not clean `fixture`: {cause}") && error.data.is_none());
         };
         let fail_cleanup = async {
             let cleanup = next_cleanup(cleaning).await?;
@@ -297,7 +297,7 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
             assert_eq!(
                 response(&mut waiting).await?,
                 json!({
-                    "jsonrpc":"2.0", "id":"waiting", "error":{"code":-32603, "message":format!("could not clean session `fixture`: {cause}")}
+                    "jsonrpc":"2.0", "id":"waiting", "error":{"code":-32603, "message":format!("could not clean `fixture`: {cause}")}
                 })
             );
             Ok::<_, Failure>(())
@@ -336,13 +336,13 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
 
 #[tokio::test(start_paused = true)]
 async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> Result<(), Failure> {
-    let timed = Label::try_new("timed")?;
+    let timed = LeaseKey::try_new("timed")?;
     let phase = Duration::from_millis(20);
     let lifetime = phase * 2;
     let outcome = with_server(POLICY, async |listener, cleaning, _| {
         let mut first = Client::new(connect(listener).await?);
         let mut observer = Client::new(connect(listener).await?);
-        assert_matches!(first.hold_for(&timed, Duration::ZERO).await, Err(SessionError::InvalidLifetime { ttl }) if ttl.is_zero());
+        assert_matches!(first.hold_for(&timed, Duration::ZERO).await, Err(LeaseError::InvalidLifetime { ttl }) if ttl.is_zero());
         first.hold_for(&timed, lifetime).await?;
         let opened = Instant::now();
         drop(first);
@@ -377,7 +377,7 @@ async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> 
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owners() -> Result<(), Failure> {
-    let (alpha, beta, queued, live) = (Label::try_new("alpha")?, Label::try_new("beta")?, Label::try_new("queued")?, Label::try_new("live")?);
+    let (alpha, beta, queued, live) = (LeaseKey::try_new("alpha")?, LeaseKey::try_new("beta")?, LeaseKey::try_new("queued")?, LeaseKey::try_new("live")?);
     let policy = Policy { cleanup_concurrency: NonZero::<usize>::MIN.saturating_add(1), ..POLICY };
     let outcome = with_server(policy, async |listener, cleaning, stop| {
         let mut active = Client::new(connect(listener).await?);
@@ -395,7 +395,7 @@ async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owner
         assert_eq!(active.status().await?.leases.get(&queued), Some(&LeaseState::Queued { waiters: 0 }));
 
         stop.send(()).map_err(|()| io::Error::other("session stopped before shutdown was requested"))?;
-        assert_matches!(active.closed().await, SessionError::Closed, "shutdown closes live connections before draining");
+        assert_matches!(active.closed().await, LeaseError::Closed, "shutdown closes live connections before draining");
         started.remove(&beta).ok_or_else(|| io::Error::other("beta cleanup did not start"))?.settle(Ok(()))?;
         let cleanup = next_cleanup(cleaning).await?;
         assert_eq!(cleanup.label, queued);
@@ -423,7 +423,7 @@ async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owner
 #[tokio::test(start_paused = true)]
 async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -> Result<(), Failure> {
     let wait = GRACE * 2;
-    let label = Label::try_new("slow-cleanup")?;
+    let label = LeaseKey::try_new("slow-cleanup")?;
     let policy = Policy { max_connections: Some(NonZero::<usize>::MIN), connection_timeout: Some(wait), shutdown_drain: Some(wait), clean_on_shutdown: true, ..POLICY };
     let outcome = with_server(policy, async |listener, cleaning, stop| {
         let connected = Instant::now();
@@ -431,7 +431,7 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
         stalled.ping().await?;
         let mut admitted = Client::new(connect(listener).await?);
         let close = async {
-            assert_matches!(stalled.closed().await, SessionError::Closed);
+            assert_matches!(stalled.closed().await, LeaseError::Closed);
             assert_eq!(Instant::now().duration_since(connected), wait);
         };
         let admission = async {
@@ -446,7 +446,7 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
         admitted.ping().await?;
 
         stop.send(()).map_err(|()| io::Error::other("session already stopped"))?;
-        assert_matches!(admitted.closed().await, SessionError::Closed);
+        assert_matches!(admitted.closed().await, LeaseError::Closed);
         let mut cleanup = next_cleanup(cleaning).await?;
         assert_eq!(cleanup.label, label);
         let draining = Instant::now();
@@ -455,7 +455,7 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
         Ok(())
     })
     .await?;
-    assert_matches!(outcome.stop, Err(SessionError::DrainTimeout { timeout }) if timeout == wait);
+    assert_matches!(outcome.stop, Err(LeaseError::DrainTimeout { timeout }) if timeout == wait);
     assert!(outcome.failed_cleanups.is_empty(), "a dropped callback has no driver failure");
     assert_eq!(outcome.remaining, BTreeMap::from([(label, LeaseState::Cleaning { waiters: 0 })]));
     Ok(())

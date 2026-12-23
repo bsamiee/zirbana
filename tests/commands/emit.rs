@@ -53,7 +53,7 @@ fn folder(files: &[(&str, &str)]) -> io::Result<TempDir> {
 
 fn engine(root: &Path, arguments: &[&str]) -> Command {
     let mut command = super::engine(root);
-    command.args(arguments).env("PYTHONPATH", SDK).env("PYTHONDONTWRITEBYTECODE", "1").env_remove("PYTHONHOME").env_remove("ZIRBANA_RUNNER");
+    command.args(arguments).env("PYTHONPATH", SDK).env("PYTHONDONTWRITEBYTECODE", "1").env_remove("PYTHONHOME");
     command
 }
 
@@ -72,7 +72,7 @@ fn listed(folder: &Path) -> io::Result<BTreeSet<PathBuf>> {
 #[track_caller]
 fn document(output: &Output) -> Result<Value, Failure> {
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "status: {}", String::from_utf8_lossy(&output.stderr));
-    Ok(zirbana::wire::read(&output.stdout)?)
+    Ok(zirbana::decoding::read(&output.stdout)?)
 }
 
 #[track_caller]
@@ -91,8 +91,8 @@ fn each_declaration_host_preserves_the_owners_and_targets_on_the_wire(#[case] fi
     let wanted = include_str!("../fixtures/definitions/queue-homes/document.json").replace("<version>", VERSION);
     let root = folder(&[(file, source)])?;
     let before = listed(root.path())?;
-    let output = engine(root.path(), &["emit"]).output()?;
-    assert_eq!((document(&output)?, listed(root.path())?), (zirbana::wire::read::<Value>(wanted.as_bytes())?, before), "{file}");
+    let output = engine(root.path(), &["config"]).output()?;
+    assert_eq!((document(&output)?, listed(root.path())?), (zirbana::decoding::read::<Value>(wanted.as_bytes())?, before), "{file}");
     Ok(())
 }
 
@@ -121,7 +121,7 @@ studio = backend("studio", local={"containers": [
 )]
 fn hosts_preserve_explicit_nested_null_and_omit_unsupplied_builder_fields(#[case] file: &str, #[case] source: &str) -> Result<(), Failure> {
     let root = folder(&[(file, source)])?;
-    let found = document(&engine(root.path(), &["emit"]).output()?)?;
+    let found = document(&engine(root.path(), &["config"]).output()?)?;
     assert_eq!(
         found,
         json!({"schema": VERSION, "backend": "studio", "local": {"containers": [
@@ -160,7 +160,7 @@ studio = backend("studio", apps=[shop, worker])
 )]
 fn hosts_report_both_independently_unresolved_build_settings(#[case] shop: u32, #[case] worker: u32, #[case] file: &str, #[case] source: &str) -> io::Result<()> {
     let root = folder(&[(file, source)])?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["config"]).output()?;
     assert_failed(&output, ExitCode::DataErr, &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut reports = stderr.lines().filter_map(|line| line.split_once("written at ").map(|(_, diagnostic)| diagnostic)).collect::<Vec<_>>();
@@ -200,7 +200,7 @@ fn hosts_report_both_independently_unresolved_build_settings(#[case] shop: u32, 
 )]
 fn definition_prints_its_document_alone_on_stdout_and_its_own_writes_and_warnings_on_stderr(#[case] files: &[(&str, &str)], #[case] document: &str, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
-    let output = engine(root.path(), &["emit"]).env_remove("NODE_NO_WARNINGS").env_remove("NODE_REDIRECT_WARNINGS").env_remove("PYTHONWARNINGS").output()?;
+    let output = engine(root.path(), &["config"]).env_remove("NODE_NO_WARNINGS").env_remove("NODE_REDIRECT_WARNINGS").env_remove("PYTHONWARNINGS").output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let wanted = document.replace("<version>", VERSION).replace("<large argument>", &"å".repeat(1 << 20));
     let differs = output.stdout.iter().zip(wanted.bytes()).position(|(&found, wanted)| found != wanted);
@@ -214,9 +214,9 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_writes_and_warning
 #[case::python("backend.py", PYTHON)]
 fn definition_changed_between_two_runs_prints_its_new_document(#[case] file: &str, #[case] definition: &str) -> Result<(), Failure> {
     let root = folder(&[(file, definition)])?;
-    let first = document(&engine(root.path(), &["emit"]).output()?)?;
+    let first = document(&engine(root.path(), &["config"]).output()?)?;
     fs_err::write(root.path().join(file), definition.replace("<version>", VERSION).replace("tools", "shops"))?;
-    let second = document(&engine(root.path(), &["emit"]).output()?)?;
+    let second = document(&engine(root.path(), &["config"]).output()?)?;
     let want = ["tools", "shops"].map(|backend| json!({ "schema": VERSION, "backend": backend }));
     assert_eq!([first, second], want, "the document of each run, the second at once after its definition changed by no byte of its length");
     Ok(())
@@ -236,7 +236,7 @@ fn definition_changed_between_two_runs_prints_its_new_document(#[case] file: &st
 )]
 fn caller_setting_that_would_keep_the_runner_from_the_definition_leaves_the_run_as_written(#[case] files: &[(&str, &str)], #[case] setting: (&str, &str)) -> Result<(), Failure> {
     let root = folder(files)?;
-    let printed = document(&engine(root.path(), &["emit"]).env(setting.0, setting.1).output()?)?;
+    let printed = document(&engine(root.path(), &["config"]).env(setting.0, setting.1).output()?)?;
     assert_eq!(printed, json!({ "schema": VERSION, "backend": "tools" }), "the document of a definition importing a file beside it, under {setting:?}");
     Ok(())
 }
@@ -252,19 +252,8 @@ fn caller_setting_that_would_keep_the_runner_from_the_definition_leaves_the_run_
 fn definition_prints_the_backend_its_module_evaluates_to(#[case] definition: (&str, &str), #[case] backend: &str) -> Result<(), Failure> {
     let root = folder(&[definition, ("input", "shops")])?;
     let input = fs_err::File::open(root.path().join("input"))?.into_file();
-    let output = Process::start(engine(root.path(), &["emit"]).stdin(input), Some(tempfile::tempfile()?))?.output()?;
+    let output = Process::start(engine(root.path(), &["config"]).stdin(input), Some(tempfile::tempfile()?))?.output()?;
     assert_eq!(document(&output)?, json!({ "schema": VERSION, "backend": backend }), "the backend as the module evaluated it, with the engine's stdin held from it");
-    Ok(())
-}
-
-#[test]
-fn runner_the_launcher_names_runs_a_definition_with_no_package_above_it() -> Result<(), Failure> {
-    let runner = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana/dist/definition.js"))?;
-    let root = TempDir::new()?;
-    fs_err::write(root.path().join("backend.ts"), DOCUMENT.replace("<version>", VERSION))?;
-    let runner = url::Url::from_file_path(runner).map_err(|()| io::Error::other("the launcher runner needs an absolute file URL"))?;
-    let output = engine(root.path(), &["emit"]).env("ZIRBANA_RUNNER", runner.as_str()).output()?;
-    assert_eq!(document(&output)?, json!({ "schema": VERSION, "backend": "tools" }), "the document, from a folder no `node_modules` sits above");
     Ok(())
 }
 
@@ -283,7 +272,7 @@ fn runner_the_launcher_names_runs_a_definition_with_no_package_above_it() -> Res
 )]
 fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, #[case] marker: &str, #[case] cause: &str) -> io::Result<()> {
     let root = folder(&[("backend.ts", source)])?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["config"]).output()?;
     assert_failed(&output, ExitCode::Config, &[marker, cause, FAILED]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let written = stderr.lines().find_map(|line| line.strip_suffix(marker)).ok_or_else(|| io::Error::other("the definition's stderr line"))?;
@@ -326,14 +315,14 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
     &["`backend.py` declares a backend JSON cannot hold: ", "Out of range float values", FAILED_PYTHON],
 )]
 #[case::document_already_in_its_folder(
-    &[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync(`${process.env.ZIRBANA_OUTDIR}/document.json`, "{}"); export default { schema: "<version>", backend: "tools" };"#)],
+    &[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync(`${process.argv.at(-2)}/document.json`, "{}"); export default { schema: "<version>", backend: "tools" };"#)],
     ExitCode::Config,
     &["EEXIST", "document.json", FAILED],
 )]
 #[case::document_the_engine_cannot_read(
     &[("backend.ts", r#"import { mkdirSync, writeFileSync } from "node:fs";
-mkdirSync(`${process.env.ZIRBANA_OUTDIR}/document.json`);
-writeFileSync(`${process.env.ZIRBANA_OUTDIR}/written.json`, "[]");
+mkdirSync(`${process.argv.at(-2)}/document.json`);
+writeFileSync(`${process.argv.at(-2)}/positions.json`, "[]");
 process.exit(0);"#)],
     ExitCode::IoErr,
     &["document.json", "Is a directory"],
@@ -345,7 +334,7 @@ process.exit(0);"#)],
 )]
 fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["config"]).output()?;
     assert_failed(&output, status, named);
     Ok(())
 }
@@ -354,7 +343,7 @@ fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&s
 fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
     let root = folder(&[("backend.ts", "import { writeFileSync } from 'node:fs'; writeFileSync('reached-ts', '');"), ("backend.py", "from pathlib import Path\nPath('reached-py').touch()\n")])?;
     let before = listed(root.path())?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["config"]).output()?;
     assert_failed(&output, ExitCode::Config, &["holds both `backend.ts` and `backend.py`", "a definition is one file"]);
     assert_eq!(listed(root.path())?, before, "neither entry point may run before definition selection succeeds");
     Ok(())
@@ -418,7 +407,7 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
 )]
 fn refused_document_names_its_primary_writer_and_only_related_writers(#[case] files: &[(&str, &str)], #[case] named: &[&str], #[case(default(&[]))] related: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["config"]).output()?;
     assert_failed(&output, ExitCode::DataErr, named);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let writers = stderr.lines().filter_map(|line| line.trim_start().strip_prefix("related: ")).collect::<Vec<_>>();
@@ -437,7 +426,7 @@ fn refused_document_names_its_primary_writer_and_only_related_writers(#[case] fi
 fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Path) -> io::Result<()>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(&[])?;
     made(root.path())?;
-    assert_failed(&engine(root.path(), &["emit"]).output()?, status, named);
+    assert_failed(&engine(root.path(), &["config"]).output()?, status, named);
     Ok(())
 }
 
@@ -447,11 +436,11 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
 #[case::runtime_writing_a_map_with_text_after_it(
     "backend.ts",
     Some(concat!(
-        "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$ZIRBANA_OUTDIR/document.json\"\n",
-        "printf '%s' '[[[], \"backend.ts\", 3]] []' > \"$ZIRBANA_OUTDIR/written.json\"\n",
+        "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$4/document.json\"\n",
+        "printf '%s' '[[[], \"backend.ts\", 3]] []' > \"$4/positions.json\"\n",
     )),
     ExitCode::Config,
-    &["definition `backend.ts`", "map of its records' sites"],
+    &["definition `backend.ts`", "map of source positions"],
 )]
 fn runtime_on_path_exits_its_status_and_names_the_fault(#[case] file: &str, #[case] node: Option<&str>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(&[(file, DOCUMENT)])?;
@@ -460,21 +449,21 @@ fn runtime_on_path_exits_its_status_and_names_the_fault(#[case] file: &str, #[ca
         fs_err::write(&path, script.replace("<version>", VERSION))?;
         fs_err::set_permissions(path, Permissions::from_mode(0o755))
     })?;
-    assert_failed(&engine(root.path(), &["emit"]).env("PATH", ".").output()?, status, named);
+    assert_failed(&engine(root.path(), &["config"]).env("PATH", ".").output()?, status, named);
     Ok(())
 }
 
 #[test]
 fn failed_run_under_quiet_still_reports_its_error() -> io::Result<()> {
     let root = folder(&[])?;
-    assert_failed(&engine(root.path(), &["-q", "emit"]).output()?, ExitCode::NoInput, &["error: ", "`backend.ts`", "`backend.py`"]);
+    assert_failed(&engine(root.path(), &["-q", "config"]).output()?, ExitCode::NoInput, &["error: ", "`backend.ts`", "`backend.py`"]);
     Ok(())
 }
 
 #[test]
 fn python_definition_failing_under_inspect_reports_its_throw_alone() -> io::Result<()> {
     let root = folder(&[("backend.py", "print('work reached Python')\nraise RuntimeError('definition broke')\n")])?;
-    let output = Process::start(engine(root.path(), &["emit"]).env("PYTHONINSPECT", "1"), Some(tempfile::tempfile()?))?.output()?;
+    let output = Process::start(engine(root.path(), &["config"]).env("PYTHONINSPECT", "1"), Some(tempfile::tempfile()?))?.output()?;
     assert_failed(&output, ExitCode::Config, &["work reached Python", "Traceback (most recent call last):", "backend.py\", line 2, in <module>", "RuntimeError: definition broke", FAILED_PYTHON]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((stderr.matches("Traceback").count(), stderr.matches("SystemExit").count()), (1, 0), "one traceback for the user definition: {stderr}");
@@ -487,7 +476,7 @@ fn python_definition_failing_under_inspect_reports_its_throw_alone() -> io::Resu
 #[case::document(&[("backend.ts", DOCUMENT)], ExitCode::Ok, &[])]
 #[case::killed_after_writing_into_its_folder(
     &[("backend.ts", r#"import { writeFileSync, writeSync } from "node:fs";
-writeFileSync(`${process.env.ZIRBANA_OUTDIR}/kept`, "definition data");
+writeFileSync(`${process.argv.at(-2)}/kept`, "definition data");
 writeSync(2, "wrote definition data\n");
 process.kill(process.pid, "SIGKILL");"#)],
     ExitCode::Config,
@@ -497,7 +486,7 @@ fn run_removes_its_scratch_and_preserves_a_siblings_files(#[case] files: &[(&str
     let (root, temporary) = (folder(files)?, folder(&[("zirbana-2147483647-other/held", "another run's data")])?);
     let before = listed(root.path())?;
     let held = listed(temporary.path())?;
-    let output = engine(root.path(), &["emit"]).env("TMPDIR", temporary.path()).output()?;
+    let output = engine(root.path(), &["config"]).env("TMPDIR", temporary.path()).output()?;
     assert_eq!(
         (ExitCode::try_from(output.status), listed(temporary.path())?, listed(root.path())?),
         (Ok(status), held, before),
@@ -520,7 +509,7 @@ fn reader_that_closed_stdout_ends_a_document_past_the_pipe_buffer_as_success() -
     let (reader, writer) = io::pipe()?;
     drop(reader);
     let root = folder(&[("backend.ts", long)])?;
-    let output = engine(root.path(), &["emit"]).stdout(writer).output()?;
+    let output = engine(root.path(), &["config"]).stdout(writer).output()?;
     assert_eq!((ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr)), (Ok(ExitCode::Ok), "".into()), "status, and an empty stderr");
     Ok(())
 }
@@ -530,8 +519,8 @@ fn stdout_the_engine_cannot_write_exits_io_err() -> io::Result<()> {
     let root = folder(&[("backend.ts", DOCUMENT)])?;
     let entry = root.path().join("backend.ts");
     let reader = fs_err::File::open(&entry)?.into_file();
-    let output = engine(root.path(), &["emit"]).stdout(reader).output()?;
-    assert_failed(&output, ExitCode::IoErr, &["could not print the document", &io::Error::from(rustix::io::Errno::BADF).to_string()]);
+    let output = engine(root.path(), &["config"]).stdout(reader).output()?;
+    assert_failed(&output, ExitCode::IoErr, &["could not print the result", &io::Error::from(rustix::io::Errno::BADF).to_string()]);
     assert_eq!(fs_err::read_to_string(entry)?, DOCUMENT.replace("<version>", VERSION));
     Ok(())
 }
@@ -541,7 +530,7 @@ fn report_on_a_closed_stderr_exits_by_its_io_error() -> io::Result<()> {
     let (reader, writer) = io::pipe()?;
     drop(reader);
     let root = folder(&[])?;
-    let output = engine(root.path(), &["emit"]).stderr(writer).output()?;
+    let output = engine(root.path(), &["config"]).stderr(writer).output()?;
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::TempFail), b"".as_slice()), "status of a broken pipe, and an empty stdout");
     Ok(())
 }
@@ -551,7 +540,7 @@ fn report_into_a_file_past_its_size_limit_exits_io_err() -> io::Result<()> {
     let root = folder(&[])?;
     let mut command = Command::new("sh");
     command
-        .args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" emit 2> out"#, env!("CARGO_BIN_EXE_zirbana")])
+        .args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" config 2> out"#, env!("CARGO_BIN_EXE_zirbana")])
         .current_dir(&root)
         .env("HOME", root.path())
         .env_remove("ZIRBANA_DIR")
@@ -576,7 +565,7 @@ fn a_definition_that_never_prints_ends_as_a_temporary_failure_at_a_signal_and_en
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-writeFileSync(join(process.env.ZIRBANA_OUTDIR, "waiting"), "held by the definition");
+writeFileSync(join(process.argv.at(-2), "waiting"), "held by the definition");
 const child = spawn(process.execPath, ["--input-type=module", "--eval", `
 import { connect } from "node:net";
 const connection = connect(process.env.ZIRBANA_TRIAL_SOCKET);
@@ -590,7 +579,7 @@ export default { schema: "<version>", backend: "tools" };
     let socket = sockets.path().join("definition.sock");
     let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
-    let mut engine = Process::start(engine(root.path(), &["emit"]).env("ZIRBANA_TRIAL_SOCKET", socket).env("TMPDIR", temporary.path()), Some(tempfile::tempfile()?))?;
+    let mut engine = Process::start(engine(root.path(), &["config"]).env("ZIRBANA_TRIAL_SOCKET", socket).env("TMPDIR", temporary.path()), Some(tempfile::tempfile()?))?;
     let mut definition = BufReader::new(accepted(&listener)?);
     let mut ready = String::new();
     definition.read_line(&mut ready)?;

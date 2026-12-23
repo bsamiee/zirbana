@@ -1,12 +1,16 @@
 #![feature(array_try_from_fn, error_reporter, iter_next_chunk, iter_order_by)]
 
-pub mod access;
-pub mod devices;
+pub mod cloud_init;
+pub mod commands;
+pub mod docker;
 mod errors;
-pub mod host;
-pub mod network;
-pub mod storage;
+pub mod facts;
+pub mod files;
+mod machine;
+pub mod packages;
+#[cfg(feature = "opentelemetry")]
+mod statistics;
+pub mod sysctl;
 
-mod probe;
-
-pub use errors::{Evidence, MachineError};
+pub use errors::MachineError;
+pub use machine::Machine;

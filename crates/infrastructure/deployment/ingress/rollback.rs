@@ -3,10 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, stream};
 use validated::Validated;
-use zirbana::identity::{Id, Kind};
 use zirbana::names::Name;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::Project;
+use zirbana::reference::{Id, Kind};
+use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
@@ -90,8 +89,8 @@ pub(crate) async fn rollback(
         .map_err(DeploymentError::observations)?;
     let backends = backend_locations(owner.name(), resolved.iter().map(|(_, live)| live))?;
     let addresses = resolved.into_iter().map(|(archived, (live, _))| (archived, live)).collect();
-    let routes = prior.release.configuration()?.rebound(&addresses)?;
-    let release = Release { configuration: routes.configuration()?, backends, names: prior.release.names };
+    let routes = prior.release.configuration()?.with_upstreams(&addresses)?;
+    let release = Release { configuration: routes.render()?, backends, names: prior.release.names };
     let id = OperationId { revision: transition, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
     gateway.switch(proxy, release, Some(&current.release.configuration()?), (claim, id), (within, bound), async |_, _| Ok(())).await
 }

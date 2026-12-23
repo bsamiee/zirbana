@@ -10,9 +10,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
-use zirbana::identity::{Id, Kind};
 use zirbana::machine::StorageDisposition;
 use zirbana::names::{Domain, Name};
+use zirbana::reference::{Id, Kind};
 
 use crate::errors::{JournalConflict, StateFailure};
 use crate::unit::Revision;

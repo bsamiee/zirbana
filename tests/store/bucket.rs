@@ -14,9 +14,9 @@ use oci_spec::image::Digest;
 use semver::Version;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
-use zirbana::definition::{DocumentError, Project};
 use zirbana::errors::{By, Field, Refusal, Subject};
 use zirbana::names::Name;
+use zirbana::project::{DocumentError, Project};
 use zirbana_state::bucket::{ObjectKind, StateKey, Store, object};
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
 use zirbana_state::errors::StateFailure;
@@ -80,7 +80,7 @@ fn a_backup_cannot_target_the_backends_state_bucket() {
 #[test]
 fn a_claim_preserves_its_holder_wire_fields() -> Result<(), Failure> {
     const LOCK: &str = include_str!("../fixtures/store/lock.json");
-    assert_eq!(serde_json::to_value(ann()?)?, zirbana::wire::read::<Value>(LOCK.as_bytes())?, "user, host, engine version, command, and start, and no expiry");
+    assert_eq!(serde_json::to_value(ann()?)?, zirbana::decoding::read::<Value>(LOCK.as_bytes())?, "user, host, engine version, command, and start, and no expiry");
     Ok(())
 }
 
@@ -110,7 +110,7 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
     let holder = ann()?;
     let contender = Holder { user: "bob".into(), ..holder.clone() };
     let later = include_str!("../fixtures/store/lock.json").trim_end().replace('}', r#","pid":4242}"#);
-    let held: Value = zirbana::wire::read(later.as_bytes())?;
+    let held: Value = zirbana::decoding::read(later.as_bytes())?;
     let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":held, "state":null, "credentials":null, "history":null, "archive":null});
     let peer = tokio::task::spawn_blocking(move || {
         let request = server.recv_timeout(Duration::from_secs(15))?.ok_or_else(|| io::Error::other("S3 peer received no request for the active record"))?;
@@ -148,7 +148,7 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
                 Method::Put => {
                     let tag = stored.get("version").ok_or_else(|| io::Error::other("missing record version"))?.to_string();
                     assert!(request.headers().iter().any(|value| value.field.equiv("If-Match") && value.value.as_str() == tag));
-                    let incoming: Value = zirbana::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
+                    let incoming: Value = zirbana::decoding::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
                     if !refused && incoming.get("state") != stored.get("state") {
                         refused = true;
                         request.respond(Response::from_string("<Error><Code>AccessDenied</Code></Error>").with_status_code(403))?;
@@ -178,50 +178,6 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
 }
 
 #[tokio::test]
-async fn a_refused_import_releases_only_the_legacy_claim_it_acquired() -> Result<(), Box<dyn core::error::Error>> {
-    let (server, store) = bucket(Name::try_new("tools")?)?;
-    let identity = age::pq::Identity::generate();
-    let sealed = age::encrypt(&identity.to_public(), b"account")?;
-    let root = StateKey::from(identity);
-    let peer = tokio::task::spawn_blocking(move || -> io::Result<()> {
-        let mut claim = Vec::new();
-        let mut refused = false;
-        let tag = header("ETag", "\"original\"")?;
-        loop {
-            let mut request = server.recv_timeout(Duration::from_secs(5))?.ok_or_else(|| io::Error::other("legacy lock was never released"))?;
-            let path = request.url().split('?').next().unwrap_or_default();
-            match (request.method(), path) {
-                (Method::Get, "/tools-state/tools/account/state" | "/tools-state/tools/account/credentials.age") =>
-                    request.respond(Response::from_string("<Error><Code>NoSuchKey</Code></Error>").with_status_code(404))?,
-                (Method::Get, "/tools-state/tools/account/state.age") => request.respond(Response::from_data(sealed.clone()).with_header(tag.clone()))?,
-                (Method::Get, "/tools-state/" | "/tools-state") => request.respond(Response::from_string("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"))?,
-                (Method::Put, "/tools-state/tools/account/lock") => {
-                    assert!(request.headers().iter().any(|field| field.field.equiv("If-None-Match") && field.value == "*"));
-                    request.as_reader().read_to_end(&mut claim)?;
-                    request.respond(Response::empty(200).with_header(tag.clone()))?;
-                }
-                (Method::Get, "/tools-state/tools/account/lock") => request.respond(Response::from_data(claim.clone()).with_header(tag.clone()))?,
-                (Method::Put, "/tools-state/tools/account/state") => {
-                    assert!(request.headers().iter().any(|field| field.field.equiv("If-None-Match") && field.value == "*"));
-                    refused = true;
-                    request.respond(Response::from_string("<Error><Code>AccessDenied</Code></Error>").with_status_code(403))?;
-                }
-                (Method::Delete, "/tools-state/tools/account/lock") => {
-                    assert!(refused && request.headers().iter().any(|header| header.field.equiv("If-Match") && header.value == tag.value));
-                    return request.respond(Response::empty(204));
-                }
-                step => return Err(io::Error::other(format!("unexpected import request {step:?}"))),
-            }
-        }
-    });
-    let result = store.import_legacy(&Scope::Account, &root, &ann()?).await;
-    assert_matches!(result, Err(StateFailure::Answered { status, bucket, method, object, .. })
-        if status.as_u16() == 403 && bucket == "tools-state" && method.as_str() == "PUT" && object == "tools/account/state");
-    peer.await??;
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_second_claim_finishes_archiving_an_already_published_release() -> Result<(), Box<dyn core::error::Error>> {
     const CURRENT: &str = "/tools-state/tools/environment/production/state";
     let holder = ann()?;
@@ -244,7 +200,7 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
                 (Method::Get, CURRENT) => request.respond(Response::from_string(current.to_string()).with_header(tag.clone()))?,
                 (Method::Put, CURRENT) => {
                     assert!(request.headers().iter().any(|value| value.field.equiv("If-Match") && value.value == tag.value), "a mutable object uses its last observed ETag");
-                    current = zirbana::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
+                    current = zirbana::decoding::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
                     writes += 1;
                     tag = header("ETag", &format!("\"{writes}\""))?;
                     request.respond(Response::empty(200).with_header(tag.clone()))?;

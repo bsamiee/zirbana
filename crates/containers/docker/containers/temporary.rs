@@ -1,0 +1,74 @@
+use core::pin::pin;
+
+use bollard::container::AttachContainerResults;
+use bollard::errors::Error;
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
+use tokio::time::timeout;
+
+use crate::client::{Docker, joined};
+use crate::containers::exec::{Exit, Limits, Output, collect};
+use crate::errors::DockerError;
+use crate::projects::warn;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+#[must_use]
+pub struct Temporary {
+    docker: Docker,
+    id: Option<String>,
+}
+
+impl Temporary {
+    pub async fn create(docker: &Docker, body: ContainerCreateBody, platform: Option<String>) -> Result<Self, DockerError> {
+        let docker = docker.clone();
+        let creating = tokio::spawn(async move {
+            let options = CreateContainerOptions { platform: platform.unwrap_or_default(), ..CreateContainerOptions::default() };
+            let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await?;
+            warn(&id, warnings);
+            Ok(Self { docker, id: Some(id) })
+        });
+        joined(creating.await)?
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str { self.id.as_deref().unwrap_or_default() }
+
+    pub async fn run(&self, limits: Limits) -> Result<Output, DockerError> {
+        let id = self.id();
+        timeout(limits.within, async {
+            let options = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
+            let AttachContainerResults { output, input: _ } = self.docker.api().attach_container(id, Some(options)).await?;
+            let mut start = pin!(async { self.docker.api().start_container(id, None).await.map_err(DockerError::from) });
+            let mut reading = pin!(collect(output, id, limits.bytes));
+            let captured = tokio::select! {
+                settled = &mut start => { settled?; reading.await? }
+                captured = &mut reading => { let captured = captured?; start.await?; captured }
+            };
+            match self.docker.wait_exit(id, None).await? {
+                Exit { status, message: Some(error) } => Err(DockerError::Wait { container: id.to_owned(), source: Error::DockerContainerWaitError { error, code: status } }),
+                Exit { status, .. } => Ok(Output { status, ..captured }),
+            }
+        })
+        .await
+        .map_err(|source| DockerError::TimedOut { subject: id.to_owned(), source })?
+    }
+
+    pub async fn close(mut self) -> Result<(), DockerError> {
+        let Some(id) = self.id.take() else { return Ok(()) };
+        let docker = self.docker.clone();
+        joined(tokio::spawn(async move { docker.remove(&id).await }).await)?
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let (Some(id), Ok(runtime)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
+            let docker = self.docker.clone();
+            drop(runtime.spawn(async move {
+                drop(docker.remove(&id).await.inspect_err(|error| tracing::warn!(container = id, %error, "could not remove a temporary container")));
+            }));
+        }
+    }
+}

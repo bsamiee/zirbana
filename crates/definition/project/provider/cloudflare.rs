@@ -1,23 +1,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::contract::builder;
 use crate::names::VariableName;
+use crate::reference::ZoneId;
+use crate::schema::{Annotation, builder};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
-
-pub const REGION: &str = "auto";
-pub const ENDPOINT: &str = "R2_ENDPOINT";
-pub const ACCESS_KEY_ID: &str = "R2_ACCESS_KEY_ID";
-pub const SECRET_ACCESS_KEY: &str = "R2_SECRET_ACCESS_KEY";
-pub const SESSION_TOKEN: &str = "R2_SESSION_TOKEN";
-pub const R2_CREDENTIAL: &[&[&str]] = &[&[ACCESS_KEY_ID, SECRET_ACCESS_KEY, ENDPOINT]];
-
-pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN]];
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -44,5 +32,16 @@ pub struct Tunnel {
     #[serde(default)]
     pub cache: bool,
     #[schemars(description = "Credential prefix for the account managing this tunnel.")]
+    pub credential: Option<VariableName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "CloudflareZone")]
+pub struct Zone {
+    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    pub id: ZoneId,
+    #[schemars(description = "The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.")]
+    pub account: Option<String>,
     pub credential: Option<VariableName>,
 }

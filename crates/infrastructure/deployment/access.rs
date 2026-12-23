@@ -4,7 +4,6 @@ use core::str::FromStr;
 use std::collections::BTreeMap;
 use std::error::Report;
 use std::ffi::OsString;
-use std::process::ExitCode;
 
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ExecConfig};
 use bollard::query_parameters::LogsOptions;
@@ -14,34 +13,31 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana::catalog::Member;
-use zirbana::definition::Document;
-use zirbana::host::SYSTEM;
 use zirbana::host::paths::{Directory, EngineHome, Location};
-use zirbana::identity::{Id, Kind, LOCAL, Owner, ProcessReference};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
-use zirbana::secret::Generated;
-use zirbana::service::Request;
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::project::{Label, Project, labelled, project};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind, LOCAL, Owner, ProcessReference};
+use zirbana::resource::Request;
+use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::{Generated, Member};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, InstanceForm};
-use zirbana_shares::errors::ShareFailure;
 use zirbana_ssh::SshError;
-use zirbana_ssh::connection::Connection;
-use zirbana_ssh::exec::Privilege;
+use zirbana_ssh::commands::Privilege;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_state::record::Record;
-use zirbana_terminal::TerminalError;
+use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::{CapturedExit, Termination};
+use zirbana_terminal::process::{ExitStatus, Output};
 
 use crate::application::process::process_name;
 use crate::host::{Host, Run, processors};
+use crate::ownership::{WorkloadLabel, labelled, project};
 use crate::plan::{Target, local_resources};
+use crate::shares::RecordError;
 use crate::{Cancel, DeploymentError, DriverError, inventory, remote};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -71,7 +67,7 @@ enum Intent {
 
 #[derive(Debug)]
 enum Destination {
-    Machine { machine: Name, connection: Connection },
+    Machine { machine: Name, connection: zirbana_ssh::Client },
     Container(Box<Container>),
 }
 
@@ -211,7 +207,8 @@ impl Container {
         let account = account
             .map(|(instance, user)| {
                 let stored = record.instances.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
-                let password = stored.share_secret(user, Generated::Password).ok_or_else(|| ShareFailure::Keyless { instance: instance.clone(), share: user.clone(), word: Generated::Password })?;
+                let password =
+                    stored.share_secret(user, Generated::Password).ok_or_else(|| RecordError::TenantSecret { instance: instance.clone(), tenant: user.clone(), word: Generated::Password })?;
                 Ok::<_, DeploymentError>((user.as_str(), password.expose_secret()))
             })
             .transpose()?;
@@ -222,7 +219,7 @@ impl Container {
                 (["psql", "-X", "--host=127.0.0.1", "-U", database, "-d", database].map(str::to_owned).into(), Some(vec![format!("PGPASSWORD={password}")])),
             (Client::Redis { member, .. }, None) => (vec![format!("{member}-cli")], None),
             (Client::Redis { member, .. }, Some((user, password))) => {
-                let variable = zirbana::catalog::redis::client_auth(*member).ok_or(ShareFailure::Unshared { member: *member })?;
+                let variable = crate::services::definitions::valkey::client_auth(*member).ok_or(RecordError::Tenants { member: *member })?;
                 (vec![format!("{member}-cli"), "--user".to_owned(), user.to_owned()], Some(vec![format!("{variable}={password}")]))
             }
         };
@@ -259,7 +256,7 @@ impl Address {
                 if let Some(name) = selected.filter(|&name| explicit.is_some() || name != &here) {
                     return Err(missing(name));
                 }
-                let docker = zirbana_docker::endpoint::local(SYSTEM, EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
+                let docker = crate::development::guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
                 (project(&document.backend, &here), vec![(here, Ok(docker))], None, Snapshot::default())
             }
             Some(named) => {
@@ -268,7 +265,7 @@ impl Address {
                     return Err(missing(peer));
                 }
                 let (held, native) = inventory::access_inputs(document, named, host).await;
-                let accounts = zirbana_vendors::account::Accounts::new(&held.names, native);
+                let accounts = crate::accounts::Accounts::new(&held.names, native);
                 let (mut reached, state) = remote::access(document, named, host, &held, &accounts, machines.clone(), bound).await?;
                 let mut connections = machines.map(|node| {
                     let name = node.id.name();
@@ -293,7 +290,7 @@ impl Address {
                         if bare == Some(&name) {
                             shell = connection.as_ref().ok().map(|connection| Destination::Machine { machine: name.clone(), connection: connection.clone() });
                         }
-                        (name, connection.and_then(|connection| Ok(dialed(&connection)?)))
+                        (name, connection.and_then(|connection| Ok(Docker::connect(zirbana_docker::Host::from(&connection))?)))
                     })
                     .collect();
                 (project(&document.backend, named.id.name()), engines, shell, state)
@@ -385,7 +382,7 @@ impl Address {
         let actual = container.names.as_deref()?.first()?.trim_start_matches('/');
         let stored = labelled(labels, Label::Name)?;
         let id = container.id?;
-        match labelled(labels, Label::Application) {
+        match labelled(labels, WorkloadLabel::Application) {
             Some(label) => {
                 let reference = ProcessReference::from_hostname(label).ok()?;
                 let (app, process) = (reference.app.name(), &reference.process);
@@ -403,7 +400,7 @@ impl Address {
             }
             None => {
                 let identity = stored.parse::<Id<{ Kind::Container }>>().ok()?;
-                (actual == zirbana_docker::project::name(project, identity.name())).then_some(())?;
+                (actual == project.container_name(identity.name())).then_some(())?;
                 let selected = services.get(identity.name());
                 match (&self.subject, selected) {
                     (_, Some((target, client))) => Some((target.clone(), id, client.clone())),
@@ -426,9 +423,9 @@ fn unavailable(address: &str, reason: impl Into<String>) -> DeploymentError { De
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn connect(run: &mut Run, document: &Document, target: &Target, host: &Host, address: &Address, command: &[OsString]) -> Result<ExitCode, DeploymentError> {
+pub async fn connect(run: &mut Run, document: &Document, target: &Target, host: &Host, address: &Address, command: &[OsString]) -> Result<ExitStatus, DeploymentError> {
     let destination = run.bounded(async || opened(document, target, host, address, command).await).await?;
-    run.interruptible(async || destination.attach(command, Console::stdio()?).await.map(ExitCode::from)).await
+    run.interruptible(async || destination.attach(command, Console::stdio()?).await).await
 }
 
 pub async fn connect_captured(
@@ -439,32 +436,30 @@ pub async fn connect_captured(
     address: &Address,
     command: &[OsString],
     (input, stdout, stderr): (Option<&[u8]>, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
-) -> Result<CapturedExit<Cancel>, DeploymentError> {
+) -> Result<Output<Cancel>, DeploymentError> {
     let result = run
         .bounded(async || {
             let destination = opened(document, target, host, address, command).await?;
             destination.attach(command, Console::new(input.unwrap_or_default(), stdout, stderr, None)).await
         })
         .await;
-    let mut exit = CapturedExit::new(None, None);
-    match result {
-        Ok(Termination::Exited(code)) => exit.code = Some(code.into()),
-        Ok(Termination::Signalled(signal)) => exit.signal = Some(signal.as_raw()),
-        Err(DeploymentError::Ended { cancel, .. }) => exit.interruption = Some(cancel),
-        Err(
-            DeploymentError::Terminal(TerminalError::SendInput(error) | TerminalError::ReadInput(error))
-            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::SendInput(error) | TerminalError::ReadInput(error), .. }),
-        ) => exit.input_error = Some(error),
-        Err(DeploymentError::Terminal(TerminalError::WriteOutput(error)) | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteOutput(error), .. })) =>
-            exit.stdout_error = Some(error),
-        Err(DeploymentError::Terminal(TerminalError::WriteError(error)) | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteError(error), .. })) => exit.stderr_error = Some(error),
+    let failure = match result {
+        Ok(status) => return Ok(Output::new(Some(status), None)),
+        Err(DeploymentError::Ended { cancel, .. }) => return Ok(Output::new(None, Some(cancel))),
+        Err(DeploymentError::Terminal(source) | DeploymentError::Ssh(SshError::ShellIo { source, .. })) => source,
         Err(error) => return Err(error),
+    };
+    let ended = Output::new(None, None);
+    match failure.operation {
+        Operation::ReadInput | Operation::SendInput => Ok(Output { input_error: Some(failure.source), ..ended }),
+        Operation::WriteOutput => Ok(Output { stdout_error: Some(failure.source), ..ended }),
+        Operation::WriteError => Ok(Output { stderr_error: Some(failure.source), ..ended }),
+        _ => Err(failure.into()),
     }
-    Ok(exit)
 }
 
 enum Channel {
-    Machine(Connection),
+    Machine(zirbana_ssh::Client),
     Container { docker: Docker, id: String, execution: Box<ExecConfig> },
 }
 
@@ -487,11 +482,11 @@ async fn opened(document: &Document, target: &Target, host: &Host, address: &Add
 }
 
 impl Channel {
-    async fn attach(self, command: &[OsString], console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<Termination, DeploymentError> {
+    async fn attach(self, command: &[OsString], console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<ExitStatus, DeploymentError> {
         match self {
             Self::Machine(connection) => {
                 let terminal = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
-                let launch = command.first().map(|_| (command, Privilege::Login));
+                let launch = command.first().map(|_| (command, Privilege::User));
                 Ok(connection.attach(launch, console, &terminal).await?)
             }
             Self::Container { docker, id, execution } => terminal::attached(&docker, &id, *execution, console).await,
@@ -532,7 +527,7 @@ pub async fn logs(
     };
     let (destination, _) = run.bounded(async || address.resolve(document, target, host, Intent::Logs).await).await?;
     let Destination::Container(container) = destination else { return Err(unavailable(&address.written, "choose a workload on the machine")) };
-    let print = async || terminal::print(container.docker.logs(&container.id, Some(options)), output).await;
+    let print = async || terminal::print(container.docker.api().logs(&container.id, Some(options)), output).await;
     if follow { run.held(print).await } else { run.bounded(print).await }
 }
 

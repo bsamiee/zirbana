@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::{nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
-use zirbana::catalog::MemberOverride;
-use zirbana::definition::{DocumentError, Project};
+use zirbana::app::process::{Attempts, Probe, Ready, Restart, Signal, Start, Stop, Supervision};
+use zirbana::container::{Container, Lifetime, Logs};
+use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
+use zirbana::environment::Local;
 use zirbana::errors::{By, Field, Refusal, Rule, Subject};
-use zirbana::host::Scope;
-use zirbana::identity::{Id, Kind};
-use zirbana::local::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program};
-use zirbana::measure::Size;
+use zirbana::machine::{Docker, DockerStart};
 use zirbana::names::Name;
-use zirbana::process::{Attempts, Keep, Lifetime, Probe, Ready, Restart, Signal, Start, Stop};
+use zirbana::project::{DocumentError, Project};
+use zirbana::quantities::Size;
+use zirbana::reference::{Id, Kind};
+use zirbana::service::self_hosted::SelfHosted;
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
@@ -32,7 +34,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                     "keep":{"start":"boot","restart":"always","attempts":3,"ready":"notify"}},
                    {"id":"daemon:net","command":["/usr/sbin/net"]}]}"#,
     || Ok(Local {
-        members: vec![MemberOverride::Redis],
+        members: vec![SelfHosted::Redis],
         postgres: BTreeMap::new(),
         docker: Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(NonZero::<u64>::MAX)), start: Some(DockerStart::Login) },
         containers: vec![Container {
@@ -41,7 +43,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
             command: Some(nev!["serve".to_owned(), "--port".to_owned(), "8080".to_owned()]),
             env: BTreeMap::from([("MODE".parse()?, "a".to_owned())]),
             lifetime: Lifetime::Ephemeral,
-            keep: Keep {
+            keep: Supervision {
                 start: Some(Start::Manual),
                 restart: Some(Restart::Never),
                 attempts: Attempts::Unlimited,
@@ -64,7 +66,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 limits: Limits { memory: Some(Size(const { NonZero::new(1 << 30).unwrap() })), cpus: Some(const { NonZero::new(2).unwrap() }), files: Some(const { NonZero::new(4096).unwrap() }) },
                 after: BTreeSet::from([Id::try_from(Name::try_new("net")?)?]),
                 logs: Some(Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }), .. }),
-                keep: Keep {
+                keep: Supervision {
                     start: Some(Start::Boot),
                     restart: Some(Restart::Always),
                     attempts: Attempts::Count(const { NonZero::new(3).unwrap() }),
@@ -77,7 +79,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 id: Id::try_from(Name::try_new("net")?)?,
                 command: CommandLine { program: "/usr/sbin/net".parse::<Program>()?, arguments: Vec::new() },
                 scope: None,
-                keep: Keep::default(),
+                keep: Supervision::default(),
                 on: (),
                 ..
             },
@@ -100,7 +102,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
             command: None,
             env: BTreeMap::new(),
             lifetime: Lifetime::Stable,
-            keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
+            keep: Supervision { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
             port: None,
             logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), max_files: NonZero::<u32>::MIN },
             on: (),
@@ -116,7 +118,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
             limits: Limits { memory: None, cpus: None, files: None },
             after: BTreeSet::new(),
             logs: None,
-            keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
+            keep: Supervision { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
             on: (),
         }],
     })

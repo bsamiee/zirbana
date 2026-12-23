@@ -11,9 +11,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use rstest::rstest;
 use tokio::time;
-use zirbana::definition;
+use zirbana::app::process::Probe;
 use zirbana::host::SYSTEM;
-use zirbana::process::Probe;
+use zirbana::project;
 use zirbana_build::acquisition::Image;
 use zirbana_docker::container::{Wanted, wanted};
 use zirbana_docker::endpoint::{Docker, observe_daemon};
@@ -54,10 +54,10 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     };
     let document =
         format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{{"id":"container:search","image":"{image}","keep":{{"ready":{stated}}}}}]}}}}"#, env!("CARGO_PKG_VERSION"));
-    let definition = definition::Project::from_json(document.as_bytes())?;
-    let resources = resolved(definition.document(), SYSTEM).map_err(super::diagnostics)?;
+    let project = project::Project::from_json(document.as_bytes())?;
+    let resources = resolved(project.document(), SYSTEM).map_err(super::diagnostics)?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let project = Project::Fixture { label: zirbana_leases::Label::try_new(&backend)?, home: None, scope: None };
+    let project = Project::Fixture { label: zirbana_leases::LeaseKey::try_new(&backend)?, home: None, scope: None };
     let pinned = container.image.digest().ok_or_else(|| io::Error::other("the declared image names no digest"))?;
     let declared = wanted(&project, &container, observe_daemon(docker).await?.gateway, &Image::from_reference(&container.image.whole(), pinned).selector(), Timestamp::now(), &[], &BTreeMap::new())?;
     let wanted = match fixture {

@@ -4,8 +4,7 @@ use core::num::NonZero;
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use shlex::Quoter;
-use zirbana::application::Once;
-use zirbana::process::{Probe, Ready};
+use zirbana::app::process::{Once, Probe, Ready};
 use zirbana_placement::network::PathKind;
 
 use super::{Application, Destination, Limits, ObservedContainer, Owned, Plan, Policy, Process, ResolvedImage, Route, Scope, Service, SharePolicy, Unit};

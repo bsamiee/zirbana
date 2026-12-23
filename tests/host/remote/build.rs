@@ -1,9 +1,9 @@
 use std::io;
 
-use zirbana::application::source::Base;
+use zirbana::app::source::Base;
 use zirbana_build::recipe::{Build, Dockerfile};
 use zirbana_docker::endpoint::dialed;
-use zirbana_ssh::exec::Privilege;
+use zirbana_ssh::commands::Privilege;
 
 use crate::image::bases::{NODE, package, read, served, stated};
 use crate::remote::ssh::machine;
@@ -27,7 +27,7 @@ async fn the_remote_daemon_builds_and_runs_the_app_from_the_controllers_git_snap
         let (observed, info, native) = tokio::join!(
             stated(&docker, &tag),
             docker.info(),
-            machine.exec(["sh", "-c", r#"docker info --format '{{.ID}}' && docker image inspect --format '{{.Id}}' "$1""#, "sh", &tag], b"", Privilege::Login),
+            machine.exec(["sh", "-c", r#"docker info --format '{{.ID}}' && docker image inspect --format '{{.Id}}' "$1""#, "sh", &tag], b"", Privilege::User),
         );
         let daemon = info?.id.filter(|id| !id.is_empty()).ok_or_else(|| io::Error::other("Docker omitted its daemon ID"))?;
         let native = String::from_utf8(native?)?;

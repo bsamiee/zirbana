@@ -1,0 +1,76 @@
+use core::net::SocketAddr;
+use std::collections::{BTreeMap, BTreeSet};
+
+use self::configuration::{Http, LoadBalancer, Router, Server, Service, Timeouts, Tls, Transport, literal, segment_rule};
+use self::runtime::LoadedConfiguration;
+use crate::errors::RouteError;
+use crate::routes::{Listener, Route};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub mod configuration;
+pub mod runtime;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const FILE_PROVIDER: &str = "@file";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routes(Http);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Routes {
+    pub fn new<'routes>(routes: impl IntoIterator<Item = Route<'routes>>) -> Result<Self, RouteError> {
+        let mut http = Http::default();
+        for Route { host, path, listener, backends, response_timeout } in routes {
+            let (entry_point, tls) = match listener {
+                Listener::Http { entry_point } => (entry_point, None),
+                Listener::Https { entry_point, resolver } => (entry_point, Some(Tls { cert_resolver: resolver.to_owned() })),
+            };
+            let path = path.unwrap_or("/");
+            (!path.contains('?')).then_some(()).ok_or_else(|| RouteError::Query { host: host.to_owned(), path: path.to_owned() })?;
+            let scope = match path {
+                "/" => String::new(),
+                path if path.ends_with('/') => format!(" && PathPrefix({})", literal(path)?),
+                path => format!(" && ({})", segment_rule(path)?),
+            };
+            let id = format!("{}{}", router_prefix(entry_point, host), hex::encode(hmac_sha256::Hash::hash(path.as_bytes())));
+            let rule = Router {
+                entry_points: BTreeSet::from([entry_point.to_owned()]),
+                rule: format!("Host({}){scope}", literal(host)?),
+                priority: path.len(),
+                service: id.clone(),
+                middlewares: Vec::new(),
+                tls,
+            };
+            let duplicate = || RouteError::Duplicate { host: host.to_owned(), path: path.to_owned(), entry_point: entry_point.to_owned() };
+            http.routers.insert(id.clone(), rule).is_none().then_some(()).ok_or_else(duplicate)?;
+            let response_header_timeout = response_timeout.map(|timeout| i64::try_from(timeout.as_nanos()).map_err(|_| RouteError::Timeout(timeout)).map(|nanos| format!("{nanos}ns"))).transpose()?;
+            let transport = Transport { max_idle_conns_per_host: -1, forwarding_timeouts: Timeouts { response_header_timeout } };
+            let transport_id = format!("{id}-{}", hex::encode(hmac_sha256::Hash::hash(serde_json::to_vec(&transport)?.as_slice())));
+            let servers = backends.iter().map(|endpoint| Server { url: format!("http://{endpoint}") }).collect();
+            http.services.insert(id, Service { load_balancer: LoadBalancer { servers, servers_transport: Some(transport_id.clone()) } });
+            http.transports.insert(transport_id, transport);
+        }
+        Ok(Self(http))
+    }
+
+    pub fn read(file: &[u8]) -> Result<Self, RouteError> { Http::read(file).map(Self) }
+
+    pub fn render(&self) -> Result<Vec<u8>, RouteError> { self.0.render() }
+
+    pub fn with_upstreams(mut self, addresses: &BTreeMap<SocketAddr, SocketAddr>) -> Result<Self, RouteError> {
+        self.0.services.values_mut().flat_map(|service| &mut service.load_balancer.servers).try_for_each(|server| server.replace_address(addresses))?;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn are_loaded(&self, loaded: &LoadedConfiguration) -> bool { loaded.has(&self.0) }
+
+    pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.0.services.values().flat_map(|service| service.load_balancer.upstreams()) }
+}
+
+fn router_prefix(entry_point: &str, host: &str) -> String { format!("{entry_point}_{host}_") }

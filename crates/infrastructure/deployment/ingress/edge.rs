@@ -8,35 +8,45 @@ use reqwest::Url;
 use secrecy::SecretString;
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana::dns::Zone;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
-use zirbana::identity::{Id, Kind};
 use zirbana::names::Domain;
-use zirbana::provider::cloudflare;
-use zirbana_docker::project::Project;
+use zirbana::provider::{DnsZone, cloudflare};
+use zirbana::reference::{Id, Kind};
+use zirbana_dns::{Name, RecordSet, Ttl, ZoneIdentity};
+use zirbana_docker::Project;
+use zirbana_edge::cache_rules::cloudflare::CacheRules;
+use zirbana_edge::tunnels::cloudflare::Tunnels;
+use zirbana_edge::tunnels::{Status, Tunnel};
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::dns::{Name, observe};
-use zirbana_vendors::edge;
 
 use super::{await_observation, dns};
 use crate::DeploymentError;
+use crate::accounts::Accounts;
 
 // --- [CONNECTORS] ---------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(super) struct Connector {
     pub token: SecretString,
-    pub tunnel: edge::Tunnel,
-    routes: Vec<(Domain, Zone, edge::Client, edge::Cache)>,
+    pub tunnel: Tunnel,
+    routes: Vec<Route>,
+}
+
+#[derive(Debug)]
+struct Route {
+    host: Domain,
+    zone: DnsZone,
+    tunnels: Tunnels,
+    cache_rules: CacheRules,
+    caches: bool,
 }
 
 pub(super) async fn prepare<'route>(
     (project, machine): (&Project, &Id<{ Kind::Machine }>),
-    declarations: impl IntoIterator<Item = (&'route Domain, &'route Zone, &'route cloudflare::Tunnel)>,
+    declarations: impl IntoIterator<Item = (&'route Domain, &'route DnsZone, &'route cloudflare::Tunnel)>,
     origin: (&str, u16),
     claim: &mut Claim<'_>,
     revision: Revision,
@@ -45,34 +55,41 @@ pub(super) async fn prepare<'route>(
     let origin = Url::parse(&format!("http://{}:{}", origin.0, origin.1)).map_err(io::Error::other)?;
     let prepared = stream::iter(declarations)
         .then(async |(domain, zone, tunnel)| {
-            let client = route_client(zone, tunnel, accounts).await?;
-            let cache = if tunnel.cache { edge::Cache::RespectOrigin } else { edge::Cache::Retire };
-            Ok::<_, DeploymentError>((domain.clone(), zone.clone(), client, cache))
+            let (tunnels, cache_rules) = route_clients(zone, tunnel, accounts).await?;
+            Ok::<_, DeploymentError>(Route { host: domain.clone(), zone: zone.clone(), tunnels, cache_rules, caches: tunnel.cache })
         })
         .try_collect::<Vec<_>>()
         .await?;
-    let groups = grouped::<_, _, Vec<_>>(prepared.into_iter().map(|route| (route.2.account(), [route])));
+    let groups = grouped::<_, _, Vec<_>>(prepared.into_iter().map(|route| (route.tunnels.account(), [route])));
     let mut connectors = Vec::new();
     for (account, routes) in groups {
-        let Some((_, _, client, _)) = routes.first() else { continue };
+        let Some(Route { tunnels, .. }) = routes.first() else { continue };
         let target = OperationTarget::Tunnel { account, name: project.to_string() };
         let previous = claim.state().journal().latest_where(&target, |id, operation| {
             id.action == OperationAction::Create && (!operation.receipts().is_empty() || !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. })))
         });
         let id = previous.map_or(OperationId { revision, target, action: OperationAction::Create }, |(id, _)| id.clone());
-        let intent = match previous.and_then(|(_, operation)| operation.receipts().last()) {
-            Some(NativeReceipt::ProviderAllocation { identity, .. }) => edge::TunnelIntent::Use(identity.parse::<Uuid>().map_err(io::Error::other)?),
+        let held = match previous.and_then(|(_, operation)| operation.receipts().last()) {
+            Some(NativeReceipt::ProviderAllocation { identity, .. }) => Some(identity.parse::<Uuid>().map_err(io::Error::other)?),
             Some(_) => return Err(super::refused(machine.name(), "the recorded allocation belongs to a different resource")),
-            None if previous.is_some() => edge::TunnelIntent::Resume,
-            None => edge::TunnelIntent::Create,
+            None => None,
         };
+        let resumed = previous.is_some();
         let request = claim.intend(&id, Timestamp::now(), None).await?;
         let native = request.to_string();
-        let tunnel = client.tunnel(&native, intent).await?;
+        let found = match held {
+            Some(allocation) => Some(allocated(tunnels, allocation, &native).await?),
+            None if resumed => tunnels.find(&native).await?,
+            None => None,
+        };
+        let tunnel = match found {
+            Some(tunnel) => tunnel,
+            None => tunnels.create(&native).await?,
+        };
         claim.complete(&id, allocation(&tunnel, account, &native), Timestamp::now()).await?;
-        let origins = routes.iter().map(|(host, ..)| Name::from_ascii(host.as_ref()).map(|host| (host, origin.clone()))).collect::<Result<BTreeMap<_, _>, _>>().map_err(io::Error::other)?;
-        client.configure(&tunnel, &origins).await?;
-        let token = client.token(&tunnel).await?;
+        let origins = routes.iter().map(|route| (route.host.to_string(), origin.clone())).collect::<BTreeMap<_, _>>();
+        tunnels.update(tunnel.id, &origins).await?;
+        let token = tunnels.token(tunnel.id).await?;
         connectors.push(Connector { token, tunnel, routes });
     }
     Ok(connectors)
@@ -86,18 +103,19 @@ pub(super) async fn published(
     accounts: &Accounts,
     within: Duration,
 ) -> Result<(), DeploymentError> {
-    let Some((_, _, control, _)) = connector.routes.first() else { return Ok(()) };
+    let Some(Route { tunnels, .. }) = connector.routes.first() else { return Ok(()) };
     let start = Instant::now();
-    await_observation(within, async || {
-        let status = control.observe(&connector.tunnel).await?.status;
-        Ok((status == edge::TunnelStatus::Healthy).then_some(()))
-    })
-    .await?;
+    await_observation(within, async || Ok(tunnels.read(connector.tunnel.id).await?.is_some_and(|tunnel| tunnel.status == Status::Healthy).then_some(()))).await?;
     let owner = project.to_string();
-    for (host, zone, client, cache) in &connector.routes {
+    let target = Name::from_ascii(&connector.tunnel.hostname).map_err(io::Error::other)?;
+    for Route { host, zone, cache_rules, caches, .. } in &connector.routes {
         let name = Name::from_ascii(host.as_ref()).map_err(io::Error::other)?;
-        let record = connector.tunnel.record(name.clone())?;
-        client.cache(&name, &owner, *cache).await?;
+        let record = RecordSet::cname(name, Ttl::Automatic, target.clone())?.proxied()?;
+        if *caches {
+            cache_rules.respect_origin(host.as_ref(), &owner).await?;
+        } else {
+            cache_rules.delete(host.as_ref(), &owner).await?;
+        }
         let remaining = within.saturating_sub(start.elapsed());
         dns::published((project, machine), (host, zone), dns::Destination::Records(vec![record]), claim, revision, accounts, remaining).await?;
     }
@@ -114,8 +132,8 @@ pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut
     let mut client = None;
     let mut failure = None;
     for (zone, tunnel) in routes {
-        match route_client(zone, tunnel, accounts).await {
-            Ok(candidate) if candidate.account() == *account => {
+        match route_clients(zone, tunnel, accounts).await {
+            Ok((candidate, _)) if candidate.account() == *account => {
                 client = Some(candidate);
                 break;
             }
@@ -131,7 +149,7 @@ pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut
     let tunnel = match record.receipts().last() {
         Some(NativeReceipt::ProviderAllocation { identity, .. }) => {
             let id = identity.parse().map_err(io::Error::other)?;
-            Some(client.tunnel(&native, edge::TunnelIntent::Use(id)).await?)
+            Some(allocated(&client, id, &native).await?)
         }
         None => client.find(&native).await?,
         Some(_) => return Ok(false),
@@ -141,12 +159,24 @@ pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut
     Ok(true)
 }
 
-async fn route_client(zone: &Zone, tunnel: &cloudflare::Tunnel, accounts: &Accounts) -> Result<edge::Client, DeploymentError> {
-    let observed = observe(zone, accounts).await?;
-    let selected = accounts.scope(tunnel.credential.as_ref().or(zone.credential_scope()));
-    Ok(edge::Client::connect(&observed, &selected)?)
+async fn route_clients(zone: &DnsZone, tunnel: &cloudflare::Tunnel, accounts: &Accounts) -> Result<(Tunnels, CacheRules), DeploymentError> {
+    let bound = accounts.zone_client(zone).await?;
+    let ZoneIdentity::Cloudflare { account, zone: remote, .. } = &bound.zone().identity else {
+        return Err(DeploymentError::Destination { name: zone.id().to_string(), reason: "a Cloudflare tunnel needs a Cloudflare DNS zone".to_owned() });
+    };
+    let account = account.parse().map_err(io::Error::other)?;
+    let client = accounts.scope(tunnel.credential.as_ref().or(zone.credential_scope())).cloudflare(zone.id())?;
+    Ok((Tunnels::new(client.clone(), account), CacheRules::new(client, remote.clone())))
 }
 
-fn allocation(tunnel: &edge::Tunnel, account: Uuid, name: &str) -> NativeReceipt {
+async fn allocated(tunnels: &Tunnels, id: Uuid, name: &str) -> Result<Tunnel, DeploymentError> {
+    tunnels
+        .read(id)
+        .await?
+        .filter(|tunnel| tunnel.name == name)
+        .ok_or_else(|| DeploymentError::Destination { name: name.to_owned(), reason: format!("the recorded tunnel {id} no longer exists under this name") })
+}
+
+fn allocation(tunnel: &Tunnel, account: Uuid, name: &str) -> NativeReceipt {
     NativeReceipt::ProviderAllocation { identity: tunnel.id.to_string(), receipt: serde_json::json!({ "account": account, "name": name }) }
 }

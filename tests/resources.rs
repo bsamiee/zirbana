@@ -14,13 +14,13 @@ use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::application::App;
-use zirbana::definition::{DocumentError, Project, Schema};
+use zirbana::app::App;
 use zirbana::errors::Refusal;
 use zirbana::host::SYSTEM;
-use zirbana::identity::ProcessReference;
 use zirbana::names::Name;
-use zirbana_bindings::application::{CSharpNamespace, ProjectError, Target};
+use zirbana::project::{DocumentError, Project, Version};
+use zirbana::reference::ProcessReference;
+use zirbana_configuration::{CSharpNamespace, ProjectError, Target};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::resolved;
@@ -199,9 +199,9 @@ return 0;
         }
         Language::Rust => {
             let (main, program) = (folder.path().join("main.rs"), folder.path().join("main"));
-            fs_err::create_dir(folder.path().join("backend"))?;
-            write_generated(folder.path().join("backend/mod.rs"), app, &Target::Rust)?;
-            fs_err::write(&main, format!("mod backend;\n{RUST}\nfn read() -> Result<String, backend::Unset> {{\n    Ok({read})\n}}\n"))?;
+            fs_err::create_dir(folder.path().join("resources"))?;
+            write_generated(folder.path().join("resources/mod.rs"), app, &Target::Rust)?;
+            fs_err::write(&main, format!("mod resources;\n{RUST}\nfn read() -> Result<String, resources::Unset> {{\n    Ok({read})\n}}\n"))?;
             passed(Command::new("rustc").args(["--edition", "2024", "-o"]).arg(&program).arg(main))?;
             Command::new(program)
         }
@@ -226,7 +226,7 @@ return 0;
     }
 }
 
-fn definition(text: &str) -> Result<Project, Failure> { Ok(Project::from_json(text.replace("<version>", Schema::VERSION).as_bytes())?) }
+fn definition(text: &str) -> Result<Project, Failure> { Ok(Project::from_json(text.replace("<version>", Version::VERSION).as_bytes())?) }
 
 fn named<'project>(project: &'project Project, app: &str) -> Result<&'project App, Failure> { project.app(&Name::try_new(app)?).ok_or_else(|| Failure::Absent { app: app.to_owned() }) }
 
@@ -315,8 +315,8 @@ fn dotnet(project: &Path) -> Result<PathBuf, Failure> {
 #[case::rust(
     Language::Rust,
     stringify!({
-    let found = backend::resources()?;
-    let refreshed = backend::Resources::read(|name| match name {
+    let found = resources::resources()?;
+    let refreshed = resources::Resources::read(|name| match name {
         "ZIRBANA_CACHE_PORT" => Ok("1".to_owned()),
         "ZIRBANA_MEDIA_TLS" => Ok("false".to_owned()),
         "ZIRBANA_JOBS_STORE" => Ok("standby".to_owned()),
@@ -343,14 +343,14 @@ fn dotnet(project: &Path) -> Result<PathBuf, Failure> {
 )]
 fn app_reads_distinct_needs_and_refreshes_values_without_changing_the_previous_result(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, variables(&[("ZIRBANA_LOG_LEVEL", Some(""))]), read)?;
-    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, json!([6380, 1, 65535, true, false, false, "postgres", "standby", "portfolio_jobs", "uploads", "receiver", ""]), "{language:?}",);
+    assert_eq!(zirbana::decoding::read::<Value>(found.as_bytes())?, json!([6380, 1, 65535, true, false, false, "postgres", "standby", "portfolio_jobs", "uploads", "receiver", ""]), "{language:?}",);
     Ok(())
 }
 
 #[rstest]
 #[case::typescript(Language::TypeScript, "resources()")]
 #[case::python(Language::Python, "file.resources()")]
-#[case::rust(Language::Rust, "{ let _ = backend::resources()?; String::new() }")]
+#[case::rust(Language::Rust, "{ let _ = resources::resources()?; String::new() }")]
 #[case::csharp(Language::CSharp, "Resources.Load()")]
 fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let changes = [
@@ -404,7 +404,7 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
 #[case::rust(
     Language::Rust,
     stringify!({
-    let found = backend::resources()?;
+    let found = resources::resources()?;
     format!("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e{found:?}", found.db.password, found.db.url, found.db.pool_url,
         found.db.read_url, found.files.secret_access_key, found.cache.password, found.events.url, found.stripe_key)
 })
@@ -455,7 +455,7 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] la
 #[case::rust(
     Language::Rust,
     r#"{
-        let requests = [backend::fixtures::JOBS.request, backend::fixtures::UPLOADS.request, backend::fixtures::DB.request, backend::fixtures::MEDIA.request].join(",");
+        let requests = [resources::fixtures::JOBS.request, resources::fixtures::UPLOADS.request, resources::fixtures::DB.request, resources::fixtures::MEDIA.request].join(",");
         format!("[{requests}]")
     }"#
 )]
@@ -468,7 +468,7 @@ fn fixture_requests_preserve_the_wire_and_rebase_sql_to_the_definition_root(#[ca
         { "postgres": { "extensions": ["vector"], "structure": { "folder": "apps/portfolio/sql", "allow": ["drop-column"] } } },
         { "bucket": { "public": true, "expire": "30d", "lock": true } },
     ]);
-    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, want, "{language:?}: requests from the application's fixture API");
+    assert_eq!(zirbana::decoding::read::<Value>(found.as_bytes())?, want, "{language:?}: requests from the application's fixture API");
     Ok(())
 }
 
@@ -518,7 +518,7 @@ fn app_process_connections_use_observed_addresses_or_the_declared_peer_without_a
         Bindings::new(&resources.instances).connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, socket)])).map_err(Failure::Connections)?;
     let found = ran(language, app, values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())), read)?;
     assert_eq!(
-        zirbana::wire::read::<Value>(found.as_bytes())?,
+        zirbana::decoding::read::<Value>(found.as_bytes())?,
         json!([["2001:db8::25", 9188, "http://[2001:db8::25]:9188/"], ["catalog.health", 8299, "http://catalog.health:8299/"], []]),
         "{language:?}"
     );
@@ -638,7 +638,7 @@ fn python_reads_the_identity_capabilities_of_each_app() -> Result<(), Failure> {
             _ => (name, value),
         });
         let found = ran(Language::Python, &stated(IDENTITY, app)?, values, read)?;
-        assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, json!(["https://auth.example.com", "301", true, client, callback, confidential]), "{app}");
+        assert_eq!(zirbana::decoding::read::<Value>(found.as_bytes())?, json!(["https://auth.example.com", "301", true, client, callback, confidential]), "{app}");
     }
     Ok(())
 }
@@ -687,7 +687,7 @@ public static class Check
 #[test]
 fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(), Failure> {
     let read = r#"{
-        let fixture: backend::Fixture<backend::Cache> = backend::fixtures::CACHE;
+        let fixture: resources::Fixture<resources::Cache> = resources::fixtures::CACHE;
         let result = (fixture.read)(&|name| match name {
             "PORT" => Some("0"),
             "TLS" => Some("1"),
@@ -720,10 +720,10 @@ fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(),
 ])(file.fixtures.files.read(os.environ)))"
 )]
 #[case::rust(Language::Rust, stringify!({
-    let fixture: backend::Fixture<backend::ObjectStorage> = backend::fixtures::FILES;
+    let fixture: resources::Fixture<resources::ObjectStorage> = resources::fixtures::FILES;
     let files = (fixture.read)(&|name| std::env::var(name).ok())?;
     format!("[{:?},{:?},{},{:?},{},{:?}]", files.bucket, files.endpoint, files.force_path_style,
-        files.request_checksum_calculation, files.tls, backend::resources()?.files.bucket)
+        files.request_checksum_calculation, files.tls, resources::resources()?.files.bucket)
 }))]
 #[case::csharp(
     Language::CSharp,
@@ -749,7 +749,7 @@ fn a_fixture_reads_its_own_bucket_properties_alongside_the_running_app(#[case] l
         ("REQUEST_CHECKSUM_CALCULATION", "WHEN_SUPPORTED"),
     ];
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, VARIABLES.into_iter().chain(fixture), read)?;
-    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, json!(["fixture-files", "https://fixture-storage:8333", false, "WHEN_SUPPORTED", true, "portfolio-files"]), "{language:?}");
+    assert_eq!(zirbana::decoding::read::<Value>(found.as_bytes())?, json!(["fixture-files", "https://fixture-storage:8333", false, "WHEN_SUPPORTED", true, "portfolio-files"]), "{language:?}");
     Ok(())
 }
 
@@ -790,6 +790,6 @@ fn csharp_connection_settings_preserve_each_endpoints_address_and_session_semant
             "options": "-c statement_timeout=500", "application name": "reports+jobs=\"night\"", "channel binding": "require" },
         { "host": "127.0.0.1", "port": "5432", "username": "local", "database": "portfolio", "ssl mode": "Disable" }
     ]);
-    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, want);
+    assert_eq!(zirbana::decoding::read::<Value>(found.as_bytes())?, want);
     Ok(())
 }

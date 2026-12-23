@@ -101,7 +101,7 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
     assert_eq!(refused, [(renewed.to_owned(), Some(extended)), (replaced.to_owned(), None)], "the generation change and renewal belong to different Docker IDs");
     assert_eq!(inspected, expected, "only the unchanged container is stopped, deleted, and checked for absence");
     let settled = deadlines.join(format!(".expiry.{confirmed}"));
-    assert_eq!(zirbana::wire::read::<serde_json::Value>(&fs_err::read(&settled)?)?, json!({"deadline":expired, "accepted":0}));
+    assert_eq!(zirbana::decoding::read::<serde_json::Value>(&fs_err::read(&settled)?)?, json!({"deadline":expired, "accepted":0}));
     let remaining = fs_err::read_dir(&deadlines)?.map(|file| file.map(|entry| entry.path())).collect::<io::Result<BTreeSet<_>>>()?;
     assert_eq!(
         (fs_err::read(record(replaced))?, fs_err::read(record(renewed))?, remaining),

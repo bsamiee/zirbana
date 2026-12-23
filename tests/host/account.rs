@@ -16,7 +16,7 @@ fn credential(config: &SecretString, registry: &Registry) -> Result<Credential, 
     Ok(config.expose_secret().parse::<AuthConfig>()?.auths.remove(registry).ok_or_else(|| io::Error::other(format!("{DOCKER_AUTH_CONFIG} has no entry for {registry}")))?)
 }
 
+mod credentials;
 mod manifests;
 mod registry;
 mod state;
-mod vendors;

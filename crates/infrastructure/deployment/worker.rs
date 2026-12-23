@@ -8,26 +8,27 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use zirbana::catalog::postgres::{EngineRole, PORT, engine_role};
-use zirbana::host::Scope;
+use zirbana::app::process::{Attempts, Restart, Start, Supervision};
+use zirbana::daemon::{CommandLine, Daemon, Scope};
 use zirbana::host::paths::{EngineHome, Location};
-use zirbana::identity::{Id, Kind};
-use zirbana::local::{CommandLine, Daemon};
 use zirbana::names::Name;
-use zirbana::process::{Attempts, Keep, Restart, Start};
-use zirbana::secret::Generated;
+use zirbana::reference::{Id, Kind};
+use zirbana_jobs::postgres::OutboxRelay;
+use zirbana_jobs::postgres::schema::Schema;
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::Generated;
+use zirbana_placement::catalog::postgres::{EngineRole, PORT, engine_role};
 use zirbana_placement::services::{Home, Instance};
-use zirbana_shares::errors::ShareFailure;
-use zirbana_shares::postgres::server::mover;
+use zirbana_postgres::connection::maintenance_options;
 use zirbana_state::record::Record;
 
+use crate::development::sessions::VERSION;
 use crate::host::Run;
+use crate::shares::RecordError;
 use crate::{DeploymentError, DriverError};
 
-pub const VARIABLE: &str = "ZIRBANA_POSTGRES_WORK";
-const COMMAND: &str = "work";
-const SERVICE: &str = "daemon:postgres-work";
+pub const VARIABLE: &str = "ZIRBANA_OUTBOX_RELAY";
+const SERVICE: &str = "daemon:outbox-relay";
 
 #[derive(Debug)]
 pub(crate) struct Routes(BTreeMap<(Name, String), BTreeSet<(Name, String)>>);
@@ -45,7 +46,7 @@ fn expose<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S
 
 fn endpoint<'record>(record: &'record Record, instance: &Name) -> Result<(&'record zirbana_state::record::Instance, NonZero<u16>), DeploymentError> {
     let held = record.instances.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
-    let port = held.ports.get(&PORT).copied().ok_or_else(|| ShareFailure::Unported { instance: instance.clone(), port: PORT })?;
+    let port = held.ports.get(&PORT).copied().ok_or_else(|| RecordError::Port { instance: instance.clone(), port: PORT })?;
     Ok((held, port))
 }
 
@@ -81,7 +82,8 @@ impl Routes {
             .map(|((instance, database), targets)| {
                 let (held, port) = endpoint(record, instance)?;
                 let role = engine_role(database, EngineRole::Mover);
-                let password = held.share_secret(&role, Generated::Password).cloned().ok_or_else(|| ShareFailure::Keyless { instance: instance.clone(), share: role, word: Generated::Password })?;
+                let password =
+                    held.share_secret(&role, Generated::Password).cloned().ok_or_else(|| RecordError::TenantSecret { instance: instance.clone(), tenant: role, word: Generated::Password })?;
                 let homes = targets.iter().map(|(home, spelling)| Ok((endpoint(record, home)?.1, spelling.clone()))).collect::<Result<_, DeploymentError>>()?;
                 Ok(Binding { port, database: database.clone(), password, homes })
             })
@@ -90,22 +92,22 @@ impl Routes {
 
     pub(crate) fn start(&self, record: &Record) -> Result<Maintenance, DeploymentError> { Maintenance::start(&self.bound(record)?) }
 
-    pub(crate) fn daemon(&self, machine: &Id<{ Kind::Machine }>, record: &Record) -> Result<Option<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>>, DeploymentError> {
+    pub(crate) fn daemon(&self, machine: &Id<{ Kind::Machine }>, record: &Record) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>>, DeploymentError> {
         let encoded = self.bound(record)?;
         if encoded.is_empty() {
             return Ok(None);
         }
         let refused = |refusal| PlanError::Refused(NEVec::new(refusal));
-        let executable = EngineHome::System.path(Location::Engine { version: env!("CARGO_PKG_VERSION") });
+        let executable = EngineHome::System.path(Location::Engine { version: VERSION });
         let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse().map_err(refused)?;
         let work = serde_json::to_string(&encoded)?;
         let values = [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(refused)).collect::<Result<_, _>>()?;
         let daemon = Daemon {
             id: SERVICE.parse().map_err(refused)?,
-            command: CommandLine { program, arguments: vec![COMMAND.to_owned()] },
+            command: CommandLine { program, arguments: vec!["internal".to_owned(), "outbox-relay".to_owned()] },
             scope: Scope::System,
             env: values,
-            keep: Keep { start: Start::Boot, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, .. },
+            keep: Supervision { start: Start::Boot, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, .. },
             on: machine.clone(),
             ..
         };
@@ -115,13 +117,19 @@ impl Routes {
 
 pub(crate) struct Maintenance {
     stop: CancellationToken,
-    tasks: JoinSet<Result<(), ShareFailure>>,
+    tasks: JoinSet<Result<(), DriverError>>,
 }
 
 impl Maintenance {
     fn start(bindings: &[Binding]) -> Result<Self, DeploymentError> {
-        let opened =
-            bindings.iter().map(|bound| Ok(((bound.port, bound.database.as_str()), mover(bound.port, &bound.database, &bound.password)?))).collect::<Result<BTreeMap<_, _>, ShareFailure>>()?;
+        let opened = bindings
+            .iter()
+            .map(|bound| {
+                let role = engine_role(&bound.database, EngineRole::Mover);
+                let options = maintenance_options(bound.port, &role, &bound.password, &bound.database).map_err(DriverError::from)?;
+                Ok(((bound.port, bound.database.as_str()), OutboxRelay::new(options, Schema::default())))
+            })
+            .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
         let stop = CancellationToken::new();
         let tasks = bindings
             .iter()
@@ -132,15 +140,13 @@ impl Maintenance {
                 let source = load((binding.port, binding.database.as_str()))?;
                 let homes = binding.homes.iter().map(|(port, name)| load((*port, name.as_str()))).collect::<Result<Vec<_>, _>>()?;
                 let (database, shutdown) = (binding.database.clone(), stop.child_token());
-                Ok(async move { source.run(&homes, shutdown).await.map_err(|source| ShareFailure::Work { database, source }) })
+                Ok(async move { source.run(&homes, shutdown).await.map_err(|source| DriverError::Queues { database, source }) })
             })
             .collect::<Result<Vec<_>, io::Error>>()?;
         Ok(Self { stop, tasks: tasks.into_iter().collect() })
     }
 
-    async fn next(&mut self) -> Option<Result<(), DriverError>> {
-        self.tasks.join_next().await.map(|task| task.map_err(|error| DriverError::Io(error.into())).and_then(|result| result.map_err(DriverError::from)))
-    }
+    async fn next(&mut self) -> Option<Result<(), DriverError>> { self.tasks.join_next().await.map(|task| task.map_err(|error| DriverError::Io(error.into())).flatten()) }
 
     pub(crate) async fn wait(&mut self) -> Result<(), DeploymentError> {
         while let Some(result) = self.next().await {
@@ -167,7 +173,7 @@ impl Drop for Maintenance {
 }
 
 pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<(), DeploymentError> {
-    let bindings = zirbana::wire::read::<Vec<Binding>>(encoded.as_bytes())?;
+    let bindings = zirbana::decoding::read::<Vec<Binding>>(encoded.as_bytes())?;
     if bindings.is_empty() {
         return Ok(());
     }

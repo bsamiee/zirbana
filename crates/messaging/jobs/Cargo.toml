@@ -3,7 +3,7 @@ name = "zirbana-jobs"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.100"
-description = "Background jobs, durable steps, schedules and stream consumers for Rust programs"
+description = "Queues, durable workflows, schedules and streams over PostgreSQL or memory"
 keywords = ["jobs", "queues", "workflows", "postgres"]
 categories = ["asynchronous", "database"]
 license.workspace = true
@@ -16,8 +16,9 @@ doctest = false
 bench = false
 
 [features]
+bindings = ["dep:schemars"]
 postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx"]
-bundled-tzdb = ["jiff/tzdb-bundle-always"]
+time-zones = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
 backon = { workspace = true, optional = true }
@@ -37,7 +38,7 @@ thiserror.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
-uuid = { workspace = true, features = ["v7"] }
+uuid = { workspace = true, features = ["std", "v7"] }
 
 [lints]
 workspace = true

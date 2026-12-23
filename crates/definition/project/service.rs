@@ -1,412 +1,439 @@
+use core::fmt;
 use core::num::NonZero;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
-use nutype::nutype;
+use nonempty_collections::NEVec;
+use schemars::transform::Transform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::{Error, IgnoredAny, IntoDeserializer, MapAccess, Unexpected};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{Error, IntoDeserializer, MapAccess, SeqAccess, Unexpected, value};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, json};
-use serde_with::{DeserializeAs, DeserializeFromStr, SerializeDisplay};
-use url::{Host, Url};
+use serde_with::{DeserializeAs, serde_as};
 
-use crate::catalog::postgres::Postgres;
-use crate::category::Category;
-use crate::contract::Role;
-use crate::definition::{described, unhonored};
-use crate::errors::{By, Field, Refusal, Rule, Subject};
-use crate::identity::{Owner, ProcessField, ProcessReference};
-use crate::measure::{Days, Duration};
-use crate::names::{Key, Name};
-use crate::process::{HttpPath, optional_route_path};
-use crate::wire::{ExternallyTagged, Tagged};
+use crate::app::App;
+use crate::decoding::{ExternallyTagged, Tagged};
+use crate::environment::Environment;
+use crate::errors::{By, Field, Refusal, Row, Subject};
+use crate::names::{Name, VariableName};
+use crate::project::{Index, Lookup, duplicates};
+use crate::provider::{aws, azure, digitalocean, google};
+use crate::reference::{Id, Kind, Owner, ProcessReference};
+use crate::resource::queue::Named;
+use crate::resource::{Request, shared};
+use crate::schema::{Annotation, builder};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [MODULES] -------------------------------------------------------------------------
 
-const RETENTION: Duration = Duration::from_secs(NonZero::new(7 * 86_400).unwrap());
+pub mod self_hosted;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum QueueRole {
-    Private,
-    Sender,
-    Receiver,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sharing<'request> {
-    Queue(Duration),
-    Bucket(&'request Objects),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RequestField {
-    Process(ProcessField),
-    Tag(RequestTag),
-}
-
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema, strum::EnumDiscriminants)]
-#[schemars(description = "A service share or process reference. An unnamed share is private to its app. A named bucket or queue belongs to the backend.")]
-#[schemars(rename_all = "lowercase", transform = worded)]
-#[strum_discriminants(name(RequestTag), vis(pub(crate)), derive(Deserialize, strum::IntoStaticStr))]
-#[strum_discriminants(serde(rename_all = "lowercase", variant_identifier), strum(serialize_all = "lowercase", const_into_str))]
-pub enum Request {
-    #[schemars(description = "A PostgreSQL database.")]
-    #[schemars(transform = Role::Builder { name: "postgres", module: "zirbana", positional: vec![] })]
-    Postgres(Postgres),
-    #[schemars(description = "A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name \
-        and every app that passes it shares, and its app alone holds otherwise.")]
-    #[schemars(transform = Role::Builder { name: "bucket", module: "zirbana", positional: vec!["name"] })]
-    Bucket(Objects),
-    #[schemars(description = "Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels.")]
-    #[schemars(transform = Role::Builder { name: "cache", module: "zirbana", positional: vec![] })]
+#[expect(clippy::module_name_repetitions, reason = "`Kind` alone names what an identity refers to")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::VariantArray, derive_more::Display)]
+#[serde(rename_all = "kebab-case")]
+#[display(rename_all = "kebab-case")]
+pub enum ServiceKind {
+    RelationalDatabase,
+    ObjectStorage,
     Cache,
-    #[schemars(description = "Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it.")]
-    #[schemars(transform = Role::Builder { name: "kv", module: "zirbana", positional: vec![] })]
+    KeyValue,
+    Queue,
+    Stream,
+    Identity,
+    ReverseProxy,
+    Process,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[schemars(description = "Part a request names by its builder's word, passed uncalled.\n\nAn instance runs one, and a place row places the \
+    instance its requests derive. A queue is none, since its share sits on PostgreSQL.")]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Part {
+    #[schemars(description = "PostgreSQL.")]
+    Postgres,
+    #[schemars(description = "Object storage.")]
+    Bucket,
+    #[schemars(description = "A cache.")]
+    Cache,
+    #[schemars(description = "Key-value data kept and never evicted.")]
     Kv,
-    #[schemars(description = "A stream, with how long it keeps an entry no group read.")]
-    #[schemars(transform = Role::Builder { name: "stream", module: "zirbana", positional: vec![] })]
-    Stream(Stream),
-    #[schemars(description = "A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone \
-        holds and receives otherwise.")]
-    #[schemars(transform = Role::Builder { name: "queue", module: "zirbana", positional: vec!["name"] })]
-    Queue(Queue),
-    #[schemars(description = "A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.")]
-    #[schemars(transform = Role::Builder { name: "receive", module: "zirbana", positional: vec!["queue"] })]
-    Receive(Receive),
-    #[schemars(description = "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a \
-        sign-in client where it states one.")]
-    #[schemars(transform = Role::Builder { name: "identity", module: "zirbana", positional: vec![] })]
-    Identity(Identity),
-    #[schemars(untagged)]
-    Process(ProcessReference),
+    #[schemars(description = "A stream.")]
+    Stream,
+    #[schemars(description = "The environment's directory, which signs its users in.")]
+    Identity,
 }
 
-impl Request {
+impl ServiceKind {
     #[must_use]
-    pub const fn queue_role(&self) -> Option<QueueRole> {
+    pub const fn server(self) -> Self {
         match self {
-            Self::Queue(Queue::Private { .. }) => Some(QueueRole::Private),
-            Self::Queue(Queue::Named { .. }) => Some(QueueRole::Sender),
-            Self::Receive(_) => Some(QueueRole::Receiver),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn sharing(&self) -> Option<(&Name, Sharing<'_>)> {
-        match self {
-            Self::Queue(Queue::Named { queue: Named { name, retention }, .. }) | Self::Receive(Receive { queue: Named { name, retention }, .. }) => Some((name, Sharing::Queue(*retention))),
-            Self::Bucket(options @ Objects { name: Some(name), .. }) => Some((name, Sharing::Bucket(options))),
-            Self::Queue(Queue::Private { .. }) | Self::Bucket(Objects { name: None, .. }) | Self::Postgres(_) | Self::Cache | Self::Kv | Self::Stream(_) | Self::Identity(_) | Self::Process(_) => None,
+            Self::Queue | Self::Stream => Self::RelationalDatabase,
+            Self::RelationalDatabase | Self::ObjectStorage | Self::Cache | Self::KeyValue | Self::Identity | Self::ReverseProxy | Self::Process => self,
         }
     }
 }
 
-impl<'de> Tagged<'de> for Request {
-    const EXPECTED: &'static str = "a process reference or a resource request";
+impl From<Part> for ServiceKind {
+    fn from(value: Part) -> Self {
+        match value {
+            Part::Postgres => Self::RelationalDatabase,
+            Part::Bucket => Self::ObjectStorage,
+            Part::Cache => Self::Cache,
+            Part::Kv => Self::KeyValue,
+            Part::Stream => Self::Stream,
+            Part::Identity => Self::Identity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display(rename_all = "kebab-case")]
+pub enum Slot {
+    SecretStore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Served {
+    #[display("{_0}")]
+    Kind(ServiceKind),
+    #[display("{_0}")]
+    Slot(Slot),
+}
+
+// --- [HOSTED]
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "A hosted service selected for an app resource or backend slot. Each regional service names the scope of its own provider.")]
+pub enum Form {
+    #[serde(rename = "aws.rds")]
+    #[schemars(transform = builder(&[]))]
+    AwsRds(aws::Rds),
+    #[serde(rename = "azure.flexibleServer")]
+    #[schemars(transform = builder(&[]))]
+    AzurePostgres(azure::FlexibleServer),
+    #[serde(rename = "google.cloudSql")]
+    #[schemars(transform = builder(&[]))]
+    GoogleCloudSql(google::CloudSql),
+    #[serde(rename = "digitalocean.postgres")]
+    #[schemars(transform = builder(&[]))]
+    DigitaloceanPostgres(digitalocean::Postgres),
+    #[serde(rename = "aws.objectStorage")]
+    #[schemars(transform = builder(&[]))]
+    AwsObjectStorage(aws::ObjectStorage),
+    #[serde(rename = "digitalocean.spaces")]
+    #[schemars(transform = builder(&[]))]
+    DigitaloceanSpaces(digitalocean::Spaces),
+    #[serde(rename = "cloudflare.r2")]
+    #[schemars(description = "Cloudflare R2 for app object storage.", transform = builder(&[]))]
+    CloudflareR2,
+    #[serde(rename = "doppler.project")]
+    #[schemars(description = "A Doppler project named for the backend with one config per environment.", transform = builder(&[]))]
+    DopplerProject,
+}
+
+impl Form {
+    #[must_use]
+    pub const fn serves(&self) -> Served {
+        match self {
+            Self::AwsRds(_) | Self::AzurePostgres(_) | Self::GoogleCloudSql(_) | Self::DigitaloceanPostgres(_) => Served::Kind(ServiceKind::RelationalDatabase),
+            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 => Served::Kind(ServiceKind::ObjectStorage),
+            Self::DopplerProject => Served::Slot(Slot::SecretStore),
+        }
+    }
+
+    #[must_use]
+    pub const fn credential_scope(&self) -> Option<&VariableName> {
+        match self {
+            Self::AwsRds(aws::Rds { credential, .. })
+            | Self::AzurePostgres(azure::FlexibleServer { credential, .. })
+            | Self::GoogleCloudSql(google::CloudSql { credential, .. })
+            | Self::DigitaloceanPostgres(digitalocean::Postgres { credential, .. })
+            | Self::AwsObjectStorage(aws::ObjectStorage { credential, .. })
+            | Self::DigitaloceanSpaces(digitalocean::Spaces { credential, .. }) => credential.as_ref(),
+            Self::CloudflareR2 | Self::DopplerProject => None,
+        }
+    }
+}
+
+impl fmt::Display for Form {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AwsRds(spec) => write!(f, "aws.rds {} in {}", spec.class, spec.region),
+            Self::AzurePostgres(spec) => write!(f, "azure.flexibleServer {}/{} in {}/{}", spec.tier, spec.size, spec.subscription, spec.region),
+            Self::GoogleCloudSql(spec) => write!(f, "google.cloudSql {} in {}/{}", spec.tier, spec.project, spec.region),
+            Self::DigitaloceanPostgres(spec) => write!(f, "digitalocean.postgres {} in {}", spec.size, spec.region),
+            Self::AwsObjectStorage(spec) => write!(f, "aws.objectStorage in {}", spec.region),
+            Self::DigitaloceanSpaces(spec) => write!(f, "digitalocean.spaces in {}", spec.region),
+            Self::CloudflareR2 => f.write_str("cloudflare.r2"),
+            Self::DopplerProject => f.write_str("doppler.project"),
+        }
+    }
+}
+
+// --- [INSTANCES]
+
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(description = "An instance a writer names, for a part that needs its own values.")]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = Annotation::Builder { name: "instance", module: "zirbana", positional: vec!["part", "id"] })]
+pub struct Instance {
+    #[schemars(description = "Part it runs, by the word of its request's builder.")]
+    #[schemars(transform = Annotation::Uncalled(&Request::schema_name()))]
+    pub part: Part,
+    #[schemars(description = "Identity of this instance: `instance:` and the name its writer chose, its part no part of it.")]
+    #[schemars(transform = Annotation::Identity)]
+    pub id: Id<{ Kind::Instance }>,
+    #[schemars(description = "Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its \
+        vendor serves it.")]
+    pub major: Option<NonZero<u16>> = None,
+    #[schemars(description = "Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.")]
+    #[schemars(with = "Option<Vec<Serve>>", length(min = 1))]
+    #[serde_as(deserialize_as = "Option<crate::decoding::Distinct>")]
+    pub serves: Option<NEVec<Serve>> = None,
+    #[schemars(description = "Method of the move a change of its machine or form takes, in place of the method the plan derives.")]
+    pub r#move: Option<Move> = None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, JsonSchema)]
+#[schemars(description = "What an instance serves: an app by its identity, or a named queue as `needs` prints it.\n\nIts schema sits inline in \
+    `serves`, so that a builder takes an app where its identity is printed.")]
+#[schemars(inline)]
+pub enum Serve {
+    #[schemars(description = "A queue the backend owns, as `needs` prints it.")]
+    #[schemars(untagged)]
+    Queue(#[schemars(with = "Named")] Name),
+    #[schemars(description = "An app, by its identity.")]
+    #[schemars(untagged)]
+    App(Id<{ Kind::App }>),
+}
+
+impl<'de> Tagged<'de> for Serve {
+    const EXPECTED: &'static str = "an app's identity, or one key `queue` holding a named queue";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: Error {
-        match RequestTag::deserialize(word.into_deserializer())? {
-            RequestTag::Cache => Ok(Self::Cache),
-            RequestTag::Kv => Ok(Self::Kv),
-            RequestTag::Queue => Ok(Self::Queue(Queue::default())),
-            RequestTag::Postgres | RequestTag::Bucket | RequestTag::Stream | RequestTag::Receive | RequestTag::Identity | RequestTag::Process =>
-                Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
-        }
+        Id::deserialize(word.into_deserializer()).map(Self::App)
     }
 
-    fn entries<A>(mut map: A) -> Result<Self, A::Error>
+    fn entries<A>(map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
-        match map.next_key::<RequestField>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))? {
-            RequestField::Process(field) => ProcessReference::remaining(&field, map).map(Self::Process),
-            RequestField::Tag(RequestTag::Postgres) => map.next_value().map(Self::Postgres),
-            RequestField::Tag(RequestTag::Queue) => map.next_value().map(Self::Queue),
-            RequestField::Tag(RequestTag::Bucket) => map.next_value().map(Self::Bucket),
-            RequestField::Tag(RequestTag::Stream) => map.next_value().map(Self::Stream),
-            RequestField::Tag(RequestTag::Receive) => map.next_value().map(Self::Receive),
-            RequestField::Tag(RequestTag::Identity) => map.next_value().map(Self::Identity),
-            RequestField::Tag(RequestTag::Cache | RequestTag::Kv | RequestTag::Process) => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
-        }
+        Named::entries(map).map(|Named { name, retention: _ }| Self::Queue(name))
     }
 }
 
-impl<'de> Deserialize<'de> for Request {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { ExternallyTagged::<Self>::deserialize_as(deserializer) }
-}
-
-impl Serialize for Request {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        let tag: &'static str = RequestTag::from(self).into();
-        match self {
-            Self::Cache | Self::Kv => tag.serialize(serializer),
-            Self::Queue(queue) if *queue == Queue::default() => tag.serialize(serializer),
-            Self::Queue(fields) => serializer.collect_map([(tag, fields)]),
-            Self::Postgres(fields) => serializer.collect_map([(tag, fields)]),
-            Self::Bucket(fields) => serializer.collect_map([(tag, fields)]),
-            Self::Stream(fields) => serializer.collect_map([(tag, fields)]),
-            Self::Receive(fields) => serializer.collect_map([(tag, fields)]),
-            Self::Identity(fields) => serializer.collect_map([(tag, fields)]),
-            Self::Process(reference) => reference.serialize(serializer),
-        }
-    }
-}
-
-impl From<&Request> for Category {
-    fn from(value: &Request) -> Self {
-        match value {
-            Request::Postgres(_) => Self::RelationalDatabase,
-            Request::Bucket(_) => Self::ObjectStorage,
-            Request::Cache => Self::Cache,
-            Request::Kv => Self::KeyValue,
-            Request::Stream(_) => Self::Stream,
-            Request::Queue(_) | Request::Receive(_) => Self::Queue,
-            Request::Identity(_) => Self::Identity,
-            Request::Process(_) => Self::Process,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin \
-    key and held by every form of object storage.")]
-#[serde(default, deny_unknown_fields)]
-pub struct Objects {
-    #[schemars(description = "Name of the bucket, under which the backend owns it.")]
-    #[schemars(with = "Name")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    pub name: Option<Name> = None,
-    #[schemars(description = "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.")]
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
-    pub public: bool = false,
-    #[schemars(description = "Time in whole days after which an object expires: never unless stated.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expire: Option<Days> = None,
-    #[schemars(description = "Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: \
-        `false` unless stated.")]
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
-    pub lock: bool = false,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A stream with separate retained history and an optional transactional publishing database.")]
-#[serde(default, deny_unknown_fields)]
-pub struct Stream {
-    #[schemars(description = "How long an entry no group read is kept: 7 days unless stated.")]
-    #[serde(skip_serializing_if = "retained")]
-    pub retention: Duration = RETENTION,
-    #[schemars(description = "The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.")]
-    #[schemars(with = "Key", transform = database_reference())]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    pub from: Option<Key> = None,
-}
-
-pub(crate) const fn database_reference() -> Role<'static> {
-    _ = core::mem::offset_of!(crate::application::App, needs);
-    Role::Key { field: stringify!(needs), tag: Some(RequestTag::Postgres.into_str()) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Queue {
-    Private { retention: Duration, database: Option<Key> },
-    Named { queue: Named, from: Option<Key> },
-}
-
-impl Default for Queue {
-    fn default() -> Self { Self::Private { retention: RETENTION, database: None } }
-}
-
-impl JsonSchema for Queue {
-    fn schema_name() -> Cow<'static, str> { stringify!(Queue).into() }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema { Stated::<Name, Key>::json_schema(generator) }
-}
-
-impl Serialize for Queue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let fields = match self {
-            Self::Private { retention, database } => Stated { name: None, retention: Some(*retention).filter(|duration| !retained(duration)), database: database.as_ref(), from: None },
-            Self::Named { queue, from } => queue.fields(from.as_ref()),
-        };
-        fields.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Queue {
+impl<'de> Deserialize<'de> for Serve {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
-        let Stated { name, retention, database, from } = Stated::<Name, Key>::deserialize(deserializer)?;
-        match (name, retention, database, from) {
-            (None, None, None, None) => Err(D::Error::custom(Refusal::Value { rule: Rule::Queue, found: "{}".into() })),
-            (Some(name), _, Some(_), _) => Err(D::Error::custom(homed_elsewhere(name))),
-            (Some(name), retention, None, from) => Ok(Self::Named { queue: Named { name, retention: retention.unwrap_or(RETENTION) }, from }),
-            (None, retention, database, None) => Ok(Self::Private { retention: retention.unwrap_or(RETENTION), database }),
-            (None, _, _, Some(_)) => Err(D::Error::missing_field("name")),
+        ExternallyTagged::<Self>::deserialize_as(deserializer)
+    }
+}
+
+impl Serialize for Serve {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::App(app) => app.serialize(serializer),
+            Self::Queue(name) => Named::new(name.clone()).serialize(serializer),
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[schemars(description = "How a stateful instance moves to another machine or form, from the closed set a writer states one from.")]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Move {
+    #[schemars(description = "A physical standby of the source, promoted.")]
+    Physical,
+    #[schemars(description = "Logical replication from the source.")]
+    Logical,
+    #[schemars(description = "A copy of the source taken while its writes are fenced.")]
+    Copy,
+    #[schemars(description = "The target vendor's import, which carries what its vendor carries and states each kind of record it loses.")]
+    Import,
+}
+
+// --- [PLACEMENT]
+
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work \
-    commits in.")]
+#[schemars(description = "Where a thing of an environment runs, and how many copies run.")]
 #[serde(deny_unknown_fields)]
-pub struct Receive {
-    #[schemars(description = "The queue, as `needs` prints its value.")]
-    pub queue: Named,
-    #[schemars(description = "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that \
-        request's value and prints as its key.")]
-    #[schemars(transform = database_reference())]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub database: Option<Key> = None,
+#[schemars(transform = Annotation::Builder { name: "place", module: "zirbana", positional: vec!["thing"] })]
+pub struct Place {
+    #[schemars(description = "What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its \
+        derived instance.")]
+    #[serde_as(deserialize_as = "ExternallyTagged<Thing>")]
+    pub thing: Thing,
+    #[schemars(description = "Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's \
+        category, every machine of its environment unless stated.")]
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<On>>")]
+    #[serde(default)]
+    pub on: Option<On> = None,
+    #[schemars(description = "How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless \
+        stated.")]
+    pub replicas: Option<NonZero<u16>> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Named {
-    pub name: Name,
-    pub retention: Duration,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[serde(untagged)]
+pub enum Thing {
+    #[display("{_0}")]
+    Process(ProcessReference),
+    #[display("`{_0}`")]
+    Container(Id<{ Kind::Container }>),
+    #[display("`{_0}`")]
+    Daemon(Id<{ Kind::Daemon }>),
+    #[display("`{_0}`")]
+    Instance(Id<{ Kind::Instance }>),
+    #[display("`{_0}`")]
+    Part(Part),
 }
 
-impl Named {
-    #[must_use]
-    pub const fn new(name: Name) -> Self { Self { name, retention: RETENTION } }
-
-    fn fields<'queue>(&'queue self, from: Option<&'queue Key>) -> Stated<&'queue Name, &'queue Key> {
-        Stated { name: Some(&self.name), retention: Some(self.retention).filter(|duration| !retained(duration)), database: None, from }
-    }
-}
-
-impl JsonSchema for Named {
+impl JsonSchema for Thing {
     fn inline_schema() -> bool { true }
 
-    fn schema_name() -> Cow<'static, str> { "Named".into() }
+    fn schema_name() -> Cow<'static, str> { "Thing".into() }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let mut queue = generator.subschema_for::<Queue>();
-        queue.insert("required".to_owned(), json!(["name"]));
-        json_schema!({ "type": "object", "properties": { "queue": queue }, "required": ["queue"], "additionalProperties": false })
+        let mut part = generator.subschema_for::<Part>();
+        Annotation::Uncalled(&Request::schema_name()).transform(&mut part);
+        let process = generator.subschema_for::<ProcessReference>();
+        let (container, daemon, instance) =
+            (generator.subschema_for::<Id<{ Kind::Container }>>(), generator.subschema_for::<Id<{ Kind::Daemon }>>(), generator.subschema_for::<Id<{ Kind::Instance }>>());
+        json_schema!({ "anyOf": [process, container, daemon, instance, part] })
     }
 }
 
-impl<'de> Tagged<'de> for Named {
-    const EXPECTED: &'static str = "a named queue, one key `queue` holding its `name`";
+impl<'de> Tagged<'de> for Thing {
+    const EXPECTED: &'static str = "a process, one object of `app` and `process`, the identity of a container, a daemon, or an instance, or a part's word";
 
-    fn entries<A>(mut map: A) -> Result<Self, A::Error>
-    where A: MapAccess<'de> {
-        match map.next_key::<RequestTag>()? {
-            Some(RequestTag::Queue) => {
-                let Stated { name, retention, database, from: _ } = map.next_value::<Stated<Name, IgnoredAny>>()?;
-                match (name, database) {
-                    (Some(name), None) => Ok(Self { name, retention: retention.unwrap_or(RETENTION) }),
-                    (Some(name), Some(_)) => Err(A::Error::custom(homed_elsewhere(name))),
-                    (None, _) => Err(A::Error::missing_field("name")),
-                }
-            }
-            None => Err(A::Error::invalid_length(0, &Self::EXPECTED)),
-            Some(_) => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
+    fn word<E>(word: &str) -> Result<Self, E>
+    where E: Error {
+        match word.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
+            Some((Ok(Kind::Container), name)) => Id::parse_name(name).map(Self::Container).map_err(E::custom),
+            Some((Ok(Kind::Daemon), name)) => Id::parse_name(name).map(Self::Daemon).map_err(E::custom),
+            Some((Ok(Kind::Instance), name)) => Id::parse_name(name).map(Self::Instance).map_err(E::custom),
+            Some((Ok(Kind::App | Kind::Machine | Kind::Environment) | Err(_), _)) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
+            None => Part::deserialize(word.into_deserializer()).map(Self::Part),
         }
     }
-}
 
-impl<'de> Deserialize<'de> for Named {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { ExternallyTagged::<Self>::deserialize_as(deserializer) }
-}
-
-impl Serialize for Named {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        serializer.collect_map([(RequestTag::Queue.into_str(), self.fields(None))])
+    fn entries<A>(map: A) -> Result<Self, A::Error>
+    where A: MapAccess<'de> {
+        ProcessReference::deserialize(MapAccessDeserializer::new(map)).map(Self::Process)
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "The roles an app holds at its environment's directory beside a resource server's, each stated by its field.")]
-#[serde(default, deny_unknown_fields)]
-pub struct Identity {
-    #[schemars(description = "Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and \
-        public with PKCE on a `files` app.")]
-    #[schemars(with = "Option<String>")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default, deserialize_with = "optional_route_path")]
-    pub callback: Option<HttpPath> = None,
-    #[schemars(description = "Redirects of a native client, given a client of its own where it lists one: none unless stated.")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub native: Vec<Redirect> = Vec::new(),
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum On {
+    Machines(NEVec<Id<{ Kind::Machine }>>),
+    Form(Form),
 }
 
-#[nutype(
-    validate(with = redirected, error = Refusal),
-    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr),
-    derive_unchecked(DeserializeFromStr, SerializeDisplay)
-)]
-pub struct Redirect(String);
+impl JsonSchema for On {
+    fn inline_schema() -> bool { true }
 
-described! {
-    Redirect => "A redirect of a native client: an absolute URI of its own scheme or of `https`, or of `http` to `localhost` or a loopback address.",
+    fn schema_name() -> Cow<'static, str> { "On".into() }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let (machine, form) = (generator.subschema_for::<Id<{ Kind::Machine }>>(), generator.subschema_for::<Form>());
+        json_schema!({ "anyOf": [machine, { "type": "array", "items": machine, "minItems": 1 }, form] })
+    }
 }
 
-// --- [CODECS] --------------------------------------------------------------------------
+impl<'de> Tagged<'de> for On {
+    const EXPECTED: &'static str = "a machine's identity, a list of at least one, or a hosted form";
 
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, bound(deserialize = "N: Deserialize<'de>, K: Deserialize<'de>"))]
-#[schemars(rename = "Queue", bound = "", extend("minProperties" = 1, "not" = { "required": ["name", "database"] }, "dependentRequired" = { "from": ["name"] }))]
-#[schemars(description = "A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where \
-    it states a name, and its app's alone otherwise.")]
-struct Stated<N, K> {
-    #[schemars(description = "Name of the queue, under which the backend owns it.", with = "Name")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    name: Option<N>,
-    #[schemars(description = "How long finished and dead work is kept: 7 days unless stated.", with = "Duration")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    retention: Option<Duration>,
-    #[schemars(description = "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that \
-        request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.")]
-    #[schemars(with = "Key", transform = database_reference())]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    database: Option<K>,
-    #[schemars(
-        description = "The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently."
-    )]
-    #[schemars(with = "Key", transform = database_reference())]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    from: Option<K>,
+    fn word<E>(word: &str) -> Result<Self, E>
+    where E: Error {
+        match word.parse::<Id<{ Kind::Machine }>>() {
+            Ok(machine) => Ok(Self::Machines(NEVec::new(machine))),
+            Err(refused) => match Form::deserialize(word.into_deserializer()) {
+                Ok(form) => Ok(Self::Form(form)),
+                Err(value::Error { .. }) => Err(E::custom(refused)),
+            },
+        }
+    }
+
+    fn entries<A>(map: A) -> Result<Self, A::Error>
+    where A: MapAccess<'de> {
+        Form::deserialize(MapAccessDeserializer::new(map)).map(Self::Form)
+    }
+
+    fn items<A>(seq: A) -> Result<Self, A::Error>
+    where A: SeqAccess<'de> {
+        crate::decoding::Distinct::deserialize_as(SeqAccessDeserializer::new(seq)).map(Self::Machines)
+    }
+}
+
+// --- [FINDINGS]
+
+pub(crate) struct Findings {
+    pub(crate) serving: Vec<Refusal>,
+    pub(crate) placing: Vec<Refusal>,
+    pub(crate) repeated: Vec<Refusal>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub const fn shared(request: &Request) -> Option<&Name> {
-    match request.sharing() {
-        Some((name, _)) => Some(name),
-        None => None,
-    }
-}
-
-fn worded(schema: &mut Schema) {
-    match schema.get_mut("anyOf") {
-        Some(Value::Array(forms)) => Some(forms),
-        _ => None,
-    }
-    .into_iter()
-    .for_each(|forms| forms.push(json!({ "description": "A queue its app alone holds, kept at its default retention.", "type": "string", "const": <&str>::from(RequestTag::Queue) })));
-}
-
-fn retained(retention: &Duration) -> bool { *retention == RETENTION }
-
-fn homed_elsewhere(name: Name) -> Refusal { unhonored(Subject::Owner(Owner::Backend { name }), Field::Database, By::Homed, &Subject::Backend) }
-
-fn redirected(uri: &str) -> Result<(), Refusal> {
-    let refused = |rule| Refusal::Value { rule, found: uri.to_owned() };
-    let parsed = Url::parse(uri).map_err(|reason| refused(Rule::Uri(reason)))?;
-    match (parsed.scheme(), parsed.host()) {
-        ("http", Some(Host::Domain("localhost"))) => Ok(()),
-        ("http", Some(Host::Ipv4(address))) if address.is_loopback() => Ok(()),
-        ("http", Some(Host::Ipv6(address))) if address.is_loopback() => Ok(()),
-        ("http", Some(Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_)) | None) => Err(refused(Rule::Redirect)),
-        (_, _) => Ok(()),
-    }
+pub(crate) fn check(environment: &Environment, apps: &[App], declared: &Index<'_, Id<{ Kind::App }>, App>) -> Findings {
+    let within = Subject::from(&environment.id);
+    let queues = |running: &dyn Fn(&App) -> bool| {
+        let requests = apps.iter().filter(|app| running(app)).flat_map(|app| app.needs.values());
+        requests.filter(|request| request.queue_role().is_some()).filter_map(shared).collect::<BTreeSet<_>>()
+    };
+    let (declared_queues, running_queues) = (queues(&|_| true), queues(&|app| environment.runs(&app.id)));
+    let served = environment.instances.iter().flat_map(|instance| instance.serves.iter().flatten().collect::<BTreeSet<_>>().into_iter().map(move |serve| (instance, serve)));
+    let serving = served.filter_map(|(instance, serve)| {
+        let subject = Subject::from(&instance.id);
+        match serve {
+            Serve::App(app) => environment.app(declared, &subject, app).err(),
+            Serve::Queue(name) => (!running_queues.contains(name)).then(|| {
+                let scope = if declared_queues.contains(name) { within.clone() } else { Subject::Backend };
+                Refusal::Unresolved { subject, names: Subject::Owner(Owner::Backend { name: name.clone() }), within: Box::new(scope) }
+            }),
+        }
+    });
+    let containers = Index::new(environment.containers.iter().map(|container| (&container.id, container)));
+    let instances = Index::new(environment.instances.iter().map(|instance| (&instance.id, instance)));
+    let daemons = environment.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
+    let machines = environment.machines.iter().map(|machine| &machine.id).collect::<BTreeSet<_>>();
+    let placing = environment.place.iter().flat_map(|Place { thing, on, replicas: _ }| {
+        let row = Subject::from(Row::Place { thing: thing.clone() });
+        let lacked = |absent: Subject| Refusal::Unresolved { subject: row.clone(), names: absent, within: Box::new(within.clone()) };
+        let (missing, kind) = match thing {
+            Thing::Process(reference) => (environment.process(declared, row.clone(), reference).err(), None),
+            Thing::Container(id) if matches!(containers.get(id), Lookup::Missing) => (Some(lacked(Subject::from(id))), None),
+            Thing::Daemon(id) if !daemons.contains(id) => (Some(lacked(Subject::from(id))), None),
+            Thing::Container(_) | Thing::Daemon(_) => (None, None),
+            Thing::Instance(id) => match instances.get(id) {
+                Lookup::Missing => (Some(lacked(Subject::from(id))), None),
+                Lookup::Ambiguous => (None, None),
+                Lookup::Found(instance) => (None, Some(ServiceKind::from(instance.part))),
+            },
+            Thing::Part(part) => (None, Some(ServiceKind::from(*part))),
+        };
+        let stated = match on {
+            Some(On::Machines(stated)) => stated.iter().collect::<BTreeSet<_>>(),
+            Some(On::Form(_)) | None => BTreeSet::new(),
+        };
+        let outside = stated.into_iter().filter(|&machine| !machines.contains(machine)).map(|machine| lacked(Subject::from(machine)));
+        let service = kind.map(|kind| Served::Kind(kind.server()));
+        let unheld = match (on, thing, service) {
+            (Some(On::Form(_)), Thing::Instance(_), None) => None,
+            (Some(On::Form(form)), _, placement) if placement != Some(form.serves()) => Some(form.clone()),
+            (Some(On::Form(_) | On::Machines(_)) | None, _, _) => None,
+        };
+        let unheld = unheld.map(|form| Refusal::unhonored(row.clone(), Field::On, By::Form(Box::new(form)), &within));
+        missing.into_iter().chain(outside).chain(unheld).collect::<Vec<_>>()
+    });
+    let (serving, placing) = (serving.collect(), placing.collect());
+    let repeated = duplicates(environment.instances.iter().map(|instance| &instance.id), within.clone())
+        .chain(duplicates(environment.place.iter().map(|row| Subject::from(Row::Place { thing: row.thing.clone() })), within.clone()))
+        .collect();
+    Findings { serving, placing, repeated }
 }

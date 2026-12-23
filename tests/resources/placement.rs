@@ -5,11 +5,10 @@ use std::process::Command;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::application::App;
-use zirbana::application::source::Source;
-use zirbana_bindings::Artifact;
-use zirbana_bindings::application::{ProjectError, Toolchain, Workspace};
-use zirbana_bindings::errors::ToolFailure;
+use zirbana::app::App;
+use zirbana::app::source::Source;
+use zirbana_configuration::errors::ToolFailure;
+use zirbana_configuration::{ProjectError, SourceTree, Toolchain};
 
 use super::{DOTNET_FRAMEWORK, Failure, PORTFOLIO, ROOT, dotnet, stated, write_csproj};
 
@@ -28,11 +27,17 @@ fn project_tree(files: &[(&str, &str)]) -> Result<(TempDir, PathBuf), Failure> {
     Ok((temp, root))
 }
 
-fn workspace(root: &Path) -> Workspace<'_> { Workspace::new(root).with_toolchain(Toolchain { compiler_root: Some(Path::new(ROOT)), ..Toolchain::default() }) }
+fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree::new(root).with_toolchain(Toolchain { compiler_root: Some(Path::new(ROOT)), ..Toolchain::default() }) }
 
-async fn generated(root: &Path, source: Value) -> Result<Artifact, Failure> {
+async fn rendered(root: &Path, app: &App) -> Result<(PathBuf, String), Failure> {
+    let file = source_tree(root).locate(&app.source).await?.ok_or_else(|| Failure::Unplaced { project: root.to_owned() })?;
+    let source = file.render(app);
+    Ok((file.path, source))
+}
+
+async fn generated(root: &Path, source: Value) -> Result<(PathBuf, String), Failure> {
     let app = App { source: serde_path_to_error::deserialize(source)?, ..stated(PORTFOLIO, "portfolio")? };
-    workspace(root).generate(&app).await?.ok_or_else(|| Failure::Unplaced { project: root.to_owned() })
+    rendered(root, &app).await
 }
 
 #[rstest]
@@ -75,7 +80,7 @@ async fn generated(root: &Path, source: Value) -> Result<Artifact, Failure> {
 async fn typescript_selects_a_root_that_compiles_the_app_file(#[case] files: &[(&str, &str)], #[case] source_root: &str, #[case] project_file: Option<&str>) -> Result<(), Failure> {
     let (_temp, root) = project_tree(files)?;
     let folder = root.join(FOLDER);
-    let Artifact { path, source } = workspace(&root).generate(&stated(PORTFOLIO, "portfolio")?).await?.ok_or_else(|| Failure::Unplaced { project: folder.clone() })?;
+    let (path, source) = rendered(&root, &stated(PORTFOLIO, "portfolio")?).await?;
     let expected = Path::new(FOLDER).join(source_root).join("zirbana/resources.ts");
     assert_eq!(path, expected, "project files {files:?}");
     let path = root.join(path);
@@ -101,7 +106,7 @@ async fn typescript_preserves_the_compiler_diagnostic_and_config(#[case] files: 
     let (_temp, root) = project_tree(files)?;
     let config = root.join(PROJECT);
     assert_matches!(
-        workspace(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
+        source_tree(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
         Err(ProjectError::Tool { tool: "TypeScript", project, cause: ToolFailure::Diagnostic(diagnostic) })
             if project == config && diagnostic.contains(message),
         "compiler should attribute {message:?} to {}", config.display()
@@ -122,7 +127,7 @@ async fn typescript_refuses_a_root_that_excludes_the_selected_app_file(#[case] f
     let expected_root = root.join(stated_root);
     let expected_target = root.join(FOLDER).join("zirbana/resources.ts");
     assert_matches!(
-        workspace(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
+        source_tree(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
         Err(ProjectError::TypeScriptExcluded { config, root, target })
             if config == expected_config && root == expected_root && target == expected_target,
         "{} cannot emit {}", expected_config.display(), expected_target.display()
@@ -165,7 +170,7 @@ async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &
         fs_err::create_dir_all(&dir)?;
         fs_err::write(dir.join("__init__.py"), "")
     })?;
-    let Artifact { path, source } = generated(&root, json!({"python": {"folder": API}})).await?;
+    let (path, source) = generated(&root, json!({"python": {"folder": API}})).await?;
     let imports = Path::new(API).join(import_root);
     let expected = imports.join(package.replace('.', "/")).join("zirbana/__init__.py");
     assert_eq!(path, expected, "{pyproject}");
@@ -193,7 +198,7 @@ async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject
     let config = root.join(API).join("pyproject.toml");
     let source: Source = serde_path_to_error::deserialize(json!({"python": {"folder": API}}))?;
     assert_matches!(
-        workspace(&root).locate(&source).await,
+        source_tree(&root).locate(&source).await,
         Err(error) if cause(&error, &config),
         "{pyproject}"
     );
@@ -209,7 +214,7 @@ async fn python_project_reports_each_declared_import_when_there_is_no_single_own
     let config = root.join(API).join("pyproject.toml");
     let source: Source = serde_path_to_error::deserialize(json!({"python": {"folder": API}}))?;
     assert_matches!(
-        workspace(&root).locate(&source).await,
+        source_tree(&root).locate(&source).await,
         Err(ProjectError::PythonPackages { config: refused, packages })
             if refused == config && packages == ["admin", "desk"],
         "{pyproject}"
@@ -227,7 +232,7 @@ async fn csharp_namespaces_allow_an_app_to_reference_the_binding(#[case] filenam
     let root = fs_err::canonicalize(temp.path())?;
     let project = root.join(filename);
     write_csproj(&project, "Exe", configuration)?;
-    let Artifact { path, source } = generated(&root, json!({"dotnet": {"project": filename}})).await?;
+    let (path, source) = generated(&root, json!({"dotnet": {"project": filename}})).await?;
     assert_eq!(path, Path::new("zirbana/Zirbana.g.cs"), "{filename}");
     let path = root.join(path);
     fs_err::create_dir_all(path.with_file_name(""))?;
@@ -250,7 +255,7 @@ async fn csharp_refuses_to_place_a_binding_when_msbuild_excludes_it(#[case] conf
     write_csproj(&project, "Library", configuration)?;
     let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"project": "Api.csproj"}}))?;
     assert_matches!(
-        workspace(&root).locate(&source).await,
+        source_tree(&root).locate(&source).await,
         Err(ProjectError::DotnetExcluded { project: refused, target: excluded, framework })
             if refused == project && excluded == target && framework.as_deref() == Some(DOTNET_FRAMEWORK),
         "{} excludes {} with {configuration}", project.display(), target.display(),

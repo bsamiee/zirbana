@@ -1,0 +1,34 @@
+# Provider accounts
+
+`zirbana-accounts` opens authenticated clients of cloud and hosting providers from credentials given as values. It reads no configuration file of its own, reports each failure with its request, status and provider code, and tells a rejected change from one whose outcome is unknown.
+
+Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list and `google-compute` follows Compute Engine operations. No feature is on by default.
+
+## Use
+
+```toml
+[dependencies]
+zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
+```
+
+```rust
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::digitalocean::Client;
+
+pub async fn team(token: &str) -> Result<Option<String>, ProviderError> {
+    let account = Client::connect(token)?.account().await?;
+    Ok(account.team().map(str::to_owned))
+}
+```
+
+## Accounts
+
+- `aws::connect` takes an access key and region and returns the configuration every AWS SDK client accepts. Without a key it uses the SDK's own credential chain
+- `azure::Client` takes an access token, a client secret or the environment's identity, and sends conditional Resource Manager requests
+- `google::Client` takes a service account, an external account or application default credentials. `open` builds a Google Cloud SDK client once and shares it
+- `cloudflare::Client`, `digitalocean::Client` and `hostinger::Client` take an API token
+- `incus::Client` connects over a Unix socket or over HTTPS with a client certificate
+
+## Outcomes
+
+`ProviderError::rejected` is true when the provider refused a change or never received it. It is false when a change may have taken effect, and the resource should be read before the change is sent again. `Progress` reports an operation as pending, finished or expired.

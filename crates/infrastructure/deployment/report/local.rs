@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, HealthStatusEnum};
 use serde::Serialize;
 use zirbana::errors::grouped;
-use zirbana_build::acquisition::Image;
-use zirbana_docker::guest::Guest;
-use zirbana_docker::project::{Label, labelled};
-use zirbana_docker::rollout::{ProjectObservation, Steps};
-use zirbana_service_manager::housekeeping::Install;
+use zirbana_docker::Label;
+use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::plan::{Change, Plan};
+use zirbana_registry::PinnedImage;
 
 use super::{Local, ObservedContainer};
+use crate::development::cleanup::Installation;
+use crate::ownership::{WorkloadLabel, labelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -75,7 +76,7 @@ pub enum Action {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn observed(seen: &ProjectObservation) -> BTreeMap<String, ObservedContainer> {
+pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer> {
     let snapshot = |container: &ContainerInspectResponse| {
         let state = container.state.as_ref();
         let ports = (state.and_then(|state| state.running) == Some(true))
@@ -104,7 +105,7 @@ pub(super) fn observed(seen: &ProjectObservation) -> BTreeMap<String, ObservedCo
     };
     let named = seen.containers.iter().filter_map(|container| {
         let labels = container.config.as_ref()?.labels.as_ref();
-        let identity = labelled(labels, Label::Application).or_else(|| labelled(labels, Label::Name)).filter(|name| !name.is_empty())?;
+        let identity = labelled(labels, WorkloadLabel::Application).or_else(|| labelled(labels, Label::Name)).filter(|name| !name.is_empty())?;
         Some((identity, [container]))
     });
     grouped::<_, _, Vec<_>>(named)
@@ -125,72 +126,71 @@ pub(super) fn observed(seen: &ProjectObservation) -> BTreeMap<String, ObservedCo
 }
 
 pub(super) fn effects<C>(local: &Local<C>) -> Effects
-where for<'any> &'any C: Into<Option<&'any Steps>> {
+where for<'any> &'any C: Into<Option<&'any Plan>> {
     let Local { guest, restarted, install, acquisitions, containers, services, deferred_services, daemons } = local;
     let row = |kind, name, change| Effect { kind, name, change };
-    let action = |act: &zirbana_service_manager::jobs::Act| match act {
-        zirbana_service_manager::jobs::Act::Load(_) => Action::Load,
-        zirbana_service_manager::jobs::Act::Reload(_) => Action::Reload,
-        zirbana_service_manager::jobs::Act::Write(_) => Action::Write,
-        zirbana_service_manager::jobs::Act::Unchanged => Action::Unchanged,
-        zirbana_service_manager::jobs::Act::Remove(_) => Action::Remove,
-        zirbana_service_manager::jobs::Act::Blocked(_) => Action::Blocked,
+    let action = |act: &zirbana_service_manager::plan::Action| match act {
+        zirbana_service_manager::plan::Action::Start(_) => Action::Load,
+        zirbana_service_manager::plan::Action::Restart(_) => Action::Reload,
+        zirbana_service_manager::plan::Action::Install(_) => Action::Write,
+        zirbana_service_manager::plan::Action::Unchanged => Action::Unchanged,
+        zirbana_service_manager::plan::Action::Remove(_) => Action::Remove,
+        zirbana_service_manager::plan::Action::Overridden(_) => Action::Blocked,
     };
     let engine = install
         .iter()
-        .flat_map(|Install { version, differs, timer }| {
+        .flat_map(|Installation { version, differs, timer }| {
             [
-                row(Resource::Engine, format!("{version} {}", timer.job.scope), if *differs { Action::Write } else { Action::Unchanged }),
-                row(Resource::Timer, timer.job.name.clone(), action(&timer.act)),
+                row(Resource::Engine, format!("{version} {}", timer.service.scope), if *differs { Action::Write } else { Action::Unchanged }),
+                row(Resource::Timer, timer.service.name.clone(), action(&timer.action)),
             ]
         })
         .collect();
-    let guest = guest.as_ref().map(|guest| match guest {
-        Guest::Made { running: true, edits: Some(_) } => Action::Restart,
-        Guest::Made { running: true, edits: None } => Action::Unchanged,
-        Guest::Made { running: false, edits: Some(_) } => Action::EditAndStart,
-        Guest::Make | Guest::Made { running: false, edits: None } => Action::Start,
+    let guest = guest.as_ref().map(|change| match change {
+        zirbana_lima::Change::Edit { running: true, .. } => Action::Restart,
+        zirbana_lima::Change::Edit { running: false, .. } => Action::EditAndStart,
+        zirbana_lima::Change::Create | zirbana_lima::Change::Start => Action::Start,
+        zirbana_lima::Change::Unchanged => Action::Unchanged,
     });
     let restarted = restarted.iter().map(|name| row(Resource::Container, name.clone(), Action::Restart)).collect();
-    let actions = containers.into().map(|steps| actions(acquisitions, steps));
+    let actions = containers.into().map(|plan| actions(acquisitions, plan));
     let services = services.iter().map(|name| row(Resource::Service, name.to_string(), if *deferred_services { Action::Deferred } else { Action::Reconcile })).collect();
-    let daemons = daemons.stages().flatten().map(|change| row(Resource::Daemon, change.job.name.clone(), action(&change.act))).collect();
+    let daemons = daemons.stages().flatten().map(|change| row(Resource::Daemon, change.service.name.clone(), action(&change.action))).collect();
     Effects { guest, restarted, engine, containers: actions, services, daemons }
 }
 
-fn actions(acquisitions: &[Image], Steps { prepared, waves, cleared, .. }: &Steps) -> Vec<Effect> {
+fn actions(acquisitions: &[PinnedImage], Plan { create, levels, remove, .. }: &Plan) -> Vec<Effect> {
     let row = |kind, name, change| Effect { kind, name, change };
-    let changes = prepared.iter().chain(waves.iter().flatten()).chain(cleared).map(|change| {
-        use zirbana_docker::rollout::Change;
+    let changes = create.iter().chain(levels.iter().flatten()).chain(remove).map(|change| {
         let (kind, name, act) = match change {
-            Change::Group(group) if group.units().iter().all(|unit| matches!(unit, Change::Create(_))) => (Resource::Service, group.name(), Action::Create),
-            Change::Group(group) => (Resource::Service, group.name(), Action::Replace),
+            Change::Replace(group) if group.members().iter().all(|unit| matches!(unit, Change::Create(_))) => (Resource::Service, group.name(), Action::Create),
+            Change::Replace(group) => (Resource::Service, group.name(), Action::Replace),
             Change::CreateNetwork(network) => (Resource::Network, network.name.as_str(), Action::Create),
             Change::RemoveNetwork { name, .. } => (Resource::Network, name.as_str(), Action::Remove),
             Change::CreateVolume { name, .. } => (Resource::Volume, name.as_str(), Action::Create),
             Change::Create(made) => (Resource::Container, made.name.as_str(), Action::Create),
-            Change::Recreate { wanted, .. } => (Resource::Container, wanted.name.as_str(), Action::Recreate),
-            Change::Start { wanted, .. } => (Resource::Container, wanted.name.as_str(), Action::Start),
+            Change::Recreate { spec, .. } => (Resource::Container, spec.name.as_str(), Action::Recreate),
+            Change::Start { spec, .. } => (Resource::Container, spec.name.as_str(), Action::Start),
             Change::Update { name, .. } => (Resource::Container, name.as_str(), Action::Update),
             Change::Unchanged { name } => (Resource::Container, name.as_str(), Action::Unchanged),
-            Change::Probe { name, .. } => (Resource::Container, name.as_str(), Action::Probe),
+            Change::Probe { spec, .. } => (Resource::Container, spec.name.as_str(), Action::Probe),
             Change::Remove { name, .. } => (Resource::Container, name.as_str(), Action::Remove),
         };
         row(kind, name.to_owned(), act)
     });
-    acquisitions.iter().map(|image| row(Resource::Image, image.source.to_string(), Action::Pull)).chain(changes).collect()
+    acquisitions.iter().map(|image| row(Resource::Image, image.to_string(), Action::Pull)).chain(changes).collect()
 }
 
 // --- [DISPLAY] -------------------------------------------------------------------------
 
 impl<C> fmt::Display for Local<C>
-where for<'local> &'local C: Into<Option<&'local Steps>>
+where for<'local> &'local C: Into<Option<&'local Plan>>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { effects(self).fmt(f) }
 }
 
 impl Effects {
-    pub(super) fn executing(&mut self, operations: &crate::services::Operations) { self.containers = Some(actions(&operations.images, &operations.steps)); }
+    pub(super) fn executing(&mut self, operations: &crate::services::Operations) { self.containers = Some(actions(&operations.images, &operations.plan)); }
 }
 
 impl fmt::Display for Effects {

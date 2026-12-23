@@ -1,9 +1,9 @@
 use itertools::Itertools;
 use rstest::rstest;
 use zirbana::errors::{Refusal, Subject};
-use zirbana::identity::{Kind, Owner, ZoneId};
-use zirbana::secret::Secret;
-use zirbana_placement::secrets::{Scope, input_variables, required, unheld};
+use zirbana::reference::{Kind, Owner, ZoneId};
+use zirbana_deployment::accounts::credentials::Secret;
+use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
 
 use super::{Failure, observed, solved};
 use crate::document::{decode, thing};
@@ -142,7 +142,7 @@ fn each_operation_requests_only_the_inputs_of_its_owners(
             let missing = unheld(deployed.iter().cloned(), |name| supplied.contains(&name), false, &within);
             let expected_refusal = Refusal::Unresolved {
                 subject: Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }),
-                names: Subject::Secret(Secret::Named("ZIRBANA_APP_PORTFOLIO__STRIPE_KEY".parse()?)),
+                names: Subject::Secret(Secret::Named("ZIRBANA_APP_PORTFOLIO__STRIPE_KEY".parse()?).to_string()),
                 within: within.into(),
             };
             assert_eq!(missing, Err(nonempty_collections::nev![expected_refusal]));

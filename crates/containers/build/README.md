@@ -1,15 +1,27 @@
-# Application images
+# Application images without a Dockerfile
 
-`zirbana-build` resolves OCI images by platform and builds application images from captured source. It reads build inputs for Node, Python, .NET and Rust projects and submits builds to BuildKit over a Docker endpoint.
+`zirbana-build` builds images of Node, Python, Rust and .NET applications from a working tree. It reads what an application needs from its lock files and submits the build to the BuildKit inside a Docker Engine, local or remote.
 
-## Use in a Rust project
+```rust,no_run
+use std::collections::BTreeMap;
+use std::path::Path;
 
-Add `zirbana-build` to the Cargo dependencies and use the nightly Rust toolchain selected in the repository.
+use nonempty_collections::NEVec;
+use oci_spec::image::Digest;
+use zirbana_build::{BuildError, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
+use zirbana_docker::Docker;
 
-Use `registry::Client` to resolve OCI references. Its inspection returns the root digest and the manifest and configuration digests of each runnable platform. Supply a platform to `inspect` to skip other described platforms. `inspect_all` preserves each request's result. `fetch_digest`, `list_tags`, `referrers`, `push` and `publish_index` use the registry protocol. Configure transport and mirrors with `with_config`. Use `Image::acquire_for` to acquire an image on Docker and read its native ID, configuration and origin.
+async fn publish(docker: &Docker) -> Result<Digest, NEVec<BuildError>> {
+    let platform = docker.daemon().await.map_err(BuildError::from)?.platform;
+    let working = WorkingTree::capture(Path::new(".cache/snapshots"), Path::new(".")).await?;
+    let content = ImageContent::Files { folder: Path::new("public"), generated: None };
+    let source = working.scope(content.paths()).await?;
+    let definition = ImageDefinition::try_from(&content)?;
+    let image = ImageBuild { name: "site:latest", definition: &definition, source: &source, builder: &platform, platform: &platform, labels: &BTreeMap::new() };
+    Ok(build(docker, &image).await?)
+}
+```
 
-For a source build, pass a snapshot cache directory and working directory to `WorkingTree::capture`. A temporary Git object store holds the captured files and build refs. Git reads unchanged objects from the checkout. Use `read` to resolve package inputs. Share an `Evaluator` to run native closure commands against a pinned image and reuse completed results by input and platform.
+`WorkingTree` captures a Git or Jujutsu checkout, uncommitted changes and submodules included, without touching its index. For an application, `Application::inputs` lists the files its build reads. Python and .NET ask their own package managers, which an `Evaluator` runs in a pinned image and caches by input. `ImageDefinition::identity` is equal for equal inputs, so a caller can skip a build whose image exists.
 
-Pass `Build` to `Dockerfile::try_from` to prepare the recipe and select builder and target images. Use `Dockerfile::identity` for the cache key and `solve::build` to solve against the scoped snapshot. Recipes access its files through the BuildKit context `build-input`. The solve owns the FileSync session on the Docker endpoint and the Git transport needed for submodules or paths outside the FileSync representation. `solve::request` accepts a native BuildKit request for callers selecting their own frontend, exporters and cache settings.
-
-Pass the source daemon's observed image ID and platform to `Archive::export`. Use `export_platforms` for multiple platforms, `save` to persist an archive, and `open` to resume from a saved archive. Each `import` independently returns the destination daemon's observation. The containerd store uses the platform manifest digest and the classic store uses the configuration digest.
+Source files travel over the same connection as the build, so a remote engine needs no Git, registry or route back.

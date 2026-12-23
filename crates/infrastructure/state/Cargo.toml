@@ -37,12 +37,12 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, features = ["base64"] }
 strum.workspace = true
-sysexits.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4", "v8", "serde"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana.workspace = true
 zirbana-filesystem.workspace = true
+zirbana-placement.workspace = true
 
 [lints]
 workspace = true

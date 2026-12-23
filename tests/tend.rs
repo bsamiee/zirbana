@@ -12,11 +12,11 @@ use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, Network, Volu
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana::definition::DocumentError;
 use zirbana::errors::Refusal;
 use zirbana::host::Os;
 use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
+use zirbana::project::DocumentError;
 use zirbana_build::ImageError;
 use zirbana_build::snapshot::{Entry, read_snapshots, remove_snapshots};
 use zirbana_docker::DockerError;

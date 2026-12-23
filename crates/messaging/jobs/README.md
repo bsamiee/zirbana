@@ -1,51 +1,92 @@
-# Background work
+# zirbana-jobs
 
-`zirbana-jobs` runs queue jobs and stream consumers inside a Rust application. Memory stores retain work for the life of the process. Enable `postgres` for durable queues, retained streams, transactional workflow steps, and cross-database delivery. Enable `schemars` to describe the pull protocol.
-
-## Run a queue
+Queues, durable workflows, schedules and streams for a Rust service. Jobs commit with the application's own PostgreSQL rows, and a memory store runs the same handlers in a test or a single process.
 
 ```rust
 use std::num::NonZeroU16;
 
-use zirbana_jobs::error::Fault;
-use zirbana_jobs::protocol::{Outcome, PositiveDuration, Send, Stop};
-use zirbana_jobs::worker::{Config, MemoryQueue};
+use zirbana_jobs::{JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, WorkerConfig};
 
-async fn record(shutdown: impl Future<Output = ()>) -> Result<(), Fault> {
+async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsError> {
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let _job = queue.send(Send::new(&42_u32)?);
-    queue.worker(Config::default())
-        .run::<u32>(NonZeroU16::MIN, Stop::default(), shutdown, async |delivery| {
-            match &delivery.envelope().payload {
-                Ok(value) => {
-                    println!("{value}");
-                    Outcome::Completed
-                }
-                Err(_) => Outcome::Failed,
+    let _id = queue.send(NewJob::new(&42_u32)?.with_key("receipt-42".to_owned()));
+    let worker = queue.worker(WorkerConfig::default());
+    let result = worker
+        .run::<u32>(NonZeroU16::MIN, Shutdown::default(), shutdown, async |delivery| match &delivery.envelope().payload {
+            Ok(order) => {
+                println!("receipt for order {order}");
+                Outcome::Completed
             }
+            Err(_) => Outcome::Failed,
         })
-        .await
+        .await;
+    match result {
+        Err(error) if error.is_transient() => Ok(()),
+        other => other,
+    }
 }
 ```
 
-The store owns the data. Memory operations run synchronously and return the job identity or observed result directly. Start workers from a Tokio runtime. `Config` controls lease length, poll interval, handler timeout, retry, code version, and the queue schedule. `Cron::in_zone` sets a time zone and `Cron::upcoming` lists successive occurrences. A cron string uses UTC and the default DST rule. An object can set `expression`, `zone`, and `dst`.
+## Queues and workers
 
-`Delivery::step` records a serializable result. It returns application failures and worker faults as separate `StepFailure` cases. Payload decoding identifies the field that failed. Use `idempotency_key` to reconcile external effects. Return from the handler when `sleep` returns false or `wait` returns no result. Replay resumes from the journal. A handler awaiting `cancelled` can clean up after a timeout or shutdown.
+- `NewJob` holds the payload with an optional deduplication key, delay and headers. A key is free again once its job ends
+- `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version and schedule
+- `Worker::run` calls one handler per slot, renews leases, retries with backoff and drains at shutdown. `Worker::poll` and `Worker::complete` give a caller the slots directly
+- Failed jobs are kept as dead letters with their cause. `replay` keeps the job's identity and recorded steps
+- `Cron` takes a time zone and a daylight saving rule. Workers sharing a queue enqueue each occurrence once
 
-Manage execution slots directly through `Worker::poll` and `Worker::complete`. Apply cancellation to the matching delivery. `Worker::close` requests shutdown and waits for the worker to stop.
+## Workflows
 
-Use `MemoryStream::append` to publish a `Record` and `MemoryStream::worker` to consume it under a group name. Each group advances independently. Use `seek` on an inactive group to replay retained entries. A delivery holds its payload during the lease, so its failure remains inspectable after the source entry ages out. `observe` reports ready queue jobs, leased work, retained failures, and stream group lag.
+- `Delivery::step` records a result once. Later attempts read it back
+- `Delivery::sleep` and `Delivery::wait` suspend the job and release the slot. Return from the handler when they report that the job is suspended
+- `idempotency_key` names an outside effect the same way on every attempt
+- `route_to_version` hands running workflows to a worker version
 
-## Use PostgreSQL
+## Streams
 
-Install the work schema through `postgres::schema::install`. Use `Postgres::new` with a caller-owned SQLx pool or `Postgres::connect_with` with connection options. Use `Postgres::queue` or `Postgres::stream` to start workers.
+`MemoryStream` and `Postgres::stream` give each consumer group its own position. `seek` moves an inactive group. `CommitPolicy::Windowed` joins consecutive completions into one commit, and a crash before it repeats them.
 
-Use `postgres::send` or `postgres::send_batch` with a SQLx transaction to publish work together with application writes. `Postgres::send` batches independent sends against the pool. `flush` waits for sends already admitted to that batcher. Enable `with_notifications` with a direct PostgreSQL connection to receive transactional work notifications. A transaction-pooled connection uses polling.
+## PostgreSQL
 
-Use `Delivery::step_in` to run database writes and record the result inside a caller-owned transaction. `Delivery::complete_with` fences completion before running application SQL and commits both together using the worker's pool. Sends inside the callback receive deterministic IDs. A lost commit response carries `Fault::CommitUnknown`. Use the delivery identity to reconcile the outcome before repeating external effects.
+Enable `postgres`, for PostgreSQL 19.
 
-PostgreSQL stream workers settle each entry immediately by default. `StreamCommit::Windowed` lets a worker include consecutive completions in its next cursor update. A crash before that update can replay the completed entries. Group positions can start at the first retained entry, the current end, or an explicit offset.
+```rust
+use sqlx::PgPool;
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
+use zirbana_jobs::{JobsError, NewJob, PositiveDuration, QueueKind};
 
-Use `postgres::dead` with a limit or `DeadFilter` to inspect retained failures. Replay preserves job identity and journal, resets its attempt count, and reports collisions with active deduplication keys. Use `Postgres::status` and `Postgres::observe` for current evidence.
+async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
+    let schema = Schema::default();
+    schema.install(&mut *pool.acquire().await?).await?;
+    let location = QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() };
+    schema.define(pool, &QueueDefinition { name: "receipts".to_owned(), kind: QueueKind::Queue, location }).await?;
 
-Run a `Mover` with direct PostgreSQL connection options for cross-database sends, stream intake, and retention. Shutdown stops the next transfer batch and lets active work finish. Destination receipts allow transfer to resume after a lost acknowledgement. Operators can inspect parked conflicts and resolve each by its original outbox identity.
+    let mut transaction = pool.begin().await?;
+    let id = schema.send(&mut *transaction, "receipts", &NewJob::new(&42_u32)?).await?;
+    transaction.commit().await?;
+    Ok(id)
+}
+```
+
+- `Schema` names the database schema, `jobs` unless `Schema::new` says otherwise. `install` creates it in a database without one. `definition` and `Role::privileges` give the same objects and grants as data for a tool that compares and applies schemas
+- `Postgres::send` groups independent sends into one transaction, and `Schema::send` writes inside a transaction of yours
+- `with_notifications` wakes workers through a direct connection. Transaction pooling uses polling
+- `Delivery::step_in_transaction` and `Delivery::complete_in_transaction` commit database writes together with the recorded result
+- `JobsError::CommitUnknown` and `JobsError::SendUnconfirmed` report a lost commit reply. Look the job up by its identity before repeating an effect
+- `OutboxRelay` carries jobs and signals to queues stored in another database, appends stream records and deletes expired rows. A message arrives once after a lost reply. `conflicts` lists messages whose receipt disagrees
+
+| SQLSTATE | `ErrorCode`        | Raised when                                             |
+| :------- | :----------------- | :------------------------------------------------------ |
+| `JB001`  | `LeaseExpired`     | A delivery or consumer group no longer holds its lease  |
+| `JB002`  | `UnknownQueue`     | The database has no queue or stream with this name      |
+| `JB003`  | `InvalidArgument`  | A delay, key or signal does not fit the queue           |
+| `JB004`  | `NonDeterministic` | A run differs from its recorded steps                   |
+| `JB005`  | `WrongQueueKind`   | The queue is stored elsewhere, or is of the other kind  |
+
+## Features
+
+| Feature      | Adds                                                             |
+| :----------- | :--------------------------------------------------------------- |
+| `postgres`   | Durable store, transactions, relay and retention                 |
+| `bindings`   | Options and JSON Schema of the worker protocol for other languages |
+| `time-zones` | A bundled time zone database                                     |

@@ -1,14 +1,19 @@
 #![feature(error_reporter)]
 
-pub mod endpoint;
 mod errors;
-pub mod housekeeping;
-pub mod jobs;
-pub mod probe;
-pub mod schedule;
+mod launchd;
+mod logs;
+mod manager;
+pub mod plan;
+pub mod readiness;
+mod schedule;
+mod service;
+mod status;
+mod systemd;
+mod transaction;
 
-pub mod launchd;
-mod recovery;
-pub mod systemd;
-
-pub use errors::{Call, SupervisorError};
+pub use errors::{Field, ServiceError};
+pub use manager::{Control, Folders, Installed, Manager, ServiceManager};
+pub use schedule::{Schedule, ScheduleStatus, ScheduledService};
+pub use service::{Attempts, File, FileKind, Limits, Restart, Scope, Service, ServiceId, Signal, Start, Stop};
+pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};

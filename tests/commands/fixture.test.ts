@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { postgres } from '../../sdks/typescript/zirbana/generated/zirbana.ts';
-import { FixtureError, fixture, type RelationalDatabase } from '../../sdks/typescript/zirbana/test.ts';
+import { postgres } from '../../sdks/typescript/zirbana/definition.ts';
+import { FixtureError, fixture, type RelationalDatabase } from '../../sdks/typescript/zirbana/testing.ts';
 
 const peer = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
@@ -96,7 +96,7 @@ await test('a frozen generated reader retains its fields and redaction and frees
     }, options), refused);
     await db[Symbol.asyncDispose]();
     assert.deepEqual(await requests(primary), [
-        ['attached', 'session', 'attach'],
+        ['attached', 'internal', 'hold'],
         ['2.0', 'fixture', 'generated', null],
         ['2.0', 'fixture', 'refused', null],
         ['2.0', 'release', 37],
@@ -133,7 +133,7 @@ await test('fixture replies and releases stay with the requesting project and ha
     await sibling[Symbol.asyncDispose]();
     await separate[Symbol.asyncDispose]();
     assert.deepEqual(await requests(primary), [
-        ['attached', 'session', 'attach'],
+        ['attached', 'internal', 'hold'],
         ['2.0', 'fixture', 'first', 'shared'],
         ['2.0', 'fixture', 'sibling', null],
         ['2.0', 'fixture', 'malformed', null],
@@ -143,7 +143,7 @@ await test('fixture replies and releases stay with the requesting project and ha
         ['2.0', 'release', 43],
     ]);
     assert.deepEqual(await requests(secondary), [
-        ['attached', 'session', 'attach'],
+        ['attached', 'internal', 'hold'],
         ['2.0', 'fixture', 'separate', 'own'],
         ['2.0', 'release', 19],
     ]);

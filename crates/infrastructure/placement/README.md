@@ -14,4 +14,4 @@ After provisioning, call `Placement::admit` with fresh evidence. It returns refr
 
 Build `connection::Bindings` once over the available instances. `get` resolves one request, `resolve` enumerates requests and results, and `needed` selects instances including reachable work databases and colocated storage proxies. `connect` accepts one target per instance, so an application can use hosted and machine endpoints together. A supplied process socket represents its observed address and port.
 
-Choose `secrets::Scope` to resolve input requirements. `input_variables` returns credential alternatives and applicable optional provider variables. `unheld` reports missing inputs with their requesting subjects.
+`catalog` lists what each self-hosted service needs before it is placed: its pinned image, ports, generated secrets, volume and memory limit.

@@ -4,16 +4,17 @@ use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana::catalog::postgres::{Extension, SchemaRisk, Setting, Structure};
-use zirbana::catalog::{Member, MemberOverride};
-use zirbana::category::Category;
-use zirbana::definition::Document;
+use zirbana::environment::Local;
 use zirbana::errors::{By, Field, Refusal, Subject};
 use zirbana::host::Os;
-use zirbana::identity::{Id, Owner};
-use zirbana::local::Local;
-use zirbana::measure::Duration;
 use zirbana::names::{Folder, Key, Name};
+use zirbana::project::Document;
+use zirbana::quantities::Duration;
+use zirbana::reference::{Id, Owner};
+use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
+use zirbana::service::ServiceKind;
+use zirbana::service::self_hosted::SelfHosted;
+use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
 
@@ -52,11 +53,11 @@ fn sorted(mut instances: Vec<Instance>) -> Vec<Instance> {
     instances
 }
 
-fn instance(name: &str, category: Category, placed: Member, shares: Vec<Share>) -> Result<Instance, Refusal> {
+fn instance(name: &str, category: ServiceKind, placed: Member, shares: Vec<Share>) -> Result<Instance, Refusal> {
     Ok(Instance { identity: InstanceIdentity::Derived(Name::try_new(name)?), category, placed, shares })
 }
 
-fn postgres(name: &str, share: Share) -> Result<Instance, Refusal> { instance(name, Category::RelationalDatabase, Member::Postgres, vec![share]) }
+fn postgres(name: &str, share: Share) -> Result<Instance, Refusal> { instance(name, ServiceKind::RelationalDatabase, Member::Postgres, vec![share]) }
 
 fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) }
 
@@ -112,11 +113,11 @@ fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(O
         )?,
         postgres("main-app-portfolio-events", holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?)?,
         postgres("main-app-resize-db", holding(database("resize", "db", &[Extension::from("pg_partman"), Extension::from("postgis")]), [homed(backend("uploads"), false)])?)?,
-        instance("object-storage-app-portfolio-files", Category::ObjectStorage, Member::Seaweedfs, vec![share("portfolio", "files", ShareKind::Bucket(BucketPolicy::default()))?])?,
-        instance("object-storage-app-resize-thumbs", Category::ObjectStorage, Member::Seaweedfs, vec![share("resize", "thumbs", ShareKind::Bucket(BucketPolicy::default()))?])?,
-        instance("cache-app-portfolio-cache", Category::Cache, Member::Valkey, vec![share("portfolio", "cache", ShareKind::Prefix)?])?,
-        instance("cache-app-resize-cache", Category::Cache, Member::Valkey, vec![share("resize", "cache", ShareKind::Prefix)?])?,
-        instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
+        instance("object-storage-app-portfolio-files", ServiceKind::ObjectStorage, Member::Seaweedfs, vec![share("portfolio", "files", ShareKind::Bucket(BucketPolicy::default()))?])?,
+        instance("object-storage-app-resize-thumbs", ServiceKind::ObjectStorage, Member::Seaweedfs, vec![share("resize", "thumbs", ShareKind::Bucket(BucketPolicy::default()))?])?,
+        instance("cache-app-portfolio-cache", ServiceKind::Cache, Member::Valkey, vec![share("portfolio", "cache", ShareKind::Prefix)?])?,
+        instance("cache-app-resize-cache", ServiceKind::Cache, Member::Valkey, vec![share("resize", "cache", ShareKind::Prefix)?])?,
+        instance("reverse-proxy", ServiceKind::ReverseProxy, Member::Traefik, vec![])?,
     ]);
     let planned = derived(include_str!("../fixtures/definitions/needs-full/document.json"), system)?;
     let held = planned.as_ref().map(|resources| {
@@ -132,11 +133,8 @@ fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(O
 
 #[rstest]
 #[case::default_valkey(&[], Member::Valkey)]
-#[case::explicit_redis(&[MemberOverride::Redis], Member::Redis)]
-fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_instances(
-    #[case] members: &[MemberOverride],
-    #[case] redis_implementation: Member,
-) -> Result<(), Box<dyn core::error::Error>> {
+#[case::explicit_redis(&[SelfHosted::Redis], Member::Redis)]
+fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_instances(#[case] members: &[SelfHosted], #[case] redis_implementation: Member) -> Result<(), Box<dyn core::error::Error>> {
     let twice = |held: Result<Share, Refusal>| held.map(|shared| Share { replicas: 2, ..shared });
     let portfolio = |key: &str, kind: ShareKind| twice(share("portfolio", key, kind));
     let want = sorted(vec![
@@ -145,19 +143,19 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
             twice(holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false), sent(private("portfolio", "events"), true, "portfolio")]))?,
         )?,
         postgres("main-app-portfolio-events", twice(holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)]))?)?,
-        instance("object-storage-app-portfolio-files", Category::ObjectStorage, Member::Seaweedfs, vec![portfolio("files", ShareKind::Bucket(BucketPolicy::default()))?])?,
+        instance("object-storage-app-portfolio-files", ServiceKind::ObjectStorage, Member::Seaweedfs, vec![portfolio("files", ShareKind::Bucket(BucketPolicy::default()))?])?,
         instance(
             "object-storage-app-portfolio-media",
-            Category::ObjectStorage,
+            ServiceKind::ObjectStorage,
             Member::Seaweedfs,
             vec![portfolio("media", ShareKind::Bucket(BucketPolicy { public: true, expire: Some("30d".parse()?), lock: true }))?],
         )?,
-        instance("cache-app-portfolio-cache", Category::Cache, redis_implementation, vec![portfolio("cache", ShareKind::Prefix)?])?,
-        instance("key-value-app-portfolio-sessions", Category::KeyValue, redis_implementation, vec![portfolio("sessions", ShareKind::Prefix)?])?,
-        instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
+        instance("cache-app-portfolio-cache", ServiceKind::Cache, redis_implementation, vec![portfolio("cache", ShareKind::Prefix)?])?,
+        instance("key-value-app-portfolio-sessions", ServiceKind::KeyValue, redis_implementation, vec![portfolio("sessions", ShareKind::Prefix)?])?,
+        instance("reverse-proxy", ServiceKind::ReverseProxy, Member::Traefik, vec![])?,
     ]);
     let fixture = include_str!("../fixtures/definitions/portfolio/document.json");
-    let mut declaration = zirbana::wire::read::<serde_json::Value>(fixture.as_bytes())?;
+    let mut declaration = zirbana::decoding::read::<serde_json::Value>(fixture.as_bytes())?;
     let processes = declaration.pointer_mut("/apps/0/processes").and_then(serde_json::Value::as_object_mut).ok_or("portfolio processes")?;
     assert_eq!(processes.insert("publish".to_owned(), serde_json::json!({"entry":["node","dist/publish.js"],"once":true})), None, "portfolio fixture already declares publish");
     let document = crate::document::decode(&declaration.to_string())?;

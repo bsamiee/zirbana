@@ -1,36 +1,25 @@
 use std::collections::BTreeMap;
-use std::env;
-use std::error::Report;
 use std::ffi::OsString;
-use std::io::{self, ErrorKind};
-use std::os::fd::AsFd;
-use std::os::unix::process::ExitStatusExt;
-use std::process::{self, Stdio};
+use std::io::ErrorKind;
+use std::{env, process};
 
 use nonempty_collections::NEVec;
-use rustix::process::{Pid, Signal};
-use rustix::termios::Termios;
 use secrecy::ExposeSecret;
-use sysexits::ExitCode;
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
-use tokio::signal::unix::{SignalKind, signal};
-use tokio_util::sync::CancellationToken;
-use zirbana::application::app_secret_input;
-use zirbana::definition::Document;
-use zirbana::identity::LOCAL;
+use zirbana::app::process::Stop;
 use zirbana::names::Name;
-use zirbana::process::Stop;
+use zirbana::project::Document;
+use zirbana::reference::LOCAL;
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
-use zirbana_terminal::process::{CapturedExit, Group};
-use zirbana_terminal::pty::Pty;
-use zirbana_terminal::streams::Writer;
-use zirbana_terminal::tty::forward_signal;
+use zirbana_terminal::process::{ExitStatus, Group, Output};
+use zirbana_terminal::pty;
 
+use crate::accounts::credentials::is_app_variable;
+use crate::development::cleanup::collect_if_due;
 use crate::host::{Host, Run, processors};
-use crate::housekeeping::tended;
-use crate::local::{Session, started};
+use crate::development::{Session, started};
 use crate::observation::telemetry::Instrumentation;
 use crate::plan::local_resources;
 use crate::{Cancel, DeploymentError, Operation};
@@ -47,12 +36,12 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
     let settings = crate::application::settings(app)?;
     let Resources { containers, instances, .. } = local_resources(document)?;
-    crate::bindings::generate([app], host).await?;
+    crate::configuration::write([app], host).await?;
     let bindings = Bindings::new(&instances);
     let parts = bindings.needed(app).into_iter().cloned().collect::<Vec<_>>();
     let bound = processors()?;
     let holding = if parts.is_empty() {
-        tended(&host.home, bound).await;
+        collect_if_due(&host.home, bound).await;
         Ok(None)
     } else {
         Box::pin(started(document, host, &containers, &parts, None, bound)).await.map(Some)
@@ -73,7 +62,7 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         settings: document.telemetry.as_ref(),
     };
     let mut spawned = Command::new(program);
-    env::vars_os().map(|(name, _)| name).filter(|name| app_secret_input(name)).for_each(|name| {
+    env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name)).for_each(|name| {
         spawned.env_remove(name);
     });
     spawned
@@ -112,7 +101,7 @@ pub async fn execute_captured(
     command: &[OsString],
     host: &Host,
     (input, stdout, stderr): (Option<&[u8]>, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
-) -> Result<CapturedExit<Cancel>, DeploymentError> {
+) -> Result<Output<Cancel>, DeploymentError> {
     let (mut command, mut holding) = run.bounded(async || prepare(document, app, command, host).await).await?;
     let mut lost = None;
     let done = {
@@ -130,47 +119,13 @@ pub async fn execute_captured(
     finish(holding, DeploymentError::cleaned(done, lost.map_or(Ok(()), Err))).await
 }
 
-pub async fn execute(run: &mut Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, DeploymentError> {
-    let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
-    let listened = |kind| signal(kind).map_err(failed(Operation::Signal));
-    let (mut interrupted, mut terminated) = (listened(SignalKind::interrupt())?, listened(SignalKind::terminate())?);
-    let (mut spawned, mut holding) = run.bounded(async || prepare(document, app, command, host).await).await?;
-    let status = async {
-        let (output, diagnostics) = (Writer::stdout()?, Writer::stderr()?);
-        let (out, out_terminal) = Pty::open(Termios::make_raw, Some(output.as_fd()))?;
-        let (err, err_terminal) = Pty::open(Termios::make_raw, Some(diagnostics.as_fd()))?;
-        let mut child = spawned.stdout(Stdio::from(out_terminal)).stderr(Stdio::from(err_terminal)).kill_on_drop(true).spawn().map_err(failed(Operation::Run))?;
-        drop(spawned);
-        let pid = child.id().and_then(|id| Pid::from_raw(id.cast_signed()));
-        let reported = |failure: DeploymentError| tracing::error!(failure = %Report::new(&failure), "could not relay the command's terminal");
-        let exited = CancellationToken::new();
-        let wait = async {
-            let _exited = exited.drop_guard_ref();
-            let disconnected = session_failure(holding.as_mut());
-            tokio::pin!(disconnected);
-            loop {
-                tokio::select! {
-                    biased;
-                    ended = child.wait() => break ended.map_err(failed(Operation::Run)),
-                    failure = &mut disconnected => {
-                        child.kill().await.map_err(failed(Operation::Run)).unwrap_or_else(reported);
-                        break Err(failure);
-                    },
-                    Some(()) = interrupted.recv() => forward_signal(pid, Signal::INT).map_err(DeploymentError::from).unwrap_or_else(reported),
-                    Some(()) = terminated.recv() => forward_signal(pid, Signal::TERM).map_err(DeploymentError::from).unwrap_or_else(reported),
-                }
-            }
-        };
-        let (outcome, relayed, ended) = tokio::join!(out.relay(output, exited.cancelled()), err.relay(diagnostics, exited.cancelled()), wait);
-        [outcome, relayed].into_iter().for_each(|written| written.map_err(DeploymentError::from).unwrap_or_else(reported));
-        ended
-    }
-    .await;
-    let ended = finish(holding, status).await?;
-    let code = match (ended.code(), ended.signal()) {
-        (Some(code), _) => code,
-        (None, Some(signal)) => 128 + signal,
-        (None, None) => i32::from(u8::from(ExitCode::Software)),
+pub async fn execute(run: &mut Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<ExitStatus, DeploymentError> {
+    let (command, mut holding) = run.bounded(async || prepare(document, app, command, host).await).await?;
+    let ended = pty::run(command, session_failure(holding.as_mut())).await;
+    let status = match ended {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(failure)) => Err(failure),
+        Err(source) => Err(source.into()),
     };
-    u8::try_from(code).map(process::ExitCode::from).map_err(|source| failed(Operation::Run)(io::Error::new(ErrorKind::InvalidData, source)))
+    finish(holding, status).await
 }

@@ -3,15 +3,9 @@ use core::num::NonZero;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::local::UserName;
-use crate::names::VariableName;
+use crate::names::{UserName, VariableName};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const TOKEN: &str = "HOSTINGER_API_TOKEN";
-pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN]];
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

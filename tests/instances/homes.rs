@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana::catalog::Member;
-use zirbana::catalog::postgres::{Extension, SchemaRisk, Setting, Structure};
-use zirbana::category::Category;
 use zirbana::errors::{By, Field, Refusal, Subject};
 use zirbana::host::Os;
-use zirbana::identity::{Id, Owner};
 use zirbana::names::{Folder, Name};
+use zirbana::reference::{Id, Owner};
+use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
+use zirbana::service::ServiceKind;
+use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::{Home, Share, ShareKind, Work};
@@ -73,7 +73,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
         database(of("shop", "db")?, "shop_db", [there(named("invoices")?, "billing")], [there(of("shop", "events")?, "shop")])?,
         database(of("shop", "events")?, "shop_events", [], [here(of("shop", "events")?, "6d", [])])?,
     ]
-    .map(|share| (Category::RelationalDatabase, Member::Postgres, vec![share]));
+    .map(|share| (ServiceKind::RelationalDatabase, Member::Postgres, vec![share]));
     let definition = decode(&text)?;
     let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(Failure::Declaration)?;
     let got = instances.iter().map(|instance| (instance.category, instance.placed, instance.shares.clone())).sorted().collect::<Vec<_>>();

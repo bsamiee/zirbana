@@ -1,12 +1,11 @@
 use jiff::Timestamp;
-use zirbana_docker::archive::read;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::Project;
+use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::{Gateway, finish, observed, publication};
 use crate::DeploymentError;
+use crate::containers::read_file;
 
 // --- [RECOVERY] -------------------------------------------------------------------------
 
@@ -23,7 +22,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
             return Ok(false);
         }
         claim.require_current().await?;
-        Box::pin(zirbana_docker::replacement::rollback_handover(docker, project, &gateway.name)).await?;
+        Box::pin(docker.roll_back_handover(project, &gateway.name)).await?;
         let reason = "ingress stopped before recording a configuration change".to_owned();
         claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
         return Ok(true);
@@ -40,19 +39,19 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
         (OperationTarget::Tunnel { name, .. }, OperationAction::Create) if name == &project_name => entry.outcome().is_none(),
         _ => false,
     });
-    if incomplete || gateway.identity().await?.as_deref() != Some(&held.proxy) || read(docker, &held.proxy, &gateway.file).await?.as_deref() != Some(&held.release.configuration) {
+    if incomplete || gateway.identity().await?.as_deref() != Some(&held.proxy) || read_file(docker, &held.proxy, &gateway.file).await?.as_deref() != Some(&held.release.configuration) {
         return Ok(false);
     }
     let routes = held.release.configuration()?;
     let evidence = match operation.action {
         OperationAction::Publish => held.active(docker, &routes).await?.map(serde_json::to_value).transpose()?,
-        OperationAction::Drain if routes.loaded(&observed(docker, &held.proxy).await?) => held.drained(docker).await?.map(|()| serde_json::to_value(&held.retired)).transpose()?,
+        OperationAction::Drain if routes.are_loaded(&observed(docker, &held.proxy).await?) => held.drained(docker).await?.map(|()| serde_json::to_value(&held.retired)).transpose()?,
         _ => None,
     };
     let Some(receipt) = evidence else { return Ok(false) };
     if draining || held.retired.is_empty() {
         claim.require_current().await?;
-        zirbana_docker::replacement::complete_handover(docker, project, &gateway.name).await?;
+        docker.complete_handover(project, &gateway.name).await?;
     }
     finish(claim, operation, receipt).await.map(|()| true)
 }

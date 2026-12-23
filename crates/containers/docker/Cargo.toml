@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Observe and converge containers on local and remote Docker Engines"
-keywords = ["docker", "containers", "orchestration"]
+description = "Plan and apply containers, networks, volumes and images on a Docker Engine over a socket or SSH"
+keywords = ["docker", "containers", "orchestration", "ssh"]
 categories = ["api-bindings", "asynchronous"]
 
 [lib]
@@ -14,15 +14,18 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = ["ssh"]
+opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+ssh = ["dep:zirbana-ssh"]
+
 [dependencies]
 backon.workspace = true
 bollard.workspace = true
-derive_more = { workspace = true, features = ["deref", "display", "error", "from_str"] }
-flate2.workspace = true
+derive_more = { workspace = true, features = ["display"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
-hex-literal.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
@@ -31,32 +34,31 @@ itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 oci-spec.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 regex-syntax.workspace = true
-reqwest = { workspace = true, features = ["rustls"] }
 rustix.workspace = true
-semver.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-shlex.workspace = true
 smol-tar = { workspace = true, features = ["tokio"] }
 static-toml.workspace = true
 strum.workspace = true
-sysexits.workspace = true
-tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io-util", "rt"] }
 tower-service.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
-zirbana.workspace = true
 zirbana-filesystem.workspace = true
-zirbana-leases.workspace = true
-zirbana-ssh.workspace = true
+zirbana-machine.workspace = true
+zirbana-registry.workspace = true
+zirbana-ssh = { workspace = true, optional = true }
+zirbana-telemetry = { workspace = true, optional = true }
 
 [lints]
 workspace = true

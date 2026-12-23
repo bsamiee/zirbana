@@ -1,0 +1,106 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use itertools::Itertools;
+use nonempty_collections::NEVec;
+use petgraph::algo::{kosaraju_scc, toposort};
+use petgraph::graphmap::DiGraphMap;
+use serde::Deserialize;
+
+use super::DefinitionError;
+use super::hazards::{HazardKind, SchemaPlan};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ObjectKind {
+    Relation,
+    Column,
+    Type,
+    Routine,
+    Schema,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Dependency {
+    pub(super) dependent: String,
+    pub(super) prerequisite: String,
+    pub(super) kind: ObjectKind,
+    pub(super) object: String,
+    pub(super) signature: Option<String>,
+    pub(super) column: Option<String>,
+    pub(super) view: Option<String>,
+    through: Option<String>,
+}
+
+impl Dependency {
+    fn is_retained_by(&self, path: &str, wanted: &Self) -> bool {
+        self.dependent == wanted.dependent
+            && match &self.through {
+                Some(through) => wanted.through.is_none() && self.prerequisite == wanted.prerequisite && self.view == wanted.view && through == &wanted.object,
+                None =>
+                    self.prerequisite == wanted.prerequisite
+                        && self.kind == wanted.kind
+                        && self.object == wanted.object
+                        && self.signature == wanted.signature
+                        && (self.column.as_deref() != Some(path) || self.column == wanted.column),
+            }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SchemaCatalog {
+    pub names: BTreeSet<String>,
+    edges: BTreeSet<Dependency>,
+    pub reserved: Vec<String>,
+    pub unsupported: Vec<String>,
+}
+
+impl SchemaCatalog {
+    pub fn order<'schema>(
+        &'schema self,
+        desired: &'schema Self,
+        database: &str,
+        mut plans: BTreeMap<&'schema str, SchemaPlan>,
+        allowed: &BTreeSet<HazardKind>,
+    ) -> Result<Vec<SchemaPlan>, DefinitionError> {
+        let denied = plans.values().flat_map(SchemaPlan::hazards).filter(|hazard| !allowed.contains(&hazard.kind)).cloned().collect();
+        NEVec::try_from_vec(denied).map_or(Ok(()), |hazards| Err(DefinitionError::Hazards { database: database.to_owned(), hazards }))?;
+        plans.retain(|_, plan| plan.is_executable());
+        let mut graph = DiGraphMap::<_, ()>::new();
+        plans.keys().rev().for_each(|&schema| {
+            graph.add_node(schema);
+        });
+        let changes = desired.edges.iter().filter(|edge| {
+            edge.through.is_none()
+                && plans.contains_key(edge.dependent.as_str())
+                && plans.get(edge.prerequisite.as_str()).is_some_and(|plan| !self.edges.contains(edge) || plan.affected(edge).is_some())
+        });
+        graph.extend(changes.map(|edge| (edge.prerequisite.as_str(), edge.dependent.as_str())));
+        let releases = self.edges.iter().filter_map(|edge| {
+            let plan = plans.get(edge.prerequisite.as_str())?;
+            let path = plan.affected(edge)?;
+            Some((edge, path))
+        });
+        let mut blocked = BTreeSet::new();
+        for (edge, path) in releases {
+            if !plans.contains_key(edge.dependent.as_str()) || desired.edges.iter().any(|wanted| edge.is_retained_by(path, wanted)) {
+                blocked.insert((path.to_owned(), edge.dependent.clone()));
+            } else {
+                graph.add_edge(edge.dependent.as_str(), edge.prerequisite.as_str(), ());
+            }
+        }
+        NEVec::try_from_vec(blocked.into_iter().collect()).map_or(Ok(()), |dependents| Err(DefinitionError::Dependents { database: database.to_owned(), dependents }))?;
+        let order = toposort(&graph, None).map_err(|_| {
+            let schemas = kosaraju_scc(&graph)
+                .into_iter()
+                .filter(|component| component.len() > 1 || component.first().is_some_and(|&node| graph.contains_edge(node, node)))
+                .flatten()
+                .sorted()
+                .map(str::to_owned)
+                .collect();
+            DefinitionError::Cycle { database: database.to_owned(), schemas }
+        })?;
+        Ok(order.into_iter().filter_map(|node| plans.remove(node)).collect())
+    }
+}

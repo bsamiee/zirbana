@@ -1,0 +1,47 @@
+[package]
+name = "zirbana-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reconcile DNS zones and records and prove their propagation"
+keywords = ["dns", "route53", "cloudflare", "records"]
+categories = ["network-programming", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+aws = ["dep:aws-sdk-route53", "dep:aws-types", "dep:backon", "reconciliation", "zirbana-accounts/aws"]
+azure = ["dep:azure_core", "reconciliation", "zirbana-accounts/azure"]
+cloudflare = ["reconciliation", "zirbana-accounts/cloudflare"]
+digitalocean = ["reconciliation", "zirbana-accounts/digitalocean"]
+google = ["dep:google-cloud-dns-v1", "dep:google-cloud-gax", "reconciliation", "zirbana-accounts/google"]
+reconciliation = []
+
+[dependencies]
+aws-sdk-route53 = { workspace = true, optional = true }
+aws-types = { workspace = true, optional = true }
+azure_core = { workspace = true, optional = true }
+backon = { workspace = true, optional = true }
+google-cloud-dns-v1 = { workspace = true, optional = true }
+google-cloud-gax = { workspace = true, optional = true }
+
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["async-await", "std"] }
+hickory-resolver = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+reqwest = { workspace = true, features = ["json", "query"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+uuid = { workspace = true, features = ["serde"] }
+
+zirbana-accounts.workspace = true
+
+[lints]
+workspace = true

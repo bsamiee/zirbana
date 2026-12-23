@@ -1,8 +1,6 @@
 use core::future::pending;
 use std::io;
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::ExitStatus;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -12,11 +10,11 @@ use tempfile::{TempDir, tempdir_in};
 use tokio::io::sink;
 use tokio::process::Command;
 use url::Url;
-use zirbana::process::Stop;
+use zirbana::app::process::Stop;
 use zirbana_state::journal::ReleaseSource;
-use zirbana_terminal::process::Group;
+use zirbana_terminal::process::{ExitStatus, Group};
 
-use super::GitHubError;
+use super::github::GitHubError;
 
 // --- [CHECKOUT] -------------------------------------------------------------------------
 
@@ -53,13 +51,8 @@ pub(super) async fn clone(url: &Url, source: ReleaseSource, credential: Option<&
         });
         let mut stderr = Vec::new();
         let captured = Group::capture(&mut git, None, (sink(), &mut stderr), Stop::within().into(), pending::<()>()).await?;
-        let status = match (captured.wait_error, captured.code, captured.signal) {
-            (Some(error), _, _) => Err(error),
-            (None, Some(code), _) => Ok(ExitStatus::from_raw((code & 0xFF) << 8)),
-            (None, None, Some(signal)) => Ok(ExitStatus::from_raw(signal & 0x7F)),
-            (None, None, None) => Err(io::Error::other("git exited without status")),
-        }?;
-        match (status.success(), captured.stdout_error.or(captured.stderr_error)) {
+        let status = captured.wait_error.map_or_else(|| captured.status.ok_or_else(|| io::Error::other("git exited without status")), Err)?;
+        match (status == ExitStatus::Exited(0), captured.stdout_error.or(captured.stderr_error)) {
             (true, None) => Ok(()),
             (true, Some(error)) => Err(error.into()),
             (false, _) => Err(GitHubError::Clone { commit: source.commit, status, stderr: String::from_utf8_lossy(&stderr).trim().to_owned() }),

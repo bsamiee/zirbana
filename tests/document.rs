@@ -13,11 +13,11 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rstest::rstest;
 use serde_json::{Value, json};
 use serde_path_to_error::Error;
-use zirbana::definition::{Document, DocumentError, Project, Schema};
+use zirbana::diagnostics::SourceMap;
 use zirbana::errors::{Refusal, Rule, Subject};
-use zirbana::identity::Kind;
 use zirbana::names::Name;
-use zirbana::source::Sites;
+use zirbana::project::{Document, DocumentError, Project, Version};
+use zirbana::reference::Kind;
 
 fn project(text: &str) -> Result<Project, DocumentError> { Project::from_json(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
 
@@ -56,7 +56,7 @@ pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::
 #[case::bare_with_whitespace_after_it("{\"schema\":\"<version>\",\"backend\":\"tools\"} \n\t")]
 #[case::every_list_empty_and_local_empty(r#"{"schema":"<version>","backend":"tools","forms":[],"local":{},"apps":[],"environments":[]}"#)]
 fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let want = Document { schema: Schema, backend: Name::try_new("tools")?, .. };
+    let want = Document { schema: Version, backend: Name::try_new("tools")?, .. };
     assert_eq!(decode(text)?, want, "an empty list and an empty `local` equal each left out: {text}");
     Ok(())
 }
@@ -70,7 +70,7 @@ fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> R
         "delivery":{"github.delivery":{"production":"environment:missing","preview":{"environment":"environment:missing","lifetime":"PT24H"}}}
     }"#;
     let Err(DocumentError::Rules { diagnostics, .. }) = project(text) else { return Err("expected delivery and storage refusals".into()) };
-    let sites = Sites::read(
+    let sites = SourceMap::read(
         br#"[
         [[],"backend.ts",1],
         [["state"],"backend.ts",2],
@@ -82,7 +82,7 @@ fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> R
     let found = diagnostics
         .into_nonempty_iter()
         .map(|diagnostic| sites.locate(diagnostic))
-        .map(|located| (located.site.map(|site| site.1.get()), located.related.iter().map(|site| site.1.get()).collect::<Vec<_>>()))
+        .map(|located| (located.position.map(|site| site.1.get()), located.related.iter().map(|site| site.1.get()).collect::<Vec<_>>()))
         .collect::<Vec<_>>();
     assert_eq!(found, [(Some(3), vec![2]), (Some(4), vec![5])]);
     Ok(())
@@ -166,10 +166,10 @@ fn schema_preserves_app_local_references_for_declaration_hosts() {
     let shape = schema.as_value();
     let need = json!({"key":{"field":"needs","tag":"postgres"}});
     let roles = [
-        ("/properties/schema/x-zirbana", json!({"fill":"version"})),
-        ("/$defs/App/properties/processes/x-zirbana", json!({"attach":"ProcessReference"})),
-        ("/$defs/SeedTarget/properties/database/x-zirbana", need.clone()),
-        ("/$defs/Stream/properties/from/x-zirbana", need),
+        ("/properties/schema/x-builder", json!("version")),
+        ("/$defs/App/properties/processes/x-builder", json!({"attach":"ProcessReference"})),
+        ("/$defs/SeedTarget/properties/database/x-builder", need.clone()),
+        ("/$defs/Stream/properties/from/x-builder", need),
     ];
     assert_eq!(roles.iter().map(|(path, _)| (path, shape.pointer(path))).collect::<Vec<_>>(), roles.iter().map(|(path, role)| (path, Some(role))).collect::<Vec<_>>());
     let required = shape.pointer("/$defs/ProcessReference/required").and_then(Value::as_array).map(|fields| {
@@ -201,7 +201,7 @@ fn semantic_refusal_keeps_the_declaration_and_locates_independent_causes() -> Re
         _ => None,
     }
     .ok_or("Expected a decoded document and semantic diagnostics")?;
-    let sites = Sites::read(
+    let sites = SourceMap::read(
         br#"[
         [[],"backend.ts",1],
         [["apps",0],"public.ts",29], [["apps",1],"manual.ts",17],
@@ -212,8 +212,9 @@ fn semantic_refusal_keeps_the_declaration_and_locates_independent_causes() -> Re
     ]"#,
     )?;
     let located = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).collect::<NEVec<_>>();
-    let site = |site: &zirbana::source::Site| (site.0.as_path().to_owned(), site.1.get());
-    let mut got = located.iter().map(|diagnostic| (diagnostic.refusal.to_string(), diagnostic.site.as_ref().map(site), diagnostic.related.iter().map(site).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let site = |site: &zirbana::diagnostics::SourcePosition| (site.0.as_path().to_owned(), site.1.get());
+    let mut got =
+        located.iter().map(|diagnostic| (diagnostic.refusal.to_string(), diagnostic.position.as_ref().map(site), diagnostic.related.iter().map(site).collect::<Vec<_>>())).collect::<Vec<_>>();
     got.sort_unstable();
     let at = |file, line| Some((Path::new(file).to_owned(), line));
     let want = [

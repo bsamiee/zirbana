@@ -31,17 +31,17 @@ const report = await engine.run(['plan', 'production', '--json']);
 
 ```ts
 import { postgres } from 'zirbana';
-import { fixture } from 'zirbana/test';
+import { fixture } from 'zirbana/testing';
 
 await using db = await fixture(postgres(), { instance: 'own' });
 ```
 
 A fixture exposes PostgreSQL connection details and releases its database when the scope ends. The default `shared` instance uses separate databases on one server when the requested settings permit it. Fixtures require a local engine with Docker available.
 
-When an app already declares a PostgreSQL database, run `zirbana emit` in the project and use its generated fixture. The example assumes the test sits beside the app's `zirbana` directory and the process starts in the project root.
+When an app already declares a PostgreSQL database, run `zirbana generate` in the project and use its generated fixture. The example assumes the test sits beside the app's `zirbana` directory and the process starts in the project root.
 
 ```ts
-import { fixture } from 'zirbana/test';
+import { fixture } from 'zirbana/testing';
 import { fixtures } from './zirbana/resources.ts';
 
 await using db = await fixture(fixtures.db);

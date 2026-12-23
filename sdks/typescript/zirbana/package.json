@@ -15,18 +15,18 @@
     "node": ">=26"
   },
   "bin": {
-    "zirbana": "dist/engine.js"
+    "zirbana": "dist/launcher.js"
   },
   "files": [
     "dist/**/*.js",
     "dist/**/*.d.ts"
   ],
   "exports": {
-    ".": "./dist/generated/zirbana.js",
-    "./definition": "./dist/definition.js",
+    ".": "./dist/definition.js",
     "./engine": "./dist/engine.js",
-    "./test": "./dist/test.js",
-    "./*": "./dist/generated/zirbana/*.js"
+    "./evaluation": "./dist/evaluation.js",
+    "./testing": "./dist/testing.js",
+    "./*": "./dist/providers/*.js"
   },
   "devDependencies": {
     "@types/node": "26.6.12"

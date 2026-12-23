@@ -5,33 +5,32 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use bollard::models::ContainerInspectResponse;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana::definition::Document;
-use zirbana::identity::{Id, Kind, ProcessReference};
+use zirbana::app::process::Ready;
 use zirbana::names::Name;
-use zirbana::process::Ready;
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::project::{Project, project};
-use zirbana_docker::replacement::renamed;
-use zirbana_docker::rollout::{gone, inspect_container};
-use zirbana_docker::{DockerError, Held, Holder};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana_docker::containers::{is_running, labels};
+use zirbana_docker::projects::replacement::must_stop_before;
+use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label, Project};
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::Accounts;
 
 use crate::DeploymentError;
+use crate::accounts::Accounts;
 use crate::application::process::process_name;
-use crate::application::replacement::{historical, interrupts, restage, retain};
 use crate::host::{Host, Run, processors, released};
 use crate::inventory::access_inputs;
+use crate::ownership::{WorkloadLabel, labelled, project};
 use crate::remote::{environment_store, server};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -217,7 +216,7 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     let engines = gathered(required.into_iter().map(|name| (name, ())), bound, async |name, ()| {
         let machine = machines.get(name).ok_or_else(|| RestoreError::MissingMachine(name.clone()))?;
         let connection = server::observe(&project, machine, &accounts, &held.names, &state).await?.connected(name)?;
-        Ok((name.clone(), dialed(&connection)?))
+        Ok((name.clone(), Docker::connect(zirbana_docker::Host::from(&connection))?))
     })
     .await?
     .into_iter()
@@ -225,7 +224,7 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     let changes = gathered(slots.iter().map(|slot| (slot.machine.name(), slot)), bound, async |machine, slot| {
         let mut change = Change { slot: slot.clone(), current: running.get(slot).cloned(), retained: retained.get(slot).cloned(), stop_first: false };
         let (_, live, previous) = change.observed(engine(&engines, machine)?, &project).await?;
-        change.stop_first = interrupts(live.as_ref(), previous.as_ref());
+        change.stop_first = stops_before(live.as_ref(), previous.as_ref());
         Ok(change)
     })
     .await?;
@@ -257,8 +256,22 @@ fn guard(state: &Snapshot, revision: Revision, applied_only: bool) -> Option<&Di
         })
 }
 
-fn running(container: &bollard::models::ContainerInspectResponse) -> bool {
-    container.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true))
+fn stops_before(current: Option<&ContainerInspectResponse>, retained: Option<&ContainerInspectResponse>) -> bool {
+    current.zip(retained).is_some_and(|(current, retained)| must_stop_before(current, retained))
+}
+
+async fn historical(docker: &Docker, project: &Project, name: &str, process: &str, id: &str) -> Result<ContainerInspectResponse, DockerError> {
+    let held = docker.container(id).await?.ok_or_else(|| DockerError::Missing { subject: id.to_owned() })?;
+    let labels = labels(&held);
+    let owned = held.id.as_deref() == Some(id)
+        && project.owns(labels)
+        && labelled(labels, Label::Session).is_none()
+        && labelled(labels, Label::Name) == Some(name)
+        && labelled(labels, WorkloadLabel::Application) == Some(process)
+        && held.image.as_ref().is_some_and(|image| !image.is_empty())
+        && held.host_config.as_ref().is_some_and(|host| host.auto_remove != Some(true));
+    owned.ok_or_else(|| Conflict { name: name.to_owned(), owner: ConflictOwner::Container(held.id.clone()) })?;
+    Ok(held)
 }
 
 fn ingress_dispatched(state: &Snapshot, revision: Revision) -> bool {
@@ -267,9 +280,9 @@ fn ingress_dispatched(state: &Snapshot, revision: Revision) -> bool {
 
 async fn undo_restaged(restaged: &[(&Name, &Docker, &str, Option<&str>)], bound: NonZero<usize>) -> Result<(), DeploymentError> {
     gathered(restaged.iter().map(|&(machine, docker, prior, stopped)| (machine, (docker, prior, stopped))), bound, async |_, (docker, prior, stopped)| {
-        gone(docker.stop_container(prior, None).await).map_err(DeploymentError::from)?;
+        docker.stop(prior).await?;
         if let Some(id) = stopped {
-            docker.start_container(id, None).await.map_err(DockerError::from)?;
+            docker.api().start_container(id, None).await.map_err(DockerError::from)?;
         }
         Ok(())
     })
@@ -318,31 +331,37 @@ impl Change {
         OperationId { revision, target, action }
     }
 
-    async fn observed(
-        &self,
-        docker: &Docker,
-        project: &Project,
-    ) -> Result<(String, Option<bollard::models::ContainerInspectResponse>, Option<bollard::models::ContainerInspectResponse>), DeploymentError> {
+    async fn observed(&self, docker: &Docker, project: &Project) -> Result<(String, Option<ContainerInspectResponse>, Option<ContainerInspectResponse>), DeploymentError> {
         let Slot { process, replica, .. } = &self.slot;
         let name = process_name(project, process.app.name(), &process.process, *replica);
         let process = process.hostname().to_string();
         let held = async |id: &str| historical(docker, project, &name, &process, id).await;
         let (current, retained, named) =
-            futures::future::join3(OptionFuture::from(self.current.as_deref().map(held)), OptionFuture::from(self.retained.as_deref().map(held)), inspect_container(docker, &name)).await;
+            futures::future::join3(OptionFuture::from(self.current.as_deref().map(held)), OptionFuture::from(self.retained.as_deref().map(held)), docker.container(&name)).await;
         if let Some(container) = named?
             && ![self.current.as_deref(), self.retained.as_deref()].iter().any(|id| id.is_some() && *id == container.id.as_deref())
         {
-            return Err(DockerError::Held(nev![Held { name, holder: Holder::Container(container.id) }]).into());
+            return Err(DockerError::from(Conflict { name, owner: ConflictOwner::Container(container.id) }).into());
         }
         Ok((name, current.transpose()?, retained.transpose()?))
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Restored {
+    pub plan: Rollback,
+    pub revision: Revision,
+}
+
+impl fmt::Display for Restored {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { writeln!(out, "Restored release {} as {}", self.plan.target(), self.revision) }
 }
 
 impl Rollback {
     pub async fn load(path: &Path) -> Result<Self, DeploymentError> {
         let read = |source| RestoreError::Read { path: path.to_owned(), source };
         let bytes = fs_err::tokio::read(path).await.map_err(read)?;
-        Ok(zirbana::wire::read(&bytes).map_err(|source| read(io::Error::other(source)))?)
+        Ok(zirbana::decoding::read(&bytes).map_err(|source| read(io::Error::other(source)))?)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
@@ -357,7 +376,12 @@ impl Rollback {
     #[must_use]
     pub const fn changes(&self) -> &[Change] { self.changes.as_slice() }
 
-    pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Revision, DeploymentError> {
+    pub async fn restore(self, run: &mut Run, document: &Document, host: &Host) -> Result<Restored, DeploymentError> {
+        let revision = Box::pin(self.apply(run, document, host)).await?;
+        Ok(Restored { plan: self, revision })
+    }
+
+    async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Revision, DeploymentError> {
         let (fresh, prepared) = run.bounded(async || prepare(document, &self.environment, host, Some(self.target.id), Some(self.revision)).await).await?;
         if prepared.is_none()
             && fresh.completed
@@ -380,7 +404,7 @@ impl Rollback {
                 let observed = gathered(self.changes.iter().map(|change| (change.slot.machine.name(), change)), prepared.bound, async |machine, change| {
                     let docker = engine(&prepared.engines, machine)?;
                     let (name, current, retained) = change.observed(docker, &prepared.project).await?;
-                    (change.stop_first || !interrupts(current.as_ref(), retained.as_ref())).then_some(()).ok_or_else(|| RestoreError::Stale(Box::new(change.slot.clone())))?;
+                    (change.stop_first || !stops_before(current.as_ref(), retained.as_ref())).then_some(()).ok_or_else(|| RestoreError::Stale(Box::new(change.slot.clone())))?;
                     Ok((change, docker, name, current, retained))
                 })
                 .await?;
@@ -400,14 +424,15 @@ impl Rollback {
                     })
                     .await?;
                 let restaged = stream::iter(&observed)
-                    .map(async |(change, docker, name, current, retained)| {
+                    .map(async |(change, docker, _, current, retained)| {
                         let machine = change.slot.machine.name();
                         match retained.as_ref() {
                             None => Ok(None),
                             Some(prior) => {
-                                let stopped = current.as_ref().filter(|_| interrupts(current.as_ref(), Some(prior))).and_then(|held| held.id.as_deref());
-                                let started = !running(prior);
-                                restage(docker, current.as_ref(), prior, name)
+                                let stopped = current.as_ref().filter(|current| must_stop_before(current, prior)).and_then(|held| held.id.as_deref());
+                                let started = !is_running(prior);
+                                docker
+                                    .switch_to_retained(&prepared.project, current.as_ref(), prior)
                                     .await
                                     .map(|()| (started || stopped.is_some()).then(|| prior.id.as_deref().map(|prior_id| (machine, *docker, prior_id, stopped))).flatten())
                                     .map_err(|error| (machine.clone(), DeploymentError::from(error)))
@@ -430,10 +455,10 @@ impl Rollback {
                 for (change, docker, name, _, _) in observed {
                     let previous = change.current.as_ref().filter(|id| Some(*id) != change.retained.as_ref());
                     if let Some(previous) = previous {
-                        retain(docker, &prepared.project, previous).await?;
+                        docker.retain(&prepared.project, previous).await?;
                     }
                     if let Some(retained) = &change.retained {
-                        renamed(docker, retained, &name).await?;
+                        docker.rename(retained, &name).await?;
                     }
                     let id = change.retained.as_ref().or(change.current.as_ref()).ok_or_else(|| RestoreError::Stale(Box::new(change.slot.clone())))?;
                     let entry = change.operation(self.revision);

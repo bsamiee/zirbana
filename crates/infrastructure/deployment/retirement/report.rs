@@ -5,10 +5,10 @@ use bollard::models::ContainerStateStatusEnum;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::StorageDisposition;
 use zirbana::names::Name;
+use zirbana_accounts::Provider;
+use zirbana_compute::machines::PowerState;
+use zirbana_dns::RecordSet;
 use zirbana_state::journal::{OperationId, OperationTarget};
-use zirbana_vendors::account::Provider;
-use zirbana_vendors::compute::PowerState;
-use zirbana_vendors::dns::RecordSet;
 
 pub use crate::ingress::dns::DnsRetirement;
 

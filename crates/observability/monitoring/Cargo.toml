@@ -1,0 +1,47 @@
+# --- [PACKAGE] --------------------------------------------------------------------------
+
+[package]
+name = "zirbana-monitoring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Uptime probes, service level objectives and burn rate alerts"
+keywords = ["uptime", "slo", "alerting", "monitoring"]
+categories = ["development-tools::profiling", "asynchronous"]
+
+# --- [TARGETS] --------------------------------------------------------------------------
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+# --- [FEATURES] -------------------------------------------------------------------------
+
+[features]
+opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+storage = ["dep:fs-err", "dep:sqlx"]
+
+# --- [DEPENDENCIES] ---------------------------------------------------------------------
+
+[dependencies]
+fs-err = { workspace = true, features = ["tokio"], optional = true }
+futures = { workspace = true, features = ["alloc"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"], optional = true }
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+reqwest = { workspace = true, features = ["gzip", "rustls"] }
+serde.workspace = true
+sqlx = { workspace = true, features = ["sqlite"], optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+url.workspace = true
+zirbana-telemetry = { workspace = true, optional = true }
+
+# --- [LINTS] ----------------------------------------------------------------------------
+
+[lints]
+workspace = true

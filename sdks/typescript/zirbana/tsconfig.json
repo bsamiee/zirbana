@@ -1,5 +1,5 @@
 {
-  "include": ["*.ts", "generated/**/*.ts", "package.json"],
+  "include": ["*.ts", "providers/*.ts", "package.json"],
   "compilerOptions": {
     "composite": true,
     "isolatedDeclarations": true,

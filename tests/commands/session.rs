@@ -57,7 +57,7 @@ impl Docker {
 fn labels(url: &str) -> Option<BTreeSet<String>> {
     let (_, query) = url.split_once('?')?;
     let (_, filters) = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "filters")?;
-    let mut filters = zirbana::wire::read::<BTreeMap<String, BTreeSet<String>>>(filters.as_bytes()).ok()?;
+    let mut filters = zirbana::decoding::read::<BTreeMap<String, BTreeSet<String>>>(filters.as_bytes()).ok()?;
     filters.remove("label")
 }
 
@@ -70,7 +70,7 @@ impl Drop for Docker {
 
 fn serving(home: &Path, waits: &[&str]) -> io::Result<Process> {
     let (read, write) = UnixStream::pair()?;
-    let daemon = Process::session(engine(home).args(["session", "serve"]).args(waits).stdout(OwnedFd::from(write)).stderr(Stdio::null()), None)?;
+    let daemon = Process::session(engine(home).args(["internal", "leases"]).args(waits).stdout(OwnedFd::from(write)).stderr(Stdio::null()), None)?;
     let started = receive(&mut BufReader::new(bounded(read)?))?;
     assert_eq!(started, json!({"jsonrpc":"2.0", "id":null, "result":"listening"}), "the session announces that it owns a listening socket");
     Ok(daemon)
@@ -90,14 +90,14 @@ fn listener(home: &Path) -> io::Result<UnixListener> {
 
 fn attach(home: &Path, folder: &Path) -> Command {
     let mut command = engine(home);
-    command.args(["session", "attach"]).current_dir(folder).stdin(Stdio::piped());
+    command.args(["internal", "hold"]).current_dir(folder).stdin(Stdio::piped());
     command
 }
 
 fn asked(connection: &mut BufReader<UnixStream>) -> io::Result<String> {
     let request = receive(connection)?;
     let label = request.pointer("/params/label").and_then(Value::as_str).filter(|label| !label.is_empty()).ok_or(ErrorKind::InvalidData)?;
-    assert_eq!(request, json!({"jsonrpc":"2.0", "id":0, "method":"hold", "params":{"label":label}}), "attach requests a hold over the session socket");
+    assert_eq!(request, json!({"jsonrpc":"2.0", "id":0, "method":"hold", "params":{"key":label}}), "attach requests a hold over the session socket");
     Ok(label.to_owned())
 }
 
@@ -114,7 +114,7 @@ fn attached(home: &Path, folder: &Path) -> io::Result<(Process, BufReader<UnixSt
 fn held(id: &Value, label: &str) -> Value { json!({"jsonrpc":"2.0", "id":id, "result":label}) }
 
 fn hold(connection: &mut BufReader<UnixStream>, id: &Value, label: &str) -> io::Result<()> {
-    let request = json!({"jsonrpc":"2.0", "id":id, "method":"hold", "params":{"label":label}});
+    let request = json!({"jsonrpc":"2.0", "id":id, "method":"hold", "params":{"key":label}});
     writeln!(connection.get_mut(), "{request}")
 }
 
@@ -157,7 +157,7 @@ fn one_session_connection_recovers_after_distinct_malformed_frames() -> io::Resu
             frame.first()
         );
     });
-    let mut boundary = br#"{"jsonrpc":"2.0","id":"boundary","method":"hold","params":{"label":"limits"}}"#.to_vec();
+    let mut boundary = br#"{"jsonrpc":"2.0","id":"boundary","method":"hold","params":{"key":"limits"}}"#.to_vec();
     boundary.resize(1 << 20, b' ');
     connection.get_mut().write_all(&boundary)?;
     connection.get_mut().write_all(b"\n")?;
@@ -181,13 +181,13 @@ fn a_second_server_reports_ownership_and_leaves_the_first_reachable() -> io::Res
     let home = TempDir::new_in("/tmp")?;
     let _docker = Docker::start(home.path(), None)?;
     let _first = serving(home.path(), &[])?;
-    let second = Process::session(engine(home.path()).args(["session", "serve"]), Some(tempfile::tempfile()?))?.output()?;
+    let second = Process::session(engine(home.path()).args(["internal", "leases"]), Some(tempfile::tempfile()?))?.output()?;
     let stderr = String::from_utf8_lossy(&second.stderr);
     let lock = EngineHome::User(home.path()).path(Location::SessionLock { version: VERSION });
     let response = receive(&mut second.stdout.as_slice())?;
     assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "{stderr}");
-    assert!(stderr.contains("another session process holds") && stderr.contains(&lock.display().to_string()), "{stderr}");
-    let cause = format!("another session process holds `{}`", lock.display());
+    assert!(stderr.contains("another lease server holds") && stderr.contains(&lock.display().to_string()), "{stderr}");
+    let cause = format!("another lease server holds `{}`", lock.display());
     assert_eq!(response, json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32603, "message":cause}}), "startup refusal");
     let mut connection = connected(home.path())?;
     hold(&mut connection, &json!("after"), LABEL)?;
@@ -218,7 +218,7 @@ fn the_last_holder_starts_cleanup_and_only_its_label_waits_for_reuse() -> io::Re
     let home = TempDir::new_in("/tmp")?;
     let (entered, removing) = mpsc::channel();
     let _docker = Docker::start(home.path(), Some(entered))?;
-    let _session = serving(home.path(), &["--due", "0s"])?;
+    let _session = serving(home.path(), &["--grace", "0s"])?;
     let (mut first, mut last) = (connected(home.path())?, connected(home.path())?);
     hold(&mut first, &json!(1), LABEL)?;
     hold(&mut last, &json!(2), LABEL)?;
@@ -260,7 +260,7 @@ fn attach_owns_each_process_groups_hold_until_its_input_closes() -> io::Result<(
     let home = TempDir::new_in("/tmp")?;
     let (entered, removing) = mpsc::channel();
     let _docker = Docker::start(home.path(), Some(entered))?;
-    let _session = serving(home.path(), &["--due", "0s"])?;
+    let _session = serving(home.path(), &["--grace", "0s"])?;
     let start = || -> io::Result<_> {
         let (read, write) = UnixStream::pair()?;
         let mut output = BufReader::new(bounded(read)?);
@@ -295,7 +295,7 @@ fn attach_owns_each_process_groups_hold_until_its_input_closes() -> io::Result<(
 
 #[rstest]
 #[case::directory(true, "Is a directory")]
-#[case::owned_by_another_process(false, "another session process holds")]
+#[case::owned_by_another_process(false, "another lease server holds")]
 fn attach_reports_the_native_session_start_failure(#[case] directory: bool, #[case] refused: &str) -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
     let lock = EngineHome::User(home.path()).path(Location::SessionLock { version: VERSION });
@@ -336,7 +336,7 @@ fn attach_reports_the_specific_protocol_failure(#[case] reply: Option<&str>, #[c
     let ended = attach.output()?;
     drop(open);
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    let stdout = ended.stdout.split_inclusive(|&byte| byte == b'\n').map(zirbana::wire::read::<Value>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+    let stdout = ended.stdout.split_inclusive(|&byte| byte == b'\n').map(zirbana::decoding::read::<Value>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
     let expected = (reply.is_some() && !holding).then(|| held(&json!(0), &label)).into_iter().collect::<Vec<_>>();
     assert_eq!((ExitCode::try_from(ended.status), stdout), (Ok(ExitCode::Protocol), expected), "{reply:?}: {stderr}");
     assert!(stderr.contains("during hold of the session label") && stderr.contains(cause), "{reply:?}: {stderr}");
@@ -361,7 +361,7 @@ fn attach_drains_fixture_refusals_after_eof_and_preserves_each_request_id() -> i
     let ended = attach.output()?;
     let mut stdout = BufReader::new(ended.stdout.as_slice());
     assert_eq!(receive(&mut stdout)?, acknowledgement, "the hold precedes all fixture responses");
-    let mut replies = stdout.lines().map(|line| zirbana::wire::read::<Value>(line?.as_bytes()).map_err(io::Error::other)).collect::<io::Result<Vec<_>>>()?;
+    let mut replies = stdout.lines().map(|line| zirbana::decoding::read::<Value>(line?.as_bytes()).map_err(io::Error::other)).collect::<io::Result<Vec<_>>>()?;
     replies.sort_by_key(|answer| answer.get("id").and_then(Value::as_u64));
     let expected = [
         (2, -32602, Some("request.postgres.bogus"), "Invalid params"),

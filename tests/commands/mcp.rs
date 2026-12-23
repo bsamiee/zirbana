@@ -83,7 +83,7 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
         "{exec}"
     );
     assert_eq!(
-        ["state-inspect", "session-attach", "backup-list", "backup-verify", "retire-plan", "mcp", "session-serve", "work"].map(|name| tool(name).is_some()),
+        ["state-inspect", "session-attach", "backup-list", "backup-test", "destroy-plan", "mcp", "leases", "outbox-relay"].map(|name| tool(name).is_some()),
         [true, true, true, true, true, false, false, false],
         "{listing}"
     );
@@ -125,10 +125,10 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
 fn structured_tools_return_json_and_large_streams_keep_both_ends() -> io::Result<()> {
     let root = Project::new(DEFINITION)?;
     let mut client = Client::start(&root)?;
-    let emitted = client.request("emit", "tools/call", &json!({"name":"emit"}))?;
+    let emitted = client.request("config", "tools/call", &json!({"name":"config"}))?;
     let document = client.request("document", "resources/read", &json!({"uri":"zirbana://document"}))?;
     let content = document.pointer("/result/contents/0").ok_or(ErrorKind::InvalidData)?;
-    let source: Value = zirbana::wire::read(content.get("text").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?.as_bytes()).map_err(io::Error::other)?;
+    let source: Value = zirbana::decoding::read(content.get("text").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?.as_bytes()).map_err(io::Error::other)?;
     assert_eq!(
         (content.get("mimeType"), emitted.pointer("/result/isError"), emitted.pointer("/result/structuredContent"), source.get("backend"), source.pointer("/apps/0/id")),
         (Some(&json!("application/json")), Some(&json!(false)), Some(&source), Some(&json!("agent")), Some(&json!("app:web"))),

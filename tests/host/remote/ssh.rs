@@ -13,13 +13,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{interval, timeout};
 use zirbana::errors::Refusal;
-use zirbana::local::UserName;
 use zirbana::machine::Ssh;
-use zirbana::names::Host;
+use zirbana::names::{Host, UserName};
 use zirbana_ssh::SshError;
-use zirbana_ssh::connection::{Auth, Connect, Connection, HostTrust};
-use zirbana_ssh::exec::{CommandOutput, OutputChunk, Privilege};
-use zirbana_ssh::file::WriteOptions;
+use zirbana_ssh::authentication::Auth;
+use zirbana_ssh::commands::{CommandOutput, OutputChunk, Privilege};
+use zirbana_ssh::files::WriteOptions;
+use zirbana_ssh::host_keys::HostKeyPolicy;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -35,30 +35,31 @@ pub(super) enum Untried {
     Ssh(#[from] SshError),
 }
 
-fn endpoint() -> Result<(Connect, PublicKey), Untried> {
+fn endpoint() -> Result<(zirbana_ssh::ClientConfig, PublicKey), Untried> {
     let variable = |name| std::env::var(name).map_err(|source| Untried::Unset { name, source });
     let host = Host::try_new(variable("ZIRBANA_TRIAL_MACHINE")?)?;
     let key = PublicKey::from_openssh(&variable("ZIRBANA_TRIAL_HOST_KEY")?)?;
     let identity = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
-    let connection = Connect::new(host.as_ref().into(), Ssh::default_port(), UserName::default().as_ref().into(), Auth::Key(Arc::new(identity)), HostTrust::Pinned(key.clone()));
-    Ok((Connect { timeout: Some(DEADLINE), ..connection }, key))
+    let connection = zirbana_ssh::ClientConfig::new(host.as_ref().into(), Ssh::default_port(), UserName::default().as_ref().into(), Auth::Key(Arc::new(identity)), HostKeyPolicy::Known(key.clone()));
+    Ok((zirbana_ssh::ClientConfig { timeout: Some(DEADLINE), ..connection }, key))
 }
 
-pub(super) async fn machine() -> Result<Connection, Untried> { Ok(Connection::open(endpoint()?.0).await?) }
+pub(super) async fn machine() -> Result<zirbana_ssh::Client, Untried> { Ok(zirbana_ssh::Client::open(endpoint()?.0).await?) }
 
 #[tokio::test]
 async fn ssh_reconnects_to_the_kept_host_and_reports_both_fingerprints_on_substitution() -> Result<(), Box<dyn core::error::Error>> {
     let (options, kept) = endpoint()?;
     let wrong = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?.public_key().clone();
-    let connected = Connection::open(options.clone()).await?;
-    let boot = timeout(DEADLINE, connected.exec(["cat", "/proc/sys/kernel/random/boot_id"], b"", Privilege::Login)).await??;
+    let connected = zirbana_ssh::Client::open(options.clone()).await?;
+    let boot = timeout(DEADLINE, connected.exec(["cat", "/proc/sys/kernel/random/boot_id"], b"", Privilege::User)).await??;
     let boot: uuid::Uuid = std::str::from_utf8(&boot)?.trim_ascii().parse()?;
     timeout(DEADLINE, connected.disconnect()).await??;
     let reconnected = connected.reconnect().await?;
+    let target = zirbana_machine::Machine::from(reconnected.clone());
     let (login, resumed, refused) = tokio::join!(
-        timeout(DEADLINE, reconnected.exec(["id", "-un"], b"", Privilege::Login)),
-        timeout(DEADLINE, zirbana_machine::host::Host::observe(&reconnected)),
-        Connection::open(Connect { trust: HostTrust::Pinned(wrong.clone()), ..options }),
+        timeout(DEADLINE, reconnected.exec(["id", "-un"], b"", Privilege::User)),
+        timeout(DEADLINE, zirbana_machine::facts::Host::observe(&target)),
+        zirbana_ssh::Client::open(zirbana_ssh::ClientConfig { host_keys: HostKeyPolicy::Known(wrong.clone()), ..options }),
     );
     assert_eq!(
         (login??.trim_ascii(), resumed??.boot_id.0?, reconnected.host_key().key_data()),
@@ -67,7 +68,7 @@ async fn ssh_reconnects_to_the_kept_host_and_reports_both_fingerprints_on_substi
     );
     assert_matches!(
         refused,
-        Err(SshError::HostKey { host, kept: expected, presented })
+        Err(SshError::HostKey { host, expected, presented })
             if host == connected.host()
                 && *expected == wrong.fingerprint(HashAlg::Sha256)
                 && *presented == kept.fingerprint(HashAlg::Sha256)
@@ -85,7 +86,7 @@ async fn ssh_keeps_argv_binary_input_and_both_output_streams_after_eof() -> Resu
     let expected = CommandOutput { stdout: [b"2\n", argument.as_bytes(), b"\n\n", input, b": after EOF"].concat(), stderr: b"remote diagnostic\n".to_vec(), status: 7 };
 
     let streaming = async {
-        let mut process = machine.process(command, Privilege::Login).await?;
+        let mut process = machine.process(command, Privilege::User).await?;
         process.write_all(input).await?;
         process.shutdown().await?;
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -98,8 +99,8 @@ async fn ssh_keeps_argv_binary_input_and_both_output_streams_after_eof() -> Resu
         let status = process.wait().await?;
         Ok::<_, Box<dyn core::error::Error>>(CommandOutput { stdout, stderr, status })
     };
-    let checked_eof = async {
-        let mut process = machine.process(command, Privilege::Login).await?.checked_eof();
+    let fail_on_exit_status = async {
+        let mut process = machine.process(command, Privilege::User).await?.fail_on_exit_status();
         process.write_all(input).await?;
         process.shutdown().await?;
         let mut stdout = Vec::new();
@@ -107,14 +108,14 @@ async fn ssh_keeps_argv_binary_input_and_both_output_streams_after_eof() -> Resu
         Ok::<_, Box<dyn core::error::Error>>((stdout, completion))
     };
     let (run, checked, streamed, read) =
-        timeout(DEADLINE, async { tokio::join!(machine.run(command, input, Privilege::Login), machine.exec(command, input, Privilege::Login), streaming, checked_eof) }).await?;
+        timeout(DEADLINE, async { tokio::join!(machine.run(command, input, Privilege::User), machine.exec(command, input, Privilege::User), streaming, fail_on_exit_status) }).await?;
     let (stdout, completion) = read?;
     assert_eq!((&run?, &streamed?, &stdout), (&expected, &expected, &expected.stdout));
     let completion = completion.as_ref().err().and_then(io::Error::get_ref).and_then(|source| source.downcast_ref::<SshError>());
     assert_matches!(
         (checked.as_ref().err(), completion),
-        (Some(SshError::Exited { host, status: 7, said, .. }), Some(SshError::Exited { host: read_host, status: 7, said: read_said, .. }))
-            if host == machine.host() && read_host == host && said == "remote diagnostic\n" && read_said == said
+        (Some(SshError::Exited { host, status: 7, stderr, .. }), Some(SshError::Exited { host: read_host, status: 7, stderr: read_stderr, .. }))
+            if host == machine.host() && read_host == host && stderr == "remote diagnostic\n" && read_stderr == stderr
     );
     Ok(())
 }

@@ -1,5 +1,0 @@
-<Project>
-  <ItemGroup>
-    <Using Include="Zirbana.Engine" Static="true" />
-  </ItemGroup>
-</Project>

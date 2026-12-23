@@ -76,7 +76,7 @@ impl Trial {
 
     pub(super) async fn plan(&self, rows: Value) -> Result<Plan, Box<dyn Error>> {
         let declaration = json!({"schema":env!("CARGO_PKG_VERSION"), "backend":self.backend, "local":{"containers":rows}});
-        let document = zirbana::definition::Project::from_json(&serde_json::to_vec(&declaration)?)?.into_document();
+        let document = zirbana::project::Project::from_json(&serde_json::to_vec(&declaration)?)?.into_document();
         let resources = resolved(&document, SYSTEM).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
         let references = resources.containers.iter().map(|row| &row.image).collect::<HashSet<_>>();
         let (pinned, floating): (Vec<&Reference>, Vec<_>) = references.into_iter().partition(|reference| reference.digest().is_some());

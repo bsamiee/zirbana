@@ -4,9 +4,12 @@ mod client;
 #[cfg(unix)]
 pub mod endpoint;
 mod errors;
-pub mod fixture;
+#[cfg(unix)]
+mod process;
+mod protocol;
 pub mod server;
-mod wire;
 
-pub use client::{Client, Label, LeaseState, Process, Status};
-pub use errors::{Refusal, SessionError};
+pub use client::{Client, Handle, Isolation, Lease, LeaseKey, LeaseRequest, LeaseState, Status};
+pub use errors::{LeaseError, Refusal};
+#[cfg(unix)]
+pub use process::Process;

@@ -1,0 +1,34 @@
+[package]
+name = "zirbana-reverse-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Routes for a Traefik file provider, proof that the proxy loaded them, and the certificates it serves"
+keywords = ["traefik", "proxy", "routing", "certificates"]
+categories = ["network-programming", "config"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "reverse_proxy"
+path = "../../../tests/crates/networking/reverse-proxy/main.rs"
+
+[dependencies]
+hex.workspace = true
+hmac-sha256.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml = { workspace = true, features = ["display"] }
+url.workspace = true
+
+[lints]
+workspace = true

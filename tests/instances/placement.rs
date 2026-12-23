@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use rstest::rstest;
-use zirbana::catalog::Member;
-use zirbana::category::{Category, Served};
+use zirbana::daemon::Supervisor;
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::host::Supervisor;
-use zirbana::identity::{Id, Kind, Owner};
 use zirbana::names::{Key, Name};
-use zirbana::provider::{Form, digitalocean, google};
+use zirbana::provider::{digitalocean, google};
+use zirbana::reference::{Id, Kind, Owner};
+use zirbana::service::{Form, Served, ServiceKind};
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::Member;
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
 use zirbana_placement::scheduling::Workload;
@@ -91,7 +91,7 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
             Hosting::Machine { .. } => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(hosted, [(Category::ObjectStorage, &Form::CloudflareR2)]);
+    assert_eq!(hosted, [(ServiceKind::ObjectStorage, &Form::CloudflareR2)]);
     for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
         let paths = placement
             .paths_between(source, destination)
@@ -161,27 +161,27 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
 // --- [FORMS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::bucket_at_the_backends_form(r#""files":{"bucket":{}}"#, "", Category::ObjectStorage, || Ok(Hosting::Vendor(Form::CloudflareR2)))]
+#[case::bucket_at_the_backends_form(r#""files":{"bucket":{}}"#, "", ServiceKind::ObjectStorage, || Ok(Hosting::Vendor(Form::CloudflareR2)))]
 #[case::bucket_self_hosted_where_its_row_names_a_machine(
     r#""files":{"bucket":{}}"#,
     r#","place":[{"thing":"bucket","on":"machine:web"}]"#,
-    Category::ObjectStorage,
+    ServiceKind::ObjectStorage,
     || Ok(Hosting::Machine { member: Member::Seaweedfs, on: "machine:web".parse()? })
 )]
 #[case::database_at_an_environment_default(
     r#""db":{"postgres":{}}"#,
     r#","forms":[{"google.cloudSql":{"project":"storage-team","region":"us-central1","tier":"db-custom-2-7680"}}]"#,
-    Category::RelationalDatabase,
+    ServiceKind::RelationalDatabase,
     || Ok(Hosting::Vendor(Form::GoogleCloudSql(google::CloudSql { project: "storage-team".to_owned(), region: "us-central1".to_owned(), tier: "db-custom-2-7680".to_owned(), credential: None })))
 )]
-#[case::cache(r#""sessions":"cache""#, "", Category::Cache, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
-#[case::kept_data(r#""sessions":"kv""#, "", Category::KeyValue, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
-#[case::redis_cache(r#""sessions":"cache""#, r#","members":["redis"]"#, Category::Cache, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
-#[case::redis_database(r#""sessions":"kv""#, r#","members":["redis"]"#, Category::KeyValue, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
+#[case::cache(r#""sessions":"cache""#, "", ServiceKind::Cache, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
+#[case::kept_data(r#""sessions":"kv""#, "", ServiceKind::KeyValue, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
+#[case::redis_cache(r#""sessions":"cache""#, r#","members":["redis"]"#, ServiceKind::Cache, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
+#[case::redis_database(r#""sessions":"kv""#, r#","members":["redis"]"#, ServiceKind::KeyValue, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
 fn request_derives_the_form_and_member_its_environment_gives(
     #[case] needs: &str,
     #[case] fields: &str,
-    #[case] category: Category,
+    #[case] category: ServiceKind,
     #[case] want: fn() -> Result<Hosting, Refusal>,
 ) -> Result<(), Failure> {
     let text = document(&app("portfolio", &format!(r#","needs":{{{needs}}}"#)), &format!("{ONE}{fields}"));
@@ -207,10 +207,10 @@ fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(),
     assert_eq!(
         got,
         [
-            ("portfolio_db", Category::RelationalDatabase, &Hosting::Machine { member: Member::Postgres, on: "machine:web".parse()? }),
+            ("portfolio_db", ServiceKind::RelationalDatabase, &Hosting::Machine { member: Member::Postgres, on: "machine:web".parse()? }),
             (
                 "portfolio_events",
-                Category::RelationalDatabase,
+                ServiceKind::RelationalDatabase,
                 &Hosting::Vendor(Form::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".to_owned(), size: "db-s-2vcpu-4gb".to_owned(), credential: None }))
             ),
         ]
@@ -220,19 +220,19 @@ fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(),
 
 #[rstest]
 #[case::environment_forms_of_one_category(&document("", &format!(r#"{ONE},"forms":["cloudflare.r2",{{"digitalocean.spaces":{{"region":"fra1"}}}}]"#)), || {
-    Ok(vec![unhonored(thing(Kind::Environment, "production")?, Field::Forms, By::Twice(Served::Category(Category::ObjectStorage)), Subject::Backend)])
+    Ok(vec![unhonored(thing(Kind::Environment, "production")?, Field::Forms, By::Twice(Served::Kind(ServiceKind::ObjectStorage)), Subject::Backend)])
 })]
 #[case::backend_forms_of_one_category(
     r#"{"schema":"<version>","backend":"studio","forms":["cloudflare.r2","cloudflare.r2"],
     "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]}]}"#,
-    || Ok(vec![unhonored(Subject::Backend, Field::Forms, By::Twice(Served::Category(Category::ObjectStorage)), Subject::Backend)])
+    || Ok(vec![unhonored(Subject::Backend, Field::Forms, By::Twice(Served::Kind(ServiceKind::ObjectStorage)), Subject::Backend)])
 )]
 #[case::members_of_one_category(
     &document(&app("portfolio", r#","needs":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"members":["rustfs","rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#)),
     || {
         let files = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: Key::try_new("files")? });
         Ok(vec![
-            unhonored(thing(Kind::Environment, "production")?, Field::Members, By::Twice(Served::Category(Category::ObjectStorage)), Subject::Backend),
+            unhonored(thing(Kind::Environment, "production")?, Field::Members, By::Twice(Served::Kind(ServiceKind::ObjectStorage)), Subject::Backend),
             unhonored(files, Field::Forms, By::Unformed("rustfs"), production()?),
         ])
     }

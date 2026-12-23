@@ -4,19 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zirbana::definition::Document;
-use zirbana::environment::{Scheduling, Visibility};
+use zirbana::environment::Scheduling;
 use zirbana::errors::Refusal;
 use zirbana::names::Name;
+use zirbana::project::Document;
+use zirbana::route::Visibility;
 use zirbana_placement::services::Hosting;
 use zirbana_state::environment::{ClaimStore, Snapshot, StateBasis};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::Accounts;
 
-use super::{Preview, preview_namespace};
+use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
+use crate::accounts::Accounts;
 use crate::host::{Host, Run, processors};
 use crate::inventory::access_inputs;
 use crate::remote::environment_store;
@@ -26,19 +27,19 @@ use crate::rollout::Promotion;
 // --- [RECORDS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivePreview {
-    pub template: Name,
-    pub preview: Preview,
-    pub revision: Revision,
+pub(crate) struct ActivePreview {
+    pub(crate) template: Name,
+    pub(crate) preview: Preview,
+    pub(crate) revision: Revision,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct State {
-    pub backend: Name,
-    pub basis: StateBasis,
-    pub applied: Option<ReleaseSource>,
-    pub previews: BTreeMap<NonZero<u64>, ActivePreview>,
-    pub generations: BTreeMap<NonZero<u64>, Revision>,
+pub(crate) struct State {
+    pub(crate) backend: Name,
+    pub(crate) basis: StateBasis,
+    pub(crate) applied: Option<ReleaseSource>,
+    pub(crate) previews: BTreeMap<NonZero<u64>, ActivePreview>,
+    pub(crate) generations: BTreeMap<NonZero<u64>, Revision>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -67,7 +68,7 @@ pub enum PreviewError {
 
 // --- [OBSERVATION] ----------------------------------------------------------------------
 
-pub async fn state(document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, PreviewError> {
+pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, PreviewError> {
     let index = index(document, environment, repository)?;
     let storage = storage(document, environment, host).await?;
     let store = &storage;
@@ -137,7 +138,7 @@ fn preview_index(state: &Snapshot, repository: NonZero<u64>) -> BTreeMap<NonZero
 
 // --- [DEPLOYMENT] -----------------------------------------------------------------------
 
-pub async fn apply_preview(
+pub(crate) async fn apply_preview(
     run: &mut Run,
     (mut document, declaration): (Document, Value),
     environment: &Name,
@@ -189,7 +190,7 @@ pub async fn apply_preview(
     claim.release_after(result, preview_release).await
 }
 
-pub async fn retire_preview(run: &mut Run, document: &Document, declaration: &Value, environment: &Name, host: &Host, active: &ActivePreview) -> Result<Option<Applied>, PreviewError> {
+pub(crate) async fn retire_preview(run: &mut Run, document: &Document, declaration: &Value, environment: &Name, host: &Host, active: &ActivePreview) -> Result<Option<Applied>, PreviewError> {
     let index = index(document, environment, active.preview.source.repository)?;
     let storage = run.bounded(async || storage(document, environment, host).await).await?;
     let holder = host.claimant(format_args!("retire preview {environment}")).map_err(StateFailure::from)?;
@@ -275,14 +276,14 @@ async fn detach(run: &mut Run, document: &Document, environment: &Name, host: &H
             let accounts = Accounts::new(&held.names, native);
             let (mut machines, _) = crate::remote::access(document, preview, host, &held, &accounts, [machine], processors()?).await?;
             let connection = machines.remove(machine.id.name()).ok_or_else(|| PreviewError::Template(environment.clone()))??.connected(machine.id.name())?;
-            let docker = zirbana_docker::endpoint::dialed(&connection).map_err(DeploymentError::from)?;
+            let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection)).map_err(DeploymentError::from)?;
             let store = environment_store(document, host, &held).await?;
             let holder = host.claimant(format_args!("drain preview {environment}")).map_err(StateFailure::from)?;
             Ok::<_, PreviewError>((docker, store, holder))
         })
         .await?;
     let mut claim = store.open(environment, &holder).await?;
-    let project = zirbana_docker::project::project(&document.backend, environment);
+    let project = crate::ownership::project(&document.backend, environment);
     let within = run.readiness_deadline(document.timeout).saturating_duration_since(tokio::time::Instant::now());
     let result = run.bounded(async || crate::ingress::detach(&project, &docker, &machine.id, &mut claim, revision, within).await).await;
     claim.release_after(result.map_err(PreviewError::from), preview_release).await

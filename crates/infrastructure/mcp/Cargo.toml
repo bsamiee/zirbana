@@ -1,0 +1,49 @@
+[package]
+name = "zirbana-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plan, deploy and observe a backend from an agent over the Model Context Protocol"
+keywords = ["mcp", "agents", "deployment"]
+categories = ["development-tools", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+default = ["stdio"]
+stdio = ["rmcp/transport-io"]
+
+[dependencies]
+derive_more = { workspace = true, features = ["debug"] }
+fs-err.workspace = true
+futures = { workspace = true, features = ["std"] }
+http.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "std"] }
+zirbana.workspace = true
+zirbana-deployment = { workspace = true, features = ["schemars"] }
+zirbana-leases.workspace = true
+zirbana-monitoring = { workspace = true, features = ["storage"] }
+zirbana-state.workspace = true
+zirbana-telemetry = { workspace = true, features = ["storage"] }
+zirbana-terminal.workspace = true
+
+[lints]
+workspace = true

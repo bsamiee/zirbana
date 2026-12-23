@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use zirbana::measure::Duration;
 use zirbana::names::Name;
+use zirbana::quantities::Duration;
 
 // --- [WORKFLOW] -------------------------------------------------------------------------
 
@@ -52,7 +52,7 @@ impl Workflow<'_> {
                     "steps": [{
                         "name": format!("Reconcile {environment}"),
                         "env": variables,
-                        "run": "zirbana deliver",
+                        "run": "zirbana delivery",
                     }],
                 },
             },

@@ -9,11 +9,10 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, DigestAlgorithm, Platform};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use toml_edit::{DocumentMut, Item};
 use validated::Validated;
-use zirbana_build::acquisition::{matches_platform, parse_platform};
-use zirbana_build::registry::Client;
+use zirbana_registry::{AuthConfig, Client};
 
 use crate::artifacts::{self, Edit};
 use crate::errors::Failure;
@@ -92,7 +91,7 @@ async fn update(workspace: &Metadata, catalogs: Vec<Catalog>, credentials: Optio
     let cargo = workspace.workspace_root.as_std_path().join("Cargo.toml");
     let platforms = platforms(workspace, &cargo)?;
     let ordered = catalogs.iter().flat_map(|catalog| catalog.entries.iter().map(|entry| &entry.reference)).map(|reference| (reference.whole(), reference)).collect::<BTreeMap<_, _>>();
-    let client = Client::new(credentials).map_err(|source| Failure::RegistryClient(Box::new(source)))?;
+    let client = Client::new(credentials.map_or_else(|| Ok(AuthConfig::default()), |text| text.expose_secret().parse())).map_err(|source| Failure::RegistryClient(Box::new(source)))?;
     let mut inspected = client.inspect_all(ordered.values().copied(), bound).await;
     let digests = ordered
         .into_iter()
@@ -104,7 +103,7 @@ async fn update(workspace: &Metadata, catalogs: Vec<Catalog>, credentials: Optio
             let failures = platforms
                 .iter()
                 .filter_map(|platform| {
-                    let count = image.variants.iter().filter(|entry| matches_platform(&entry.platform, platform)).map(|entry| entry.manifest.as_ref()).unique().count();
+                    let count = image.variants.iter().filter(|entry| zirbana_registry::platforms::matches(&entry.platform, platform)).map(|entry| entry.manifest.as_ref()).unique().count();
                     (count != 1).then(|| Failure::Platform { reference: Box::new(reference.clone()), platform: Box::new(platform.clone()), count })
                 })
                 .collect();
@@ -160,7 +159,7 @@ fn platforms(workspace: &Metadata, path: &Path) -> Result<NEVec<Platform>, Failu
         .ok_or_else(|| Failure::Field { path: path.to_owned(), field: "workspace.metadata.image-platforms" })?;
     let platforms = declared
         .iter()
-        .map(|value| value.as_str().and_then(parse_platform).ok_or_else(|| Failure::PlatformSpec { path: path.to_owned(), spec: value.to_string() }))
+        .map(|value| value.as_str().and_then(zirbana_registry::platforms::parse).ok_or_else(|| Failure::PlatformSpec { path: path.to_owned(), spec: value.to_string() }))
         .collect::<Validated<Vec<_>, _>>()
         .ok()
         .map_err(Failure::Diagnostics)?;

@@ -5,16 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use microlp::TerminationReason;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
-use zirbana::application::App;
-use zirbana::catalog::{Member, MemberOverride, interface};
-use zirbana::category::{Category, Served};
-use zirbana::definition::Document;
-use zirbana::environment::{Environment, On, Place, Route, RouteAddress, Scheduling, Target};
+use zirbana::app::App;
+use zirbana::daemon::Scope;
+use zirbana::environment::{Environment, Scheduling};
 use zirbana::errors::{By, Field, Refusal, Row, Subject, grouped, repeated};
-use zirbana::host::{Os, Scope};
-use zirbana::identity::{Id, Kind, ProcessReference, Thing, ZoneId};
+use zirbana::host::Os;
 use zirbana::names::{Domain, Name};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind, ProcessReference, ZoneId};
+use zirbana::route::{Address, Route, Target};
+use zirbana::service::self_hosted::SelfHosted;
+use zirbana::service::{On, Place, Served, ServiceKind, Thing};
 
+use crate::catalog::{Member, engines, interface};
 use crate::keep::kept;
 use crate::network::{PrivatePath, Routes};
 use crate::resources::{Resources, Run, processes, twice};
@@ -33,7 +36,7 @@ pub struct Routed {
 
 impl Routed {
     fn resolve(environment: &Environment, route: Route) -> Result<Option<Self>, Refusal> {
-        environment.route_address(&route).map(|address| address.map(|RouteAddress { zone, subdomain, fqdn }| Self { zone, subdomain, fqdn, route }))
+        environment.route_address(&route).map(|address| address.map(|Address { zone, subdomain, fqdn }| Self { zone, subdomain, fqdn, route }))
     }
 }
 
@@ -113,7 +116,7 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
             Target::Process(reference) => Some((host(route), Subject::Process(reference.clone()))),
             Target::Container(_) | Target::Identity => None,
         }));
-        let route_path = |route: &Routed| route.route.path.clone().filter(|path| *path != zirbana::process::HttpPath::from_static("/"));
+        let route_path = |route: &Routed| route.route.path.clone().filter(|path| *path != zirbana::app::process::HttpPath::from_static("/"));
         let explicit = grouped::<_, _, Vec<_>>(stated.iter().map(|route| ((host(route), route_path(route)), [route])));
         let explicit_conflicts = explicit.into_iter().filter_map(|((domain, path), routes)| {
             let [first, _second, ..] = routes.as_slice() else { return None };
@@ -142,9 +145,9 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         (stated.into_iter().chain(derived).collect(), faults)
     }
     let within = Subject::from(&environment.id);
-    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(zirbana::provider::Form::serves));
-    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(zirbana::provider::Form::serves));
-    let members = twice(within.clone(), Field::Members, overrides(&environment.members).map(|(category, _)| Served::Category(category)));
+    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(zirbana::service::Form::serves));
+    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(zirbana::service::Form::serves));
+    let members = twice(within.clone(), Field::Members, overrides(&environment.members).map(|(category, _)| Served::Kind(category)));
     let doubled = iter::chain(backend, forms).chain(members);
     let rows = grouped::<_, _, Vec<_>>(environment.place.iter().map(|row| (&row.thing, [row])));
     let here = runs(&document.apps, environment);
@@ -216,6 +219,6 @@ pub(crate) fn runs<'document>(apps: &'document [App], environment: &Environment)
     apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect()
 }
 
-pub(crate) fn serving(members: &[MemberOverride], category: Category) -> Option<(Category, Member)> { overrides(members).find(|(of, _)| *of == category).or_else(|| interface(category).instance) }
+pub(crate) fn serving(members: &[SelfHosted], category: ServiceKind) -> Option<(ServiceKind, Member)> { overrides(members).find(|(of, _)| *of == category).or_else(|| interface(category).instance) }
 
-pub(crate) fn overrides(members: &[MemberOverride]) -> impl Iterator<Item = (Category, Member)> { members.iter().flat_map(|member| member.targets().iter().copied()) }
+pub(crate) fn overrides(members: &[SelfHosted]) -> impl Iterator<Item = (ServiceKind, Member)> { members.iter().copied().flat_map(engines) }

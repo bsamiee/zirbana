@@ -7,16 +7,16 @@ use rustix::param::page_size;
 use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::TerminalError;
-use crate::streams::{Reader, Sink, Writer, write};
-use crate::tty::Terminal;
+use crate::errors::{Operation, TerminalError};
+use crate::raw_mode::Terminal;
+use crate::standard_streams::{Destination, Reader, Writer, write};
 
-// --- [INTERACTION] ---------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Console<Stdin = Reader, Stdout = Writer, Stderr = Writer> {
     input: Stdin,
-    output: Outputs<Stdout, Stderr>,
+    output: OutputStreams<Stdout, Stderr>,
     terminal: Option<Terminal>,
 }
 
@@ -29,7 +29,7 @@ impl Console {
 
 impl<Stdin, Stdout, Stderr> Console<Stdin, Stdout, Stderr> {
     #[must_use]
-    pub const fn new(input: Stdin, stdout: Stdout, stderr: Stderr, terminal: Option<Terminal>) -> Self { Self { input, output: Outputs::new(stdout, stderr), terminal } }
+    pub const fn new(input: Stdin, stdout: Stdout, stderr: Stderr, terminal: Option<Terminal>) -> Self { Self { input, output: OutputStreams::new(stdout, stderr), terminal } }
 
     #[must_use]
     pub const fn terminal(&self) -> Option<&Terminal> { self.terminal.as_ref() }
@@ -39,7 +39,7 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
     pub async fn interact<Value, Error>(
         self,
         destination: impl AsyncWrite,
-        receive: impl AsyncFnOnce(&mut Outputs<Stdout, Stderr>) -> Result<Value, Error>,
+        receive: impl AsyncFnOnce(&mut OutputStreams<Stdout, Stderr>) -> Result<Value, Error>,
         mut resize: impl AsyncFnMut(Winsize) -> Result<(), Error>,
         failed: impl Fn(TerminalError) -> Error,
     ) -> Result<Value, Error> {
@@ -47,7 +47,7 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
         let mut raw = terminal.as_ref().map(Terminal::raw).transpose().map_err(&failed)?;
         let sending = async {
             match send_input(input, destination).await {
-                Err(TerminalError::SendInput(source)) if matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected) => (),
+                Err(TerminalError { operation: Operation::SendInput, source }) if matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected) => (),
                 sent => sent.map_err(&failed)?,
             }
             pending().await
@@ -67,31 +67,15 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
     }
 }
 
-async fn send_input(source: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
-    let (mut source, mut destination) = (pin!(source), pin!(destination));
-    let mut buffer = Vec::with_capacity(page_size());
-    loop {
-        match source.read_buf(&mut buffer).await {
-            Ok(0) => return destination.shutdown().await.map_err(TerminalError::SendInput),
-            Ok(_) => write(&mut destination, &buffer).await.map_err(TerminalError::SendInput)?,
-            Err(error) if error.kind() == ErrorKind::Interrupted => (),
-            Err(error) => return Err(TerminalError::ReadInput(error)),
-        }
-        buffer.clear();
-    }
-}
-
-// --- [OUTPUT] --------------------------------------------------------------------------
-
 #[derive(Debug)]
-pub struct Outputs<Stdout, Stderr> {
-    stdout: Sink<Stdout>,
-    stderr: Sink<Stderr>,
+pub struct OutputStreams<Stdout, Stderr> {
+    stdout: Destination<Stdout>,
+    stderr: Destination<Stderr>,
 }
 
-impl<Stdout, Stderr> Outputs<Stdout, Stderr> {
+impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
     #[must_use]
-    pub const fn new(stdout: Stdout, stderr: Stderr) -> Self { Self { stdout: Sink::new(stdout), stderr: Sink::new(stderr) } }
+    pub const fn new(stdout: Stdout, stderr: Stderr) -> Self { Self { stdout: Destination::new(stdout), stderr: Destination::new(stderr) } }
 
     #[must_use]
     pub const fn any_closed(&self) -> bool { self.stdout.is_closed() || self.stderr.is_closed() }
@@ -100,8 +84,24 @@ impl<Stdout, Stderr> Outputs<Stdout, Stderr> {
     pub const fn all_closed(&self) -> bool { self.stdout.is_closed() && self.stderr.is_closed() }
 }
 
-impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> Outputs<Stdout, Stderr> {
-    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { self.stdout.write(bytes).await.map_err(TerminalError::WriteOutput) }
+impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {
+    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { self.stdout.write(bytes).await.map_err(|source| Operation::WriteOutput.failure(source)) }
 
-    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { self.stderr.write(bytes).await.map_err(TerminalError::WriteError) }
+    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { self.stderr.write(bytes).await.map_err(|source| Operation::WriteError.failure(source)) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn send_input(source: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
+    let (mut source, mut destination) = (pin!(source), pin!(destination));
+    let mut buffer = Vec::with_capacity(page_size());
+    loop {
+        match source.read_buf(&mut buffer).await {
+            Ok(0) => return destination.shutdown().await.map_err(|error| Operation::SendInput.failure(error)),
+            Ok(_) => write(&mut destination, &buffer).await.map_err(|error| Operation::SendInput.failure(error))?,
+            Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            Err(error) => return Err(Operation::ReadInput.failure(error)),
+        }
+        buffer.clear();
+    }
 }

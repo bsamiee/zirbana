@@ -6,25 +6,21 @@ use std::collections::BTreeSet;
 
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use nonempty_collections::NEBTreeSet;
+use nonempty_collections::{NEBTreeSet, NEVec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
-use crate::contract::{Role, builder};
-use crate::definition::{Lookup, Occurrences, duplicates, unhonored};
 use crate::environment::Environment;
 use crate::errors::{By, Field, Refusal, Rule, Subject};
-use crate::identity::{Id, Kind};
-use crate::names::VariableName;
-use crate::provider::tailscale;
+use crate::machine::{Capacity, ProviderLocation, ProviderScope};
+use crate::names::{Name, VariableName};
+use crate::project::{Index, Lookup, duplicates};
+use crate::reference::{Id, Kind};
+use crate::schema::{Annotation, builder};
 
-pub mod vpc;
-
-use self::vpc::NetworkProvider;
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
 pub struct Endpoint(Url);
@@ -46,51 +42,97 @@ impl FromStr for Endpoint {
     fn from_str(text: &str) -> Result<Self, Refusal> { Url::parse(text).map_err(|reason| Refusal::Value { rule: Rule::Uri(reason), found: text.to_owned() }).and_then(Self::try_from) }
 }
 
+// --- [CLOUD_NETWORKS]
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "Private access over an existing overlay. Independent of cloud and container networking.")]
-pub enum Network {
-    #[serde(rename = "tailscale.tailnet")]
-    #[schemars(transform = builder(&["tailnet"]))]
-    Tailscale { tailnet: String, credential: Option<VariableName> },
-    #[serde(rename = "netbird.network")]
-    #[schemars(transform = builder(&["endpoint"]))]
-    Netbird {
-        #[schemars(with = "String", description = "Management API root, including its API path. Hosted and self-managed endpoints use the same contract.")]
-        endpoint: Url,
+#[schemars(transform = Annotation::Builder { name: "vpc", module: "zirbana", positional: vec!["name", "blocks"] })]
+#[schemars(rename = "VirtualNetwork")]
+pub struct Vpc {
+    pub name: Name,
+    #[schemars(with = "Vec<IpNet>", length(min = 1), description = "Disjoint IPv4 or IPv6 CIDR blocks in this routing domain.")]
+    pub blocks: NEVec<IpNet>,
+    #[serde(default)]
+    pub subnets: Vec<Subnet>,
+    #[schemars(description = "Other networks in this environment with an explicit peering relationship. One declaration owns each pair.")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<Name>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "The provider, account and location of a private network. Supply an existing network ID to adopt it.")]
+#[schemars(rename = "NetworkProvider")]
+pub enum Provider {
+    #[serde(rename = "aws.vpc", rename_all = "camelCase")]
+    #[schemars(transform = builder(&["region"]))]
+    Aws {
+        region: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        existing: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        credential: Option<VariableName>,
+    },
+    #[serde(rename = "azure.virtualNetwork", rename_all = "camelCase")]
+    #[schemars(transform = builder(&["subscription", "resourceGroup", "region"]))]
+    Azure {
+        subscription: String,
+        resource_group: String,
+        region: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        existing: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        credential: Option<VariableName>,
+    },
+    #[serde(rename = "digitalocean.vpc", rename_all = "camelCase")]
+    #[schemars(transform = builder(&["region"]))]
+    Digitalocean {
+        region: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        existing: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        credential: Option<VariableName>,
+    },
+    #[serde(rename = "google.vpc", rename_all = "camelCase")]
+    #[schemars(transform = builder(&["project"]))]
+    Google {
+        project: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        existing: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         credential: Option<VariableName>,
     },
 }
 
-impl Network {
-    #[must_use]
-    pub const fn credential(&self) -> &'static [&'static [&'static str]] {
-        match self {
-            Self::Tailscale { .. } => tailscale::CREDENTIAL,
-            Self::Netbird { .. } => &[&["NETBIRD_TOKEN"]],
-        }
-    }
-
+impl Provider {
     #[must_use]
     pub const fn credential_scope(&self) -> Option<&VariableName> {
         match self {
-            Self::Tailscale { credential, .. } | Self::Netbird { credential, .. } => credential.as_ref(),
+            Self::Aws { credential, .. } | Self::Azure { credential, .. } | Self::Digitalocean { credential, .. } | Self::Google { credential, .. } => credential.as_ref(),
         }
     }
-}
 
-impl fmt::Display for Network {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tailscale { tailnet, .. } => write!(f, "Tailscale {tailnet}"),
-            Self::Netbird { endpoint, .. } => write!(f, "NetBird {}", endpoint.origin().ascii_serialization()),
-        }
+    #[must_use]
+    pub fn hosts(&self, capacity: &Capacity) -> bool {
+        capacity.provider_scope().is_some_and(|ProviderScope { credential, location }| {
+            self.credential_scope() == credential
+                && match (self, location) {
+                    (Self::Aws { region, .. }, ProviderLocation::Aws { region: machine, .. }) => region == machine,
+                    (Self::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: owner, region: machine, .. }) =>
+                        subscription.eq_ignore_ascii_case(owner) && region.eq_ignore_ascii_case(machine),
+                    (Self::Digitalocean { region, .. }, ProviderLocation::Digitalocean { region: machine }) => machine == Some(region.as_str()),
+                    (Self::Google { project, .. }, ProviderLocation::Google { project: owner, .. }) => project == owner,
+                    _ => false,
+                }
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = Role::Builder { name: "subnet", module: "zirbana", positional: vec!["cidr"] })]
+#[schemars(transform = Annotation::Builder { name: "subnet", module: "zirbana", positional: vec!["cidr"] })]
 pub struct Subnet {
     pub cidr: IpNet,
     #[serde(default)]
@@ -117,7 +159,7 @@ impl Subnet {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = Role::Builder { name: "staticRoute", module: "zirbana", positional: vec!["to", "via"] })]
+#[schemars(transform = Annotation::Builder { name: "staticRoute", module: "zirbana", positional: vec!["to", "via"] })]
 pub struct StaticRoute {
     pub to: IpNet,
     #[schemars(description = "The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet.")]
@@ -126,7 +168,7 @@ pub struct StaticRoute {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = Role::Builder { name: "nat", module: "zirbana", positional: vec![] })]
+#[schemars(transform = Annotation::Builder { name: "nat", module: "zirbana", positional: vec![] })]
 pub struct Nat {
     #[schemars(description = "Native identity of an existing NAT gateway to adopt.")]
     pub existing: Option<String>,
@@ -138,18 +180,55 @@ pub struct Nat {
     pub uplink: Option<Ipv4Net>,
 }
 
+// --- [MESH_NETWORKS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "Private access over an existing overlay. Independent of cloud and container networking.")]
+#[schemars(rename = "Network")]
+pub enum Mesh {
+    #[serde(rename = "tailscale.tailnet")]
+    #[schemars(transform = builder(&["tailnet"]))]
+    Tailscale { tailnet: String, credential: Option<VariableName> },
+    #[serde(rename = "netbird.network")]
+    #[schemars(transform = builder(&["endpoint"]))]
+    Netbird {
+        #[schemars(with = "String", description = "Management API root, including its API path. Hosted and self-managed endpoints use the same contract.")]
+        endpoint: Url,
+        credential: Option<VariableName>,
+    },
+}
+
+impl Mesh {
+    #[must_use]
+    pub const fn credential_scope(&self) -> Option<&VariableName> {
+        match self {
+            Self::Tailscale { credential, .. } | Self::Netbird { credential, .. } => credential.as_ref(),
+        }
+    }
+}
+
+impl fmt::Display for Mesh {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tailscale { tailnet, .. } => write!(f, "Tailscale {tailnet}"),
+            Self::Netbird { endpoint, .. } => write!(f, "NetBird {}", endpoint.origin().ascii_serialization()),
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
+pub(crate) fn check(environment: &Environment) -> Vec<Refusal> {
     let within = Subject::from(&environment.id);
-    let machines = Occurrences::new(environment.machines.iter().map(|machine| (&machine.id, machine)));
+    let machines = Index::new(environment.machines.iter().map(|machine| (&machine.id, machine)));
     let names = environment.networks.iter().map(|network| Subject::Network(network.name.clone()));
     let repeated = duplicates(names, within.clone());
-    let topology = Occurrences::new(environment.networks.iter().map(|network| (&network.name, network)));
+    let topology = Index::new(environment.networks.iter().map(|network| (&network.name, network)));
     let links = environment.networks.iter().flat_map(|network| network.peers.iter().map(move |peer| (network, peer)));
     let peer_faults = environment.networks.iter().flat_map(|network| {
         let subject = Subject::Network(network.name.clone());
-        let refused = |by| unhonored(subject.clone(), Field::On, by, &within);
+        let refused = |by| Refusal::unhonored(subject.clone(), Field::On, by, &within);
         network
             .peers
             .iter()
@@ -163,10 +242,10 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
                     (false, Lookup::Found(remote)) => remote,
                 };
                 let compatible = match (&network.provider, &remote.provider) {
-                    (Some(NetworkProvider::Aws { .. }), Some(NetworkProvider::Aws { .. }))
-                    | (Some(NetworkProvider::Azure { .. }), Some(NetworkProvider::Azure { .. }))
-                    | (Some(NetworkProvider::Google { .. }), Some(NetworkProvider::Google { .. })) => true,
-                    (Some(left @ NetworkProvider::Digitalocean { .. }), Some(right @ NetworkProvider::Digitalocean { .. })) => left.credential_scope() == right.credential_scope(),
+                    (Some(Provider::Aws { .. }), Some(Provider::Aws { .. }))
+                    | (Some(Provider::Azure { .. }), Some(Provider::Azure { .. }))
+                    | (Some(Provider::Google { .. }), Some(Provider::Google { .. })) => true,
+                    (Some(left @ Provider::Digitalocean { .. }), Some(right @ Provider::Digitalocean { .. })) => left.credential_scope() == right.credential_scope(),
                     _ => false,
                 };
                 let overlap =
@@ -184,7 +263,7 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
     });
     let networks = environment.networks.iter().flat_map(|network| {
         let subject = Subject::Network(network.name.clone());
-        let refuse = |range, by| unhonored(subject.clone(), Field::Prefix(range), by, &within);
+        let refuse = |range, by| Refusal::unhonored(subject.clone(), Field::Prefix(range), by, &within);
         let prefix = |range: IpNet| (range != range.trunc()).then(|| refuse(range, By::HostBits(range.trunc())));
         let blocks = network.blocks.iter().map(IpNet::trunc).collect::<BTreeSet<_>>();
         let subnets = network.subnets.iter().map(|subnet| subnet.cidr.trunc()).collect::<BTreeSet<_>>();
@@ -200,7 +279,7 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
             let unknown = members.iter().filter_map(|&id| match machines.get(id) {
                 Lookup::Missing => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::from(id), within: Box::new(within.clone()) }),
                 Lookup::Found(machine) if network.provider.as_ref().is_some_and(|provider| !provider.hosts(&machine.capacity)) =>
-                    Some(unhonored(Subject::from(id), Field::Prefix(cidr), By::NetworkMember, &within)),
+                    Some(Refusal::unhonored(Subject::from(id), Field::Prefix(cidr), By::NetworkMember, &within)),
                 _ => None,
             });
             let covered = blocks.contains(&canonical) || parents(cidr).any(|block| blocks.contains(&block));
@@ -208,11 +287,11 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
             let collisions = duplicates(subnet.machines.iter().map(Subject::from).chain(subnet.routes.iter().map(|route| Subject::Prefix(route.to.trunc()))), Subject::Prefix(canonical));
             let routes = subnet.routes.iter().flat_map(|StaticRoute { to, via }| {
                 let gateway = match (&network.provider, gateways.get(via)) {
-                    (Some(NetworkProvider::Aws { .. } | NetworkProvider::Azure { .. } | NetworkProvider::Google { .. }), Some(membership)) =>
-                        (membership.len() != 1 || membership.contains(&canonical)).then(|| unhonored(Subject::Prefix(to.trunc()), Field::Gateway, By::GatewaySubnet, &within)),
-                    (Some(NetworkProvider::Aws { .. } | NetworkProvider::Azure { .. } | NetworkProvider::Google { .. }), None) =>
+                    (Some(Provider::Aws { .. } | Provider::Azure { .. } | Provider::Google { .. }), Some(membership)) =>
+                        (membership.len() != 1 || membership.contains(&canonical)).then(|| Refusal::unhonored(Subject::Prefix(to.trunc()), Field::Gateway, By::GatewaySubnet, &within)),
+                    (Some(Provider::Aws { .. } | Provider::Azure { .. } | Provider::Google { .. }), None) =>
                         Some(Refusal::Unresolved { subject: Subject::Prefix(to.trunc()), names: Subject::from(via), within: Box::new(subject.clone()) }),
-                    (Some(NetworkProvider::Digitalocean { .. }) | None, _) =>
+                    (Some(Provider::Digitalocean { .. }) | None, _) =>
                         (!members.contains(via)).then(|| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(via), within: Box::new(Subject::Prefix(canonical)) }),
                 };
                 [prefix(*to), (to.addr().is_ipv4() != cidr.addr().is_ipv4()).then(|| refuse(*to, By::AddressFamily(cidr))), cidr.contains(to).then(|| refuse(*to, By::Connected(cidr))), gateway]
@@ -221,11 +300,11 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
             });
             let nat = subnet.nat.as_ref().into_iter().flat_map(|nat| {
                 let target = Subject::Prefix(canonical);
-                let refuse_nat = |field, by| unhonored(target.clone(), field, by, &within);
+                let refuse_nat = |field, by| Refusal::unhonored(target.clone(), field, by, &within);
                 let possible = match &network.provider {
-                    Some(NetworkProvider::Aws { .. }) => nat.size.is_none() && (nat.existing.is_some() || nat.uplink.is_some()),
-                    Some(NetworkProvider::Digitalocean { .. }) => nat.existing.is_some() || nat.size.is_some(),
-                    Some(NetworkProvider::Azure { .. } | NetworkProvider::Google { .. }) => nat.size.is_none() && nat.uplink.is_none(),
+                    Some(Provider::Aws { .. }) => nat.size.is_none() && (nat.existing.is_some() || nat.uplink.is_some()),
+                    Some(Provider::Digitalocean { .. }) => nat.existing.is_some() || nat.size.is_some(),
+                    Some(Provider::Azure { .. } | Provider::Google { .. }) => nat.size.is_none() && nat.uplink.is_none(),
                     None => false,
                 };
                 let (uplink_host_bits, uplink_subnet) = nat.uplink.map_or((None, None), |uplink| {

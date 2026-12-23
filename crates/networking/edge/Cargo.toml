@@ -1,0 +1,31 @@
+[package]
+name = "zirbana-edge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tunnels and cache rules in front of an origin"
+keywords = ["cdn", "cache", "tunnel", "cloudflare"]
+categories = ["network-programming", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+cloudflare = ["dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:url", "dep:zirbana-accounts", "zirbana-accounts/cloudflare"]
+
+[dependencies]
+reqwest = { workspace = true, features = ["json", "query"], optional = true }
+secrecy = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["serde"] }
+
+zirbana-accounts = { workspace = true, optional = true }
+
+[lints]
+workspace = true

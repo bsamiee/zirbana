@@ -1,5 +1,6 @@
 #![feature(default_field_values, ip, type_changing_struct_update)]
 
+pub mod catalog;
 pub mod connection;
 pub mod errors;
 mod keep;
@@ -7,17 +8,17 @@ pub mod network;
 pub mod placement;
 pub mod resources;
 pub mod scheduling;
-pub mod secrets;
 pub mod services;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use zirbana::catalog::{InstancePort, Property};
-use zirbana::category::Category;
 use zirbana::errors::Refusal;
-use zirbana::identity::{Owner, ProcessReference};
 use zirbana::names::Name;
+use zirbana::reference::{Owner, ProcessReference};
+use zirbana::resource::connection::Property;
+use zirbana::service::ServiceKind;
 
+use crate::catalog::InstancePort;
 use crate::errors::PlacementConflict;
 use crate::scheduling::{DependencyError, SolveError};
 use crate::services::PostgresInstallationError;
@@ -35,13 +36,13 @@ pub enum PlanError {
     #[error("instance `{instance}` has no credential for `{spelling}`")]
     Unlogged { instance: Name, spelling: String },
     #[error("instance `{instance}` gives no connection value for `{category}`")]
-    Unvalued { instance: Name, category: Category },
+    Unvalued { instance: Name, category: ServiceKind },
     #[error("queue `{queue}` has no home database in this plan")]
     Unhomed { queue: Owner },
     #[error("instance `{instance}` requires a proxy on this network")]
     Proxy { instance: Name },
     #[error("instance `{instance}` ({category}) supplies no {property} value")]
-    Property { instance: Name, category: Category, property: Property },
+    Property { instance: Name, category: ServiceKind, property: Property },
     #[error("no reachable endpoint for {0}")]
     ProcessEndpoint(ProcessReference),
     #[error("{0} requires an entry command")]

@@ -4,16 +4,18 @@ use std::collections::BTreeMap;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::application::connection::Encoding;
-use zirbana::application::{Once, Process, Steady};
-use zirbana::catalog::ClientType;
-use zirbana::definition::Project;
+use zirbana::app::process::{Lifecycle, Once, Process, Stop};
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::identity::{Id, Kind, Owner, ProcessReference};
-use zirbana::measure::Duration;
 use zirbana::names::{Key, Name};
-use zirbana::process::Stop;
-use zirbana::service::{Named, Objects, Queue, Receive, Request, Stream};
+use zirbana::project::Project;
+use zirbana::quantities::Duration;
+use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::resource::Request;
+use zirbana::resource::bucket::Bucket;
+use zirbana::resource::connection::Encoding;
+use zirbana::resource::identity::ClientType;
+use zirbana::resource::queue::{Named, Queue, Receive};
+use zirbana::resource::stream::Stream;
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
 
@@ -32,7 +34,7 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
     || Ok(Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: seven_days() }, database: None }))
 )]
 #[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days(), from: None })))]
-#[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Objects { name: None, public: false, expire: None, lock: false })))]
+#[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Bucket { name: None, public: false, expire: None, lock: false })))]
 fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));
     let document = decode(&text)?;
@@ -56,9 +58,9 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
     let document = project.document();
     let mut written = Vec::new();
     document.write_json(&mut written)?;
-    let json: Value = zirbana::wire::read(&written)?;
+    let json: Value = zirbana::decoding::read(&written)?;
     let processes = app.processes().collect::<Vec<_>>();
-    let work = Process { once: Once::Continuous, keep: Steady { ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }, .. };
+    let work = Process { once: Once::Continuous, keep: Lifecycle { ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }, .. };
     let expected = [
         ("initial", Once::Seed { database: Key::try_new("ledger")? }, None, Some(json!({"seed":{"database":"ledger"}}))),
         ("publish", Once::Release, None, Some(json!(true))),

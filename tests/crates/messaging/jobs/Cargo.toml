@@ -1,0 +1,41 @@
+[package]
+name = "zirbana-jobs-tests"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+description = "Delivery contract shared by the memory and PostgreSQL stores"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "jobs"
+path = "main.rs"
+
+[features]
+postgres = ["zirbana-jobs/postgres"]
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+zirbana-jobs.workspace = true
+
+[dev-dependencies]
+croner.workspace = true
+insta.workspace = true
+jiff = { workspace = true, features = ["serde", "std"] }
+proptest.workspace = true
+rstest.workspace = true
+schemars = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
+zirbana-jobs = { workspace = true, features = ["bindings"] }
+
+[lints]
+workspace = true

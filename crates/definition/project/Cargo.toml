@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Typed backend declarations, service catalogs and definition decoding"
+description = "Definition of a backend as typed values, with its checks and JSON Schema"
 keywords = ["configuration", "schema", "infrastructure"]
 categories = ["config", "data-structures"]
 
@@ -17,7 +17,6 @@ bench   = false # No benchmark exists, so no harness builds
 [dependencies]
 croner.workspace = true
 email_address.workspace = true
-toml.workspace = true
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "display", "from_str"] }
 gix-validate.workspace = true
@@ -26,14 +25,13 @@ hex.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
 ipnet = { workspace = true, features = ["serde", "schemars1"] }
-itertools = { workspace = true, features = ["use_alloc"] }
+itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true
 oci-spec.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
-schemars = { workspace = true, features = ["derive", "url2"] }
-secrecy = { workspace = true, features = ["serde"] }
+schemars = { workspace = true, features = ["derive", "std", "url2"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

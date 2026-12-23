@@ -17,9 +17,8 @@ use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 use semver::{Version, VersionReq};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 use validated::Validated;
-use zirbana::definition::Document;
-use zirbana_bindings::Artifact;
-use zirbana_bindings::declaration::{Bindings, Language, RenderOptions};
+use zirbana::project::Document;
+use zirbana_bindings::{Artifact, Bindings, Language};
 
 use crate::artifacts::{self, Edit};
 use crate::errors::Failure;
@@ -74,7 +73,7 @@ fn package_folder(root: &Path, language: Language) -> PathBuf {
 fn declarations(root: &Path, version: &str) -> Result<Vec<Edit>, Failure> {
     let languages = [Language::TypeScript, Language::Python];
     let schema = Document::schema();
-    let rendered = Bindings::compile(&schema).and_then(|bindings| bindings.render_all(languages, &RenderOptions { version: Some(version) })).map_err(Failure::Codegen)?;
+    let rendered = Bindings::compile(&schema).and_then(|bindings| bindings.render_all(languages, version)).map_err(Failure::Bindings)?;
     let written =
         rendered.into_iter().flat_map(|(language, files)| files.into_iter().map(move |Artifact { path, source }| (package_folder(root, language).join(path), source))).collect::<BTreeMap<_, _>>();
     let generated = languages.map(|language| BString::from(format!(":(literal,attr:linguist-generated){}", package_folder(root, language).display())));

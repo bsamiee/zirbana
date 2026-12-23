@@ -5,25 +5,21 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
-use zirbana::application::ROOT_KEY;
-use zirbana::category::{Served, Slot};
-use zirbana::definition::Document;
 use zirbana::environment::Environment;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::provider::{Form, doppler};
-use zirbana::secret::Secret;
+use zirbana::project::Document;
+use zirbana::service::{Form, Served, Slot};
 use zirbana_placement::services::form;
-use zirbana_state::bucket::legacy::ImportStatus;
 use zirbana_state::environment::{Allocation, ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{Journal, OperationOutcome};
 use zirbana_state::record::Ownership;
 use zirbana_state::unit::{Holder, Revision, Scope};
-use zirbana_vendors::VendorsError;
-use zirbana_vendors::doppler::{Config, Secrets};
 
 use crate::DeploymentError;
+use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
+use crate::accounts::{AccountError, Secrets};
 use crate::host::{Host, Run, store};
 use crate::remote::environment_store;
 
@@ -46,7 +42,6 @@ pub struct Inspection {
 pub enum State {
     Recorded(Box<Recorded>),
     Absent { holder: Option<Holder> },
-    OtherLayout { bucket: String, object: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -96,7 +91,6 @@ impl fmt::Display for Inspection {
         let (recorded, holder) = match &self.state {
             State::Absent { holder } => (None, holder),
             State::Recorded(recorded) => (Some(recorded.as_ref()), &recorded.holder),
-            State::OtherLayout { bucket, object } => return writeln!(out, "Another state layout holds `{object}` in `{bucket}`"),
         };
         holder.iter().try_for_each(|held| writeln!(out, "Held by {} on {} since {} for `{}`", held.user, held.host, held.started, held.command))?;
         let Some(recorded) = recorded else { return writeln!(out, "No recorded state") };
@@ -123,6 +117,36 @@ impl fmt::Display for Inspection {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct History {
+    pub environment: Name,
+    pub revisions: Vec<Revision>,
+}
+
+impl fmt::Display for History {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "Revision history for {}", self.environment)?;
+        self.revisions.iter().try_for_each(|revision| writeln!(out, "  {revision}"))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Unlocked {
+    pub unit: Scope,
+    pub removed: Option<Holder>,
+}
+
+impl fmt::Display for Unlocked {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unit = &self.unit;
+        match &self.removed {
+            Some(Holder { user, host, engine, command, started }) =>
+                writeln!(out, "lock {unit}: removed\n  user: {user}\n  host: {host}\n  engine: {engine}\n  command: {command}\n  started: {started}"),
+            None => writeln!(out, "lock {unit}: absent"),
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
@@ -131,7 +155,6 @@ pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environmen
         let state = match storage.inspect(environment).await {
             Ok(zirbana_state::environment::Inspection { state: Some(state), revisions, holder }) => State::Recorded(Box::new(Recorded::from_state(state, revisions, holder)?)),
             Ok(zirbana_state::environment::Inspection { state: None, holder, .. }) => State::Absent { holder },
-            Err(StateFailure::Occupied { bucket, object }) => State::OtherLayout { bucket, object },
             Err(error) => return Err(error.into()),
         };
         Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), state })
@@ -139,13 +162,13 @@ pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environmen
     .await
 }
 
-pub async fn import(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<ImportStatus, DeploymentError> {
-    let owner = host.claimant(format_args!("state import {environment}"))?;
-    run.bounded(async || match stored(document, host, environment).await? {
-        ClaimStore::Bucket { store, root } => Ok(store.import_legacy(&Scope::Environment(environment.clone()), &root, &owner).await?),
-        ClaimStore::File { .. } => Err(DeploymentError::FileState { backend: document.backend.clone() }),
-    })
-    .await
+pub async fn history(run: &mut Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
+    let inspection = inspect(run, document, host, environment).await?;
+    let revisions = match inspection.state {
+        State::Recorded(recorded) => recorded.revisions.into_iter().sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect(),
+        State::Absent { .. } => Vec::new(),
+    };
+    Ok(History { environment: inspection.environment, revisions })
 }
 
 async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
@@ -153,7 +176,7 @@ async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<
 }
 
 async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
-    let empty = || Secrets { names: BTreeMap::new(), docker_auth_config: None };
+    let empty = || Secrets { docker_auth_config: None, names: BTreeMap::new() };
     match document.state.as_ref() {
         None => Ok(empty()),
         Some(_) => {
@@ -165,25 +188,26 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
             let config = named.map_or(environment, Environment::secret_configuration);
             let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());
             match (managed, named.is_some(), host.doppler_token.as_ref(), root) {
-                (true, _, Some(token), _) | (false, false, Some(token), None) => Config { project: document.backend.clone(), name: config.clone() }.download(token).await.map_err(Into::into),
+                (true, _, Some(token), _) | (false, false, Some(token), None) => Secrets::read(token, &document.backend, config).await.map_err(Into::into),
                 (true, _, None, _) =>
-                    Err(VendorsError::MissingCredential { target: format!("Doppler project {}, config {config}", document.backend), credential: Secret::Named(literal!(VariableName, doppler::TOKEN)) }
+                    Err(AccountError::MissingCredential { target: format!("Doppler project {}, config {config}", document.backend), credential: Secret::Named(literal!(VariableName, DOPPLER_TOKEN)) }
                         .into()),
-                (false, _, _, Some(root)) => Ok(Secrets { names: BTreeMap::from([(ROOT_KEY.to_owned(), root.into())]), docker_auth_config: None }),
+                (false, _, _, Some(root)) => Ok(Secrets { docker_auth_config: None, names: BTreeMap::from([(ROOT_KEY.to_owned(), root.into())]) }),
                 (false, _, _, None) => Ok(empty()),
             }
         }
     }
 }
 
-pub async fn unlock(run: &mut Run, document: &Document, host: &Host, unit: &Scope) -> Result<Option<Holder>, DeploymentError> {
+pub async fn unlock(run: &mut Run, document: &Document, host: &Host, unit: Scope) -> Result<Unlocked, DeploymentError> {
     let state = document.state.as_ref().ok_or_else(|| DeploymentError::FileState { backend: document.backend.clone() })?;
     run.bounded(async || {
-        let names = match unit {
+        let names = match &unit {
             Scope::Environment(environment) => state_inputs(document, host, environment).await?.names,
             Scope::Account | Scope::App(_) | Scope::Machine(_) => BTreeMap::new(),
         };
-        Ok(store(&document.backend, state, &names).await?.unlock(unit.clone()).await?)
+        let removed = store(&document.backend, state, &names).await?.unlock(unit.clone()).await?;
+        Ok(Unlocked { unit, removed })
     })
     .await
 }

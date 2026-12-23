@@ -1,12 +1,12 @@
 use itertools::Itertools;
 use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana::catalog::Member;
-use zirbana::category::Category;
 use zirbana::errors::{By, Field, Refusal, Subject};
 use zirbana::host::Os;
-use zirbana::identity::{Kind, Owner};
-use zirbana::provider::{Form, aws};
+use zirbana::provider::aws;
+use zirbana::reference::{Kind, Owner};
+use zirbana::service::{Form, ServiceKind};
+use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::services::Hosting;
 
@@ -55,7 +55,7 @@ fn only_a_machine_database_claims_its_pooler_name(#[case] form: &str, #[case] re
             placement.resources.instances.iter().map(|instance| (instance.name().as_ref(), instance.category, &instance.placed.form)).sorted_unstable_by_key(|(name, ..)| *name).collect::<Vec<_>>();
         let database = Hosting::Vendor(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None }));
         let cache = Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? };
-        assert_eq!(got, [("ledger", Category::RelationalDatabase, &database), ("ledger-pgbouncer", Category::Cache, &cache)]);
+        assert_eq!(got, [("ledger", ServiceKind::RelationalDatabase, &database), ("ledger-pgbouncer", ServiceKind::Cache, &cache)]);
     }
     Ok(())
 }

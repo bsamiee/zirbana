@@ -9,26 +9,25 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
-use zirbana::dns::Zone;
 use zirbana::environment::Environment;
-use zirbana::identity::{Id, Kind};
 use zirbana::names::{Domain, Name};
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::Project;
+use zirbana::provider::DnsZone;
+use zirbana::reference::{Id, Kind};
+use zirbana_dns::{ChangeId, DnsError, RData, RecordPlan, RecordSet, RecordType, Ttl, Zone, ZoneIdentity, propagation, withdrawal};
+use zirbana_docker::{Docker, Project};
+use zirbana_edge::cache_rules::cloudflare::CacheRules;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::dns::{Authority, BoundZone, ChangeId, Observation, Plan, RData, RecordSet, RecordType, Ttl, observe, propagation, resume, withdrawal};
-use zirbana_vendors::{VendorsError, edge};
 
 use crate::DeploymentError;
+use crate::accounts::Accounts;
 
 // --- [EVIDENCE] -------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
-    authority: Observation,
+    authority: Zone,
     previous: Vec<RecordSet>,
     desired: Vec<RecordSet>,
 }
@@ -45,7 +44,7 @@ pub struct DnsRetirement {
     pub published: OperationId,
     pub operation: OperationId,
     pub owner: Id<{ Kind::Machine }>,
-    pub authority: Observation,
+    pub authority: Zone,
     pub records: Vec<RecordSet>,
 }
 
@@ -58,7 +57,7 @@ pub(super) enum Destination<'addresses> {
 
 pub(super) async fn published(
     (project, owner): (&Project, &Id<{ Kind::Machine }>),
-    (host, zone): (&Domain, &Zone),
+    (host, zone): (&Domain, &DnsZone),
     target: Destination<'_>,
     claim: &mut Claim<'_>,
     revision: Revision,
@@ -70,9 +69,9 @@ pub(super) async fn published(
     if let Some(OperationOutcome::Rejected { reason }) = current.and_then(Operation::outcome) {
         return Err(super::refused(owner.name(), format!("the DNS publication for {host} was rejected: {reason}")));
     }
-    let bound = BoundZone::connect(zone, accounts).await?;
-    let observed = bound.observation();
-    let external = matches!(zone, Zone::External { .. });
+    let bound = accounts.zone_client(zone).await?;
+    let observed = bound.zone();
+    let external = matches!(zone, DnsZone::External { .. });
     let held = claim
         .state()
         .journal()
@@ -83,7 +82,7 @@ pub(super) async fn published(
         None => Vec::new(),
         Some(receipts) => {
             let (prior, desired) = recorded(receipts, owner.name(), host)?;
-            prior.authority.same_authority(observed).then_some(desired).ok_or_else(|| super::refused(owner.name(), format!("the DNS authority for {host} differs from the recorded owner")))?
+            prior.authority.is_same(observed).then_some(desired).ok_or_else(|| super::refused(owner.name(), format!("the DNS authority for {host} differs from the recorded owner")))?
         }
     };
     let desired = match target {
@@ -95,19 +94,19 @@ pub(super) async fn published(
     let saved = current.and_then(|operation| operation.receipts().first()).map(decode).transpose()?.flatten();
     let project_id = project.to_string();
     let proposal = match saved {
-        Some(Evidence::Intent(intent)) if intent.authority.same_authority(observed) && intent.desired == desired =>
-            OptionFuture::from((!external).then(|| bound.diff(&project_id, &intent.previous, &desired, true))).await.transpose()?,
+        Some(Evidence::Intent(intent)) if intent.authority.is_same(observed) && intent.desired == desired =>
+            OptionFuture::from((!external).then(|| bound.plan(&project_id, &intent.previous, &desired, true))).await.transpose()?,
         Some(_) => return Err(super::refused(owner.name(), format!("the pending DNS publication for {host} has a different authority or destination"))),
         None => {
-            let planned = OptionFuture::from((!external).then(|| bound.diff(&project_id, &previous, &desired, false))).await.transpose()?;
+            let planned = OptionFuture::from((!external).then(|| bound.plan(&project_id, &previous, &desired, false))).await.transpose()?;
             let evidence = Evidence::Intent(Intent { authority: observed.clone(), previous, desired: desired.clone() });
             claim.dispatch(&id, Timestamp::now(), Some(owner.clone()), NativeReceipt::Route { state: serde_json::to_value(&evidence)? }).await?;
             planned
         }
     };
     let changes = match proposal {
-        Some(proposal) if !proposal.edits().is_empty() && !settled => changes(bound.apply(&proposal).await, claim, &id).await?,
-        Some(proposal) if !proposal.edits().is_empty() => return Err(super::refused(owner.name(), format!("the settled DNS publication for {host} has drifted"))),
+        Some(proposal) if !proposal.changes().is_empty() && !settled => changes(bound.apply(&proposal).await, claim, &id).await?,
+        Some(proposal) if !proposal.changes().is_empty() => return Err(super::refused(owner.name(), format!("the settled DNS publication for {host} has drifted"))),
         _ => Vec::new(),
     };
     if !published || !changes.is_empty() {
@@ -119,7 +118,7 @@ pub(super) async fn published(
         super::observe_until(deadline, async || {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let evidence = propagation(observed, record, remaining).await?;
-            evidence.ready().then_some(Some(())).ok_or_else(|| super::refused(owner.name(), format!("authoritative DNS has not confirmed {}: {evidence:?}", record.key())))
+            evidence.is_published().then_some(Some(())).ok_or_else(|| super::refused(owner.name(), format!("authoritative DNS has not confirmed {}: {evidence:?}", record.key())))
         })
         .await?;
     }
@@ -152,8 +151,8 @@ pub(crate) fn obsolete<'state>(
                     .cloned()
                     .ok_or_else(|| DeploymentError::Destination { name: domain.to_string(), reason: "the recorded publication does not name its ingress machine".to_owned() })?;
                 let (Intent { authority, .. }, records) = recorded(record.receipts(), owner.name(), domain)?;
-                match authority.authority {
-                    Authority::External => Ok(None),
+                match authority.identity {
+                    ZoneIdentity::External => Ok(None),
                     _ => {
                         let operation = state
                             .journal()
@@ -182,32 +181,33 @@ impl DnsRetirement {
             return Err(super::refused(self.owner.name(), format!("the DNS retirement for {} is already settled ({outcome:?})", self.host()?)));
         }
         match prior.and_then(|held| held.receipts().first()).map(decode).transpose()?.flatten() {
-            Some(Evidence::Intent(intent)) if intent.authority.same_authority(&self.authority) && intent.previous == self.records && intent.desired.is_empty() => Ok(true),
+            Some(Evidence::Intent(intent)) if intent.authority.is_same(&self.authority) && intent.previous == self.records && intent.desired.is_empty() => Ok(true),
             Some(_) => Err(super::refused(self.owner.name(), format!("the recorded DNS retirement differs for {}", self.host()?))),
             None => Ok(false),
         }
     }
 
-    pub(crate) async fn proposal(&self, named: &Environment, docker: &Docker, project: &Project, accounts: &Accounts, state: &Snapshot) -> Result<Plan, DeploymentError> {
+    pub(crate) async fn proposal(&self, named: &Environment, docker: &Docker, project: &Project, accounts: &Accounts, state: &Snapshot) -> Result<RecordPlan, DeploymentError> {
         let host = self.host()?;
         (!super::active_public(docker, project, host).await?).then_some(()).ok_or_else(|| super::refused(self.owner.name(), format!("the proxy still routes {host}")))?;
         let zone = self.zone(named)?;
         let dispatched = self.dispatched(state)?;
-        let bound = BoundZone::connect(zone, accounts).await?;
-        let proposed = bound.diff(&project.to_string(), &self.records, &[], dispatched).await?;
-        proposed.observation().same_authority(&self.authority).then_some(proposed).ok_or_else(|| super::refused(self.owner.name(), format!("the DNS authority differs for {host}")))
+        let bound = accounts.zone_client(zone).await?;
+        let proposed = bound.plan(&project.to_string(), &self.records, &[], dispatched).await?;
+        proposed.zone().is_same(&self.authority).then_some(proposed).ok_or_else(|| super::refused(self.owner.name(), format!("the DNS authority differs for {host}")))
     }
 
-    pub(crate) async fn remove(&self, (named, project): (&Environment, &Project), proposal: Plan, accounts: &Accounts, claim: &mut Claim<'_>, within: Duration) -> Result<(), DeploymentError> {
+    pub(crate) async fn remove(&self, (named, project): (&Environment, &Project), proposal: RecordPlan, accounts: &Accounts, claim: &mut Claim<'_>, within: Duration) -> Result<(), DeploymentError> {
         let host = self.host()?;
         let zone = self.zone(named)?;
         let id = &self.operation;
-        let authority = proposal.observation().clone();
+        let authority = proposal.zone().clone();
         if !self.dispatched(claim.state())? {
             let before = NativeReceipt::Route { state: serde_json::to_value(Evidence::Intent(Intent { authority: self.authority.clone(), previous: self.records.clone(), desired: Vec::new() }))? };
             claim.dispatch(id, Timestamp::now(), Some(self.owner.clone()), before).await?;
         }
-        let changes = changes(proposal.apply(accounts).await, claim, id).await?;
+        let bound = accounts.zone_client(zone).await?;
+        let changes = changes(bound.apply(&proposal).await, claim, id).await?;
         match changes.as_slice() {
             [] => (),
             [_, ..] => {
@@ -220,12 +220,12 @@ impl DnsRetirement {
             super::observe_until(deadline, async || {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let absent = withdrawal(&authority, old, remaining).await?;
-                Ok(absent.withdrawn().then_some(()))
+                Ok(absent.is_withdrawn().then_some(()))
             })
             .await?;
         }
-        let remaining = resume(zone, accounts, &project.to_string(), &self.records, &[]).await?;
-        (remaining.observation().same_authority(&self.authority) && remaining.edits().is_empty())
+        let remaining = bound.plan(&project.to_string(), &self.records, &[], true).await?;
+        (remaining.zone().is_same(&self.authority) && remaining.changes().is_empty())
             .then_some(())
             .ok_or_else(|| super::refused(self.owner.name(), format!("DNS still serves retained records for {host}")))?;
         retire_cache(zone, &authority, host, &project.to_string(), &self.records, accounts).await?;
@@ -233,7 +233,7 @@ impl DnsRetirement {
         Ok(())
     }
 
-    fn zone<'environment>(&self, named: &'environment Environment) -> Result<&'environment Zone, DeploymentError> { authority_zone(named, &self.authority) }
+    fn zone<'environment>(&self, named: &'environment Environment) -> Result<&'environment DnsZone, DeploymentError> { authority_zone(named, &self.authority) }
 }
 
 pub(crate) async fn repair((named, project): (&Environment, &Project), accounts: &Accounts, claim: &mut Claim<'_>, operation: &OperationId, within: Duration) -> Result<bool, DeploymentError> {
@@ -248,22 +248,17 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
         return Ok(true);
     }
     let Some(Evidence::Intent(Intent { authority, previous, desired })) = entry.receipts().first().map(decode).transpose()?.flatten() else { return Ok(false) };
-    if operation.action == OperationAction::Retire && matches!(authority.authority, Authority::External) {
+    if operation.action == OperationAction::Retire && matches!(authority.identity, ZoneIdentity::External) {
         return Ok(false);
     }
     let already_observed = matches!(entry.receipts().last().map(decode).transpose()?.flatten(), Some(Evidence::Published { .. }));
     let zone = authority_zone(named, &authority)?;
-    let current = match authority.authority {
-        Authority::External => observe(zone, accounts).await?,
-        _ => {
-            let plan = resume(zone, accounts, &project.to_string(), &previous, &desired).await?;
-            if !plan.edits().is_empty() {
-                return Ok(false);
-            }
-            plan.observation().clone()
-        }
-    };
-    if !current.same_authority(&authority) {
+    let bound = accounts.zone_client(zone).await?;
+    let current = bound.zone();
+    if !matches!(authority.identity, ZoneIdentity::External) && !bound.plan(&project.to_string(), &previous, &desired, true).await?.changes().is_empty() {
+        return Ok(false);
+    }
+    if !current.is_same(&authority) {
         return Ok(false);
     }
     let deadline = super::observation_deadline(within)?;
@@ -271,7 +266,7 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
         OperationAction::Publish => {
             for record in &desired {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || !propagation(&current, record, remaining).await?.ready() {
+                if remaining.is_zero() || !propagation(current, record, remaining).await?.is_published() {
                     return Ok(false);
                 }
             }
@@ -283,33 +278,31 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
         OperationAction::Retire => {
             for record in &previous {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || !withdrawal(&current, record, remaining).await?.withdrawn() {
+                if remaining.is_zero() || !withdrawal(current, record, remaining).await?.is_withdrawn() {
                     return Ok(false);
                 }
             }
-            retire_cache(zone, &current, host, &project.to_string(), &previous, accounts).await?;
+            retire_cache(zone, current, host, &project.to_string(), &previous, accounts).await?;
             claim.complete(operation, NativeReceipt::Removed, Timestamp::now()).await.map(|()| true).map_err(DeploymentError::from)
         }
         _ => Ok(false),
     }
 }
 
-async fn retire_cache(zone: &Zone, authority: &Observation, host: &Domain, owner: &str, records: &[RecordSet], accounts: &Accounts) -> Result<(), DeploymentError> {
-    match &authority.authority {
-        Authority::Cloudflare { .. }
+async fn retire_cache(zone: &DnsZone, authority: &Zone, host: &Domain, owner: &str, records: &[RecordSet], accounts: &Accounts) -> Result<(), DeploymentError> {
+    match &authority.identity {
+        ZoneIdentity::Cloudflare { zone: remote, .. }
             if records.iter().filter(|set| set.is_proxied()).flat_map(RecordSet::values).any(|value| matches!(value, RData::CNAME(target) if target.0.to_ascii().ends_with(".cfargotunnel.com."))) =>
         {
-            let selected = accounts.scope(zone.credential_scope());
-            let client = edge::Client::connect(authority, &selected)?;
-            let name = zirbana_vendors::dns::Name::from_ascii(host.as_ref()).map_err(io::Error::other)?;
-            client.cache(&name, owner, edge::Cache::Retire).await?;
+            let rules = CacheRules::new(accounts.scope(zone.credential_scope()).cloudflare(zone.id())?, remote.clone());
+            rules.delete(host.as_ref(), owner).await?;
             Ok(())
         }
         _ => Ok(()),
     }
 }
 
-fn authority_zone<'environment>(named: &'environment Environment, authority: &Observation) -> Result<&'environment Zone, DeploymentError> {
+fn authority_zone<'environment>(named: &'environment Environment, authority: &Zone) -> Result<&'environment DnsZone, DeploymentError> {
     named
         .zone
         .iter()
@@ -319,15 +312,15 @@ fn authority_zone<'environment>(named: &'environment Environment, authority: &Ob
         .map_err(|_| super::refused(named.id.name(), format!("retain one declaration for DNS authority {}", authority.domain)))
 }
 
-fn matches_authority(zone: &Zone, authority: &Observation) -> bool {
+fn matches_authority(zone: &DnsZone, authority: &Zone) -> bool {
     zone.id().domain.as_ref().eq_ignore_ascii_case(&authority.domain)
-        && match (zone, &authority.authority) {
-            (Zone::External { .. }, Authority::External) | (Zone::Digitalocean(_), Authority::Digitalocean) => true,
-            (Zone::Cloudflare(zone), Authority::Cloudflare { account, .. }) => zone.account.as_deref().is_none_or(|expected| expected == account.as_str()),
-            (Zone::Aws(zone), Authority::Aws { zone: hosted }) => zone.hosted_zone.strip_prefix("/hostedzone/").unwrap_or(&zone.hosted_zone) == hosted.as_str(),
-            (Zone::Google(zone), Authority::Google { project, zone: managed, native_id }) =>
-                zone.project == *project && (zone.managed_zone == *managed || native_id.is_some_and(|id| zone.managed_zone == id.to_string())),
-            (Zone::Azure(zone), Authority::Azure { resource }) => {
+        && match (zone, &authority.identity) {
+            (DnsZone::External { .. }, ZoneIdentity::External) | (DnsZone::Digitalocean(_), ZoneIdentity::Digitalocean) => true,
+            (DnsZone::Cloudflare(zone), ZoneIdentity::Cloudflare { account, .. }) => zone.account.as_deref().is_none_or(|expected| expected == account.as_str()),
+            (DnsZone::Aws(zone), ZoneIdentity::Route53 { zone: hosted }) => zone.hosted_zone.strip_prefix("/hostedzone/").unwrap_or(&zone.hosted_zone) == hosted.as_str(),
+            (DnsZone::Google(zone), ZoneIdentity::CloudDns { project, zone: managed, id }) =>
+                zone.project == *project && (zone.managed_zone == *managed || id.is_some_and(|id| zone.managed_zone == id.to_string())),
+            (DnsZone::Azure(zone), ZoneIdentity::AzureDns { resource }) => {
                 let expected = format!("/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/dnsZones/{}", zone.subscription, zone.resource_group, zone.id.domain);
                 resource.eq_ignore_ascii_case(&expected)
             }
@@ -345,10 +338,10 @@ fn recorded(receipts: &[NativeReceipt], owner: &Name, domain: &Domain) -> Result
     }
 }
 
-async fn changes(result: Result<zirbana_vendors::dns::Receipt, VendorsError>, claim: &mut Claim<'_>, id: &OperationId) -> Result<Vec<ChangeId>, DeploymentError> {
+async fn changes(result: Result<Vec<ChangeId>, DnsError>, claim: &mut Claim<'_>, id: &OperationId) -> Result<Vec<ChangeId>, DeploymentError> {
     match result {
-        Ok(receipt) => Ok(receipt.changes),
-        Err(VendorsError::Partial { completed, source }) => {
+        Ok(changes) => Ok(changes),
+        Err(DnsError::Partial { completed, source }) => {
             claim.receive(id, NativeReceipt::Route { state: serde_json::to_value(Evidence::Partial(completed))? }).await?;
             Err((*source).into())
         }
@@ -363,8 +356,8 @@ fn decode(receipt: &NativeReceipt) -> Result<Option<Evidence>, serde_path_to_err
     }
 }
 
-fn addresses(host: &Domain, zone: &Zone, origins: &[IpAddr], ttl: Option<NonZero<u32>>, previous: &[RecordSet], owner: &Name) -> Result<Vec<RecordSet>, DeploymentError> {
-    let name = zirbana_vendors::dns::Name::from_ascii(host.as_ref()).map_err(io::Error::other)?;
+fn addresses(host: &Domain, zone: &DnsZone, origins: &[IpAddr], ttl: Option<NonZero<u32>>, previous: &[RecordSet], owner: &Name) -> Result<Vec<RecordSet>, DeploymentError> {
+    let name = zirbana_dns::Name::from_ascii(host.as_ref()).map_err(io::Error::other)?;
     let groups: BTreeMap<RecordType, Vec<RData>> = origins.iter().copied().map(RData::from).into_group_map_by(RData::record_type).into_iter().collect();
     groups
         .into_iter()
@@ -372,7 +365,7 @@ fn addresses(host: &Domain, zone: &Zone, origins: &[IpAddr], ttl: Option<NonZero
             let ttl = ttl
                 .map(|value| Ttl::Seconds(value.get()))
                 .or_else(|| previous.iter().find(|set| set.key().kind == kind).map(RecordSet::ttl))
-                .or_else(|| matches!(zone, Zone::Cloudflare(_) | Zone::External { .. }).then_some(Ttl::Automatic))
+                .or_else(|| matches!(zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }).then_some(Ttl::Automatic))
                 .ok_or_else(|| super::refused(owner, format!("new {kind} records for {host} require a DNS TTL")))?;
             RecordSet::new(name.clone(), ttl, values).map_err(DeploymentError::from)
         })

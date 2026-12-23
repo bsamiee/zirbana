@@ -1,0 +1,57 @@
+[package]
+name = "zirbana-postgres"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declared administration of PostgreSQL: roles, databases, extensions, settings, schemas, PgBouncer, backup and statistics"
+keywords = ["postgres", "pgbouncer", "schema", "backup", "administration"]
+categories = ["database", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "postgres"
+path = "../../../tests/crates/databases/postgres/main.rs"
+
+[features]
+opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+
+[dependencies]
+backon.workspace = true
+derive_more = { workspace = true, features = ["display"] }
+fs-err.workspace = true
+futures = { workspace = true, features = ["alloc"] }
+hex.workspace = true
+hmac-sha256.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+jiff-sqlx.workspace = true
+nonempty-collections.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+petgraph = { workspace = true, features = ["graphmap", "std"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+sqlx = { workspace = true, features = ["json", "tls-rustls-aws-lc-rs"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+validated.workspace = true
+walkdir.workspace = true
+zirbana-telemetry = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

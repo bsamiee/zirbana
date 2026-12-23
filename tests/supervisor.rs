@@ -14,15 +14,15 @@ use std::path::{Path, PathBuf};
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana::definition::{Document, DocumentError};
+use zirbana::app::process::{Probe, Ready, Restart, Start, Supervision};
+use zirbana::daemon::{CommandLine, Daemon, Program, Scope, Supervisor};
 use zirbana::errors::{By, Field, Refusal, Rule, Subject};
+use zirbana::host::Os;
 use zirbana::host::paths::EngineHome;
-use zirbana::host::{Os, Scope, Supervisor};
-use zirbana::identity::Kind;
-use zirbana::local::{CommandLine, Daemon, Program};
-use zirbana::measure::Duration;
 use zirbana::names::Name;
-use zirbana::process::{Keep, Probe, Ready, Restart, Start};
+use zirbana::project::{Document, DocumentError};
+use zirbana::quantities::Duration;
+use zirbana::reference::Kind;
 use zirbana_placement::resources::resolved;
 use zirbana_service_manager::SupervisorError;
 use zirbana_service_manager::housekeeping::timer;
@@ -66,9 +66,9 @@ fn local(daemons: &str) -> Result<Document, DocumentError> { decode(&format!(r#"
 
 fn sync(fields: &str) -> Result<Document, DocumentError> { local(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}"#)) }
 
-fn daemons(document: &Document, os: Os) -> Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>, Failure> { Ok(resolved(document, os).map_err(Failure::Resolved)?.daemons) }
+fn daemons(document: &Document, os: Os) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, Failure> { Ok(resolved(document, os).map_err(Failure::Resolved)?.daemons) }
 
-fn sole(document: &Document, os: Os) -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, Failure> {
+fn sole(document: &Document, os: Os) -> Result<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, Failure> {
     let [daemon] = <[_; 1]>::try_from(daemons(document, os)?).map_err(|daemons| Failure::Daemons(daemons.len()))?;
     Ok(daemon)
 }
@@ -82,7 +82,7 @@ fn home(os: Os) -> &'static Path {
     })
 }
 
-fn rendered(os: Os, daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>) -> Result<BTreeMap<PathBuf, File>, Failure> { Ok(files(os, &prefix()?, daemon, home(os))?) }
+fn rendered(os: Os, daemon: &Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>) -> Result<BTreeMap<PathBuf, File>, Failure> { Ok(files(os, &prefix()?, daemon, home(os))?) }
 
 fn bytes(files: &BTreeMap<PathBuf, File>) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, file)| (path.clone(), file.bytes.clone())).collect() }
 
@@ -90,7 +90,7 @@ fn held(paths: &[&str]) -> BTreeMap<PathBuf, Vec<u8>> { paths.iter().map(|path| 
 
 fn shown(status: Status) -> Shown { Shown { status, ..Shown::default() } }
 
-fn staged(os: Os, wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>], files: BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Plan, Failure> {
+fn staged(os: Os, wanted: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>], files: BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Plan, Failure> {
     let listed = loaded.iter().map(|&(name, scope, status)| (JobKey::new(name.to_owned(), scope), shown(status))).collect();
     plan(os, &prefix()?, home(os), wanted, &Observed { held: files, loaded: listed, ..Observed::default() }, &Subject::Local).map_err(Failure::Planned)
 }

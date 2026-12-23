@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana::definition::Document;
 use zirbana::environment::Environment;
-use zirbana::identity::{Id, Kind};
 use zirbana::names::Name;
-use zirbana::network::vpc::VirtualNetwork;
+use zirbana::network::Vpc;
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind};
 
 use crate::scheduling::Evidence;
 
@@ -191,6 +191,6 @@ impl Routes {
     }
 }
 
-fn attached(network: &VirtualNetwork) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &zirbana::network::Subnet)> + Clone {
+fn attached(network: &Vpc) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &zirbana::network::Subnet)> + Clone {
     network.subnets.iter().flat_map(|subnet| subnet.machines.iter().map(move |machine| (machine, subnet)))
 }

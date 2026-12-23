@@ -1,22 +1,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::local::UserName;
-use crate::names::VariableName;
+use crate::names::{UserName, VariableName};
+use crate::reference::ZoneId;
+use crate::schema::Annotation;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const ACCESS_KEY: &str = "AWS_ACCESS_KEY_ID";
-pub const SECRET_KEY: &str = "AWS_SECRET_ACCESS_KEY";
-pub const SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
-pub const CREDENTIAL: &[&[&str]] = &[&[ACCESS_KEY, SECRET_KEY]];
-
-pub(crate) fn reserves_bucket_name(name: &str) -> bool {
-    ["xn--", "sthree-", "amzn-s3-demo-"].into_iter().any(|prefix| name.starts_with(prefix))
-        || ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3", "-an"].into_iter().any(|suffix| name.ends_with(suffix))
-}
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,4 +59,35 @@ pub struct ObjectStorage {
     pub region: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<VariableName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AwsS3")]
+pub struct S3 {
+    pub bucket: String,
+    #[schemars(description = "AWS region. When omitted the AWS SDK resolves the region.")]
+    pub region: Option<String>,
+    #[schemars(description = "Prefix for this bucket's AWS credentials.")]
+    pub credential: Option<VariableName> = None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Route53Zone {
+    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    pub id: ZoneId,
+    #[schemars(description = "The Route 53 hosted zone ID, which distinguishes zones with the same domain.")]
+    pub hosted_zone: String,
+    #[schemars(description = "The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.")]
+    pub region: Option<String>,
+    pub credential: Option<VariableName>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn reserves_bucket_name(name: &str) -> bool {
+    ["xn--", "sthree-", "amzn-s3-demo-"].into_iter().any(|prefix| name.starts_with(prefix))
+        || ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3", "-an"].into_iter().any(|suffix| name.ends_with(suffix))
 }

@@ -1,15 +1,15 @@
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, SERVICE_INSTANCE_ID, SERVICE_NAMESPACE, SERVICE_VERSION};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 use uuid::Uuid;
-use zirbana::application::source::{Base, Source};
+use zirbana::app::source::{Base, Source};
 use zirbana::network::Endpoint;
 use zirbana::telemetry::{OtlpProtocol, Telemetry};
-use zirbana_telemetry::errors::ExportFailure;
-use zirbana_telemetry::otlp::{Collector, Destination, Exporters, Protocol, Signal};
+use zirbana_telemetry::export::{DeliveryError, Destination, Destinations, Protocol};
+use zirbana_telemetry::{OtlpExporter, Signal};
 
-pub fn collector(settings: Option<&Telemetry>) -> Result<Collector, ExportFailure> { Collector::from_env(exporters(settings)) }
+pub fn exporter(settings: Option<&Telemetry>) -> Result<OtlpExporter, DeliveryError> { OtlpExporter::from_env(&destinations(settings)) }
 
-fn exporters(settings: Option<&Telemetry>) -> Exporters {
+fn destinations(settings: Option<&Telemetry>) -> Destinations {
     let destination = |url: &Endpoint, transport: Option<OtlpProtocol>| Destination {
         endpoint: url.as_ref().clone(),
         protocol: transport.map(|value| match value {
@@ -18,12 +18,12 @@ fn exporters(settings: Option<&Telemetry>) -> Exporters {
             OtlpProtocol::HttpJson => Protocol::HttpJson,
         }),
     };
-    let Some(settings) = settings else { return Exporters::default() };
+    let Some(settings) = settings else { return Destinations::default() };
     let signals = [(Signal::Metrics, &settings.metrics), (Signal::Logs, &settings.logs), (Signal::Traces, &settings.traces)]
         .into_iter()
         .filter_map(|(signal, target)| target.as_ref().map(|export| (signal, destination(&export.endpoint, export.protocol))))
         .collect();
-    Exporters { base: Some(destination(&settings.endpoint, settings.protocol)), signals }
+    Destinations { base: Some(destination(&settings.endpoint, settings.protocol)), signals }
 }
 
 pub(crate) const APPLICATION: &str = "zirbana.application";
@@ -61,7 +61,7 @@ impl Instrumentation<'_> {
             Source::Base(Base::Python(_)) => Some(("OTEL_PYTHON_LOG_CORRELATION", "true".to_owned())),
             Source::Base(Base::Rust(_) | Base::Dotnet(_)) | Source::Files(_) | Source::Image(_) => None,
         };
-        [("OTEL_SERVICE_NAME", self.service.to_owned()), (RESOURCE_ATTRIBUTES, attributes)].into_iter().chain(runtime).chain(exporters(self.settings).variables()).collect()
+        [("OTEL_SERVICE_NAME", self.service.to_owned()), (RESOURCE_ATTRIBUTES, attributes)].into_iter().chain(runtime).chain(destinations(self.settings).variables()).collect()
     }
 }
 

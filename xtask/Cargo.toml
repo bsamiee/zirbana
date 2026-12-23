@@ -29,9 +29,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 toml_edit.workspace = true
 validated.workspace = true
-zirbana-bindings = { workspace = true, features = ["declaration"] }
+zirbana-bindings.workspace = true
 zirbana.workspace = true
-zirbana-build.workspace = true
+zirbana-registry.workspace = true
 
 [lints]
 workspace = true

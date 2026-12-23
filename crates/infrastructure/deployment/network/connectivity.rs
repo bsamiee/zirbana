@@ -8,33 +8,30 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::SecretString;
-use zirbana::application::{Setting, app_secret};
-use zirbana::catalog::{Routing, interface, ports};
-use zirbana::category::Category;
-use zirbana::definition::Document;
+use zirbana::app::Setting;
+use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
-use zirbana::identity::{Id, Kind};
 use zirbana::names::{Name, VariableName};
-use zirbana::process::Ready;
-use zirbana_build::acquisition::Image;
-use zirbana_docker::DockerError;
-use zirbana_docker::container::Wanted;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Project, network};
-use zirbana_docker::readiness::{DIGEST, PIN};
-use zirbana_docker::rollout::ProjectObservation;
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind};
+use zirbana::service::ServiceKind;
+use zirbana_compute::machines::NetworkAttachment;
+use zirbana_docker::containers::health::probe_image;
+use zirbana_docker::projects::Observation;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_machine::MachineError;
-use zirbana_machine::network::Interface;
+use zirbana_machine::facts::network::Interface;
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::{InstancePort, Routing, interface, ports};
 use zirbana_placement::connection::{Access, Binding, HostedEndpoint, ServiceEndpoint};
 use zirbana_placement::network::{PathKind, PrivatePath, Routes, private_address};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance, Placed};
 use zirbana_state::record::Record;
-use zirbana_vendors::network::Attachment;
 
 use crate::DeploymentError;
+use crate::accounts::credentials::app_variable;
 use crate::services::serving;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -51,7 +48,7 @@ pub(crate) struct Paths<'deployment> {
     pub placement: &'deployment Placement,
     pub routes: &'deployment Routes,
     pub interfaces: &'deployment BTreeMap<Name, Result<Vec<Interface>, Arc<MachineError>>>,
-    pub attachments: &'deployment BTreeMap<Name, Attachment>,
+    pub attachments: &'deployment BTreeMap<Name, NetworkAttachment>,
     pub peerings: &'deployment BTreeSet<(Name, Name)>,
 }
 
@@ -129,19 +126,19 @@ impl Paths<'_> {
     fn address(&self, path: &PrivatePath, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<IpAddr, Arc<PathError>> {
         let source_attachment = self.attachments.get(source.name());
         let destination_attachment = self.attachments.get(destination.name());
-        let belongs = |other: Option<&Attachment>| source_attachment.zip(other).is_some_and(|(local, other)| local.provider == other.provider && local.vpc == other.vpc);
+        let belongs = |other: Option<&NetworkAttachment>| source_attachment.zip(other).is_some_and(|(local, other)| local.provider == other.provider && local.network == other.network);
         let declared = self.environment.networks.iter().find(|network| Some(&network.name) == path.network.as_ref());
         let routed = match &path.kind {
             None => declared.is_some_and(|network| network.provider.is_none() || belongs(destination_attachment)),
             Some(PathKind::Peering { destination_network }) => declared.is_some_and(|source_network| {
                 let source_network = &source_network.name;
                 let pair = (source_network.min(destination_network).clone(), source_network.max(destination_network).clone());
-                self.peerings.contains(&pair) && source_attachment.zip(destination_attachment).is_some_and(|(left, right)| left.provider == right.provider && left.vpc != right.vpc)
+                self.peerings.contains(&pair) && source_attachment.zip(destination_attachment).is_some_and(|(left, right)| left.provider == right.provider && left.network != right.network)
             }),
             Some(PathKind::Gateway { machine }) => {
                 let gateway = self.attachments.get(machine.name());
                 match declared {
-                    Some(network) if belongs(gateway) && belongs(destination_attachment) && gateway.is_some_and(|gateway| gateway.forwarding) => self.active(machine)?.any(|address| {
+                    Some(network) if belongs(gateway) && belongs(destination_attachment) && gateway.is_some_and(|gateway| gateway.ip_forwarding) => self.active(machine)?.any(|address| {
                         private_address(address)
                             && address.is_ipv4() == path.source.addr().is_ipv4()
                             && network.subnets.iter().any(|subnet| subnet.machines.contains(machine) && subnet.cidr.contains(&address))
@@ -231,7 +228,7 @@ impl Connectivity {
     ) -> Bindings {
         let assigned = placement.processes.iter().filter(|run| run.on.iter().any(|(host, _)| host == machine)).map(|run| &run.process.app).collect::<BTreeSet<_>>();
         let proxy = placement.resources.instances.iter().find_map(|instance| match &instance.placed.form {
-            Hosting::Machine { on, .. } if on == machine && instance.category == Category::ReverseProxy => Some(instance.name()),
+            Hosting::Machine { on, .. } if on == machine && instance.category == ServiceKind::ReverseProxy => Some(instance.name()),
             _ => None,
         });
         let mut stored = serving(record);
@@ -273,9 +270,7 @@ impl Connectivity {
                         let ServiceEndpoint::Machine(ports_by_number) = serving.endpoint else { return Err(PlanError::Unrecorded { instance: service.clone() }.into()) };
                         let published = ports(member)
                             .iter()
-                            .map(|&port| {
-                                ports_by_number.get(&port).copied().ok_or_else(|| PlanError::Unported { ports: NEVec::new(zirbana::catalog::InstancePort { instance: service.clone(), port }) })
-                            })
+                            .map(|&port| ports_by_number.get(&port).copied().ok_or_else(|| PlanError::Unported { ports: NEVec::new(InstancePort { instance: service.clone(), port }) }))
                             .collect::<Result<Vec<_>, _>>()?;
                         let candidates = link.iter().map(|&address| (address, published.iter().map(|port| SocketAddr::new(address, port.get())).collect::<Vec<_>>())).collect::<Vec<_>>();
                         hosts.insert(service.clone(), candidates);
@@ -292,11 +287,9 @@ impl Connectivity {
                 return Ok(BTreeMap::new());
             }
             crate::application::ready_bridge(docker, project).await?;
-            zirbana_build::acquisition::acquire(docker, &Image::from_reference(PIN, DIGEST)).await?;
+            docker.acquire(&probe_image()?, None).await?;
             let window = core::time::Duration::from(Ready::within());
-            Ok::<_, DeploymentError>(
-                docker.reachable(&network(project).name, &endpoints, bound, window).await?.into_iter().filter_map(|(endpoint, outcome)| Some((endpoint, Arc::new(outcome.err()?)))).collect(),
-            )
+            Ok::<_, DeploymentError>(docker.reachable(project, &endpoints, bound, window).await?.into_iter().filter_map(|(endpoint, outcome)| Some((endpoint, Arc::new(outcome.err()?)))).collect())
         }
         .await
         .map_err(|source| Arc::new(PathError::Probe { machine: machine.clone(), source: Box::new(source) }));
@@ -325,7 +318,7 @@ impl Connectivity {
                     .settings
                     .iter()
                     .filter(|(_, setting)| matches!(setting, Setting::Secret))
-                    .filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_secret(&app.id, key).as_ref())?.clone())));
+                    .filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
                 Ok::<_, DeploymentError>(bindings.into_iter().chain(settings).collect())
             })();
             match determined {
@@ -340,10 +333,10 @@ impl Connectivity {
 impl Publications {
     pub(crate) fn publish<'part>(
         &self,
-        parts: &mut [NEVec<Wanted>],
-        owners: impl IntoIterator<Item = (&'part Name, Category)>,
+        parts: &mut [NEVec<ContainerSpec>],
+        owners: impl IntoIterator<Item = (&'part Name, ServiceKind)>,
         record: &Record,
-        observed: &ProjectObservation,
+        observed: &Observation,
     ) -> Result<(), DeploymentError> {
         let owners = owners.into_iter().collect::<Vec<_>>();
         let proxied = grouped::<_, _, BTreeSet<_>>(
@@ -365,42 +358,41 @@ impl Publications {
                     .iter()
                     .find(|held| held.name.as_deref().is_some_and(|held| held.trim_start_matches('/') == row.name))
                     .and_then(|held| held.host_config.as_ref()?.port_bindings.as_ref());
-                row.configure(|body| {
-                    let published = body
-                        .host_config
-                        .iter_mut()
-                        .filter_map(|host| host.port_bindings.as_mut())
-                        .flat_map(|bindings| bindings.iter_mut())
-                        .filter_map(|(port, bindings)| Some((port, bindings.as_mut()?)));
-                    for (container, bindings) in published {
-                        let additional = bindings
-                            .iter()
-                            .filter_map(|binding| {
-                                let port = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
-                                let addresses = match category {
-                                    Category::ReverseProxy => proxied.get(&port),
-                                    _ => self.bindings.get(name),
-                                }
-                                .into_iter()
-                                .flatten()
-                                .copied();
-                                let retained = prior.and_then(|prior| prior.get(container)).into_iter().flatten().flatten().filter_map(move |held| {
-                                    (held.host_port == binding.host_port)
-                                        .then_some(held.host_ip.as_deref())?
-                                        .and_then(|ip| ip.parse().ok())
-                                        .filter(|&ip| private_address(ip) && active.is_none_or(|live| live.contains(&ip)))
-                                });
-                                Some(addresses.chain(retained).map(move |ip| (ip, port)))
-                            })
-                            .flatten()
-                            .collect::<BTreeSet<_>>()
+                let published = row
+                    .body
+                    .host_config
+                    .iter_mut()
+                    .filter_map(|host| host.port_bindings.as_mut())
+                    .flat_map(|bindings| bindings.iter_mut())
+                    .filter_map(|(port, bindings)| Some((port, bindings.as_mut()?)));
+                for (container, bindings) in published {
+                    let additional = bindings
+                        .iter()
+                        .filter_map(|binding| {
+                            let port = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
+                            let addresses = match category {
+                                ServiceKind::ReverseProxy => proxied.get(&port),
+                                _ => self.bindings.get(name),
+                            }
                             .into_iter()
-                            .map(|(ip, port)| PortBinding { host_ip: Some(ip.to_string()), host_port: Some(port.to_string()) })
-                            .filter(|binding| !bindings.contains(binding))
-                            .collect::<Vec<_>>();
-                        bindings.extend(additional);
-                    }
-                })?;
+                            .flatten()
+                            .copied();
+                            let retained = prior.and_then(|prior| prior.get(container)).into_iter().flatten().flatten().filter_map(move |held| {
+                                (held.host_port == binding.host_port)
+                                    .then_some(held.host_ip.as_deref())?
+                                    .and_then(|ip| ip.parse().ok())
+                                    .filter(|&ip| private_address(ip) && active.is_none_or(|live| live.contains(&ip)))
+                            });
+                            Some(addresses.chain(retained).map(move |ip| (ip, port)))
+                        })
+                        .flatten()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .map(|(ip, port)| PortBinding { host_ip: Some(ip.to_string()), host_port: Some(port.to_string()) })
+                        .filter(|binding| !bindings.contains(binding))
+                        .collect::<Vec<_>>();
+                    bindings.extend(additional);
+                }
             }
         }
         Ok(())

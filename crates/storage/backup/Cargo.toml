@@ -1,0 +1,31 @@
+[package]
+name = "zirbana-backup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Repository of dated archives in object storage: save, list, open and expire"
+keywords = ["backup", "archive", "retention", "s3"]
+categories = ["asynchronous", "filesystem"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+aws-sdk-s3.workspace = true
+futures = { workspace = true, features = ["alloc"] }
+hex.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["serde", "std"] }
+zirbana-object-storage = { workspace = true, features = ["transfers"] }
+
+[lints]
+workspace = true

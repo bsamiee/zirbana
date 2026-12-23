@@ -19,10 +19,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 use zirbana_ssh::SshError;
-use zirbana_ssh::connection::{Connect, Connection, HostTrust};
-use zirbana_ssh::exec::Privilege;
+use zirbana_ssh::commands::Privilege;
+use zirbana_ssh::host_keys::HostKeyPolicy;
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::Termination;
+use zirbana_terminal::process::ExitStatus;
 
 struct Peer {
     login: PublicKey,
@@ -85,18 +85,18 @@ impl Peer {
     }
 }
 
-pub(super) async fn with_host<T>(reply: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static, test: impl AsyncFnOnce(Connection) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
+pub(super) async fn with_host<T>(reply: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static, test: impl AsyncFnOnce(zirbana_ssh::Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
     with_peer(Requests::Answer(Box::new(reply)), test).await
 }
 
-async fn with_peer<T>(requests: Requests, test: impl AsyncFnOnce(Connection) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
+async fn with_peer<T>(requests: Requests, test: impl AsyncFnOnce(zirbana_ssh::Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
     let host = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
     let login = Arc::new(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?);
     let presented = host.public_key().clone();
     let peer = Peer { login: login.public_key().clone(), requests };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = NonZero::try_from(listener.local_addr()?.port())?;
-    let options = Connect::new("127.0.0.1".into(), port, "fixture".into(), zirbana_ssh::connection::Auth::Key(login), HostTrust::Pinned(presented));
+    let options = zirbana_ssh::ClientConfig::new("127.0.0.1".into(), port, "fixture".into(), zirbana_ssh::authentication::Auth::Key(login), HostKeyPolicy::Known(presented));
     let mut config = Config::default();
     config.keys = vec![host];
     let serve = async {
@@ -107,7 +107,7 @@ async fn with_peer<T>(requests: Requests, test: impl AsyncFnOnce(Connection) -> 
     };
     timeout(Duration::from_secs(10), async {
         tokio::select! {
-            result = async { Box::pin(test(Box::pin(Connection::open(options)).await?)).await } => result,
+            result = async { Box::pin(test(Box::pin(zirbana_ssh::Client::open(options)).await?)).await } => result,
             result = Box::pin(serve) => result,
         }
     })
@@ -133,7 +133,7 @@ async fn stdin_until_eof(channel: &mut Channel<Msg>) -> io::Result<Vec<u8>> {
 
 #[rstest]
 #[case::stream_eof_before_remote_exit(false)]
-#[case::checked_eof_reports_remote_exit(true)]
+#[case::fail_on_exit_status_reports_remote_exit(true)]
 #[tokio::test]
 async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked: bool) -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
@@ -149,8 +149,8 @@ async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked:
             Ok::<_, Box<dyn Error>>(())
         };
         let client = async {
-            let process = host.process(["compile", "fixture"], Privilege::Login).await?;
-            let mut process = if checked { process.checked_eof() } else { process };
+            let process = host.process(["compile", "fixture"], Privilege::User).await?;
+            let mut process = if checked { process.fail_on_exit_status() } else { process };
             process.write_all(b"source\0\n").await?;
             let mut output = Vec::new();
             let read = process.read_to_end(&mut output).await;
@@ -158,8 +158,8 @@ async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked:
             if checked {
                 let failure = read.err().ok_or("checked EOF must surface the command exit")?;
                 assert_matches!(failure.get_ref().and_then(|source| source.downcast_ref::<SshError>()),
-                    Some(SshError::Exited { host: target, command, status: 37, said })
-                        if target == "127.0.0.1" && command == "compile fixture" && said == "compiler exited\n");
+                    Some(SshError::Exited { host: target, command, status: 37, stderr })
+                        if target == "127.0.0.1" && command == "compile fixture" && stderr == "compiler exited\n");
                 assert_eq!(process.read(&mut [0]).await?, 0);
             } else {
                 assert_eq!(read?, output.len());
@@ -202,7 +202,7 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
                 Ok::<_, Box<dyn Error>>(())
             };
             tokio::select! {
-                result = host.attach(Some((&words, Privilege::Login)), console, "dumb") => Err(io::Error::other(format!("open console completed unexpectedly: {result:?}")).into()),
+                result = host.attach(Some((&words, Privilege::User)), console, "dumb") => Err(io::Error::other(format!("open console completed unexpectedly: {result:?}")).into()),
                 result = received => result,
             }
         };
@@ -217,7 +217,7 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
             channel.close().await?;
             Ok::<_, Box<dyn Error>>(())
         };
-        let (sent, receipt) = tokio::join!(followup, host.exec(["read", "receipt"], b"", Privilege::Login));
+        let (sent, receipt) = tokio::join!(followup, host.exec(["read", "receipt"], b"", Privilege::User));
         sent?;
         assert_eq!(receipt?, b"receipt 83\n");
         Ok(())
@@ -226,11 +226,11 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
 }
 
 #[rstest]
-#[case::numeric_exit(Ok(140), Ok(Termination::Exited(140)))]
-#[case::unix_signal(Err(Sig::Custom("USR2".to_owned())), Ok(Termination::Signalled(Signal::USR2)))]
+#[case::numeric_exit(Ok(140), Ok(ExitStatus::Exited(140)))]
+#[case::unix_signal(Err(Sig::Custom("USR2".to_owned())), Ok(ExitStatus::Signalled(Signal::USR2.as_raw())))]
 #[case::numeric_status_outside_local_range(Ok(256), Err(256))]
 #[tokio::test]
-async fn attached_command_retains_remote_termination_after_draining_both_outputs(#[case] sent: Result<u32, Sig>, #[case] want: Result<Termination, u32>) -> Result<(), Box<dyn Error>> {
+async fn attached_command_retains_remote_termination_after_draining_both_outputs(#[case] sent: Result<u32, Sig>, #[case] want: Result<ExitStatus, u32>) -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
     with_peer(Requests::Observe(report), async |host| {
         let peer = async {
@@ -249,7 +249,7 @@ async fn attached_command_retains_remote_termination_after_draining_both_outputs
         let words = [OsString::from("render"), OsString::from("preview")];
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let console = Console::new(Cursor::new(b"draft\0"), &mut stdout, &mut stderr, None);
-        let (served, result) = tokio::join!(peer, host.attach(Some((&words, Privilege::Login)), console, "dumb"));
+        let (served, result) = tokio::join!(peer, host.attach(Some((&words, Privilege::User)), console, "dumb"));
         served?;
         let ended = match result {
             Ok(status) => Ok(status),

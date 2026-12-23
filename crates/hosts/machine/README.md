@@ -1,9 +1,34 @@
-# Linux machine observation and setup
+# Machines
 
-This crate observes Linux hosts over SSH and prepares them for Docker workloads. Use the repository's nightly Rust toolchain.
+`zirbana-machine` runs commands, handles files, reads facts and installs what a host needs, on this computer or over SSH through one `Machine` value.
 
-Use `access::DockerState::observe` to read the installed daemon release and login access. Compute changes against the required version and pass them to `access::prepare_docker` with the installer supplied by the Docker driver. The operation renews the SSH connection after group changes and reports completed actions on failure. Use `access::ensure_program` for a package needed by a particular operation, such as Git for a source build.
+```rust
+use std::path::Path;
 
-Use `host::Host::observe` for the host capacity and pressure report. Pass the workload storage path to `storage::Filesystem::observe` to read block capacity, inode counts and mount options. Use `network::Interface::observe` for interface and address evidence, or `network::Route::to` for the kernel's selected path to an address. Kernel settings reconciliation applies values before publishing the caller's persistent profile.
+use zirbana_machine::commands::Privilege;
+use zirbana_machine::facts::Host;
+use zirbana_machine::files::WriteOptions;
+use zirbana_machine::{Machine, MachineError, packages};
 
-`devices::Accelerators` reconciles Docker CDI discovery with GPU assignments and Linux process evidence. Claims return native Docker device requests.
+async fn prepare(machine: &Machine) -> Result<Host, MachineError> {
+    packages::ensure_program(machine, "git", "git").await?;
+    let options = WriteOptions { privilege: Privilege::Root, ..WriteOptions::default() };
+    machine.write(Path::new("/etc/motd"), b"managed\n".to_vec(), options).await?;
+    Host::observe(machine).await
+}
+```
+
+`Machine::Local` is this computer. Under the default `ssh` feature, `Machine::from` takes a connected `zirbana_ssh::Client`.
+
+| Module | Holds |
+| --- | --- |
+| `Machine` | `run`, `exec`, `stream` and `batch` for commands. `read`, `read_folder`, `digest`, `write`, `upload` and `remove` for files. `find_programs`, `home`, `user` and `reconnect` |
+| `facts` | Kernel, distribution, CPUs, memory, load and pressure. `facts::network` holds interfaces and routes, `facts::storage` holds filesystems and block devices |
+| `packages` | A program present, else its package installed by apt, dnf, yum, apk, zypper or pacman |
+| `docker` | Release, access and service of Docker, and the steps to a required release |
+| `sysctl` | Kernel settings applied live, then kept in a profile under `/etc/sysctl.d` |
+| `cloud_init` | Wait for the first boot across reconnects |
+
+`Privilege::Root` runs through `sudo` for another user. Reads try the login user first. Files are written beside their destination and renamed into place, and `WriteOptions::create_new` refuses an existing path. Each fact holds its own failure, so one unreadable source leaves the others.
+
+Interfaces, routes, filesystems and block devices are read through Linux tools. The `opentelemetry` feature renders host facts as metrics.

@@ -4,17 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use tokio::sync::OnceCell;
-use zirbana::application::source::Source;
-use zirbana::application::{App, Once, Process};
-use zirbana::catalog::Member;
-use zirbana::definition::Document;
+use zirbana::app::App;
+use zirbana::app::process::{Once, Process};
+use zirbana::app::source::Source;
 use zirbana::host::paths::{Directory, EngineHome, Location};
-use zirbana::identity::{Id, Kind, LOCAL, ProcessReference};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
-use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_docker::project::Project;
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind, LOCAL, ProcessReference};
+use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::Instance;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
@@ -40,10 +40,11 @@ pub(crate) async fn intend(
 ) -> Result<(), DeploymentError> {
     let crate::shares::SharePlan::Databases(plan) = plan else { return Ok(()) };
     let created = plan
-        .steps
+        .server
+        .changes
         .iter()
         .filter_map(|step| match step {
-            zirbana_shares::postgres::Change::CreateDatabase { name, .. } => Some(name.as_str()),
+            zirbana_postgres::DatabaseChange::CreateDatabase { database, .. } => Some(database.as_str()),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
@@ -200,7 +201,7 @@ pub(super) async fn run(
         let bindings = Bindings::new(instances);
         let snapshot = OnceCell::new();
         let values = serving(record);
-        let proxy = instances.iter().find(|instance| instance.category == zirbana::category::Category::ReverseProxy).map(Instance::name);
+        let proxy = instances.iter().find(|instance| instance.category == zirbana::service::ServiceKind::ReverseProxy).map(Instance::name);
         let mut blocked = BTreeSet::new();
         let mut failures = Vec::new();
         for (app, name, process, request) in seeds {

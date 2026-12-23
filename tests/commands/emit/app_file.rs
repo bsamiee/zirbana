@@ -11,10 +11,10 @@ use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use zirbana::application::Setting;
-use zirbana::definition::Project;
+use zirbana::app::Setting;
 use zirbana::errors::Refusal;
 use zirbana::names::Key;
+use zirbana::project::Project;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::application::public_configuration;
 
@@ -34,10 +34,10 @@ const RUST: &str = r#"{ rust: { folder: "./apps/tiler" } }"#;
 const RUST_IMPORT: &str = r#"{ rust: { folder: "./apps/tiler", bin: "import" } }"#;
 const MAIN: (&str, &str) = ("apps/tiler/src/main.rs", "fn main() {}\n");
 const IMPORT: (&str, &str) = ("apps/tiler/src/bin/import.rs", "fn main() {}\n");
-const OWN_MODULE: (&str, &str) = ("apps/tiler/src/main.rs", "mod backend;\nfn main() {}\n");
-const RUST_CONSUMER: &str = r#"mod backend;
-fn main() -> Result<(), backend::Unset> {
-    print!("{}", backend::resources()?.log_level);
+const OWN_MODULE: (&str, &str) = ("apps/tiler/src/main.rs", "mod resources;\nfn main() {}\n");
+const RUST_CONSUMER: &str = r#"mod resources;
+fn main() -> Result<(), resources::Unset> {
+    print!("{}", resources::resources()?.log_level);
     Ok(())
 }
 "#;
@@ -64,7 +64,7 @@ fn typescript_binding_is_imported_under_an_inherited_build_root_and_ignored_by_g
         ("apps/shop/lib/read.ts", "import { resources } from './zirbana/resources.ts'; console.log(resources({ ZIRBANA_LOG_LEVEL: 'quiet' }).logLevel);"),
     ])?;
     let project = root.path().join("apps/shop");
-    let emitted = engine(root.path(), &["emit"]).output()?;
+    let emitted = engine(root.path(), &["generate"]).output()?;
     let _document = document(&emitted)?;
     let compiled = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/tsc")).args(["--project", "tsconfig.json"]).current_dir(&project).output()?;
     stdout(&compiled);
@@ -109,7 +109,7 @@ case " $* " in *' -getProperty:'*RootNamespace*) exec cat "${2}.evaluation.json"
     fs_err::set_permissions(own.join("dotnet"), Permissions::from_mode(0o755))?;
     let inherited = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(iter::once(own).chain(env::split_paths(&inherited))).map_err(io::Error::other)?;
-    let output = engine(root.path(), &["emit"]).env("PATH", path).output()?;
+    let output = engine(root.path(), &["generate"]).env("PATH", path).output()?;
     assert_eq!(document(&output)?.pointer("/apps/0/source/dotnet/project"), Some(&json!("./apps/api/Api.csproj")));
     let generated = fs_err::read_to_string(&binding)?;
     let namespaces = generated.lines().filter(|line| line.starts_with("global using ") || line.starts_with("namespace ")).collect::<Vec<_>>();
@@ -135,20 +135,20 @@ case " $* " in *' -getProperty:'*RootNamespace*) exec cat "${2}.evaluation.json"
 #[case::previously_generated_module(
     RUST,
     cargo!(""),
-    &[("apps/tiler/src/backend/.gitignore", "*\n"), ("apps/tiler/src/backend/mod.rs", "retired binding\n")],
+    &[("apps/tiler/src/resources/.gitignore", "*\n"), ("apps/tiler/src/resources/mod.rs", "retired binding\n")],
     "apps/tiler/src/main.rs",
 )]
 fn rust_binding_is_available_to_the_selected_crate_root(#[case] source: &str, #[case] manifest: &str, #[case] peers: &[(&str, &str)], #[case] target: &str) -> Result<(), Failure> {
     let definition = app(source);
     let root = folder(&[peers, &[("backend.ts", &definition), ("apps/tiler/Cargo.toml", manifest), (target, RUST_CONSUMER)]].concat())?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["generate"]).output()?;
     let _document = document(&output)?;
     let executable = root.path().join("compiled");
     let target = root.path().join(target);
     let compiled = Command::new("rustc").arg(&target).args(["--edition=2024", "-o"]).arg(&executable).output()?;
     stdout(&compiled);
     let read = Command::new(executable).env("ZIRBANA_LOG_LEVEL", "warn").output()?;
-    assert_eq!((stdout(&read), fs_err::read(target.with_file_name("backend/.gitignore"))?), (b"warn".as_slice(), b"*\n".to_vec()));
+    assert_eq!((stdout(&read), fs_err::read(target.with_file_name("resources/.gitignore"))?), (b"warn".as_slice(), b"*\n".to_vec()));
     Ok(())
 }
 
@@ -172,7 +172,7 @@ const found = resources(config);
 process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, found.db.host, Object.hasOwn(found.db, "password"), found.title]));
 "#;
     let root = folder(&[("backend.ts", DEFINITION), ("docs/read.ts", READ)])?;
-    let emitted = engine(root.path(), &["emit"]).output()?;
+    let emitted = engine(root.path(), &["generate"]).output()?;
     assert_eq!(ExitCode::try_from(emitted.status), Ok(ExitCode::Ok), "{}", String::from_utf8_lossy(&emitted.stderr));
     let mut configuration = Project::from_json(&emitted.stdout)?.into_document();
     let app = configuration.apps.first_mut().ok_or("the emitted files app")?;
@@ -195,7 +195,7 @@ process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, f
     ];
     let supplied = supplied.into_iter().map(|(name, value)| Ok((name.parse()?, SecretString::from(value)))).collect::<Result<Vec<_>, Refusal>>()?;
     let content = public_configuration(app, supplied)?;
-    let public: BTreeMap<&str, &str> = zirbana::wire::read(&content)?;
+    let public: BTreeMap<&str, &str> = zirbana::decoding::read(&content)?;
     assert_eq!(
         public,
         BTreeMap::from([
@@ -228,7 +228,7 @@ process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, f
 fn app_file_keeps_its_identity_until_a_change_requires_replacing_its_bytes() -> Result<(), Failure> {
     let root = folder(&[("backend.ts", &app(NODE)), ("apps/shop/package.json", "{}"), ("probe", "")])?;
     let within = root.path().join("apps/shop/zirbana/resources.ts");
-    let emit = || document(&engine(root.path(), &["emit"]).output()?);
+    let emit = || document(&engine(root.path(), &["generate"]).output()?);
     let first = emit()?;
     let mode = fs_err::metadata(root.path().join("probe"))?.permissions().mode() & 0o777;
     fs_err::File::open(&within)?.set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))?;
@@ -264,11 +264,11 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
         ("apps/shop/sql/inventory.sql", "CREATE TABLE inventory (sku text PRIMARY KEY);\n"),
     ])?;
     let home = folder(&[])?;
-    let output = engine(root.path(), &["emit"]).env("HOME", home.path()).output()?;
+    let output = engine(root.path(), &["generate"]).env("HOME", home.path()).output()?;
     let wire = document(&output)?;
     assert_eq!(wire.pointer("/apps/0/needs/db/postgres/structure"), Some(&json!("./sql")));
     let read = Command::new("node").arg("read.ts").current_dir(root.path().join("apps/shop")).output()?;
-    let request: Value = zirbana::wire::read(stdout(&read))?;
+    let request: Value = zirbana::decoding::read(stdout(&read))?;
     assert_eq!(request, json!({"postgres": {"extensions": ["vector"], "structure": {"folder": "apps/shop/sql", "allow": []}}}));
     let records = fs_err::read_dir(home.path().join(".zirbana/roots"))?.map(|entry| entry.and_then(|held| fs_err::read_to_string(held.path()))).collect::<io::Result<Vec<_>>>()?;
     assert_eq!(records.iter().map(Path::new).collect::<Vec<_>>(), [fs_err::canonicalize(root.path())?.as_path()]);
@@ -303,8 +303,8 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     &["app `shop`", "its own module", "src/backend.rs` takes the name `backend`"],
 )]
 #[case::rust_user_module_directory(
-    RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/backend/mod.rs", "pub const OWNED: u32 = 9;\n")],
-    ExitCode::CantCreat, &["app `shop` needs its own directory at", "src/backend/.gitignore"],
+    RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources/mod.rs", "pub const OWNED: u32 = 9;\n")],
+    ExitCode::CantCreat, &["app `shop` needs its own directory at", "src/resources/.gitignore"],
 )]
 #[case::rust_module_name_held_by_a_file(
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, ("apps/tiler/src/backend", "user data")],
@@ -321,7 +321,7 @@ fn app_layout_refusal_preserves_every_existing_file_and_prints_no_document(#[cas
     let definition = app(source);
     let root = folder(&[files, &[("backend.ts", definition.as_str())]].concat())?;
     let before = listed(root.path())?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["generate"]).output()?;
     assert_failed(&output, status, parts);
     assert_eq!(listed(root.path())?, before);
     let contents = files.iter().map(|(path, _)| fs_err::read_to_string(root.path().join(path))).collect::<io::Result<Vec<_>>>()?;
@@ -333,7 +333,7 @@ fn app_layout_refusal_preserves_every_existing_file_and_prints_no_document(#[cas
 fn non_csharp_project_emits_a_document_without_creating_a_csharp_binding() -> Result<(), Failure> {
     let root = folder(&[("backend.ts", &app(r#"{ dotnet: { project: "./apps/api/Api.fsproj" } }"#)), ("apps/api/Api.fsproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#)])?;
     let before = listed(root.path())?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["generate"]).output()?;
     assert_eq!((document(&output)?.pointer("/apps/0/source/dotnet/project"), listed(root.path())?), (Some(&json!("./apps/api/Api.fsproj")), before));
     Ok(())
 }
@@ -352,7 +352,7 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
     ])?;
     fs_err::os::unix::fs::symlink("shared", root.path().join("alias"))?;
     let before = listed(root.path())?;
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["generate"]).output()?;
     assert_failed(&output, ExitCode::CantCreat, &["apps `shop` and `admin` both write", "alias/zirbana/resources.ts"]);
     assert_eq!(listed(root.path())?, before);
     Ok(())
@@ -374,7 +374,7 @@ fn a_user_owned_target_allows_read_only_emit_and_prevents_publication(#[case] pa
         (path, user_contents),
     ])?;
     let before = listed(root.path())?;
-    let checked = engine(root.path(), &["emit", "--check"]).output()?;
+    let checked = engine(root.path(), &["config"]).output()?;
     let inspected = document(&checked)?;
     assert_eq!(
         inspected,
@@ -385,7 +385,7 @@ fn a_user_owned_target_allows_read_only_emit_and_prevents_publication(#[case] pa
         "read-only emit returns the declaration despite the binding conflict"
     );
     assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before.clone(), user_contents.to_owned()));
-    let output = engine(root.path(), &["emit"]).output()?;
+    let output = engine(root.path(), &["generate"]).output()?;
     assert_failed(&output, ExitCode::CantCreat, &["app `admin` needs its own directory at", "apps/admin/zirbana/.gitignore"]);
     assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before, user_contents.to_owned()));
     Ok(())
@@ -407,7 +407,7 @@ fn python_app_imports_its_resources_and_fixtures_from_inside_its_package(#[case]
         r#"needs: { db: { postgres: { extensions: ["vector"] } }, jobs: "queue" }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#,
     );
     let root = folder(&[project, &[("backend.ts", definition)]].concat())?;
-    let emitted = engine(root.path(), &["emit"]).output()?;
+    let emitted = engine(root.path(), &["generate"]).output()?;
     let variables = [
         ("ZIRBANA_DB_HOST", "127.0.0.1"),
         ("ZIRBANA_DB_PORT", "5432"),
@@ -441,7 +441,7 @@ print(dumps({
     let _document = document(&emitted)?;
     let ran =
         Command::new("python3").args(["-B", "-c", read]).current_dir(root.path().join(from)).env_remove("PYTHONPATH").env_remove("PYTHONHOME").env_remove("PYTHONSAFEPATH").envs(variables).output()?;
-    let resources: Value = zirbana::wire::read(stdout(&ran))?;
+    let resources: Value = zirbana::decoding::read(stdout(&ran))?;
     assert_eq!(
         resources,
         json!({

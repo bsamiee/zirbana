@@ -11,25 +11,25 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use secrecy::ExposeSecret;
 use serde::Serialize;
-use zirbana::category::{Category, Served, Slot};
-use zirbana::definition::Document;
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
 use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::Name;
-use zirbana::network::vpc::VirtualNetwork;
-use zirbana::provider::{Form, doppler};
-use zirbana::secret::Secret;
+use zirbana::network::Vpc;
+use zirbana::project::Document;
+use zirbana::service::{Form, Served, ServiceKind, Slot};
+use zirbana_compute::offers::Offer;
+use zirbana_compute::{Found, machines};
+use zirbana_managed_databases::offers;
+use zirbana_mesh_networks::peers::Peer;
+use zirbana_object_storage::buckets::BucketState;
 use zirbana_placement::placement::{Candidates, Placement, Replicas};
-use zirbana_placement::secrets::{Scope, input_variables, required, unheld};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, form};
-use zirbana_ssh::connection::Connection;
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::capacity::{Offering, observe};
-use zirbana_vendors::doppler::{Config, Secrets};
-use zirbana_vendors::{VendorsError, compute, dns, network, objects, postgres};
 
 use crate::DeploymentError;
+use crate::accounts::credentials::{DOPPLER_TOKEN, Secret};
+use crate::accounts::requirements::{Scope, input_variables, required, unheld};
+use crate::accounts::{AccountError, Accounts, AssetDetails, Secrets};
 use crate::host::Host;
 use crate::remote::server::Access;
 
@@ -39,18 +39,18 @@ use crate::remote::server::Access;
 pub struct Inventory {
     pub machines: BTreeMap<Name, Machine>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub assets: Vec<(zirbana::machine::assets::AssetKey, Option<compute::assets::Resource>)>,
-    pub databases: BTreeMap<Name, postgres::Catalog>,
+    pub assets: Vec<(zirbana::machine::AssetKey, Option<Found<AssetDetails>>)>,
+    pub databases: BTreeMap<Name, offers::Offer>,
     pub buckets: Vec<BucketEvidence>,
     pub missing: Vec<String>,
     #[serde(rename = "declaredNetworks")]
-    pub networks: Vec<VirtualNetwork>,
+    pub networks: Vec<Vpc>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
-    pub zones: Vec<dns::Observation>,
+    pub zones: Vec<zirbana_dns::Zone>,
     pub overlay: Option<String>,
-    pub peers: Vec<network::Peer>,
+    pub peers: Vec<Peer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unscheduled: Option<String>,
     #[serde(rename = "quotaDiagnostics", skip_serializing_if = "Vec::is_empty")]
@@ -63,7 +63,7 @@ pub struct BucketEvidence {
     pub form: Form,
     pub name: String,
     #[serde(flatten)]
-    pub bucket: objects::Bucket,
+    pub bucket: BucketState,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,11 +71,11 @@ pub struct Machine {
     pub capacity: String,
     pub requested: Demand,
     pub constraints: Vec<String>,
-    pub observed: Option<Offering>,
+    pub observed: Option<Offer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub server: Option<compute::Instance>,
+    pub server: Option<machines::Machine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provision: Option<Provision>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,7 +146,7 @@ impl fmt::Display for Inventory {
                 None => writeln!(f, "{asset} is absent")?,
             }
         }
-        self.databases.iter().try_for_each(|(name, catalog)| writeln!(f, "database {name}: {catalog}"))?;
+        self.databases.iter().try_for_each(|(name, offer)| writeln!(f, "database {name}: {offer}"))?;
         self.buckets.iter().try_for_each(|BucketEvidence { form, name, bucket }| writeln!(f, "bucket {name} in {form}: {bucket}"))?;
         self.platforms.iter().try_for_each(|(image, arches)| writeln!(f, "{image} runs on Linux {}", arches.iter().format(", ")))?;
         self.networks.iter().try_for_each(|network| {
@@ -160,7 +160,7 @@ impl fmt::Display for Inventory {
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
         self.peers.iter().try_for_each(|peer| {
             let connected = peer.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
-            writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name, peer.id(), peer.addresses.iter().format(", "))
+            writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name, peer.id, peer.addresses.iter().format(", "))
         })?;
         self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
         self.unscheduled.iter().chain(&self.failures).try_for_each(|error| writeln!(f, "unresolved: {error}"))?;
@@ -186,12 +186,12 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
     let mut missing = Vec::new();
     let mut held = match (managed, &host.doppler_token) {
         (true, _) if wanted.is_empty() => empty(),
-        (true, Some(token)) => (Config { project: project.clone(), name: config.clone() }).download(token).await.unwrap_or_else(|error| {
+        (true, Some(token)) => Secrets::read(token, project, config).await.unwrap_or_else(|error| {
             missing.push(error.to_string());
             empty()
         }),
         (true, None) => {
-            missing.push(format!("{} for Doppler project {project}, config {config}", doppler::TOKEN));
+            missing.push(format!("{} for Doppler project {project}, config {config}", DOPPLER_TOKEN));
             empty()
         }
         (false, _) => {
@@ -224,25 +224,25 @@ pub(crate) async fn inventory<Machines, Processes>(
     let skips_catalog = |machine: &zirbana::machine::Machine| matches!(machine.server, Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. }));
     let requests = named.machines.iter().filter(|machine| !skips_catalog(machine)).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let at = Timestamp::now();
-    let capacities = stream::iter(requests).map(async |capacity| (capacity, observe(capacity, accounts, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
+    let capacities = stream::iter(requests).map(async |capacity| (capacity, accounts.offer(capacity, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
     let authorities = iter::chain(named.zone.iter(), named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
     let dns = stream::iter(authorities)
-        .map(async |zone| match dns::observe(zone, accounts).await {
-            Err(VendorsError::MissingCredential { .. }) => None,
-            answer => Some(answer.map_err(|error| format!("{}: {error}", zone.id()))),
+        .map(async |zone| match accounts.zone_client(zone).await {
+            Err(AccountError::MissingCredential { .. }) => None,
+            answer => Some(answer.map(|client| client.zone().clone()).map_err(|error| format!("{}: {error}", zone.id()))),
         })
         .buffered(bound.get())
         .filter_map(core::future::ready)
         .collect::<Vec<_>>();
     let overlay = document.network.as_ref();
-    let access = OptionFuture::from(overlay.map(async |network| network::Overlay::connect(network, accounts).await?.peers().await));
+    let access = OptionFuture::from(overlay.map(async |network| Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)));
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
         Hosting::Vendor(form) => Some((instance, form)),
         Hosting::Machine { .. } => None,
     });
-    let relational = hosted.clone().filter(|(instance, _)| instance.category == Category::RelationalDatabase).map(|(instance, form)| ((form, instance.placed.major), [instance.name().clone()]));
+    let relational = hosted.clone().filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase).map(|(instance, form)| ((form, instance.placed.major), [instance.name().clone()]));
     let catalogs = stream::iter(zirbana::errors::grouped::<_, _, Vec<_>>(relational))
-        .map(async |((form, major), names)| (names, postgres::observe(form, major, accounts, at).await))
+        .map(async |((form, major), names)| (names, accounts.database_offer(form, major, at).await))
         .buffered(bound.get())
         .collect::<Vec<_>>();
     let bucket_requests = hosted.flat_map(|(instance, form)| {
@@ -256,8 +256,8 @@ pub(crate) async fn inventory<Machines, Processes>(
             (
                 (form, name),
                 async {
-                    let found = objects::observe(form, name, accounts).await?;
-                    let Some(mut observed) = found else { return Ok(None) };
+                    let Some(storage) = accounts.service_storage(form).await? else { return Ok(None) };
+                    let mut observed = Box::pin(storage.observe_bucket(name)).await?;
                     if policies.iter().any(|policy| policy.lock) {
                         observed.unresolved.push("Version retention alone cannot prevent a new upload or delete marker from hiding an object".to_owned());
                     }
@@ -267,7 +267,7 @@ pub(crate) async fn inventory<Machines, Processes>(
                     if policies.iter().any(|policy| !observed.expiration_days.iter().copied().map(u64::from).eq(policy.expire.map(|days| days.0.get()))) {
                         observed.unresolved.push("Current bucket expiration differs from the request".to_owned());
                     }
-                    Ok::<_, VendorsError>(Some(observed))
+                    Ok::<_, DeploymentError>(Some(observed))
                 }
                 .await,
             )
@@ -295,8 +295,8 @@ pub(crate) async fn inventory<Machines, Processes>(
     let mut databases = BTreeMap::new();
     for (names, observation) in catalogs {
         match observation {
-            Ok(Some(catalog)) => databases.extend(names.into_iter().map(|name| (name, catalog.clone()))),
-            Ok(None) | Err(VendorsError::MissingCredential { .. }) => {}
+            Ok(Some(offer)) => databases.extend(names.into_iter().map(|name| (name, offer.clone()))),
+            Ok(None) | Err(AccountError::MissingCredential { .. }) => {}
             Err(error) => failures.push(format!("{}: {error}", names.iter().format(", "))),
         }
     }
@@ -304,8 +304,8 @@ pub(crate) async fn inventory<Machines, Processes>(
         .into_iter()
         .filter_map(|((form, name), observation)| match observation {
             Ok(Some(bucket)) => Some(Ok(BucketEvidence { form: form.clone(), name: name.clone(), bucket })),
-            Ok(None) | Err(VendorsError::MissingCredential { .. }) => None,
-            Err(error) => Some(Err(format!("bucket {name} in {form}: {error}"))),
+            Ok(None) | Err(DeploymentError::Account(AccountError::MissingCredential { .. })) => None,
+            Err(error) => Some(Err(format!("bucket {name} in {form}: {}", Report::new(error)))),
         })
         .partition_result();
     failures.extend(buckets_unread);
@@ -320,7 +320,7 @@ pub(crate) async fn inventory<Machines, Processes>(
             }));
             candidates
         }
-        Some(Err(VendorsError::MissingCredential { .. })) | None => Vec::new(),
+        Some(Err(AccountError::MissingCredential { .. })) | None => Vec::new(),
         Some(Err(error)) => {
             failures.push(error.to_string());
             Vec::new()
@@ -334,9 +334,9 @@ impl Inventory {
         &mut self,
         reached: BTreeMap<Name, Result<Access, DeploymentError>>,
         requested: &Placement<Candidates, Candidates>,
-        project: &zirbana_docker::project::Project,
+        project: &zirbana_docker::Project,
         bound: NonZero<usize>,
-    ) -> BTreeMap<Name, Connection> {
+    ) -> BTreeMap<Name, zirbana_ssh::Client> {
         let mut machines = BTreeMap::new();
         let seen = stream::iter(reached)
             .map(async |(name, access)| {
@@ -372,7 +372,7 @@ impl Inventory {
                     machine.server = instance;
                     machine.provision = provision;
                     machine.constraints.extend(
-                        (provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(Offering::unavailable))
+                        (provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(Offer::is_unavailable))
                             .then(|| "the provider reports no available location for this allocation".to_owned()),
                     );
                     match evidence {
@@ -400,18 +400,18 @@ impl Inventory {
         self.unscheduled.is_some()
             || !self.missing.is_empty()
             || !self.failures.is_empty()
-            || self.databases.values().any(|catalog| !catalog.unresolved.is_empty())
+            || self.databases.values().any(|offer| !offer.warnings.is_empty())
             || self.buckets.iter().any(|evidence| !evidence.bucket.unresolved.is_empty())
             || self.machines.values().any(|machine| {
                 !machine.constraints.is_empty()
                     || (machine.server.is_none() || machine.provision == Some(Provision::Resize))
-                        && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|catalog| !catalog.unresolved.is_empty()))
+                        && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|offer| !offer.warnings.is_empty()))
             })
     }
 }
 
-pub(crate) fn overlay_addresses(addresses: &BTreeMap<Name, BTreeSet<IpAddr>>, peers: &[network::Peer]) -> BTreeMap<Name, BTreeSet<IpAddr>> {
-    let peers = peers.iter().into_group_map_by(|peer| peer.name.as_str());
+pub(crate) fn overlay_addresses<'peers>(addresses: &BTreeMap<Name, BTreeSet<IpAddr>>, peers: impl IntoIterator<Item = &'peers Peer>) -> BTreeMap<Name, BTreeSet<IpAddr>> {
+    let peers = peers.into_iter().into_group_map_by(|peer| peer.name.as_str());
     addresses
         .iter()
         .filter_map(|(name, addresses)| {

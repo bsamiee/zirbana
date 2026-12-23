@@ -9,28 +9,27 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
-use zirbana::catalog::postgres::installation::Installation;
-use zirbana::catalog::postgres::{InstallationError, LIMITS, POOLER, POOLER_PORT, PORT, Setting};
-use zirbana::catalog::{Member, form};
 use zirbana::names::Name;
-use zirbana_build::acquisition::Image;
-use zirbana_docker::archive::read;
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::project::{Project, name};
-use zirbana_docker::rollout::{ProjectObservation, observe_project};
+use zirbana::resource::postgres::Setting;
+use zirbana_docker::projects::Observation;
+use zirbana_docker::{Docker, Host, Project};
+use zirbana_placement::catalog::postgres::installation::Installation;
+use zirbana_placement::catalog::postgres::{InstallationError, POOLER, POOLER_PORT, PORT};
+use zirbana_placement::catalog::{Member, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
-use zirbana_shares::postgres::configuration::Changes;
-use zirbana_shares::postgres::extensions::{ExtensionChange, ExtensionRequest, extension_changes};
-use zirbana_shares::postgres::pooler;
-use zirbana_ssh::connection::Connection;
+use zirbana_postgres::configuration::SettingChanges;
+use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
+use zirbana_postgres::{Endpoints, pgbouncer};
 use zirbana_state::environment::Snapshot;
 use zirbana_state::errors::StateFailure;
 
 use super::{Inventory, ssh};
 use crate::DeploymentError;
+use crate::containers::{pinned, read_file};
+use crate::services::definitions::postgres::LIMITS;
 use crate::services::postgres::{argument, changes};
-use crate::shares::{container, postgres_admin, postgres_port};
+use crate::shares::{container, postgres_admin, postgres_port, postgres_server};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -45,7 +44,7 @@ pub struct Service {
     #[serde(skip_serializing_if = "Option::is_none")]
     volume: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    parameters: Option<Changes>,
+    parameters: Option<SettingChanges>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extensions: Option<BTreeMap<String, Vec<ExtensionChange>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,11 +91,11 @@ impl fmt::Display for Service {
 
 struct Machine<'host> {
     project: &'host Project,
-    connection: &'host Connection,
+    connection: &'host zirbana_ssh::Client,
     state: &'host Snapshot,
     settings: &'host BTreeMap<String, Setting>,
     docker: Docker,
-    observed: ProjectObservation,
+    observed: Observation,
     bound: NonZero<usize>,
 }
 
@@ -110,7 +109,7 @@ impl Machine<'_> {
 
     async fn service(&self, instance: &Instance<Placed>, member: Member) -> Result<Service, DeploymentError> {
         let target = instance.name();
-        let unit = name(self.project, target);
+        let unit = self.project.container_name(target);
         let stored = self.state.record.instances.get(target);
         let volume = self.observed.volumes.iter().find(|volume| volume.name == unit);
         if let Some(record) = stored
@@ -126,21 +125,22 @@ impl Machine<'_> {
             .shares
             .iter()
             .filter_map(|share| match &share.kind {
-                ShareKind::Database { extensions, settings, .. } => Some((share.spelling.as_str(), ExtensionRequest { extensions, settings })),
+                ShareKind::Database { extensions, settings, .. } =>
+                    Some((share.spelling.as_str(), extensions, (crate::services::postgres::extensions(extensions), crate::services::postgres::settings(settings)))),
                 _ => None,
             })
-            .collect::<BTreeMap<_, _>>();
+            .collect::<Vec<_>>();
         let unsupported = |source: InstallationError| DeploymentError::Unsupported { target: target.clone(), reason: source.to_string() };
         let (image, desired) = match member {
             Member::Postgres => {
-                let requested = Installation::requested(databases.iter().map(|(&database, request)| (database, request.extensions))).map_err(unsupported)?;
+                let requested = Installation::requested(databases.iter().map(|&(database, extensions, _)| (database, extensions))).map_err(unsupported)?;
                 let installation = match &volume {
                     Some(_) => requested.preserving(stored.and_then(|record| record.postgres.as_deref()).into()).map_err(unsupported)?,
                     None => requested,
                 };
-                (Image::resolve(installation.image()), Some(installation.parameters(self.settings).map_err(unsupported)?))
+                (pinned(&installation.image()), Some(installation.parameters(self.settings).map_err(unsupported)?))
             }
-            _ => (Image::resolve(member), None),
+            _ => (pinned(member.image()), None),
         };
         let identity = running.and_then(|held| held.id.as_deref()).filter(|_| config.and_then(|body| body.cmd.as_ref()).is_some_and(|args| args.contains(&argument())));
         let digest = image.digest.to_string();
@@ -148,33 +148,39 @@ impl Machine<'_> {
         let native = async {
             match (member, running_manifest, running_image.as_deref()) {
                 (Member::Postgres, Some(manifest), _) if manifest == digest => Ok(true),
-                (Member::Postgres, _, Some(image_id)) => image.present_as(&self.docker, image_id).await,
+                (Member::Postgres, _, Some(image_id)) => self.docker.image(image_id, None).await.map(|held| held.is_some_and(|held| held.has_digest(&image.digest))),
                 _ => Ok(false),
             }
         };
-        let (cached, compatible) = tokio::join!(image.present(&self.docker), native);
+        let (cached, compatible) = tokio::join!(self.docker.has_image(&image), native);
         let mut unavailable = Vec::new();
         let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
+        let requests = databases.iter().map(|(database, _, (extensions, settings))| (*database, ExtensionRequest { extensions, settings })).collect();
         let (parameters, proposed, pool) = tokio::join!(
-            OptionFuture::from(identity.zip(desired.as_ref()).map(|(id, settings)| changes(&self.docker, id, settings, stored.and_then(|record| record.system_identifier)))),
-            OptionFuture::from(known.map(|record| self.extensions(target, record, &databases))),
+            OptionFuture::from(
+                identity
+                    .zip(desired.as_ref())
+                    .zip(stored)
+                    .map(async |((id, settings), record)| { Ok::<_, DeploymentError>(changes(&self.docker, id, postgres_admin(record, target)?, settings, record.system_identifier).await?) })
+            ),
+            OptionFuture::from(known.map(|record| self.extensions(target, record, &requests))),
             OptionFuture::from(known.map(|record| self.pooler(target, record))),
         );
         let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);
         let parameters = answer(parameters.transpose(), &mut unavailable);
         let extensions = answer(proposed.transpose(), &mut unavailable);
         let pooler_loaded = answer(pool.transpose().map(Option::flatten), &mut unavailable);
-        Ok(Service { image: image.name, pull, running_image, volume, parameters, extensions, pooler_loaded, unavailable })
+        Ok(Service { image: image.reference, pull, running_image, volume, parameters, extensions, pooler_loaded, unavailable })
     }
 
     async fn pooler(&self, instance: &Name, stored: &zirbana_state::record::Instance) -> Result<Option<bool>, DeploymentError> {
         let name = container(self.project, instance, Some(POOLER))?;
         let Some(id) = self.running(&name).and_then(|held| held.id.as_deref()) else { return Ok(None) };
-        let file = read(&self.docker, id, LIMITS).await?;
+        let file = read_file(&self.docker, id, LIMITS).await?;
         let remote = postgres_port(stored, instance, POOLER_PORT)?;
         let admin = postgres_admin(stored, instance)?;
         let Some(file) = file.filter(|bytes| !bytes.is_empty()) else { return Ok(Some(false)) };
-        let loaded = self.forwarded(remote, async |port| pooler::active(port, admin, Some(file.as_slice())).await).await?;
+        let loaded = self.forwarded(remote, async |port| pgbouncer::active_limits(port, admin, Some(file.as_slice())).await).await?;
         Ok(Some(loaded.is_some()))
     }
 
@@ -189,7 +195,8 @@ impl Machine<'_> {
         }
         let admin = postgres_admin(stored, instance)?;
         let remote = postgres_port(stored, instance, PORT)?;
-        self.forwarded(remote, async |port| extension_changes(port, admin, databases, self.bound).await).await
+        let changes = async |server| postgres_server(Endpoints { server, pooler: server, password: admin }, self.bound).extension_changes(databases).await;
+        self.forwarded(remote, changes).await
     }
 
     async fn forwarded<T, E>(&self, remote: NonZero<u16>, query: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, DeploymentError>
@@ -208,13 +215,13 @@ impl Inventory {
         project: &Project,
         placement: &Placement,
         settings: &BTreeMap<String, Setting>,
-        machines: &BTreeMap<Name, Connection>,
+        machines: &BTreeMap<Name, zirbana_ssh::Client>,
         state: &Snapshot,
         bound: NonZero<usize>,
     ) {
         let managed = placement.resources.instances.iter().filter_map(|instance| {
             let Hosting::Machine { member, on } = &instance.placed.form else { return None };
-            form(instance.category, *member)?;
+            requirements(instance.category, *member)?;
             let host = self.machines.get(on.name())?.host.as_ref()?;
             matches!(host.docker, ssh::Docker::Available { .. }).then_some((on.name(), [(instance, *member)]))
         });
@@ -223,8 +230,8 @@ impl Inventory {
             .map(async |(machine, instances)| {
                 let available = async {
                     let connection = machines.get(machine).ok_or_else(|| DeploymentError::Unplaced { environment: machine.clone() })?;
-                    let docker = dialed(connection)?;
-                    let observed = observe_project(&docker, project, bound).await?;
+                    let docker = Docker::connect(Host::from(connection))?;
+                    let observed = docker.observe_project(project, bound).await?;
                     let host = Machine { project, connection, state, settings, docker, observed, bound };
                     let results =
                         stream::iter(instances).map(async |(instance, member)| (instance.name().clone(), host.service(instance, member).await)).buffered(bound.get()).collect::<Vec<_>>().await;

@@ -3,11 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const CREDENTIAL: &[&[&str]] = &[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]];
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

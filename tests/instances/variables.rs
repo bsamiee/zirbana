@@ -7,14 +7,15 @@ use itertools::Itertools;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
-use zirbana::catalog::{InstancePort, Member, Property};
-use zirbana::category::Category;
 use zirbana::errors::Refusal;
 use zirbana::host::Os;
-use zirbana::identity::{Id, Owner};
 use zirbana::names::Name;
+use zirbana::reference::{Id, Owner};
+use zirbana::resource::connection::Property;
+use zirbana::service::ServiceKind;
 use zirbana_deployment::observation::telemetry::Instrumentation;
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::{InstancePort, Member};
 use zirbana_placement::connection::{Access, Bindings, Connection, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls, outputs};
 use zirbana_placement::resources::resolved;
 
@@ -42,7 +43,7 @@ fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { port
 #[case::prefix(
     for<'held> |held: &'held Held| -> Connection<'held> { Connection::Prefix { spelling: "shop_cache", password: &held.password } },
     Member::Valkey,
-    Category::Cache,
+    ServiceKind::Cache,
     &[(6379, 50004)],
     &[
         (Property::Host, "127.0.0.1"),
@@ -57,7 +58,7 @@ fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { port
 #[case::bucket(
     for<'held> |held: &'held Held| -> Connection<'held> { Connection::Bucket { spelling: "shop-files", id: &held.password, secret: &held.secret } },
     Member::Seaweedfs,
-    Category::ObjectStorage,
+    ServiceKind::ObjectStorage,
     &[(8333, 50003)],
     &[
         (Property::Endpoint, "http://127.0.0.1:50003"),
@@ -73,14 +74,14 @@ fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { port
 #[case::queue(
     for<'held> |held: &'held Held| -> Connection<'held> { Connection::Queue { name: &held.queue, role: &held.sender, database: &held.home, password: &held.password } },
     Member::Postgres,
-    Category::Queue,
+    ServiceKind::Queue,
     &[(5432, 50001), (6432, 50002)],
     &[(Property::Store, "postgres"), (Property::Url, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50002/billing_db?sslmode=disable"), (Property::Name, "mail"), (Property::Tls, "false")]
 )]
 #[case::stream(
     for<'held> |held: &'held Held| -> Connection<'held> { Connection::Stream { spelling: "shop_events", app: &held.app, password: &held.password } },
     Member::Postgres,
-    Category::Stream,
+    ServiceKind::Stream,
     &[(5432, 50001), (6432, 50002)],
     &[
         (Property::Store, "postgres"),
@@ -93,7 +94,7 @@ fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { port
 fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
     #[case] connection: for<'held> fn(&'held Held) -> Connection<'held>,
     #[case] member: Member,
-    #[case] category: Category,
+    #[case] category: ServiceKind,
     #[case] ports: &[(u16, u16)],
     #[case] want: &[(Property, &str)],
 ) -> Result<(), Failure> {
@@ -263,7 +264,7 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
 #[case::both_units_missing(&[], &[const { NonZero::new(5432).unwrap() }, const { NonZero::new(6432).unwrap() }])]
 fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &[NonZero<u16>]) -> Result<(), Refusal> {
     let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);
-    let unported = outputs(Connection::Database { spelling: "shop_db", password: &password, reader: &password }, Category::RelationalDatabase, &instance, Member::Postgres, &loopback(kept));
+    let unported = outputs(Connection::Database { spelling: "shop_db", password: &password, reader: &password }, ServiceKind::RelationalDatabase, &instance, Member::Postgres, &loopback(kept));
     let want = missing.iter().map(|&port| InstancePort { instance: instance.clone(), port }).collect::<Vec<_>>();
     assert_matches!(&unported, Err(PlanError::Unported { ports }) if ports.iter().eq(&want), "a database whose record keeps {kept:?}");
     Ok(())
@@ -287,7 +288,7 @@ fn only_an_app_that_reaches_the_bucket_needs_its_proxy() -> Result<(), Failure> 
             (app.id.name().as_ref(), categories)
         })
         .collect::<BTreeMap<_, _>>();
-    assert_eq!(scopes, BTreeMap::from([("blog", vec![Category::Cache]), ("shop", vec![Category::ObjectStorage, Category::ReverseProxy]),]));
+    assert_eq!(scopes, BTreeMap::from([("blog", vec![ServiceKind::Cache]), ("shop", vec![ServiceKind::ObjectStorage, ServiceKind::ReverseProxy]),]));
     Ok(())
 }
 

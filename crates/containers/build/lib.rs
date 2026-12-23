@@ -1,13 +1,13 @@
-#![feature(default_field_values, error_reporter, impl_trait_in_assoc_type, normalize_lexically, try_blocks)]
+#![feature(default_field_values, impl_trait_in_assoc_type, normalize_lexically)]
 
-pub mod acquisition;
-pub mod closure;
+mod buildkit;
+mod definition;
+pub mod ecosystems;
 mod errors;
-pub mod recipe;
-pub mod registry;
-pub mod repository;
-pub mod snapshot;
-pub mod solve;
-pub mod transfer;
+mod source;
 
-pub use errors::{Call, ImageError, SnapshotRefusal};
+pub use buildkit::{ImageBuild, build};
+pub use definition::{ImageContent, ImageDefinition};
+pub use ecosystems::{Application, BuildInputs, Ecosystem, EcosystemError};
+pub use errors::BuildError;
+pub use source::{Refusal, Snapshot, SourceError, WorkingTree};

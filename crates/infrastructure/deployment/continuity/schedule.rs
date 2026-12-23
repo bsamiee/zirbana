@@ -1,28 +1,25 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use zirbana::definition::Document;
 use zirbana::environment::Environment;
-use zirbana::host::paths::{Directory, EngineHome, Location};
-use zirbana::host::{SYSTEM, Scope};
-use zirbana::local::CommandLine;
 use zirbana::names::Name;
-use zirbana_service_manager::endpoint::Endpoint;
-use zirbana_service_manager::jobs::{JobKey, own, recover};
-use zirbana_service_manager::schedule::{Schedule, ScheduledJob};
+use zirbana::project::Document;
+use zirbana_machine::Machine;
+use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
 
 use super::BackupError;
 use crate::DeploymentError;
 use crate::host::Host;
+use crate::machines::daemons::{manager, service_name};
 
 pub(crate) async fn schedule(document: &Document, named: &Environment, host: &Host) -> Result<(), DeploymentError> {
     let identity = format!("{}/{}", document.backend, named.id.name());
-    let name = Name::try_new(format!("backup-{}", hex::encode(&hmac_sha256::Hash::hash(identity.as_bytes())[..12]))).map_err(io::Error::other)?;
-    let (home, on) = (&host.home, Endpoint::Here(SYSTEM));
-    let job = JobKey::new(own(name.as_ref()), Scope::User);
-    recover(on, home, &job.name, NonZero::<usize>::MIN).await?;
+    let name = service_name(&format!("backup-{}", hex::encode(&hmac_sha256::Hash::hash(identity.as_bytes())[..12])));
+    let services = manager(Machine::Local, &host.home);
+    let id = ServiceId::new(name, Scope::User);
+    services.recover(&id.name, NonZero::<usize>::MIN).await?;
     let change = match (&named.backup, &named.backup_policy) {
         (Some(_), Some(policy)) => {
             let basis = basis(document, named)?;
@@ -31,20 +28,24 @@ pub(crate) async fn schedule(document: &Document, named: &Environment, host: &Ho
                 "create".to_owned(),
                 named.id.name().to_string(),
                 format!("--directory={}", text(&host.root)?),
-                format!("--home={}", text(home)?),
+                format!("--home={}", text(&host.home)?),
                 format!("--path={}", text(Path::new(&host.path))?),
                 format!("--scheduled-basis={basis}"),
             ];
-            let command = CommandLine { program: text(&host.engine)?.parse().map_err(io::Error::other)?, arguments };
-            ScheduledJob { job, schedule: Schedule::Interval(policy.every), command: &command, env: &BTreeMap::new(), cwd: Some(&host.root) }.plan(on, home).await?
+            let scheduled = ScheduledService {
+                id,
+                schedule: Schedule::Interval(policy.every.into()),
+                program: text(&host.engine)?.to_owned(),
+                arguments,
+                environment: BTreeMap::new(),
+                working_directory: Some(host.root.clone()),
+                background: false,
+            };
+            services.plan_schedule(&scheduled).await?
         }
-        _ => ScheduledJob::removal(on, home, job).await?,
+        _ => services.plan_schedule_removal(id).await?,
     };
-    change.apply(on, home).await?;
-    match fs_err::tokio::remove_file(kept_profile(home, &name)).await {
-        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed.map_err(DeploymentError::from),
-    }
+    Ok(services.apply_change(&change).await?)
 }
 
 pub fn scheduled_basis(document: &Document, environment: &Name, expected: &str) -> Result<(), DeploymentError> {
@@ -58,5 +59,3 @@ fn basis(document: &Document, named: &Environment) -> Result<String, DeploymentE
 }
 
 fn text(path: &Path) -> Result<&str, io::Error> { path.to_str().ok_or_else(|| io::Error::other(format!("cannot encode path `{}` for the supervisor", path.display()))) }
-
-fn kept_profile(home: &Path, name: &Name) -> PathBuf { EngineHome::User(home).path(Location::Directory(Directory::Store)).join(format!("{}.json", own(name.as_ref()))) }

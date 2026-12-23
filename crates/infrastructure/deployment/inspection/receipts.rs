@@ -3,17 +3,15 @@ use std::error::Report;
 
 use bollard::models::ContainerStateStatusEnum;
 use jiff::Timestamp;
-use zirbana::identity::{Id, Kind, ProcessReference};
 use zirbana::names::Name;
-use zirbana_docker::DockerError;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Label, Project, belongs, labelled};
-use zirbana_docker::rollout::{gone, inspect_container};
+use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana_docker::{Docker, DockerError, Label, Project};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use crate::DeploymentError;
 use crate::application::process::process_name;
+use crate::ownership::{WorkloadLabel, labelled};
 
 enum Evidence {
     Removed,
@@ -102,12 +100,12 @@ async fn task(
         NativeReceipt::Task { container, .. } => Some(container.as_str()),
         _ => None,
     });
-    let Some(container) = inspect_container(docker, expected.unwrap_or(&name)).await? else {
+    let Some(container) = docker.container(expected.unwrap_or(&name)).await? else {
         return Ok(Evidence::Pending("the recorded task has no visible native container"));
     };
     let labels = container.config.as_ref().and_then(|config| config.labels.as_ref());
     let reference = ProcessReference { app: app.clone(), process: process.clone() }.hostname().to_string();
-    let matches_owner = belongs(labels, project) && labelled(labels, Label::Name) == Some(name.as_str()) && labelled(labels, Label::Application) == Some(reference.as_str());
+    let matches_owner = project.owns(labels) && labelled(labels, Label::Name) == Some(name.as_str()) && labelled(labels, WorkloadLabel::Application) == Some(reference.as_str());
     let final_image = container.image.as_deref();
     let at = entry.machine().map(Id::name);
     let is_seed = matches!(id.target, OperationTarget::Seed { .. });
@@ -134,11 +132,11 @@ async fn task(
 
 async fn retirement(docker: Option<&Docker>, engine: &str, identity: &str, target: &OperationTarget) -> Result<Evidence, DockerError> {
     let Some(docker) = docker else { return Ok(Evidence::Pending("the retirement target's Docker host is unavailable")) };
-    match docker.info().await?.id.as_deref() {
+    match docker.api().info().await?.id.as_deref() {
         Some(observed) if observed == engine => {
             let missing = match target {
-                OperationTarget::Container { .. } => inspect_container(docker, identity).await?.is_none(),
-                OperationTarget::Network { .. } => gone(docker.inspect_network(identity, None).await)?.is_none(),
+                OperationTarget::Container { .. } => docker.container(identity).await?.is_none(),
+                OperationTarget::Network { .. } => docker.network(identity).await?.is_none(),
                 _ => return Ok(Evidence::Pending("the recorded retirement target is unavailable")),
             };
             Ok(if missing { Evidence::Removed } else { Evidence::Pending("the native resource remains present. Resume its retirement to remove it") })

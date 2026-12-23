@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["cli", "crates/*/*", "tests/background-work/worker", "xtask"]
+members = ["cli", "crates/*/*", "tests/crates/messaging/jobs", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -18,24 +18,41 @@ image-platforms = ["linux/amd64", "linux/arm64"]
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-bindings = { path = "crates/definition/bindings", default-features = false, version = "=0.0.0" }
+zirbana-accounts = { path = "crates/cloud/accounts", version = "=0.0.0" }
+zirbana-compute = { path = "crates/cloud/compute", version = "=0.0.0" }
+zirbana-costs = { path = "crates/cloud/costs", version = "=0.0.0" }
+zirbana-postgres = { path = "crates/databases/postgres", version = "=0.0.0" }
+zirbana-managed-databases = { path = "crates/databases/managed-databases", version = "=0.0.0" }
+zirbana-bindings = { path = "crates/definition/bindings", version = "=0.0.0" }
+zirbana-configuration = { path = "crates/definition/configuration", version = "=0.0.0" }
 zirbana-deployment = { path = "crates/infrastructure/deployment", version = "=0.0.0" }
+zirbana-dns = { path = "crates/networking/dns", version = "=0.0.0" }
 zirbana-docker = { path = "crates/containers/docker", version = "=0.0.0" }
 zirbana = { path = "crates/definition/project", version = "=0.0.0" }
+zirbana-edge = { path = "crates/networking/edge", version = "=0.0.0" }
 zirbana-filesystem = { path = "crates/hosts/filesystem", version = "=0.0.0" }
 zirbana-build = { path = "crates/containers/build", version = "=0.0.0" }
 zirbana-machine = { path = "crates/hosts/machine", version = "=0.0.0" }
+zirbana-monitoring = { path = "crates/observability/monitoring", version = "=0.0.0" }
 zirbana-telemetry = { path = "crates/observability/telemetry", version = "=0.0.0" }
+zirbana-mcp = { path = "crates/infrastructure/mcp", version = "=0.0.0" }
 zirbana-placement = { path = "crates/infrastructure/placement", version = "=0.0.0" }
 zirbana-leases = { path = "crates/hosts/leases", version = "=0.0.0" }
-zirbana-shares = { path = "crates/reconciliation/shares", version = "=0.0.0" }
+zirbana-secret-stores = { path = "crates/security/secret-stores", version = "=0.0.0" }
+zirbana-reverse-proxy = { path = "crates/networking/reverse-proxy", version = "=0.0.0" }
+zirbana-backup = { path = "crates/storage/backup", version = "=0.0.0" }
+zirbana-object-storage = { path = "crates/storage/object-storage", version = "=0.0.0" }
+zirbana-lima = { path = "crates/hosts/lima", version = "=0.0.0" }
+zirbana-registry = { path = "crates/containers/registry", version = "=0.0.0" }
 zirbana-ssh = { path = "crates/hosts/ssh", version = "=0.0.0" }
 zirbana-state = { path = "crates/infrastructure/state", version = "=0.0.0" }
 zirbana-service-manager = { path = "crates/hosts/service-manager", version = "=0.0.0" }
 zirbana-terminal = { path = "crates/hosts/terminal", version = "=0.0.0" }
-zirbana-vendors = { path = "crates/integrations/vendors", version = "=0.0.0" }
+zirbana-valkey = { path = "crates/databases/valkey", version = "=0.0.0" }
+zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
+zirbana-virtual-networks = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
-zirbana-jobs-tests = { path = "tests/background-work/worker" }
+zirbana-jobs-tests = { path = "tests/crates/messaging/jobs" }
 
 # --- [ERRORS]
 
@@ -162,7 +179,6 @@ google-cloud-billing-v1 = { version = "1.14.0", default-features = false, featur
 google-cloud-compute-v1 = { version = "4.3.0", default-features = false, features = ["instances", "machine-types", "projects", "regions", "zones", "default-rustls-provider"] }
 google-cloud-dns-v1 = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-gax = { version = "1.16.0", default-features = false, features = ["unstable-stream"] }
-google-cloud-lro = { version = "1.12.0", default-features = false }
 google-cloud-monitoring-v3 = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-sql-v1 = { version = "=2.14.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-wkt = { version = "1.12.0", default-features = false }

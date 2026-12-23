@@ -22,14 +22,15 @@ use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME,
 use serde::{Serialize, Serializer};
 use serde_with::{SerializeAs, serde_as};
 use uuid::Uuid;
-use zirbana::definition::Document;
 use zirbana::names::Name;
+use zirbana::project::Document;
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_telemetry::errors::{ExportFailure, HistoryFailure};
-use zirbana_telemetry::history::{History, Retained};
-use zirbana_telemetry::otlp::{Batch, Collector, Delivery, Signal, unix_nanos};
-use zirbana_telemetry::records::scope;
+use zirbana_telemetry::export::{Delivery, DeliveryError};
+use zirbana_telemetry::resources::instrumentation_scope;
+use zirbana_telemetry::signals::unix_nanos;
+use zirbana_telemetry::storage::{StoreError, WriteResult};
+use zirbana_telemetry::{Batch, OtlpExporter, Signal, TelemetryStore};
 
 use super::Failure;
 use crate::DeploymentError;
@@ -61,15 +62,15 @@ impl<E: Error> SerializeAs<E> for ErrorReport {
 pub struct DeliveryReport {
     pub signal: Signal,
     #[serde_as(serialize_as = "Result<_, ErrorReport>")]
-    pub retained: Result<Retained, HistoryFailure>,
+    pub retained: Result<WriteResult, StoreError>,
     #[serde_as(serialize_as = "Option<Result<_, ErrorReport>>")]
-    pub collector: Option<Result<Delivery, ExportFailure>>,
+    pub exported: Option<Result<Delivery, DeliveryError>>,
 }
 
 impl Import<'_> {
     #[must_use]
     pub fn partial(&self) -> bool {
-        self.releases.iter().flat_map(|release| &release.signals).any(|signal| signal.retained.is_err() || matches!(signal.collector, Some(Err(_) | Ok(Delivery::Rejected { .. }))))
+        self.releases.iter().flat_map(|release| &release.signals).any(|signal| signal.retained.is_err() || matches!(signal.exported, Some(Err(_) | Ok(Delivery::Rejected { .. }))))
     }
 }
 
@@ -81,17 +82,17 @@ impl fmt::Display for Import<'_> {
             release.signals.iter().try_for_each(|delivery| {
                 write!(out, "    {} · ", delivery.signal)?;
                 match &delivery.retained {
-                    Ok(Retained { sequence: Some(sequence), evicted }) => write!(out, "stored as {sequence} · {evicted} expired"),
-                    Ok(Retained { sequence: None, evicted }) => write!(out, "already stored · {evicted} expired"),
-                    Err(error) => write!(out, "history failed · {}", Report::new(error)),
+                    Ok(WriteResult { sequence: Some(sequence), evicted }) => write!(out, "stored as {sequence} · {evicted} expired"),
+                    Ok(WriteResult { sequence: None, evicted }) => write!(out, "already stored · {evicted} expired"),
+                    Err(error) => write!(out, "storage failed · {}", Report::new(error)),
                 }?;
-                match &delivery.collector {
+                match &delivery.exported {
                     Some(Ok(Delivery::Accepted { warning })) => {
-                        write!(out, " · collector accepted")?;
+                        write!(out, " · receiver accepted")?;
                         warning.iter().try_for_each(|warning| write!(out, " · {warning}"))?;
                     }
-                    Some(Ok(Delivery::Rejected { records, reason })) => write!(out, " · collector rejected {records} records · {reason}")?,
-                    Some(Err(error)) => write!(out, " · collector failed · {}", Report::new(error))?,
+                    Some(Ok(Delivery::Rejected { records, reason })) => write!(out, " · receiver rejected {records} records · {reason}")?,
+                    Some(Err(error)) => write!(out, " · export failed · {}", Report::new(error))?,
                     None => (),
                 }
                 writeln!(out)
@@ -100,7 +101,7 @@ impl fmt::Display for Import<'_> {
     }
 }
 
-pub async fn import<'document>(history: &History, collector: Option<&Collector>, document: &'document Document, target: &Target, host: &Host) -> Result<Import<'document>, DeploymentError> {
+pub async fn import<'document>(store: &TelemetryStore, exporter: Option<&OtlpExporter>, document: &'document Document, target: &Target, host: &Host) -> Result<Import<'document>, DeploymentError> {
     let environment = target.environment(document)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, Failure::Environment))?;
     let (held, _) = access_inputs(document, environment, host).await;
     let storage = environment_store(document, host, &held).await?;
@@ -111,9 +112,9 @@ pub async fn import<'document>(history: &History, collector: Option<&Collector>,
         .then(async |(revision, operations)| {
             let signals = signals(&document.backend, environment, revision, operations).into_iter().filter(|batch| !batch.is_empty());
             let signals = join_all(signals.map(async |batch| {
-                let deliver = OptionFuture::from(collector.map(|collector| collector.send(&batch)));
-                let (retained, delivered) = tokio::join!(history.record(&batch, at, Some(revision.id)), deliver);
-                DeliveryReport { signal: batch.signal(), retained, collector: delivered }
+                let deliver = OptionFuture::from(exporter.map(|exporter| exporter.send(&batch)));
+                let (retained, delivered) = tokio::join!(store.record(&batch, at, Some(revision.id)), deliver);
+                DeliveryReport { signal: batch.signal(), retained, exported: delivered }
             }))
             .await;
             Deployment { revision, signals }
@@ -218,10 +219,10 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
             (
                 (!spans.is_empty()).then(|| ResourceSpans {
                     resource: Some(resource.clone()),
-                    scope_spans: vec![ScopeSpans { scope: Some(scope()), spans, ..ScopeSpans::default() }],
+                    scope_spans: vec![ScopeSpans { scope: Some(instrumentation_scope()), spans, ..ScopeSpans::default() }],
                     ..ResourceSpans::default()
                 }),
-                ResourceLogs { resource: Some(resource), scope_logs: vec![ScopeLogs { scope: Some(scope()), log_records: logs, ..ScopeLogs::default() }], ..ResourceLogs::default() },
+                ResourceLogs { resource: Some(resource), scope_logs: vec![ScopeLogs { scope: Some(instrumentation_scope()), log_records: logs, ..ScopeLogs::default() }], ..ResourceLogs::default() },
             )
         })
         .unzip();

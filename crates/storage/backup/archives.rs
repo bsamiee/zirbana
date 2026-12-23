@@ -1,0 +1,69 @@
+use core::fmt;
+use std::collections::HashMap;
+
+use aws_sdk_s3::primitives::DateTime;
+use jiff::Timestamp;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::errors::RepositoryError;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Subject {
+    pub service: String,
+    pub name: String,
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}.{}", self.service, self.name) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Archive {
+    pub subject: Subject,
+    pub id: Uuid,
+    pub stored: Timestamp,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveFormat {
+    pub content_type: &'static str,
+    pub metadata_name: &'static str,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Subject {
+    pub(crate) fn path(&self) -> String { format!("{}/{}/", self.service, hex::encode(&self.name)) }
+
+    pub(crate) fn from_key(key: &str) -> Option<(Self, Uuid)> {
+        let (service, rest) = key.split_once('/')?;
+        let (name, id) = rest.split_once('/')?;
+        let subject = Self { service: service.to_owned(), name: String::from_utf8(hex::decode(name).ok()?).ok()? };
+        let archive = id.parse::<Uuid>().ok()?;
+        (archive.hyphenated().to_string() == id && hex::encode(&subject.name) == name).then_some((subject, archive))
+    }
+}
+
+impl Archive {
+    pub(crate) fn new(subject: &Subject, id: Uuid, modified: Option<&DateTime>, bytes: Option<i64>) -> Result<Self, RepositoryError> {
+        let stored = modified.and_then(|date| Timestamp::new(date.secs(), date.subsec_nanos().cast_signed()).ok());
+        stored
+            .zip(bytes.and_then(|bytes| u64::try_from(bytes).ok()))
+            .map(|(stored, bytes)| Self { subject: subject.clone(), id, stored, bytes })
+            .ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id })
+    }
+}
+
+impl ArchiveFormat {
+    pub(crate) fn decode<M: DeserializeOwned>(&self, key: &str, content_type: Option<&str>, metadata: Option<&HashMap<String, String>>) -> Result<Option<M>, RepositoryError> {
+        let Some(text) = metadata.filter(|_| content_type == Some(self.content_type)).and_then(|fields| fields.get(self.metadata_name)) else { return Ok(None) };
+        let decoded = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text));
+        decoded.map(Some).map_err(|source| RepositoryError::Metadata { key: key.to_owned(), source })
+    }
+}

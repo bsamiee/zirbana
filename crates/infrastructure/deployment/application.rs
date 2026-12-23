@@ -1,7 +1,7 @@
 use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
 use futures::future::join_all;
@@ -10,19 +10,17 @@ use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{OnceCell, Semaphore};
-use zirbana::application::source::Source;
-use zirbana::application::{App, Process, Setting, app_secret};
-use zirbana::category::Category;
-use zirbana::definition::Document;
+use zirbana::app::process::Process;
+use zirbana::app::source::Source;
+use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::host::paths::EngineHome;
-use zirbana::identity::{Id, Kind, Owner, ProcessReference};
 use zirbana::names::{Key, Name, VariableName};
-use zirbana::secret::Secret;
-use zirbana_docker::DockerError;
-use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_docker::project::{Project, network, session_labels};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::service::ServiceKind;
+use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::connection::{Access, Bindings, Serving};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::Instance;
@@ -30,11 +28,12 @@ use zirbana_state::record::Record;
 use zirbana_state::unit::Revision;
 
 use crate::DeploymentError;
+use crate::accounts::credentials::{Secret, app_variable};
 use crate::host::Host;
+use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
 
 pub(crate) mod image;
 pub mod process;
-pub(crate) mod replacement;
 pub(crate) mod seeds;
 
 use process::{Launch, process_name};
@@ -76,18 +75,18 @@ pub(crate) async fn launched(
     record: &Record,
     bound: NonZero<usize>,
 ) -> Result<Vec<Launch>, DeploymentError> {
-    let proxy = instances.iter().find(|instance| instance.category == Category::ReverseProxy).map(Instance::name);
+    let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
     let serving = crate::services::serving(record);
     let bindings = Bindings::new(instances);
     let schedule = zirbana_placement::scheduling::Applications::plan(document, document.apps.iter().map(|app| &app.id))
         .map_err(|error| DeploymentError::Unsupported { target: document.backend.clone(), reason: error.to_string() })?;
-    let labels = session_labels(EngineHome::User(&host.home), &project.to_string())?;
-    replacement::recovering(docker, project, Some(&labels), bound).await?;
+    let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &project.name)?);
+    docker.recover_replacements(project).await?;
     let mut requested = document
         .apps
         .iter()
         .filter_map(|app| {
-            let rows = app.processes().filter(|(_, row)| !matches!(row.once, zirbana::application::Once::Seed { .. })).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
+            let rows = app.processes().filter(|(_, row)| !matches!(row.once, zirbana::app::process::Once::Seed { .. })).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
             (!rows.is_empty()).then(|| {
                 let plain = plain(app, None);
                 let configuration = match app.source {
@@ -103,9 +102,7 @@ pub(crate) async fn launched(
         })
         .collect::<BTreeMap<_, _>>();
     if !document.apps.is_empty() {
-        let mut bridge = network(project);
-        bridge.labels.get_or_insert_default().extend(labels.clone());
-        docker.ensure_network(bridge).await?;
+        docker.ensure_network(project, project.network()).await?;
     }
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in schedule.waves {
@@ -120,14 +117,14 @@ pub(crate) async fn launched(
         wave.retain(|app| !seed_failures.iter().any(|failed| failed.app == *app.name()));
         rejected.extend(seed_failures);
         let current = wave.iter().filter_map(|app| requested.remove(app)).collect();
-        let (running, failures) = reconciled((docker, daemon, project), host, &document.backend, current, process::Mode::Session(&labels), None, bound).await?;
+        let (running, failures) = reconciled((docker, daemon, project), host, &document.backend, current, process::Mode::Session, None, bound).await?;
         rejected.extend(failures);
         started.extend(running);
     }
     if let Some(rejected) = NEVec::try_from_vec(rejected) {
         return Err(DeploymentError::Applications(rejected));
     }
-    retired(docker, project, Some(&labels), &started, bound).await?;
+    retire(docker, project, &started, bound).await?;
     Ok(started)
 }
 
@@ -176,7 +173,7 @@ pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: Option<&BTreeSet
     })
 }
 
-pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(), DeploymentError> { Ok(docker.ensure_network(network(project)).await.map(drop)?) }
+pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(), DeploymentError> { Ok(docker.ensure_network(project, project.network()).await.map(drop)?) }
 
 async fn reconciled(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
@@ -197,7 +194,7 @@ async fn reconciled(
             let rows = rows.into_iter().map(|(name, row, replica)| process::settings(app, (name, row)).map(|settings| (name, row, replica, settings))).collect::<Result<Vec<_>, _>>()?;
             let (variables, site) = configuration?;
             let image = match images {
-                Some(images) => images.get(&app.id).cloned().ok_or_else(|| zirbana_build::ImageError::Unanswered { subject: app.id.to_string() })?,
+                Some(images) => images.get(&app.id).cloned().ok_or_else(|| DockerError::Missing { subject: app.id.to_string() })?,
                 None => {
                     let _loading = starting.acquire().await.map_err(std::io::Error::other)?;
                     let input = match app.source {
@@ -227,17 +224,25 @@ async fn reconciled(
     Ok(join_all(app_results).await.into_iter().flatten().partition_result())
 }
 
-pub(crate) async fn promoted(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> { retired(docker, project, None, launched, bound).await }
+pub(crate) async fn promote(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let handovers = stream::iter(launched.iter().filter(|launch| launch.continuous())).map(async |launch| docker.complete_handover(project, &launch.name).await);
+    let failures = handovers.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await;
+    NEVec::try_from_vec(failures.into_iter().flatten().collect()).map_or(Ok(()), |failures: NEVec<DockerError>| Err(DeploymentError::from(failures)))?;
+    retire(docker, project, launched, bound).await
+}
 
-async fn retired(docker: &Docker, project: &Project, labels: Option<&HashMap<String, String>>, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let containers = replacement::listed(docker, project, labels).await?;
-    let wanted = launched.iter().filter(|answer| answer.continuous()).map(|answer| answer.name.as_str()).collect::<BTreeSet<_>>();
-    let obsolete = containers.into_iter().filter(|container| !replacement::retained(container) && !container.names.iter().flatten().any(|name| wanted.contains(name.trim_start_matches('/'))));
+async fn retire(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let wanted = launched.iter().filter(|launch| launch.continuous()).map(|launch| launch.name.as_str()).collect::<BTreeSet<_>>();
+    let owner = project.labels();
+    let obsolete = docker.project_containers(project).await?.into_iter().filter(|held| {
+        let labels = held.labels.as_ref();
+        labelled(labels, WorkloadLabel::Application).is_some()
+            && has_same_owner(labels, Some(&owner))
+            && project.runs_currently(held)
+            && !held.names.iter().flatten().any(|name| wanted.contains(name.trim_start_matches('/')))
+    });
     let removed = stream::iter(obsolete)
-        .map(async |container| {
-            let id = container.id.ok_or_else(|| DockerError::Unanswered { subject: project.to_string() })?;
-            zirbana_docker::rollout::retired(docker, &id).await
-        })
+        .map(async |held| docker.stop_and_remove(&held.id.ok_or_else(|| DockerError::Missing { subject: project.to_string() })?).await)
         .buffer_unordered(bound.get())
         .filter_map(async |result| result.err())
         .collect::<Vec<_>>()
@@ -277,7 +282,7 @@ fn deployed_values(app: &App, plain: &BTreeMap<&Key, &str>, values: Vec<(Variabl
         .filter(|(key, setting)| matches!(setting, Setting::Secret) && !provided.contains_key(&VariableName::from(*key)))
         .map(|(key, _)| Refusal::Unresolved {
             subject: Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }),
-            names: Subject::Secret(Secret::Named(app_secret(&app.id, key))),
+            names: Subject::Secret(Secret::Named(app_variable(&app.id, key)).to_string()),
             within: Subject::Backend.into(),
         })
         .collect();
@@ -295,10 +300,10 @@ pub(crate) fn settings(app: &App) -> Result<BTreeMap<VariableName, OsString>, De
             let value = match setting {
                 Setting::Plain(value) => OsString::from(value),
                 Setting::Secret => {
-                    let source = app_secret(&app.id, key);
+                    let source = app_variable(&app.id, key);
                     std::env::var_os(source.as_ref()).ok_or_else(|| Refusal::Unresolved {
                         subject: Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }),
-                        names: Subject::Secret(Secret::Named(source)),
+                        names: Subject::Secret(Secret::Named(source).to_string()),
                         within: Box::new(Subject::Local),
                     })?
                 }

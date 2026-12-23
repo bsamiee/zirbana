@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use uuid::Uuid;
 use zirbana::errors::{Refusal, Rule};
-use zirbana::identity::Kind;
 use zirbana::names::Name;
+use zirbana::reference::Kind;
 
 // --- [SCOPE] ---------------------------------------------------------------------------
 

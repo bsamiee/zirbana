@@ -1,15 +1,35 @@
-# Local sessions and fixtures
+# Leases
 
-`zirbana-leases` runs a daemon over asynchronous streams, shares resources between live connections and cleans up each label independently. Fixture relays use the same line-delimited JSON-RPC transport to acquire and release service resources. The crate uses the nightly Rust toolchain pinned by the workspace.
+`zirbana-leases` holds resources for the processes using them and cleans up after the last one, even when a process is killed. A shared lease has a key and many holders. An exclusive lease has a handle, one holder and the values its provider returned.
 
-## Session ownership
+```rust
+use core::time::Duration;
+use std::path::PathBuf;
 
-Run `server::serve` with a stream of accepted connections, a `Policy`, a cleanup callback and a shutdown future. A client can hold several labels on the same connection. Closing a connection drops its pending requests immediately. Grace starts only for labels that lose their last holder. `Client::release_now` waits for cleanup when the release removes the last owner. A timed hold survives its client's disconnect until its deadline or an explicit stop. `Client::renew` extends its deadline. `Client::status` reports the remaining owners and cleanup state.
+use zirbana_leases::endpoint::Endpoint;
+use zirbana_leases::server::{Outcome, Policy, Stop};
+use zirbana_leases::{LeaseError, LeaseKey};
 
-The Unix `endpoint::Endpoint` owns the rendezvous files. Acquire a claim before preparing the workspace, bind it after preparation, and report readiness once the listener is available. Keep the guard returned by `Bound::serve` through final cleanup. `Endpoint::hold_or_start` serializes startup and verifies the listener’s process. It keeps the rendezvous lock until the server accepts the first hold, so idle shutdown cannot race admission. Startup and admission share one timeout. `Endpoint::try_reclaim` returns an exclusive guard for abandoned resources.
+async fn serve(folder: PathBuf) -> Result<Stop, LeaseError> {
+    let endpoint = Endpoint { socket: folder.join("leases.sock"), socket_lock: folder.join("leases.sock.lock"), session_lock: folder.join("leases.lock") };
+    let listener = endpoint.claim()?.bind()?;
+    let policy = Policy { grace: Duration::from_secs(10), idle: Some(Duration::from_mins(1)), .. };
+    let clean = async |key: &LeaseKey| std::fs::remove_dir_all(folder.join(key.as_ref()));
+    let (Outcome { stop, .. }, _locks) = listener.serve(policy, clean, core::future::pending()).await;
+    stop
+}
+```
 
-## Fixture ownership
+## Shared leases
 
-A `fixture::Client` attaches to a relay and submits a `fixture::Acquisition` to obtain a typed binding. `acquire_all` pipelines requests and returns an outcome in input order. Release a binding by its handle or close the client to release all resources the connection owns. On input EOF the relay finishes accepted requests, flushes replies and releases remaining resources. Losing the session lease or the output stream cancels pending work. Final release failures retain their resource and cause.
+`Client::hold` keeps a key while the connection lives, and `hold_for` keeps it for a stated time that `renew` extends. When the last holder leaves, the server waits `Policy::grace` and calls the cleanup function. `release_now` skips the wait and returns after cleanup. `status` lists holders, waiters and failed cleanups.
 
-The relay writes its label in the initial response with ID zero. Send one newline-terminated JSON-RPC 2.0 request per line. Method `fixture` accepts `{request, instance, ttl_ms}` with optional `instance` and `ttl_ms`. A successful acquisition returns `{handle, values}`. Method `release` accepts `{handle}` and returns null on success. A `$/cancel` notification with `{id}` cancels the corresponding acquisition. Cooperative drivers registered through `run_cancellable` receive the request's cancellation token.
+`endpoint::Endpoint` starts one server per host on demand. `hold_or_start` connects, or starts the server and proves the process that answers is the one it started. The locks it takes keep an idle server from exiting between the connection and the first hold. `try_reclaim` returns the locks of a server that is gone.
+
+## Exclusive leases
+
+`server::Exclusive::serve` answers one connection, such as a test runner's standard streams. `Client::attach` reads the key the server announces, `acquire` requests a resource and returns its handle and values, and `return_lease` gives it back. `acquire_all` sends requests together and returns results in their order. At the end of input the server finishes accepted requests, replies and releases what remains. Failed releases return with their resource.
+
+## Protocol
+
+Both sides exchange newline-terminated JSON-RPC 2.0. An exclusive server first answers request 0 with its key. Method `fixture` takes `{request, instance, ttl_ms}` and returns `{handle, values}`. Method `release` takes `{handle}`. Notification `$/cancel` with `{id}` cancels a pending request.

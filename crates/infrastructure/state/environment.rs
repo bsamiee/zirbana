@@ -13,9 +13,9 @@ use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
 use uuid::Uuid;
-use zirbana::identity::{Id, Kind};
+use zirbana::decoding::read;
 use zirbana::names::Name;
-use zirbana::wire::read;
+use zirbana::reference::{Id, Kind};
 
 use crate::bucket::{Lock, ObjectKind, StateKey, Store};
 use crate::errors::{StateFailure, StateLocation, released};

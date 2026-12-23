@@ -12,16 +12,15 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::{Serialize, Serializer};
 use serde_with::{SerializeAs, serde_as};
-use zirbana::definition::Document;
 use zirbana::machine::{ExistingPolicy, Server};
-use zirbana::names::Name;
-use zirbana_vendors::VendorsError;
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::billing::{Bill, Scope};
-use zirbana_vendors::capacity::{Offering, observe};
+use zirbana::names::{Name, VariableName};
+use zirbana::project::Document;
+use zirbana_compute::offers::Offer;
+use zirbana_costs::charges::{Details, Statement};
 
 use super::Failure;
 use crate::DeploymentError;
+use crate::accounts::{AccountError, Accounts, BillingScope};
 use crate::host::Host;
 use crate::inventory::access_inputs;
 use crate::plan::Target;
@@ -46,8 +45,9 @@ impl<E: Error> SerializeAs<E> for ErrorReport {
 #[derive(Debug, Serialize)]
 pub struct Quote<'document> {
     pub machines: Vec<&'document Name>,
+    pub account: Option<&'document VariableName>,
     #[serde_as(serialize_as = "Result<_, ErrorReport>")]
-    pub evidence: Result<Option<Offering>, VendorsError>,
+    pub evidence: Result<Option<Offer>, AccountError>,
 }
 
 #[derive(Debug, Serialize)]
@@ -60,10 +60,15 @@ pub struct Billing<'document> {
 #[serde_as]
 #[derive(Debug, Serialize)]
 pub struct Account<'document> {
-    pub scope: Scope<'document>,
+    pub scope: BillingScope<'document>,
     pub environment_machines: Vec<&'document Name>,
     #[serde_as(serialize_as = "Result<_, ErrorReport>")]
-    pub evidence: Result<Bill, VendorsError>,
+    pub evidence: Result<Statement, AccountError>,
+}
+
+impl Report<'_> {
+    #[must_use]
+    pub fn partial(&self) -> bool { self.quotes.iter().any(|quote| quote.evidence.is_err()) || self.billing.iter().flat_map(|billing| &billing.accounts).any(|account| account.evidence.is_err()) }
 }
 
 impl fmt::Display for Report<'_> {
@@ -74,7 +79,7 @@ impl fmt::Display for Report<'_> {
             match &quote.evidence {
                 Ok(Some(offering)) => {
                     write!(out, "{}", offering.provider)?;
-                    offering.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
+                    quote.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
                     writeln!(out, " · {offering}")
                 }
                 Ok(None) => writeln!(out, "no catalog quote"),
@@ -87,7 +92,7 @@ impl fmt::Display for Report<'_> {
             billing.accounts.iter().try_for_each(|account| {
                 write!(out, "  {} · ", account.environment_machines.iter().format(", "))?;
                 match &account.evidence {
-                    Ok(bill) => write_bill(out, bill),
+                    Ok(statement) => write_statement(out, statement),
                     Err(error) => writeln!(out, "billing failed · {}", std::error::Report::new(error)),
                 }
             })?;
@@ -96,75 +101,39 @@ impl fmt::Display for Report<'_> {
     }
 }
 
-fn write_bill(out: &mut fmt::Formatter<'_>, bill: &Bill) -> fmt::Result {
-    let usage = match bill {
-        Bill::Aws { account, usage } => {
-            writeln!(out, "AWS account {account}")?;
-            usage
-        }
-        Bill::Azure { subscription, usage } => {
-            writeln!(out, "Azure subscription {subscription}")?;
-            usage
-        }
-        Bill::Digitalocean { team, balance, usage } => {
-            write!(out, "DigitalOcean")?;
-            team.iter().try_for_each(|team| write!(out, " team {team}"))?;
+fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::Result {
+    write!(out, "{}", statement.provider)?;
+    statement.billing_account_id.iter().try_for_each(|account| write!(out, " account {account}"))?;
+    match &statement.details {
+        Some(Details::Balance(balance)) => {
             writeln!(out)?;
-            balance.iter().filter(|balance| balance.account.is_some() || balance.month_to_date.is_some() || balance.month_to_date_usage.is_some() || balance.generated_at.is_some()).try_for_each(
-                |balance| {
-                    write!(out, "    balance")?;
-                    balance.account.iter().try_for_each(|account| write!(out, " · account {account}"))?;
-                    balance.month_to_date.iter().try_for_each(|amount| write!(out, " · month-to-date {amount}"))?;
-                    balance.month_to_date_usage.iter().try_for_each(|amount| write!(out, " · usage {amount}"))?;
-                    balance.generated_at.iter().try_for_each(|at| write!(out, " · {at}"))?;
-                    writeln!(out)
-                },
-            )?;
-            usage
+            let amounts = [("account", balance.account), ("month-to-date", balance.month_to_date), ("usage", balance.month_to_date_usage)];
+            amounts.into_iter().filter_map(|(name, amount)| Some((name, amount?))).try_for_each(|(name, amount)| writeln!(out, "    balance · {name} {amount}"))?;
+            balance.generated_at.iter().try_for_each(|at| writeln!(out, "    balance · reported {at}"))
         }
-        Bill::Google { project, account, enabled, usage } => {
-            write!(out, "Google Cloud project {project}")?;
-            account.iter().try_for_each(|account| write!(out, " · {account}"))?;
-            writeln!(
-                out,
-                " · {}",
-                match enabled {
-                    true => "billing enabled",
-                    false => "billing disabled",
-                }
-            )?;
-            usage
-        }
-        Bill::Hostinger { subscriptions, .. } => {
-            writeln!(out, "Hostinger · {} subscriptions", subscriptions.len())?;
-            return subscriptions.iter().try_for_each(|subscription| {
+        Some(Details::ProjectBilling(billing)) => writeln!(out, " · project {} · billing {}", billing.project, if billing.enabled { "enabled" } else { "disabled" }),
+        Some(Details::Subscriptions(subscriptions)) => {
+            writeln!(out, " · {} subscriptions", subscriptions.len())?;
+            subscriptions.iter().try_for_each(|subscription| {
                 write!(out, "    {}", subscription.id)?;
                 [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
                 subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next billing {at}"))?;
                 subscription.expires_at.iter().try_for_each(|at| write!(out, " · expires {at}"))?;
-                subscription.is_auto_renewed.iter().try_for_each(|renew| {
-                    write!(
-                        out,
-                        " · {}",
-                        match renew {
-                            true => "auto-renew",
-                            false => "no auto-renew",
-                        }
-                    )
-                })?;
+                subscription.is_auto_renewed.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
                 writeln!(out)
-            });
+            })
         }
-    };
-    usage.charges.iter().try_for_each(|charge| {
-        write!(out, "    {} · {} {}", charge.date, charge.amount, charge.currency)?;
-        [charge.region.as_deref(), charge.meter.as_deref(), charge.resource.as_deref(), charge.group.as_deref(), charge.estimated.then_some("estimated")]
+        Some(_) | None => writeln!(out),
+    }?;
+    statement.charges.iter().try_for_each(|charge| {
+        write!(out, "    {} · {} {}", charge.period_start, charge.billed_cost, charge.billing_currency)?;
+        [charge.region_id.as_deref(), charge.service_name.as_deref(), charge.sku_id.as_deref(), charge.resource_id.as_deref(), charge.description.as_deref(), charge.estimated.then_some("estimated")]
             .into_iter()
             .flatten()
             .try_for_each(|part| write!(out, " · {part}"))?;
         writeln!(out)
     })?;
-    usage.unresolved.iter().try_for_each(|reason| writeln!(out, "    Unknown · {reason}"))
+    statement.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))
 }
 
 pub async fn read<'document>(document: &'document Document, target: &Target, host: &Host, parallel: NonZero<usize>, billed: Option<Range<Date>>) -> Result<Report<'document>, DeploymentError> {
@@ -183,13 +152,16 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
         _ => catalog.entry(&machine.capacity).or_default().push(machine.id.name()),
     });
     let at = Timestamp::now();
-    let quotes = stream::iter(catalog).map(async |(capacity, machines)| Quote { machines, evidence: observe(capacity, &accounts, at).await }).buffered(parallel.get()).collect();
+    let quotes = stream::iter(catalog)
+        .map(async |(capacity, machines)| Quote { machines, account: capacity.credential_scope(), evidence: accounts.offer(capacity, at).await })
+        .buffered(parallel.get())
+        .collect();
     let billing = OptionFuture::from(billed.map(async |dates| {
         let mut requested = BTreeMap::<_, Vec<_>>::new();
         let mut unsupported = Vec::new();
         let machines = environment.machines.iter().map(|machine| (machine.id.name(), &machine.capacity));
         let retiring = environment.retire_machines.iter().map(|retired| (retired.machine.name(), &retired.capacity));
-        machines.chain(retiring).for_each(|(name, capacity)| match Scope::of(capacity) {
+        machines.chain(retiring).for_each(|(name, capacity)| match BillingScope::of(capacity) {
             Some(scope) => requested.entry(scope).or_default().push(name),
             None => unsupported.push(name),
         });
@@ -197,7 +169,7 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
             .map(async |(scope, mut environment_machines)| {
                 environment_machines.sort_unstable();
                 environment_machines.dedup();
-                Account { scope, environment_machines, evidence: scope.read(&accounts, dates.clone()).await }
+                Account { scope, environment_machines, evidence: accounts.statement(scope, dates.clone()).await }
             })
             .buffered(parallel.get())
             .collect()

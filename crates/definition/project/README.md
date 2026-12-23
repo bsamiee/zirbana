@@ -1,24 +1,24 @@
-# [DOCUMENT]
+# zirbana
 
-Zirbana document reads and compiles backend declarations emitted by the TypeScript and Python SDKs. Rust callers can construct and compile the same definitions.
-
-## [01]-[DEFINITIONS]
-
-Use `Project::from_json` to decode a declaration and resolve its static requirements. The project owns the document and indexes its applications and environments by name.
+Definition of a company's backend as Rust values: apps, what they use, environments, machines, networks and routes. Build it in Rust or read the JSON document another language printed, check it whole and print its JSON Schema.
 
 ```rust
-use zirbana::definition::Project;
-use zirbana::names::Name;
+use zirbana::app::source::Image;
+use zirbana::app::source::Source;
+use zirbana::{App, Document, Environment};
 
-let project = Project::from_json(json)?;
-let production: Name = "production".parse()?;
-let selected = project.environment(&production);
+fn main() -> Result<(), Box<dyn core::error::Error>> {
+    let image: Image = "docker.io/library/nginx@sha256:5f6331ca5f4e2af66746bb0898921452ecf71e224aba46f2665e8d2467dbcf0c".parse()?;
+    let mut document = Document::new("studio".parse()?);
+    document.apps.push(App::new("app:web".parse()?, Source::Image(image)));
+    document.environments.push(Environment::new("environment:production".parse()?));
+
+    let project = document.compile()?;
+    project.document().write_json(std::io::stdout())?;
+    Ok(())
+}
 ```
 
-Use `Document::decode` to read a declaration without compiling it. Call `Document::compile` after editing the declaration. `Document::schema` describes the wire format. `definition::DocumentError` carries the JSON path for a shape error. Each semantic refusal retains the primary declaration path and any related paths. Use `Sites` to resolve those paths to source files and lines.
-
-## [02]-[TYPES]
-
-A process reference keeps its application and process identities when stored under a request key. Release tasks use `Once::Release`. Database seeds use `Once::Seed` with a PostgreSQL request key from the same app.
-
-Named environments own machine assets, placements and networks. `machine::Retirement` names the recorded machine and its storage disposition. `network::vpc::VirtualNetwork` describes a private routing domain and its provider. Backup policy sets when attempts run and how many copies to retain. The engine's state store and backup bucket have separate configurations.
+- `Document::decode` reads one document and reports the JSON path of a malformed value. `Document::compile` checks names, references, cycles and conflicting options together and returns every refusal
+- `diagnostics::SourceMap` turns the path of a refusal into the file and line that wrote it
+- `Document::schema` describes the document with the annotations [`zirbana-bindings`](../bindings) builds other languages from

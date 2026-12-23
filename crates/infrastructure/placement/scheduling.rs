@@ -13,18 +13,19 @@ use petgraph::graph::DiGraph;
 use petgraph::unionfind::UnionFind;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use zirbana::application::Once;
-use zirbana::catalog::{Member, Routing, interface};
-use zirbana::category::Category;
-use zirbana::definition::Document;
-use zirbana::environment::{Environment, Move, Target};
+use zirbana::app::process::Once;
+use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject, grouped};
-use zirbana::identity::{Id, Kind, ProcessReference};
-use zirbana::measure::Size;
 use zirbana::names::Name;
-use zirbana::service::Request;
+use zirbana::project::Document;
+use zirbana::quantities::Size;
+use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::resource::Request;
+use zirbana::route::Target;
+use zirbana::service::{Move, ServiceKind};
 
 use crate::PlanError;
+use crate::catalog::{Member, Routing, interface};
 use crate::connection::{Binding, Bindings};
 use crate::errors::PlacementConflict;
 use crate::network::Routes;
@@ -261,7 +262,7 @@ impl<Machines, Processes> Placement<Machines, Processes> {
         let instances = self.resources.instances.iter().filter_map(|instance| {
             let Hosting::Machine { member, on } = &instance.placed.form else { return None };
             let memory = match member {
-                Member::Redis | Member::Valkey => zirbana::catalog::redis::memory_limit(instance.category),
+                Member::Redis | Member::Valkey => crate::catalog::memory_limit(instance.category),
                 _ => None,
             };
             Some(Assignment {
@@ -321,7 +322,7 @@ impl<Machines, Processes> Placement<Machines, Processes> {
                                     Hosting::Machine { .. } => {
                                         let private = matches!(
                                             binding.instance.category,
-                                            Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::ObjectStorage | Category::Stream | Category::Queue
+                                            ServiceKind::RelationalDatabase | ServiceKind::Cache | ServiceKind::KeyValue | ServiceKind::ObjectStorage | ServiceKind::Stream | ServiceKind::Queue
                                         );
                                         Some((Workload::Instance(binding.instance.name().clone()), private))
                                     }
@@ -506,9 +507,9 @@ impl Schedule {
             .flat_map(|(sources, destinations)| sources.keys().cartesian_product(destinations.keys()));
         let private_paths = paths.clone().selected(&gateway.chain(services).collect());
         let mut machine = |workload: Workload| assigned.remove(&workload).and_then(|assignments| assignments.into_keys().next()).ok_or_else(|| take(workload));
-        let containers = resources.containers.into_iter().map(|container| machine(Workload::Container(container.id.clone())).map(|on| zirbana::local::Container { on, ..container }));
+        let containers = resources.containers.into_iter().map(|container| machine(Workload::Container(container.id.clone())).map(|on| zirbana::container::Container { on, ..container }));
         let containers = containers.collect::<Result<Vec<_>, _>>()?;
-        let daemons = resources.daemons.into_iter().map(|daemon| machine(Workload::Daemon(daemon.id.clone())).map(|on| zirbana::local::Daemon { on, ..daemon }));
+        let daemons = resources.daemons.into_iter().map(|daemon| machine(Workload::Daemon(daemon.id.clone())).map(|on| zirbana::daemon::Daemon { on, ..daemon }));
         let daemons = daemons.collect::<Result<Vec<_>, _>>()?;
         let mut instances = resources
             .instances

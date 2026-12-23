@@ -20,15 +20,18 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
 #[cfg(target_os = "macos")]
-use zirbana::definition::DocumentError;
+use zirbana::app::process::Supervision;
+use zirbana::app::process::{Restart, Start};
 #[cfg(target_os = "macos")]
-use zirbana::definition::{Project, Schema};
+use zirbana::daemon::Daemon;
+use zirbana::daemon::Scope;
 #[cfg(target_os = "macos")]
-use zirbana::host::{Os, Scope};
+use zirbana::host::Os;
 #[cfg(target_os = "macos")]
-use zirbana::local::Daemon;
+use zirbana::project::DocumentError;
 #[cfg(target_os = "macos")]
-use zirbana::process::{Keep, Restart, Start};
+use zirbana::project::Project;
+use zirbana::project::Version;
 use zirbana_docker::DockerError;
 use zirbana_docker::endpoint::Docker;
 use zirbana_leases::SessionError;
@@ -54,8 +57,8 @@ pub(crate) fn unique(purpose: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>> {
-    let document = json!({ "schema": Schema::VERSION, "backend": backend, "local": { "daemons": rows } });
+pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>> {
+    let document = json!({ "schema": Version::VERSION, "backend": backend, "local": { "daemons": rows } });
     let project = Project::from_json(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
     resolved(project.document(), system).map(|resources| resources.daemons).map_err(|refusals| {
         let diagnostics = refusals.into_nonempty_iter().map(|refusal| project.diagnostic(None, refusal)).collect();
@@ -107,7 +110,7 @@ pub(crate) async fn removed(docker: &Docker, ids: Vec<String>) -> io::Result<()>
 
 pub(crate) async fn session(home: &Path) -> io::Result<Child> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_zirbana"))
-        .args(["session", "serve", "--due", "2s", "--idle", "5s", "--home"])
+        .args(["internal", "leases", "--grace", "2s", "--idle", "5s", "--home"])
         .arg(home)
         .env("HOME", home)
         .env("DOCKER_HOST", endpoint::docker_host()?)

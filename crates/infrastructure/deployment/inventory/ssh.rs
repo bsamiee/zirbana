@@ -11,22 +11,19 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::Serialize;
 use serde::ser::SerializeMap;
-use zirbana::identity::ProcessReference;
 use zirbana::names::Name;
-use zirbana_docker::DockerError;
-use zirbana_docker::access::{GROUP, RELEASE};
-use zirbana_docker::endpoint::dialed;
-use zirbana_docker::project::{Label, Project, belongs, labelled};
+use zirbana::reference::ProcessReference;
+use zirbana_docker::{DockerError, Label, Project};
 use zirbana_machine::MachineError;
-use zirbana_machine::access::DockerState;
-use zirbana_machine::host::Host;
-use zirbana_machine::network::Interface;
-use zirbana_machine::storage::Filesystem;
+use zirbana_machine::docker::{GROUP, Installation, RELEASE};
+use zirbana_machine::facts::Host;
+use zirbana_machine::facts::network::Interface;
+use zirbana_machine::facts::storage::Filesystem;
 use zirbana_placement::resources::Run;
 use zirbana_placement::scheduling::Limits;
-use zirbana_ssh::connection::Connection;
 
 use crate::application::process::process_name;
+use crate::ownership::{WorkloadLabel, labelled};
 use crate::{DeploymentError, DriverError};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -54,7 +51,7 @@ pub enum Accelerators {
     Available {
         assignable: u32,
         #[serde(skip)]
-        inventory: zirbana_machine::devices::Accelerators,
+        inventory: zirbana_docker::devices::Accelerators,
     },
     Unavailable {
         error: String,
@@ -121,16 +118,16 @@ impl<'placement> GpuWorkloads<'placement> {
         let name = container.name.as_deref()?.trim_start_matches('/');
         let workload = self.0.get(name)?;
         let labels = container.config.as_ref()?.labels.as_ref();
-        let application = labelled(labels, Label::Application).and_then(|host| ProcessReference::from_hostname(host).ok());
+        let application = labelled(labels, WorkloadLabel::Application).and_then(|host| ProcessReference::from_hostname(host).ok());
         (workload.replica.is_some()
-            && belongs(labels, project)
+            && project.owns(labels)
             && labelled(labels, Label::Session).is_none()
             && labelled(labels, Label::Name) == Some(name)
             && application.as_ref() == Some(workload.process))
         .then_some(name)
     }
 
-    pub(crate) fn claim(self, target: &Name, inventory: &zirbana_machine::devices::Accelerators) -> Result<BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>, DeploymentError> {
+    pub(crate) fn claim(self, target: &Name, inventory: &zirbana_docker::devices::Accelerators) -> Result<BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>, DeploymentError> {
         let mut claimed = inventory.claim(&self.requests()).map_err(DriverError::from)?;
         self.0
             .into_iter()
@@ -237,16 +234,16 @@ impl fmt::Display for Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn observe(connection: &Connection, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<Observation, DeploymentError> {
-    let engine = dialed(connection);
+pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<Observation, DeploymentError> {
+    let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection));
     let active = async {
         let engine = engine.as_ref().map_err(|error| Report::new(error).to_string())?;
         let containers = engine.project_containers(project).await.map_err(|error| Report::new(error).to_string())?;
         Ok::<_, String>(
             containers
                 .into_iter()
-                .filter(|native| native.id.is_some() && native.state == Some(ContainerSummaryStateEnum::RUNNING) && project.current_container(native))
-                .filter_map(|native| ProcessReference::from_hostname(labelled(native.labels.as_ref(), Label::Application)?).ok())
+                .filter(|native| native.id.is_some() && native.state == Some(ContainerSummaryStateEnum::RUNNING) && project.runs_currently(native))
+                .filter_map(|native| ProcessReference::from_hostname(labelled(native.labels.as_ref(), WorkloadLabel::Application)?).ok())
                 .counts()
                 .into_iter()
                 .collect(),
@@ -254,7 +251,7 @@ pub(crate) async fn observe(connection: &Connection, project: &Project, workload
     };
     let (host, running) = tokio::join!(collect(connection, engine.as_ref(), project, workloads, bound), active);
     let host = host?;
-    let bootstrap = matches!(host.docker, Docker::Unavailable { .. }) && DockerState::observe(connection, GROUP).await.is_ok_and(|state| !state.changes(&RELEASE).is_empty());
+    let bootstrap = matches!(host.docker, Docker::Unavailable { .. }) && Installation::observe(&connection.clone().into(), GROUP).await.is_ok_and(|state| !state.changes(&RELEASE).is_empty());
     let (running, running_error) = match running {
         Ok(running) => (running, None),
         Err(error) => (BTreeMap::new(), Some(error)),
@@ -263,8 +260,8 @@ pub(crate) async fn observe(connection: &Connection, project: &Project, workload
 }
 
 pub(crate) async fn reached(
-    connection: &Connection,
-    engine: &zirbana_docker::endpoint::Docker,
+    connection: &zirbana_ssh::Client,
+    engine: &zirbana_docker::Docker,
     project: &Project,
     workloads: &GpuWorkloads<'_>,
     bound: NonZero<usize>,
@@ -273,18 +270,19 @@ pub(crate) async fn reached(
 }
 
 async fn collect(
-    connection: &Connection,
-    engine: Result<&zirbana_docker::endpoint::Docker, &DockerError>,
+    connection: &zirbana_ssh::Client,
+    engine: Result<&zirbana_docker::Docker, &DockerError>,
     project: &Project,
     workloads: &GpuWorkloads<'_>,
     bound: NonZero<usize>,
 ) -> Result<Observation, DeploymentError> {
+    let host = zirbana_machine::Machine::from(connection.clone());
     let docker = async {
         let engine = engine.map_err(|error| Report::new(error).to_string())?;
-        let info = engine.info().await.map_err(|error| Report::new(error).to_string())?;
+        let info = engine.api().info().await.map_err(|error| Report::new(error).to_string())?;
         let storage = async {
             match info.docker_root_dir.as_deref().filter(|path| !path.is_empty()) {
-                Some(path) => match Filesystem::observe(connection, Path::new(path)).await {
+                Some(path) => match Filesystem::observe(&host, Path::new(path)).await {
                     Ok(filesystem) => Storage::Observed { filesystem: Box::new(filesystem) },
                     Err(error) => Storage::Unreadable { storage_error: Report::new(error).to_string() },
                 },
@@ -292,7 +290,7 @@ async fn collect(
             }
         };
         let accelerators = OptionFuture::from((!workloads.0.is_empty()).then(async || {
-            let observed = zirbana_machine::devices::Accelerators::observe(engine, connection, info.discovered_devices.as_deref(), bound, |container| workloads.predecessor(project, container)).await;
+            let observed = zirbana_docker::devices::Accelerators::observe(engine.api(), &host, info.discovered_devices.as_deref(), bound, |container| workloads.predecessor(project, container)).await;
             match observed {
                 Ok(inventory) => Accelerators::Available { assignable: inventory.available(&workloads.requests()), inventory },
                 Err(error) => Accelerators::Unavailable { error: Report::new(error).to_string() },
@@ -314,7 +312,7 @@ async fn collect(
             accelerators,
         ))
     };
-    let (machine, docker, interfaces) = tokio::join!(Host::observe(connection), Box::pin(docker), Interface::observe(connection));
+    let (machine, docker, interfaces) = tokio::join!(Host::observe(&host), Box::pin(docker), Interface::observe(&host));
     let (docker, accelerators) = docker.unwrap_or_else(|error| (Docker::Unavailable { error }, None));
     let connectivity = interfaces.map_err(Arc::new);
     Ok(Observation { machine: machine.map_err(DriverError::from)?, docker, connectivity, accelerators, running: BTreeMap::new(), running_error: None, bootstrap: false })

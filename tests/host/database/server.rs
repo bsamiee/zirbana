@@ -8,23 +8,25 @@ use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection, PgConnection};
-use zirbana::catalog::postgres::installation::Installation;
-use zirbana::catalog::postgres::{Extension, POOLER_PORT, PORT};
-use zirbana::catalog::traefik::{FRONTS, USER};
-use zirbana::catalog::{Member, ServiceMode, Upload, form};
-use zirbana::category::Category;
 use zirbana::names::Name;
-use zirbana::secret::Generated;
+use zirbana::resource::postgres::Extension;
+use zirbana::service::ServiceKind;
 use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
 use zirbana_deployment::DriverError;
+use zirbana_deployment::ingress::proxies::listeners;
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
+use zirbana_deployment::services::definitions::traefik::{FRONTS, USER};
+use zirbana_deployment::services::definitions::{self, ServiceMode};
+use zirbana_deployment::shares::RecordError;
 use zirbana_docker::container::published;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::endpoint::{Docker, observe_daemon};
 use zirbana_docker::project::{Label, Project, name, project};
 use zirbana_docker::rollout::{changed, observe_project, planned};
-use zirbana_shares::errors::ShareFailure;
-use zirbana_shares::postgres::server::Address;
-use zirbana_shares::traefik::fronted;
+use zirbana_placement::catalog::postgres::installation::Installation;
+use zirbana_placement::catalog::postgres::{POOLER_PORT, PORT};
+use zirbana_placement::catalog::{Generated, Member, requirements};
+use zirbana_postgres::Endpoints;
 use zirbana_state::errors::StateFailure;
 use zirbana_state::file::update;
 use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, assign_ports, draw_credentials, draw_secrets};
@@ -43,14 +45,14 @@ pub(crate) struct Started {
 }
 
 impl Started {
-    pub(crate) fn address(&self) -> Result<Address<'_>, ShareFailure> {
-        let port = |number| self.held.ports.get(&number).copied().ok_or_else(|| ShareFailure::Unported { instance: self.instance.clone(), port: number });
-        let password = self.held.secrets.get(&Generated::Password).ok_or_else(|| ShareFailure::Unkept { instance: self.instance.clone(), word: Generated::Password })?;
-        Ok(Address { server: port(PORT)?, pooler: port(POOLER_PORT)?, password })
+    pub(crate) fn address(&self) -> Result<Endpoints<'_>, RecordError> {
+        let port = |number| self.held.ports.get(&number).copied().ok_or_else(|| RecordError::Port { instance: self.instance.clone(), port: number });
+        let password = self.held.secrets.get(&Generated::Password).ok_or_else(|| RecordError::Secret { instance: self.instance.clone(), word: Generated::Password })?;
+        Ok(Endpoints { server: port(PORT)?, pooler: port(POOLER_PORT)?, password })
     }
 
-    pub(crate) fn credential(&self, role: &str) -> Result<&SecretString, ShareFailure> {
-        self.held.share_secret(role, Generated::Password).ok_or_else(|| ShareFailure::Keyless { instance: self.instance.clone(), share: role.to_owned(), word: Generated::Password })
+    pub(crate) fn credential(&self, role: &str) -> Result<&SecretString, RecordError> {
+        self.held.share_secret(role, Generated::Password).ok_or_else(|| RecordError::TenantSecret { instance: self.instance.clone(), tenant: role.to_owned(), word: Generated::Password })
     }
 }
 
@@ -77,18 +79,20 @@ pub(crate) async fn begun<'request>(
 ) -> Result<Started, Box<dyn Error>> {
     const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
     let (docker, store) = (local_docker().await?, tempfile::tempdir()?);
-    let (backend, instance, (category, member)) = (Name::try_new(unique(case))?, Name::try_new("postgres")?, (Category::RelationalDatabase, Member::Postgres));
+    let (backend, instance, (category, member)) = (Name::try_new(unique(case))?, Name::try_new("postgres")?, (ServiceKind::RelationalDatabase, Member::Postgres));
     let project = project(&backend, &Name::try_new("local").map_err(io::Error::other)?);
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
     let seen = observe_project(&docker, &project, BOUND).await.map_err(|errors| io::Error::other(format!("Docker observation failed: {errors:?}")))?;
     let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
-    let stated = form(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
+    let stated = requirements(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine requirements"))?;
     let (owned, volume) = (instance.clone(), name(&project, &instance));
     let (mut record, ()) = update(store.path(), &backend, move |record| {
         let drawn =
-            draw_secrets(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
+            draw_secrets(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets }], &names, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
         let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-        let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
+        let units = definitions::services((category, member), &owned, ServiceMode::Deployed, secrets)
+            .map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?
+            .ok_or_else(|| io::Error::other("no service definition of PostgreSQL"))?;
         let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
         let asked = asks.iter().map(|(name, kind)| (name.as_str(), *kind));
         Ok((draw_credentials(assign_ports(drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)), ()))
@@ -96,14 +100,16 @@ pub(crate) async fn begun<'request>(
     .await?;
     let kept = record.instances.remove(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
     let installation = Installation::requested(requests).map_err(io::Error::other)?;
-    let mut formed = stated.services(&instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
+    let mut formed = definitions::services((category, member), &instance, ServiceMode::Deployed, &kept.secrets)
+        .map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?
+        .ok_or_else(|| io::Error::other("no service definition of PostgreSQL"))?;
     let daemon = observe_daemon(&docker).await?;
-    installation.configure(formed.first_mut(), &BTreeMap::new()).map_err(io::Error::other)?;
+    definitions::postgres::configure(formed.first_mut(), &installation, &BTreeMap::new()).map_err(io::Error::other)?;
     let pinned = Image::resolve(installation.image());
     let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
-    let (flags, bytes) = fronted(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
-    let upload = Upload { path: FRONTS, uid: USER.0, gid: USER.1, bytes: bytes.into() };
-    let parts = parts(&project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable).map_err(|errors| io::Error::other(format!("PostgreSQL part could not form: {errors:?}")))?;
+    let (flags, bytes) = listeners(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+    let upload = Upload { path: FRONTS.to_owned(), uid: USER.0, gid: USER.1, bytes: bytes.into(), .. };
+    let parts = parts(&project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable).map_err(|errors| io::Error::other(format!("PostgreSQL part could not requirements: {errors:?}")))?;
     let steps = planned(&project, &[], &parts, &seen)?;
     let acquisitions = select_acquisitions(&steps, [&pinned]);
     let applying = steps.apply::<_, _, _, DriverError>(async |pulled| acquire(&docker, &pulled).await, async |change| Box::pin(changed(&docker, change)).await, BOUND, acquisitions, Image::selector);

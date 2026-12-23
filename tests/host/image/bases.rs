@@ -13,7 +13,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::{interval, timeout};
-use zirbana::application::source::{Base, Crate, Dotnet, Package};
+use zirbana::app::source::{Base, Crate, Dotnet, Package};
 use zirbana::names::Folder;
 use zirbana_build::ImageError;
 use zirbana_build::acquisition::{Image, spell_platform};

@@ -7,30 +7,41 @@ use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 use url::ParseError;
 
-use crate::catalog::postgres::InstallationError;
-use crate::category::Served;
-use crate::environment::Visibility;
-use crate::host::Supervisor;
-use crate::identity::{Id, Kind, Owner, ProcessReference, Thing, ZoneId, reserved};
-use crate::machine::assets::AssetKey;
+use crate::app::process::HttpPath;
+use crate::daemon::{FILE_NAME_LENGTH, PATH_LENGTH, Supervisor};
+use crate::machine::AssetKey;
 use crate::names::{DOMAIN_LENGTH, Domain, Key, LABEL_LENGTH, Name};
-use crate::process::HttpPath;
-use crate::provider::Form;
-use crate::registry::{HUB_KEY, Registry};
-use crate::secret::Secret;
+use crate::reference::{Id, Kind, Owner, ProcessReference, ZoneId, reserved};
+use crate::registry::HUB_KEY;
+use crate::resource::postgres::SettingsError;
+use crate::route::Visibility;
+use crate::service::{Form, Served, Thing};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) const FILE_NAME_LENGTH: usize = 255;
-pub(crate) const PATH_LENGTH: usize = 1023;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("`{found}` is not {rule}")]
+    Value { rule: Rule, found: String },
+    #[error("{subject} is stated more than once, by {}", by.iter().format(", "))]
+    Duplicate { subject: Subject, by: NEBTreeSet<Subject> },
+    #[error("{subject} names {names}, which {within} does not hold")]
+    Unresolved { subject: Subject, names: Subject, within: Box<Subject> },
+    #[error("{subject} holds {field}, {by}")]
+    Unhonored { subject: Box<Subject>, field: Field, by: By, within: Box<Subject> },
+    #[error("`{daemon}` starts after itself, through `after`")]
+    Cycle { daemon: Id<{ Kind::Daemon }>, within: Box<Subject> },
+}
 
-// --- [MODELS] --------------------------------------------------------------------------
+impl Refusal {
+    pub(crate) fn unhonored(subject: Subject, field: Field, by: By, within: &Subject) -> Self { Self::Unhonored { subject: Box::new(subject), field, by, within: Box::new(within.clone()) } }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Rule {
     #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, {LABEL_LENGTH} characters at most")]
     Name,
-    #[display("the schema of this engine, `{}`", crate::definition::Schema::VERSION)]
+    #[display("the schema of this engine, `{}`", crate::project::Version::VERSION)]
     Schema,
     #[display("an identity written `{_0}:` and a name{}", reserved(*_0).into_iter().format_with("", |word, write| write(&format_args!(" other than `{word}`"))))]
     Identity(Kind),
@@ -100,7 +111,7 @@ pub enum Rule {
     #[display("a folder inside its app's folder: a relative path of UTF-8 text with no `..` component and no NUL character")]
     Folder,
     #[display("a native redirect: an absolute URI, whose `http` form names `localhost` or a loopback address")]
-    Redirect,
+    RedirectUri,
     #[display("an absolute URI ({_0})")]
     Uri(ParseError),
     #[display("an HTTP or HTTPS endpoint with a host")]
@@ -113,21 +124,6 @@ pub enum Rule {
     Queue,
     #[display("a window: at least one weekday from `mon` to `sun`, and whole UTC hours `start` and `end` from 0 to 23 that differ, `end` excluded")]
     Window,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-pub enum Row {
-    #[display(
-        "the route to `{}{}{}`",
-        subdomain.iter().format_with("", |subdomain, write| write(&format_args!("{subdomain}."))),
-        zone.domain,
-        path.iter().format_with("", |path, write| write(&format_args!("{}", path.as_ref())))
-    )]
-    Route { zone: ZoneId, subdomain: Option<Domain>, path: Option<HttpPath> },
-    #[display("the place row of {thing}")]
-    Place { thing: Thing },
-    #[display("the override of `{app}`")]
-    Override { app: Id<{ Kind::App }> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -169,11 +165,11 @@ pub enum Subject {
     #[display("image `{_0}`")]
     Image(String),
     #[display("registry `{_0}`")]
-    Registry(Registry),
+    Registry(String),
     #[display("{_0}")]
     Row(Box<Row>),
     #[display("{_0}")]
-    Secret(Secret),
+    Secret(String),
     #[display("the config `{config}` of Doppler's project `{project}`")]
     Config { project: Name, config: Name },
 }
@@ -188,6 +184,21 @@ impl<const KIND: Kind> From<&Id<KIND>> for Subject {
 
 impl From<&ZoneId> for Subject {
     fn from(value: &ZoneId) -> Self { Self::Zone(value.clone()) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Row {
+    #[display(
+        "the route to `{}{}{}`",
+        subdomain.iter().format_with("", |subdomain, write| write(&format_args!("{subdomain}."))),
+        zone.domain,
+        path.iter().format_with("", |path, write| write(&format_args!("{}", path.as_ref())))
+    )]
+    Route { zone: ZoneId, subdomain: Option<Domain>, path: Option<HttpPath> },
+    #[display("the place row of {thing}")]
+    Place { thing: Thing },
+    #[display("the override of `{app}`")]
+    Override { app: Id<{ Kind::App }> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -377,7 +388,7 @@ pub enum By {
     #[display("whose networks do not support peering together")]
     PeeringProvider,
     #[display("with {_0}")]
-    Postgres(Box<InstallationError>),
+    PostgresSettings(SettingsError),
     #[display("for a machine also selected for retirement")]
     Retired,
     #[display("with no `zone` to answer under")]
@@ -412,22 +423,6 @@ pub enum By {
     Unformed(&'static str),
     #[display("under its replicas and one, where its instance gives {_0} connections to every share")]
     Capacity(i32),
-}
-
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Refusal {
-    #[error("`{found}` is not {rule}")]
-    Value { rule: Rule, found: String },
-    #[error("{subject} is stated more than once, by {}", by.iter().format(", "))]
-    Duplicate { subject: Subject, by: NEBTreeSet<Subject> },
-    #[error("{subject} names {names}, which {within} does not hold")]
-    Unresolved { subject: Subject, names: Subject, within: Box<Subject> },
-    #[error("{subject} holds {field}, {by}")]
-    Unhonored { subject: Box<Subject>, field: Field, by: By, within: Box<Subject> },
-    #[error("`{daemon}` starts after itself, through `after`")]
-    Cycle { daemon: Id<{ Kind::Daemon }>, within: Box<Subject> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

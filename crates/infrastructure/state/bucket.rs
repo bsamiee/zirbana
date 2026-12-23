@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
 use serde_with::serde_as;
 use uuid::Uuid;
+use zirbana::decoding::read;
 use zirbana::names::Name;
-use zirbana::wire::read;
 
 use crate::errors::{StateFailure, StateLocation};
 use crate::unit::{Holder, Revision, Scope};
@@ -65,8 +65,6 @@ struct Unit {
     archive: Option<Archived>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     index: Vec<Revision>,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    imported: bool,
 }
 
 impl Unit {
@@ -156,7 +154,7 @@ impl Store {
     }
 
     pub async fn unlock(&self, unit: Scope) -> Result<Option<Holder>, StateFailure> {
-        let Some(mut found) = self.current(&unit).await? else { return self.unlock_legacy(&unit).await };
+        let Some(mut found) = self.current(&unit).await? else { return Ok(None) };
         let Some(claim) = found.record.claim.clone() else { return Ok(None) };
         let owner = found.record.owner;
         let mut attempted = found.tag.clone();
@@ -353,12 +351,8 @@ impl Store {
     }
 
     async fn vacant(&self, unit: &Scope) -> Result<(), StateFailure> {
-        let (key, prefix, earlier) = (object(&self.backend, unit), self.unit_prefix(unit), self.legacy_history_prefix(unit));
-        match tokio::join!(self.keys(&prefix), self.keys(&earlier)) {
-            (Ok(found), Ok(earlier)) => found.into_iter().chain(earlier).find(|found| *found != key).map_or(Ok(()), |object| Err(self.occupied(object))),
-            (Err(found), Err(earlier)) => Err(StateFailure::Independent(nev![found, earlier])),
-            (Err(source), _) | (_, Err(source)) => Err(source),
-        }
+        let key = object(&self.backend, unit);
+        self.keys(&format!("{}/{unit}/", self.backend)).await?.into_iter().find(|found| *found != key).map_or(Ok(()), |object| Err(self.occupied(object)))
     }
 
     // --- [EVIDENCE]
@@ -524,6 +518,5 @@ fn linked(metadata: Option<HashMap<String, String>>) -> Option<String> { metadat
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod key;
-pub mod legacy;
 
 pub use key::StateKey;

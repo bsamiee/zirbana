@@ -1,36 +1,51 @@
+use core::future::poll_fn;
 use core::mem::DropGuard;
 use core::pin::pin;
+use core::task::Poll;
 use core::time::Duration;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 
-use rustix::io::Errno;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::fs::{Mode, OFlags, open};
+use rustix::io::{Errno, retry_on_intr};
+use rustix::process::{Pid, Resource, Rlimit, Signal, getpgid, getrlimit, kill_process, kill_process_group, setrlimit, setsid};
+use rustix::termios::tcgetpgrp;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::process::{Child, ChildStdin, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::errors::{Operation, TerminalError};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Termination {
+pub enum ExitStatus {
     Exited(u8),
-    Signalled(Signal),
+    Signalled(i32),
 }
 
-impl From<Termination> for std::process::ExitCode {
-    fn from(status: Termination) -> Self {
+impl From<std::process::ExitStatus> for ExitStatus {
+    fn from(ended: std::process::ExitStatus) -> Self {
+        let [code, ..] = ended.code().unwrap_or_default().to_le_bytes();
+        ended.signal().map_or(Self::Exited(code), Self::Signalled)
+    }
+}
+
+impl From<ExitStatus> for std::process::ExitCode {
+    fn from(status: ExitStatus) -> Self {
         match status {
-            Termination::Exited(code) => Self::from(code),
-            Termination::Signalled(signal) => u8::try_from(128 + signal.as_raw()).map_or(Self::FAILURE, Self::from),
+            ExitStatus::Exited(code) => Self::from(code),
+            ExitStatus::Signalled(signal) => u8::try_from(128 + signal).map_or(Self::FAILURE, Self::from),
         }
     }
 }
 
 #[derive(Debug)]
-pub struct CapturedExit<I> {
-    pub code: Option<i32>,
-    pub signal: Option<i32>,
+pub struct Output<I> {
+    pub status: Option<ExitStatus>,
     pub input_error: Option<io::Error>,
     pub stdout_error: Option<io::Error>,
     pub stderr_error: Option<io::Error>,
@@ -38,9 +53,9 @@ pub struct CapturedExit<I> {
     pub interruption: Option<I>,
 }
 
-impl<I> CapturedExit<I> {
+impl<I> Output<I> {
     #[must_use]
-    pub const fn new(code: Option<i32>, interruption: Option<I>) -> Self { Self { code, signal: None, input_error: None, stdout_error: None, stderr_error: None, wait_error: None, interruption } }
+    pub const fn new(status: Option<ExitStatus>, interruption: Option<I>) -> Self { Self { status, input_error: None, stdout_error: None, stderr_error: None, wait_error: None, interruption } }
 }
 
 #[derive(Debug)]
@@ -68,11 +83,11 @@ impl Group {
         (out, err): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
         grace: Duration,
         interrupted: impl Future<Output = I>,
-    ) -> io::Result<CapturedExit<I>> {
+    ) -> io::Result<Output<I>> {
         let mut interrupted = pin!(interrupted);
         let mut group = tokio::select! {
             biased;
-            reason = &mut interrupted => return Ok(CapturedExit::new(None, Some(reason))),
+            reason = &mut interrupted => return Ok(Output::new(None, Some(reason))),
             group = async {
                 Self::spawn(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped()))
             } => group?,
@@ -118,7 +133,7 @@ impl Group {
                         match timeout(grace, &mut finished).await {
                             Ok(done) => (done, Some(reason), signal_error),
                             Err(deadline) => {
-                                let mut capture = CapturedExit::new(None, Some(reason));
+                                let mut capture = Output::new(None, Some(reason));
                                 capture.wait_error = signal_error.or_else(|| Some(io::Error::new(io::ErrorKind::TimedOut, deadline)));
                                 return Ok(capture);
                             }
@@ -127,13 +142,17 @@ impl Group {
                 }
             }
         };
-        let (code, signal, wait_error) = match status {
-            Ok(status) => (status.code(), status.signal(), signal_error),
-            Err(error) => (None, None, Some(error)),
+        let (status, wait_error) = match status {
+            Ok(status) => (Some(status.into()), signal_error),
+            Err(error) => (None, Some(error)),
         };
-        Ok(CapturedExit { code, signal, input_error: fed.err(), stdout_error: output.err(), stderr_error: diagnostics.err(), wait_error, interruption })
+        Ok(Output { status, input_error: fed.err(), stdout_error: output.err(), stderr_error: diagnostics.err(), wait_error, interruption })
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [CAPTURE]
 
 async fn feed(input: Option<(ChildStdin, &[u8])>, exited: &CancellationToken) -> io::Result<()> {
     let Some((mut pipe, mut remaining)) = input else { return Ok(()) };
@@ -160,5 +179,46 @@ fn stop(group: Pid, signal: Signal) -> io::Result<()> {
     match kill_process_group(group, signal) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+// --- [SIGNALS]
+
+pub fn wait_for_signal<const COUNT: usize>(kinds: [SignalKind; COUNT]) -> Result<impl Future<Output = SignalKind> + Send + 'static, TerminalError> {
+    let mut listeners = kinds.into_iter().map(|kind| signal(kind).map(|listener| (kind, listener))).collect::<io::Result<Vec<_>>>().map_err(|source| Operation::Listen.failure(source))?;
+    Ok(poll_fn(move |cx| listeners.iter_mut().find_map(|(kind, listener)| listener.poll_recv(cx).is_ready().then_some(*kind)).map_or(Poll::Pending, Poll::Ready)))
+}
+
+pub fn forward_signal(child: Option<Pid>, signal: Signal) -> Result<(), TerminalError> {
+    let foreground = || retry_on_intr(|| open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())).and_then(tcgetpgrp);
+    let typed = |pid| matches!(signal, Signal::INT | Signal::QUIT | Signal::TSTP) && getpgid(Some(pid)).is_ok_and(|group| foreground() == Ok(group));
+    child.filter(|&pid| !typed(pid)).map_or(Ok(()), |pid| match kill_process(pid, signal) {
+        Ok(()) | Err(Errno::SRCH) => Ok(()),
+        Err(source) => Err(Operation::ForwardSignal { pid, signal }.failure(source)),
+    })
+}
+
+// --- [DAEMONS]
+
+pub fn detach() -> Result<(), TerminalError> { setsid().map(drop).map_err(|source| Operation::Detach.failure(source)) }
+
+pub fn raise_file_limit() -> Result<(), TerminalError> {
+    let limit = getrlimit(Resource::Nofile);
+    let ceiling = cfg_select! {
+        target_os = "macos" => {{
+            use sysctl::{Ctl, Sysctl};
+            let ceiling = Ctl::new("kern.maxfilesperproc").and_then(|value| value.value()).map_err(|error| Operation::RaiseFileLimit.failure(io::Error::other(error)))?;
+            let ceiling = ceiling
+                .as_int()
+                .copied()
+                .and_then(|ceiling| u64::try_from(ceiling).ok())
+                .ok_or_else(|| Operation::RaiseFileLimit.failure(io::Error::new(io::ErrorKind::InvalidData, "kern.maxfilesperproc returned an invalid descriptor limit")))?;
+            Some(limit.maximum.map_or(ceiling, |maximum| maximum.min(ceiling)))
+        }},
+        _ => limit.maximum,
+    };
+    match (limit.current, ceiling) {
+        (Some(held), Some(target)) if held < target => setrlimit(Resource::Nofile, Rlimit { current: Some(target), ..limit }).map_err(|source| Operation::RaiseFileLimit.failure(source)),
+        _ => Ok(()),
     }
 }

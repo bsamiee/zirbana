@@ -3,17 +3,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, MountType};
 use itertools::Itertools;
-use zirbana::catalog::postgres::POOLER;
-use zirbana::identity::{Id, Kind, ProcessReference};
 use zirbana::names::{Domain, Name};
-use zirbana_docker::project::{Label, Project, belongs, labelled, name, network, unit};
-use zirbana_docker::rollout::ProjectObservation;
+use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana_docker::projects::Observation;
+use zirbana_docker::{Label, Project};
+use zirbana_placement::catalog::postgres::POOLER;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::Selection;
 use super::discovery::Runtime;
 use super::report::{Asset, Kept, Reason, Removal, Stage};
+use crate::ownership::{WorkloadLabel, labelled, unit};
 
 // --- [MODELS] ---------------------------------------------------------------------------
 
@@ -61,7 +62,7 @@ pub(super) struct Impact {
 
 // --- [OBSERVATION] ----------------------------------------------------------------------
 
-pub(super) fn present(view: &ProjectObservation, id: &str) -> bool {
+pub(super) fn present(view: &Observation, id: &str) -> bool {
     view.containers.iter().any(|container| container.id.as_deref() == Some(id))
         || view.listed.iter().any(|container| container.id.as_deref() == Some(id))
         || view.networks.iter().any(|network| network.id.as_deref() == Some(id))
@@ -78,19 +79,20 @@ pub(super) fn observed(
 ) -> Impact {
     let Runtime { engine, view, upstreams: local, .. } = runtime;
     let previous = snapshot.record.instances.keys().chain(desired.instances.iter()).collect::<BTreeSet<_>>();
-    let primary = previous.iter().map(|instance| (name(project, instance), *instance)).collect::<BTreeMap<_, _>>();
+    let primary = previous.iter().map(|instance| (project.container_name(instance), *instance)).collect::<BTreeMap<_, _>>();
     let secondary = previous.iter().filter_map(|instance| Some((unit(project, instance, Some(POOLER)).ok()?, *instance))).collect::<BTreeMap<_, _>>();
-    let protections = desired.instances.iter().map(|instance| name(project, instance)).chain([network(project).name]).collect::<BTreeSet<_>>();
+    let protections = desired.instances.iter().map(|instance| project.container_name(instance)).chain([project.network().name]).collect::<BTreeSet<_>>();
+    let replacing = view.replacing(project);
     let (staged, mut kept): (Vec<_>, Vec<_>) = view
         .containers
         .iter()
         .filter_map(|container| {
             let labels = container_labels(container);
-            belongs(labels, project).then_some(())?;
+            project.owns(labels).then_some(())?;
             let id = container.id.clone()?;
             let asset = Asset { name: container.name.as_deref().unwrap_or(&id).trim_start_matches('/').to_owned(), id };
             let original = labelled(labels, Label::Name);
-            let process = labelled(labels, Label::Application);
+            let process = labelled(labels, WorkloadLabel::Application);
             let activity = container.state.as_ref().and_then(|state| state.status);
             let obsolete = matches!(selection, Selection::Obsolete);
             let current = |name| obsolete && desired.instances.contains(name);
@@ -105,7 +107,7 @@ pub(super) fn observed(
                             .filter_map(|address| address.parse::<IpAddr>().ok())
                             .any(|ip| local.iter().any(|socket| socket.ip() == ip.to_canonical()));
                         direct
-                            || zirbana_docker::network::bindings(network.ports.as_ref())
+                            || zirbana_docker::containers::ports::bindings(network.ports.as_ref())
                                 .any(|(key, address, published)| key.ends_with("/tcp") && address.zip(published).is_some_and(|(ip, port)| upstreams.contains(&SocketAddr::new(ip, port.get()))))
                     })
             };
@@ -113,13 +115,13 @@ pub(super) fn observed(
                 (true, false) => Err(Reason::Declared),
                 _ if obsolete && protected.is_some_and(|ids| ids.contains(asset.id.as_str())) => Err(Reason::Recovery),
                 _ if routed() => Err(Reason::Ingress),
-                _ if activity.is_none() || replacement || obsolete && labelled(labels, Label::Cutover).is_some() => Err(Reason::Transition),
+                _ if activity.is_none() || replacement || obsolete && replacing.contains(asset.name.as_str()) => Err(Reason::Transition),
                 _ if container.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true)) => Err(Reason::AutoRemove),
                 _ => Ok(stage),
             };
             let outcome = match (process, original) {
                 _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
-                _ if labelled(labels, Label::Ingress).is_some() => Err(match selection {
+                _ if labelled(labels, WorkloadLabel::Ingress).is_some() => Err(match selection {
                     Selection::Obsolete => Reason::IngressOwner,
                     Selection::Workloads => Reason::Ingress,
                 }),
@@ -129,11 +131,11 @@ pub(super) fn observed(
                 },
                 (None, Some(original)) => match original.parse::<Id<{ Kind::Container }>>() {
                     Ok(slot) => {
-                        let canonical = name(project, slot.name());
+                        let canonical = project.container_name(slot.name());
                         let (held, stage, instance) = match (primary.get(&canonical).copied(), secondary.get(&canonical).copied()) {
-                            (Some(instance), _) if labelled(labels, Label::Member).is_some() => (current(instance), Stage::Service, Some(instance)),
+                            (Some(instance), _) if labelled(labels, WorkloadLabel::Member).is_some() => (current(instance), Stage::Service, Some(instance)),
                             (_, Some(instance)) => (current(instance), Stage::ServiceFrontend, Some(instance)),
-                            _ if labelled(labels, Label::Member).is_some() => (false, Stage::Service, None),
+                            _ if labelled(labels, WorkloadLabel::Member).is_some() => (false, Stage::Service, None),
                             _ => (obsolete && desired.containers.contains(&slot), Stage::Workload, None),
                         };
                         classify(held, obsolete && canonical != asset.name, stage).map(|stage| (stage, instance))
@@ -161,7 +163,7 @@ pub(super) fn observed(
         })
         .collect::<Vec<_>>();
     let departing = remove.iter().map(|step| &step.asset.id).collect::<BTreeSet<_>>();
-    let networks = view.networks.iter().filter(|network| belongs(network.labels.as_ref(), project)).filter_map(|network| {
+    let networks = view.networks.iter().filter(|network| project.owns(network.labels.as_ref())).filter_map(|network| {
         let id = network.id.clone()?;
         let asset = Asset { name: network.name.clone().unwrap_or_else(|| id.clone()), id };
         let attached = view.network_members.get(&asset.id);
@@ -182,11 +184,11 @@ pub(super) fn observed(
     kept.extend(held);
     remove.sort_unstable_by(|left, right| (left.stage, &left.asset).cmp(&(right.stage, &right.asset)));
     kept.sort_unstable_by(|left, right| left.asset.cmp(&right.asset));
-    let claimed = view.volumes.iter().filter(|volume| belongs(Some(&volume.labels), project)).map(|volume| volume.name.clone());
+    let claimed = view.volumes.iter().filter(|volume| project.owns(Some(&volume.labels))).map(|volume| volume.name.clone());
     let mounted = view
         .containers
         .iter()
-        .filter(|container| belongs(container_labels(container), project))
+        .filter(|container| project.owns(container_labels(container)))
         .flat_map(|container| container.mounts.iter().flatten())
         .filter(|mount| mount.typ.as_deref().and_then(|kind| kind.parse::<MountType>().ok()) == Some(MountType::VOLUME))
         .filter_map(|mount| mount.name.clone());

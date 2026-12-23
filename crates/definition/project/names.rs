@@ -1,20 +1,20 @@
 use core::iter;
 use core::net::{AddrParseError, IpAddr};
-use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use nutype::nutype;
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::VariantArray;
 
-use crate::category::Category;
 use crate::errors::{Refusal, Rule};
+use crate::resource::connection::Property;
+use crate::service::ServiceKind;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const LABEL_LENGTH: usize = 63;
+
 pub(crate) const DOMAIN_LENGTH: usize = 253;
 
 pub const PYTHON_KEYWORDS: &[&str] = &[
@@ -22,10 +22,10 @@ pub const PYTHON_KEYWORDS: &[&str] = &[
     "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
 ];
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[nutype(
-    validate(with = named, error = Refusal),
+    validate(with = validate_name, error = Refusal),
     derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Borrow, Display, FromStr),
     derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
@@ -60,9 +60,9 @@ impl Name {
     }
 }
 
-fn named(name: &str) -> Result<(), Refusal> { Name::holds(name).ok_or_else(|| Refusal::Value { rule: Rule::Name, found: name.to_owned() }) }
+fn validate_name(name: &str) -> Result<(), Refusal> { Name::holds(name).ok_or_else(|| Refusal::Value { rule: Rule::Name, found: name.to_owned() }) }
 
-#[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr, SerializeDisplay))]
+#[nutype(validate(with = validate_domain, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr, SerializeDisplay))]
 pub struct Domain(String);
 
 impl Domain {
@@ -70,12 +70,12 @@ impl Domain {
     pub const fn holds(text: &str) -> bool { dotted(text.as_bytes()) }
 }
 
-fn domained(domain: &str) -> Result<(), Refusal> { Domain::holds(domain).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
+fn validate_domain(domain: &str) -> Result<(), Refusal> { Domain::holds(domain).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
 
-#[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr, SerializeDisplay))]
+#[nutype(validate(with = validate_host, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr, SerializeDisplay))]
 pub struct Host(String);
 
-fn hosted(host: &str) -> Result<(), Refusal> {
+fn validate_host(host: &str) -> Result<(), Refusal> {
     let numbered = host.rsplit('.').next().is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()));
     match host.parse::<IpAddr>() {
         Ok(_) => Ok(()),
@@ -85,13 +85,28 @@ fn hosted(host: &str) -> Result<(), Refusal> {
 }
 
 #[nutype(
-    validate(with = keyed, error = Refusal),
+    validate(with = validate_user, error = Refusal),
+    default = "root",
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Default, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
+)]
+pub struct UserName(String);
+
+fn validate_user(name: &str) -> Result<(), Refusal> {
+    let numeric = name.strip_prefix('-').unwrap_or(name).bytes().all(|byte| byte.is_ascii_digit());
+    let marked = name.contains(|character: char| character.is_ascii_control() || matches!(character, ':' | '/'));
+    let kept = !numeric && !marked && !matches!(name, "." | "..") && !name.starts_with(' ') && !name.ends_with(' ');
+    kept.ok_or_else(|| Refusal::Value { rule: Rule::UserName, found: name.to_owned() })
+}
+
+#[nutype(
+    validate(with = validate_key, error = Refusal),
     derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr),
     derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
 pub struct Key(String);
 
-fn keyed(key: &str) -> Result<(), Refusal> {
+fn validate_key(key: &str) -> Result<(), Refusal> {
     const SNAKE: &[&str] = &[
         "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate", "do", "dyn", "else", "enum", "extern", "false", "field", "final", "fn", "for", "gen", "if", "impl",
         "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "self", "static", "str", "struct", "super", "trait", "true", "try", "type", "typeof",
@@ -113,19 +128,19 @@ fn keyed(key: &str) -> Result<(), Refusal> {
         "Resources",
         "ToString",
     ];
-    let spelled = || {
+    let is_available = || {
         let (snake, camel) = (AsSnakeCase(key).to_string(), AsUpperCamelCase(key).to_string());
-        let spoken = [PYTHON_KEYWORDS, SNAKE].iter().any(|words| words.binary_search(&snake.as_str()).is_ok());
-        let recorded = camel.strip_suffix("Values").is_some_and(|stem| Category::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
-        key != "toJSON" && !spoken && !recorded && MEMBERS.binary_search(&camel.as_str()).is_err()
+        let is_keyword = [PYTHON_KEYWORDS, SNAKE].iter().any(|words| words.binary_search(&snake.as_str()).is_ok());
+        let is_record = camel.strip_suffix("Values").is_some_and(|stem| ServiceKind::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
+        key != "toJSON" && !is_keyword && !is_record && MEMBERS.binary_search(&camel.as_str()).is_err()
     };
     match key.as_bytes() {
-        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && spelled() => Ok(()),
+        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && is_available() => Ok(()),
         [] | [_, ..] => Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }),
     }
 }
 
-#[nutype(validate(with = inside, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom), derive_unchecked(serde::Serialize))]
+#[nutype(validate(with = validate_folder, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom), derive_unchecked(serde::Serialize))]
 pub struct Folder(PathBuf);
 
 impl Folder {
@@ -137,7 +152,7 @@ impl Folder {
     }
 }
 
-fn inside(folder: &Path) -> Result<(), Refusal> {
+fn validate_folder(folder: &Path) -> Result<(), Refusal> {
     let relative = folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
     match folder.to_str() {
         Some(text) if relative && !text.contains('\0') => Ok(()),
@@ -146,7 +161,7 @@ fn inside(folder: &Path) -> Result<(), Refusal> {
 }
 
 #[nutype(
-    validate(with = variable, error = Refusal),
+    validate(with = validate_variable, error = Refusal),
     derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Borrow, Display, FromStr),
     derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
@@ -172,42 +187,55 @@ impl VariableName {
     }
 }
 
+impl VariableName {
+    #[must_use]
+    #[expect(clippy::expect_used, reason = "A variable name, `_` and letters, digits and `_` form a variable name")]
+    pub(crate) fn suffixed(&self, property: Property) -> Self { Self::try_new(format!("{self}_{property}")).expect("a variable of a property") }
+}
+
 impl From<&Key> for VariableName {
     #[expect(clippy::expect_used, reason = "`ZIRBANA_` and a key's ASCII letters and digits in upper snake case hold ASCII letters, digits, and `_` alone")]
     fn from(value: &Key) -> Self { Self::try_new(format!("ZIRBANA_{}", AsShoutySnakeCase(value.as_ref()))).expect("a variable of a key") }
 }
 
-fn variable(name: &str) -> Result<(), Refusal> { VariableName::holds(name).ok_or_else(|| Refusal::Value { rule: Rule::VariableName, found: name.to_owned() }) }
+fn validate_variable(name: &str) -> Result<(), Refusal> { VariableName::holds(name).ok_or_else(|| Refusal::Value { rule: Rule::VariableName, found: name.to_owned() }) }
 
 #[nutype(
-    validate(with = contained, error = Refusal),
+    validate(with = validate_container_variable, error = Refusal),
     derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Borrow, Display, FromStr),
     derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
 pub struct ContainerVariable(String);
 
-fn contained(name: &str) -> Result<(), Refusal> { (!name.is_empty() && !name.contains(['=', '\0'])).ok_or_else(|| Refusal::Value { rule: Rule::ContainerVariable, found: name.to_owned() }) }
+fn validate_container_variable(name: &str) -> Result<(), Refusal> {
+    (!name.is_empty() && !name.contains(['=', '\0'])).ok_or_else(|| Refusal::Value { rule: Rule::ContainerVariable, found: name.to_owned() })
+}
 
-macro_rules! text {
-    ($($text:ident $(=> $pattern:expr)?),+ $(,)?) => {$(
-        impl JsonSchema for $text {
-            fn inline_schema() -> bool { true }
+// --- [SCHEMAS]
 
-            fn schema_name() -> Cow<'static, str> { stringify!($text).into() }
+macro_rules! text_schema {
+    ($($text:ident as $name:literal { inline: $inline:literal $(, $key:literal: $value:expr)* $(,)? }),+ $(,)?) => {$(
+        impl schemars::JsonSchema for $text {
+            fn inline_schema() -> bool { $inline }
 
-            fn json_schema(_: &mut SchemaGenerator) -> Schema { json_schema!({ "type": "string" $(, "pattern": $pattern)? }) }
+            fn schema_name() -> std::borrow::Cow<'static, str> { $name.into() }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema { schemars::json_schema!({ "type": "string" $(, $key: $value)* }) }
         }
     )+};
 }
 
-text! {
-    Name => format!("^{}$", name_pattern()),
-    Domain => format!("^{}$", domain_pattern()),
-    Key => "^[A-Za-z][A-Za-z0-9]*$",
-    VariableName => "^[A-Za-z_][A-Za-z0-9_]*$",
-    ContainerVariable => "^[^=\\u0000]+$",
-    Host,
-    Folder,
+pub(crate) use text_schema;
+
+text_schema! {
+    Name as "Name" { inline: true, "pattern": format!("^{}$", name_pattern()) },
+    Domain as "Domain" { inline: true, "pattern": format!("^{}$", domain_pattern()) },
+    Key as "Key" { inline: true, "pattern": "^[A-Za-z][A-Za-z0-9]*$" },
+    VariableName as "VariableName" { inline: true, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+    ContainerVariable as "ContainerVariable" { inline: true, "pattern": "^[^=\\u0000]+$" },
+    Host as "Host" { inline: true },
+    Folder as "Folder" { inline: true },
+    UserName as "UserName" { inline: false, "description": "Name of a user of a host: one a daemon runs as, or one a machine is reached as." },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

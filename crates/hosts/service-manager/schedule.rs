@@ -1,5 +1,6 @@
 use core::iter;
 use core::ops::Range;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -11,96 +12,66 @@ use itertools::{Either, Itertools, iproduct};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use nonempty_collections::NEVec;
-use validated::Validated;
-use zirbana::errors::grouped;
-use zirbana::host::paths::{EngineHome, Location};
-use zirbana::host::{Os, Scope};
-use zirbana::local::CommandLine;
-use zirbana::measure::Duration;
-use zirbana::names::VariableName;
-use zirbana::process::Start;
 
-use crate::endpoint::{Endpoint, contents, os};
-use crate::errors::SupervisorError;
-use crate::jobs::{Act, Change, File, JobKey, Kind, State, Status, decided, folder, job_path};
+use crate::errors::{Field, ServiceError};
+use crate::manager::{Manager, ServiceManager};
+use crate::plan::{Action, Change, action};
+use crate::service::{File, FileKind, Scope, ServiceId, Start, grouped};
+use crate::status::ProcessState;
 use crate::{launchd, systemd};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub enum Schedule<'job> {
-    Calendar { patterns: &'job NEVec<Cron>, zone: Option<&'job TimeZone> },
+const WEEKDAYS: Range<u16> = 0..7;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum Schedule {
+    Calendar { patterns: NEVec<Cron>, zone: Option<TimeZone> },
     Interval(Duration),
 }
 
-#[derive(Debug)]
-pub struct ScheduledJob<'job> {
-    pub job: JobKey,
-    pub schedule: Schedule<'job>,
-    pub command: &'job CommandLine,
-    pub env: &'job BTreeMap<VariableName, String>,
-    pub cwd: Option<&'job Path>,
+#[derive(Debug, Clone)]
+pub struct ScheduledService {
+    pub id: ServiceId,
+    pub schedule: Schedule,
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub environment: BTreeMap<String, String>,
+    pub working_directory: Option<PathBuf>,
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TimerStatus {
+pub struct ScheduleStatus {
     pub active: bool,
     pub enabled: Option<bool>,
     pub next: Option<Timestamp>,
     pub last: Option<Timestamp>,
-    pub last_run: Status,
+    pub last_run: ProcessState,
 }
 
-impl TimerStatus {
+impl ScheduleStatus {
     #[must_use]
-    pub const fn armed(&self) -> bool { self.active && !matches!(self.enabled, Some(false)) }
+    pub const fn is_armed(&self) -> bool { self.active && !matches!(self.enabled, Some(false)) }
 }
 
-impl From<TimerStatus> for State {
-    fn from(timer: TimerStatus) -> Self { if timer.armed() { Self::Loaded } else { Self::Unloaded } }
-}
-
-impl ScheduledJob<'_> {
-    pub fn files(&self, platform: Os, home: &Path) -> Result<BTreeMap<PathBuf, File>, SupervisorError> { self.rendered(platform, EngineHome::new(self.job.scope, home), false) }
-
-    pub async fn plan(&self, on: Endpoint<'_>, home: &Path) -> Result<Change, SupervisorError> {
-        let files = self.files(os(on), home)?;
-        let env = (os(on) == Os::Linux && self.env.is_empty()).then(|| EngineHome::new(self.job.scope, home).path(Location::Environment { name: &self.job.name }));
-        let (held, timer) = evidence(on, &self.job, files.keys().map(PathBuf::as_path).chain(env.as_deref())).await?;
-        Ok(transition(self.job.clone(), files, &held, timer.map(State::from)))
-    }
-
-    pub async fn removal(on: Endpoint<'_>, home: &Path, job: JobKey) -> Result<Change, SupervisorError> {
-        let (platform, scoped, name) = (os(on), EngineHome::new(job.scope, home), &job.name);
-        let paths = match platform {
-            Os::Macos => BTreeSet::from([job_path(platform, scoped, name, Start::Login)]),
-            Os::Linux => iter::chain(systemd::timer_paths(&folder(platform, scoped), name), [scoped.path(Location::Environment { name })]).collect(),
-        };
-        let (held, timer) = evidence(on, &job, paths.iter().map(PathBuf::as_path)).await?;
-        let present = !held.is_empty() || timer.is_some_and(|timer| timer.active || matches!(timer.enabled, Some(true)) || timer.last_run != Status::Unloaded);
-        Ok(Change { job, act: if present { Act::Remove(paths) } else { Act::Unchanged }, upload: None, ready: None })
-    }
-
-    pub(crate) fn rendered(&self, platform: Os, home: EngineHome<'_>, background: bool) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
-        match platform {
-            Os::Macos => launchd::scheduled(self, home, background),
-            Os::Linux => systemd::scheduled(self, home, background),
-        }
-    }
-
-    pub(crate) fn timing<L>(&self, platform: Os, stated: impl Fn(Recurrence) -> Option<L>) -> Result<Either<BTreeSet<L::Item>, core::time::Duration>, SupervisorError>
-    where L: IntoIterator<Item: Ord> {
+impl ScheduledService {
+    pub(crate) fn timing<Rows>(&self, manager: &ServiceManager, stated: impl Fn(Recurrence) -> Option<Rows>) -> Result<Either<BTreeSet<Rows::Item>, Duration>, ServiceError>
+    where Rows: IntoIterator<Item: Ord> {
         let lowered = |recurrences: Vec<Recurrence>| recurrences.into_iter().map(&stated).collect::<Option<Vec<_>>>();
-        match self.schedule {
-            Schedule::Calendar { patterns, zone: _ } => {
-                let calendars = patterns.iter().map(|cron| Recurrence::of(cron).and_then(lowered).ok_or_else(|| cron.to_string()));
-                let calendars = calendars.collect::<Validated<Vec<_>, _>>().ok().map_err(|refused| SupervisorError::Schedule { platform, patterns: refused })?;
-                Ok(Either::Left(calendars.into_iter().flatten().flatten().collect()))
+        match &self.schedule {
+            Schedule::Calendar { patterns, .. } => {
+                let (rows, refused): (Vec<_>, Vec<_>) = patterns.iter().map(|cron| Recurrence::of(cron).and_then(lowered).ok_or_else(|| cron.to_string())).partition_result();
+                match refused.as_slice() {
+                    [] => Ok(Either::Left(rows.into_iter().flatten().flatten().collect())),
+                    refused => Err(manager.unsupported(&self.id.name, Field::Schedule, refused.join(", "))),
+                }
             }
             Schedule::Interval(every) => {
-                let every = core::time::Duration::from(every);
-                let calendar = Recurrence::every(&self.job.name, every).and_then(lowered);
-                Ok(calendar.map_or(Either::Right(every), |rows| Either::Left(rows.into_iter().flatten().collect())))
+                let calendar = Recurrence::every(&self.id.name, *every).and_then(lowered);
+                Ok(calendar.map_or(Either::Right(*every), |rows| Either::Left(rows.into_iter().flatten().collect())))
             }
         }
     }
@@ -149,11 +120,11 @@ impl Recurrence {
         Some(recurrences.collect::<Vec<_>>()).filter(|recurrences| !recurrences.is_empty())
     }
 
-    fn every(name: &str, period: core::time::Duration) -> Option<Vec<Self>> {
+    fn every(name: &str, period: Duration) -> Option<Vec<Self>> {
         const HOUR: u16 = 60;
         const DAY: u16 = 24 * HOUR;
         const WEEK: u16 = 7 * DAY;
-        let step = u16::try_from(period.as_secs() / 60).ok().filter(|&step| core::time::Duration::from_mins(step.into()) == period)?;
+        let step = u16::try_from(period.as_secs() / 60).ok().filter(|&step| Duration::from_mins(step.into()) == period)?;
         let calendar = DAY.is_multiple_of(step) || (step.is_multiple_of(HOUR) && WEEK.is_multiple_of(step));
         let [first, second, ..] = Hash::hash(name.as_bytes());
         let slots = calendar.then(|| (u16::from_be_bytes([first, second]) % step..WEEK).step_by(step.into()))?;
@@ -173,25 +144,55 @@ impl Recurrence {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const WEEKDAYS: Range<u16> = 0..7;
-
-fn restricted(values: Vec<u16>, every: impl IntoIterator<Item = u16>) -> Vec<u16> { Some(values).filter(|values| !values.iter().copied().eq(every)).unwrap_or_default() }
-
-pub async fn status(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<Option<TimerStatus>, SupervisorError> {
-    match on {
-        Endpoint::Here(Os::Macos) => {
-            let last_run = crate::jobs::status(on, scope, name).await?.status;
-            Ok(Some(TimerStatus { active: last_run != Status::Unloaded, last_run, ..TimerStatus::default() }))
+impl ServiceManager {
+    pub fn schedule_files(&self, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
+        match self.manager {
+            Manager::Launchd => launchd::property_list::schedule(self, scheduled),
+            Manager::Systemd => systemd::unit_file::schedule(self, scheduled),
         }
-        Endpoint::Here(Os::Linux) | Endpoint::Machine(_) => systemd::timed(on, scope, name).await,
+    }
+
+    pub async fn plan_schedule(&self, scheduled: &ScheduledService) -> Result<Change, ServiceError> {
+        let files = self.schedule_files(scheduled)?;
+        let environment = (self.manager == Manager::Systemd).then(|| self.environment_path(&scheduled.id));
+        let (held, status) = self.observe_schedule(&scheduled.id, files.keys().map(PathBuf::as_path).chain(environment.as_deref())).await?;
+        let stale = held.keys().any(|path| !files.contains_key(path) && FileKind::of(path) == Some(FileKind::Environment));
+        let changed = stale || files.iter().any(|(path, file)| held.get(path) != Some(&file.bytes));
+        Ok(Change { service: scheduled.id.clone(), action: action(Start::Login, status.map(|status| status.is_armed()), changed, files), upload: None, readiness: None })
+    }
+
+    pub async fn plan_schedule_removal(&self, id: ServiceId) -> Result<Change, ServiceError> {
+        let paths = match self.manager {
+            Manager::Launchd => BTreeSet::from([self.unit_path(&id, Start::Login)]),
+            Manager::Systemd => systemd::timer_paths(self, &id).into_iter().chain([self.environment_path(&id)]).collect(),
+        };
+        let (held, status) = self.observe_schedule(&id, paths.iter().map(PathBuf::as_path)).await?;
+        let present = !held.is_empty() || status.is_some_and(|status| status.active || status.enabled == Some(true) || status.last_run != ProcessState::NotLoaded);
+        Ok(Change { service: id, action: if present { Action::Remove(paths) } else { Action::Unchanged }, upload: None, readiness: None })
+    }
+
+    pub async fn schedule_status(&self, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError> {
+        match self.manager {
+            Manager::Launchd => {
+                let last_run = self.status(scope, name).await?.process;
+                Ok(Some(ScheduleStatus { active: last_run != ProcessState::NotLoaded, last_run, ..ScheduleStatus::default() }))
+            }
+            Manager::Systemd => systemd::manager::schedule(self, scope, name).await,
+        }
+    }
+
+    #[must_use]
+    pub fn schedule_paths(&self, id: &ServiceId) -> Vec<PathBuf> {
+        match self.manager {
+            Manager::Launchd => vec![self.unit_path(id, Start::Login)],
+            Manager::Systemd => systemd::timer_paths(self, id).into(),
+        }
+    }
+
+    async fn observe_schedule(&self, id: &ServiceId, paths: impl IntoIterator<Item = &Path>) -> Result<(BTreeMap<PathBuf, Vec<u8>>, Option<ScheduleStatus>), ServiceError> {
+        let (held, status) = future::join(self.machine.read_all(paths, id.scope.into()), self.schedule_status(id.scope, &id.name)).await;
+        Ok((held?, status?))
     }
 }
 
-pub(crate) async fn evidence(on: Endpoint<'_>, JobKey { name, scope }: &JobKey, paths: impl IntoIterator<Item = &Path>) -> Result<(BTreeMap<PathBuf, Vec<u8>>, Option<TimerStatus>), SupervisorError> {
-    let (held, timer) = future::join(contents(on, *scope, paths), status(on, *scope, name)).await;
-    Ok((held?, timer?))
-}
-
-pub(crate) fn transition(job: JobKey, files: BTreeMap<PathBuf, File>, held: &BTreeMap<PathBuf, Vec<u8>>, state: Option<State>) -> Change {
-    Change { job, act: decided(Start::Login, state, held.keys().any(|path| !files.contains_key(path) && Kind::of(path) == Some(Kind::Environment)), files, held), upload: None, ready: None }
-}
+fn restricted(values: Vec<u16>, every: impl IntoIterator<Item = u16>) -> Vec<u16> { Some(values).filter(|values| !values.iter().copied().eq(every)).unwrap_or_default() }

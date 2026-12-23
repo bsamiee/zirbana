@@ -1,16 +1,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::local::UserName;
-use crate::names::VariableName;
+use crate::names::{UserName, VariableName};
+use crate::reference::ZoneId;
+use crate::schema::Annotation;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const SERVICE_ACCOUNT: &str = "GOOGLE_SERVICE_ACCOUNT_JSON";
-pub const EXTERNAL_ACCOUNT: &str = "GOOGLE_EXTERNAL_ACCOUNT_JSON";
-pub const CREDENTIAL: &[&[&str]] = &[&[SERVICE_ACCOUNT], &[EXTERNAL_ACCOUNT]];
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -54,5 +49,17 @@ pub struct CloudSql {
     #[schemars(description = "The Cloud SQL instance tier.")]
     pub tier: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<VariableName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "GoogleDnsZone")]
+pub struct DnsZone {
+    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    pub id: ZoneId,
+    pub project: String,
+    #[schemars(description = "The managed zone name or ID inside the project.")]
+    pub managed_zone: String,
     pub credential: Option<VariableName>,
 }

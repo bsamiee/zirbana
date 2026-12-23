@@ -17,11 +17,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
-use zirbana::catalog::postgres::{EngineRole, POOLER, engine_role};
 use zirbana::host::paths::{EngineHome, Location};
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::{Label, SessionHome, labelled};
 use zirbana_leases::Client;
+use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
 
 use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;
@@ -77,9 +77,9 @@ struct Attached {
 }
 
 impl Attached {
-    async fn start(home: &Path, folder: &Path, group: i32) -> Result<(Self, zirbana_leases::Label), Box<dyn Error>> {
+    async fn start(home: &Path, folder: &Path, group: i32) -> Result<(Self, zirbana_leases::LeaseKey), Box<dyn Error>> {
         let mut child = Command::new(ENGINE)
-            .args(["session", "attach"])
+            .args(["internal", "hold"])
             .env("HOME", home)
             .env("DOCKER_HOST", docker_host()?)
             .current_dir(folder)

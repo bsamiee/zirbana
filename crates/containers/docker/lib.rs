@@ -1,22 +1,20 @@
-#![feature(default_field_values, iter_next_chunk, once_cell_try)]
+#![feature(default_field_values, iter_next_chunk)]
 
-pub mod access;
-pub mod archive;
-pub mod command;
-pub mod container;
-pub mod deadline;
-mod download;
-pub mod endpoint;
+pub mod activity;
+pub mod client;
+pub mod containers;
+pub mod devices;
 mod errors;
-mod group;
-pub mod guest;
-pub mod network;
-pub mod project;
-pub mod readiness;
-pub mod replacement;
-mod resources;
-pub mod rollout;
-pub mod sweep;
-mod volume;
+pub mod expiry;
+pub mod images;
+pub mod networks;
+pub mod projects;
+pub mod statistics;
+mod volumes;
 
-pub use errors::{At, DockerError, GroupRefusal, Held, Holder, Unready};
+pub use client::{Daemon, Docker, Gateway, Host};
+pub use containers::ContainerSpec;
+pub use containers::health::NotReady;
+pub use errors::{Conflict, ConflictOwner, DockerError};
+pub use images::{ImageReference, ImageStore};
+pub use projects::{Label, Namespace, Owner, Project};

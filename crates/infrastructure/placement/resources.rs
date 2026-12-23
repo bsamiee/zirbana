@@ -5,22 +5,23 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEVec, NonEmptyIterator};
 use validated::Validated;
-use zirbana::application::source::Source;
-use zirbana::application::{App, Once, Process};
-use zirbana::catalog::{Member, Routing, interface};
-use zirbana::category::Served;
-use zirbana::definition::Document;
-use zirbana::environment::{Environment, Place};
+use zirbana::app::App;
+use zirbana::app::process::{Once, Probe, Process, Ready, Restart, Start, Supervision};
+use zirbana::app::source::Source;
+use zirbana::container::Container;
+use zirbana::daemon::Supervisor::Docker;
+use zirbana::daemon::{Daemon, Scope};
+use zirbana::environment::Environment;
 use zirbana::errors::{By, Field, Refusal, Subject, repeated};
-use zirbana::host::Supervisor::Docker;
-use zirbana::host::{Os, Scope};
-use zirbana::identity::{Id, Kind, ProcessReference, Thing};
-use zirbana::local::{Container, Daemon};
-use zirbana::measure::Size;
+use zirbana::host::Os;
 use zirbana::names::Name;
-use zirbana::process::{Keep, Probe, Ready, Restart, Start};
+use zirbana::project::Document;
+use zirbana::quantities::Size;
+use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::service::{Place, Served, Thing};
 
 use crate::PlanError;
+use crate::catalog::{Member, Routing, interface};
 use crate::keep::{kept, supervised};
 use crate::placement::{Candidates, landing, overrides};
 use crate::services::{Instance, collisions, connection_copies, front, landed, requested};
@@ -29,21 +30,21 @@ use crate::services::{Instance, collisions, connection_copies, front, landed, re
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resources<M = (), P = Member> {
-    pub containers: Vec<Container<Keep<Start, Restart, NonZero<u16>>, M>>,
-    pub daemons: Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, M>>,
+    pub containers: Vec<Container<Supervision<Start, Restart, NonZero<u16>>, M>>,
+    pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, M>>,
     pub instances: Vec<Instance<P>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
-    let doubled = twice(Subject::Backend, Field::Forms, document.forms.iter().map(zirbana::provider::Form::serves));
+    let doubled = twice(Subject::Backend, Field::Forms, document.forms.iter().map(zirbana::service::Form::serves));
     let (containers, daemons, held) = kept(&document.local.containers, &document.local.daemons, system, Scope::User, &Subject::Local, |_, _| Ok(()));
     let (shares, asked) = requested(&document.apps, &Subject::Local, |app| connection_copies(app.processes().map(|(_, process)| (&process.once, 1))));
-    let members = twice(Subject::Local, Field::Members, overrides(&document.local.members).map(|(category, _)| Served::Category(category)));
+    let members = twice(Subject::Local, Field::Members, overrides(&document.local.members).map(|(category, _)| Served::Kind(category)));
     let (found, served) = landed(shares, &document.local.members, &[], &Subject::Local);
     let (mut instances, unnamed): (Vec<_>, Vec<_>) = found.map(|((category, member), _, _, taken)| Instance::new(None, category, taken, member)).partition_result();
-    let unformed = instances.iter().filter(|instance| zirbana::catalog::form(instance.category, instance.placed).is_none()).flat_map(|instance| {
+    let unformed = instances.iter().filter(|instance| crate::catalog::requirements(instance.category, instance.placed).is_none()).flat_map(|instance| {
         instance.shares.iter().map(move |share| Refusal::Unhonored {
             subject: Subject::Owner(share.owner.clone()).into(),
             field: Field::Forms,
@@ -60,7 +61,7 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
     let ported = repeated(ported).into_iter().map(|(port, by)| Refusal::Duplicate { subject: Subject::Port(port), by });
     let processes = document.apps.iter().flat_map(|app| app.processes().filter_map(|(name, process)| resolve_run(app, name, process, Ok(()), &Subject::Local, Start::Manual).err())).flatten();
     let refused = iter::chain(doubled, members).chain(held).chain(asked).chain(served).chain(unnamed).chain(unformed).chain(ported).chain(processes);
-    let fronted = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied) && zirbana::catalog::form(instance.category, instance.placed).is_some());
+    let fronted = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied) && crate::catalog::requirements(instance.category, instance.placed).is_some());
     let proxy = fronted.then(|| front(None, core::convert::identity)).transpose();
     let (proxy, unfitted) = proxy.map_or_else(|error| (None, Some(error)), |proxy| (proxy.flatten(), None));
     let refused = refused.chain(unfitted).collect::<Vec<_>>();
@@ -87,7 +88,7 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub gpus: Option<NonZero<u16>>,
     pub once: Once,
     pub on: Assignment,
-    pub keep: Keep<Start, Restart, NonZero<u16>>,
+    pub keep: Supervision<Start, Restart, NonZero<u16>>,
 }
 
 impl<Assignment> Run<Assignment> {
@@ -117,7 +118,7 @@ fn resolve_run<A>(app: &App, name: &Name, process: &Process, on: Result<A, Refus
             })
         })
         .flatten();
-    let keep = supervised(Docker, Keep { start, restart, ready, stop: process.keep.stop, .. }, port);
+    let keep = supervised(Docker, Supervision { start, restart, ready, stop: process.keep.stop, .. }, port);
     let entry = (matches!(app.source, Source::Files(_)) && process.entry.is_some()).then_some((Field::Entry, By::FileServer));
     let ported = (task && process.port.is_some()).then_some((Field::Port, By::Task));
     let readiness = (task && process.keep.ready.is_some()).then_some((Field::Ready, By::Task));

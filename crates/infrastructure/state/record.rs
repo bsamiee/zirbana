@@ -15,14 +15,13 @@ use rustix::net::{SocketAddrAny, SocketType, bind};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
-use zirbana::catalog::postgres::installation::Installation;
-use zirbana::catalog::postgres::{EngineRole, engine_role};
-use zirbana::catalog::{Member, form};
-use zirbana::category::Category;
 use zirbana::errors::grouped;
-use zirbana::identity::Owner;
 use zirbana::names::Name;
-use zirbana::secret::Generated;
+use zirbana::reference::Owner;
+use zirbana::service::ServiceKind;
+use zirbana_placement::catalog::postgres::installation::Installation;
+use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
+use zirbana_placement::catalog::{Generated, Member, requirements};
 
 use crate::errors::StateFailure;
 
@@ -39,7 +38,7 @@ pub struct Record {
 #[derive(Debug, Clone)]
 pub struct Placement<'part, Shares> {
     pub name: &'part Name,
-    pub category: Category,
+    pub category: ServiceKind,
     pub member: Member,
     pub declared: bool,
     pub shares: Shares,
@@ -111,7 +110,7 @@ impl Record {
                 .collect::<Vec<_>>()
         };
         NEVec::try_from_vec(conflicts).map(StateFailure::Ownership).map_or(Ok(()), Err)?;
-        requests.into_iter().filter(|(_, (category, member, _), _)| form(*category, *member).is_some_and(|service| service.volume().is_some())).for_each(
+        requests.into_iter().filter(|(_, (category, member, _), _)| requirements(*category, *member).is_some_and(|service| service.volume.is_some())).for_each(
             |(instance, (category, member, declared), shares)| match &mut self.instances.entry(instance).or_default().ownership {
                 Some(recorded) => recorded.shares.extend(shares),
                 vacant => *vacant = Some(Box::new(Ownership { category, member, declared, shares: shares.into_iter().collect() })),
@@ -125,7 +124,7 @@ impl Record {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
-    category: Category,
+    category: ServiceKind,
     member: Member,
     declared: bool,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
@@ -135,7 +134,7 @@ pub struct Ownership {
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum OwnershipConflict {
     #[display("{instance} already belongs to a {} {member} instance of {category}", if *declared { "declared" } else { "derived" })]
-    Member { instance: Name, category: Category, member: Member, declared: bool },
+    Member { instance: Name, category: ServiceKind, member: Member, declared: bool },
     #[display("{instance}/{spelling} belongs to {held}, requested by {requested}")]
     Share { instance: Name, spelling: String, held: Owner, requested: Owner },
     #[display("{owner} is stored on {held}, requested on {requested}")]

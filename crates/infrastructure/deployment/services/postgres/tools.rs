@@ -1,0 +1,169 @@
+use core::time::Duration;
+use std::io;
+
+use backon::{BackoffBuilder, ExponentialBuilder};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
+use nonempty_collections::NEVec;
+use secrecy::{ExposeSecret, SecretString};
+use tokio::time;
+use zirbana::names::Name;
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::files::Upload;
+use zirbana_docker::containers::temporary::Temporary;
+use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_placement::catalog::postgres::PORT;
+use zirbana_postgres::tools::{ToolSession, Tools};
+
+use crate::DriverError;
+use crate::containers::{read_file, write_file};
+use crate::ownership::NAMESPACE;
+use crate::services::definitions::postgres::{PASSWORD, USER};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const HELPER_LIMIT: Duration = Duration::from_mins(5);
+
+pub(crate) const WORKING_DIRECTORY: &str = "/tmp";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub(crate) struct PostgresTools<'run> {
+    docker: &'run Docker,
+    pub(crate) id: &'run str,
+    until: Option<time::Instant>,
+}
+
+impl<'run> PostgresTools<'run> {
+    pub(crate) const fn running(docker: &'run Docker, id: &'run str) -> Self { Self { docker, id, until: None } }
+
+    pub(crate) const fn administrator<'session>(&'session self, host: &'session str, database: &'session str, password: &'session SecretString) -> ToolSession<'session, Self> {
+        ToolSession::administrator(self, host, PORT.get(), database, password)
+    }
+}
+
+impl Tools for PostgresTools<'_> {
+    type Failure = DriverError;
+
+    async fn run(&self, program: &str, arguments: Vec<String>, environment: Vec<String>, input: Option<&[u8]>) -> Result<Vec<u8>, DriverError> {
+        let cmd = core::iter::once(program.to_owned()).chain(arguments).collect();
+        let config = ExecConfig { cmd: Some(cmd), env: Some(environment), ..ExecConfig::default() };
+        let limits = match self.until {
+            Some(until) => Limits { within: until.saturating_duration_since(time::Instant::now()), .. },
+            None => Limits { .. },
+        };
+        Ok(self.docker.capture(self.id, config, input, limits).await?.success(self.id, program.to_owned())?)
+    }
+
+    async fn read(&self, file: &str) -> Result<Option<Vec<u8>>, DriverError> { Ok(read_file(self.docker, self.id, &format!("{WORKING_DIRECTORY}/{file}")).await?) }
+
+    async fn write(&self, file: &str, bytes: &[u8]) -> Result<(), DriverError> { Ok(write_file(self.docker, self.id, &format!("{WORKING_DIRECTORY}/{file}"), USER, bytes).await?) }
+}
+
+pub(crate) enum HelperMode<'request> {
+    Shadow { password: &'request SecretString, database: &'request str },
+    Client,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn with_helper<T>(
+    docker: &Docker,
+    project: &Project,
+    instance: &Name,
+    mode: HelperMode<'_>,
+    lifespan: Duration,
+    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    let until = time::Instant::now() + lifespan;
+    let container = crate::ownership::unit(project, instance, None).map_err(|refusal| zirbana_placement::PlanError::Refused(NEVec::new(refusal)))?;
+    let target = docker.api().inspect_container(&container, None).await?;
+    let image = target.image.ok_or_else(|| io::Error::other(format!("missing PostgreSQL image for {container}")))?;
+    let endpoint = project.network().name;
+    match mode {
+        HelperMode::Shadow { password, database } => {
+            let command = target.config.and_then(|config| config.cmd).ok_or_else(|| io::Error::other(format!("missing PostgreSQL server command for {container}")))?;
+            let uploads = if command.contains(&super::argument()) {
+                let config = read_file(docker, &container, super::CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing PostgreSQL configuration for {container}")))?;
+                vec![super::upload(config), super::access()]
+            } else {
+                Vec::new()
+            };
+            helper(docker, server(image, endpoint, password, database, lifespan, command), &uploads, true, until, run).await
+        }
+        HelperMode::Client => {
+            let mut body = helper_body(image, endpoint);
+            body.cmd = Some(vec!["sleep".to_owned(), lifespan.as_secs_f64().to_string()]);
+            helper(docker, body, &[], false, until, run).await
+        }
+    }
+}
+
+pub(crate) async fn with_restoration<T>(
+    docker: &Docker,
+    image: &str,
+    password: &SecretString,
+    lifespan: Duration,
+    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    let body = server(image.to_owned(), "none".to_owned(), password, "postgres", lifespan, vec!["postgres".to_owned()]);
+    helper(docker, body, &[], true, time::Instant::now() + lifespan, run).await
+}
+
+fn server(image: String, network: String, password: &SecretString, database: &str, lifespan: Duration, command: Vec<String>) -> ContainerCreateBody {
+    let host = format!("listen_addresses={}", core::net::Ipv4Addr::LOCALHOST);
+    ContainerCreateBody {
+        entrypoint: Some(vec!["timeout".to_owned(), "--signal=TERM".to_owned(), lifespan.as_secs_f64().to_string(), "docker-entrypoint.sh".to_owned()]),
+        cmd: Some(command.into_iter().chain(["-c", &host, "-c", "archive_mode=off", "-c", "ssl=off"].map(str::to_owned)).collect()),
+        env: Some(vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}")]),
+        ..helper_body(image, network)
+    }
+}
+
+fn helper_body(image: String, network: String) -> ContainerCreateBody {
+    ContainerCreateBody {
+        image: Some(image),
+        working_dir: Some(WORKING_DIRECTORY.to_owned()),
+        labels: Some(Project::helper(NAMESPACE).labels()),
+        host_config: Some(HostConfig { network_mode: Some(network), auto_remove: Some(true), ..HostConfig::default() }),
+        ..ContainerCreateBody::default()
+    }
+}
+
+async fn helper<T>(
+    docker: &Docker,
+    body: ContainerCreateBody,
+    uploads: &[Upload],
+    postgres: bool,
+    until: time::Instant,
+    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    let timed_out = |elapsed| DriverError::from(io::Error::new(io::ErrorKind::TimedOut, elapsed));
+    let container = time::timeout_at(until, Temporary::create(docker, body, None)).await.map_err(timed_out)??;
+    let id = container.id();
+    let started = time::timeout_at(until, async {
+        futures::future::OptionFuture::from((!uploads.is_empty()).then(|| docker.upload(id, uploads))).await.transpose()?;
+        docker.api().start_container(id, None).await?;
+        futures::future::OptionFuture::from(postgres.then(|| wait_for_server(docker, id))).await.transpose()?;
+        run(PostgresTools { docker, id, until: Some(until) }).await
+    })
+    .await;
+    match (started.map_err(timed_out).flatten(), container.close().await) {
+        (outcome, Ok(())) => outcome,
+        (Ok(_), Err(failure)) => Err(failure.into()),
+        (Err(source), Err(cleanup)) => Err(DriverError::HelperCleanup { source: Box::new(source), cleanup: Box::new(cleanup) }),
+    }
+}
+
+async fn wait_for_server(docker: &Docker, id: &str) -> Result<(), DriverError> {
+    let cmd = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"].map(str::to_owned).into();
+    let config = ExecConfig { cmd: Some(cmd), ..ExecConfig::default() };
+    let mut delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times().build();
+    loop {
+        match docker.output(id, config.clone()).await {
+            Ok(_) => break Ok(()),
+            Err(DockerError::Exited { status: 1 | 2, .. }) if let Some(delay) = delays.next() => time::sleep(delay).await,
+            Err(failed) => break Err(failed.into()),
+        }
+    }
+}

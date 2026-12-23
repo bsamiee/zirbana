@@ -10,7 +10,7 @@ use zirbana::host::paths::{Directory, EngineHome, Location};
 
 use super::{Process, engine};
 
-fn tended(home: &Path) -> io::Result<Output> { Process::captured(engine(home).arg("tend")) }
+fn tended(home: &Path) -> io::Result<Output> { Process::captured(engine(home).arg("prune")) }
 
 fn listed(folder: &Path) -> io::Result<BTreeSet<PathBuf>> { fs_err::read_dir(folder)?.map(|entry| entry.map(|found| found.path())).collect() }
 
@@ -71,7 +71,7 @@ fn tend_leaves_sweep_work_to_the_lock_holder_then_reclaims_it_after_release() ->
 #[test]
 fn a_user_sweep_requires_a_home_and_reports_the_missing_argument() -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
-    let output = Process::captured(engine(home.path()).arg("tend").env_remove("HOME"))?;
+    let output = Process::captured(engine(home.path()).arg("prune").env_remove("HOME"))?;
     assert_eq!(
         (ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()),
         (Ok(ExitCode::Usage), b"".as_slice(), b"error: a home directory is required through `HOME` or `--home`\n".as_slice())

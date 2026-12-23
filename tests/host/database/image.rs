@@ -5,18 +5,18 @@ use std::io;
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::catalog::postgres::installation::Installation;
-use zirbana::catalog::postgres::{Extension, Setting};
-use zirbana::catalog::{Member, ServiceMode, form};
-use zirbana::category::Category;
+use zirbana::app::process::Ready;
 use zirbana::names::Name;
-use zirbana::process::Ready;
-use zirbana::secret::Generated;
+use zirbana::resource::postgres::{Extension, Setting};
+use zirbana::service::ServiceKind;
 use zirbana_build::acquisition::{Image, acquire};
+use zirbana_deployment::services::definitions::{self, ServiceMode};
 use zirbana_docker::container::{Gate, Wanted};
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::{Project, labels};
 use zirbana_docker::rollout::{Change, changed};
+use zirbana_placement::catalog::postgres::installation::Installation;
+use zirbana_placement::catalog::{Generated, Member};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
@@ -43,11 +43,12 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
     let seen = async {
         acquire(&docker, &wanted).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
-        let member = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
-        let mut laid = member.services(&instance, ServiceMode::Deployed, &secrets).map_err(|missing| io::Error::other(format!("the form lacks {missing:?}")))?;
+        let mut laid = definitions::services((ServiceKind::RelationalDatabase, Member::Postgres), &instance, ServiceMode::Deployed, &secrets)
+            .map_err(|missing| io::Error::other(format!("no secret {missing:?}")))?
+            .ok_or_else(|| io::Error::other("no service definition of PostgreSQL"))?;
         let database = laid.first_mut();
         let startup = BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))]);
-        installation.configure(database, &startup).map_err(io::Error::other)?;
+        definitions::postgres::configure(database, &installation, &startup).map_err(io::Error::other)?;
         let body = ContainerCreateBody {
             image: Some(wanted.name.clone()),
             cmd: Some(database.command.iter().cloned().collect()),

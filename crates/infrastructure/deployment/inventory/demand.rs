@@ -4,18 +4,18 @@ use std::time::Instant;
 use itertools::Itertools;
 use microlp::SolveOptions;
 use oci_spec::image::Arch;
-use zirbana::definition::Document;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::machine::Capacity;
-use zirbana::measure::Size;
 use zirbana::names::Name;
+use zirbana::project::Document;
+use zirbana::quantities::Size;
+use zirbana_compute::offers::{Availability, Storage};
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota, Workload};
-use zirbana_vendors::account::Provider;
-use zirbana_vendors::capacity::{Availability, Storage};
 
 use super::{Demand, Inventory, Machine, Provision, overlay_addresses, ssh};
+use crate::accounts::compute::provider;
 
 impl Demand {
     fn requested(count: usize, Compute { cpus, memory, gpus }: Compute) -> Self {
@@ -57,13 +57,10 @@ impl Machine {
         let catalog = self.observed.as_ref();
         let actual = self.server.as_ref();
         let domain = actual
-            .and_then(|instance| {
-                let provider = Provider::for_capacity(&declaration.capacity)?;
-                Some(FailureDomain { provider: provider.to_string(), location: instance.zone.as_ref().unwrap_or(&instance.region).clone() })
-            })
+            .and_then(|instance| Some(FailureDomain { provider: provider(&declaration.capacity)?.to_string(), location: instance.zone.as_ref().unwrap_or(&instance.region).clone() }))
             .or_else(|| {
                 let offering = catalog?;
-                let solely = offering.places.iter().filter(|place| place.availability == Availability::Offered).exactly_one().ok()?;
+                let solely = offering.locations.iter().filter(|location| location.availability == Availability::Offered).exactly_one().ok()?;
                 Some(FailureDomain { provider: offering.provider.to_string(), location: solely.id.clone() })
             });
         let cost = catalog.and_then(|offering| {
@@ -78,7 +75,7 @@ impl Machine {
                 Limits {
                     available: !matches!(declaration.capacity, Capacity::Ssh(_))
                         && (self.provision.is_some() || actual.is_some() || (declaration.server.is_none() && catalog.is_some()))
-                        && (!needs_offering || catalog.is_none_or(|offering| !offering.unavailable())),
+                        && (!needs_offering || catalog.is_none_or(|offering| !offering.is_unavailable())),
                     cpus: hardware.and_then(|bits| bits.vcpus).or_else(|| catalog?.hardware.vcpus),
                     memory_bytes: hardware.and_then(|bits| bits.memory_bytes).or_else(|| catalog?.hardware.memory_bytes),
                     gpus: self.provision.and_then(|_| hardware.and_then(|bits| bits.gpus).or_else(|| catalog?.hardware.gpus)),

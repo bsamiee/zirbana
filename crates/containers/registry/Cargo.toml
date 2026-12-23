@@ -1,0 +1,40 @@
+[package]
+name = "zirbana-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Resolve container images by platform in any OCI registry and read OCI image layouts"
+keywords = ["oci", "registry", "containers", "docker"]
+categories = ["api-bindings", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+backon.workspace = true
+base64.workspace = true
+derive_more = { workspace = true, features = ["display"] }
+fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
+hex.workspace = true
+hmac-sha256.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+nonempty-collections.workspace = true
+oci-client.workspace = true
+oci-spec.workspace = true
+secrecy = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+serde_with.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"] }
+
+[lints]
+workspace = true

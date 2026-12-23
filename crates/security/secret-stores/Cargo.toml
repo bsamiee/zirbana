@@ -1,0 +1,30 @@
+[package]
+name = "zirbana-secret-stores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read secrets from a hosted secret store"
+keywords = ["secrets", "doppler", "configuration"]
+categories = ["api-bindings", "asynchronous"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+doppler = ["dep:reqwest", "dep:serde", "dep:serde_with"]
+
+[dependencies]
+reqwest = { workspace = true, features = ["json", "query"], optional = true }
+secrecy = { workspace = true, features = ["serde"] }
+serde = { workspace = true, optional = true }
+serde_with = { workspace = true, optional = true }
+thiserror.workspace = true
+
+zirbana-accounts.workspace = true
+
+[lints]
+workspace = true

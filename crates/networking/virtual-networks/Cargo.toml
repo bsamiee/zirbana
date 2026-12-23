@@ -1,0 +1,42 @@
+[package]
+name = "zirbana-virtual-networks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Virtual networks, subnets, routes, peerings, NAT gateways and firewalls of cloud providers"
+keywords = ["vpc", "network", "subnet", "peering", "cloud"]
+categories = ["api-bindings", "network-programming"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+aws = ["dep:aws-sdk-ec2", "dep:aws-types", "zirbana-accounts/aws"]
+azure = ["dep:azure_core", "dep:serde_json", "zirbana-accounts/azure"]
+digitalocean = ["dep:reqwest", "dep:serde_json", "dep:serde_with", "zirbana-accounts/digitalocean"]
+google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "zirbana-accounts/google-compute"]
+
+[dependencies]
+aws-sdk-ec2 = { workspace = true, optional = true }
+aws-types = { workspace = true, optional = true }
+azure_core = { workspace = true, optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["networks", "routes", "subnetworks"], optional = true }
+google-cloud-gax = { workspace = true, optional = true }
+
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["async-await", "std"] }
+ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+serde_with = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["serde", "v5"] }
+zirbana-accounts.workspace = true
+
+[lints]
+workspace = true

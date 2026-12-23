@@ -7,12 +7,11 @@ use bollard::models::ExecConfig;
 use bollard::query_parameters::ResizeExecOptions;
 use futures::{Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana_docker::DockerError;
-use zirbana_docker::command::AttachedExec;
-use zirbana_docker::endpoint::Docker;
-use zirbana_terminal::console::{Console, Outputs};
-use zirbana_terminal::process::Termination;
-use zirbana_terminal::tty::Terminal;
+use zirbana_docker::containers::exec::Attached;
+use zirbana_docker::{Docker, DockerError};
+use zirbana_terminal::console::{Console, OutputStreams};
+use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::raw_mode::Terminal;
 
 use crate::{DeploymentError, DriverError};
 
@@ -23,10 +22,10 @@ enum Mode {
 }
 
 pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>, (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<(), DeploymentError> {
-    relay(messages, &mut Outputs::new(stdout, stderr), Mode::Logs).await
+    relay(messages, &mut OutputStreams::new(stdout, stderr), Mode::Logs).await
 }
 
-async fn relay(messages: impl Stream<Item = Result<LogOutput, Error>>, output: &mut Outputs<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>, mode: Mode) -> Result<(), DeploymentError> {
+async fn relay(messages: impl Stream<Item = Result<LogOutput, Error>>, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>, mode: Mode) -> Result<(), DeploymentError> {
     let mut messages = pin!(messages);
     while let Some(frame) = messages.next().await {
         let written = match frame.map_err(DriverError::from)? {
@@ -55,7 +54,7 @@ pub(super) async fn attached(
     container: &str,
     execution: ExecConfig,
     console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-) -> Result<Termination, DeploymentError> {
+) -> Result<ExitStatus, DeploymentError> {
     let tty = console.terminal().is_some();
     let size = console.terminal().map(Terminal::size).transpose()?;
     let term = tty.then(|| std::env::var("TERM").ok()).flatten().filter(|value| !value.is_empty()).filter(|_| !execution.env.iter().flatten().any(|entry| entry.starts_with("TERM=")));
@@ -64,14 +63,14 @@ pub(super) async fn attached(
         (entries, None) => entries,
     };
     let config = ExecConfig { tty: Some(tty), attach_stdin: Some(true), console_size: size.map(|window| vec![usize::from(window.ws_row), usize::from(window.ws_col)]), env, ..execution };
-    let AttachedExec { id, input, output } = docker.attach_exec(container, config).await?;
+    let Attached { id, input, output } = docker.attach_exec(container, config).await?;
     console
         .interact(
             input,
             async |streams| relay(output, streams, Mode::Exec { tty }).await,
             async |window| {
                 let options = ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() };
-                if let Err(error) = docker.resize_exec(&id, options).await {
+                if let Err(error) = docker.api().resize_exec(&id, options).await {
                     tracing::debug!(error = %Report::new(error), "could not resize the Docker exec terminal");
                 }
                 Ok(())
@@ -80,5 +79,5 @@ pub(super) async fn attached(
         )
         .await?;
     let status = docker.exit_status(&id).await?;
-    u8::try_from(status).map(Termination::Exited).map_err(|_| DockerError::Unanswered { subject: id }.into())
+    u8::try_from(status).map(ExitStatus::Exited).map_err(|_| DockerError::Missing { subject: id }.into())
 }

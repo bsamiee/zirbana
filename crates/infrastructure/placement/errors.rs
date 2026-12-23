@@ -3,9 +3,8 @@ use core::num::NonZero;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use zirbana::environment::Move;
 use zirbana::names::Name;
-use zirbana::provider::Form;
+use zirbana::service::{Form, Move};
 
 use crate::scheduling::{Resource, Workload};
 

@@ -9,7 +9,6 @@ use std::sync::Arc;
 use futures::{StreamExt, stream};
 use itertools::Either;
 use jiff::Timestamp;
-use oci_spec::image::Os;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::resource::v1::Resource;
@@ -19,18 +18,16 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
-use zirbana::definition::Document;
+use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
-use zirbana::host::SYSTEM;
-use zirbana::identity::LOCAL;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::network::Endpoint;
-use zirbana::process::Ready;
-use zirbana_telemetry::errors::ScrapeFailure;
-use zirbana_telemetry::otlp::Batch;
-use zirbana_telemetry::prometheus::scrape;
-use zirbana_telemetry::records::resource_metrics;
+use zirbana::project::Document;
+use zirbana::reference::LOCAL;
+use zirbana_telemetry::Batch;
+use zirbana_telemetry::metrics::prometheus::{ScrapeError, scrape};
+use zirbana_telemetry::resources::resource_metrics;
 
 use crate::observation::telemetry::APPLICATION;
 
@@ -96,7 +93,7 @@ enum HostSample {
     Observed {
         observed: Timestamp,
         #[serde(flatten)]
-        host: Box<zirbana_machine::host::Host>,
+        host: Box<zirbana_machine::facts::Host>,
     },
     Failed {
         #[serde(serialize_with = "serialize_error")]
@@ -120,7 +117,7 @@ enum ScrapeOutcome {
     },
     Failed {
         #[serde(serialize_with = "serialize_error")]
-        error: Arc<ScrapeFailure>,
+        error: Arc<ScrapeError>,
     },
 }
 
@@ -187,7 +184,7 @@ impl Collection {
                 })
                 .chain(self.hosts().filter_map(|(name, host)| match host {
                     HostSample::Observed { observed, host } => {
-                        let metrics = measured(*observed, host).metrics().collect::<Vec<_>>();
+                        let metrics = host.metrics(*observed).collect::<Vec<_>>();
                         (!metrics.is_empty()).then(|| {
                             let attributes = Attributes::from(
                                 [
@@ -282,11 +279,11 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
             }
             None => {
                 let environment = literal!(Name, LOCAL);
-                let project = zirbana_docker::project::project(&document.backend, &environment);
+                let project = crate::ownership::project(&document.backend, &environment);
                 let home = EngineHome::User(&host.home);
                 let store = home.path(Location::Directory(Directory::Store));
                 let deadline = sampling.deadline();
-                let (docker, stored) = tokio::join!(timeout_at(deadline, zirbana_docker::endpoint::local(SYSTEM, home)), timeout_at(deadline, zirbana_state::file::read(&store, &document.backend)),);
+                let (docker, stored) = tokio::join!(timeout_at(deadline, crate::development::guest::connect(home)), timeout_at(deadline, zirbana_state::file::read(&store, &document.backend)),);
                 let docker =
                     docker.map_err(|source| CollectionError::Deadline { operation: "reach local Docker", source })??.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
                 let stored = stored
@@ -294,7 +291,7 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
                     .and_then(|record| record.map_err(DeploymentError::from))
                     .map_err(Arc::new);
                 let containers = ContainerSample::Sampled(Snapshot::observe(&docker, &project, stored.as_ref().map_err(Arc::clone), &sampling).await?);
-                (environment, Samples::Local(MachineSample { containers, host: Some(zirbana_machine::host::Host::local().into()) }), Vec::new())
+                (environment, Samples::Local(MachineSample { containers, host: Some(zirbana_machine::facts::Host::local().into()) }), Vec::new())
             }
         };
         Ok(Collection { namespace: document.backend.clone(), environment, samples, scraped })
@@ -307,7 +304,7 @@ async fn prometheus(document: &Document, environment: &Environment, sampling: &S
     if environment.prometheus.is_empty() {
         return Vec::new();
     }
-    let client = reqwest::Client::builder().build().map_err(|source| Arc::new(ScrapeFailure::from(source)));
+    let client = reqwest::Client::builder().build().map_err(|source| Arc::new(ScrapeError::from(source)));
     stream::iter(&environment.prometheus)
         .map(async |target| {
             let sampled = match &client {
@@ -327,7 +324,7 @@ async fn prometheus(document: &Document, environment: &Environment, sampling: &S
                         Some(remaining) => timeout_at(deadline, scrape(client, target.endpoint.as_ref(), remaining, limit, resource)).await,
                         None => timeout_at(deadline, core::future::pending()).await,
                     }
-                    .map_err(ScrapeFailure::Deadline)
+                    .map_err(ScrapeError::Deadline)
                     .and_then(core::convert::identity)
                     .map_err(Arc::new)
                 }
@@ -358,14 +355,14 @@ async fn named(document: &Document, environment: &Environment, controller: &Host
         let (held, native) = inventory::access_inputs(document, environment, controller).await;
         let storage = remote::environment_store(document, controller, &held).await?;
         let state = storage.read(environment.id.name()).await?;
-        let accounts = zirbana_vendors::account::Accounts::new(&held.names, native);
+        let accounts = crate::accounts::Accounts::new(&held.names, native);
         Ok::<_, DeploymentError>((held.names, accounts, state))
     })
     .await
     .map_err(|source| CollectionError::Deadline { operation: "read machine access inputs", source }.into())
     .and_then(core::convert::identity)
     .map_err(Arc::new);
-    let project = zirbana_docker::project::project(&document.backend, environment.id.name());
+    let project = crate::ownership::project(&document.backend, environment.id.name());
     samples.extend(
         stream::iter(ssh)
             .map(async |machine| {
@@ -383,9 +380,10 @@ async fn named(document: &Document, environment: &Environment, controller: &Host
                 let sample = match reached {
                     Err(error) => MachineSample { containers: ContainerSample::Failed { error }, host: None },
                     Ok((connection, record)) => {
-                        let snapshot = async { Ok::<_, DeploymentError>(Snapshot::observe(&zirbana_docker::endpoint::dialed(&connection)?, &project, Ok(record), sampling).await?) };
+                        let snapshot =
+                            async { Ok::<_, DeploymentError>(Snapshot::observe(&zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection))?, &project, Ok(record), sampling).await?) };
                         let host = async {
-                            let observed = timeout_at(sampling.deadline(), zirbana_machine::host::Host::observe(&connection))
+                            let observed = timeout_at(sampling.deadline(), zirbana_machine::facts::Host::observe(&connection.clone().into()))
                                 .await
                                 .map_err(|source| CollectionError::Deadline { operation: "sample machine host", source })?;
                             Ok::<_, DeploymentError>(HostSample::from(observed.map_err(crate::DriverError::from)?))
@@ -405,27 +403,8 @@ async fn named(document: &Document, environment: &Environment, controller: &Host
     samples
 }
 
-impl From<zirbana_machine::host::Host> for HostSample {
-    fn from(host: zirbana_machine::host::Host) -> Self { Self::Observed { observed: Timestamp::now(), host: Box::new(host) } }
-}
-
-fn measured(observed: Timestamp, host: &zirbana_machine::host::Host) -> zirbana_telemetry::host::Host {
-    let stall = |reading: zirbana_machine::host::Stall| zirbana_telemetry::host::Stall { avg10: reading.avg10, avg60: reading.avg60, avg300: reading.avg300, stalled: reading.total };
-    let memory = host.memory.0.as_ref().ok();
-    zirbana_telemetry::host::Host {
-        observed,
-        logical_cpus: host.cpus.0.as_ref().ok().map(|count| count.get().into()),
-        memory_bytes: memory.map(|memory| memory.total.get()),
-        available_memory_bytes: memory.filter(|_| host.operating_system == Os::Linux).and_then(|memory| memory.available),
-        pressure: host
-            .pressure
-            .iter()
-            .filter_map(|(resource, pressure)| {
-                let pressure = pressure.0.as_ref().ok()?;
-                Some(zirbana_telemetry::host::Pressure { resource: resource.to_string(), some: stall(pressure.some), full: pressure.full.map(stall) })
-            })
-            .collect(),
-    }
+impl From<zirbana_machine::facts::Host> for HostSample {
+    fn from(host: zirbana_machine::facts::Host) -> Self { Self::Observed { observed: Timestamp::now(), host: Box::new(host) } }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -437,7 +416,7 @@ pub enum CollectionError {
         source: tokio::time::error::Elapsed,
     },
     #[error("list containers for project {project}: {source}")]
-    List { project: zirbana_docker::project::Project, source: bollard::errors::Error },
+    List { project: zirbana_docker::Project, source: zirbana_docker::DockerError },
     #[error(transparent)]
     Command(#[from] zirbana_docker::DockerError),
     #[error("decode PostgreSQL observations: {0}")]
@@ -447,9 +426,9 @@ pub enum CollectionError {
     #[error(transparent)]
     Driver(#[from] crate::DriverError),
     #[error(transparent)]
-    Pooler(#[from] zirbana_shares::errors::ShareFailure),
+    Pooler(#[from] zirbana_postgres::PostgresError),
     #[error(transparent)]
-    Export(#[from] zirbana_telemetry::errors::ExportFailure),
+    Export(#[from] zirbana_telemetry::export::DeliveryError),
     #[error("OTLP receiver rejected {points} measurements: {message}")]
     Rejected { points: u64, message: String },
 }

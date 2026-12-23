@@ -1,0 +1,104 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use aws_s3_transfer::config::RuntimeConfig;
+use aws_s3_transfer::io::InputStream;
+use aws_s3_transfer::types::{ChecksumMode, ChecksumStrategy, ChecksumValidation, NotValidatedReason};
+use aws_sdk_s3::operation::abort_multipart_upload::AbortMultipartUploadError;
+use aws_sdk_s3::types::MultipartUpload;
+use tokio::runtime::{Handle, RuntimeFlavor};
+
+use crate::client::ObjectStorage;
+use crate::errors::{Request, StorageError, has_code, input_error, read_error, write_error};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct Upload<'object> {
+    pub content_type: &'object str,
+    pub metadata: &'object [(&'object str, String)],
+    pub create_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedObject {
+    pub content_type: Option<String>,
+    pub metadata: HashMap<String, String>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl ObjectStorage {
+    pub async fn upload(&self, bucket: &str, key: &str, file: &Path, size: u64, upload: Upload<'_>) -> Result<(), StorageError> {
+        const OPERATION: &str = "upload";
+        let body = InputStream::read_from().path(file).length(size).build().map_err(input_error(OPERATION, key))?;
+        let request = self.transfer_client(key).await?.upload().bucket(bucket).key(key).content_type(upload.content_type);
+        let checksums = self.capabilities().additional_checksums.is_supported().then(ChecksumStrategy::default);
+        let transfer = upload
+            .metadata
+            .iter()
+            .fold(request, |request, (name, value)| request.metadata(*name, value))
+            .set_if_none_match(upload.create_only.then(|| "*".to_owned()))
+            .set_checksum_strategy(checksums)
+            .body(body)
+            .initiate()
+            .map_err(input_error(OPERATION, key))?;
+        transfer.join().await.map(drop).map_err(|source| transfer_error(OPERATION, key, source))
+    }
+
+    pub async fn abort_uploads(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        const OPERATION: &str = "ListMultipartUploads";
+        let mut cursor: (Option<String>, Option<String>) = (None, None);
+        loop {
+            let request = self.s3.list_multipart_uploads().bucket(bucket).prefix(key);
+            let found = request.set_key_marker(cursor.0.clone()).set_upload_id_marker(cursor.1.clone()).send().await.map_err(read_error(OPERATION, key))?;
+            for upload in found.uploads().iter().filter(|upload| upload.key() == Some(key)).filter_map(MultipartUpload::upload_id) {
+                match self.s3.abort_multipart_upload().bucket(bucket).key(key).upload_id(upload).send().await {
+                    Ok(_) => (),
+                    Err(error) if error.as_service_error().is_some_and(AbortMultipartUploadError::is_no_such_upload) || has_code(&error, "NoSuchUpload") => (),
+                    Err(error) => return Err(write_error("AbortMultipartUpload", key)(error)),
+                }
+            }
+            if found.is_truncated() != Some(true) {
+                break Ok(());
+            }
+            let next = (found.next_key_marker, found.next_upload_id_marker);
+            let advances = next.0.as_deref().is_some_and(|marker| !marker.is_empty()) && next != cursor;
+            advances.then_some(()).ok_or_else(|| StorageError::Incomplete { request: Request::new(OPERATION, key), field: "advancing NextKeyMarker" })?;
+            cursor = next;
+        }
+    }
+
+    pub async fn download(&self, bucket: &str, key: &str, file: std::fs::File) -> Result<Option<DownloadedObject>, StorageError> {
+        const OPERATION: &str = "download";
+        let has_checksums = self.capabilities().additional_checksums.is_supported();
+        let request = self.transfer_client(key).await?.download().bucket(bucket).key(key).set_checksum_mode(has_checksums.then_some(ChecksumMode::Enabled));
+        let result = match request.write_to_file(file).map_err(input_error(OPERATION, key))?.join().await {
+            Ok(result) => result,
+            Err(error) if matches!(error.code(), Some("NotFound" | "NoSuchKey")) => return Ok(None),
+            Err(error) => return Err(transfer_error(OPERATION, key, error)),
+        };
+        if has_checksums && let ChecksumValidation::NotValidated { reason: NotValidatedReason::Disabled | NotValidatedReason::PartialCoverage, .. } = result.integrity_checks().checksum_validation() {
+            return Err(StorageError::Incomplete { request: Request::new(OPERATION, key), field: "checksum over the whole object" });
+        }
+        let object = &result.object_meta;
+        Ok(Some(DownloadedObject { content_type: object.content_type().map(str::to_owned), metadata: object.metadata().cloned().unwrap_or_default() }))
+    }
+
+    async fn transfer_client(&self, key: &str) -> Result<&aws_s3_transfer::Client, StorageError> {
+        self.transfers
+            .get_or_try_init(async || {
+                let runtime = match Handle::current().runtime_flavor() {
+                    RuntimeFlavor::MultiThread => RuntimeConfig::multi_thread_tokio(),
+                    _ => RuntimeConfig::default(),
+                };
+                let configuration = aws_s3_transfer::Config::builder().s3_config(self.s3.config().to_builder()).runtime_config(runtime).build().map_err(input_error("transfer", key))?;
+                Ok(aws_s3_transfer::Client::new(configuration))
+            })
+            .await
+    }
+}
+
+fn transfer_error(operation: &'static str, key: &str, source: aws_s3_transfer::error::Error) -> StorageError {
+    StorageError::Unconfirmed { request: Request::new(operation, key), status: None, code: source.code().map(str::to_owned), source: Box::new(source) }
+}

@@ -4,28 +4,43 @@ use std::io;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use sysexits::ExitCode;
-use zirbana::catalog::Member;
-use zirbana::category::Category;
+use zirbana::app::process::Signal;
+use zirbana::diagnostics::SourcePosition;
 use zirbana::errors::Refusal;
-use zirbana::identity::{Kind, Owner, reserved};
-use zirbana::measure::Duration;
 use zirbana::names::Name;
-use zirbana::process::Signal;
-use zirbana::secret::Generated;
-use zirbana_build::ImageError;
+use zirbana::quantities::Duration;
+use zirbana::reference::{Kind, Owner, reserved};
+use zirbana::service::ServiceKind;
+use zirbana_accounts::ProviderError;
+use zirbana_backup::RepositoryError;
+use zirbana_build::{BuildError, EcosystemError, SourceError};
+use zirbana_dns::DnsError;
 use zirbana_docker::DockerError;
-use zirbana_docker::access::GROUP;
+use zirbana_jobs::JobsError;
+use zirbana_lima::LimaError;
+use zirbana_machine::docker::GROUP;
+use zirbana_object_storage::StorageError;
 use zirbana_placement::PlanError;
-use zirbana_service_manager::SupervisorError;
-use zirbana_shares::errors::ShareFailure;
+use zirbana_placement::catalog::{Generated, Member};
+use zirbana_postgres::PostgresError;
+use zirbana_registry::RegistryError;
+use zirbana_reverse_proxy::RouteError;
+use zirbana_service_manager::ServiceError;
 use zirbana_state::errors::StateFailure;
 use zirbana_state::unit::Scope;
+use zirbana_valkey::ValkeyError;
 
+use crate::accounts::AccountError;
 use crate::application::LaunchFailure;
+use crate::definition::DefinitionError;
+use crate::definition::packages::PackageError;
+use crate::delivery::errors::DeliveryError;
+use crate::delivery::github::GitHubError;
+use crate::delivery::preview::PreviewError;
 use crate::metrics::CollectionError;
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
+use crate::shares::RecordError;
 use crate::{continuity, retirement, rollback};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -50,6 +65,8 @@ pub enum Operation {
     Signal,
     #[display("run the command")]
     Run,
+    #[display("print the result")]
+    Print,
 }
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
@@ -67,7 +84,7 @@ pub enum Cancel {
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
     #[error("{owner} requests a {category} without a provisioning driver")]
-    Unshared { owner: Owner, category: Category },
+    Unshared { owner: Owner, category: ServiceKind },
     #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
         [] => String::new(),
         names => format!(" after applying {}", names.iter().format(", ")),
@@ -88,13 +105,31 @@ pub enum DriverError {
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
-    Image(#[from] ImageError),
+    Image(#[from] BuildError),
     #[error(transparent)]
-    Supervisor(#[from] SupervisorError),
+    Registry(#[from] RegistryError),
+    #[error(transparent)]
+    Lima(#[from] LimaError),
+    #[error(transparent)]
+    Service(#[from] ServiceError),
     #[error(transparent)]
     Machine(#[from] zirbana_machine::MachineError),
     #[error(transparent)]
-    Shares(#[from] ShareFailure),
+    DockerPreparation(#[from] zirbana_machine::docker::PreparationError),
+    #[error(transparent)]
+    Device(#[from] zirbana_docker::devices::DeviceError),
+    #[error(transparent)]
+    Postgres(#[from] PostgresError),
+    #[error("could not reconcile the queues of database `{database}`")]
+    Queues { database: String, source: JobsError },
+    #[error(transparent)]
+    Valkey(#[from] ValkeyError),
+    #[error(transparent)]
+    ObjectStorage(#[from] StorageError),
+    #[error(transparent)]
+    ReverseProxy(#[from] RouteError),
+    #[error(transparent)]
+    Record(#[from] RecordError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -116,7 +151,7 @@ impl From<DriverError> for NEVec<DriverError> {
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentError {
     #[error("restart the process under group `{GROUP}` to use Docker")]
-    Regroup(Box<std::process::Command>),
+    Regroup,
     #[error("could not {operation}")]
     Io { operation: Operation, source: io::Error },
     #[error(transparent)]
@@ -135,13 +170,23 @@ pub enum DeploymentError {
     #[error("Docker is unavailable for project `{backend}`")]
     NoDocker { backend: Name },
     #[error(transparent)]
+    Definition(Box<DefinitionError>),
+    #[error(transparent)]
+    Packages(#[from] PackageError),
+    #[error(transparent)]
+    Delivery(Box<DeliveryError>),
+    #[error(transparent)]
+    Observation(#[from] crate::observation::Failure),
+    #[error("some {0} remain unresolved")]
+    Unresolved(&'static str),
+    #[error(transparent)]
     Metrics(#[from] CollectionError),
     #[error("one or more machines, containers or endpoints could not be sampled")]
     PartialMetrics,
     #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
     PartialPlan(Box<Plan>),
     #[error("the session process failed during {exchange}")]
-    Session { exchange: Exchange, source: zirbana_leases::SessionError },
+    Session { exchange: Exchange, source: zirbana_leases::LeaseError },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Driver(NEVec<DriverError>),
     #[error("could not write a value as JSON")]
@@ -161,15 +206,15 @@ pub enum DeploymentError {
     #[error("{}", _0.iter().format_with("\n", |(network, error), line| line(&format_args!("network {network}: {}", Report::new(error)))))]
     Networks(NEVec<(Name, Self)>),
     #[error("{}", _0.iter().format_with("\n", |(asset, error), line| line(&format_args!("{asset}: {}", Report::new(error)))))]
-    Assets(NEVec<(zirbana::machine::assets::AssetKey, Self)>),
+    Assets(NEVec<(zirbana::machine::AssetKey, Self)>),
     #[error("{}", _0.iter().format_with("\n", |(app, failure), line| line(&format_args!("app `{app}`: {}", Report::new(failure)))))]
-    Resources(NEVec<(Name, zirbana_bindings::application::ProjectError)>),
+    Resources(NEVec<(Name, zirbana_configuration::ProjectError)>),
     #[error(transparent)]
     Store(#[from] StateFailure),
     #[error(transparent)]
     Ssh(#[from] zirbana_ssh::SshError),
     #[error(transparent)]
-    Vendors(#[from] zirbana_vendors::VendorsError),
+    Account(#[from] AccountError),
     #[error(transparent)]
     Private(#[from] std::sync::Arc<PathError>),
     #[error(transparent)]
@@ -181,7 +226,7 @@ pub enum DeploymentError {
     #[error("backend `{backend}` has no remote state bucket")]
     FileState { backend: Name },
     #[error("this engine makes no fixture of a {category} yet")]
-    Unfixed { category: Category },
+    Unfixed { category: ServiceKind },
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
     Cleanup { source: Box<Self>, cleanup: Box<Self> },
     #[error(fmt = stranger)]
@@ -189,7 +234,7 @@ pub enum DeploymentError {
     #[error("{}", _0.iter().format("\n"))]
     Unset(NEVec<Refusal>),
     #[error("the catalog holds no form of member `{member}` on a machine for a {category}")]
-    Formless { category: Category, member: Member },
+    Formless { category: ServiceKind, member: Member },
     #[error("the store's record of `{instance}` holds no {}, which its form draws", secrets.iter().format(", "))]
     Undrawn { instance: Name, secrets: NEVec<Generated> },
     #[error("no running container of `{instance}` holds its {secret}")]
@@ -205,6 +250,8 @@ pub enum Recovery<'error> {
     ResumeRetirement,
     VerifyBackup,
     InspectState,
+    RepairState,
+    Reapply(&'error Name),
 }
 
 impl DeploymentError {
@@ -230,7 +277,8 @@ impl DeploymentError {
             match error {
                 StateFailure::Held { unit, .. } => Some(Recovery::Unlock(unit)),
                 StateFailure::Changed { .. } | StateFailure::Stale { .. } => Some(Recovery::Replan),
-                StateFailure::Occupied { .. } | StateFailure::Operation { .. } | StateFailure::ImportUnconfirmed { .. } => Some(Recovery::InspectState),
+                StateFailure::Occupied { .. } => Some(Recovery::InspectState),
+                StateFailure::Operation { .. } => Some(Recovery::RepairState),
                 StateFailure::Independent(errors) => errors.iter().find_map(store),
                 StateFailure::Unreleased { source, release } => store(source).or_else(|| store(release)),
                 _ => None,
@@ -244,7 +292,9 @@ impl DeploymentError {
                 retirement::RemovalError::Deploying(_) => Some(Recovery::InspectState),
                 _ => None,
             },
-            Self::Backup(continuity::BackupError::Missing { .. } | continuity::BackupError::Independent(_)) => Some(Recovery::VerifyBackup),
+            Self::Backup(continuity::BackupError::ScheduleChanged(environment)) => Some(Recovery::Reapply(environment)),
+            Self::Backup(continuity::BackupError::Repository(RepositoryError::Missing { .. }) | continuity::BackupError::NoArchive(_) | continuity::BackupError::Independent(_)) =>
+                Some(Recovery::VerifyBackup),
             Self::Applications(errors) => errors.iter().find_map(|error| error.source.recovery()),
             Self::Machines(errors) | Self::Networks(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Assets(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
@@ -253,6 +303,27 @@ impl DeploymentError {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Ended { cancel: Cancel::Requested, .. } => true,
+            Self::Observations(errors) => errors.iter().all(Self::is_cancelled),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn positions(&self) -> Vec<(&SourcePosition, bool)> {
+        match self {
+            Self::Definition(error) => error.positions(),
+            Self::Observations(errors) => errors.iter().flat_map(Self::positions).collect(),
+            Self::Cleanup { source, cleanup } => source.positions().into_iter().chain(cleanup.positions()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(Self::observations(errors))) }
 
     pub(crate) fn observations(errors: NEVec<Self>) -> Self {
         match errors.len() {
@@ -271,8 +342,44 @@ impl DeploymentError {
         }
     }
 
-    pub(crate) fn absent(document: &zirbana::definition::Document, name: &Name) -> Self {
+    pub(crate) fn absent(document: &zirbana::project::Document, name: &Name) -> Self {
         Self::Absent { environment: name.clone(), held: document.environments.iter().map(|item| item.id.name().clone()).collect() }
+    }
+}
+
+impl From<DefinitionError> for DeploymentError {
+    fn from(value: DefinitionError) -> Self { Self::Definition(Box::new(value)) }
+}
+
+impl From<DeliveryError> for DeploymentError {
+    fn from(value: DeliveryError) -> Self { Self::Delivery(Box::new(value)) }
+}
+
+impl From<crate::development::sessions::Failure> for DeploymentError {
+    fn from(value: crate::development::sessions::Failure) -> Self {
+        match value {
+            crate::development::sessions::Failure::Deployment(source) => source,
+            crate::development::sessions::Failure::Endpoint(source) => Self::Session { exchange: Exchange::Fixture, source },
+            crate::development::sessions::Failure::Operations { preceding: None, failures } => Self::observations(failures),
+            crate::development::sessions::Failure::Operations { preceding: Some(first), failures } => {
+                let mut all = NEVec::new(Self::from(*first));
+                all.extend(failures);
+                Self::Observations(all)
+            }
+        }
+    }
+}
+
+impl From<GitHubError> for DeploymentError {
+    fn from(value: GitHubError) -> Self { DeliveryError::GitHub(value).into() }
+}
+
+impl From<PreviewError> for DeploymentError {
+    fn from(value: PreviewError) -> Self {
+        match value {
+            PreviewError::Deployment(source) => source,
+            failure => DeliveryError::Preview(failure).into(),
+        }
     }
 }
 
@@ -288,87 +395,66 @@ impl From<DockerError> for DeploymentError {
     fn from(value: DockerError) -> Self { DriverError::from(value).into() }
 }
 
-impl From<ImageError> for DeploymentError {
-    fn from(value: ImageError) -> Self { DriverError::from(value).into() }
+impl From<BuildError> for DeploymentError {
+    fn from(value: BuildError) -> Self { DriverError::from(value).into() }
 }
 
-impl From<SupervisorError> for DeploymentError {
-    fn from(value: SupervisorError) -> Self { DriverError::from(value).into() }
+impl From<SourceError> for DeploymentError {
+    fn from(value: SourceError) -> Self { BuildError::from(value).into() }
 }
 
-impl From<ShareFailure> for DeploymentError {
-    fn from(value: ShareFailure) -> Self { DriverError::from(value).into() }
+impl From<EcosystemError> for DeploymentError {
+    fn from(value: EcosystemError) -> Self { BuildError::from(value).into() }
+}
+
+impl From<RegistryError> for DeploymentError {
+    fn from(value: RegistryError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<LimaError> for DeploymentError {
+    fn from(value: LimaError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<ServiceError> for DeploymentError {
+    fn from(value: ServiceError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<zirbana_machine::MachineError> for DeploymentError {
+    fn from(value: zirbana_machine::MachineError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<PostgresError> for DeploymentError {
+    fn from(value: PostgresError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<StorageError> for DeploymentError {
+    fn from(value: StorageError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<RouteError> for DeploymentError {
+    fn from(value: RouteError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<RecordError> for DeploymentError {
+    fn from(value: RecordError) -> Self { DriverError::from(value).into() }
+}
+
+impl From<RepositoryError> for DeploymentError {
+    fn from(value: RepositoryError) -> Self { Self::Backup(value.into()) }
+}
+
+impl From<DnsError> for DeploymentError {
+    fn from(value: DnsError) -> Self { Self::Account(value.into()) }
+}
+
+impl From<ProviderError> for DeploymentError {
+    fn from(value: ProviderError) -> Self { Self::Account(value.into()) }
 }
 
 impl<E> From<NEVec<E>> for DeploymentError
 where DriverError: From<E>
 {
     fn from(value: NEVec<E>) -> Self { Self::Driver(value.into_nonempty_iter().map(DriverError::from).collect()) }
-}
-
-impl From<&DriverError> for ExitCode {
-    fn from(error: &DriverError) -> Self {
-        match error {
-            DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => source.as_ref().into(),
-            DriverError::Unshared { .. } => Self::Unavailable,
-            DriverError::Plan(_) => Self::DataErr,
-            DriverError::Docker(source) => source.into(),
-            DriverError::Image(source) => source.into(),
-            DriverError::Supervisor(source) => source.into(),
-            DriverError::Machine(error) => error.into(),
-            DriverError::Shares(source) => source.into(),
-            DriverError::Io(source) => source.kind().into(),
-        }
-    }
-}
-
-impl From<DeploymentError> for ExitCode {
-    fn from(value: DeploymentError) -> Self {
-        match value {
-            DeploymentError::Io { operation: Operation::Signal | Operation::Run, source } | DeploymentError::File(source) => source.into(),
-            DeploymentError::Regroup(_)
-            | DeploymentError::NoDocker { .. }
-            | DeploymentError::Metrics(_)
-            | DeploymentError::PartialMetrics
-            | DeploymentError::PartialPlan(_)
-            | DeploymentError::Retirement(_)
-            | DeploymentError::Backup(_)
-            | DeploymentError::Private(_)
-            | DeploymentError::Unplaced { .. }
-            | DeploymentError::Unfixed { .. }
-            | DeploymentError::Applications(_)
-            | DeploymentError::Formless { .. } => Self::Unavailable,
-            DeploymentError::Io { operation: Operation::Count, source: _ } => Self::OsErr,
-            DeploymentError::Resources(errors) => Self::from(&errors.first().1),
-            DeploymentError::Encode(_) | DeploymentError::Undrawn { .. } => Self::Software,
-            DeploymentError::Destination { .. } | DeploymentError::Absent { .. } | DeploymentError::Stranger { .. } | DeploymentError::FileState { .. } => Self::Usage,
-            DeploymentError::Unset(_) => Self::Config,
-            DeploymentError::Decode(_)
-            | DeploymentError::Rollback(_)
-            | DeploymentError::AppOption { .. }
-            | DeploymentError::Unsupported { .. }
-            | DeploymentError::Refused { .. }
-            | DeploymentError::Unexposed { .. } => Self::DataErr,
-            DeploymentError::Session { .. } => Self::Protocol,
-            DeploymentError::Driver(errors) => errors.first().into(),
-            DeploymentError::Observations(errors) => Self::from(errors.into_nonempty_iter().next().0),
-            DeploymentError::Cleanup { source, .. } => (*source).into(),
-            DeploymentError::Networks(errors) | DeploymentError::Machines(errors) => {
-                let ((_, first), _) = errors.into_nonempty_iter().next();
-                Self::from(first)
-            }
-            DeploymentError::Assets(errors) => {
-                let ((_, first), _) = errors.into_nonempty_iter().next();
-                Self::from(first)
-            }
-            DeploymentError::Vendors(source) => Self::from(&source),
-            DeploymentError::Store(error) => Self::from(&error),
-            DeploymentError::Ssh(error) => Self::from(&error),
-            DeploymentError::Terminal(source) => source.kind().into(),
-
-            DeploymentError::Ended { .. } => Self::TempFail,
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -4,17 +4,17 @@ use std::path::Path;
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nebts};
 use rstest::rstest;
-use zirbana::category::Part;
-use zirbana::definition::DocumentError;
-use zirbana::environment::{Environment, Scheduling, Target, Visibility, Weekday};
+use zirbana::app::process::HttpPath;
+use zirbana::diagnostics::SourceMap;
+use zirbana::environment::{Environment, Scheduling, Weekday};
 use zirbana::errors::{By, Field, Refusal, Row, Subject};
-use zirbana::identity::{Kind, Owner, ProcessReference, Thing, ZoneId};
 use zirbana::machine::{Capacity, Machine};
-use zirbana::names::{Domain, Key, Name, VariableName};
-use zirbana::process::HttpPath;
-use zirbana::provider::{Form, aws};
-use zirbana::secret::Secret;
-use zirbana::source::Sites;
+use zirbana::names::{Domain, Key, Name};
+use zirbana::project::DocumentError;
+use zirbana::provider::aws;
+use zirbana::reference::{Kind, Owner, ProcessReference, ZoneId};
+use zirbana::route::{Target, Visibility};
+use zirbana::service::{Form, Part, Thing};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
 
@@ -272,22 +272,6 @@ fn reference_breaking_a_rule_is_refused_by_what_names_it(#[case] fields: &str, #
 }
 
 #[rstest]
-#[case::the_root_keys("rootKey", "", || Ok(vec![Refusal::Duplicate {
-    subject: Subject::Secret(Secret::Named(VariableName::try_new("ZIRBANA_ROOT_KEY")?)),
-    by: nebts![Subject::Backend, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("rootKey")? })],
-}]))]
-#[case::an_owned_machines_key("machineWeb1Key", r#","machines":[{"id":"machine:web1","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#, || Ok(vec![Refusal::Duplicate {
-    subject: Subject::Secret(Secret::Named(VariableName::try_new("ZIRBANA_MACHINE_WEB1_KEY")?)),
-    by: nebts![thing(Kind::Machine, "web1")?, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("machineWeb1Key")? })],
-}]))]
-fn secret_setting_whose_variable_is_a_key_of_the_engine_is_refused_naming_both(#[case] key: &str, #[case] machines: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
-    let app = format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"settings":{{"{key}":"secret"}}}}"#);
-    let text = format!(r#"{{"schema":"<version>","backend":"tools","forms":["cloudflare.r2"],"apps":[{app}],"environments":[{{"id":"environment:production"{machines}}}]}}"#);
-    assert_refusals(&text, checked, &want()?, "a secret the engine holds itself, stated again by an app's setting");
-    Ok(())
-}
-
-#[rstest]
 #[case::slash_beside_no_path(
     r#""routes":[{"target":{"app":"app:portfolio","process":"web"}},{"target":"container:search","path":"/"}]"#,
     || Ok(vec![Refusal::Duplicate { subject: address(None, None)?, by: nebts![production_id()?] }])
@@ -380,7 +364,7 @@ fn conflicting_public_hosts_locate_the_routes_across_environments() -> Result<()
         Err(DocumentError::Rules { diagnostics, .. }) => Ok(diagnostics),
         outcome => Err(format!("Expected route conflicts, received {outcome:?}")),
     }?;
-    let sites = Sites::read(
+    let sites = SourceMap::read(
         br#"[
         [[],"backend.ts",1],
         [["environments",0,"routes",0],"production.ts",8],
@@ -398,7 +382,7 @@ fn conflicting_public_hosts_locate_the_routes_across_environments() -> Result<()
     let actual = located
         .iter()
         .map(|diagnostic| {
-            (&diagnostic.refusal, diagnostic.site.as_ref().map(|site| (site.0.as_path(), site.1.get())), diagnostic.related.iter().map(|site| (site.0.as_path(), site.1.get())).collect::<Vec<_>>())
+            (&diagnostic.refusal, diagnostic.position.as_ref().map(|site| (site.0.as_path(), site.1.get())), diagnostic.related.iter().map(|site| (site.0.as_path(), site.1.get())).collect::<Vec<_>>())
         })
         .collect::<Vec<_>>();
     let expected = [
@@ -443,7 +427,7 @@ fn route_addresses_respect_the_total_dns_name_limit() -> Result<(), Box<dyn core
         by: By::RouteDomain(format!("{subdomain}.{zone}")),
         within: Box::new(production_id()?),
     };
-    let sites = Sites::read(
+    let sites = SourceMap::read(
         br#"[
         [[],"backend.ts",1],
         [["environments",0,"routes",0],"routes.ts",31],
@@ -451,7 +435,7 @@ fn route_addresses_respect_the_total_dns_name_limit() -> Result<(), Box<dyn core
     ]"#,
     )?;
     let found = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).collect::<NEVec<_>>();
-    let located = found.iter().map(|diagnostic| (&diagnostic.refusal, diagnostic.site.as_ref().map(|site| (site.0.as_path(), site.1.get())), diagnostic.related.as_slice())).collect::<Vec<_>>();
+    let located = found.iter().map(|diagnostic| (&diagnostic.refusal, diagnostic.position.as_ref().map(|site| (site.0.as_path(), site.1.get())), diagnostic.related.as_slice())).collect::<Vec<_>>();
     assert_eq!(located, [(&want, Some((Path::new("routes.ts"), 34)), &[][..])]);
     Ok(())
 }

@@ -15,9 +15,7 @@ use secrecy::SecretString;
 use serde_json::error::Category;
 use tokio::time::timeout;
 use zirbana::errors::{Refusal, Subject};
-use zirbana::names::VariableName;
 use zirbana::registry::{DOCKER_AUTH_CONFIG, Registry};
-use zirbana::secret::Secret;
 use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth};
 use zirbana_build::registry::manifest::Variant;
 use zirbana_build::registry::{self, AuthConfigError};
@@ -119,13 +117,13 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
     let pinned = Reference::with_digest(public.registry().to_owned(), public.repository().to_owned(), digest.clone());
     assert_eq!(image, Image { name: pinned.whole(), digest: digest.parse()?, source: ImageSource { reference: pinned.whole(), signer: None } }, "{public}");
 
-    let within = Box::new(Subject::Secret(Secret::Named(DOCKER_AUTH_CONFIG.parse::<VariableName>()?)));
+    let within = Box::new(Subject::Secret(format!("secret `{DOCKER_AUTH_CONFIG}`")));
     for (reference, result) in found {
         let host = Registry::try_from(reference)?;
         let reference = reference.whole();
         match written {
             None => {
-                let expected = Refusal::Unresolved { subject: Subject::Image(reference.clone()), names: Subject::Registry(host), within: within.clone() };
+                let expected = Refusal::Unresolved { subject: Subject::Image(reference.clone()), names: Subject::Registry(host.to_string()), within: within.clone() };
                 assert_matches!(result, Err(ImageError::Refused(refusals)) if matches!(refusals.split_first(), (found, []) if *found == expected), "{reference}");
             }
             Some(_) => assert_matches!(result, Err(ImageError::Unsigned { reference: named, host: named_host, source })

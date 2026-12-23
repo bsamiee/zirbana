@@ -1,23 +1,47 @@
 # Terminal input and output
 
-`zirbana-terminal` provides Unix stream adapters, scoped raw mode, and pseudoterminals on Linux and macOS. Use the nightly Rust toolchain selected in the repository and a Tokio runtime with I/O enabled for asynchronous operations.
+`zirbana-terminal` gives interactive command line tools cancellable standard streams, raw mode, pseudoterminals and process groups on Linux and macOS. It needs a nightly Rust toolchain and a Tokio runtime with I/O enabled.
+
+```rust
+use std::process::Stdio;
+
+use tokio::process::Command;
+use zirbana_terminal::TerminalError;
+use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::pty::run;
+
+async fn list() -> Result<ExitStatus, TerminalError> {
+    let mut command = Command::new("ls");
+    command.arg("--color=auto").stdin(Stdio::null());
+    match run(command, core::future::pending::<core::convert::Infallible>()).await? {
+        Ok(status) => Ok(status),
+        Err(never) => match never {},
+    }
+}
+```
 
 ## Streams
 
-Use `streams::Reader` and `streams::Writer` with standard streams or borrowed file descriptors. Pipes, sockets, and pollable terminal devices use Tokio readiness. Regular files and unpollable character devices use Tokio file I/O, where a pending blocking operation can finish after cancellation. Adapters reopen eligible terminals on macOS and Linux and eligible pipes on Linux. Independent descriptors keep their nonblocking status when a shell resumes a job. Shared descriptors regain their original blocking status when the last adapter drops.
+`standard_streams::Reader` and `standard_streams::Writer` wrap standard streams or borrowed file descriptors. Pipes, sockets and pollable terminals use Tokio readiness. Regular files and unpollable devices use Tokio file I/O, where a blocked operation can finish after cancellation. Adapters reopen eligible terminals on macOS and Linux and eligible pipes on Linux, so other processes keep their blocking status. Shared descriptors return to their original status when the last adapter drops.
+
+`capture::Capture` is a writer that keeps the start and the end of long output within a limit.
 
 ## Interactive sessions
 
-Use `console::Console::stdio()` for inherited streams or `Console::new(stdin, stdout, stderr, terminal)` for streams supplied by the caller. `tty::Terminal::open` probes input and output descriptors synchronously. Its settings and window dimensions use native `Termios` and `Winsize` values.
+`console::Console` joins local streams to a remote program. `Console::interact` sends local input, shuts the input down at its end, and keeps returning output until the transport completes. A broken pipe closes its own destination alone. The resize callback receives the dimensions at the start, after each window change and when the process resumes.
 
-Call `Console::interact` after the transport accepts attachment. It sends local input and shuts down the input writer at EOF while the transport continues to return output and completion. Its receive callback writes through `console::Outputs`, which tracks stdout and stderr independently and closes a destination on write failure. A broken pipe closes only the affected destination. The resize callback receives the current dimensions when the relay starts, after each window change and when the process resumes.
-
-The console restores the terminal when the relay returns or drops and logs restoration failures without replacing the result. Outside a console, hold the guard from `Terminal::raw`, await `RawGuard::resized` for window changes and resumption, and call `RawGuard::restore` to receive a restoration error. The last guard for a device restores its previous settings. A background process leaves terminal settings alone and cannot enter raw mode. Abrupt process termination can leave shared terminal settings changed.
+The console restores the terminal when the relay returns or drops. Outside a console, hold the guard of `raw_mode::Terminal::raw` and call `RawGuard::restore` to receive a restoration error. A background process leaves terminal settings alone and cannot enter raw mode. Killing the process can leave shared settings changed.
 
 ## Pseudoterminals
 
-`pty::Pty::open` accepts a function that configures the peer's `Termios` and an optional descriptor for the terminal whose size it should follow. Pass `Termios::make_raw` for raw output. Give the returned peer to `Stdio::from` and use the controller's `input` and `output` methods to drive the session yourself.
+`pty::run` runs a command with its output on pseudoterminals sized like the caller's, forwards interrupts and stops it when a caller's future completes. `pty::Pty::open` returns the controller and peer for sessions driven by hand, and `Pty::relay` copies output until the foreground child exits, following window changes.
 
-For output forwarding, `Pty::relay` takes ownership of the controller. Give it an asynchronous writer and a future that completes when the foreground child exits. The relay tracks window changes and refreshes the size when the process resumes. After changing the size it signals the current process group. A child that starts its own process group must arrange its own notification.
+Queued bytes are drained at exit, even when a descendant holds the peer open. A child that starts its own process group arranges its own resize notification.
 
-Both output paths drain queued bytes at foreground exit, even when a descendant still holds a peer open. A closed destination causes the relay to discard subsequent output while the child runs. A producer that runs forever still needs a stop signal.
+## Processes
+
+`process::Group` runs a command in its own process group, captures its output and stops the whole group after a grace period. `process::detach` and `process::raise_file_limit` prepare a daemon, and `process::wait_for_signal` completes on the first of several signals.
+
+## Programs
+
+The `program` feature adds the entry point of a command line tool: `program::run` parses arguments, prints a failure with its source chain and next command, and returns its exit status. `program::log` writes events to standard error, and `program::Runtime` runs asynchronous work and bounds its shutdown.

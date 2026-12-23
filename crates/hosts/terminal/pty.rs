@@ -1,24 +1,29 @@
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
+use std::error::Report;
 use std::io::{self, Cursor, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::process::Stdio;
 
 use rustix::buffer::spare_capacity;
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::{Errno, read, retry_on_intr};
 use rustix::param::page_size;
-use rustix::process::{Signal, kill_current_process_group};
+use rustix::process::{Pid, Signal, kill_current_process_group};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Action, Termios, Winsize, isatty, tcflow, tcsetwinsize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy, sink};
 use tokio::net::unix::pipe::Receiver;
+use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::sync::CancellationToken;
 
-use crate::TerminalError;
-use crate::streams::{Writer, duplicate, poll_read};
-use crate::tty::{attributes, set, size};
+use crate::errors::{Operation, TerminalError};
+use crate::process::{ExitStatus, forward_signal};
+use crate::raw_mode::{attributes, set, size};
+use crate::standard_streams::{Writer, duplicate, poll_read};
 
-// --- [PSEUDOTERMINAL] ------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Pty {
@@ -28,22 +33,22 @@ pub struct Pty {
 
 impl Pty {
     pub fn open(configure: impl FnOnce(&mut Termios), terminal: Option<BorrowedFd<'_>>) -> Result<(Self, OwnedFd), TerminalError> {
-        let failed = |source: Errno| TerminalError::OpenPty(source.into());
+        let failed = |source: Errno| Operation::OpenPty.failure(source);
         let terminal = terminal.filter(|fd| isatty(fd)).map(duplicate).transpose().map_err(failed)?;
         let (controller, peer) = retry_on_intr(pair).map_err(failed)?;
         let mut settings = attributes(&peer)?;
         configure(&mut settings);
-        set(&peer, &settings).map_err(TerminalError::SetMode)?;
-        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(TerminalError::OpenPty)?, terminal };
+        set(&peer, &settings).map_err(|source| Operation::SetMode.failure(source))?;
+        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(|source| Operation::OpenPty.failure(source))?, terminal };
         pty.terminal.as_ref().map(|fd| pty.resize(size(fd)?)).transpose()?;
         Ok((pty, peer))
     }
 
-    pub fn input(&self) -> Result<Writer, TerminalError> { duplicate(self.as_fd()).map_err(io::Error::from).and_then(Writer::from_nonblocking).map_err(TerminalError::OpenPty) }
+    pub fn input(&self) -> Result<Writer, TerminalError> { duplicate(self.as_fd()).map_err(io::Error::from).and_then(Writer::from_nonblocking).map_err(|source| Operation::OpenPty.failure(source)) }
 
     pub fn output(&self, exited: impl Future<Output = ()> + Unpin) -> impl AsyncRead + Unpin { Output::Live(self, exited) }
 
-    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> { retry_on_intr(|| tcsetwinsize(self, window)).map_err(|source| TerminalError::Resize(source.into())) }
+    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> { retry_on_intr(|| tcsetwinsize(self, window)).map_err(|source| Operation::Resize.failure(source)) }
 
     pub async fn relay(self, mut destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
         let exited = pin!(exited);
@@ -57,7 +62,7 @@ impl Pty {
                 relayed => relayed,
             }
             .map(drop)
-            .map_err(TerminalError::DrainPty)
+            .map_err(|source| Operation::DrainPty.failure(source))
         });
         tokio::select! {
             relayed = &mut relaying => relayed,
@@ -66,8 +71,8 @@ impl Pty {
     }
 
     async fn follow(&self, terminal: &OwnedFd) -> Result<!, TerminalError> {
-        let listen = |kind| signal(kind).map_err(TerminalError::Events);
-        let notify = |()| kill_current_process_group(Signal::WINCH).map_err(|source| TerminalError::Resize(source.into()));
+        let listen = |kind| signal(kind).map_err(|source| Operation::Listen.failure(source));
+        let notify = |()| kill_current_process_group(Signal::WINCH).map_err(|source| Operation::Resize.failure(source));
         let (mut resized, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
         loop {
             let window = size(terminal)?;
@@ -76,8 +81,8 @@ impl Pty {
                     .then(|| self.resize(window).and_then(notify))
                     .transpose()
                     .map(drop)
-                    .or_else(|failure| matches!(&failure, TerminalError::Resize(source) if hung_up(source)).ok_or(failure))?,
-                Err(failure) => matches!(&failure, TerminalError::ReadSize(source) if hung_up(source)).ok_or(failure)?,
+                    .or_else(|failure| matches!(&failure, TerminalError { operation: Operation::Resize, source } if hung_up(source)).ok_or(failure))?,
+                Err(failure) => matches!(&failure, TerminalError { operation: Operation::ReadSize, source } if hung_up(source)).ok_or(failure)?,
             }
             tokio::select! {
                 _ = resized.recv() => (),
@@ -106,27 +111,6 @@ impl AsFd for Pty {
     fn as_fd(&self) -> BorrowedFd<'_> { self.controller.as_fd() }
 }
 
-// --- [ALLOCATION] ----------------------------------------------------------------------
-
-fn pair() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
-    let controller = openpt(OpenptFlags::from_bits_retain((OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NONBLOCK).bits()))?;
-    grantpt(&controller)?;
-    unlockpt(&controller)?;
-    let peer = peer(&controller)?;
-    Ok((controller, peer))
-}
-
-fn peer(controller: impl AsFd) -> rustix::io::Result<OwnedFd> {
-    let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let named = || open(ptsname(&controller, Vec::new())?, access, Mode::empty());
-    cfg_select! {
-        target_os = "linux" => rustix::pty::ioctl_tiocgptpeer(&controller, OpenptFlags::from_bits_retain(access.bits())).or_else(|_| named()),
-        _ => named(),
-    }
-}
-
-// --- [OUTPUT] --------------------------------------------------------------------------
-
 enum Output<'pty, Exited> {
     Live(&'pty Pty, Exited),
     Queued(Cursor<Vec<u8>>),
@@ -147,6 +131,58 @@ impl<Exited: Future<Output = ()> + Unpin> AsyncRead for Output<'_, Exited> {
                 },
             },
         }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
+    let failed = |source: io::Error| Operation::Run.failure(source);
+    let listen = |kind| signal(kind).map_err(|source| Operation::Listen.failure(source));
+    let (mut interrupted, mut terminated) = (listen(SignalKind::interrupt())?, listen(SignalKind::terminate())?);
+    let (output, diagnostics) = (Writer::stdout()?, Writer::stderr()?);
+    let (out, out_terminal) = Pty::open(Termios::make_raw, Some(output.as_fd()))?;
+    let (err, err_terminal) = Pty::open(Termios::make_raw, Some(diagnostics.as_fd()))?;
+    let mut child = command.stdout(Stdio::from(out_terminal)).stderr(Stdio::from(err_terminal)).kill_on_drop(true).spawn().map_err(failed)?;
+    drop(command);
+    let pid = child.id().and_then(|id| Pid::from_raw(id.cast_signed()));
+    let exited = CancellationToken::new();
+    let wait = async {
+        let _exited = exited.drop_guard_ref();
+        let mut stopped = pin!(stopped);
+        loop {
+            let forwarded = tokio::select! {
+                biased;
+                ended = child.wait() => break ended.map(|status| Ok(status.into())).map_err(failed),
+                reason = &mut stopped => {
+                    child.kill().await.unwrap_or_else(|error| tracing::error!(%error, "could not stop the command"));
+                    break Ok(Err(reason));
+                }
+                Some(()) = interrupted.recv() => forward_signal(pid, Signal::INT),
+                Some(()) = terminated.recv() => forward_signal(pid, Signal::TERM),
+            };
+            forwarded.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not reach the command"));
+        }
+    };
+    let (outcome, relayed, ended) = tokio::join!(out.relay(output, exited.cancelled()), err.relay(diagnostics, exited.cancelled()), wait);
+    [outcome, relayed].into_iter().for_each(|written| written.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not relay the command's output")));
+    ended
+}
+
+fn pair() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
+    let controller = openpt(OpenptFlags::from_bits_retain((OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NONBLOCK).bits()))?;
+    grantpt(&controller)?;
+    unlockpt(&controller)?;
+    let peer = peer(&controller)?;
+    Ok((controller, peer))
+}
+
+fn peer(controller: impl AsFd) -> rustix::io::Result<OwnedFd> {
+    let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let named = || open(ptsname(&controller, Vec::new())?, access, Mode::empty());
+    cfg_select! {
+        target_os = "linux" => rustix::pty::ioctl_tiocgptpeer(&controller, OpenptFlags::from_bits_retain(access.bits())).or_else(|_| named()),
+        _ => named(),
     }
 }
 

@@ -1,27 +1,27 @@
-#![feature(adt_const_params, default_field_values, iter_next_chunk, iterator_try_collect)]
+#![feature(adt_const_params, default_field_values, iter_next_chunk)]
 
-pub mod application;
-pub mod catalog;
-pub mod category;
-pub mod contract;
-pub mod definition;
-pub mod delivery;
-pub mod dns;
+pub mod app;
+pub mod container;
+pub mod daemon;
+pub mod decoding;
+pub mod diagnostics;
 pub mod environment;
 pub mod errors;
 pub mod host;
-pub mod identity;
-pub mod local;
 pub mod machine;
-pub mod measure;
 pub mod names;
 pub mod network;
-pub mod process;
+pub mod project;
 pub mod provider;
+pub mod quantities;
+pub mod reference;
 pub mod registry;
-pub mod secret;
+pub mod resource;
+pub mod route;
+pub mod schema;
 pub mod service;
-pub mod source;
-pub mod storage;
 pub mod telemetry;
-pub mod wire;
+
+pub use app::App;
+pub use environment::Environment;
+pub use project::{Document, Project};

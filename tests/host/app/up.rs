@@ -32,7 +32,7 @@ async fn up_serves_a_built_app_exec_reuses_its_database_and_interrupt_releases_t
     let home = home()?;
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let app = root.path().join("portfolio");
-    let sdk = Url::from_file_path(checkout.join("sdks/typescript/zirbana/generated/zirbana.ts")).map_err(|()| "cannot form the SDK module URL")?;
+    let sdk = Url::from_file_path(checkout.join("sdks/typescript/zirbana/definition.ts")).map_err(|()| "cannot form the SDK module URL")?;
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
     let definition = format!(
         r#"import {{ app, backend, node, postgres, setting }} from "{sdk}";
@@ -115,7 +115,6 @@ createServer(async ({ url }, response) => {
             .current_dir(root.path())
             .env("HOME", home.path())
             .env("DOCKER_HOST", &endpoint)
-            .env("ZIRBANA_RUNNER", checkout.join("sdks/typescript/zirbana/definition.ts"))
             .stdin(Stdio::null())
             .kill_on_drop(true);
         command

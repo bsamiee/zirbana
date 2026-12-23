@@ -25,32 +25,30 @@ use redis::{AsyncConnectionConfig, ConnectionAddr, ErrorKind, IntoConnectionInfo
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::timeout;
-use zirbana::catalog::redis::client_auth;
-use zirbana::catalog::seaweedfs::REGION;
-use zirbana::catalog::traefik::{FRONTS, USER};
-use zirbana::catalog::{Member, Routing, ServiceMode, Upload, form, instance, interface, ports};
-use zirbana::category::Category;
-use zirbana::measure::Days;
+use zirbana::app::process::Ready;
 use zirbana::names::Name;
-use zirbana::process::Ready;
-use zirbana::secret::Generated;
+use zirbana::service::ServiceKind;
 use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
 use zirbana_deployment::DriverError;
+use zirbana_deployment::ingress::proxies::listeners;
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
+use zirbana_deployment::services::definitions::traefik::{FRONTS, USER};
+use zirbana_deployment::services::definitions::valkey::client_auth;
+use zirbana_deployment::services::definitions::{self, ServiceMode};
 use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
 use zirbana_docker::DockerError;
 use zirbana_docker::container::published;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::endpoint::{Docker, observe_daemon};
 use zirbana_docker::project::{Label, Project, name, project};
 use zirbana_docker::readiness::ready;
 use zirbana_docker::rollout::{changed, observe_project};
-use zirbana_shares::errors::{Call, ShareFailure};
-use zirbana_shares::redis::Server;
-use zirbana_shares::seaweedfs::BucketPolicy;
-use zirbana_shares::traefik::fronted;
+use zirbana_object_storage::seaweedfs::BucketSpec;
+use zirbana_placement::catalog::{Generated, Member, REGION, Routing, instance, interface, ports, requirements};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::file::update;
 use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, assign_ports, draw_credentials, draw_secrets};
+use zirbana_valkey::{Server, ValkeyError};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
@@ -62,7 +60,7 @@ struct Case<'case> {
     project: Project,
     backend: Name,
     instance: Name,
-    category: Category,
+    category: ServiceKind,
     member: Member,
 }
 
@@ -73,19 +71,19 @@ impl Case<'_> {
         let seen = observe_project(docker, project, BOUND).await.map_err(super::diagnostics)?;
         let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
         let front = matches!(interface(*category).routing, Routing::Proxied)
-            .then(|| interface(Category::ReverseProxy).instance.ok_or_else(|| io::Error::other("the catalog has no reverse proxy instance")))
+            .then(|| interface(ServiceKind::ReverseProxy).instance.ok_or_else(|| io::Error::other("the catalog has no reverse proxy instance")))
             .transpose()?
-            .map(|(kind, member)| (zirbana::catalog::instance(kind), kind, member));
+            .map(|(kind, member)| (zirbana_placement::catalog::instance(kind), kind, member));
         let forms = iter::chain([(instance.clone(), *category, *member)], front)
             .map(|(instance, kind, member)| {
-                let settings = form(kind, member).ok_or_else(|| io::Error::other(format!("the catalog gives {member} no {kind} machine form")))?;
-                let volume = settings.volume().map(|_| name(project, &instance));
+                let settings = requirements(kind, member).ok_or_else(|| io::Error::other(format!("the catalog gives {member} no {kind} machine requirements")))?;
+                let volume = settings.volume.map(|_| name(project, &instance));
                 Ok::<_, io::Error>((instance, kind, member, settings, volume))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (record, ()) = update(folder, backend, |record| {
             let requests =
-                forms.iter().map(|(instance, _, _, settings, volume)| CredentialRequest { instance: instance.clone(), volume: volume.as_deref(), secrets: settings.secrets() }).collect::<Vec<_>>();
+                forms.iter().map(|(instance, _, _, settings, volume)| CredentialRequest { instance: instance.clone(), volume: volume.as_deref(), secrets: settings.secrets }).collect::<Vec<_>>();
             let drawn = draw_secrets(record, &requests, &names, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
             let ports = forms.iter().flat_map(|(instance, _, member, _, _)| ports(*member).iter().map(move |&port| (instance, port)));
             let (bound, _) = assign_ports(drawn, ports, &publishing, &BTreeSet::new())?;
@@ -97,15 +95,17 @@ impl Case<'_> {
         let formed = forms
             .into_iter()
             .zip(&pinned)
-            .map(|((instance, category, member, settings, _), pin)| {
+            .map(|((instance, category, member, _, _), pin)| {
                 let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other(format!("the store kept no record of {instance}")))?;
-                let services = settings.services(&instance, ServiceMode::Deployed, &kept.secrets).map_err(super::diagnostics)?;
+                let services = definitions::services((category, member), &instance, ServiceMode::Deployed, &kept.secrets)
+                    .map_err(super::diagnostics)?
+                    .ok_or_else(|| io::Error::other(format!("no service definition runs {member} as {category}")))?;
                 Ok::<_, io::Error>(Formed { instance, image: pin.selector(), category, member, services, ports: &kept.ports })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (flags, bytes) = fronted(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+        let (flags, bytes) = listeners(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
         let (uid, gid) = USER;
-        let upload = Upload { path: FRONTS, uid, gid, bytes: bytes.into() };
+        let upload = Upload { path: FRONTS.to_owned(), uid, gid, bytes: bytes.into(), .. };
         let machines = parts(project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable).map_err(super::diagnostics)?;
         let gated = machines.iter().flatten().find(|wanted| wanted.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;
         let steps = zirbana_docker::rollout::planned(project, &[], &machines, &seen)?;
@@ -166,7 +166,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
     let backend = Name::try_new(unique("host-cache"))?;
     let project = project(&backend, &Name::try_new("local")?);
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
-    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("cache")?, category: Category::Cache, member };
+    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("cache")?, category: ServiceKind::Cache, member };
     let outcome = async {
         let [owner, peer] = ["portfolio_cache", "portfolio_cache_archive"];
         let both = [owner, peer];
@@ -281,7 +281,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         let outcome = service.apply(&operations).await?;
         assert_matches!(
             outcome.users.as_slice(),
-            [(name, Err(ShareFailure::Redis { call: Call::Redis { user, command: "ACL SETUSER" }, source })), (completed, Ok(()))]
+            [(name, Err(ValkeyError::Command { user, command: "ACL SETUSER", source })), (completed, Ok(()))]
                 if *name == invalid && user == invalid && *completed == owner
                     && source.code() == Some("ERR") && source.detail() == Some("Usernames can't contain spaces or null characters")
         );
@@ -301,7 +301,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         case.command(&["chmod", str::from_utf8(&mode)?.trim(), directory], None).await?;
         assert_matches!(
             unsaved.as_ref().err().map(|failures| failures.split_first()),
-            Some((DriverError::Shares(ShareFailure::Redis { call: Call::Redis { user, command: "ACL SAVE" }, source }), []))
+            Some((DriverError::Valkey(ValkeyError::Command { user, command: "ACL SAVE", source }), []))
                 if user == "default" && source.code() == Some("ERR"),
             "deployment attributes only the failed native ACL SAVE after the retirement",
         );
@@ -328,7 +328,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     let backend = Name::try_new(unique("host-key-value"))?;
     let project = project(&backend, &Name::try_new("local")?);
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
-    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("sessions")?, category: Category::KeyValue, member };
+    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("sessions")?, category: ServiceKind::KeyValue, member };
     let outcome = async {
         let user = "portfolio_sessions";
         let key = format!("{user}:lock");
@@ -414,7 +414,7 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     let backend = Name::try_new(unique("host-bucket"))?;
     let project = project(&backend, &Name::try_new("local")?);
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
-    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
+    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("seaweedfs")?, category: ServiceKind::ObjectStorage, member: Member::Seaweedfs };
     let outcome = async {
         let [owner, peer] = ["portfolio-files", "portfolio-files-archive"];
         let peers = [owner, peer];
@@ -428,14 +428,14 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
         let (admin, directory) = clients(&endpoint, word(Generated::AccessKeyId)?, word(Generated::SecretAccessKey)?);
         let anonymous = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
         assert_eq!(anonymous.get(&endpoint).send().await?.status(), reqwest::StatusCode::FORBIDDEN, "the gateway refuses an unsigned bucket listing");
-        let plan = async |wanted: &[(&str, BucketPolicy)]| {
+        let plan = async |wanted: &[(&str, BucketSpec)]| {
             shares::plan(ShareRequests::Seaweedfs(wanted.to_vec()), &docker, &case.project, &case.instance, &held, NonZero::<usize>::MIN).await.map_err(super::diagnostics)
         };
-        let apply = async |wanted: &[(&str, BucketPolicy)]| shares::apply(&docker, &case.project, &case.instance, &held, &plan(wanted).await?).await.map_err(super::diagnostics);
-        let proxy = instance(Category::ReverseProxy);
+        let apply = async |wanted: &[(&str, BucketSpec)]| shares::apply(&docker, &case.project, &case.instance, &held, &plan(wanted).await?).await.map_err(super::diagnostics);
+        let proxy = instance(ServiceKind::ReverseProxy);
         let routes = async |wanted: &[(Name, String)]| shares::plan(ShareRequests::Traefik(wanted), &docker, &case.project, &proxy, &held, NonZero::<usize>::MIN).await;
-        let locked = BucketPolicy { lock: true, ..BucketPolicy::default() };
-        let private = [(owner, BucketPolicy::default()), (peer, locked)];
+        let locked = BucketSpec { append_only: true, ..BucketSpec::default() };
+        let private = [(owner, BucketSpec::default()), (peer, locked)];
         apply(&private).await?;
         assert_eq!(plan(&private).await?, SharePlan::Buckets(Vec::new()), "the live bucket and IAM observations converge");
         let keys = async |user: &str| {
@@ -493,7 +493,7 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
         };
         let archived = ("archive/".to_owned(), Some(91), ExpirationStatus::Enabled);
         assert_eq!(expiration().await?, [archived.clone()]);
-        let declared = [(owner, BucketPolicy { expire: Some(Days(NonZero::new(11).unwrap())), ..BucketPolicy::default() }), (peer, locked)];
+        let declared = [(owner, BucketSpec { expiration_days: NonZero::new(11), ..BucketSpec::default() }), (peer, locked)];
         apply(&declared).await?;
         let mut effective = expiration().await?;
         effective.sort_by(|a, b| a.0.cmp(&b.0));

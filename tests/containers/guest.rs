@@ -11,11 +11,12 @@ use nonempty_collections::nev;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use zirbana::app::process::{Restart, Start};
+use zirbana::daemon::Scope;
+use zirbana::host::Os;
 use zirbana::host::paths::{Directory, EngineHome, Location};
-use zirbana::host::{Os, Scope};
-use zirbana::local::Docker;
-use zirbana::measure::Size;
-use zirbana::process::{Restart, Start};
+use zirbana::machine::Docker;
+use zirbana::quantities::Size;
 use zirbana_docker::DockerError;
 use zirbana_docker::access::RELEASE;
 use zirbana_docker::endpoint::endpoint;
@@ -72,7 +73,7 @@ fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), 
         port_forwards: Vec<Forward>,
     }
     let installer = "#!/bin/sh\necho \"install $1 $2\"\n";
-    let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana::wire::read(file(&Docker::default(), installer)?.as_bytes())?;
+    let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana::decoding::read(file(&Docker::default(), installer)?.as_bytes())?;
     assert_eq!(images.iter().map(|image| image.arch.as_str()).collect::<Vec<_>>(), ["x86_64", "aarch64"]);
     images.iter().zip(["amd64", "arm64"]).for_each(|(image, architecture)| {
         assert!(
@@ -115,7 +116,7 @@ fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(#[case] stated: Docke
         #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
         memory: Option<String>,
     }
-    let Sized { cpus: written, memory: bytes } = zirbana::wire::read(file(&stated, "")?.as_bytes())?;
+    let Sized { cpus: written, memory: bytes } = zirbana::decoding::read(file(&stated, "")?.as_bytes())?;
     assert_eq!((written, bytes.as_deref()), (cpus, memory), "stated {stated:?}");
     Ok(())
 }

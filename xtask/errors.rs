@@ -10,8 +10,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use sysexits::ExitCode;
 use zirbana_bindings::DeclarationError;
-use zirbana_build::ImageError;
-use zirbana_build::acquisition::spell_platform;
+use zirbana_registry::{RegistryError, platforms};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failure {
@@ -40,7 +39,7 @@ pub(crate) enum Failure {
     #[error("{program} update --workspace failed\n{stderr}")]
     Lock { program: PathBuf, source: ExitStatusError, stderr: String },
     #[error("{}", reports(_0))]
-    Codegen(NEVec<DeclarationError>),
+    Bindings(NEVec<DeclarationError>),
     #[error("invalid OCI platform {spec} in {path}")]
     PlatformSpec { path: PathBuf, spec: String },
     #[error("{key} in {path} requires an explicit image tag")]
@@ -54,12 +53,12 @@ pub(crate) enum Failure {
     #[error("duplicate catalog pin for {key} in {path}")]
     Duplicate { path: PathBuf, key: String },
     #[error("could not inspect {reference}")]
-    Registry { reference: Box<Reference>, source: Box<ImageError> },
+    Registry { reference: Box<Reference>, source: Box<RegistryError> },
     #[error(transparent)]
-    RegistryClient(Box<ImageError>),
+    RegistryClient(Box<RegistryError>),
     #[error("no inspection result for {0}")]
     MissingImage(Box<Reference>),
-    #[error("{reference} has {count} runnable manifests for {}, expected one", spell_platform(platform))]
+    #[error("{reference} has {count} runnable manifests for {}, expected one", platforms::display(platform))]
     Platform { reference: Box<Reference>, platform: Box<Platform>, count: usize },
     #[error("{}", reports(_0))]
     Diagnostics(NEVec<Self>),
@@ -71,16 +70,15 @@ impl From<&Failure> for ExitCode {
     fn from(error: &Failure) -> Self {
         match error {
             Failure::Io(source) | Failure::Write { source, .. } | Failure::Cargo { source, .. } => source.kind().into(),
-            Failure::Registry { source, .. } | Failure::RegistryClient(source) => source.as_ref().into(),
             Failure::Diagnostics(errors) => errors.first().into(),
             Failure::Rollback { primary, .. } => primary.as_ref().into(),
             Failure::Changed { .. } => Self::TempFail,
             Failure::Metadata(_) => Self::Config,
-            Failure::Lock { .. } => Self::Unavailable,
+            Failure::Lock { .. } | Failure::Registry { .. } | Failure::RegistryClient(_) => Self::Unavailable,
             Failure::Selection(_) | Failure::Duplicate { .. } => Self::Usage,
-            Failure::Codegen(errors) => errors.first().into(),
             Failure::Git { .. } | Failure::Schema(_) | Failure::MissingImage(_) => Self::Software,
-            Failure::Toml { .. }
+            Failure::Bindings(_)
+            | Failure::Toml { .. }
             | Failure::Json { .. }
             | Failure::Field { .. }
             | Failure::Version { .. }

@@ -12,7 +12,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Platform};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana::application::source::{Base, Crate, Dotnet, Package};
+use zirbana::app::source::{Base, Crate, Dotnet, Package};
 use zirbana::errors::Refusal;
 use zirbana::names::{Folder, Key};
 use zirbana_build::ImageError;

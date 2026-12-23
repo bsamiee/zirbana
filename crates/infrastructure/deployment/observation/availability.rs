@@ -1,40 +1,40 @@
 use core::fmt;
-use core::ops::RangeInclusive;
 use core::time::Duration;
 
-use futures::Stream;
 use jiff::Timestamp;
 use jiff::fmt::friendly::SpanPrinter;
-use reqwest::header::HeaderMap;
-use reqwest::{Client, ClientBuilder, Method, StatusCode, Url};
+use reqwest::{Client, Url};
 use serde::Serialize;
-use zirbana_telemetry::availability::{Alert, Objective, Probe, Sample};
-use zirbana_telemetry::history::{History, Retained};
-use zirbana_telemetry::otlp::Batch;
+use zirbana_monitoring::alerts::AlertRule;
+use zirbana_monitoring::objectives::ObjectiveReport;
+use zirbana_monitoring::probes::{Check, CheckResult, ProbeError, ProbeIdentity};
+use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
+use zirbana_telemetry::TelemetryStore;
+use zirbana_telemetry::storage::WriteResult;
 
 use super::Failure;
 
 #[derive(Debug, Serialize)]
 pub struct Measurement<'probe> {
     #[serde(flatten)]
-    pub sample: Sample<'probe>,
-    pub retention: Retained,
+    pub check: Check<'probe>,
+    pub stored: WriteResult,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Report<'probe> {
-    pub probe: Probe<'probe>,
+    pub probe: ProbeIdentity<'probe>,
     pub evaluated_at: Timestamp,
     pub through: Timestamp,
     #[serde(flatten)]
-    pub evidence: zirbana_telemetry::availability::Report,
+    pub evidence: ObjectiveReport,
 }
 
 impl fmt::Display for Measurement<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sample = &self.sample;
-        write!(out, "{} · {} {} · {} · {:.3}s · {sample}", sample.observed, sample.method, sample.endpoint, sample.probe.vantage, sample.elapsed.as_secs_f64())?;
-        sample.failure.iter().try_for_each(|failure| write!(out, " · {failure}"))
+        let check = &self.check;
+        write!(out, "{} · {} {} · {} · {:.3}s · {check}", check.observed, check.method, check.endpoint, check.probe.location, check.elapsed.as_secs_f64())?;
+        check.failure.iter().try_for_each(|failure| write!(out, " · {failure}"))
     }
 }
 
@@ -54,7 +54,7 @@ impl fmt::Display for Report<'_> {
             self.probe.namespace,
             self.probe.environment,
             self.probe.name,
-            self.probe.vantage,
+            self.probe.location,
             self.through,
             100.0 * evidence.target,
             duration(evidence.window)
@@ -73,54 +73,47 @@ impl fmt::Display for Report<'_> {
                 Some(false) => "clear",
                 None => "undetermined",
             };
-            writeln!(out, "Alert {} and {} · {status} · burn {:.2}×", duration(alert.rule.short), duration(alert.rule.long), alert.burn)
+            writeln!(out, "Alert {} and {} · {status} · burn {:.2}×", duration(alert.rule.short), duration(alert.rule.long), alert.burn_rate)
         })
     }
 }
 
-fn direct(client: ClientBuilder) -> ClientBuilder { client.redirect(reqwest::redirect::Policy::none()) }
-
-pub fn samples(
-    probe: Probe<'_>,
-    endpoint: Url,
-    method: Method,
-    headers: HeaderMap,
-    every: Duration,
-    timeout: Duration,
-    expected: RangeInclusive<StatusCode>,
-) -> Result<impl Stream<Item = Sample<'_>>, Failure> {
-    Ok(probe.samples(every, expected, direct, move |client| client.request(method.clone(), endpoint.clone()).timeout(timeout).headers(headers.clone()))?)
+pub async fn record<'probe>(store: &TelemetryStore, checks: &MonitoringStore, check: Check<'probe>, retention: Duration) -> Result<Measurement<'probe>, Failure> {
+    checks.record_result(check.probe, &CheckResult::from(&check)).await?;
+    checks.delete_results_before(check.observed.checked_sub(retention).unwrap_or(Timestamp::MIN)).await?;
+    let stored = store.record(&check.to_batch(), check.observed, None).await?;
+    Ok(Measurement { check, stored })
 }
 
-pub async fn sample<'probe>(history: &History, sample: Sample<'probe>) -> Result<Measurement<'probe>, Failure> {
-    let batch = Batch::from(&sample);
-    let retention = history.record(&batch, sample.observed, None).await?;
-    Ok(Measurement { sample, retention })
+pub async fn objective<'probe>(
+    checks: &MonitoringStore,
+    probe: ProbeIdentity<'probe>,
+    objective: &ServiceLevelObjective,
+    through: Timestamp,
+    evaluated_at: Timestamp,
+) -> Result<Report<'probe>, Failure> {
+    (through <= evaluated_at).then_some(()).ok_or(Failure::Period { through, evaluated_at })?;
+    let results = checks.check_results(probe, objective.range(through)).await?;
+    Ok(Report { probe, evaluated_at, through, evidence: objective.evaluate(results, through) })
 }
 
-pub async fn objective<'probe>(history: &History, probe: Probe<'probe>, objective: &Objective, through: Timestamp, evaluated_at: Timestamp) -> Result<Report<'probe>, Failure> {
-    (through <= evaluated_at).then_some(()).ok_or(zirbana_telemetry::errors::HistoryFailure::Times { since: through, until: evaluated_at })?;
-    let readings = history.probes(evaluated_at, objective.evidence(through), probe).await?;
-    Ok(Report { probe, evaluated_at, through, evidence: objective.report(readings, through) })
-}
-
-pub async fn notify(history: &History, endpoint: Url, timeout: Duration, rule: Alert, report: &Report<'_>) -> Result<(), Failure> {
+pub async fn notify(store: &MonitoringStore, endpoint: Url, timeout: Duration, rule: AlertRule, report: &Report<'_>) -> Result<(), Failure> {
     #[derive(Serialize)]
     struct Declared {
         target: f64,
         window: Duration,
-        cadence: u128,
+        interval: u128,
     }
-    matches!(endpoint.scheme(), "http" | "https").then_some(()).ok_or(zirbana_telemetry::availability::DeclarationError::Endpoint)?;
+    matches!(endpoint.scheme(), "http" | "https").then_some(()).ok_or(ProbeError::Endpoint)?;
     let evidence = &report.evidence;
-    let declared = Declared { target: evidence.target, window: evidence.window, cadence: evidence.every.as_nanos() };
+    let declared = Declared { target: evidence.target, window: evidence.window, interval: evidence.interval.as_nanos() };
     let identity = serde_json::to_string(&(&report.probe, endpoint.as_str(), declared, rule))?;
     let firing = evidence.alerts.iter().find(|alert| alert.rule == rule).and_then(|alert| alert.firing);
     if let Some(firing) = firing {
-        history.advance_alert(&identity, report.through, firing, &serde_json::to_string(report)?).await?;
+        store.record_alert(&identity, report.through, firing, &serde_json::to_string(report)?).await?;
     }
-    let Some(first) = history.pending_alert(&identity).await? else { return Ok(()) };
-    let client = direct(Client::builder()).build()?;
+    let Some(first) = store.pending_notification(&identity).await? else { return Ok(()) };
+    let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
     let mut pending = Some(first);
     while let Some(notification) = pending {
         let status = client
@@ -134,8 +127,8 @@ pub async fn notify(history: &History, endpoint: Url, timeout: Duration, rule: A
             .map_err(reqwest::Error::without_url)?
             .status();
         status.is_success().then_some(()).ok_or(Failure::Webhook(status))?;
-        history.acknowledge_alert(notification.sequence).await?;
-        pending = history.pending_alert(&identity).await?;
+        store.acknowledge_notification(notification.sequence).await?;
+        pending = store.pending_notification(&identity).await?;
     }
     Ok(())
 }

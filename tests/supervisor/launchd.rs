@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana::daemon::Scope;
+use zirbana::host::Os;
 use zirbana::host::paths::EngineHome;
-use zirbana::host::{Os, Scope};
 use zirbana_service_manager::housekeeping::timer;
 use zirbana_service_manager::jobs::{File, Kind};
 

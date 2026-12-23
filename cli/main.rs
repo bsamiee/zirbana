@@ -1,17 +1,6 @@
-#![feature(error_reporter, exit_status_error)]
-
-mod access;
-mod backup;
-mod definition;
-mod delivery;
-mod deployment;
+mod arguments;
+mod commands;
 mod errors;
-mod invocation;
-mod maintenance;
-mod mcp;
-mod observe;
-mod project;
-mod report;
-mod state;
+mod output;
 
-fn main() -> std::process::ExitCode { invocation::main() }
+fn main() -> std::process::ExitCode { zirbana_terminal::program::run(commands::execute) }

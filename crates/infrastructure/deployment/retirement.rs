@@ -8,24 +8,21 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
-use zirbana::definition::Document;
-use zirbana::identity::{Id, Kind};
 use zirbana::names::Name;
-use zirbana_docker::DockerError;
-use zirbana_docker::network::retire;
-use zirbana_docker::project::{Project, project};
-use zirbana_docker::rollout::{gone, inspect_container, retire_container};
+use zirbana::project::Document;
+use zirbana::reference::{Id, Kind};
+use zirbana_docker::{DockerError, Project};
 use zirbana_state::environment::{Claim, StateBasis};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::VendorsError;
-use zirbana_vendors::account::Accounts;
 
 use self::discovery::{Discovery, Inputs, operation};
 use self::observation::present;
 use self::report::{Effect, Location, Outcome, Stage};
 use crate::DeploymentError;
+use crate::accounts::{AccountError, Accounts};
 use crate::host::{Host, Run, processors};
+use crate::ownership::project;
 use crate::remote::environment_store;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -33,6 +30,11 @@ use crate::remote::environment_store;
 pub enum Selection {
     Obsolete,
     Workloads,
+}
+
+impl Selection {
+    #[must_use]
+    pub const fn of(workloads: bool) -> Self { if workloads { Self::Workloads } else { Self::Obsolete } }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,9 +101,13 @@ pub enum RemovalError {
     #[error("the provider has yet to establish that the machine is retired")]
     ProviderPending,
     #[error(transparent)]
-    Vendor(#[from] VendorsError),
+    Account(#[from] AccountError),
     #[error(transparent)]
     Docker(#[from] DockerError),
+}
+
+impl From<zirbana_accounts::ProviderError> for RemovalError {
+    fn from(error: zirbana_accounts::ProviderError) -> Self { Self::Account(error.into()) }
 }
 
 impl From<RemovalError> for DeploymentError {
@@ -111,7 +117,7 @@ impl From<RemovalError> for DeploymentError {
 impl Retirement {
     pub async fn load(path: &Path) -> Result<Self, DeploymentError> {
         let bytes = fs_err::tokio::read(path).await.map_err(|source| RemovalError::Read { path: path.to_owned(), source })?;
-        zirbana::wire::read(&bytes).map_err(|source| RemovalError::Invalid { path: path.to_owned(), source }.into())
+        zirbana::decoding::read(&bytes).map_err(|source| RemovalError::Invalid { path: path.to_owned(), source }.into())
     }
 
     pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
@@ -211,12 +217,8 @@ impl Retirement {
                         };
                         let (id, recovered) = match (recovering, effect) {
                             (Some(pending), _) => {
-                                let absent = if network {
-                                    gone(docker.inspect_network(identity, None).await).map(|held| held.is_none())
-                                } else {
-                                    inspect_container(docker, identity).await.map(|held| held.is_none())
-                                }
-                                .map_err(RemovalError::from)?;
+                                let absent = if network { docker.network(identity).await.map(|held| held.is_none()) } else { docker.container(identity).await.map(|held| held.is_none()) }
+                                    .map_err(RemovalError::from)?;
                                 absent.then_some(()).ok_or(RemovalError::Drift)?;
                                 (pending.clone(), true)
                             }
@@ -227,7 +229,7 @@ impl Retirement {
                                 (!clients || matches!(step.stage, Stage::Workload | Stage::Network)).then_some(()).ok_or(RemovalError::Clients)?;
                                 let id = operation(claim.state(), target, self.revision);
                                 claim.intend(&id, Timestamp::now(), Some(machine.clone())).await?;
-                                if network { retire(docker, project, identity).await } else { retire_container(docker, project, identity).await }.map_err(RemovalError::from)?;
+                                if network { docker.remove_owned_network(project, identity).await } else { docker.remove_owned_container(project, identity).await }.map_err(RemovalError::from)?;
                                 (id, false)
                             }
                             _ => return Err(RemovalError::Drift.into()),

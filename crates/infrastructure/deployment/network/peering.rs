@@ -6,17 +6,19 @@ use nonempty_collections::NEVec;
 use tokio::time::{Instant, sleep, timeout_at};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::network::vpc::VirtualNetwork;
+use zirbana::network::Vpc;
+use zirbana_accounts::{Progress, Provider};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::{Accounts, Provider};
-use zirbana_vendors::compute::lifecycle::Completion;
-use zirbana_vendors::network::digitalocean::PeeringState;
-use zirbana_vendors::network::{Instance, NextHop, Outcome, Peering, PeeringConnection, PeeringStatus};
+use zirbana_virtual_networks::peerings::{Peering, PeeringState, Peerings};
+use zirbana_virtual_networks::routes::NextHop;
+use zirbana_virtual_networks::{Outcome, networks};
 
 use super::{ownership, provider_operation, refuse, request, retained};
 use crate::DeploymentError;
+use crate::accounts::Accounts;
+use crate::network::provider_network::ProviderNetwork;
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
@@ -24,29 +26,29 @@ pub(super) async fn observe(
     backend: &Name,
     environment: &Environment,
     accounts: &Accounts,
-    local: &VirtualNetwork,
-    actual: Option<&Instance>,
+    local: &Vpc,
+    actual: Option<&networks::Network>,
     state: Option<&Snapshot>,
-) -> Result<BTreeMap<Name, Option<PeeringConnection>>, DeploymentError> {
+) -> Result<BTreeMap<Name, Option<Peering>>, DeploymentError> {
     let mut observed = BTreeMap::new();
     for name in &local.peers {
         let remote = declared(environment, name)?;
         let (left, right) = ordered(local, remote);
         let left_owner = ownership(backend, environment, left);
         let right_owner = ownership(backend, environment, right);
-        let (left_scope, right_scope) = scopes(accounts, (left, right), (&left_owner, &right_owner))?;
+        let (left_scope, right_scope) = scopes(accounts, (left, right), (left_owner, right_owner)).await?;
         let other = if left.name == local.name { &right_scope } else { &left_scope };
         let current = match actual.filter(|current| current.ready) {
-            Some(actual) => match other.observe().await?.filter(|opposite| opposite.ready && other.matches(opposite)) {
+            Some(actual) => match other.read().await?.filter(|opposite| opposite.ready && other.matches(opposite)) {
                 Some(available) => {
                     let (first, second) = if left.name == local.name { (actual, &available) } else { (&available, actual) };
-                    let peering = Peering::new((&left_scope, first), (&right_scope, second))?;
-                    let history = state.map(|state| recorded(state, &target(left, right), &left.name, left_scope.provider())).transpose()?.flatten();
+                    let peering = Peerings::between((&left_scope.networks, first), (&right_scope.networks, second))?;
+                    let history = state.map(|state| recorded(state, &target(left, right), &left.name)).transpose()?.flatten();
                     let peering = match &history {
-                        Some(held) => peering.with_recorded_identity(held),
+                        Some(held) => peering.with_recorded(held),
                         None => peering,
                     };
-                    peering.observe().await?
+                    peering.read().await?
                 }
                 None => None,
             },
@@ -57,36 +59,36 @@ pub(super) async fn observe(
     Ok(observed)
 }
 
-fn target(left: &VirtualNetwork, right: &VirtualNetwork) -> OperationTarget { OperationTarget::Peering { network: left.name.clone(), peer: right.name.clone() } }
+fn target(left: &Vpc, right: &Vpc) -> OperationTarget { OperationTarget::Peering { network: left.name.clone(), peer: right.name.clone() } }
 
-fn ordered<'definition>(left: &'definition VirtualNetwork, right: &'definition VirtualNetwork) -> (&'definition VirtualNetwork, &'definition VirtualNetwork) {
-    if left.name <= right.name { (left, right) } else { (right, left) }
-}
+fn ordered<'definition>(left: &'definition Vpc, right: &'definition Vpc) -> (&'definition Vpc, &'definition Vpc) { if left.name <= right.name { (left, right) } else { (right, left) } }
 
-fn declared<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition VirtualNetwork, DeploymentError> {
+fn declared<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition Vpc, DeploymentError> {
     environment.networks.iter().find(|network| network.name == *name).ok_or_else(|| refuse(name, "the declared peering endpoint is absent"))
 }
 
-fn scopes<'scope>(
+async fn scopes<'definition>(
     accounts: &Accounts,
-    (left, right): (&'scope VirtualNetwork, &'scope VirtualNetwork),
-    (left_owner, right_owner): (&'scope str, &'scope str),
-) -> Result<(zirbana_vendors::network::Scope<'scope>, zirbana_vendors::network::Scope<'scope>), DeploymentError> {
-    let pair = request(accounts, left, left_owner)?.zip(request(accounts, right, right_owner)?);
+    (left, right): (&'definition Vpc, &'definition Vpc),
+    (left_owner, right_owner): (String, String),
+) -> Result<(ProviderNetwork<'definition>, ProviderNetwork<'definition>), DeploymentError> {
+    let pair = request(accounts, left, left_owner).await?.zip(request(accounts, right, right_owner).await?);
     pair.filter(|(source, target)| source.provider() == target.provider()).ok_or_else(|| refuse(&left.name, "native peering requires two networks on the same provider"))
 }
 
-fn allocated(state: &Snapshot, name: &Name) -> Result<Instance, DeploymentError> {
-    retained::<Instance>(state, &OperationTarget::VirtualNetwork(name.clone()))?.filter(|instance| instance.ready).ok_or_else(|| refuse(name, "the peering endpoint has no ready network receipt"))
+fn allocated(state: &Snapshot, name: &Name) -> Result<networks::Network, DeploymentError> {
+    retained::<networks::Network>(state, &OperationTarget::VirtualNetwork(name.clone()))?
+        .filter(|instance| instance.ready)
+        .ok_or_else(|| refuse(name, "the peering endpoint has no ready network receipt"))
 }
 
-pub(super) fn routes(environment: &Environment, local: &VirtualNetwork, state: &Snapshot) -> Result<BTreeMap<ipnet::IpNet, NextHop>, DeploymentError> {
+pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot) -> Result<BTreeMap<ipnet::IpNet, NextHop>, DeploymentError> {
     let mut routes = BTreeMap::new();
     for remote in environment.networks.iter().filter(|remote| local.peers.contains(&remote.name) || remote.peers.contains(&local.name)) {
         let (left, right) = ordered(local, remote);
         let target = target(left, right);
-        let native = recorded(state, &target, &local.name, Provider::Aws)?
-            .filter(|native| native.state == PeeringStatus::Active)
+        let native = recorded(state, &target, &local.name)?
+            .filter(|native| native.state == PeeringState::Active)
             .and_then(|native| native.identities.into_iter().next())
             .ok_or_else(|| refuse(&local.name, format!("{target} has no active native receipt")))?;
         for prefix in remote.subnets.iter().filter(|subnet| !subnet.machines.is_empty()).map(|subnet| subnet.cidr) {
@@ -96,7 +98,7 @@ pub(super) fn routes(environment: &Environment, local: &VirtualNetwork, state: &
     Ok(routes)
 }
 
-fn recorded(state: &Snapshot, target: &OperationTarget, network: &Name, provider: Provider) -> Result<Option<PeeringConnection>, DeploymentError> {
+fn recorded(state: &Snapshot, target: &OperationTarget, network: &Name) -> Result<Option<Peering>, DeploymentError> {
     if matches!(state.journal().latest(target), Some((id, operation)) if id.action == OperationAction::Retire && operation.outcome() == Some(&OperationOutcome::Applied)) {
         return Ok(None);
     }
@@ -104,21 +106,7 @@ fn recorded(state: &Snapshot, target: &OperationTarget, network: &Name, provider
         .journal()
         .latest_where(target, |id, _| id.action == OperationAction::Create)
         .and_then(|(_, operation)| operation.receipts().iter().rev().find(|receipt| matches!(receipt, NativeReceipt::ProviderAllocation { .. })))
-        .map(|receipt| match receipt {
-            NativeReceipt::ProviderAllocation { receipt, .. } if provider == Provider::Digitalocean && receipt.get("id").is_some() => {
-                let found: zirbana_vendors::network::digitalocean::Peering = serde_path_to_error::deserialize(receipt)?;
-                Ok(PeeringConnection {
-                    identities: vec![found.id.to_string()],
-                    state: match found.state {
-                        PeeringState::Active => PeeringStatus::Active,
-                        PeeringState::Provisioning => PeeringStatus::Provisioning,
-                        PeeringState::Deleting => PeeringStatus::Retiring,
-                        PeeringState::Unknown => PeeringStatus::Unknown,
-                    },
-                })
-            }
-            receipt => receipt.provider_data().map_err(DeploymentError::from)?.map(|(_, found)| found).ok_or_else(|| refuse(network, "the native peering receipt has no allocation")),
-        })
+        .map(|receipt| receipt.provider_data().map_err(DeploymentError::from)?.map(|(_, found)| found).ok_or_else(|| refuse(network, "the native peering receipt has no allocation")))
         .transpose()
 }
 
@@ -219,13 +207,13 @@ async fn converge(backend: &Name, environment: &Environment, accounts: &Accounts
     };
     let (left, right) = (declared(environment, network)?, declared(environment, peer)?);
     let (left_owner, right_owner) = (ownership(backend, environment, left), ownership(backend, environment, right));
-    let (left_scope, right_scope) = scopes(accounts, (left, right), (&left_owner, &right_owner))?;
+    let (left_scope, right_scope) = scopes(accounts, (left, right), (left_owner, right_owner)).await?;
     let (first, second) = (allocated(claim.state(), network)?, allocated(claim.state(), peer)?);
     let provider = left_scope.provider();
-    let mut history = recorded(claim.state(), &id.target, network, provider)?;
-    let peering = Peering::new((&left_scope, &first), (&right_scope, &second))?;
+    let mut history = recorded(claim.state(), &id.target, network)?;
+    let peering = Peerings::between((&left_scope.networks, &first), (&right_scope.networks, &second))?;
     let mut peering = match &history {
-        Some(held) => peering.with_recorded_identity(held),
+        Some(held) => peering.with_recorded(held),
         None => peering,
     };
     let retire = id.action == OperationAction::Retire;
@@ -243,17 +231,17 @@ async fn converge(backend: &Name, environment: &Environment, accounts: &Accounts
         loop {
             let expired = match pending.as_ref() {
                 Some(receipt) => match peering.status(receipt).await? {
-                    Completion::Pending => None,
-                    Completion::Finished => {
+                    Progress::Pending => None,
+                    Progress::Finished => {
                         pending = None;
                         Some(None)
                     }
-                    Completion::Expired => Some(pending.take()),
+                    Progress::Expired => Some(pending.take()),
                 },
                 None => Some(None),
             };
             if let Some(expired) = expired {
-                match peering.observe().await? {
+                match peering.read().await? {
                     None if retire => {
                         if mutate {
                             claim.intend(id, Timestamp::now(), None).await?;
@@ -261,7 +249,7 @@ async fn converge(backend: &Name, environment: &Environment, accounts: &Accounts
                         claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?;
                         return Ok(Some(()));
                     }
-                    Some(observed) if !retire && observed.state == PeeringStatus::Active => {
+                    Some(observed) if !retire && observed.state == PeeringState::Active => {
                         intended.ok_or_else(|| refuse(network, format!("{} exists without a recorded owner", id.target)))?;
                         if history.is_some() {
                             peering.matches_recorded(&observed).ok_or_else(|| refuse(network, format!("{} has a different native identity", id.target)))?;
@@ -277,7 +265,7 @@ async fn converge(backend: &Name, environment: &Environment, accounts: &Accounts
                     Some(_) if retire => {
                         let expected = history.as_ref().ok_or_else(|| refuse(network, format!("{} has no recorded native identity to retire", id.target)))?;
                         let request = claim.intend(id, Timestamp::now(), None).await?;
-                        pending = peering.retire(expected, request).await?;
+                        pending = peering.delete(expected, request).await?;
                         if let Some(receipt) = &pending {
                             announce(claim, id, id.target.to_string(), receipt).await?;
                         }
@@ -289,32 +277,32 @@ async fn converge(backend: &Name, environment: &Environment, accounts: &Accounts
                         return Err(refuse(network, format!("the earlier request for {} has no provider outcome", id.target)));
                     }
                     Some(_) if !intended => return Err(refuse(network, format!("{} exists without a recorded owner", id.target))),
-                    Some(observed) if matches!(observed.state, PeeringStatus::Retiring | PeeringStatus::Unknown) => {
+                    Some(observed) if matches!(observed.state, PeeringState::Deleting | PeeringState::Unknown) => {
                         return Err(refuse(network, format!("{} is retiring or in an unknown state", id.target)));
                     }
-                    Some(observed) if observed.state == PeeringStatus::Provisioning && (matches!(provider, Provider::Aws | Provider::Digitalocean) || observed.identities.len() == 2) => {
+                    Some(observed) if observed.state == PeeringState::Provisioning && (matches!(provider, Provider::Aws | Provider::Digitalocean) || observed.identities.len() == 2) => {
                         if history.is_some() {
                             peering.matches_recorded(&observed).ok_or_else(|| refuse(network, format!("{} has a different native identity", id.target)))?;
                         } else if matches!(provider, Provider::Aws | Provider::Digitalocean) {
                             claim.receive(id, evidence(network, &observed)?).await?;
-                            peering = peering.with_recorded_identity(&observed);
+                            peering = peering.with_recorded(&observed);
                             history = Some(observed);
                         }
                     }
                     _ => {
                         let request = claim.intend(id, Timestamp::now(), None).await?;
                         intended = true;
-                        pending = match peering.connect(request).await? {
-                            Outcome::Pending { resource, receipt } => {
-                                announce(claim, id, resource, &receipt).await?;
-                                Some(receipt)
+                        pending = match peering.create(request).await? {
+                            Outcome::Pending { resource, operation } => {
+                                announce(claim, id, resource, &operation).await?;
+                                Some(operation)
                             }
                             Outcome::Ready(observed) => {
-                                let unusable = matches!(observed.state, PeeringStatus::Retiring | PeeringStatus::Unknown);
+                                let unusable = matches!(observed.state, PeeringState::Deleting | PeeringState::Unknown);
                                 if matches!(provider, Provider::Aws | Provider::Digitalocean) {
                                     claim.receive(id, evidence(network, &observed)?).await?;
                                     if history.is_none() {
-                                        peering = peering.with_recorded_identity(&observed);
+                                        peering = peering.with_recorded(&observed);
                                         history = Some(observed);
                                     }
                                 }
@@ -336,11 +324,11 @@ async fn converge(backend: &Name, environment: &Environment, accounts: &Accounts
     if mutate { timeout_at(deadline, within).await.map_err(|_| refuse(network, format!("{} did not settle before the deadline", id.target)))? } else { within.await }
 }
 
-fn evidence(network: &Name, observed: &PeeringConnection) -> Result<NativeReceipt, DeploymentError> {
+fn evidence(network: &Name, observed: &Peering) -> Result<NativeReceipt, DeploymentError> {
     let identity = observed.identities.first().ok_or_else(|| refuse(network, "the peering has no native identity"))?;
     Ok(NativeReceipt::ProviderAllocation { identity: identity.clone(), receipt: serde_json::to_value(observed)? })
 }
 
-async fn announce(claim: &mut Claim<'_>, id: &OperationId, locator: String, receipt: &zirbana_vendors::network::Receipt) -> Result<(), DeploymentError> {
-    Ok(claim.receive(id, NativeReceipt::ProviderOperation { locator, operation: serde_json::to_value(receipt)? }).await?)
+async fn announce(claim: &mut Claim<'_>, id: &OperationId, locator: String, operation: &zirbana_virtual_networks::Operation) -> Result<(), DeploymentError> {
+    Ok(claim.receive(id, NativeReceipt::ProviderOperation { locator, operation: serde_json::to_value(operation)? }).await?)
 }

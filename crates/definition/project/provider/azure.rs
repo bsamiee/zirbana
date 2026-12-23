@@ -1,18 +1,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::local::UserName;
-use crate::names::VariableName;
+use crate::names::{UserName, VariableName};
+use crate::reference::ZoneId;
+use crate::schema::Annotation;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const TOKEN: &str = "AZURE_ACCESS_TOKEN";
-pub const TENANT: &str = "AZURE_TENANT_ID";
-pub const CLIENT: &str = "AZURE_CLIENT_ID";
-pub const SECRET: &str = "AZURE_CLIENT_SECRET";
-pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN], &[TENANT, CLIENT, SECRET]];
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -65,5 +58,16 @@ pub struct FlexibleServer {
     #[schemars(description = "The Flexible Server SKU name.")]
     pub size: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<VariableName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AzureDnsZone")]
+pub struct DnsZone {
+    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    pub id: ZoneId,
+    pub subscription: String,
+    pub resource_group: String,
     pub credential: Option<VariableName>,
 }

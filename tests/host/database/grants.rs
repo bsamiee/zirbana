@@ -12,18 +12,21 @@ use serde_json::json;
 use sqlx::{Connection, PgConnection};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
-use zirbana::catalog::postgres::{Extension, SchemaRisk, Setting};
-use zirbana::errors::Subject;
-use zirbana::identity::Owner;
 use zirbana::names::Name;
-use zirbana::secret::Generated;
+use zirbana::reference::Owner;
+use zirbana::resource::postgres::{Extension, SchemaRisk, Setting};
 use zirbana_deployment::DriverError;
-use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
+use zirbana_deployment::services::postgres::DatabaseRequest;
+use zirbana_deployment::shares::{self, DatabasePlan, SharePlan, ShareRequests};
 use zirbana_docker::DockerError;
 use zirbana_docker::project::project;
-use zirbana_shares::errors::ShareFailure;
-use zirbana_shares::postgres::structure::{Declaration, Structure, read};
-use zirbana_shares::postgres::{Change, Desired, Plan, Target};
+use zirbana_placement::catalog::Generated;
+use zirbana_postgres::databases::{ApplyError, ChangeOutcome, ChangeTarget, ServerPlan};
+use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::schema::definition::read;
+use zirbana_postgres::schema::hazards::HazardKind;
+use zirbana_postgres::schema::{Comparison, DefinitionError};
+use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
 use zirbana_state::record::{CredentialKind, Instance};
 
 use super::server::{Started, begun, login, sqlstate};
@@ -58,18 +61,9 @@ impl Share {
         })
     }
 
-    fn desired(&self) -> Desired<'_> {
-        Desired {
-            owner: &self.owner,
-            spelling: self.spelling,
-            extensions: &self.extensions,
-            settings: &self.settings,
-            folder: self.folder.as_ref().map(|files| Declaration { files, allow: &self.allow }),
-            replicas: self.replicas,
-            work: &[],
-            transfers: 0,
-            sender_replicas: const { &BTreeMap::new() },
-        }
+    fn desired(&self) -> DatabaseRequest<'_> {
+        let schema = self.folder.as_ref().map(|files| (files, &self.allow));
+        DatabaseRequest::new(&self.owner, self.spelling, &self.extensions, &self.settings, schema, self.replicas)
     }
 }
 
@@ -78,8 +72,8 @@ async fn proposal(case: &Started, shares: &[&Share]) -> Result<SharePlan, NEVec<
     shares::plan(requests, &case.docker, &case.project, &case.instance, &case.held, NonZero::<usize>::MIN).await
 }
 
-fn changes(plan: &SharePlan) -> &Plan {
-    let SharePlan::Databases(changes) = plan else { panic!("expected a PostgreSQL plan, received {plan:?}") };
+fn changes(plan: &SharePlan) -> &ServerPlan {
+    let SharePlan::Databases(DatabasePlan { server: changes, .. }) = plan else { panic!("expected a PostgreSQL plan, received {plan:?}") };
     changes
 }
 
@@ -118,9 +112,9 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let address = case.address()?;
     let first = proposal(&case, &[&portfolio, &shop]).await.map_err(drivers)?;
     assert_matches!(
-        changes(&first).steps.iter().find(|step| matches!(step, Change::Apply { database, .. } if database == PORTFOLIO)),
-        Some(Change::Apply { structure: Structure::Declared { files, allow }, .. })
-            if files.iter().map(|(path, _)| path.as_path()).eq(["item.sql", "note.sql"].map(std::path::Path::new)) && allow.is_empty()
+        changes(&first).changes.iter().find(|step| matches!(step, DatabaseChange::ApplySchema { database, .. } if database == PORTFOLIO)),
+        Some(DatabaseChange::ApplySchema { schema: Comparison::Deferred { files, allowed_hazards }, .. })
+            if files.iter().map(|(path, _)| path.as_path()).eq(["item.sql", "note.sql"].map(std::path::Path::new)) && allowed_hazards.is_empty()
     );
     assert_eq!(reconcile(&case, &first).await?, [PORTFOLIO.to_owned(), SHOP.to_owned()].into());
 
@@ -132,7 +126,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let authority = sqlx::query_as::<_, (String, String, String)>(roles).fetch_all(&mut admin).await?;
     assert_eq!(authority.len(), 5);
     let still = proposal(&case, &[&portfolio, &shop]).await.map_err(drivers)?;
-    assert_eq!(changes(&still), &Plan::default());
+    assert_eq!(changes(&still), &ServerPlan::default());
     assert!(reconcile(&case, &still).await?.is_empty());
     assert_eq!(sqlx::query_as::<_, (String, String, String)>(roles).fetch_all(&mut admin).await?, authority);
 
@@ -160,8 +154,8 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     .await?;
     drifted.close().await?;
     let grants = proposal(&case, &[&portfolio, &shop]).await.map_err(drivers)?;
-    assert_matches!(&changes(&grants).steps[..], [Change::Grant { database, structured: true }, ..] if database == PORTFOLIO);
-    assert!(changes(&grants).steps.iter().all(|step| step.target() == Target::Database(PORTFOLIO)), "{grants:?}");
+    assert_matches!(&changes(&grants).changes[..], [DatabaseChange::GrantPrivileges { database, declared_schema: true, .. }, ..] if database == PORTFOLIO);
+    assert!(changes(&grants).changes.iter().all(|step| step.target() == ChangeTarget::Database(PORTFOLIO)), "{grants:?}");
     assert!(reconcile(&case, &grants).await?.is_empty());
 
     let mut reader = login(address.server, "portfolio_db_read", case.credential("portfolio_db_read")?, PORTFOLIO).await?;
@@ -237,10 +231,10 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let retire = proposal(&case, &[&shop]).await.map_err(drivers)?;
     assert_eq!(
         changes(&retire)
-            .steps
+            .changes
             .iter()
             .filter_map(|step| match step {
-                Change::Retire { role } => Some(role.as_str()),
+                DatabaseChange::DisableRole { role } => Some(role.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>(),
@@ -262,10 +256,10 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let back = proposal(&case, &[&portfolio, &shop]).await.map_err(drivers)?;
     assert_eq!(
         changes(&back)
-            .steps
+            .changes
             .iter()
             .filter_map(|step| match step {
-                Change::EnableLogin { role } => Some(role.as_str()),
+                DatabaseChange::EnableLogin { role } => Some(role.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>(),
@@ -281,7 +275,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     sqlx::query("ALTER ROLE portfolio_db PASSWORD 'different from the recorded credential'").execute(&mut admin).await?;
     assert_eq!(sqlstate(login(address.server, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await)?.as_deref(), Some("28P01"));
     let credentials = proposal(&case, &[&portfolio, &shop]).await.map_err(drivers)?;
-    assert_matches!(&changes(&credentials).steps[..], [Change::ResetPassword { role }] if role == PORTFOLIO);
+    assert_matches!(&changes(&credentials).changes[..], [DatabaseChange::ResetPassword { role }] if role == PORTFOLIO);
     assert!(reconcile(&case, &credentials).await?.is_empty());
     login(address.server, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await?.close().await?;
 
@@ -291,11 +285,11 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let additive = proposal(&case, &[&expanded, &shop]).await.map_err(drivers)?;
     assert!(reconcile(&case, &additive).await?.is_empty());
     let current = proposal(&case, &[&expanded, &shop]).await.map_err(drivers)?;
-    assert_eq!(changes(&current), &Plan::default());
+    assert_eq!(changes(&current), &ServerPlan::default());
     let mut schema = login(address.server, "postgres", address.password, PORTFOLIO).await?;
     sqlx::query("DROP INDEX note_body").execute(&mut schema).await?;
     let repair = proposal(&case, &[&expanded, &shop]).await.map_err(drivers)?;
-    assert_matches!(&changes(&repair).steps[..], [Change::Apply { database, structure: Structure::Planned(plans), .. }] if database == PORTFOLIO && !plans.is_empty());
+    assert_matches!(&changes(&repair).changes[..], [DatabaseChange::ApplySchema { database, schema: Comparison::Planned(plans), .. }] if database == PORTFOLIO && !plans.is_empty());
     assert!(reconcile(&case, &repair).await?.is_empty());
     let saved = "SELECT body, source, to_regclass('note_body') IS NOT NULL FROM archive.notes";
     let data = ("kept".to_owned(), "web".to_owned(), true);
@@ -303,8 +297,8 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let declined = proposal(&case, &[&portfolio, &shop]).await;
     assert_matches!(
         declined.as_ref().err().map(NEVec::split_first),
-        Some((DriverError::Shares(ShareFailure::SchemaHazards { database, hazards }), []))
-            if database == PORTFOLIO && hazards.iter().any(|hazard| hazard.kind == SchemaRisk::DropColumn) && hazards.iter().any(|hazard| hazard.kind == SchemaRisk::DropSchema)
+        Some((DriverError::Postgres(PostgresError::Schema(DefinitionError::Hazards { database, hazards })), []))
+            if database == PORTFOLIO && hazards.iter().any(|hazard| hazard.kind == HazardKind::DropColumn) && hazards.iter().any(|hazard| hazard.kind == HazardKind::DropSchema)
     );
     assert_eq!(sqlx::query_as::<_, (String, String, bool)>(saved).fetch_one(&mut schema).await?, data);
     let approved = Share { allow: BTreeSet::from([SchemaRisk::DropColumn, SchemaRisk::DropSchema]), ..portfolio };
@@ -329,12 +323,12 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     let repaired = Share { folder: Some(BTreeMap::from([half])), ..broken.clone() };
     if let Some(record) = env::var_os(CHILD_RECORD) {
         let record = record.into_string().map_err(|_| io::Error::other("invalid UTF-8 in database test input"))?;
-        let (backend, held) = zirbana::wire::read::<(Name, Instance)>(record.as_bytes())?;
+        let (backend, held) = zirbana::decoding::read::<(Name, Instance)>(record.as_bytes())?;
         let (docker, local) = (local_docker().await?, project(&backend, &Name::try_new("local")?));
         let plan = shares::plan(ShareRequests::Postgres(vec![repaired.desired()]), &docker, &local, &Name::try_new("postgres")?, &held, NonZero::<usize>::MIN).await;
         match env::var_os("PGOPTIONS") {
-            Some(_) => assert_matches!(plan.as_ref().err().map(NEVec::split_first), Some((DriverError::Shares(ShareFailure::Options), []))),
-            None => assert_eq!(changes(&plan.map_err(drivers)?), &Plan::default()),
+            Some(_) => assert_matches!(plan.as_ref().err().map(NEVec::split_first), Some((DriverError::Postgres(PostgresError::SessionOptions), []))),
+            None => assert_eq!(changes(&plan.map_err(drivers)?), &ServerPlan::default()),
         }
         return Ok(());
     }
@@ -354,7 +348,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     assert_eq!((first_table, second_table), (false, false));
     before.close().await?;
     let mend = proposal(&case, &[&repaired]).await.map_err(drivers)?;
-    assert_matches!(&changes(&mend).steps[..], [Change::Apply { database, structure: Structure::Planned(plans), .. }] if database == BLOG && !plans.is_empty());
+    assert_matches!(&changes(&mend).changes[..], [DatabaseChange::ApplySchema { database, schema: Comparison::Planned(plans), .. }] if database == BLOG && !plans.is_empty());
     assert!(reconcile(&case, &mend).await?.is_empty());
     let mut runtime = login(address.pooler, BLOG, case.credential(BLOG)?, BLOG).await?;
     assert_eq!(sqlx::query_as::<_, (String, bool, bool)>(catalog).fetch_one(&mut runtime).await?, (identity, true, false));
@@ -378,46 +372,33 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
 
 #[tokio::test]
 async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_database() -> Result<(), Box<dyn Error>> {
-    let shop = Share::new("shop", SHOP)?;
-    let blog = Share::new("blog", BLOG)?;
     let claims = [SHOP, "shop_db_read", BLOG, "blog_db_read"];
     let case = begun("host-share-resume", [], claims.map(|name| (name.to_owned(), CredentialKind::Login)).into()).await?;
     let address = case.address()?;
-    let wanted = [shop.desired(), blog.desired()];
-    let held = claims.into_iter().collect();
+    let names = [SHOP, BLOG].map(|name| RoleNames { writer: name.to_owned(), reader: format!("{name}_read"), owner: format!("{name}_owner"), additional: Vec::new() });
+    let wanted = names.each_ref().map(|roles| DatabaseSpec { name: &roles.writer, roles, extensions: const { &BTreeSet::new() }, settings: const { &BTreeMap::new() }, schema: None, replicas: 1 });
+    let spec = ServerSpec { databases: &wanted, logins: &[], recorded: const { &BTreeMap::new() } };
     let bound = NonZero::<usize>::new(wanted.len()).unwrap_or(NonZero::<usize>::MIN);
-    let credentials = claims.into_iter().map(|role| Ok::<_, ShareFailure>((role.to_owned(), case.credential(role)?))).collect::<Result<_, _>>()?;
-    let observe = async || zirbana_shares::postgres::server::observe(address, &wanted, &held, &credentials, bound, 1024, None).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
+    let server = Server { endpoints: address, owner: "zirbana", reserved_schemas: &["jobs"], concurrency: bound };
+    let credentials = claims.into_iter().map(|role| Ok::<_, zirbana_deployment::shares::RecordError>((role.to_owned(), case.credential(role)?))).collect::<Result<_, _>>()?;
+    let observe = async || server.observe(&spec, &credentials, 1024, None).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
     let initial = observe().await?;
-    let first = zirbana_shares::postgres::plan(&wanted, &initial, None, bound, &Subject::Local).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    let first = spec.plan(&initial, None, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let missing = "blog_db_read";
-    let receipts = zirbana_shares::postgres::server::apply(
-        address,
-        &first.steps,
-        &|role| match role {
-            "blog_db_read" => Err(ShareFailure::Keyless { instance: case.instance.clone(), share: role.to_owned(), word: Generated::Password }),
-            _ => case.credential(role),
-        },
-        bound,
-    )
-    .await;
+    let receipts = server.apply(&first.changes, &|role| (role != missing).then(|| case.credential(role).ok()).flatten()).await;
     assert_matches!(
-        receipts.get(&Target::Role(missing)),
-        Some(zirbana_shares::postgres::Applied { completed, interruption: Some(zirbana_shares::postgres::Interruption::Failed { operation: Change::CreateRole { role }, error }) })
-            if completed.is_empty() && role == missing && matches!(
-                error.split_first(),
-                (ShareFailure::Keyless { instance, share, word: Generated::Password }, []) if instance == &case.instance && share == missing
-            )
+        receipts.get(&ChangeTarget::Role(missing)),
+        Some(ChangeOutcome { completed, failure: Some(ApplyError::Failed { change: DatabaseChange::CreateRole { role }, errors }) })
+            if completed.is_empty() && role == missing && matches!(errors.split_first(), (PostgresError::MissingPassword { role: subject }, []) if subject == missing)
     );
     assert_matches!(
-        receipts.get(&Target::Database(BLOG)),
-        Some(zirbana_shares::postgres::Applied { completed, interruption: Some(zirbana_shares::postgres::Interruption::Blocked { role }) })
-            if completed.is_empty() && role == missing
+        receipts.get(&ChangeTarget::Database(BLOG)),
+        Some(ChangeOutcome { completed, failure: Some(ApplyError::Blocked { role }) }) if completed.is_empty() && role == missing
     );
     assert_matches!(
-        receipts.get(&Target::Database(SHOP)),
-        Some(zirbana_shares::postgres::Applied { completed, interruption: None })
-            if completed.iter().any(|step| matches!(step, Change::CreateDatabase { name, owner } if name == SHOP && owner == SHOP))
+        receipts.get(&ChangeTarget::Database(SHOP)),
+        Some(ChangeOutcome { completed, failure: None })
+            if completed.iter().any(|change| matches!(change, DatabaseChange::CreateDatabase { database, owner } if database == SHOP && owner == SHOP))
     );
 
     let mut shop = login(address.server, SHOP, case.credential(SHOP)?, SHOP).await?;
@@ -426,15 +407,14 @@ async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_data
     let identity = "SELECT oid::text FROM pg_database WHERE datname = current_database()";
     let original = sqlx::query_scalar::<_, String>(identity).fetch_one(&mut shop).await?;
     let retry_basis = observe().await?;
-    assert!(retry_basis.shares.get(BLOG).is_some_and(|share| share.database.is_none()));
-    assert!(retry_basis.shares.get(SHOP).is_some_and(|share| share.database.is_some()));
-    let retry = zirbana_shares::postgres::plan(&wanted, &retry_basis, None, bound, &Subject::Local).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-    assert!(retry.steps.iter().all(|step| matches!(step.target(), Target::Role("blog_db_read") | Target::Database(BLOG))), "{retry:?}");
-    let applied = zirbana_shares::postgres::server::apply(address, &retry.steps, &|role| case.credential(role), bound).await;
-    assert_matches!(applied.get(&Target::Role(missing)), Some(outcome) if outcome.interruption.is_none()
-        && matches!(&outcome.completed[..], [Change::CreateRole { role }, ..] if role == missing));
-    assert_matches!(applied.get(&Target::Database(BLOG)), Some(outcome) if outcome.interruption.is_none()
-        && outcome.completed.iter().any(|change| matches!(change, Change::CreateDatabase { name, owner } if name == BLOG && owner == BLOG)));
+    assert_eq!(retry_basis.databases.keys().collect::<Vec<_>>(), [SHOP]);
+    let retry = spec.plan(&retry_basis, None, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    assert!(retry.changes.iter().all(|change| matches!(change.target(), ChangeTarget::Role("blog_db_read") | ChangeTarget::Database(BLOG))), "{retry:?}");
+    let applied = server.apply(&retry.changes, &|role| case.credential(role).ok()).await;
+    assert_matches!(applied.get(&ChangeTarget::Role(missing)), Some(outcome) if outcome.failure.is_none()
+        && matches!(&outcome.completed[..], [DatabaseChange::CreateRole { role }, ..] if role == missing));
+    assert_matches!(applied.get(&ChangeTarget::Database(BLOG)), Some(outcome) if outcome.failure.is_none()
+        && outcome.completed.iter().any(|change| matches!(change, DatabaseChange::CreateDatabase { database, owner } if database == BLOG && owner == BLOG)));
     let mut blog = login(address.server, missing, case.credential(missing)?, BLOG).await?;
     assert_eq!(current(&mut blog).await?, (missing.to_owned(), BLOG.to_owned(), "0".to_owned()));
     assert_eq!(sqlx::query_scalar::<_, String>(identity).fetch_one(&mut shop).await?, original);

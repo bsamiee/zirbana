@@ -23,7 +23,6 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana::provider::cloudflare;
 use zirbana_state::bucket::{ObjectKind, StateKey, Store};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::unit::{Holder, Revision, Scope};
@@ -66,11 +65,11 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
     let (original, replacement) = (b"predecessor's state".as_slice(), b"successor's state".as_slice());
     let backend = Name::try_new(format!("zirbana-trial-{}", Uuid::new_v4().simple()))?;
     let bucket = variable("R2_STATE_BUCKET")?;
-    let endpoint = variable(cloudflare::ENDPOINT)?;
+    let endpoint = variable("R2_ENDPOINT")?;
     let native = client(
         &endpoint,
-        cloudflare::REGION,
-        Credentials::new(variable(cloudflare::ACCESS_KEY_ID)?, variable(cloudflare::SECRET_ACCESS_KEY)?, std::env::var(cloudflare::SESSION_TOKEN).ok(), None, "trial"),
+        "auto",
+        Credentials::new(variable("R2_ACCESS_KEY_ID")?, variable("R2_SECRET_ACCESS_KEY")?, std::env::var("R2_SESSION_TOKEN").ok(), None, "trial"),
     );
     let store = Store::from_client(backend.clone(), bucket.clone(), &native);
     let unit = "environment/production".parse::<Scope>()?;
@@ -86,7 +85,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
     fs_err::tokio::write(project.path().join("backend.ts"), format!("export default {definition};\n")).await?;
     let unlocking = async || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
-        command.args(["unlock", "environment/production"]).current_dir(project.path()).env_remove(cloudflare::TOKEN).env_remove("ZIRBANA_LOG").stdin(Stdio::null()).kill_on_drop(true);
+        command.args(["state", "unlock", "environment/production"]).current_dir(project.path()).env_remove("CLOUDFLARE_API_TOKEN").env_remove("ZIRBANA_LOG").stdin(Stdio::null()).kill_on_drop(true);
         timeout(DEADLINE, command.output()).await?
     };
 

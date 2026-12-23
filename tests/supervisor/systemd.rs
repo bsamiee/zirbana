@@ -5,8 +5,9 @@ use std::string::FromUtf8Error;
 
 use itertools::Itertools;
 use rstest::rstest;
+use zirbana::daemon::Scope;
+use zirbana::host::Os;
 use zirbana::host::paths::EngineHome;
-use zirbana::host::{Os, Scope};
 use zirbana::names::Name;
 use zirbana_service_manager::SupervisorError;
 use zirbana_service_manager::housekeeping::timer;

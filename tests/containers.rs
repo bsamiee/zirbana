@@ -32,13 +32,13 @@ use oci_spec::image::{Digest, Platform, PlatformBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tiny_http::{Method, Response, Server};
-use zirbana::definition::DocumentError;
+use zirbana::app::process::{Restart, Start, Supervision};
+use zirbana::container::Container;
 use zirbana::errors::Refusal;
 use zirbana::host::Os;
 use zirbana::host::paths::EngineHome;
-use zirbana::local::Container;
 use zirbana::names::Name;
-use zirbana::process::{Keep, Restart, Start};
+use zirbana::project::DocumentError;
 use zirbana::registry::Registry;
 use zirbana_build::ImageError;
 use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth, acquire, select_acquisitions};
@@ -87,7 +87,7 @@ pub(crate) enum Failure {
     #[error(transparent)]
     Image(#[from] ImageError),
     #[error(transparent)]
-    Shares(#[from] zirbana_shares::errors::ShareFailure),
+    Routes(#[from] zirbana_reverse_proxy::RouteError),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -138,14 +138,14 @@ fn docker_peer() -> Result<(tempfile::TempDir, Docker, Server), Failure> {
     Ok((home, reached(&socket)?, peer))
 }
 
-pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Keep<Start, Restart, NonZero<u16>>>, Failure> {
+pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Supervision<Start, Restart, NonZero<u16>>>, Failure> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:{name}","image":"busybox:1.37.0"{fields}}}]}}}}"#))?;
     let resources = resolved(&document, system).map_err(Failure::Resolved)?;
-    let [container] = <[Container<Keep<Start, Restart, NonZero<u16>>>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
+    let [container] = <[Container<Supervision<Start, Restart, NonZero<u16>>>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
     Ok(container)
 }
 
-fn wanted_of(container: &Container<Keep<Start, Restart, NonZero<u16>>>, system: Os, observed: &[ContainerInspectResponse], records: &BTreeMap<String, Record>) -> Result<Wanted, Failure> {
+fn wanted_of(container: &Container<Supervision<Start, Restart, NonZero<u16>>>, system: Os, observed: &[ContainerInspectResponse], records: &BTreeMap<String, Record>) -> Result<Wanted, Failure> {
     let gateway = match system {
         Os::Linux => Gateway::Bridge(BRIDGE.into()),
         Os::Macos => Gateway::Native,
@@ -745,7 +745,7 @@ async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_id
     let (path, query) = pull.split_once('?').ok_or("Docker's image creation query")?;
     assert!(path.ends_with("/images/create"), "image acquisition {path}");
     assert_eq!(url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| (key == "fromImage").then_some(value)).as_deref(), Some(IMAGE));
-    let author: DockerCredentials = zirbana::wire::read(&URL_SAFE.decode(auth)?)?;
+    let author: DockerCredentials = zirbana::decoding::read(&URL_SAFE.decode(auth)?)?;
     assert_eq!([author.username.as_deref(), author.password.as_deref(), author.registrytoken.as_deref()], expected);
     Ok(())
 }

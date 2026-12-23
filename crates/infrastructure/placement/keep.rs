@@ -5,16 +5,17 @@ use std::collections::BTreeSet;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use validated::Validated;
+use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start, Supervision};
+use zirbana::container::{Container, Lifetime};
+use zirbana::daemon::Supervisor::{Docker, Launchd, Systemd};
+use zirbana::daemon::{Daemon, Limits, Scope, Supervisor};
 use zirbana::errors::{By, Field, Refusal, Subject, grouped};
-use zirbana::host::Supervisor::{Docker, Launchd, Systemd};
-use zirbana::host::{Os, Scope, Supervisor};
-use zirbana::identity::Thing;
-use zirbana::local::{Container, Daemon, Limits};
-use zirbana::process::{Attempts, Http, Keep, Lifetime, Probe, Ready, Restart, Signal, Start};
+use zirbana::host::Os;
+use zirbana::service::Thing;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn supervised(supervisor: Supervisor, keep: Keep<Start, Restart>, port: Option<NonZero<u16>>) -> Validated<Keep<Start, Restart, NonZero<u16>>, (Field, By)> {
+pub(crate) fn supervised(supervisor: Supervisor, keep: Supervision<Start, Restart>, port: Option<NonZero<u16>>) -> Validated<Supervision<Start, Restart, NonZero<u16>>, (Field, By)> {
     let restarted = matches!((keep.start, keep.restart), (Start::Login, _) | (Start::Boot, Restart::Never | Restart::OnFailure));
     let counted = matches!((keep.attempts, keep.restart), (Attempts::Count(_), Restart::Never | Restart::Always));
     let signalled = keep.stop.signal.is_some_and(|signal| signal != Signal::Term);
@@ -40,7 +41,7 @@ pub(crate) fn supervised(supervisor: Supervisor, keep: Keep<Start, Restart>, por
     };
     let restrictions = before.into_iter().flatten().map(|field| Err(refuse(field))).collect::<Validated<(), _>>();
     let after = after.map_or(Validated::Good(()), |field| Validated::fail(refuse(field)));
-    restrictions.map3(Validated::from(ready), after, |(), ready, ()| Keep { ready, ..keep })
+    restrictions.map3(Validated::from(ready), after, |(), ready, ()| Supervision { ready, ..keep })
 }
 
 pub(crate) fn kept<On>(
@@ -50,19 +51,19 @@ pub(crate) fn kept<On>(
     scope: Scope,
     within: &Subject,
     land: impl Fn(&Thing, &Subject) -> Result<On, Refusal>,
-) -> (Vec<Container<Keep<Start, Restart, NonZero<u16>>, On>>, Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, On>>, Vec<Refusal>) {
+) -> (Vec<Container<Supervision<Start, Restart, NonZero<u16>>, On>>, Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, On>>, Vec<Refusal>) {
     fn unhonored<At>(
         subject: &Subject,
         within: &Subject,
         faults: impl Iterator<Item = (Field, By)>,
-        keep: Validated<Keep<Start, Restart, NonZero<u16>>, (Field, By)>,
+        keep: Validated<Supervision<Start, Restart, NonZero<u16>>, (Field, By)>,
         landing: Result<At, Refusal>,
-    ) -> Validated<(Keep<Start, Restart, NonZero<u16>>, At), Refusal> {
+    ) -> Validated<(Supervision<Start, Restart, NonZero<u16>>, At), Refusal> {
         let refuse = |(field, by)| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() };
         let faulted = faults.map(|fault| Err(refuse(fault))).collect::<Validated<(), _>>();
         keep.map_err(|issues| issues.into_nonempty_iter().map(refuse).collect()).map3(faulted, Validated::from(landing), |keep, (), on| (keep, on))
     }
-    let filled = |stated: Keep, start: Start, restart: Restart| Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
+    let filled = |stated: Supervision, start: Start, restart: Restart| Supervision { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
     let containers = containers.iter().cloned().map(|stated| {
         let (start, restart) = match stated.lifetime {
             Lifetime::Ephemeral => (Start::Manual, Restart::Never),

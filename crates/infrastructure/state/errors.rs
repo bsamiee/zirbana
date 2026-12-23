@@ -10,10 +10,9 @@ use http::{Method, StatusCode};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::de::DeserializeOwned;
-use sysexits::ExitCode;
 use uuid::Uuid;
+use zirbana::decoding::read;
 use zirbana::names::Name;
-use zirbana::wire::read;
 
 use crate::environment::StateBasis;
 use crate::journal::OperationId;
@@ -48,14 +47,8 @@ pub enum StateFailure {
     Held { backend: Name, unit: Scope, holder: Box<Holder> },
     #[error("state claim {} is held{}", .at.display(), fmt::from_fn(|out| .holder.as_ref().map(|held| write!(out, " {held}")).transpose().map(|_| ())))]
     FileHeld { at: PathBuf, holder: Option<Box<Holder>> },
-    #[error("existing object `{object}` in `{bucket}` belongs to a different remote state layout")]
+    #[error("existing object `{object}` in `{bucket}` has no current state record beside it")]
     Occupied { bucket: String, object: String },
-    #[error("legacy history object `{object}` has an invalid timestamp")]
-    LegacyHistory { object: String, source: jiff::Error },
-    #[error("legacy environment has retained records without its current state at {at}")]
-    LegacyStateMissing { at: StateLocation },
-    #[error("publication of imported state at {at} is uncertain and its original claim remains held")]
-    ImportUnconfirmed { at: StateLocation, source: Box<Self> },
     #[error("remote state for `{unit}` of backend `{backend}` changed after this run read it")]
     Changed { backend: Name, unit: Scope },
     #[error("environment state changed from {expected} to {actual} after planning")]
@@ -105,7 +98,7 @@ pub enum StateFailure {
 impl StateFailure {
     pub(crate) fn write_uncertain(&self) -> bool {
         match self {
-            Self::Independent(_) | Self::Untagged { .. } | Self::ImportUnconfirmed { .. } => true,
+            Self::Independent(_) | Self::Untagged { .. } => true,
             Self::Unreleased { source, .. } => source.write_uncertain(),
             Self::Answered { status, .. } => status.is_server_error() && !matches!(*status, StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED),
             Self::Exchanged { source, .. } => !matches!(**source, SdkError::ConstructionFailure(_) | SdkError::ServiceError(_)),
@@ -122,47 +115,6 @@ where E: From<StateFailure> {
         (Err(source), Err(release)) => Err(combine(source, release)),
         (Ok(_), Err(release)) => Err(release.into()),
         (outcome, Ok(())) => outcome,
-    }
-}
-
-impl From<&StateFailure> for ExitCode {
-    fn from(value: &StateFailure) -> Self {
-        match value {
-            StateFailure::Independent(failures) => failures.first().into(),
-            StateFailure::Held { .. }
-            | StateFailure::Changed { .. }
-            | StateFailure::Stale { .. }
-            | StateFailure::FileHeld { .. }
-            | StateFailure::Recorded { .. }
-            | StateFailure::PendingRelease { .. }
-            | StateFailure::Answered { status: StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED, .. } => Self::TempFail,
-            StateFailure::Unreleased { source, .. } | StateFailure::ImportUnconfirmed { source, .. } => source.as_ref().into(),
-            StateFailure::Setting { .. } | StateFailure::EmptyKey | StateFailure::InvalidKey { .. } => Self::Config,
-            StateFailure::Answered { status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. } => Self::NoPerm,
-            StateFailure::Answered { status: StatusCode::NOT_FOUND, .. }
-            | StateFailure::Occupied { .. }
-            | StateFailure::LegacyHistory { .. }
-            | StateFailure::LegacyStateMissing { .. }
-            | StateFailure::HistoryIdentity { .. }
-            | StateFailure::History { .. }
-            | StateFailure::MissingRevision { .. }
-            | StateFailure::Ownership(_)
-            | StateFailure::Operation { .. }
-            | StateFailure::Misplaced { .. }
-            | StateFailure::Lost(_)
-            | StateFailure::Unread { .. }
-            | StateFailure::Unconditional { .. }
-            | StateFailure::Sealed { .. } => Self::DataErr,
-            StateFailure::Answered { .. } | StateFailure::Broken { .. } => Self::Unavailable,
-            StateFailure::Exchanged { source, .. } => match **source {
-                SdkError::ConstructionFailure(_) => Self::Software,
-                SdkError::ResponseError(_) => Self::Protocol,
-                _ => Self::Unavailable,
-            },
-            StateFailure::Untagged { .. } => Self::Protocol,
-            StateFailure::Seal(_) | StateFailure::Encode(_) | StateFailure::FileTask(_) => Self::Software,
-            StateFailure::Io(source) => source.kind().into(),
-        }
     }
 }
 

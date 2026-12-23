@@ -1,0 +1,39 @@
+[package]
+name = "zirbana-managed-databases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hosted database servers, connection pools and offers"
+keywords = ["cloud", "database", "postgresql", "rds", "valkey"]
+categories = ["api-bindings", "database"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+aws = ["dep:aws-sdk-rds", "dep:aws-types", "dep:bytesize", "dep:futures", "zirbana-accounts/aws-pricing"]
+azure = ["dep:bytesize", "dep:futures", "zirbana-accounts/azure"]
+digitalocean = ["dep:bytesize", "dep:jiff", "dep:reqwest", "dep:uuid", "zirbana-accounts/digitalocean"]
+google = ["dep:futures", "dep:google-cloud-sql-v1", "zirbana-accounts/google"]
+
+[dependencies]
+aws-sdk-rds = { workspace = true, optional = true }
+aws-types = { workspace = true, optional = true }
+bytesize = { workspace = true, features = ["std"], optional = true }
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["async-await", "std"], optional = true }
+google-cloud-sql-v1 = { workspace = true, optional = true }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+secrecy = { workspace = true, features = ["serde"] }
+serde.workspace = true
+uuid = { workspace = true, features = ["serde", "v5"], optional = true }
+zirbana-accounts.workspace = true
+
+[lints]
+workspace = true

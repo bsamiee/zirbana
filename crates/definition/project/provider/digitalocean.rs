@@ -2,16 +2,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
+use crate::reference::ZoneId;
+use crate::schema::Annotation;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const CREDENTIAL: &[&[&str]] = &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]];
-
-pub const SPACES_KEY: &str = "SPACES_KEY";
-pub const SPACES_SECRET: &str = "SPACES_SECRET";
-pub const SPACES_CREDENTIAL: &[&[&str]] = &[&[SPACES_KEY, SPACES_SECRET]];
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -44,5 +38,14 @@ pub struct Spaces {
     #[schemars(description = "The Spaces region slug.")]
     pub region: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<VariableName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "DigitaloceanZone")]
+pub struct Zone {
+    #[schemars(transform = Annotation::Identity)]
+    pub id: ZoneId,
     pub credential: Option<VariableName>,
 }

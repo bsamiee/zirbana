@@ -1,76 +1,51 @@
 use std::sync::Arc;
 
-use croner::CronError;
 use tokio::task::JoinError;
+
+use crate::workflow::Operation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum OperationKind {
-    Step,
-    Sleep,
-    Wait,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "kebab-case")]
-pub enum Code {
+pub enum ErrorCode {
     Closed,
-    Lapsed,
-    Unknown,
-    Unfit,
-    Diverged,
-    Misdirected,
+    LeaseExpired,
+    UnknownQueue,
+    InvalidArgument,
+    NonDeterministic,
+    WrongQueueKind,
     Unreachable,
     Rollback,
     Resources,
     Unavailable,
-    Intervention,
+    OperatorIntervention,
     System,
     Refused,
 }
 
-impl Code {
+impl ErrorCode {
     #[must_use]
-    pub const fn transient(self) -> bool {
+    pub const fn is_transient(self) -> bool {
         match self {
-            Self::Unreachable | Self::Rollback | Self::Resources | Self::Unavailable | Self::Intervention | Self::System => true,
-            Self::Closed | Self::Lapsed | Self::Unknown | Self::Unfit | Self::Diverged | Self::Misdirected | Self::Refused => false,
+            Self::Unreachable | Self::Rollback | Self::Resources | Self::Unavailable | Self::OperatorIntervention | Self::System => true,
+            Self::Closed | Self::LeaseExpired | Self::UnknownQueue | Self::InvalidArgument | Self::NonDeterministic | Self::WrongQueueKind | Self::Refused => false,
         }
     }
 }
 
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("{kind} {name}")]
-pub struct Operation {
-    pub kind: OperationKind,
-    pub name: String,
-}
-
-// --- [ERRORS] --------------------------------------------------------------------------
-
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum Fault {
-    #[error("cron expression `{expression}` is refused")]
-    Cron { expression: String, source: CronError },
-    #[error("time zone `{name}` is refused")]
-    TimeZone { name: String, source: jiff::Error },
+pub enum JobsError {
     #[error("delivery {delivery} of {id} holds no lease of this worker")]
-    Unheld { id: String, delivery: String },
+    LeaseLost { id: String, delivery: String },
     #[error("job {id} met {met}, where its run recorded {recorded}")]
-    Diverged { id: String, recorded: Operation, met: Operation },
+    NonDeterministic { id: String, recorded: Operation, met: Operation },
     #[error("the worker task ended before answering")]
-    Ended { source: Option<Arc<JoinError>> },
-    #[error("the journal returned an unexpected reply")]
+    WorkerStopped { source: Option<Arc<JoinError>> },
+    #[error("the store returned an unexpected reply")]
     UnexpectedReply,
     #[error("this delivery cannot {operation}")]
-    StreamOperation { operation: &'static str },
-    #[cfg(feature = "postgres")]
-    #[error("invalid job identity {id}")]
-    JobIdentity { id: String, source: uuid::Error },
+    UnsupportedOperation { operation: &'static str },
     #[error("stream position {position} exceeds the supported range")]
     Position { position: u64 },
     #[error("the payload could not be encoded")]
@@ -78,36 +53,36 @@ pub enum Fault {
     #[error("the payload could not be decoded")]
     Decode { source: Arc<serde_path_to_error::Error<serde_json::Error>> },
     #[cfg(feature = "postgres")]
+    #[error("invalid job identity {id}")]
+    JobIdentity { id: String, source: uuid::Error },
+    #[cfg(feature = "postgres")]
     #[error("PostgreSQL did not confirm the commit")]
     CommitUnknown { source: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
     #[error("PostgreSQL did not confirm the send of {id}")]
     SendUnconfirmed { id: String, source: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
-    #[error("the work schema cannot reconcile {object} in place")]
-    Structure { object: String },
-    #[cfg(feature = "postgres")]
     #[error("the store answered {code}")]
-    Store { code: Code, source: Arc<sqlx::Error> },
+    Store { code: ErrorCode, source: Arc<sqlx::Error> },
 }
 
-impl Fault {
+impl JobsError {
     #[must_use]
-    pub const fn code(&self) -> Option<Code> {
+    pub const fn code(&self) -> Option<ErrorCode> {
         match self {
-            Self::Diverged { .. } => Some(Code::Diverged),
-            Self::Unheld { .. } => Some(Code::Lapsed),
+            Self::NonDeterministic { .. } => Some(ErrorCode::NonDeterministic),
+            Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
+            Self::UnsupportedOperation { .. } | Self::Position { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::Store { code, .. } => Some(*code),
-            Self::StreamOperation { .. } | Self::Position { .. } => Some(Code::Unfit),
             #[cfg(feature = "postgres")]
-            Self::Structure { .. } | Self::CommitUnknown { .. } | Self::SendUnconfirmed { .. } | Self::JobIdentity { .. } => None,
-            Self::Cron { .. } | Self::TimeZone { .. } | Self::Ended { .. } | Self::UnexpectedReply | Self::Payload { .. } | Self::Decode { .. } => None,
+            Self::CommitUnknown { .. } | Self::SendUnconfirmed { .. } | Self::JobIdentity { .. } => None,
+            Self::WorkerStopped { .. } | Self::UnexpectedReply | Self::Payload { .. } | Self::Decode { .. } => None,
         }
     }
 
     #[must_use]
-    pub const fn transient(&self) -> bool { matches!(self.code(), Some(code) if code.transient()) }
+    pub const fn is_transient(&self) -> bool { matches!(self.code(), Some(code) if code.is_transient()) }
 
     #[cfg(feature = "postgres")]
     #[must_use]
@@ -119,26 +94,26 @@ impl Fault {
     }
 }
 
-impl From<serde_json::Error> for Fault {
+impl From<serde_json::Error> for JobsError {
     fn from(source: serde_json::Error) -> Self { Self::Payload { source: Arc::new(source) } }
 }
 
-impl From<serde_path_to_error::Error<serde_json::Error>> for Fault {
+impl From<serde_path_to_error::Error<serde_json::Error>> for JobsError {
     fn from(source: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Decode { source: Arc::new(source) } }
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum StepFailure<E> {
+pub enum StepError<E> {
     #[error(transparent)]
-    Worker(#[from] Fault),
+    Worker(#[from] JobsError),
     #[error(transparent)]
-    Effect(E),
+    Handler(E),
 }
 
-impl From<StepFailure<Self>> for Fault {
-    fn from(error: StepFailure<Self>) -> Self {
+impl From<StepError<Self>> for JobsError {
+    fn from(error: StepError<Self>) -> Self {
         match error {
-            StepFailure::Worker(error) | StepFailure::Effect(error) => error,
+            StepError::Worker(error) | StepError::Handler(error) => error,
         }
     }
 }

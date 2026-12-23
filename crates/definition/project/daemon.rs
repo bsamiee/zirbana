@@ -1,0 +1,225 @@
+use core::num::NonZero;
+use core::str::FromStr;
+use core::{fmt, iter};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use nutype::nutype;
+use schemars::JsonSchema;
+use serde::de::{Error, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_with::de::DeserializeAsWrap;
+use serde_with::{DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
+
+use crate::app::process::Supervision;
+use crate::container::Logs;
+use crate::decoding::Text;
+use crate::errors::{Refusal, Rule};
+use crate::names::{UserName, VariableName, text_schema};
+use crate::quantities::Size;
+use crate::reference::{Id, Kind};
+use crate::schema::Annotation;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const FILE_NAME_LENGTH: usize = 255;
+
+pub(crate) const PATH_LENGTH: usize = 1023;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(description = "A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.")]
+#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
+#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default")]
+#[schemars(transform = Annotation::Builder { name: "daemon", module: "zirbana", positional: vec!["id"] })]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
+pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
+    #[schemars(description = "Identity of this daemon: `daemon:` and the name its writer chose.")]
+    #[schemars(transform = Annotation::Identity)]
+    pub id: Id<{ Kind::Daemon }>,
+    #[schemars(description = "Program and its arguments.")]
+    #[schemars(with = "Vec<String>", length(min = 1))]
+    pub command: CommandLine,
+    #[schemars(description = "Where its program comes from: present on its host unless stated.")]
+    #[serde(default)]
+    pub binary: Binary = Binary::Present,
+    #[schemars(description = "Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a \
+        machine.")]
+    #[serde(default)]
+    pub scope: S,
+    #[schemars(description = "Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces.")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
+    #[serde(default)]
+    pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
+    #[schemars(description = "Folder it runs in: its scope's engine folder unless stated.")]
+    pub cwd: Option<WorkingDirectory> = None,
+    #[schemars(description = "User it runs as, under system scope: root unless stated.")]
+    pub user: Option<UserName> = None,
+    #[schemars(description = "Resources it may hold.")]
+    #[serde(default)]
+    pub limits: Limits = Limits { .. },
+    #[schemars(description = "Daemons it starts after.")]
+    #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
+    #[serde(default)]
+    pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
+    #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
+    #[schemars(with = "Logs")]
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
+    pub logs: Option<Logs> = None,
+    #[schemars(description = "How it is kept running.")]
+    #[serde(default)]
+    pub keep: K,
+    #[schemars(description = "Machine it runs on, which the resolver decides.")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub on: O,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[schemars(description = "Whose supervisor runs a daemon.")]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Scope {
+    #[schemars(description = "Its user's, as that user.")]
+    User,
+    #[schemars(description = "The system's.")]
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Supervisor {
+    Docker,
+    #[display("launchd")]
+    Launchd,
+    #[display("systemd")]
+    Systemd,
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(description = "Where a daemon's program comes from.")]
+#[serde(rename_all = "lowercase")]
+pub enum Binary {
+    #[schemars(description = "Present on its host.")]
+    #[default]
+    Present,
+    #[schemars(description = "A file the engine uploads, by its path.")]
+    #[schemars(transform = Annotation::Builder { name: "file", module: "zirbana", positional: vec!["file"] })]
+    File(#[serde_as(deserialize_as = "Text")] String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(description = "Resources a daemon may hold.")]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[schemars(description = "Memory it may hold.")]
+    pub memory: Option<Size> = None,
+    #[schemars(description = "Processors it may use.")]
+    pub cpus: Option<NonZero<u16>> = None,
+    #[schemars(description = "Files it may hold open.")]
+    pub files: Option<NonZero<u32>> = None,
+}
+
+// --- [COMMANDS]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLine {
+    pub program: Program,
+    pub arguments: Vec<String>,
+}
+
+struct Line;
+
+impl<'de> Visitor<'de> for Line {
+    type Value = CommandLine;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a program and its arguments, as a list of one item at least") }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<CommandLine, A::Error>
+    where A: SeqAccess<'de> {
+        let program = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+        let arguments = iter::from_fn(|| seq.next_element::<DeserializeAsWrap<String, Text>>().transpose()).map(|argument| argument.map(DeserializeAsWrap::into_inner));
+        Ok(CommandLine { program, arguments: arguments.collect::<Result<_, _>>()? })
+    }
+}
+
+impl<'de> Deserialize<'de> for CommandLine {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        deserializer.deserialize_seq(Line)
+    }
+}
+
+impl Serialize for CommandLine {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(iter::once(self.program.as_ref()).chain(self.arguments.iter().map(String::as_str))) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
+pub struct Program(Cow<'static, str>);
+
+impl Program {
+    #[must_use]
+    pub const fn absolute(path: &'static str) -> Self {
+        assert!(is_rooted(path.as_bytes(), true) && has_final_name(path.as_bytes()), "a path from `/` that `Rule::Program` holds");
+        Self(Cow::Borrowed(path))
+    }
+
+    #[must_use]
+    pub fn bare(&self) -> Option<&str> { (!self.0.starts_with('/')).then_some(self.as_ref()) }
+}
+
+impl FromStr for Program {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let kept = match s.as_bytes() {
+            text @ [b'/', ..] => is_rooted(text, true) && has_final_name(text),
+            [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..] => false,
+            text => text.len() <= FILE_NAME_LENGTH && text.iter().all(|&byte| byte != b'/' && is_plain(byte)),
+        };
+        kept.then(|| Self(Cow::Owned(s.to_owned()))).ok_or_else(|| Refusal::Value { rule: Rule::Program, found: s.to_owned() })
+    }
+}
+
+impl AsRef<str> for Program {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+#[nutype(validate(with = validate_directory, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr, serde::Serialize))]
+pub struct WorkingDirectory(String);
+
+text_schema! {
+    WorkingDirectory as "WorkingDirectory" { inline: false, "description": "A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end." },
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn validate_directory(path: &str) -> Result<(), Refusal> {
+    let kept = is_rooted(path.as_bytes(), false) && !path.contains('\0') && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
+    kept.ok_or_else(|| Refusal::Value { rule: Rule::WorkingDirectory, found: path.to_owned() })
+}
+
+const fn is_rooted(text: &[u8], program: bool) -> bool {
+    const fn length(bytes: &[u8], start: usize, program: bool) -> Option<usize> {
+        match bytes {
+            [] => Some(start),
+            [b'/'] => Some(0),
+            [byte] if start < FILE_NAME_LENGTH && (!program || is_plain(*byte)) => Some(start + 1),
+            [_] => None,
+            _ => {
+                let (left, right) = bytes.split_at(bytes.len() / 2);
+                match length(left, start, program) {
+                    Some(at) => length(right, at, program),
+                    None => None,
+                }
+            }
+        }
+    }
+    matches!(text, [b'/', ..]) && text.len() <= PATH_LENGTH && length(text, 0, program).is_some()
+}
+
+const fn has_final_name(text: &[u8]) -> bool { !matches!(text, [.., b'/'] | [.., b'/', b'.'] | [.., b'/', b'.', b'.']) }
+
+const fn is_plain(byte: u8) -> bool { !byte.is_ascii_control() && !matches!(byte, b'"' | b'\'' | b'\\' | b'*' | b'?' | b'[') }

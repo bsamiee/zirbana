@@ -12,22 +12,21 @@ use jiff::Timestamp;
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 use tokio::time::timeout_at;
-use zirbana::catalog::Member;
-use zirbana::catalog::postgres::{POOLER, POOLER_PORT};
 use zirbana::errors::Refusal;
-use zirbana::identity::ProcessReference;
 use zirbana::names::Name;
-use zirbana_docker::command::ExecLimits;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Label, Project, labelled, unit};
+use zirbana::reference::ProcessReference;
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::statistics::{Observation, observe};
+use zirbana_docker::{Docker, Project};
+use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::postgres::{POOLER, POOLER_PORT};
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::pgbouncer::statistics::PoolerSample;
 use zirbana_state::record::{Instance, Record};
-use zirbana_telemetry::docker::{Observation, observe};
-use zirbana_telemetry::postgres::Postgres;
-use zirbana_telemetry::postgres::pooler::Pools;
-use zirbana_telemetry::redis::Redis;
 
 use super::{CollectionError, Sampling};
 use crate::DeploymentError;
+use crate::ownership::{WorkloadLabel, labelled, unit};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -45,11 +44,11 @@ pub(super) struct ContainerObservation {
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "application")]
     pub(super) application: Option<ProcessReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) postgres: Option<Box<Postgres>>,
+    pub(super) postgres: Option<Box<zirbana_postgres::statistics::ServerSample>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) redis: Option<Box<Redis>>,
+    pub(super) redis: Option<Box<zirbana_valkey::statistics::ServerSample>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) pooler: Option<Box<Pools>>,
+    pub(super) pooler: Option<Box<PoolerSample>>,
     #[serde(flatten)]
     pub(super) status: Observation,
 }
@@ -145,7 +144,7 @@ impl Snapshot {
             .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&POOLER_PORT))
             .filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, (name, instance))))
             .collect::<BTreeMap<_, _>>();
-        let (containers, failures) = stream::iter(held.into_iter().filter(|container| project.current_container(container)))
+        let (containers, failures) = stream::iter(held.into_iter().filter(|container| project.runs_currently(container)))
             .map(|container| read(docker, container, &pools, sampling))
             .buffered(sampling.parallel.get())
             .fold((BTreeMap::new(), placement_error.into_iter().collect::<Vec<_>>()), async |(mut containers, mut failures), outcome| {
@@ -185,11 +184,11 @@ async fn read(
         None => sampling.containers.acquire().await,
     };
     let deadline = sampling.deadline();
-    let (application, invalid_application) = match labelled(container.labels.as_ref(), Label::Application).map(ProcessReference::from_hostname).transpose() {
+    let (application, invalid_application) = match labelled(container.labels.as_ref(), WorkloadLabel::Application).map(ProcessReference::from_hostname).transpose() {
         Ok(application) => (application, None),
         Err(error) => (None, Some(SampleFailure::Application { container: id.clone(), error: Box::new(error) })),
     };
-    let service = [Member::Postgres, Member::Redis, Member::Valkey].into_iter().find(|&member| running && labelled(container.labels.as_ref(), Label::Member) == Some(member.into()));
+    let service = [Member::Postgres, Member::Redis, Member::Valkey].into_iter().find(|&member| running && labelled(container.labels.as_ref(), WorkloadLabel::Member) == Some(member.into()));
     let server = OptionFuture::from(service.map(async |member| {
         let outcome = timeout_at(deadline, async {
             match member {
@@ -205,7 +204,7 @@ async fn read(
     let pooler = OptionFuture::from(
         proxy.map(async |(pool, instance)| timeout_at(deadline, observe_pooler(docker, pool, instance)).await.map_err(|source| CollectionError::Deadline { operation: "sample PgBouncer", source })?),
     );
-    let (status, server, pooler) = future::join3(observe(docker, &id, deadline), server, pooler).await;
+    let (status, server, pooler) = future::join3(observe(docker.api(), &id, deadline), server, pooler).await;
     let (postgres, redis, service_error) = match server {
         Some(Ok(Either::Left(postgres))) => (Some(Box::new(postgres)), None, None),
         Some(Ok(Either::Right(redis))) => (None, Some(Box::new(redis)), None),
@@ -220,24 +219,24 @@ async fn read(
     Ok((id, ContainerObservation { name, application, postgres, redis, pooler, status }, [service_error, pooler_error, invalid_application]))
 }
 
-async fn postgres(docker: &Docker, id: &str) -> Result<Postgres, CollectionError> {
+async fn postgres(docker: &Docker, id: &str) -> Result<zirbana_postgres::statistics::ServerSample, CollectionError> {
     let command = ["psql", "-XqAt", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"];
     let options = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
-    let output = docker.capture(id, options, Some(Postgres::psql().as_bytes()), ExecLimits { .. }).await?;
-    Ok(Postgres::from_json(&output.success(id, command.join(" "))?)?)
+    let output = docker.capture(id, options, Some(zirbana_postgres::statistics::ServerSample::QUERY.as_bytes()), Limits { .. }).await?;
+    Ok(zirbana_postgres::statistics::ServerSample::from_json(&output.success(id, command.join(" "))?)?)
 }
 
-async fn observe_pooler(docker: &Docker, name: &Name, instance: &Instance) -> Result<Pools, CollectionError> {
+async fn observe_pooler(docker: &Docker, name: &Name, instance: &Instance) -> Result<PoolerSample, CollectionError> {
     let address = crate::shares::postgres_address(name, instance)?;
     crate::shares::with_pooler(docker, address.pooler, address.password, async |port, password| {
-        Ok(zirbana_shares::postgres::pooler::session(port, password, async |connection| Pools::observe(connection).await).await?)
+        Ok(pgbouncer::with_session(port, password, async |connection| PoolerSample::observe(connection).await).await?)
     })
     .await
 }
 
-async fn redis(docker: &Docker, id: &str, member: Member) -> Result<Redis, CollectionError> {
+async fn redis(docker: &Docker, id: &str, member: Member) -> Result<zirbana_valkey::statistics::ServerSample, CollectionError> {
     let command = [format!("{member}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
     let options = ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() };
     let output = docker.output(id, options).await?;
-    Ok(Redis::from_info(core::str::from_utf8(&output)?, Timestamp::now()))
+    Ok(zirbana_valkey::statistics::ServerSample::from_info(core::str::from_utf8(&output)?, Timestamp::now()))
 }

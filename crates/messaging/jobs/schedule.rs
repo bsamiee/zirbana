@@ -8,10 +8,10 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::errors::Fault;
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(with = "Expression<String>"))]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "Expression<String>"))]
 pub struct Cron {
     expression: Box<croner::Cron>,
     zone: TimeZone,
@@ -19,7 +19,7 @@ pub struct Cron {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum DstRule {
     #[default]
@@ -39,26 +39,81 @@ impl DstRule {
 }
 
 #[derive(Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(inline))]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(inline))]
 #[serde(deny_unknown_fields)]
 struct Zoned<Text> {
     expression: Text,
     #[serde(with = "jiff::fmt::serde::tz::required")]
-    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    #[cfg_attr(feature = "bindings", schemars(with = "String"))]
     zone: TimeZone,
     #[serde(default, skip_serializing_if = "is_default")]
     dst: DstRule,
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum Expression<Text> {
     Utc(Text),
     Zoned(Zoned<Text>),
 }
 
-fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ScheduleError {
+    #[error("cron expression `{expression}` is refused")]
+    Expression { expression: String, source: CronError },
+    #[error("time zone `{name}` is refused")]
+    TimeZone { name: String, source: jiff::Error },
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [OCCURRENCES]
+
+impl Cron {
+    pub fn in_zone(expression: &str, zone: TimeZone) -> Result<Self, ScheduleError> { Self::with_dst(expression, zone, DstRule::default()) }
+
+    pub fn with_dst(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
+        let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
+        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst.native()).build().parse(expression).map_err(refused)?;
+        parsed.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(zone.clone()), true).map_err(refused)?;
+        Ok(Self { expression: Box::new(parsed), zone, dst })
+    }
+
+    #[must_use]
+    pub fn expression(&self) -> &str { self.expression.as_str() }
+
+    #[must_use]
+    pub const fn zone(&self) -> &TimeZone { &self.zone }
+
+    #[must_use]
+    pub const fn dst_rule(&self) -> DstRule { self.dst }
+
+    #[must_use]
+    pub fn describe(&self) -> String { self.expression.describe() }
+
+    pub fn matches(&self, at: Timestamp) -> Result<bool, CronError> {
+        match self.expression.find_previous_occurrence(&at.to_zoned_datetime(self.zone.clone()), true) {
+            Ok(slot) => Ok((SignedDuration::ZERO..SignedDuration::from_secs(1)).contains(&at.duration_since(slot.timestamp()))),
+            Err(CronError::TimeSearchLimitExceeded) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn upcoming(&self, after: Timestamp) -> impl Iterator<Item = Timestamp> + '_ { self.expression.iter_after(after.to_zoned_datetime(self.zone.clone())).map(|slot| slot.timestamp()) }
+
+    #[must_use]
+    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.slot(at, |schedule, time| schedule.find_previous_occurrence(time, true)) }
+
+    #[must_use]
+    pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.slot(at, |schedule, time| schedule.find_next_occurrence(time, false)) }
+
+    fn slot(&self, at: Timestamp, search: impl FnOnce(&croner::Cron, &ZonedDateTime) -> Result<ZonedDateTime, CronError>) -> Option<Timestamp> {
+        search(&self.expression, &at.to_zoned_datetime(self.zone.clone())).ok().map(|slot| slot.timestamp())
+    }
+}
+
+// --- [TEXT]
 
 impl Serialize for Cron {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -106,12 +161,12 @@ impl fmt::Display for Cron {
 }
 
 impl FromStr for Cron {
-    type Err = Fault;
+    type Err = ScheduleError;
 
     fn from_str(expression: &str) -> Result<Self, Self::Err> {
         match expression.strip_suffix(']').and_then(|base| base.rsplit_once(" [")) {
             Some((expression, name)) => {
-                let zone = DateTimeParser::new().parse_time_zone(name).map_err(|source| Fault::TimeZone { name: name.to_owned(), source })?;
+                let zone = DateTimeParser::new().parse_time_zone(name).map_err(|source| ScheduleError::TimeZone { name: name.to_owned(), source })?;
                 Self::in_zone(expression, zone)
             }
             None => Self::in_zone(expression, TimeZone::UTC),
@@ -119,45 +174,4 @@ impl FromStr for Cron {
     }
 }
 
-impl Cron {
-    pub fn in_zone(expression: &str, zone: TimeZone) -> Result<Self, Fault> { Self::with_dst(expression, zone, DstRule::default()) }
-
-    pub fn with_dst(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, Fault> {
-        let refused = |source| Fault::Cron { expression: expression.to_owned(), source };
-        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst.native()).build().parse(expression).map_err(refused)?;
-        parsed.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(zone.clone()), true).map_err(refused)?;
-        Ok(Self { expression: Box::new(parsed), zone, dst })
-    }
-
-    #[must_use]
-    pub fn expression(&self) -> &str { self.expression.as_str() }
-
-    #[must_use]
-    pub const fn zone(&self) -> &TimeZone { &self.zone }
-
-    #[must_use]
-    pub const fn dst_rule(&self) -> DstRule { self.dst }
-
-    #[must_use]
-    pub fn describe(&self) -> String { self.expression.describe() }
-
-    pub fn matches(&self, at: Timestamp) -> Result<bool, CronError> {
-        match self.expression.find_previous_occurrence(&at.to_zoned_datetime(self.zone.clone()), true) {
-            Ok(slot) => Ok((SignedDuration::ZERO..SignedDuration::from_secs(1)).contains(&at.duration_since(slot.timestamp()))),
-            Err(CronError::TimeSearchLimitExceeded) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn upcoming(&self, after: Timestamp) -> impl Iterator<Item = Timestamp> + '_ { self.expression.iter_after(after.to_zoned_datetime(self.zone.clone())).map(|slot| slot.timestamp()) }
-
-    #[must_use]
-    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.slot(at, |schedule, time| schedule.find_previous_occurrence(time, true)) }
-
-    #[must_use]
-    pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.slot(at, |schedule, time| schedule.find_next_occurrence(time, false)) }
-
-    fn slot(&self, at: Timestamp, search: impl FnOnce(&croner::Cron, &ZonedDateTime) -> Result<ZonedDateTime, CronError>) -> Option<Timestamp> {
-        search(&self.expression, &at.to_zoned_datetime(self.zone.clone())).ok().map(|slot| slot.timestamp())
-    }
-}
+fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }

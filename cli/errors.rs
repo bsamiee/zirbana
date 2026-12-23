@@ -1,232 +1,137 @@
-use core::fmt;
-use core::num::NonZero;
-use std::error::Report;
 use std::io;
-use std::process::{ExitStatus, ExitStatusError};
 
-use itertools::Itertools;
-use nonempty_collections::NEVec;
+use http::StatusCode;
+use redis::{ErrorKind, ServerErrorKind};
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
-use zirbana::names::Name;
-use zirbana::source::{Located, Site};
-use zirbana_deployment::delivery::{GitHubError, PreviewError};
-use zirbana_deployment::{Cancel, DeploymentError, Recovery};
+use zirbana_accounts::ProviderError;
+use zirbana_backup::RepositoryError;
+use zirbana_build::{BuildError, SourceError};
+use zirbana_configuration::errors::{ProjectError, ToolFailure};
+use zirbana_deployment::accounts::AccountError;
+use zirbana_deployment::continuity::BackupError;
+use zirbana_deployment::observation::Failure;
+use zirbana_deployment::shares::RecordError;
+use zirbana_deployment::{DefinitionError, DeliveryError, DeploymentError, DriverError, GitHubError, Operation, PackageError, PreviewError, Recovery};
+use zirbana_dns::DnsError;
+use zirbana_docker::DockerError;
+use zirbana_jobs::JobsError;
+use zirbana_leases::LeaseError;
+use zirbana_lima::LimaError;
+use zirbana_machine::MachineError;
+use zirbana_machine::docker::PreparationError;
+use zirbana_mcp::TransportError;
+use zirbana_object_storage::StorageError;
+use zirbana_postgres::backup::{InventoryDifference, RestoreError};
+use zirbana_postgres::configuration::SettingsError;
+use zirbana_postgres::schema::comparison::DriftError;
+use zirbana_postgres::{PostgresError, schema};
+use zirbana_registry::RegistryError;
+use zirbana_reverse_proxy::RouteError;
+use zirbana_secret_stores::SecretStoreError;
+use zirbana_service_manager::ServiceError;
+use zirbana_ssh::SshError;
 use zirbana_state::errors::StateFailure;
+use zirbana_telemetry::export;
+use zirbana_telemetry::storage::StoreError;
+use zirbana_terminal::{TerminalError, program};
+use zirbana_valkey::ValkeyError;
 
-use crate::definition::{Language, Output};
-
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-pub(crate) enum Found {
-    #[display("this directory holds no definition, `{}` or `{}`", Language::TypeScript.file(), Language::Python.file())]
-    Neither,
-    #[display("this directory holds both `{}` and `{}`, where a definition is one file", Language::TypeScript.file(), Language::Python.file())]
-    Both,
-}
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
-pub(crate) enum Operation {
+pub(crate) enum Action {
     #[display("start a runtime")]
     Runtime,
     #[display("resolve the project directory")]
     Directory,
     #[display("locate the engine executable")]
     Engine,
-    #[display("create the temporary workspace")]
-    Scratch,
-    #[display("prepare declaration dependencies")]
-    DeclarationDependencies,
-    #[display("read the delivery event")]
-    Event,
-    #[display("open session input and output")]
-    SessionStreams,
-    #[display("listen for signals")]
-    Signal,
-    #[display("bind the observation listener")]
-    ObserveBind,
-    #[display("report the observation listener")]
-    ObserveStatus,
-    #[display("serve the observation receiver")]
-    ObserveServe,
-    #[display("read the definition")]
-    Read,
-    #[display("print the document")]
-    PrintDocument,
     #[display("restart under the Docker group")]
     Regroup,
-    #[display("start captured command execution")]
-    Capture,
-    #[display("print the report")]
-    Report,
-    #[display("start {}", _0.program())]
-    Start(Language),
-}
-
-impl Operation {
-    pub(crate) const fn failure(self, source: io::Error) -> CliError { CliError::Io { operation: self, source } }
+    #[display("listen for telemetry")]
+    Listen,
+    #[display("serve the telemetry receiver")]
+    Serve,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliError {
-    #[error("could not {operation}")]
-    Io { operation: Operation, source: io::Error },
+    #[error("could not {action}")]
+    Io { action: Action, source: io::Error },
+    #[error("a home directory is required through `HOME` or `--home`")]
+    MissingHome,
     #[error("`ZIRBANA_LOG` holds no filter of events")]
     Log(#[from] ParseError),
     #[error(transparent)]
-    Definition(#[from] DefinitionError),
+    Transport(#[from] TransportError),
     #[error(transparent)]
     Deployment(#[from] DeploymentError),
-    #[error(transparent)]
-    Session(#[from] zirbana_deployment::session::Failure),
-    #[error(transparent)]
-    SessionEndpoint(#[from] zirbana_leases::SessionError),
-    #[error(transparent)]
-    Mcp(#[from] McpError),
-    #[error(transparent)]
-    Delivery(Box<DeliveryFailure>),
-    #[error(transparent)]
-    Observation(#[from] zirbana_deployment::observation::Failure),
-    #[error("no retained archive for {0}")]
-    ArchiveMissing(zirbana_deployment::continuity::Database),
-    #[error("some {0} remain unresolved")]
-    Partial(&'static str),
-    #[error("select an environment or use a saved retirement plan")]
-    RetirementSelection,
-    #[error("select an environment or use a saved rollback plan")]
-    RollbackSelection,
-    #[error("a home directory is required through `HOME` or `--home`")]
-    MissingHome,
-    #[error("{}", _0.iter().format_with("\n", |error, line| line(&Report::new(error))))]
-    Multiple(Box<NEVec<Self>>),
-    #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
-    Cleanup { source: Box<Self>, cleanup: Box<Self> },
-    #[error(transparent)]
-    Supervisor(#[from] zirbana_service_manager::SupervisorError),
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum DeliveryFailure {
-    #[error(transparent)]
-    GitHub(#[from] GitHubError),
-    #[error(transparent)]
-    Preview(#[from] PreviewError),
-    #[error("could not identify a GitHub repository; supply --repository owner/name")]
-    DeliveryRepository,
-    #[error("select an environment or declare GitHub delivery")]
-    DeliveryEnvironment,
-    #[error("declare a GitHub Actions runner or pass its label to --runner")]
-    WorkflowRunner,
-    #[error("GitHub event {0} does not select a delivery operation")]
-    DeliveryEvent(String),
-    #[error(transparent)]
-    EventPayload(serde_path_to_error::Error<serde_json::Error>),
-    #[error("the selected GitHub revision changed while delivery prepared it")]
-    RevisionAdvanced,
-    #[error("the applied release has no GitHub source receipt")]
-    UnrecordedRelease,
-    #[error("the checkout read backend {actual}, expected {expected}")]
-    CheckoutBackend { expected: Name, actual: Name },
-    #[error("{program} could not prepare the declaration dependencies: {status}")]
-    DeclarationDependencies { program: &'static str, status: ExitStatus },
-    #[error("the declaration environment could not be added to PATH")]
-    DeclarationPath(#[from] std::env::JoinPathsError),
-    #[error("declaration dependency inputs select multiple package managers: {}", .0.iter().format(", "))]
-    PackageManagers(Vec<&'static str>),
-    #[error("a preview template and lifetime must be provided together")]
-    PreviewSettings,
+impl From<TerminalError> for CliError {
+    fn from(value: TerminalError) -> Self { Self::Deployment(value.into()) }
 }
 
-impl From<DeliveryFailure> for CliError {
-    fn from(error: DeliveryFailure) -> Self {
-        match error {
-            DeliveryFailure::Preview(PreviewError::Deployment(source)) => Self::Deployment(source),
-            failure => Self::Delivery(Box::new(failure)),
+impl program::Failure for CliError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Io { source, .. } => source.kind().into(),
+            Self::MissingHome | Self::Log(_) => ExitCode::Usage,
+            Self::Transport(_) => ExitCode::Unavailable,
+            Self::Deployment(error) => deployment(error),
         }
+    }
+
+    fn next_command(&self) -> Option<String> {
+        let Self::Deployment(error) = self else { return None };
+        let arguments = match error.recovery()? {
+            Recovery::Unlock(unit) => format!("state unlock {unit}"),
+            Recovery::Reapply(environment) => format!("apply {environment}"),
+            Recovery::Replan => "plan <environment>".to_owned(),
+            Recovery::ResumeRetirement => "destroy <environment>".to_owned(),
+            Recovery::VerifyBackup => "backup list <environment>".to_owned(),
+            Recovery::InspectState => "state inspect <environment>".to_owned(),
+            Recovery::RepairState => "state repair <environment>".to_owned(),
+        };
+        Some(format!("{} {arguments}", env!("CARGO_BIN_NAME")))
     }
 }
 
-impl From<GitHubError> for CliError {
-    fn from(error: GitHubError) -> Self { DeliveryFailure::GitHub(error).into() }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl From<PreviewError> for CliError {
-    fn from(error: PreviewError) -> Self { DeliveryFailure::Preview(error).into() }
-}
+// --- [ENGINE]
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum DefinitionError {
-    #[error("{found}")]
-    Definitions { found: Found },
-    #[error("definition `{}` failed", language.file())]
-    Failed { language: Language, source: ExitStatusError },
-    #[error("definition `{}` ended before {output} was written", language.file())]
-    Unwritten { language: Language, output: Output },
-    #[error("definition `{}` wrote a map of its records' sites this engine cannot read", language.file())]
-    Unmapped { language: Language, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{}", fmt::from_fn(|out| site(written.as_ref(), out)))]
-    Shaped { source: serde_path_to_error::Error<serde_json::Error>, written: Option<Site> },
-    #[error("{}", _0.iter().format_with("\n", |located, line| line(&diagnostic(located))))]
-    Refused(NEVec<Located>),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum McpError {
-    #[error("could not open the MCP transport")]
-    Initialize(#[source] Box<rmcp::service::ServerInitializeError>),
-    #[error("the MCP transport task ended")]
-    Serve(#[from] tokio::task::JoinError),
-    #[error("the MCP transport stopped unexpectedly")]
-    Stopped,
-}
-
-impl From<octocrab::Error> for CliError {
-    fn from(error: octocrab::Error) -> Self { Self::from(GitHubError::from(error)) }
-}
-
-impl From<CliError> for ExitCode {
-    fn from(value: CliError) -> Self {
-        match value {
-            CliError::Io { operation: Operation::Start(_), .. } | CliError::Mcp(_) | CliError::Partial(_) => Self::Unavailable,
-            CliError::Io { source, .. } => source.into(),
-            CliError::Log(_) | CliError::MissingHome | CliError::RetirementSelection | CliError::RollbackSelection => Self::Usage,
-            CliError::ArchiveMissing(_) | CliError::Definition(DefinitionError::Definitions { found: Found::Neither }) => Self::NoInput,
-            CliError::Definition(DefinitionError::Definitions { found: Found::Both } | DefinitionError::Failed { .. } | DefinitionError::Unwritten { .. } | DefinitionError::Unmapped { .. }) =>
-                Self::Config,
-            CliError::Definition(DefinitionError::Shaped { .. } | DefinitionError::Refused(_)) => Self::DataErr,
-            CliError::Deployment(error) => error.into(),
-            CliError::Session(error) => error.into(),
-            CliError::SessionEndpoint(error) => match error {
-                zirbana_leases::SessionError::Detach(source) | zirbana_leases::SessionError::FileLimit(source) => source.into(),
-                _ => Self::Unavailable,
-            },
-            CliError::Multiple(errors) => (*errors).into_iter().map(Self::from).max_by_key(|code| (severity(*code), u8::from(*code))).unwrap_or(Self::Unavailable),
-            CliError::Cleanup { source, .. } => (*source).into(),
-            CliError::Delivery(error) => (*error).into(),
-            CliError::Observation(error) => error.exit_code(),
-            CliError::Supervisor(error) => Self::from(&error),
-        }
-    }
-}
-
-impl From<DeliveryFailure> for ExitCode {
-    fn from(error: DeliveryFailure) -> Self {
-        match error {
-            DeliveryFailure::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_))
-            | DeliveryFailure::DeliveryRepository
-            | DeliveryFailure::DeliveryEnvironment
-            | DeliveryFailure::WorkflowRunner
-            | DeliveryFailure::PreviewSettings => Self::Usage,
-            DeliveryFailure::UnrecordedRelease => Self::NoInput,
-            DeliveryFailure::RevisionAdvanced | DeliveryFailure::Preview(PreviewError::Expired(_) | PreviewError::Changed(_)) => Self::TempFail,
-            DeliveryFailure::DeliveryEvent(_) | DeliveryFailure::EventPayload(_) => Self::Protocol,
-            DeliveryFailure::CheckoutBackend { .. } => Self::DataErr,
-            DeliveryFailure::Preview(PreviewError::Store(error)) => Self::from(&error),
-            DeliveryFailure::Preview(PreviewError::Deployment(error)) => error.into(),
-            DeliveryFailure::GitHub(_) | DeliveryFailure::Preview(_) | DeliveryFailure::DeclarationDependencies { .. } => Self::Unavailable,
-            DeliveryFailure::DeclarationPath(_) | DeliveryFailure::PackageManagers(_) => Self::Config,
-        }
+fn deployment(error: &DeploymentError) -> ExitCode {
+    match error {
+        DeploymentError::Io { operation: Operation::Count, .. } | DeploymentError::Session { source: LeaseError::Process { .. }, .. } => ExitCode::OsErr,
+        DeploymentError::Io { source, .. } | DeploymentError::File(source) | DeploymentError::Terminal(TerminalError { source, .. }) => source.kind().into(),
+        DeploymentError::Definition(source) => definition(source),
+        DeploymentError::Delivery(source) => delivery(source),
+        DeploymentError::Observation(source) => observation(source),
+        DeploymentError::Store(source) => state(source),
+        DeploymentError::Backup(BackupError::Repository(source)) => repository(source),
+        DeploymentError::Account(source) => account(source),
+        DeploymentError::Ssh(source) => ssh(source),
+        DeploymentError::Resources(errors) => project(&errors.first().1),
+        DeploymentError::Driver(errors) => driver(errors.first()),
+        DeploymentError::Observations(errors) => errors.iter().map(deployment).max_by_key(|&code| (severity(code), u8::from(code))).unwrap_or(ExitCode::Unavailable),
+        DeploymentError::Networks(errors) | DeploymentError::Machines(errors) => deployment(&errors.first().1),
+        DeploymentError::Assets(errors) => deployment(&errors.first().1),
+        DeploymentError::Cleanup { source, .. } => deployment(source),
+        DeploymentError::Session { source: LeaseError::Locked { .. }, .. } | DeploymentError::Ended { .. } => ExitCode::TempFail,
+        DeploymentError::Session { .. } => ExitCode::Protocol,
+        DeploymentError::Encode(_) | DeploymentError::Undrawn { .. } => ExitCode::Software,
+        DeploymentError::Destination { .. } | DeploymentError::Absent { .. } | DeploymentError::Stranger { .. } | DeploymentError::FileState { .. } => ExitCode::Usage,
+        DeploymentError::Unset(_) | DeploymentError::Packages(PackageError::Ambiguous(_) | PackageError::Path(_)) => ExitCode::Config,
+        DeploymentError::Backup(BackupError::NoArchive(_)) => ExitCode::NoInput,
+        DeploymentError::Decode(_)
+        | DeploymentError::Rollback(_)
+        | DeploymentError::AppOption { .. }
+        | DeploymentError::Unsupported { .. }
+        | DeploymentError::Refused { .. }
+        | DeploymentError::Unexposed { .. } => ExitCode::DataErr,
+        _ => ExitCode::Unavailable,
     }
 }
 
@@ -240,101 +145,297 @@ const fn severity(code: ExitCode) -> u8 {
     }
 }
 
-fn diagnostic(located: &Located) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        site(located.site.as_ref(), out)?;
-        write!(out, ": {}", located.refusal)?;
-        located.related.iter().try_for_each(|Site(file, line)| write!(out, "\n  related: {}:{line}", file.display()))
-    })
-}
-
-impl CliError {
-    pub(crate) fn cancelled(&self) -> bool {
-        match self {
-            Self::Deployment(DeploymentError::Ended { cancel: Cancel::Requested, .. }) => true,
-            Self::Multiple(errors) => errors.iter().all(Self::cancelled),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn sites(&self) -> Vec<(&Site, bool)> {
-        match self {
-            Self::Definition(DefinitionError::Shaped { written, .. }) => written.iter().map(|site| (site, false)).collect(),
-            Self::Definition(DefinitionError::Refused(diagnostics)) =>
-                diagnostics.iter().flat_map(|diagnostic| diagnostic.site.iter().map(|site| (site, false)).chain(diagnostic.related.iter().map(|site| (site, true)))).collect(),
-            Self::Multiple(errors) => errors.iter().flat_map(Self::sites).collect(),
-            Self::Cleanup { source, cleanup } => source.sites().into_iter().chain(cleanup.sites()).collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    pub(crate) fn multiple(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> {
-        match NEVec::try_from_vec(errors.into_iter().collect()) {
-            Some(errors) if errors.len() == NonZero::<usize>::MIN => errors.into_iter().next().map_or(Ok(()), Err),
-            Some(errors) => Err(Self::Multiple(Box::new(errors))),
-            None => Ok(()),
-        }
-    }
-
-    pub(crate) fn recovery(&self) -> Option<impl fmt::Display + '_> { self.next().map(|action| fmt::from_fn(move |out| write!(out, "{} {action}", env!("CARGO_BIN_NAME")))) }
-
-    fn next(&self) -> Option<RecoveryCommand<'_>> {
-        match self {
-            Self::Deployment(error) => recovery(error),
-            Self::Multiple(errors) => errors.iter().find_map(Self::next),
-            Self::Cleanup { source, cleanup } => source.next().or_else(|| cleanup.next()),
-            Self::ArchiveMissing(_) => Some(RecoveryCommand::Archives),
-            _ => None,
-        }
-    }
-}
-
-enum RecoveryCommand<'error> {
-    Unlock(&'error zirbana_state::unit::Scope),
-    Apply(&'error Name),
-    Inspect,
-    Import,
-    Repair,
-    Replan,
-    Retire,
-    Archives,
-}
-
-impl fmt::Display for RecoveryCommand<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unlock(unit) => write!(out, "unlock {unit}"),
-            Self::Apply(environment) => write!(out, "apply {environment}"),
-            Self::Inspect => out.write_str("state inspect <environment>"),
-            Self::Import => out.write_str("state import <environment>"),
-            Self::Repair => out.write_str("state repair <environment>"),
-            Self::Replan => out.write_str("plan <environment>"),
-            Self::Retire => out.write_str("retire <environment>"),
-            Self::Archives => out.write_str("backup list <environment>"),
-        }
-    }
-}
-
-fn recovery(error: &DeploymentError) -> Option<RecoveryCommand<'_>> {
+fn definition(error: &DefinitionError) -> ExitCode {
     match error {
-        DeploymentError::Store(StateFailure::Occupied { .. }) => Some(RecoveryCommand::Import),
-        DeploymentError::Store(StateFailure::Operation { .. }) => Some(RecoveryCommand::Repair),
-        DeploymentError::Backup(zirbana_deployment::continuity::BackupError::ScheduleChanged(environment)) => Some(RecoveryCommand::Apply(environment)),
-        _ => error.recovery().map(|action| match action {
-            Recovery::Unlock(unit) => RecoveryCommand::Unlock(unit),
-            Recovery::Replan => RecoveryCommand::Replan,
-            Recovery::ResumeRetirement => RecoveryCommand::Retire,
-            Recovery::VerifyBackup => RecoveryCommand::Archives,
-            Recovery::InspectState => RecoveryCommand::Inspect,
-        }),
+        DefinitionError::Missing => ExitCode::NoInput,
+        DefinitionError::Read(source) | DefinitionError::Workspace(source) => source.kind().into(),
+        DefinitionError::Start { .. } => ExitCode::Unavailable,
+        DefinitionError::Malformed { .. } | DefinitionError::Refused(_) => ExitCode::DataErr,
+        DefinitionError::Ambiguous | DefinitionError::Failed { .. } | DefinitionError::Unwritten { .. } | DefinitionError::Positions { .. } => ExitCode::Config,
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+fn delivery(error: &DeliveryError) -> ExitCode {
+    match error {
+        DeliveryError::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_))
+        | DeliveryError::Repository
+        | DeliveryError::Environment
+        | DeliveryError::Runner
+        | DeliveryError::PreviewSettings => ExitCode::Usage,
+        DeliveryError::UnrecordedRelease => ExitCode::NoInput,
+        DeliveryError::RevisionAdvanced | DeliveryError::Preview(PreviewError::Expired(_) | PreviewError::Changed(_)) => ExitCode::TempFail,
+        DeliveryError::Event(_) | DeliveryError::EventPayload(_) => ExitCode::Protocol,
+        DeliveryError::CheckoutBackend { .. } => ExitCode::DataErr,
+        DeliveryError::Preview(PreviewError::Store(source)) => state(source),
+        DeliveryError::Preview(PreviewError::Deployment(source)) => deployment(source),
+        DeliveryError::GitHub(_) | DeliveryError::Preview(_) => ExitCode::Unavailable,
+    }
+}
 
-fn site(written: Option<&Site>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match written {
-        Some(Site(file, line)) => write!(out, "the definition printed a document this engine refuses, written at {}:{line}", file.display()),
-        None => out.write_str("the definition printed a document this engine refuses"),
+fn observation(error: &Failure) -> ExitCode {
+    match error {
+        Failure::Io(source) | Failure::Export(export::DeliveryError::Encode(source)) => source.kind().into(),
+        Failure::Environment => ExitCode::Usage,
+        Failure::Export(export::DeliveryError::Setting { .. }) => ExitCode::Config,
+        Failure::Telemetry(StoreError::Open { .. } | StoreError::Database(_))
+        | Failure::Monitoring(zirbana_monitoring::storage::StoreError::Open { .. } | zirbana_monitoring::storage::StoreError::Database(_)) => ExitCode::IoErr,
+        Failure::Telemetry(StoreError::ReadOnly) | Failure::Monitoring(zirbana_monitoring::storage::StoreError::ReadOnly) | Failure::NotificationPayload(_) => ExitCode::Software,
+        Failure::Telemetry(_) | Failure::Monitoring(_) | Failure::Probe(_) | Failure::Objective(_) | Failure::Period { .. } | Failure::Export(export::DeliveryError::Size { .. }) => ExitCode::DataErr,
+        Failure::Export(export::DeliveryError::ContentType { .. } | export::DeliveryError::Response(_) | export::DeliveryError::Json(_) | export::DeliveryError::Count { .. }) => ExitCode::Protocol,
+        _ => ExitCode::Unavailable,
+    }
+}
+
+fn state(error: &StateFailure) -> ExitCode {
+    match error {
+        StateFailure::Independent(errors) => state(errors.first()),
+        StateFailure::Unreleased { source, .. } => state(source),
+        StateFailure::Io(source) => source.kind().into(),
+        StateFailure::Setting { .. } | StateFailure::EmptyKey | StateFailure::InvalidKey { .. } => ExitCode::Config,
+        StateFailure::Seal(_) | StateFailure::Encode(_) | StateFailure::FileTask(_) => ExitCode::Software,
+        StateFailure::Untagged { .. } => ExitCode::Protocol,
+        StateFailure::Answered { status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. } => ExitCode::NoPerm,
+        StateFailure::Held { .. }
+        | StateFailure::Changed { .. }
+        | StateFailure::Stale { .. }
+        | StateFailure::FileHeld { .. }
+        | StateFailure::Recorded { .. }
+        | StateFailure::PendingRelease { .. }
+        | StateFailure::Answered { status: StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED, .. } => ExitCode::TempFail,
+        StateFailure::Answered { status, .. } if *status != StatusCode::NOT_FOUND => ExitCode::Unavailable,
+        StateFailure::Broken { .. } | StateFailure::Exchanged { .. } => ExitCode::Unavailable,
+        _ => ExitCode::DataErr,
+    }
+}
+
+fn project(error: &ProjectError) -> ExitCode {
+    match error {
+        ProjectError::Project { source, .. } => source.kind().into(),
+        ProjectError::Tool { cause: ToolFailure::Unavailable(_), .. } => ExitCode::Unavailable,
+        ProjectError::Tool { cause: ToolFailure::Output(_) | ToolFailure::Input(_) | ToolFailure::Incomplete(_), .. } => ExitCode::Software,
+        ProjectError::Shared { .. } | ProjectError::PythonShadow { .. } => ExitCode::CantCreat,
+        _ => ExitCode::DataErr,
+    }
+}
+
+// --- [PROVIDERS]
+
+fn account(error: &AccountError) -> ExitCode {
+    match error {
+        _ if matches!(error.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => ExitCode::NoPerm,
+        AccountError::MissingCredential { .. } | AccountError::Unavailable { .. } | AccountError::Dns(DnsError::MissingZoneAccount(_)) => ExitCode::Config,
+        AccountError::Provider(source) | AccountError::Secrets(SecretStoreError::Provider(source)) | AccountError::Dns(DnsError::Provider(source)) => provider(source),
+        AccountError::Dns(DnsError::Incomplete(_)) => ExitCode::Protocol,
+        AccountError::Dns(DnsError::Protocol { .. } | DnsError::Partial { .. }) => ExitCode::Unavailable,
+        AccountError::Dns(_) | AccountError::Secrets(_) => ExitCode::DataErr,
+    }
+}
+
+fn provider(error: &ProviderError) -> ExitCode {
+    match error {
+        ProviderError::Client(_) => ExitCode::Software,
+        ProviderError::Request { .. } | ProviderError::Configuration { .. } => ExitCode::Config,
+        ProviderError::Unconfirmed(source) => provider(source),
+        ProviderError::Incomplete { .. } | ProviderError::Undecoded { .. } | ProviderError::Pagination { .. } => ExitCode::Protocol,
+        ProviderError::Ambiguous { .. } => ExitCode::DataErr,
+        ProviderError::Sdk { .. } | ProviderError::Exchange { .. } | ProviderError::Answered { .. } => ExitCode::Unavailable,
+    }
+}
+
+// --- [DATA]
+
+fn postgres(error: &PostgresError) -> ExitCode {
+    match error {
+        PostgresError::Independent(errors) => postgres(errors.first()),
+        PostgresError::Rollback { source, .. } => postgres(source),
+        PostgresError::Session { source, .. } => query(source),
+        PostgresError::Drift { source: DriftError::Query(source), .. } => query(source),
+        PostgresError::SessionOptions => ExitCode::Config,
+        PostgresError::Configuration(SettingsError::NotLoaded(_)) => ExitCode::Unavailable,
+        PostgresError::Configuration(SettingsError::Decode(_)) | PostgresError::Schema(schema::DefinitionError::Decode { .. }) => ExitCode::Protocol,
+        PostgresError::Schema(schema::DefinitionError::Io(source)) => source.kind().into(),
+        PostgresError::Schema(schema::DefinitionError::Folder { source, .. }) => source.io_error().map_or(ExitCode::DataErr, |source| source.kind().into()),
+        PostgresError::Restore(RestoreError::Different(differences)) => match differences.first() {
+            InventoryDifference::Empty(_) | InventoryDifference::Decode { .. } | InventoryDifference::Duplicate { .. } => ExitCode::Protocol,
+            _ => ExitCode::DataErr,
+        },
+        _ => ExitCode::DataErr,
+    }
+}
+
+fn query(error: &sqlx::Error) -> ExitCode {
+    match error {
+        sqlx::Error::Database(source) => match source.code().as_deref() {
+            Some(code) if code == "42501" || code.starts_with("28") => ExitCode::NoPerm,
+            Some(code) if ["22", "23", "42"].iter().any(|class| code.starts_with(class)) => ExitCode::DataErr,
+            _ => ExitCode::Unavailable,
+        },
+        sqlx::Error::Configuration(_) => ExitCode::Config,
+        sqlx::Error::InvalidArgument(_) => ExitCode::DataErr,
+        sqlx::Error::Protocol(_) | sqlx::Error::ColumnNotFound(_) | sqlx::Error::ColumnIndexOutOfBounds { .. } | sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => ExitCode::Protocol,
+        _ => ExitCode::Unavailable,
+    }
+}
+
+const fn queues(error: &JobsError) -> ExitCode {
+    match error {
+        JobsError::UnexpectedReply => ExitCode::Protocol,
+        JobsError::CommitUnknown { .. } | JobsError::SendUnconfirmed { .. } | JobsError::WorkerStopped { .. } => ExitCode::Unavailable,
+        _ if error.is_transient() => ExitCode::Unavailable,
+        _ => ExitCode::DataErr,
+    }
+}
+
+fn valkey(error: &ValkeyError) -> ExitCode {
+    match error {
+        ValkeyError::Independent(errors) => valkey(errors.first()),
+        ValkeyError::Connection { source, .. } | ValkeyError::Command { source, .. } => match source.kind() {
+            ErrorKind::AuthenticationFailed | ErrorKind::Server(ServerErrorKind::NoPerm) => ExitCode::NoPerm,
+            ErrorKind::InvalidClientConfig => ExitCode::Config,
+            ErrorKind::Parse | ErrorKind::UnexpectedReturnType => ExitCode::Protocol,
+            _ => ExitCode::Unavailable,
+        },
+    }
+}
+
+fn object_storage(error: &StorageError) -> ExitCode {
+    match error {
+        StorageError::Independent(errors) => object_storage(errors.first()),
+        StorageError::Rejected { status: Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), .. } => ExitCode::NoPerm,
+        StorageError::Rejected { code: Some(code), .. } if code.starts_with("ExpiredToken") => ExitCode::NoPerm,
+        StorageError::Rejected { .. } | StorageError::Unconfirmed { .. } => ExitCode::Unavailable,
+        StorageError::Incomplete { .. } | StorageError::Decode { .. } => ExitCode::Protocol,
+        StorageError::Input { .. } | StorageError::Configuration { .. } | StorageError::Expiration { .. } | StorageError::PublicPolicy { .. } => ExitCode::DataErr,
+    }
+}
+
+fn repository(error: &RepositoryError) -> ExitCode {
+    match error {
+        RepositoryError::Missing { .. } => ExitCode::NoInput,
+        RepositoryError::Metadata { .. } => ExitCode::DataErr,
+        RepositoryError::Encode(_) => ExitCode::Software,
+        RepositoryError::Retention(errors) => errors.first().map_or(ExitCode::Unavailable, object_storage),
+        RepositoryError::Storage(source) => object_storage(source),
+        RepositoryError::File(source) => source.kind().into(),
+    }
+}
+
+const fn routes(error: &RouteError) -> ExitCode {
+    match error {
+        RouteError::Encode(_) | RouteError::Rule(_) => ExitCode::Software,
+        RouteError::Decode(_) | RouteError::Text(_) => ExitCode::Protocol,
+        _ => ExitCode::DataErr,
+    }
+}
+
+// --- [HOSTS]
+
+fn driver(error: &DriverError) -> ExitCode {
+    match error {
+        DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => driver(source),
+        DriverError::Docker(source) => docker(source),
+        DriverError::Image(source) => image(source),
+        DriverError::Registry(source) => registry(source),
+        DriverError::Lima(source) => lima(source),
+        DriverError::Service(source) => service(source),
+        DriverError::Machine(source) => machine(source),
+        DriverError::DockerPreparation(PreparationError { source, .. }) => machine(source),
+        DriverError::Io(source) => source.kind().into(),
+        DriverError::Postgres(source) => postgres(source),
+        DriverError::Queues { source, .. } => queues(source),
+        DriverError::Valkey(source) => valkey(source),
+        DriverError::ObjectStorage(source) => object_storage(source),
+        DriverError::ReverseProxy(source) => routes(source),
+        DriverError::Record(RecordError::Tenants { .. }) => ExitCode::Software,
+        DriverError::Plan(_) | DriverError::Record(_) => ExitCode::DataErr,
+        _ => ExitCode::Unavailable,
+    }
+}
+
+fn machine(error: &MachineError) -> ExitCode {
+    match error {
+        MachineError::Malformed { .. } => ExitCode::Protocol,
+        MachineError::Timeout { .. } => ExitCode::TempFail,
+        MachineError::Ssh(source) => ssh(source),
+        MachineError::Io(source) | MachineError::Start { source, .. } => source.kind().into(),
+        _ => ExitCode::Unavailable,
+    }
+}
+
+fn service(error: &ServiceError) -> ExitCode {
+    match error {
+        ServiceError::Machine(source) => machine(source),
+        ServiceError::Several { failures } => service(failures.first()),
+        ServiceError::Interrupted { .. } => ExitCode::TempFail,
+        ServiceError::Status { .. } => ExitCode::Protocol,
+        ServiceError::Encode { .. } => ExitCode::Software,
+        ServiceError::Unsupported { .. } | ServiceError::Overridden { .. } | ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::ForeignJournal { .. } =>
+            ExitCode::DataErr,
+        ServiceError::NotReady { .. } | ServiceError::FailedDependencies { .. } | ServiceError::Lingering { .. } | ServiceError::Stalled { .. } => ExitCode::Unavailable,
+    }
+}
+
+fn ssh(error: &SshError) -> ExitCode {
+    match error {
+        SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => ExitCode::NoPerm,
+        SshError::PrivateKey { .. } | SshError::CallerStream { .. } => ExitCode::Config,
+        SshError::Command(_) | SshError::EmptyCommand | SshError::StreamPath { .. } => ExitCode::Usage,
+        SshError::ShellIo { source, .. } => source.source.kind().into(),
+        SshError::BoundPort { .. } | SshError::ExitRange { .. } | SshError::FileLength { .. } => ExitCode::Protocol,
+        _ => ExitCode::Unavailable,
+    }
+}
+
+// --- [CONTAINERS]
+
+fn docker(error: &DockerError) -> ExitCode {
+    match error {
+        DockerError::Io(source) | DockerError::Unreachable { source, .. } => source.kind().into(),
+        DockerError::Ssh(source) => ssh(source),
+        DockerError::Registry(source) => registry(source),
+        DockerError::Cleanup { failure, .. } => docker(failure),
+        DockerError::Conflict(_) => ExitCode::CantCreat,
+        DockerError::UnsupportedHost { .. } | DockerError::DependencyCycle { .. } | DockerError::Unretainable { .. } | DockerError::SharedUpload { .. } | DockerError::SharedNetwork { .. } =>
+            ExitCode::Config,
+        DockerError::Encode(_) => ExitCode::Software,
+        DockerError::Exited { .. } | DockerError::Deadline(_) | DockerError::InvalidPath { .. } | DockerError::NotRegularFile { .. } => ExitCode::DataErr,
+        DockerError::PortAllocated { .. } | DockerError::Renewed { .. } | DockerError::TimedOut { .. } | DockerError::ImageChanged { .. } => ExitCode::TempFail,
+        DockerError::Missing { .. } | DockerError::Address { .. } | DockerError::Decode { .. } | DockerError::OutputLimit { .. } | DockerError::SocketTable { .. } => ExitCode::Protocol,
+        _ => ExitCode::Unavailable,
+    }
+}
+
+fn registry(error: &RegistryError) -> ExitCode {
+    match error {
+        RegistryError::Io(source) => source.kind().into(),
+        _ if error.is_unauthorized() => ExitCode::NoPerm,
+        _ if error.is_rate_limited() => ExitCode::TempFail,
+        _ if error.is_missing() => ExitCode::DataErr,
+        RegistryError::Client { .. } | RegistryError::Credential { .. } => ExitCode::Config,
+        RegistryError::Request { .. } => ExitCode::Unavailable,
+        _ => ExitCode::Protocol,
+    }
+}
+
+fn lima(error: &LimaError) -> ExitCode {
+    match error {
+        LimaError::Io(source) | LimaError::Start { source, .. } => source.kind().into(),
+        LimaError::Restart { failure, .. } => lima(failure),
+        LimaError::UnsupportedPlatform | LimaError::SocketPath { .. } | LimaError::SearchPath { .. } => ExitCode::Config,
+        LimaError::Installing { .. } => ExitCode::TempFail,
+        LimaError::Decode { .. } => ExitCode::Protocol,
+        LimaError::Encode(_) => ExitCode::Software,
+        _ => ExitCode::Unavailable,
+    }
+}
+
+fn image(error: &BuildError) -> ExitCode {
+    match error {
+        BuildError::Io(source) | BuildError::Source(SourceError::Io(source) | SourceError::Start { source, .. }) => source.kind().into(),
+        BuildError::Docker(source) => docker(source),
+        BuildError::Registry(source) => registry(source),
+        BuildError::NoDigest { .. } => ExitCode::Protocol,
+        BuildError::Solve { .. } | BuildError::Connection { .. } => ExitCode::Unavailable,
+        BuildError::Source(_) | BuildError::Ecosystem(_) => ExitCode::DataErr,
     }
 }

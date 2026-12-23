@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use zirbana::host::Scope;
+use zirbana::daemon::Scope;
 use zirbana_service_manager::SupervisorError;
 use zirbana_service_manager::endpoint::Endpoint;
 use zirbana_service_manager::jobs::recover;

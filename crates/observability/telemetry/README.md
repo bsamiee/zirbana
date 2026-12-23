@@ -1,23 +1,57 @@
-# Workload observation and telemetry
+# zirbana-telemetry
 
-`zirbana-telemetry` samples workloads, receives and exports native OpenTelemetry batches, and evaluates availability.
+OpenTelemetry metrics, logs and traces for a Rust program: export, receipt, bounded storage and queries over one signal batch.
 
-## Sample workloads
+```rust
+use std::error::Error;
+use std::time::Duration;
 
-The default features enable Docker and PostgreSQL sampling. Docker observations preserve missing measurements, container states, device and network identity, and independent inspection failures. PostgreSQL observes activity, lock waits, role attribution, WAL, replication, archives and maintenance. Use a SQLx connection for PostgreSQL or the PgBouncer administrative database.
+use jiff::Timestamp;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use reqwest::Client;
+use reqwest::header::HeaderMap;
+use zirbana_telemetry::export::{Delivery, Destination, Destinations};
+use zirbana_telemetry::metrics::{Instrument, Series, number};
+use zirbana_telemetry::resources::resource_metrics;
+use zirbana_telemetry::signals::unix_nanos;
+use zirbana_telemetry::{Batch, OtlpExporter};
 
-Enable `redis` to read Redis or Valkey through an existing asynchronous Redis connection. `Redis::from_info` accepts an independently collected INFO response. Both paths retain the server timestamp when present.
+async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
+    let destination = Destination { endpoint: "https://otlp.example.com".parse()?, protocol: None };
+    let exporter = OtlpExporter::new(Client::new(), &Destinations::from(destination), HeaderMap::new(), Duration::from_secs(10));
+    let series = Series { time: unix_nanos(Timestamp::now()).unwrap_or_default(), start: 0, name: "queue.depth", unit: "{job}" };
+    let metrics = series.reading(number(depth), Instrument::Gauge).into_iter().collect();
+    let batch = Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics(Resource::default(), metrics)] });
+    match exporter.send(&batch).await? {
+        Delivery::Accepted { warning } => warning.into_iter().for_each(|warning| eprintln!("{warning}")),
+        Delivery::Rejected { records, reason } => eprintln!("{records} points rejected: {reason}"),
+    }
+    Ok(())
+}
+```
 
-Enable `prometheus` to scrape an exact Prometheus or OpenMetrics text URL. Supply the request deadline, byte limit and OpenTelemetry resource identity. The scrape preserves metric labels and instrumentation scopes, and returns an OTLP metrics batch for the same storage and export paths as workload samples.
+`OtlpExporter::from_env` reads the `OTEL_EXPORTER_OTLP_*` variables over your defaults and retries what the receiver marks as retryable until its timeout.
 
-## Send and receive telemetry
+## Subjects
 
-Use `otlp::Collector` to send native metrics, logs and traces over HTTP or gRPC. Configure endpoints directly or through standard OTLP environment variables. Delivery distinguishes acceptance, warnings and rejected records.
+| Module       | Holds                                                                    |
+| :----------- | :----------------------------------------------------------------------- |
+| `signals`    | `Batch` of one signal in OTLP protobuf or JSON                           |
+| `resources`  | Service identity and attributes                                          |
+| `metrics`    | Series and points, Prometheus and OpenMetrics scrapes                    |
+| `logs`       | Log records and their time                                               |
+| `traces`     | Spans and their failure                                                  |
+| `exceptions` | Exceptions grouped by type and frame, failed spans and error logs        |
 
-Enable `receiver` to receive OTLP/HTTP protobuf or JSON and OTLP/gRPC on one listener. Compose the Axum router with your application or serve it directly. The router includes a dashboard, history queries and an OpenMetrics or Prometheus text scrape at `/metrics`.
+## Features
 
-## Read retained observations
+| Feature      | Adds                                                                                                   |
+| :----------- | :----------------------------------------------------------------------------------------------------- |
+| `export`     | `OtlpExporter` over HTTP and gRPC                                                                      |
+| `storage`    | `TelemetryStore`, a SQLite file bounded by age, batches and bytes, with route latency and release comparison |
+| `receive`    | `OtlpReceiver` for HTTP and gRPC on one listener, queries as JSON and its own metrics at `/metrics`    |
+| `viewer`     | A page over the store at `/`                                                                           |
+| `prometheus` | `metrics::prometheus::scrape`                                                                          |
 
-Enable `history` for SQLite retention by age, batch count and encoded bytes. Record native batches with an optional durable identity and filter them by time, resource and trace. Raw results use sequence cursors. Service timings read the full query window. Incident reports group exceptions and report how many earlier incidents exceeded the output limit. The same store supports objective state and pending alert deliveries.
-
-Run an availability probe with a caller-owned HTTP client. Evaluate completed cadence slots with `availability::Objective` and compare error-budget consumption across two windows with an alert rule. The report includes expected, available and failed slots, and an alert can fire when the recorded failures prove that the budget was exceeded despite missing samples.
+`TelemetryStore::batches` pages through stored batches by time, resource and trace. `latencies` gives request counts, failures and percentiles for each route, and `errors` the newest failures.

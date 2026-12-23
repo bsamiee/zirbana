@@ -4,15 +4,18 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::network::vpc::NetworkProvider;
+use zirbana::network::Provider;
+use zirbana_compute::machines::NetworkAttachment;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::account::{Accounts, Provider};
-use zirbana_vendors::network::{Attachment, Scope, SourceDestinationCheck};
+use zirbana_virtual_networks::routes::Routes;
+use zirbana_virtual_networks::routes::aws::IpForwarding;
 
 use super::{allocated, machine};
 use crate::DeploymentError;
+use crate::accounts::Accounts;
+use crate::network::provider_network::ProviderNetwork;
 use crate::network::{latest, ownership, refuse};
 
 // --- [EC2] -----------------------------------------------------------------------------
@@ -21,7 +24,7 @@ pub(super) async fn ec2(
     backend: &Name,
     environment: &Environment,
     accounts: &Accounts,
-    attachments: &BTreeMap<Name, Attachment>,
+    attachments: &BTreeMap<Name, NetworkAttachment>,
     revision: Revision,
     configure: bool,
     claim: &mut Claim<'_>,
@@ -29,28 +32,27 @@ pub(super) async fn ec2(
     let mut failures = Vec::new();
     for network in &environment.networks {
         let owner = ownership(backend, environment, network);
-        let Some(vpc) = Scope::new(accounts, network, &owner).filter(|vpc| vpc.provider() == Provider::Aws) else { continue };
+        let Some(vpc) = ProviderNetwork::open(accounts, network, owner).await?.filter(|vpc| vpc.provider() == zirbana_accounts::Provider::Aws) else { continue };
         for (subnet, member) in network.subnets.iter().flat_map(|subnet| subnet.machines.iter().map(move |member| (subnet, member))) {
             let name = member.name();
-            let Some(attachment) = attachments.get(name).filter(|attachment| attachment.forwarding == configure) else { continue };
+            let Some(attachment) = attachments.get(name).filter(|attachment| attachment.ip_forwarding == configure) else { continue };
             let result = async {
                 let target = OperationTarget::Gateway(member.clone());
                 let previous = latest_allocation(claim.state(), &target)?;
                 let pending = latest(claim.state(), &target).filter(|(_, held)| held.outcome().is_none()).map(|(operation, held)| (operation.clone(), held.receipts().last().cloned()));
-                if !configure && previous.as_ref().is_none_or(|previous| previous.enabled) && pending.is_none() {
+                if !configure && previous.as_ref().is_none_or(|previous| !previous.enabled) && pending.is_none() {
                     return Ok(());
                 }
                 let (parent, gateway) = allocated(claim.state(), &network.name, subnet.cidr)?;
                 let segment = vpc.subnet(&parent, subnet);
-                let driver = segment.cloud_routes(&gateway).ok_or_else(|| refuse(name, "the EC2 gateway subnet is unavailable"))?;
-                (attachment.vpc == parent.id && attachment.subnet == gateway.id).ok_or_else(|| refuse(name, "the gateway subnet changed after provisioning"))?;
-                let Some(current) = driver.source_destination_check(machine(environment, claim.state(), name)?, None).await? else { return Ok(()) };
-                let desired = !configure;
+                let Some(Routes::Aws(interfaces)) = segment.routes(&gateway) else { return Err(refuse(name, "the EC2 gateway subnet is unavailable")) };
+                (attachment.network == parent.id && attachment.subnet == gateway.id).ok_or_else(|| refuse(name, "the gateway subnet changed after provisioning"))?;
+                let current = interfaces.ip_forwarding(machine(environment, claim.state(), name)?).await?;
                 let managed =
                     claim.state().servers.get(name).and_then(|allocation| allocation.operation.as_ref()).is_some_and(|operation| {
                         operation.action == OperationAction::Create && claim.state().journal().get(operation).and_then(Operation::outcome) == Some(&OperationOutcome::Applied)
                     });
-                match (pending, current.enabled == desired) {
+                match (pending, current.enabled == configure) {
                     (None, true) => (),
                     (pending, unchanged) => {
                         let action = if configure { OperationAction::Attach } else { OperationAction::Detach };
@@ -77,14 +79,11 @@ pub(super) async fn ec2(
                             if last.as_ref() != Some(&before) {
                                 claim.receive(&operation, before).await?;
                             }
-                            let updated = driver
-                                .source_destination_check(machine(environment, claim.state(), name)?, Some((&current, desired)))
-                                .await?
-                                .ok_or_else(|| refuse(name, "the EC2 interface became unavailable"))?;
+                            let updated = interfaces.set_ip_forwarding(machine(environment, claim.state(), name)?, &current, configure).await?;
                             (updated.interface == current.interface).ok_or_else(|| refuse(name, "the gateway interface changed during reconciliation"))?;
                             updated
                         };
-                        (applied.enabled == desired).ok_or_else(|| refuse(name, "the EC2 source-destination check did not reach its requested state"))?;
+                        (applied.enabled == configure).ok_or_else(|| refuse(name, "the EC2 interface did not reach its requested forwarding state"))?;
                         claim.complete(&operation, evidence(&applied)?, Timestamp::now()).await?;
                     }
                 }
@@ -103,8 +102,8 @@ pub(super) async fn ec2(
 
 pub(super) async fn repair(backend: &Name, environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, operation: &OperationId, name: &Name) -> Result<bool, DeploymentError> {
     let desired = match operation.action {
-        OperationAction::Attach => false,
-        OperationAction::Detach => true,
+        OperationAction::Attach => true,
+        OperationAction::Detach => false,
         _ => return Ok(false),
     };
     let Some(held) = claim.state().journal().get(operation).filter(|held| held.outcome().is_none()) else { return Ok(false) };
@@ -112,24 +111,26 @@ pub(super) async fn repair(backend: &Name, environment: &Environment, accounts: 
     let Some((network, subnet)) = environment
         .networks
         .iter()
-        .filter(|network| matches!(network.provider, Some(NetworkProvider::Aws { .. })))
+        .filter(|network| matches!(network.provider, Some(Provider::Aws { .. })))
         .flat_map(|network| network.subnets.iter().map(move |subnet| (network, subnet)))
         .find(|(_, subnet)| subnet.machines.iter().any(|member| member.name() == name))
     else {
         return Ok(false);
     };
     let owner = ownership(backend, environment, network);
-    let Some(vpc) = Scope::new(accounts, network, &owner) else { return Ok(false) };
+    let Some(vpc) = ProviderNetwork::open(accounts, network, owner).await? else { return Ok(false) };
     let (parent, gateway) = allocated(claim.state(), &network.name, subnet.cidr)?;
     let segment = vpc.subnet(&parent, subnet);
-    let Some(api) = segment.cloud_routes(&gateway) else { return Ok(false) };
-    let current = api.source_destination_check(machine(environment, claim.state(), name)?, None).await?;
-    let Some(current) = current.filter(|current| current.enabled == desired && &current.interface == identity) else { return Ok(false) };
+    let Some(Routes::Aws(interfaces)) = segment.routes(&gateway) else { return Ok(false) };
+    let current = interfaces.ip_forwarding(machine(environment, claim.state(), name)?).await?;
+    if current.enabled != desired || &current.interface != identity {
+        return Ok(false);
+    }
     claim.complete(operation, evidence(&current)?, Timestamp::now()).await?;
     Ok(true)
 }
 
-fn latest_allocation(state: &Snapshot, target: &OperationTarget) -> Result<Option<SourceDestinationCheck>, DeploymentError> {
+fn latest_allocation(state: &Snapshot, target: &OperationTarget) -> Result<Option<IpForwarding>, DeploymentError> {
     state
         .journal()
         .latest_where(target, |_, held| held.receipts().iter().any(|receipt| matches!(receipt, NativeReceipt::ProviderAllocation { .. })))
@@ -144,6 +145,4 @@ fn latest_allocation(state: &Snapshot, target: &OperationTarget) -> Result<Optio
         .map_err(DeploymentError::from)
 }
 
-fn evidence(state: &SourceDestinationCheck) -> Result<NativeReceipt, DeploymentError> {
-    Ok(NativeReceipt::ProviderAllocation { identity: state.interface.clone(), receipt: serde_json::to_value(state)? })
-}
+fn evidence(state: &IpForwarding) -> Result<NativeReceipt, DeploymentError> { Ok(NativeReceipt::ProviderAllocation { identity: state.interface.clone(), receipt: serde_json::to_value(state)? }) }

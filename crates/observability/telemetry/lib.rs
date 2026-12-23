@@ -1,23 +1,26 @@
-#![cfg_attr(feature = "receiver", feature(error_reporter))]
+#![cfg_attr(feature = "receive", feature(error_reporter))]
 
-pub mod availability;
-#[cfg(feature = "docker")]
-pub mod docker;
-pub mod errors;
 pub mod exceptions;
-#[cfg(feature = "history")]
-pub mod history;
-pub mod host;
-mod measurements;
-pub mod otlp;
-#[cfg(feature = "postgres")]
-pub mod postgres;
-#[cfg(feature = "prometheus")]
-pub mod prometheus;
-#[cfg(feature = "receiver")]
-pub mod receiver;
-pub mod records;
-#[cfg(feature = "redis")]
-pub mod redis;
-#[cfg(feature = "history")]
-pub mod report;
+#[cfg(feature = "export")]
+pub mod export;
+#[cfg(feature = "storage")]
+pub mod latency;
+pub mod logs;
+pub mod metrics;
+#[cfg(feature = "receive")]
+pub mod receive;
+#[cfg(feature = "storage")]
+pub mod releases;
+pub mod resources;
+pub mod signals;
+#[cfg(feature = "storage")]
+pub mod storage;
+pub mod traces;
+
+#[cfg(feature = "export")]
+pub use export::OtlpExporter;
+#[cfg(feature = "receive")]
+pub use receive::OtlpReceiver;
+pub use signals::{Batch, Signal};
+#[cfg(feature = "storage")]
+pub use storage::TelemetryStore;

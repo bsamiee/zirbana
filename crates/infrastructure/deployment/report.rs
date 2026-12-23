@@ -4,36 +4,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana::application::source::Source;
-use zirbana::application::{App, Once, app_secret};
-use zirbana::catalog::postgres::{EngineRole, Extension, POOLER, Setting, Structure, engine_role};
-use zirbana::catalog::{Member, Routing, interface, major, ports};
-use zirbana::category::Category;
-use zirbana::definition::Document;
-use zirbana::environment::{Environment, Move, Scheduling, Target, Visibility};
-use zirbana::identity::{Id, Kind, Owner, ProcessReference};
-use zirbana::measure::{Days, Duration};
+use zirbana::app::App;
+use zirbana::app::process::{Attempts, Once, Ready, Restart, Start, Stop, Supervision};
+use zirbana::app::source::Source;
+use zirbana::environment::{BackupPolicy, Environment, Scheduling};
 use zirbana::names::{Name, VariableName};
-use zirbana::process::{Attempts, Keep, Ready, Restart, Start, Stop};
-use zirbana::provider::Form;
-use zirbana::storage::{BackupPolicy, Bucket};
-use zirbana_build::acquisition::Image;
-use zirbana_docker::guest::Guest;
-use zirbana_docker::rollout::{ProjectObservation, Steps};
+use zirbana::project::Document;
+use zirbana::provider::ExistingBucket;
+use zirbana::quantities::{Days, Duration};
+use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::resource::postgres::{Extension, Setting, Structure};
+use zirbana::route::{Target, Visibility};
+use zirbana::service::{Form, Move, ServiceKind};
+use zirbana_docker::projects::Observation;
+use zirbana_lima::Change;
+use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
+use zirbana_placement::catalog::{Member, Routing, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement, Routed};
 use zirbana_placement::resources::{Resources, Run};
 use zirbana_placement::services::{Home, Hosting, Instance, Share, ShareKind, Work};
-use zirbana_service_manager::housekeeping::Install;
-use zirbana_shares::postgres::roles;
+use zirbana_registry::PinnedImage;
 use zirbana_state::environment::StateBasis;
 
 use self::local::{Effects, effects, observed};
+use crate::accounts::credentials::app_variable;
 use crate::application::image::BuildInput;
 use crate::application::process::{ProcessSettings, settings};
 use crate::inventory::Inventory;
 use crate::services::SchemaInputs;
-use crate::shares::worked;
+use crate::services::definitions::readiness;
+use crate::services::queues::{queue_definitions, roles};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -65,11 +66,11 @@ pub enum Scope {
         source_tree: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         schemas: Vec<Schema>,
-        ingress: Option<Box<zirbana::environment::Ingress>>,
+        ingress: Option<Box<zirbana::route::Ingress>>,
         #[serde(rename = "privatePaths")]
         private_paths: zirbana_placement::network::Routes,
         #[serde(skip_serializing_if = "Option::is_none")]
-        backup: Option<Box<Bucket>>,
+        backup: Option<Box<ExistingBucket>>,
         #[serde(rename = "backupPolicy", skip_serializing_if = "Option::is_none")]
         backup_policy: Option<BackupPolicy>,
         routes: Vec<Route>,
@@ -97,7 +98,7 @@ pub struct Application {
 
 #[derive(Debug, Serialize)]
 pub struct Need {
-    pub category: Category,
+    pub category: ServiceKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessReference>,
     pub role: Option<String>,
@@ -146,7 +147,7 @@ pub struct Policy {
 
 #[derive(Debug, Serialize)]
 pub struct Stopping {
-    pub signal: Option<zirbana::process::Signal>,
+    pub signal: Option<zirbana::app::process::Signal>,
     pub within: Duration,
 }
 
@@ -156,7 +157,7 @@ pub struct Unit {
     pub on: Option<Name>,
     pub port: Option<NonZero<u16>>,
     pub image: Option<String>,
-    pub scope: Option<zirbana::host::Scope>,
+    pub scope: Option<zirbana::daemon::Scope>,
     pub after: Vec<Name>,
     #[serde(flatten)]
     pub limits: Limits,
@@ -176,7 +177,7 @@ pub struct ObservedContainer {
 pub struct Service {
     pub id: Option<Id<{ Kind::Instance }>>,
     pub name: Name,
-    pub category: Category,
+    pub category: ServiceKind,
     pub on: Option<Name>,
     pub form: Option<Form>,
     pub member: Option<Member>,
@@ -240,15 +241,15 @@ pub struct ResolvedImage {
 }
 
 #[derive(Debug, Default)]
-pub struct Local<C = Option<Steps>> {
-    pub guest: Option<Guest>,
+pub struct Local<C = Option<zirbana_docker::projects::plan::Plan>> {
+    pub guest: Option<Change>,
     pub restarted: Vec<String>,
-    pub install: Vec<Install>,
-    pub acquisitions: Vec<Image>,
+    pub install: Vec<crate::development::cleanup::Installation>,
+    pub acquisitions: Vec<PinnedImage>,
     pub containers: C,
     pub services: Vec<Name>,
     pub deferred_services: bool,
-    pub daemons: zirbana_service_manager::jobs::Plan,
+    pub daemons: zirbana_service_manager::plan::Plan,
 }
 
 // --- [PROJECTION] ----------------------------------------------------------------------
@@ -263,7 +264,7 @@ impl Plan {
     }
 
     #[must_use]
-    pub fn assets(&self) -> &[(zirbana::machine::assets::AssetKey, Option<zirbana_vendors::compute::assets::Resource>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
+    pub fn assets(&self) -> &[(zirbana::machine::AssetKey, Option<zirbana_compute::Found<crate::accounts::AssetDetails>>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
 
     #[must_use]
     pub fn partial(&self) -> bool {
@@ -281,9 +282,9 @@ impl Plan {
         }
     }
 
-    pub(crate) fn server(&self, name: &Name) -> Option<&zirbana_vendors::compute::Instance> { self.inventory()?.machines.get(name)?.server.as_ref() }
+    pub(crate) fn server(&self, name: &Name) -> Option<&zirbana_compute::machines::Machine> { self.inventory()?.machines.get(name)?.server.as_ref() }
 
-    pub(crate) fn observe_local(&mut self, project: &ProjectObservation) {
+    pub(crate) fn observe_local(&mut self, project: &Observation) {
         if let Scope::Local { observed: evidence, .. } = &mut self.scope {
             *evidence = Some(observed(project));
         }
@@ -312,7 +313,7 @@ impl Plan {
     }
 
     #[must_use]
-    pub fn local(document: &Document, resources: &Resources, local: &Local, seen: Option<&ProjectObservation>) -> Self {
+    pub fn local(document: &Document, resources: &Resources, local: &Local, seen: Option<&Observation>) -> Self {
         let bindings = Bindings::new(&resources.instances);
         let applications = document
             .apps
@@ -326,7 +327,7 @@ impl Plan {
                             Err(error) => (ProcessSettings { port: app.serving_port(process), published: None, entry: None, ready: None }, Some(error.to_string())),
                         };
                         let restart = if process.once.is_task() { Restart::Never } else { Restart::Always };
-                        let keep = Keep { start: Start::Manual, restart, ready, stop: process.keep.stop, .. };
+                        let keep = Supervision { start: Start::Manual, restart, ready, stop: process.keep.stop, .. };
                         (
                             name.clone(),
                             Process {
@@ -355,7 +356,7 @@ impl Plan {
                 (app.id.name().clone(), selected.into_iter().map(Instance::<Member>::name).cloned().collect())
             })
             .collect();
-        let proxy = resources.instances.iter().find(|instance| instance.category == Category::ReverseProxy).map(Instance::<Member>::name).cloned();
+        let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::<Member>::name).cloned();
         let instances = resources
             .instances
             .iter()
@@ -370,11 +371,11 @@ impl Plan {
             .collect();
         let (containers, daemons) = units(resources, |()| None);
         let scope = Scope::Local { apply: effects(local), up, exec, observed: seen.map(observed) };
-        Self { backend: document.backend.clone(), environment: zirbana::literal!(Name, zirbana::identity::LOCAL), applications, instances, containers, daemons, scope }
+        Self { backend: document.backend.clone(), environment: zirbana::literal!(Name, zirbana::reference::LOCAL), applications, instances, containers, daemons, scope }
     }
 
     #[must_use]
-    pub fn named<'image>(document: &Document, environment: &Environment, placement: &Placement, images: impl IntoIterator<Item = &'image Image>, inventory: Inventory) -> Self {
+    pub fn named<'image>(document: &Document, environment: &Environment, placement: &Placement, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
         Self::project(document, environment, placement, images, inventory, |on| Some(on.name().clone()), |on| on.iter().map(|(machine, &count)| (machine.name().clone(), count)).collect())
     }
 
@@ -382,7 +383,7 @@ impl Plan {
         document: &Document,
         environment: &Environment,
         placement: &Placement<Candidates, Candidates>,
-        images: impl IntoIterator<Item = &'image Image>,
+        images: impl IntoIterator<Item = &'image PinnedImage>,
         inventory: Inventory,
     ) -> Self {
         Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
@@ -392,7 +393,7 @@ impl Plan {
         document: &Document,
         environment: &Environment,
         placement: &Placement<M, P>,
-        images: impl IntoIterator<Item = &'image Image>,
+        images: impl IntoIterator<Item = &'image PinnedImage>,
         inventory: Inventory,
         machine: impl Fn(&M) -> Option<Name>,
         copies: impl Fn(&P) -> BTreeMap<Name, NonZero<usize>>,
@@ -455,7 +456,7 @@ impl Plan {
             .collect();
         let images = images
             .into_iter()
-            .map(|image| ResolvedImage { reference: image.source.reference.clone(), registry: image.source.signer.as_ref().map(|signer| signer.host.to_string()), digest: image.digest.to_string() })
+            .map(|image| ResolvedImage { reference: image.reference.clone(), registry: image.credential.as_ref().map(|credential| credential.host.to_string()), digest: image.digest.to_string() })
             .sorted_unstable_by(|left, right| (&left.reference, &left.digest, &left.registry).cmp(&(&right.reference, &right.digest, &right.registry)))
             .collect();
         let scope = Scope::Named {
@@ -475,9 +476,9 @@ impl Plan {
     }
 }
 
-impl From<&Keep<Start, Restart, NonZero<u16>>> for Policy {
-    fn from(keep: &Keep<Start, Restart, NonZero<u16>>) -> Self {
-        let Keep { start, restart, attempts, ready, stop: Stop { signal, within } } = keep;
+impl From<&Supervision<Start, Restart, NonZero<u16>>> for Policy {
+    fn from(keep: &Supervision<Start, Restart, NonZero<u16>>) -> Self {
+        let Supervision { start, restart, attempts, ready, stop: Stop { signal, within } } = keep;
         let attempts = match attempts {
             Attempts::Unlimited => None,
             Attempts::Count(count) => Some(*count),
@@ -501,7 +502,7 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
                 Err(error) => (None, None, None, Some(error.to_string())),
             };
             let role = need.client_type.map(|client| client.to_string()).or_else(|| need.request.queue_role().map(|role| role.to_string()));
-            (key.to_string(), Need { category: need.category, process, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), instance, owner, unresolved })
+            (key.to_string(), Need { category: need.kind, process, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), instance, owner, unresolved })
         })
         .collect();
     let overrides = environment.and_then(|environment| environment.settings.iter().find(|set| set.app == app.id));
@@ -510,9 +511,9 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
         .iter()
         .map(|(key, setting)| {
             let reference = match setting {
-                zirbana::application::Setting::Secret => SettingReference { source: "input", input: Some(app_secret(&app.id, key)) },
-                zirbana::application::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingReference { source: "environment", input: None },
-                zirbana::application::Setting::Plain(_) => SettingReference { source: "declaration", input: None },
+                zirbana::app::Setting::Secret => SettingReference { source: "input", input: Some(app_variable(&app.id, key)) },
+                zirbana::app::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingReference { source: "environment", input: None },
+                zirbana::app::Setting::Plain(_) => SettingReference { source: "declaration", input: None },
             };
             (VariableName::from(key), reference)
         })
@@ -553,7 +554,7 @@ fn units<M, P>(resources: &Resources<M, P>, machine: impl Fn(&M) -> Option<Name>
 }
 
 fn service<P>(instance: &Instance<P>, member: Option<Member>, on: Option<Name>, form: Option<Form>, major: Option<NonZero<u16>>) -> Service {
-    let ready = member.and_then(|member| zirbana::catalog::form(instance.category, member)).map_or_else(BTreeMap::new, |service| service.readiness());
+    let ready = member.map_or_else(Default::default, readiness);
     Service {
         id: instance.declared().cloned(),
         name: instance.name().clone(),
@@ -591,9 +592,9 @@ fn owned(share: &Share, postgres: bool) -> Owned {
             if postgres {
                 let read = engine_role(spelling, EngineRole::Reader);
                 let migration = structure.as_ref().map(|_| vec![engine_role(spelling, EngineRole::Migrator)]);
-                let (work, _) = worked(queues, streams);
+                let (queues, _) = queue_definitions(queues, streams);
                 roles_by_use.extend([Some(("writer", vec![spelling.clone()])), Some(("reader", vec![read])), migration.map(|roles| ("migration", roles))].into_iter().flatten());
-                let mut roles = roles(spelling, &work);
+                let mut roles = roles(spelling, &queues);
                 roles_by_use.extend(roles.next().map(|mover| ("mover", vec![mover])));
                 let senders = roles.collect::<Vec<_>>();
                 roles_by_use.extend((!senders.is_empty()).then_some(("senders", senders)));

@@ -8,20 +8,21 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::definition::DocumentError;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::host::paths::EngineHome;
-use zirbana::host::{self, Os, SYSTEM};
-use zirbana::identity::{Kind, ProcessReference};
-use zirbana::literal;
+use zirbana::host::{Os, SYSTEM};
 use zirbana::names::Name;
+use zirbana::project::DocumentError;
+use zirbana::reference::{Kind, ProcessReference};
 use zirbana::registry::Registry;
-use zirbana::secret::Secret;
+use zirbana::{daemon, literal};
 use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth};
 use zirbana_build::registry::Credential;
+use zirbana_deployment::accounts::credentials::Secret;
 use zirbana_deployment::inventory::Inventory;
 use zirbana_deployment::report::local::Action;
 use zirbana_deployment::report::{Local, Plan, Scope};
+use zirbana_deployment::accounts::requirements::unheld;
 use zirbana_docker::container::Wanted;
 use zirbana_docker::guest::Guest;
 use zirbana_docker::rollout::{ProjectObservation, Steps};
@@ -30,7 +31,6 @@ use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::scheduling::{Evidence, Limits, Resource, Workload};
-use zirbana_placement::secrets::unheld;
 use zirbana_service_manager::SupervisorError;
 use zirbana_service_manager::housekeeping::{Install, timer};
 use zirbana_service_manager::jobs::{self, Act, Change, File, JobKey, Observed, Shown, State, Status};
@@ -99,7 +99,7 @@ fn credentials_require_one_complete_set_in_scope_and_keep_each_missing_owner(#[c
     let wanted = [owner("backend")?, owner("primary")?, owner("standby")?];
     let expected = missing
         .iter()
-        .map(|name| owner(name).map(|(secret, subject)| Refusal::Unresolved { subject, names: Subject::Secret(secret), within: Box::new(Subject::Local) }))
+        .map(|name| owner(name).map(|(secret, subject)| Refusal::Unresolved { subject, names: Subject::Secret(secret.to_string()), within: Box::new(Subject::Local) }))
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(unheld(wanted, |name| held.contains(&name), false, &Subject::Local), NEVec::try_from_vec(expected).map_or(Ok(()), Err), "held {held:?}");
     Ok(())
@@ -224,17 +224,17 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
     let observed = Observed {
         held: jobs::files(Os::Linux, prefix, exporter, home)?.into_iter().map(|(path, file)| (path, file.bytes)).collect(),
         loaded: BTreeMap::from([
-            (JobKey::new(format!("{prefix}sync"), host::Scope::System), running()),
-            (JobKey::new(format!("{prefix}relay"), host::Scope::User), running()),
-            (JobKey::new(format!("{prefix}exporter"), host::Scope::User), running()),
+            (JobKey::new(format!("{prefix}sync"), daemon::Scope::System), running()),
+            (JobKey::new(format!("{prefix}relay"), daemon::Scope::User), running()),
+            (JobKey::new(format!("{prefix}exporter"), daemon::Scope::User), running()),
         ]),
-        offline: BTreeSet::from([host::Scope::System]),
+        offline: BTreeSet::from([daemon::Scope::System]),
         ..Observed::default()
     };
     let daemons = jobs::plan(Os::Linux, prefix, home, &resources.daemons, &observed, &Subject::Local).map_err(Failure::Daemons)?;
     let install = vec![
-        Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", host::Scope::User, Act::Reload(BTreeMap::new())) },
-        Install { version: "2.1.0".to_owned(), differs: false, timer: change("zirbana.tend.system", host::Scope::System, Act::Load(BTreeMap::new())) },
+        Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", daemon::Scope::User, Act::Reload(BTreeMap::new())) },
+        Install { version: "2.1.0".to_owned(), differs: false, timer: change("zirbana.tend.system", daemon::Scope::System, Act::Load(BTreeMap::new())) },
     ];
     let guest = Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];

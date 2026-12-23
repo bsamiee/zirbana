@@ -1,11 +1,10 @@
-#!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptions, SpawnOptionsWithoutStdio } from 'node:child_process';
-import { extname } from 'node:path';
 import { text } from 'node:stream/consumers';
-import { executable } from './kernel.ts';
+import { fileURLToPath } from 'node:url';
+import manifest from '#manifest' with { type: 'json' };
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 export interface Output {
     readonly status: number | null;
@@ -35,7 +34,7 @@ export class Engine {
         return spawn(this.path, args, {
             ...options,
             cwd: this.#directory,
-            env: environment(this.#environment),
+            env: { ...process.env, ...this.#environment },
             shell: false,
         });
     }
@@ -58,22 +57,5 @@ export class Engine {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const environment = (values?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
-    ...process.env,
-    ...values,
-    ZIRBANA_RUNNER: values?.['ZIRBANA_RUNNER'] ?? process.env['ZIRBANA_RUNNER'] ??
-        new URL(`definition${extname(import.meta.filename)}`, import.meta.url).href,
-});
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-if (import.meta.main) {
-    try {
-        const binary = executable();
-        if (process.execve === undefined) throw new Error(`Cannot replace the launcher with ${binary} on ${process.platform}`);
-        process.execve(binary, [binary, ...process.argv.slice(2)], environment());
-    } catch (error) {
-        console.error('error:', error instanceof Error ? error.message : error);
-        process.exitCode = 69;
-    }
-}
+export const executable = (): string =>
+    fileURLToPath(import.meta.resolve(`@${manifest.name}/cli-${process.platform}-${process.arch}/${manifest.name}`));

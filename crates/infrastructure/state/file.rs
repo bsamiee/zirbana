@@ -8,8 +8,8 @@ use secrecy::{ExposeSecret, SecretSlice};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::task::{self, JoinHandle};
+use zirbana::decoding;
 use zirbana::names::Name;
-use zirbana::wire;
 
 use crate::errors::{StateFailure, StateLocation, decoded, released};
 use crate::record::Record;
@@ -29,7 +29,7 @@ impl FileLock {
         let holder = holder.map(serde_json::to_vec).transpose()?.unwrap_or_default();
         task::spawn_blocking(move || {
             let (file, lock) = (path::absolute(file)?, path::absolute(lock)?);
-            zirbana_filesystem::create_dir_all(lock.parent().unwrap_or(&lock))?;
+            zirbana_filesystem::directories::create(lock.parent().unwrap_or(&lock))?;
             let mut held = fs_err::os::unix::fs::OpenOptionsExt::mode(fs_err::File::options().read(true).write(true).create(true).truncate(false), 0o600).open(&lock)?;
             while !granted(&lock, held.try_lock())? {
                 if !granted(&lock, held.try_lock_shared())? {
@@ -145,7 +145,7 @@ fn granted(lock: &Path, attempt: Result<(), TryLockError>) -> io::Result<bool> {
 fn read_holder(lock: &mut fs_err::File) -> io::Result<Option<Holder>> {
     let mut bytes = Vec::new();
     lock.read_to_end(&mut bytes)?;
-    Ok(wire::read(&bytes).ok())
+    Ok(decoding::read(&bytes).ok())
 }
 
 fn write_record(file: &Path, bytes: &SecretSlice<u8>) -> io::Result<()> { zirbana_filesystem::replace(file, 0o600, bytes.expose_secret()).map_err(|source| named(file, &source)) }

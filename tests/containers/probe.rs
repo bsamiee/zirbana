@@ -17,8 +17,7 @@ use zirbana::host::Os;
 use zirbana_docker::container::{Gate, helper};
 use zirbana_docker::project::Label;
 use zirbana_docker::readiness::tried;
-use zirbana_telemetry::docker::{Container, Measurements, Observation, observe};
-use zirbana_telemetry::errors::ContainerFailure;
+use zirbana_docker::statistics::{ContainerState, Measurements, Observation, SampleError, observe};
 
 use super::{Failure, PIN, docker_peer, logs, search};
 
@@ -104,12 +103,12 @@ enum Unexpected {
 
 type Point = (BTreeMap<String, String>, Option<number_data_point::Value>, u64);
 
-fn inspected(state: &Value, limits: &Value) -> Result<Container, Box<dyn core::error::Error>> {
+fn inspected(state: &Value, limits: &Value) -> Result<ContainerState, Box<dyn core::error::Error>> {
     let report = serde_path_to_error::deserialize(json!({"State": state, "HostConfig": limits, "RestartCount": 3}))?;
-    Ok(Container::new(report, "2026-12-19T11:08:01Z".parse()?)?)
+    Ok(ContainerState::new(report, "2026-12-19T11:08:01Z".parse()?)?)
 }
 
-fn sampled(container: Option<&Container>) -> Result<Measurements, Box<dyn core::error::Error>> {
+fn sampled(container: Option<&ContainerState>) -> Result<Measurements, Box<dyn core::error::Error>> {
     let frame = serde_path_to_error::deserialize(json!({
         "read": "2026-12-19T11:08:00.123456789Z",
         "preread": "2026-12-19T11:07:58.123456789Z",
@@ -269,9 +268,9 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
             (&Method::Get, Some("collector-retired/json"))
         ]
     );
-    assert_matches!(exited.sample, Err(ContainerFailure::Docker(Error::DockerResponseServerError { status_code: 500, message })) if message == "cgroup collector stalled");
+    assert_matches!(exited.sample, Err(SampleError::Docker(Error::DockerResponseServerError { status_code: 500, message })) if message == "cgroup collector stalled");
     assert_eq!(exited.container?.exit_code, Some(27));
-    assert_matches!(retired.container, Err(ContainerFailure::Docker(Error::DockerResponseServerError { status_code: 404, message })) if message == "container removed during observation");
+    assert_matches!(retired.container, Err(SampleError::Docker(Error::DockerResponseServerError { status_code: 404, message })) if message == "container removed during observation");
     let sample = retired.sample?.ok_or("the sample preceded removal")?;
     assert_eq!((sample.cpu_total_ns, sample.cores_since, sample.total_cores), (Some(421), None, None));
     Ok(())
@@ -285,7 +284,7 @@ fn a_stopped_container_retains_its_exit_and_health_without_fake_resource_measure
         &json!({"Memory": 4096, "NetworkMode": "host"}),
     )?;
     let running = inspected(&json!({"Status": "running"}), &json!({}))?;
-    assert_matches!((blank(Some(&exited)), blank(Some(&running)), blank(None)), (Ok(None), Err(ContainerFailure::NoSample), Err(ContainerFailure::NoSample)));
+    assert_matches!((blank(Some(&exited)), blank(Some(&running)), blank(None)), (Ok(None), Err(SampleError::NoSample), Err(SampleError::NoSample)));
     let observation = Observation { sample: blank(Some(&exited)), container: Ok(exited) };
     let wire = serde_json::to_value(&observation)?;
     assert_eq!(wire.get("sample"), Some(&Value::Null));

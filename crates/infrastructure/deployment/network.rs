@@ -16,25 +16,29 @@ use uuid::Uuid;
 use validated::Validated;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::network::vpc::VirtualNetwork;
+use zirbana::network::Vpc;
+use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_compute::machines::NetworkAttachment;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
-use zirbana_vendors::VendorsError;
-use zirbana_vendors::account::{Accounts, Provider};
-use zirbana_vendors::compute::lifecycle::Completion;
-use zirbana_vendors::network::{Attachment, Instance, Outcome, Receipt, Route, RouteTable, Scope};
+use zirbana_virtual_networks::nat_gateways::NatGateway;
+use zirbana_virtual_networks::peerings::Peering;
+use zirbana_virtual_networks::routes::RouteTable;
+use zirbana_virtual_networks::{Outcome, networks};
 
 use crate::DeploymentError;
+use crate::accounts::Accounts;
+use crate::network::provider_network::{ProviderNetwork, droplet_routes};
 
 // --- [OBSERVATIONS] --------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Network {
     pub provider: Option<Provider>,
-    pub instance: Option<Instance>,
-    pub subnets: BTreeMap<IpNet, Option<Instance>>,
-    pub routes: BTreeMap<IpNet, BTreeSet<Route>>,
+    pub instance: Option<networks::Network>,
+    pub subnets: BTreeMap<IpNet, Option<networks::Network>>,
+    pub routes: BTreeMap<IpNet, BTreeSet<zirbana_virtual_networks::routes::digitalocean::Route>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub retirements: BTreeMap<IpNet, BTreeSet<IpNet>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -49,9 +53,9 @@ pub(crate) async fn observe(backend: &Name, environment: &Environment, accounts:
         .map(async |declared| {
             let name = ownership(backend, environment, declared);
             let observed = async {
-                let vpc = request(accounts, declared, &name)?;
+                let vpc = request(accounts, declared, name).await?;
                 let instance = match &vpc {
-                    Some(vpc) => vpc.observe().await?,
+                    Some(vpc) => vpc.read().await?,
                     None => None,
                 };
                 let (nat, peerings) =
@@ -75,18 +79,15 @@ pub(crate) async fn observe(backend: &Name, environment: &Environment, accounts:
                     let observed = match (&vpc, &instance) {
                         (Some(vpc), Some(parent)) if parent.ready => {
                             let target = vpc.subnet(parent, subnet);
-                            let observed = target.observe().await?;
-                            match observed.as_ref() {
-                                Some(observed) if observed.ready => match target.cloud_routes(observed) {
-                                    Some(cloud) => {
-                                        cloud_routes.insert(subnet.cidr, cloud.observe().await?);
-                                    }
-                                    None if !subnet.routes.is_empty() || subnet.nat.is_some() || !removed.is_empty() => {
-                                        routes.insert(subnet.cidr, target.routes(observed)?.observe().await?);
-                                    }
-                                    None => (),
-                                },
-                                _ => (),
+                            let observed = target.read().await?;
+                            if let Some(observed) = observed.as_ref().filter(|observed| observed.ready) {
+                                if let Some(tables) = target.routes(observed) {
+                                    cloud_routes.insert(subnet.cidr, tables.read().await?);
+                                } else if (!subnet.routes.is_empty() || subnet.nat.is_some() || !removed.is_empty())
+                                    && let Some(droplets) = droplet_routes(&vpc.networks, parent, observed)?
+                                {
+                                    routes.insert(subnet.cidr, droplets.list().await?);
+                                }
                             }
                             observed
                         }
@@ -97,7 +98,7 @@ pub(crate) async fn observe(backend: &Name, environment: &Environment, accounts:
                     }
                     subnets.insert(subnet.cidr, observed);
                 }
-                Ok(Network { provider: vpc.as_ref().map(Scope::provider), instance, subnets, routes, retirements, cloud_routes, policies })
+                Ok(Network { provider: vpc.as_ref().map(ProviderNetwork::provider), instance, subnets, routes, retirements, cloud_routes, policies })
             }
             .await;
             (declared.name.clone(), observed)
@@ -117,7 +118,7 @@ pub(crate) async fn prepare(
     revision: Revision,
     claim: &mut Claim<'_>,
     (bound, deadline): (NonZero<usize>, Instant),
-) -> Result<(BTreeMap<Name, Attachment>, BTreeSet<(Name, Name)>), DeploymentError> {
+) -> Result<(BTreeMap<Name, NetworkAttachment>, BTreeSet<(Name, Name)>), DeploymentError> {
     let observed = observe(backend, environment, accounts, Some(claim.state()), bound)
         .await
         .into_iter()
@@ -151,7 +152,7 @@ pub(crate) async fn prepare(
     for declared in &environment.networks {
         let owner = ownership(backend, environment, declared);
         let result = async {
-            let Some(vpc) = request(accounts, declared, &owner)? else { return Ok(()) };
+            let Some(vpc) = request(accounts, declared, owner).await? else { return Ok(()) };
             let snapshot = observed.get(&declared.name).ok_or_else(|| refuse(&declared.name, "no provider observation was recorded"))?;
             let target = OperationTarget::VirtualNetwork(declared.name.clone());
             let instance = Resource { network: &declared.name, revision, target }
@@ -159,7 +160,7 @@ pub(crate) async fn prepare(
                     (snapshot.instance.clone(), vpc.existing().is_some()),
                     vpc.provider(),
                     |instance| vpc.matches(instance),
-                    (async |attempt| vpc.create(attempt).await, async |receipt| vpc.status(receipt).await, async || vpc.observe().await),
+                    (async |attempt| vpc.create(attempt).await, async |receipt| vpc.status(receipt).await, async || vpc.read().await),
                     claim,
                     deadline,
                 )
@@ -169,22 +170,25 @@ pub(crate) async fn prepare(
                 let requested = vpc.subnet(&instance, subnet);
                 let child = OperationTarget::Subnet { network: declared.name.clone(), subnet: subnet.cidr };
                 let current = match (snapshot.subnets.get(&subnet.cidr).and_then(Clone::clone), snapshot.instance.as_ref().is_some_and(|parent| parent.ready)) {
-                    (None, false) if requested.observed_only() => requested.observe().await?,
+                    (None, false) if requested.is_adopted() => requested.read().await?,
                     (current, _) => current,
                 };
                 let result = Resource { network: &declared.name, revision, target: child }
                     .instance(
-                        (current, requested.observed_only()),
+                        (current, requested.is_adopted()),
                         vpc.provider(),
                         |found| requested.matches(found),
-                        (async |attempt| requested.create(attempt).await, async |receipt| requested.status(receipt).await, async || requested.observe().await),
+                        (async |attempt| requested.create(attempt).await, async |receipt| requested.status(receipt).await, async || requested.read().await),
                         claim,
                         deadline,
                     )
                     .await;
                 match result {
                     Ok(connected) => attachments.extend(subnet.machines.iter().map(|machine| {
-                        (machine.name().clone(), Attachment { provider: vpc.provider(), vpc: instance.id.clone(), subnet: connected.id.clone(), forwarding: gateways.contains(machine.name()) })
+                        (
+                            machine.name().clone(),
+                            NetworkAttachment { provider: vpc.provider(), network: instance.id.clone(), subnet: connected.id.clone(), ip_forwarding: gateways.contains(machine.name()) },
+                        )
                     })),
                     Err(error @ DeploymentError::Store(_)) => return Err(error),
                     Err(error) => refusals.push((declared.name.clone(), error)),
@@ -216,17 +220,17 @@ impl Resource<'_> {
 
     async fn instance(
         &self,
-        (observed, adopted): (Option<Instance>, bool),
+        (observed, adopted): (Option<networks::Network>, bool),
         provider: Provider,
-        matches: impl Fn(&Instance) -> bool,
+        matches: impl Fn(&networks::Network) -> bool,
         (create, status, observe): (
-            impl AsyncFnOnce(Uuid) -> Result<Outcome<Instance>, VendorsError>,
-            impl AsyncFn(&Receipt) -> Result<Completion, VendorsError>,
-            impl AsyncFn() -> Result<Option<Instance>, VendorsError>,
+            impl AsyncFnOnce(Uuid) -> Result<Outcome<networks::Network>, ProviderError>,
+            impl AsyncFn(&zirbana_virtual_networks::Operation) -> Result<Progress, ProviderError>,
+            impl AsyncFn() -> Result<Option<networks::Network>, ProviderError>,
         ),
         claim: &mut Claim<'_>,
         deadline: Instant,
-    ) -> Result<Instance, DeploymentError> {
+    ) -> Result<networks::Network, DeploymentError> {
         let successful = async {
             let waited = match latest(claim.state(), &self.target).filter(|(_, operation)| operation.outcome().is_none()).map(|(_, operation)| provider_operation(operation)).transpose()?.flatten() {
                 Some((_, receipt)) => Some(self.wait(&status, &observe, Some(&receipt), None).await?),
@@ -239,14 +243,14 @@ impl Resource<'_> {
                     observed,
                     adopted,
                     provider,
-                    |instance: &Instance| instance.identity.clone(),
-                    (create, async |receipt: &Receipt| if check_pending { status(receipt).await } else { Ok(Completion::Finished) }),
+                    |instance: &networks::Network| instance.identity.clone(),
+                    (create, async |operation: &zirbana_virtual_networks::Operation| if check_pending { status(operation).await } else { Ok(Progress::Finished) }),
                     claim,
                 )
                 .await?;
             let instance = match outcome {
                 Outcome::Ready(instance) => instance,
-                Outcome::Pending { receipt, .. } => self.wait(&status, &observe, Some(&receipt), None).await?,
+                Outcome::Pending { operation, .. } => self.wait(&status, &observe, Some(&operation), None).await?,
             };
             let instance = if instance.ready {
                 instance
@@ -262,22 +266,22 @@ impl Resource<'_> {
 
     async fn wait(
         &self,
-        status: impl AsyncFn(&Receipt) -> Result<Completion, VendorsError>,
-        observe: impl AsyncFn() -> Result<Option<Instance>, VendorsError>,
-        mut pending: Option<&Receipt>,
+        status: impl AsyncFn(&zirbana_virtual_networks::Operation) -> Result<Progress, ProviderError>,
+        observe: impl AsyncFn() -> Result<Option<networks::Network>, ProviderError>,
+        mut pending: Option<&zirbana_virtual_networks::Operation>,
         identity: Option<&str>,
-    ) -> Result<Instance, DeploymentError> {
+    ) -> Result<networks::Network, DeploymentError> {
         use backon::{BackoffBuilder, ExponentialBuilder};
         let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
         loop {
             let expired = match pending {
                 Some(receipt) => match status(receipt).await? {
-                    Completion::Pending => None,
-                    Completion::Finished => {
+                    Progress::Pending => None,
+                    Progress::Finished => {
                         pending = None;
                         Some(None)
                     }
-                    Completion::Expired => {
+                    Progress::Expired => {
                         pending = None;
                         Some(Some(receipt))
                     }
@@ -309,12 +313,12 @@ impl Resource<'_> {
         adopted: bool,
         provider: Provider,
         identity: impl Fn(&T) -> String,
-        (create, status): (impl AsyncFnOnce(Uuid) -> Result<Outcome<T>, VendorsError>, impl AsyncFnOnce(&Receipt) -> Result<Completion, VendorsError>),
+        (create, status): (impl AsyncFnOnce(Uuid) -> Result<Outcome<T>, ProviderError>, impl AsyncFnOnce(&zirbana_virtual_networks::Operation) -> Result<Progress, ProviderError>),
         claim: &mut Claim<'_>,
     ) -> Result<(OperationId, T), DeploymentError> {
         match self.acquire_step(observed, adopted, provider, identity, (create, status), claim).await? {
             (id, Outcome::Ready(value)) => Ok((id, value)),
-            (_, Outcome::Pending { resource, receipt }) => Err(refuse(self.network, format!("{} is awaiting provider operation {receipt} for {resource}", self.target))),
+            (_, Outcome::Pending { resource, operation }) => Err(refuse(self.network, format!("{} is awaiting provider operation {operation} for {resource}", self.target))),
         }
     }
 
@@ -324,7 +328,7 @@ impl Resource<'_> {
         adopted: bool,
         provider: Provider,
         identity: impl Fn(&T) -> String,
-        (create, status): (impl AsyncFnOnce(Uuid) -> Result<Outcome<T>, VendorsError>, impl AsyncFnOnce(&Receipt) -> Result<Completion, VendorsError>),
+        (create, status): (impl AsyncFnOnce(Uuid) -> Result<Outcome<T>, ProviderError>, impl AsyncFnOnce(&zirbana_virtual_networks::Operation) -> Result<Progress, ProviderError>),
         claim: &mut Claim<'_>,
     ) -> Result<(OperationId, Outcome<T>), DeploymentError> {
         let action = if adopted { OperationAction::Adopt } else { OperationAction::Create };
@@ -332,7 +336,7 @@ impl Resource<'_> {
         if let Some((_, held)) = prior
             && held.outcome().is_none()
             && let Some((locator, receipt)) = provider_operation(held)?
-            && status(&receipt).await? == Completion::Pending
+            && status(&receipt).await? == Progress::Pending
         {
             return Err(self.refuse(&format!("is pending at {provider} for {locator} ({receipt})")));
         }
@@ -392,8 +396,8 @@ async fn receive(claim: &mut Claim<'_>, id: &OperationId, identity: String, evid
 }
 
 async fn pending_outcome<T>(claim: &mut Claim<'_>, id: &OperationId, outcome: Outcome<T>) -> Result<Outcome<T>, DeploymentError> {
-    if let Outcome::Pending { resource, receipt } = &outcome {
-        claim.receive(id, NativeReceipt::ProviderOperation { locator: resource.clone(), operation: serde_json::to_value(receipt)? }).await?;
+    if let Outcome::Pending { resource, operation } = &outcome {
+        claim.receive(id, NativeReceipt::ProviderOperation { locator: resource.clone(), operation: serde_json::to_value(operation)? }).await?;
     }
     Ok(outcome)
 }
@@ -401,11 +405,11 @@ async fn pending_outcome<T>(claim: &mut Claim<'_>, id: &OperationId, outcome: Ou
 async fn completed<T>(claim: &mut Claim<'_>, id: &OperationId, network: &Name, outcome: Outcome<T>) -> Result<T, DeploymentError> {
     match pending_outcome(claim, id, outcome).await? {
         Outcome::Ready(value) => Ok(value),
-        Outcome::Pending { resource, receipt } => Err(refuse(network, format!("{} is awaiting provider operation {receipt} for {resource}", id.target))),
+        Outcome::Pending { resource, operation } => Err(refuse(network, format!("{} is awaiting provider operation {operation} for {resource}", id.target))),
     }
 }
 
-fn provider_operation(held: &Operation) -> Result<Option<(&str, Receipt)>, DeploymentError> {
+fn provider_operation(held: &Operation) -> Result<Option<(&str, zirbana_virtual_networks::Operation)>, DeploymentError> {
     match held.receipts().last() {
         Some(NativeReceipt::ProviderOperation { locator, operation }) => Ok(Some((locator, serde_path_to_error::deserialize(operation)?))),
         _ => Ok(None),
@@ -418,13 +422,13 @@ pub(crate) async fn repair(
     accounts: &Accounts,
     claim: &mut Claim<'_>,
     operation: &OperationId,
-    connection: Option<&zirbana_ssh::connection::Connection>,
+    connection: Option<&zirbana_ssh::Client>,
 ) -> Result<bool, DeploymentError> {
     let (name, prefix) = match &operation.target {
         OperationTarget::VirtualNetwork(name) => (name, None),
         OperationTarget::Subnet { network, subnet } => (network, Some(subnet)),
         OperationTarget::SubnetRoute { network, subnet, destination } => match environment.networks.iter().find(|declared| declared.name == *network).and_then(|declared| declared.provider.as_ref()) {
-            Some(zirbana::network::vpc::NetworkProvider::Digitalocean { .. }) => return routes::repair(environment, accounts, claim, operation, network, *subnet, *destination).await,
+            Some(zirbana::network::Provider::Digitalocean { .. }) => return routes::repair(environment, accounts, claim, operation, network, *subnet, *destination).await,
             Some(_) => return cloud::repair(backend, environment, accounts, claim, operation).await,
             None => return Ok(false),
         },
@@ -447,30 +451,30 @@ pub(crate) async fn repair(
         NativeReceipt::ProviderAllocation { identity, receipt } => Some((identity, receipt)),
         _ => None,
     }) {
-        Some((identity, receipt)) => Some((identity, serde_path_to_error::deserialize::<_, Instance>(receipt)?)),
+        Some((identity, receipt)) => Some((identity, serde_path_to_error::deserialize::<_, networks::Network>(receipt)?)),
         None if pending.is_some() => None,
         None => return Ok(false),
     };
     let declared = environment.networks.iter().find(|network| network.name == *name).ok_or_else(|| refuse(name, "the operation's declared network is missing"))?;
     let owner = ownership(backend, environment, declared);
-    let Some(vpc) = request(accounts, declared, &owner)? else { return Ok(false) };
+    let Some(vpc) = request(accounts, declared, owner).await? else { return Ok(false) };
     if let (None, Some((_, receipt))) = (prefix, &pending)
-        && vpc.status(receipt).await? == Completion::Pending
+        && vpc.status(receipt).await? == Progress::Pending
     {
         return Ok(false);
     }
-    let Some(network) = vpc.observe().await?.filter(|observed| observed.ready && vpc.matches(observed)) else { return Ok(false) };
+    let Some(network) = vpc.read().await?.filter(|observed| observed.ready && vpc.matches(observed)) else { return Ok(false) };
     let observed = match prefix {
         None => network,
         Some(prefix) => {
             let subnet = declared.subnets.iter().find(|subnet| subnet.cidr == *prefix).ok_or_else(|| refuse(name, format!("the operation's subnet {prefix} is missing")))?;
             let segment = vpc.subnet(&network, subnet);
             if let Some((_, receipt)) = &pending
-                && segment.status(receipt).await? == Completion::Pending
+                && segment.status(receipt).await? == Progress::Pending
             {
                 return Ok(false);
             }
-            let Some(observed) = segment.observe().await?.filter(|observed| observed.ready && segment.matches(observed)) else { return Ok(false) };
+            let Some(observed) = segment.read().await?.filter(|observed| observed.ready && segment.matches(observed)) else { return Ok(false) };
             observed
         }
     };
@@ -498,25 +502,21 @@ fn retained<T: DeserializeOwned>(state: &Snapshot, target: &OperationTarget) -> 
 
 // --- [IDENTITY] ------------------------------------------------------------------------
 
-fn ownership(backend: &Name, environment: &Environment, network: &VirtualNetwork) -> String { label(format_args!("{backend}/{}/{}", environment.id.name(), network.name)) }
+fn ownership(backend: &Name, environment: &Environment, network: &Vpc) -> String { label(format_args!("{backend}/{}/{}", environment.id.name(), network.name)) }
 
 fn label(identity: fmt::Arguments<'_>) -> String {
     let digest = Hash::hash(identity.to_string().as_bytes());
     format!("n-{}", hex::encode(&digest[..12]))
 }
 
-fn request<'declaration>(accounts: &Accounts, declared: &'declaration VirtualNetwork, owner: &'declaration str) -> Result<Option<Scope<'declaration>>, DeploymentError> {
-    let vpc = Scope::new(accounts, declared, owner);
-    vpc.as_ref().is_none_or(Scope::supports_creation).ok_or_else(|| refuse(&declared.name, "the provider cannot create the requested address ranges"))?;
-    let provider = vpc.as_ref().map(Scope::provider);
-    for route in declared.subnets.iter().flat_map(|subnet| &subnet.routes) {
-        match provider {
-            Some(Provider::Digitalocean) if matches!(route.to, IpNet::V4(_)) => (),
-            Some(Provider::Aws | Provider::Azure | Provider::Google) => (),
-            _ => return Err(refuse(&declared.name, format!("the provider cannot reconcile subnet-scoped route {}", route.to))),
-        }
+async fn request<'definition>(accounts: &Accounts, declared: &'definition Vpc, owner: String) -> Result<Option<ProviderNetwork<'definition>>, DeploymentError> {
+    let network = ProviderNetwork::open(accounts, declared, owner).await?;
+    match &network {
+        Some(network) => network.check()?,
+        None if declared.subnets.iter().any(|subnet| !subnet.routes.is_empty()) => return Err(refuse(&declared.name, "subnet-scoped routes need a provider")),
+        None => {}
     }
-    Ok(vpc)
+    Ok(network)
 }
 
 fn refuse(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }
@@ -528,12 +528,13 @@ pub mod connectivity;
 mod digitalocean;
 mod forwarding;
 mod peering;
+mod provider_network;
 mod routes;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Policies {
-    pub peerings: BTreeMap<Name, Option<zirbana_vendors::network::PeeringConnection>>,
-    pub nat: BTreeMap<IpNet, Option<zirbana_vendors::network::digitalocean::NatGateway>>,
+    pub peerings: BTreeMap<Name, Option<Peering>>,
+    pub nat: BTreeMap<IpNet, Option<NatGateway>>,
 }
 
 impl Policies {
@@ -543,8 +544,8 @@ pub(crate) async fn reconcile_routes(
     (backend, environment): (&Name, &Environment),
     accounts: &Accounts,
     planned: &BTreeMap<Name, Network>,
-    attachments: &BTreeMap<Name, Attachment>,
-    connections: &BTreeMap<Name, zirbana_ssh::connection::Connection>,
+    attachments: &BTreeMap<Name, NetworkAttachment>,
+    connections: &BTreeMap<Name, zirbana_ssh::Client>,
     (revision, deadline): (Revision, Instant),
     claim: &mut Claim<'_>,
 ) -> Result<(), DeploymentError> {

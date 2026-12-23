@@ -5,16 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use url::Url;
 
-use crate::local::UserName;
-use crate::names::VariableName;
+use crate::names::{UserName, VariableName};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const CLIENT_IDENTITY: &str = "INCUS_CLIENT_IDENTITY";
-pub const SERVER_CA: &str = "INCUS_SERVER_CA";
-pub const CREDENTIAL: &[&[&str]] = &[&[CLIENT_IDENTITY]];
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -36,16 +29,6 @@ pub enum Endpoint {
     Https(#[serde(deserialize_with = "https_endpoint")] Url),
 }
 
-impl Endpoint {
-    #[must_use]
-    pub const fn credential(&self) -> Option<&'static [&'static [&'static str]]> {
-        match self {
-            Self::Unix(_) => None,
-            Self::Https(_) => Some(CREDENTIAL),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "IncusLaunch", description = "Provision a virtual machine from an Incus image.")]
@@ -63,7 +46,7 @@ pub struct Launch {
     pub private: Option<bool>,
 }
 
-// --- [DECODERS] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn unix_socket<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
     let path = PathBuf::deserialize(deserializer)?;
