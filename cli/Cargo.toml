@@ -85,11 +85,9 @@ cargo_metadata.workspace = true
 hex.workspace = true
 jsonrpsee-types.workspace = true
 microlp.workspace = true
-nodejs-semver.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 oci-client.workspace = true
 oci-spec.workspace = true
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"] }
 plist.workspace = true
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng", "sys_rng"] }

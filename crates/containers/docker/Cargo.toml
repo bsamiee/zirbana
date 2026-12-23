@@ -15,6 +15,11 @@ doctest = false
 bench = false
 
 [[test]]
+name = "docker"
+path = "../../../tests/crates/containers/docker/main.rs"
+required-features = ["opentelemetry"]
+
+[[test]]
 name = "host"
 path = "../../../tests/crates/containers/docker/host/main.rs"
 
@@ -66,7 +71,13 @@ zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
+opentelemetry-proto.workspace = true
+proptest.workspace = true
+rstest.workspace = true
+tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros"] }
+url.workspace = true
 
 [lints]
 workspace = true

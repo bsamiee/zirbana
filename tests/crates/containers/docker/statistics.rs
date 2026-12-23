@@ -8,11 +8,10 @@ use bollard::models::ContainerStatsResponse;
 use opentelemetry_proto::tonic::common::v1::any_value;
 use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
 use serde_json::{Value, json};
-use tiny_http::{Method, Response};
+use tiny_http::{Method, Response, Server};
 use tokio::time::Instant;
 use zirbana_docker::statistics::{ContainerState, Measurements, Observation, SampleError, observe};
-
-use super::docker_peer;
+use zirbana_docker::{Docker, Host};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -150,7 +149,10 @@ fn a_restart_invalidates_the_cpu_window_and_a_shared_namespace_owns_no_interface
 
 #[tokio::test]
 async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<(), Box<dyn core::error::Error>> {
-    let (_home, docker, peer) = docker_peer()?;
+    let home = tempfile::tempdir_in("/tmp")?;
+    let socket = home.path().join("docker.sock");
+    let peer = Server::http_unix(&socket).map_err(io::Error::other)?;
+    let docker = Docker::connect(Host::socket(&socket))?;
     let deadline = Duration::from_secs(8);
     let sampler = tokio::task::spawn_blocking(move || {
         let replies = [

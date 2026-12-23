@@ -1,24 +1,15 @@
-mod access;
-mod bases;
-mod deadline;
 mod execution;
 mod guest;
 mod parts;
-mod probe;
 mod proxy;
 
 use core::assert_matches;
 use core::convert::identity;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{io, slice};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE;
-use bollard::auth::DockerCredentials;
-use bollard::errors::Error;
 use bollard::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Network,
     NetworkSettings, PortBinding, RestartPolicy, RestartPolicyNameEnum,
@@ -29,7 +20,6 @@ use oci_spec::OciSpecError;
 use oci_spec::image::{Platform, PlatformBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
-use tiny_http::{Method, Response, Server};
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::Container;
 use zirbana::errors::{InvalidValue, Refusal};
@@ -43,12 +33,11 @@ use zirbana_docker::containers::health::probe_image;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Plan};
-use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Docker, DockerError, Gateway, ImageReference, Project};
+use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, DockerError, Gateway, ImageReference, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_project_tests::decode;
-use zirbana_registry::credentials::HostCredential;
-use zirbana_registry::{Credential, Host, PinnedImage, RegistryError};
+use zirbana_registry::{PinnedImage, RegistryError};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -115,13 +104,6 @@ pub(crate) fn tools() -> Result<Project, Failure> { Ok(project(&Name::try_new("t
 pub(crate) fn platform(arch: &str) -> Result<Platform, Failure> { Ok(PlatformBuilder::default().os("linux").architecture(arch).build()?) }
 
 pub(crate) fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> { pairs.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
-
-fn docker_peer() -> Result<(tempfile::TempDir, Docker, Server), Failure> {
-    let home = tempfile::tempdir_in("/tmp")?;
-    let socket = home.path().join("docker.sock");
-    let peer = Server::http_unix(&socket).map_err(io::Error::other)?;
-    Ok((home, Docker::connect(zirbana_docker::Host::socket(&socket))?, peer))
-}
 
 pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Supervision<Start, Restart, NonZero<u16>>>, Failure> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:{name}","image":"busybox:1.37.0"{fields}}}]}}}}"#))?;
@@ -492,91 +474,4 @@ fn only_the_same_expiry_policy_and_project_carry_a_prior_deadline_across_replace
         .unzip();
     assert_eq!(measured, expected);
     Ok(())
-}
-
-// --- [IMAGES]
-
-#[rstest]
-#[case::basic(Credential::new("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
-#[case::bearer(Credential::bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
-#[tokio::test]
-async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_identity(#[case] credential: Credential, #[case] expected: [Option<&str>; 3]) -> Result<(), Box<dyn core::error::Error>> {
-    let application = pinned(IMAGE)?;
-    let image = PinnedImage { credential: Some(HostCredential { host: Host::DOCKER_HUB, credential }), ..application };
-    let search = search("", Os::Linux)?;
-    let plan = Plan::new(&tools()?, slice::from_ref(&search), &[], &Observation::default())?;
-    let acquired = plan.images([&image])?;
-    let [image] = acquired.as_slice() else { return Err("one acquisition for the requested image".into()) };
-    assert_eq!(image.to_string(), format!("{IMAGE} with the credential of docker.io"));
-    let shown = format!("{image:?}");
-    assert!(expected.into_iter().flatten().all(|piece| !shown.contains(piece)));
-
-    let (_home, docker, peer) = docker_peer()?;
-    let deadline = Duration::from_secs(8);
-    let server = tokio::task::spawn_blocking(move || {
-        let replies = [
-            (404, r#"{"message":"No such image"}"#.to_owned()),
-            (200, "{\"status\":\"Pull complete\"}\n".to_owned()),
-            (200, json!({"Id": format!("sha256:{}", "1".repeat(64)), "RepoDigests": [IMAGE]}).to_string()),
-        ];
-        replies
-            .into_iter()
-            .map(|(status, reply)| {
-                let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next image operation"))?;
-                let auth = request.headers().iter().find(|header| header.field.equiv("X-Registry-Auth")).map(|header| header.value.as_str().to_owned());
-                let observed = (request.method().clone(), request.url().to_owned(), auth);
-                request.respond(Response::from_string(reply).with_status_code(status))?;
-                Ok(observed)
-            })
-            .collect::<io::Result<Vec<_>>>()
-    });
-    let (attempted, observed) = tokio::join!(tokio::time::timeout(deadline, docker.acquire(image, None)), server);
-    attempted??;
-    let observed = observed??;
-    let [(Method::Get, before, None), (Method::Post, pull, Some(auth)), (Method::Get, after, None)] = observed.as_slice() else {
-        return Err("expected inspect, signed image creation, and verification requests".into());
-    };
-    let inspected = format!("/images/{IMAGE}/json");
-    assert!(before.ends_with(&inspected) || before.ends_with(&inspected.replace('@', "%40")), "image inspection {before}");
-    assert_eq!(after, before);
-    let (path, query) = pull.split_once('?').ok_or("Docker's image creation query")?;
-    assert!(path.ends_with("/images/create"), "image acquisition {path}");
-    assert_eq!(url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| (key == "fromImage").then_some(value)).as_deref(), Some(IMAGE));
-    let author: DockerCredentials = zirbana::decoding::read(&URL_SAFE.decode(auth)?)?;
-    assert_eq!([author.username.as_deref(), author.password.as_deref(), author.registrytoken.as_deref()], expected);
-    Ok(())
-}
-
-// --- [DOCKER]
-
-#[rstest]
-#[case::too_new_a_client(400, "client version 1.53 is too new. Maximum supported API version is 1.47", true)]
-#[case::another_refusal(400, "invalid filter 'labl'", false)]
-#[case::another_status(500, "client version 1.53 is too new. Maximum supported API version is 1.47", false)]
-fn docker_older_than_the_api_the_engine_names_is_known_by_its_refusal(#[case] status: u16, #[case] message: &str, #[case] older: bool) {
-    let refusal = DockerError::from(Error::DockerResponseServerError { status_code: status, message: message.to_owned() });
-    assert_eq!(matches!(refusal, DockerError::Outdated { .. }), older, "{status}: {message}");
-}
-
-#[rstest]
-#[case::held_loopback_port(
-    500,
-    "driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6): \
-     Bind for 127.0.0.1:54321 failed: port is already allocated",
-    Some(const { NonZero::new(54_321).unwrap() })
-)]
-#[case::another_status(
-    400,
-    "driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6): \
-     Bind for 127.0.0.1:54321 failed: port is already allocated",
-    None
-)]
-#[case::an_older_daemon(500, "client version 1.53 is too new. Maximum supported API version is 1.47", None)]
-fn loopback_port_another_container_holds_is_named_by_dockers_refused_start(#[case] status: u16, #[case] message: &str, #[case] port: Option<NonZero<u16>>) {
-    let refusal = DockerError::from(Error::DockerResponseServerError { status_code: status, message: message.to_owned() });
-    let named = match refusal {
-        DockerError::PortAllocated { port, .. } => Some(port),
-        _ => None,
-    };
-    assert_eq!(named, port, "{status}: {message}");
 }

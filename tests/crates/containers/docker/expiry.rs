@@ -4,17 +4,16 @@ use bollard::models::ContainerSummary;
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
-use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::expiry::Deadline;
-use zirbana_docker::{DockerError, Label};
-
-use super::Failure;
+use zirbana_docker::{DockerError, Label, Namespace};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const RECORD: Deadline = Deadline { at: Timestamp::constant(1_795_514_400, 0), accepted: 12 };
 
 const NOW: Timestamp = Timestamp::constant(1_795_512_600, 0);
+
+const NAMESPACE: Namespace = Namespace::new("zirbana");
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -33,7 +32,7 @@ fn recorded(want: Option<(&str, u64)>) -> Result<Option<Deadline>, jiff::Error> 
 #[case::no_connection_since_the_record(Some(12), None)]
 #[case::count_below_the_record(Some(3), Some(("2026-11-24T10:00:00Z", 3)))]
 #[case::unsampled(None, None)]
-fn held_deadline_moves_once_the_container_accepted_a_connection_since_the_record(#[case] accepted: Option<u64>, #[case] want: Option<(&str, u64)>) -> Result<(), Failure> {
+fn held_deadline_moves_once_the_container_accepted_a_connection_since_the_record(#[case] accepted: Option<u64>, #[case] want: Option<(&str, u64)>) -> Result<(), Box<dyn core::error::Error>> {
     let labelled = container(&[(Label::Time, "1h"), (Label::Deadline, "2026-11-26T10:00:00Z")]);
     assert_eq!(Deadline::renewed(Some(&RECORD), &NAMESPACE, &labelled, accepted, NOW)?, recorded(want)?, "record of 12 connections to 10:00, an hour's time at 09:30, {accepted:?} accepted");
     Ok(())
@@ -43,7 +42,7 @@ fn held_deadline_moves_once_the_container_accepted_a_connection_since_the_record
 #[case::labelled(&[(Label::Time, "1h"), (Label::Deadline, "2026-11-26T10:00:00Z")][..], Some(("2026-11-26T10:00:00Z", 99)))]
 #[case::deadline_label_unreadable(&[(Label::Time, "1h"), (Label::Deadline, "soon")][..], None)]
 #[case::time_label_absent(&[(Label::Deadline, "2026-11-26T10:00:00Z")][..], None)]
-fn first_sweep_records_the_labels_deadline_and_renews_nothing(#[case] labels: &[(Label, &str)], #[case] want: Option<(&str, u64)>) -> Result<(), Failure> {
+fn first_sweep_records_the_labels_deadline_and_renews_nothing(#[case] labels: &[(Label, &str)], #[case] want: Option<(&str, u64)>) -> Result<(), Box<dyn core::error::Error>> {
     assert_eq!(Deadline::renewed(None, &NAMESPACE, &container(labels), Some(99), NOW)?, recorded(want)?, "no deadline file, 99 accepted, labels {labels:?}");
     Ok(())
 }
@@ -57,7 +56,7 @@ fn time_label_of_no_length_is_refused() {
 }
 
 #[tokio::test]
-async fn a_missing_deadline_record_differs_from_an_unreadable_existing_record() -> Result<(), Failure> {
+async fn a_missing_deadline_record_differs_from_an_unreadable_existing_record() -> Result<(), Box<dyn core::error::Error>> {
     let home = tempfile::tempdir()?;
     let file = home.path().join("deadline.json");
     assert_eq!(Deadline::read(&file).await?, None);

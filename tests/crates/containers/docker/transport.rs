@@ -1,24 +1,35 @@
 use core::assert_matches;
+use core::num::NonZero;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE;
+use bollard::auth::DockerCredentials;
+use bollard::errors::Error;
 use bollard::models::ExecConfig;
 use bollard::query_parameters::InspectContainerOptions;
 use futures::{TryStreamExt, stream};
+use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tiny_http::{Method, Response, Server};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, DockerError, Host};
+use zirbana_registry::credentials::HostCredential;
+use zirbana_registry::{Credential, PinnedImage};
+
+const IMAGE: &str = "docker.io/library/busybox@sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";
 
 async fn request_head(peer: &mut BufReader<impl AsyncRead + Unpin>) -> io::Result<Vec<String>> {
     let mut lines = peer.lines();
-    stream::try_unfold(&mut lines, async |lines| {
-        let line = lines.next_line().await?.ok_or(ErrorKind::UnexpectedEof)?;
-        io::Result::Ok((!line.is_empty()).then_some((line, lines)))
+    stream::try_unfold(&mut lines, async |unread| {
+        let line = unread.next_line().await?.ok_or(ErrorKind::UnexpectedEof)?;
+        io::Result::Ok((!line.is_empty()).then_some((line, unread)))
     })
     .try_collect()
     .await
@@ -31,8 +42,8 @@ fn headers<'head>(head: &'head [String], name: &str) -> Vec<&'head str> {
 async fn docker_request(listener: &UnixListener, expected: &str) -> io::Result<(BufReader<UnixStream>, Vec<String>)> {
     let mut peer = BufReader::new(listener.accept().await?.0);
     let head = request_head(&mut peer).await?;
-    assert_eq!(head.first().map(String::as_str), Some(expected));
-    assert_eq!(headers(&head, "host"), ["api.moby.localhost"]);
+    assert_eq!(head.first().map(String::as_str), Some(expected), "request line");
+    assert_eq!(headers(&head, "host"), ["api.moby.localhost"], "{expected}");
     Ok((peer, head))
 }
 
@@ -40,7 +51,7 @@ async fn json_body(peer: &mut BufReader<UnixStream>, head: &[String]) -> io::Res
     let [length] = <[_; 1]>::try_from(headers(head, "content-length")).map_err(|lengths| io::Error::other(format!("one Content-Length required, received {lengths:?}")))?;
     let mut body = vec![0; length.parse().map_err(io::Error::other)?];
     peer.read_exact(&mut body).await?;
-    serde_json::from_slice(&body).map_err(io::Error::other)
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&body)).map_err(io::Error::other)
 }
 
 async fn json_reply(peer: &mut UnixStream, status: &str, body: &str) -> io::Result<()> {
@@ -73,18 +84,19 @@ async fn docker_requests_share_a_kept_connection_and_dial_again_after_a_timeout_
         docker.api().inspect_container("kept", None).await.map_err(io::Error::other)?;
         docker.api().inspect_container("trial-transport", Some(InspectContainerOptions { size: true })).await.map_err(io::Error::other)
     };
-    let ((), container) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, calling) }).await??;
+    let (served, called) = time::timeout(Duration::from_secs(10), async { tokio::join!(serving, calling) }).await?;
+    let ((), container) = (served?, called?);
     assert_eq!((container.id.as_deref(), container.size_rw), (Some("container-from-peer"), Some(19)));
     Ok(())
 }
 
 #[tokio::test]
 async fn docker_exec_captures_both_streams_after_stdin_eof_and_waits_for_the_exit() -> Result<(), Box<dyn core::error::Error>> {
+    const INPUT: &[u8; 6] = b"feed\0\n";
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
     let docker = Docker::connect(Host::socket(&socket))?;
-    const INPUT: &[u8; 6] = b"feed\0\n";
     let words = ["/usr/bin/processor", "one two", ""];
     let serving = async {
         let (mut create, head) = docker_request(&listener, "POST /v1.57/containers/trial-container/exec HTTP/1.1").await?;
@@ -94,9 +106,9 @@ async fn docker_exec_captures_both_streams_after_stdin_eof_and_waits_for_the_exi
             assert_eq!(create_config.get(field), Some(&json!(true)), "{field}");
         }
         json_reply(create.get_mut(), "201 Created", r#"{"Id":"from-daemon"}"#).await?;
-        let (mut peer, head) = docker_request(&listener, "POST /v1.57/exec/from-daemon/start HTTP/1.1").await?;
-        assert_eq!(headers(&head, "upgrade"), ["tcp"]);
-        let start_config = json_body(&mut peer, &head).await?;
+        let (mut peer, started) = docker_request(&listener, "POST /v1.57/exec/from-daemon/start HTTP/1.1").await?;
+        assert_eq!(headers(&started, "upgrade"), ["tcp"]);
+        let start_config = json_body(&mut peer, &started).await?;
         assert_eq!(start_config.get("Detach"), Some(&json!(false)));
         assert_eq!(start_config.get("Tty"), Some(&json!(false)));
         peer.get_mut().write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\r\n").await?;
@@ -117,7 +129,8 @@ async fn docker_exec_captures_both_streams_after_stdin_eof_and_waits_for_the_exi
         let limits = Limits { within: Duration::from_secs(5), .. };
         docker.capture("trial-container", config, Some(INPUT), limits).await.map_err(io::Error::other)
     };
-    let ((), result) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, capturing) }).await??;
+    let (served, captured) = time::timeout(Duration::from_secs(10), async { tokio::join!(serving, capturing) }).await?;
+    let ((), result) = (served?, captured?);
     assert_eq!((result.stdout.as_slice(), result.stderr.as_slice(), result.status), (b"result\n".as_slice(), b"err\n".as_slice(), 37));
     Ok(())
 }
@@ -141,4 +154,85 @@ async fn a_stale_or_missing_configured_docker_socket_reports_its_path() -> Resul
     fs_err::tokio::remove_file(&socket).await?;
     unreachable(&socket).await?;
     Ok(())
+}
+
+#[rstest]
+#[case::basic(Credential::new("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
+#[case::bearer(Credential::bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
+#[tokio::test]
+async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_identity(#[case] credential: Credential, #[case] expected: [Option<&str>; 3]) -> Result<(), Box<dyn core::error::Error>> {
+    let image = PinnedImage { credential: Some(HostCredential { host: zirbana_registry::Host::DOCKER_HUB, credential }), ..PinnedImage::parse(IMAGE)? };
+    assert_eq!(image.to_string(), format!("{IMAGE} with the credential of docker.io"));
+    let shown = format!("{image:?}");
+    assert!(expected.into_iter().flatten().all(|piece| !shown.contains(piece)));
+
+    let home = TempDir::new_in("/tmp")?;
+    let socket = home.path().join("docker.sock");
+    let peer = Server::http_unix(&socket).map_err(io::Error::other)?;
+    let docker = Docker::connect(Host::socket(&socket))?;
+    let deadline = Duration::from_secs(8);
+    let server = tokio::task::spawn_blocking(move || {
+        let replies = [
+            (404, r#"{"message":"No such image"}"#.to_owned()),
+            (200, "{\"status\":\"Pull complete\"}\n".to_owned()),
+            (200, json!({"Id": format!("sha256:{}", "1".repeat(64)), "RepoDigests": [IMAGE]}).to_string()),
+        ];
+        replies
+            .into_iter()
+            .map(|(status, reply)| {
+                let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next image operation"))?;
+                let auth = request.headers().iter().find(|header| header.field.equiv("X-Registry-Auth")).map(|header| header.value.as_str().to_owned());
+                let observed = (request.method().clone(), request.url().to_owned(), auth);
+                request.respond(Response::from_string(reply).with_status_code(status))?;
+                Ok(observed)
+            })
+            .collect::<io::Result<Vec<_>>>()
+    });
+    let (attempted, observed) = tokio::join!(tokio::time::timeout(deadline, docker.acquire(&image, None)), server);
+    attempted??;
+    let observed = observed??;
+    let [(Method::Get, before, None), (Method::Post, pull, Some(auth)), (Method::Get, after, None)] = observed.as_slice() else {
+        return Err("expected inspect, signed image creation, and verification requests".into());
+    };
+    let inspected = format!("/images/{IMAGE}/json");
+    assert!(before.ends_with(&inspected) || before.ends_with(&inspected.replace('@', "%40")), "image inspection {before}");
+    assert_eq!(after, before);
+    let (path, query) = pull.split_once('?').ok_or("Docker's image creation query")?;
+    assert!(path.ends_with("/images/create"), "image acquisition {path}");
+    assert_eq!(url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| (key == "fromImage").then_some(value)).as_deref(), Some(IMAGE));
+    let author = serde_path_to_error::deserialize::<_, DockerCredentials>(&mut serde_json::Deserializer::from_slice(&URL_SAFE.decode(auth)?))?;
+    assert_eq!([author.username.as_deref(), author.password.as_deref(), author.registrytoken.as_deref()], expected);
+    Ok(())
+}
+
+#[rstest]
+#[case::too_new_a_client(400, "client version 1.53 is too new. Maximum supported API version is 1.47", true)]
+#[case::another_refusal(400, "invalid filter 'labl'", false)]
+#[case::another_status(500, "client version 1.53 is too new. Maximum supported API version is 1.47", false)]
+fn docker_older_than_the_api_the_engine_names_is_known_by_its_refusal(#[case] status: u16, #[case] message: &str, #[case] older: bool) {
+    let refusal = DockerError::from(Error::DockerResponseServerError { status_code: status, message: message.to_owned() });
+    assert_eq!(matches!(refusal, DockerError::Outdated { .. }), older, "{status}: {message}");
+}
+
+#[rstest]
+#[case::held_loopback_port(
+    500,
+    "driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6): \
+     Bind for 127.0.0.1:54321 failed: port is already allocated",
+    Some(const { NonZero::new(54_321).unwrap() })
+)]
+#[case::another_status(
+    400,
+    "driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6): \
+     Bind for 127.0.0.1:54321 failed: port is already allocated",
+    None
+)]
+#[case::an_older_daemon(500, "client version 1.53 is too new. Maximum supported API version is 1.47", None)]
+fn loopback_port_another_container_holds_is_named_by_dockers_refused_start(#[case] status: u16, #[case] message: &str, #[case] port: Option<NonZero<u16>>) {
+    let refusal = DockerError::from(Error::DockerResponseServerError { status_code: status, message: message.to_owned() });
+    let named = match refusal {
+        DockerError::PortAllocated { port: held, .. } => Some(held),
+        _ => None,
+    };
+    assert_eq!(named, port, "{status}: {message}");
 }

@@ -53,15 +53,15 @@ fn read(ecosystem: Ecosystem, snapshot: &BTreeMap<String, Vec<u8>>, answer: fn(&
     Ok((inputs, offered.into_inner()))
 }
 
-fn ran(_: &[String]) -> Option<&'static str> { None }
+const fn ran(_: &[String]) -> Option<&'static str> { None }
 
 fn uv(command: &[String]) -> Option<&'static str> {
     const MEMBERS: &str = "/repo/services\n/repo/services/apps/ingest\n/repo/services/apps/web\n/repo/services/packages/lib\n/repo/services/packages/other\n";
     match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["uv", "workspace", "list", "--paths"] => Some(MEMBERS),
         ["uv", "export", "--package", package, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"] => match *package {
-            "ingest" => Some(include_str!("../fixtures/bases/uv-ingest.pylock.toml")),
-            "web" => Some(include_str!("../fixtures/bases/uv-web.pylock.toml")),
+            "ingest" => Some(include_str!("fixtures/uv-ingest.pylock.toml")),
+            "web" => Some(include_str!("fixtures/uv-web.pylock.toml")),
             _ => None,
         },
         _ => None,
@@ -70,9 +70,9 @@ fn uv(command: &[String]) -> Option<&'static str> {
 
 fn sdk(command: &[String]) -> Option<&'static str> {
     match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["sh", "-c", restore, "sh", "/repo/apps/api/Api.csproj"] if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("../fixtures/bases/dotnet-graph.json")),
+        ["sh", "-c", restore, "sh", "/repo/apps/api/Api.csproj"] if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("fixtures/dotnet-graph.json")),
         ["sh", "-c", preprocess, "sh", "/repo/apps/api/Api.csproj", "/repo/libs/Shared/Shared.csproj"] if preprocess.contains("-preprocess") =>
-            Some(include_str!("../fixtures/bases/dotnet-preprocessed.xml")),
+            Some(include_str!("fixtures/dotnet-preprocessed.xml")),
         _ => None,
     }
 }
@@ -160,7 +160,7 @@ fn services() -> BTreeMap<String, Vec<u8>> {
     ];
     let files = snapshot([
         ("services/.python-version", "3.14\n"),
-        ("services/uv.lock", include_str!("../fixtures/bases/uv-services.lock")),
+        ("services/uv.lock", include_str!("fixtures/uv-services.lock")),
         ("services/apps/ingest/src/ingest/__init__.py", "def main(): pass\n"),
         ("services/README.md", "Not a manifest\n"),
         ("pyproject.toml", "[project]\nname = \"outside\"\n"),

@@ -14,6 +14,10 @@ test    = false
 doctest = false
 bench   = false
 
+[[test]]
+name = "build"
+path = "../../../tests/crates/containers/build/main.rs"
+
 [dependencies]
 bollard-buildkit-proto = { workspace = true, features = ["grpc"] }
 bollard.workspace = true
@@ -57,6 +61,10 @@ validated.workspace = true
 zirbana-docker.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-registry.workspace = true
+
+[dev-dependencies]
+cargo_metadata.workspace = true
+rstest.workspace = true
 
 [lints]
 workspace = true
