@@ -14,7 +14,7 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 }
 ```
 
-## Connect
+## [01]-[CONNECT]
 
 `ClientConfig` holds the host, port, user, `Auth` and `HostKeyPolicy`, and optionally a jump host, an opening timeout, keepalive and a limit of open sessions, ten by default as in OpenSSH. `Auth` takes a key, an OpenSSH certificate or an identity of an SSH agent. `authentication::private_key` decodes encrypted and plain keys.
 
@@ -22,12 +22,13 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 
 `Client::open_stream` connects over a stream the caller provides. `Client::reconnect` dials the same route again.
 
-## Run
+## [02]-[RUN]
 
 - `Client::run` returns stdout, stderr and status. `Client::exec` requires status zero and returns stdout. Both read their input from any `AsyncRead`
-- `Client::process` streams a command, and `Client::subsystem` opens one such as SFTP. Drive input and output together. `Process::fail_on_exit_status` reports a failed command through the read side
+- `Client::process` streams a command, and `Client::subsystem` opens one, SFTP for example. Drive input and output together
+- `Process::fail_on_exit_status` reports a failed command through the read side
 - `Client::attach` joins a local console to a shell or command under the default `terminal` feature
 
-## Forward
+## [03]-[FORWARD]
 
 `Client::direct` opens a stream to a TCP address or Unix socket the host reaches. `forward_local` listens here and connects there. `forward_remote` listens on the host, and without a target it reserves the port. Keep the `Forward` while its listener is used and await `Forward::close` to learn whether it was released.

@@ -27,7 +27,7 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 }
 ```
 
-## Queues and workers
+## [01]-[QUEUES_AND_WORKERS]
 
 - `NewJob` holds the payload with an optional deduplication key, delay and headers. Keys are free again once their job ends
 - `NewJob::new` adds the current OpenTelemetry context as `traceparent`, and the handler's span continues that trace
@@ -38,21 +38,21 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 - `Cron` takes a time zone and a daylight saving rule. Workers sharing a queue send each due time once
 - `WorkerConfig::missed` sends the newest time no worker ran for, all of them or none
 
-## Workflows
+## [02]-[WORKFLOWS]
 
 - `Delivery::step` records a result once. Later attempts read it back
 - `Delivery::sleep` and `Delivery::wait` suspend the job and release the slot. Return from the handler when they report a suspended job
 - `idempotency_key` names an outside effect the same way on every attempt
 - `route_to_version` hands running workflows to a worker version
 
-## Streams
+## [03]-[STREAMS]
 
 - `MemoryStream` and `Postgres::stream` give each consumer group its own position and every record of a stream
 - Workers opening one group share its records. Records with one key are handled in order, others side by side
-- A failing record holds back its key alone, until it succeeds or becomes a dead letter
+- Failing records hold back their key alone, until they succeed or become dead letters
 - `seek` moves a group with no record in hand
 
-## PostgreSQL
+## [04]-[POSTGRESQL]
 
 Enable `postgres`, for PostgreSQL 19.
 
@@ -85,18 +85,18 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 - `OutboxRelay` wakes on each send, carries jobs and signals to queues of other databases and appends stream records
 - Messages arrive once after a lost reply, and `conflicts` lists messages with a receipt that disagrees
 
-| SQLSTATE | `ErrorCode`        | Raised when                                             |
-| :------- | :----------------- | :------------------------------------------------------ |
-| `JB001`  | `LeaseExpired`     | A delivery or consumer group no longer holds its lease  |
-| `JB002`  | `UnknownQueue`     | The database has no queue or stream with this name      |
-| `JB003`  | `InvalidArgument`  | A delay or signal does not fit the queue                |
-| `JB004`  | `NonDeterministic` | A run differs from its recorded steps                   |
-| `JB005`  | `WrongQueueKind`   | The queue is stored elsewhere, or is of the other kind  |
+| [INDEX] | [SQLSTATE] | `ErrorCode`        | [RAISED_WHEN]                                        |
+| :-----: | :--------- | :----------------- | :--------------------------------------------------- |
+|  [01]   | `JB001`    | `LeaseExpired`     | Delivery or consumer group no longer holds its lease |
+|  [02]   | `JB002`    | `UnknownQueue`     | Database has no queue or stream with this name       |
+|  [03]   | `JB003`    | `InvalidArgument`  | Delay or signal does not fit the queue               |
+|  [04]   | `JB004`    | `NonDeterministic` | Run differs from its recorded steps                  |
+|  [05]   | `JB005`    | `WrongQueueKind`   | Queue is stored elsewhere, or is of the other kind   |
 
-## Features
+## [05]-[FEATURES]
 
-| Feature      | Adds                                                               |
-| :----------- | :----------------------------------------------------------------- |
-| `postgres`   | Durable store, transactions, relay and retention                   |
-| `bindings`   | Options and JSON Schema of the worker protocol for other languages |
-| `time-zones` | Bundled time zone database                                         |
+| [INDEX] | [FEATURE]    | [ADDS]                                                             |
+| :-----: | :----------- | :----------------------------------------------------------------- |
+|  [01]   | `postgres`   | Durable store, transactions, relay and retention                   |
+|  [02]   | `bindings`   | Options and JSON Schema of the worker protocol for other languages |
+|  [03]   | `time-zones` | Bundled time zone database                                         |

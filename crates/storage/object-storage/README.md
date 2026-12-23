@@ -24,7 +24,7 @@ async fn newest_report(id: &str, secret: &str) -> Result<Option<String>, Storage
 - `observe_bucket` reads region, versions, expiry, object lock, public access and encryption, and lists each fact it could not read
 - Facts a store does not implement stay empty
 - `buckets::lifecycle` and `buckets::access` compute one owned rule or statement and keep those of others
-- The `transfers` feature uploads and downloads large files with checksums and clears unfinished uploads
-- The `seaweedfs` feature declares buckets with a user and access key each on a SeaweedFS server
+- Feature `transfers` uploads and downloads large files with checksums and clears unfinished uploads
+- Feature `seaweedfs` declares buckets with a user and access key each on a SeaweedFS server
 - `append_only` buckets keep every version under Object Lock, and the key cannot delete
-- The `backblaze` feature finds an account's endpoint from its application key
+- Feature `backblaze` finds an account's endpoint from its application key

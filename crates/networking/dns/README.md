@@ -4,7 +4,7 @@
 
 Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. `Zones` also holds any other `ZoneProvider`. Without a provider, `zones::External` reads zones and proves propagation over DNS alone.
 
-## Use
+## [01]-[USE]
 
 ```toml
 [dependencies]
@@ -30,18 +30,21 @@ pub async fn point(token: &str) -> Result<bool, DnsError> {
 }
 ```
 
-## Zones
+## [02]-[ZONES]
 
 `Zones` selects a provider, its account and its place. `read` returns the zone or its absence, `create` makes a public zone and recognizes one made by the same request ID after a lost reply, and `open` returns a `ZoneClient` for its records.
 
-## Records
+## [03]-[RECORDS]
 
-- `ZoneClient::plan` takes the owner, the record sets last applied and the desired ones. Pass `resumed` when an earlier apply may have reached the provider
-- `RecordSet::parse` reads values as a zone file writes them, `addresses` splits IP addresses by family and `new` takes the record data of `hickory-resolver`
+- `ZoneClient::plan` takes the owner, the record sets last applied and the desired ones
+- Pass `resumed` when an earlier apply may have reached the provider
+- `RecordSet::parse` reads values as a zone file writes them, and `new` takes the record data of `hickory-resolver`
+- `RecordSet::addresses` splits IP addresses by family
 - `RecordPlan::is_conditional` states whether the provider applies the plan under a condition or after a read
-- `ZoneClient::apply` returns the operations `status` follows, where the provider finishes a change later. `DnsError::Partial` counts the requests made before a failure, `Stale` asks for a new plan and `Refused` names a record another owner holds
+- `ZoneClient::apply` returns the operations `status` follows, where the provider finishes a change later
+- `DnsError::Partial` counts the requests made before a failure, `Stale` asks for a new plan and `Refused` names a record another owner holds
 - `present_challenge` and `clean_up_challenge` add and remove one TXT value beside others of its name, as ACME needs
 
-## Propagation
+## [04]-[PROPAGATION]
 
 `propagation` finds the delegation at the parent zone and asks every name server on each of its addresses. `is_published` and `is_withdrawn` judge the answers. `ZoneClient::private_resolution` asks a given resolver about a private zone.

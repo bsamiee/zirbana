@@ -4,7 +4,7 @@
 
 Each provider is a feature: `aws`, `azure`, `digitalocean`, `google` and `hostinger`. No feature is on by default.
 
-## Read charges
+## [01]-[READ_CHARGES]
 
 ```toml
 [dependencies]
@@ -26,10 +26,10 @@ pub async fn november(token: &str) -> Result<Statement, ProviderError> {
 }
 ```
 
-A `Statement` holds the charges of the period, the account's balances and subscriptions where the provider reports them, and warnings for rows or pages it left incomplete. `charges::BillingAccount` holds any provider's account behind one type, and any other `BillingProvider`.
+`Statement` holds the charges of the period, the account's balances and subscriptions where the provider reports them, and warnings for rows or pages it left incomplete. `charges::BillingAccount` holds any provider's account behind one type, and any other `BillingProvider`.
 
 Google Cloud publishes charge rows through a BigQuery export, so its statement names the linked billing account, holds no charge and warns when billing is off.
 
-## Read prices
+## [02]-[READ_PRICES]
 
 `prices::google::Skus` lists the SKUs of a Google Cloud service with their price tiers, filtered by region and quoted in a chosen currency.

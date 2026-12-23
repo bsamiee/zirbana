@@ -4,7 +4,7 @@
 
 Each control plane is a feature: `tailscale`, and `netbird` hosted or self-managed. No feature is on by default.
 
-## Use
+## [01]-[USE]
 
 ```toml
 [dependencies]
@@ -28,7 +28,7 @@ pub async fn enroll(token: &str) -> Result<EnrollmentKey, ProviderError> {
 ```
 
 - `peers::Peers` lists and deletes peers and issues enrollment keys on either control plane, or on any other `MeshProvider`
-- An enrollment key enrolls one peer into its groups: tags at Tailscale, group IDs at NetBird
+- Enrollment keys enroll one peer each into their groups: tags at Tailscale, group IDs at NetBird
 - `tailscale::Client` takes an access token or an OAuth client, and renews the OAuth grant before it expires
 - `tailscale::Tailnet` reads and enables the routes a peer advertises
 - `netbird::Client` takes the URL of the management API and a token

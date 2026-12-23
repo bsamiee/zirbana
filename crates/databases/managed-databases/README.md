@@ -4,14 +4,14 @@
 
 Each provider is a feature: `aws` (RDS), `azure` (Database for PostgreSQL Flexible Server), `digitalocean` (Managed Databases) and `google` (Cloud SQL). No feature is on by default.
 
-| [INDEX] | [OPERATION]                                                  | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE] |
-| :-----: | :----------------------------------------------------------- | :---: | :-----: | :------------: | :------: |
-|  [01]   | Read an offer                                                |   ●   |    ●    |       ●        |    ●     |
-|  [02]   | Read a server                                                |   ●   |    ●    |       ●        |    ●     |
-|  [03]   | List, find, create, update, delete, read its connection      |       |         |       ●        |          |
-|  [04]   | Apply and remove a connection pool                           |       |         |       ●        |          |
+| [INDEX] | [OPERATION]                                             | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE] |
+| :-----: | :------------------------------------------------------ | :---: | :-----: | :------------: | :------: |
+|  [01]   | Read an offer                                           |   ●   |    ●    |       ●        |    ●     |
+|  [02]   | Read a server                                           |   ●   |    ●    |       ●        |    ●     |
+|  [03]   | List, find, create, update, delete, read its connection |       |         |       ●        |          |
+|  [04]   | Apply and remove a connection pool                      |       |         |       ●        |          |
 
-## Create a server
+## [01]-[CREATE_A_SERVER]
 
 ```toml
 [dependencies]

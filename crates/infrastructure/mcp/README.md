@@ -15,9 +15,10 @@ async fn serve(host: Host) -> Result<(), TransportError> {
 
 `Host` names the project folder, the caller's home and the engine binary. Each tool takes `directory` to select another project below that folder and `within` to bound its time. The server runs its work on the current thread, so it is polled inside a `LocalSet`.
 
-- Tools state whether they read, change or replace. Long operations run as tasks for clients that support them, and cancelling a task cancels its operation
-- Failures return the message with its sources, the tool that recovers from them, the source positions in the definition and the result reached before the failure
+- Tools state whether they read, change or replace
+- Long operations run as tasks for clients that support them, and cancelling a task cancels its operation
+- Failures return their message and sources, the tool that recovers, positions in the definition and the result reached before
 - Resources hold the schema, the evaluated document, and the plan, state, metrics and backups of each environment
 - Long output keeps its start and end and states how many bytes were left out
 
-The default `stdio` feature serves standard input and output.
+Feature `stdio` is on by default and serves standard input and output.

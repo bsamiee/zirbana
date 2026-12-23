@@ -1,17 +1,25 @@
-# Placement and service planning
+# Placement of workloads on machines
 
-`zirbana-placement` resolves a document and computes assignments from supplied observations. Its results identify workloads, resource demand, service shares, and private paths.
+`zirbana-placement` assigns the processes, containers and services of a backend to machines under capacity, quota, spread and location of existing data. It reads no system: the caller passes what each machine has.
 
-## Resolve and schedule
+```rust
+use microlp::SolveOptions;
+use zirbana::{Document, Environment};
+use zirbana_placement::PlanError;
+use zirbana_placement::placement::placed;
+use zirbana_placement::scheduling::Evidence;
 
-Use `resources::resolved` for local resources or `placement::placed` for a named environment. Give `Placement::schedule` the machine, address, quota, and retained-storage evidence. `Schedule::eligibility` reports per-machine exclusions, including inaccessible dependencies. `Schedule::solve` accepts native solver limits. A feasible placement records an early solver stop in `Placement::termination`.
+fn assignments(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Vec<String>, PlanError> {
+    let candidates = placed(document, environment).map_err(PlanError::Refused)?;
+    let placement = candidates.schedule(document, environment, evidence)?.solve(SolveOptions::default())?;
+    Ok(placement.allocations().map(|held| format!("{} runs {} of {}", held.machine, held.copies, held.workload)).collect())
+}
+```
 
-`PlanError::Refused` holds faults of the definition and `PlanError::Conflicts` those of the machines. Capacity equations use integer units. An assignment whose individual resource demand exceeds the host or account limit remains infeasible even when other coefficients fit in fewer digits.
+- `Evidence` holds each machine's limits, addresses, running workloads and stored data, and the quotas left at its provider
+- `Schedule::eligibility` states for each machine how many copies of a workload fit, or what it lacks
+- `PlanError::Refused` holds faults of the definition, `PlanError::Conflicts` those of the machines
+- `Placement::termination` is set where the solver stopped before it proved the best assignment
+- `Placement::admit` compares a placement with newer evidence and returns its private paths
 
-After provisioning, call `Placement::admit` with fresh evidence. It returns refreshed routes alongside admission diagnostics. An executor can continue with independent hosts whose observations satisfy the plan. Route reports include every candidate path for each source and destination.
-
-## Bind application requests
-
-Build `connection::Bindings` once over the available instances. `get` resolves one request, `resolve` enumerates requests and results, and `needed` selects instances including reachable work databases and colocated storage proxies. `connect` accepts one target per instance, so an application can use hosted and machine endpoints together. A supplied process socket represents its observed address and port.
-
-`catalog` lists what each self-hosted service needs before it is placed: its pinned image, ports, generated secrets, volume and memory limit.
+`resources::resolved` returns what one computer runs, with no machine to choose. `connection::Bindings` answers the connection values an app receives for each request, over self-hosted and hosted services alike. `catalog` holds each self-hosted service's pinned image, ports, generated secrets, volume and memory limit.

@@ -20,23 +20,23 @@ async fn deploy(manager: &ServiceManager, services: &[Service]) -> Result<(), NE
 }
 ```
 
-## Services
+## [01]-[SERVICES]
 
-A `Service` states its program, arguments, variables, limits, order, restart rule, readiness and stop. Its `ServiceId` holds the native name and whose manager runs it. `Folders` are the caller's places for state, uploaded programs and logs, and nothing is written elsewhere beside the manager's own unit folder.
+`Service` states its program, arguments, variables, limits, order, restart rule, readiness and stop. Its `ServiceId` holds the native name and whose manager runs it. `Folders` are the caller's places for state, uploaded programs and logs, and nothing is written elsewhere beside the manager's own unit folder.
 
-A prefix names the set of services one caller owns. `plan` compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone.
+Prefixes name the set of services one caller owns. `plan` compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone.
 
 User services run while their user has a session. The package never turns lingering on, which would start every service of that user at boot. A unit written while its user manager is stopped starts at the next login.
 
-## Changes and recovery
+## [02]-[CHANGES_AND_RECOVERY]
 
 Each change writes a journal, keeps the previous files, applies, and then deletes both. A failure restores the previous files and running state. `recover` settles changes an ended process left behind, and `plan` refuses to run over them.
 
-## Readiness
+## [03]-[READINESS]
 
 `Readiness::Notify` uses systemd's own protocol. `Readiness::Check` repeats a connection, a request or a command until it succeeds, and ends with the service's process or at `within`. With a `runner`, systemd runs that command after each start and holds dependents until it ends, and `readiness::wait` performs the same wait for a program that is the runner. Without one the manager waits after it starts the service.
 
-## Timers
+## [04]-[TIMERS]
 
 `ScheduledService` runs a command on calendar patterns or an interval. Linux takes a time zone. launchd follows its host's clock and whole minutes. `schedule_status` returns whether it is armed, its next and last times and the outcome of the last run.
 

@@ -33,24 +33,24 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 - Exports retry what the receiver marks as retryable until their timeout
 - `Destinations` holds the largest request, 64 MiB unless stated, and the largest reply, 4 MiB unless stated
 
-## Subjects
+## [01]-[SUBJECTS]
 
-| Module       | Holds                                                                                     |
-| :----------- | :---------------------------------------------------------------------------------------- |
-| `signals`    | `Batch` of one signal in OTLP protobuf or JSON, its records, and groups for one resource  |
-| `metrics`    | Series and points                                                                         |
-| `prometheus` | Prometheus and OpenMetrics scrapes                                                        |
-| `storage`    | Stored batches, route latency, compared deployments, exceptions and failures              |
+| [INDEX] | [MODULE]     | [HOLDS]                                                                                  |
+| :-----: | :----------- | :--------------------------------------------------------------------------------------- |
+|  [01]   | `signals`    | `Batch` of one signal in OTLP protobuf or JSON, its records, and groups for one resource |
+|  [02]   | `metrics`    | Series and points                                                                        |
+|  [03]   | `prometheus` | Prometheus and OpenMetrics scrapes                                                       |
+|  [04]   | `storage`    | Stored batches, route latency, compared deployments, exceptions and failures             |
 
-## Features
+## [02]-[FEATURES]
 
-| Feature      | Adds                                                                                                |
-| :----------- | :-------------------------------------------------------------------------------------------------- |
-| `export`     | `OtlpExporter` over HTTP and gRPC                                                                   |
-| `storage`    | `TelemetryStore`, a SQLite file bounded by age, batches and bytes                                   |
-| `receive`    | `OtlpReceiver` for HTTP and gRPC on one listener, queries as JSON and its own metrics at `/metrics` |
-| `viewer`     | A page over the store at `/`                                                                        |
-| `prometheus` | `prometheus::scrape`                                                                                |
+| [INDEX] | [FEATURE]    | [ADDS]                                                                                              |
+| :-----: | :----------- | :-------------------------------------------------------------------------------------------------- |
+|  [01]   | `export`     | `OtlpExporter` over HTTP and gRPC                                                                   |
+|  [02]   | `storage`    | `TelemetryStore`, a SQLite file bounded by age, batches and bytes                                   |
+|  [03]   | `receive`    | `OtlpReceiver` for HTTP and gRPC on one listener, queries as JSON and its own metrics at `/metrics` |
+|  [04]   | `viewer`     | Page over the store at `/`                                                                          |
+|  [05]   | `prometheus` | `prometheus::scrape`                                                                                |
 
 - `TelemetryStore::search` answers any `QueryKind`. `batches`, `errors`, `latencies` and `compare` return one kind each
 - `latencies` gives request counts, failures and percentiles for each route, within 1% of the exact duration

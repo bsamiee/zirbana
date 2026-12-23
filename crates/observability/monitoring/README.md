@@ -29,13 +29,13 @@ async fn check_shop(endpoint: Url) -> Result<bool, Box<dyn std::error::Error>> {
 - `Probe::checks` yields one check per interval
 - `ServiceLevelObjective::evaluate` counts intervals without a result apart from failures
 - `met` and `firing` are `None` while the results cannot decide them
-- An alert fires when both its windows consume their share of the error budget
+- Alerts fire when both their windows consume their share of the error budget
 
-## Features
+## [01]-[FEATURES]
 
-| Feature         | Adds                                                                             |
-| :-------------- | :------------------------------------------------------------------------------- |
-| `storage`       | `MonitoringStore`, a SQLite file of check results, alert state and notifications |
-| `opentelemetry` | `Check::to_batch`, a check as an OpenTelemetry log record                        |
+| [INDEX] | [FEATURE]       | [ADDS]                                                                           |
+| :-----: | :-------------- | :------------------------------------------------------------------------------- |
+|  [01]   | `storage`       | `MonitoringStore`, a SQLite file of check results, alert state and notifications |
+|  [02]   | `opentelemetry` | `Check::to_batch`, a check as an OpenTelemetry log record                        |
 
 `MonitoringStore::record_alert` queues one notification per change between firing and resolved. Send `pending_notification` with its `delivery` as the idempotency key, then acknowledge it.

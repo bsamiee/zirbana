@@ -1,18 +1,27 @@
 # Deployment operations
 
-`zirbana-deployment` plans and applies a decoded backend declaration on the local system or on named machines. It composes image builds, placement, releases, application access, service operations and state.
+`zirbana-deployment` plans and applies a company's backend from one definition, on this computer or on named machines. It builds images, places workloads, runs services and routes, keeps state, and rolls back, backs up and observes what it deployed.
 
-## Plan and apply
+```rust
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::plan::{Target, inspect};
+use zirbana_deployment::{Definition, DeploymentError};
 
-Use the workspace nightly Rust toolchain. Compile the declaration with `zirbana::definition::Document::compile` or load it with `Project::from_json`. Pass the validated document from `project.document()` to each operation. Use `plan::Target::Local` for the controller or `plan::Target::Named` for a declared environment.
+async fn preview(host: &Host, environment: &Target) -> Result<String, DeploymentError> {
+    let mut run = Run::new("plan", host.started).with_signals()?;
+    let definition = Definition::load(&mut run, host, None).await?;
+    let plan = inspect(&mut run, definition.document(), environment, host).await?;
+    Ok(plan.to_string())
+}
+```
 
-Set `host::Host` to the canonical path of the project root, which identifies its local resources, the user home, the engine executable and the controller's program search path. The engine path is used to start session and supervision commands. A `host::Run` tracks time from the start of the request. Call `bound` with the effective timeout and supply a cancellation token or install signal handling.
+`Host` names the definition's folder, the caller's home, the engine executable and the program search path. The engine executable starts sessions, timers and backups. `Run` holds one request's start, signals and timeout. `Target::Local` is this computer, `Target::Named` an environment of the definition.
 
-- `plan::inspect` observes the target and returns a report. Read `Plan::partial()` before treating it as a complete observation.
-- `rollout::apply` reconciles a local or named target. When the caller needs to examine a named proposal first, use `plan::Proposal::prepare` and consume it with `Proposal::apply`.
-- `access::connect` runs a command or opens an interactive connection. Use `access::connect_captured` for a caller that owns the input and output streams. `access::logs` reads the selected container's output.
-- `metrics::collect` reports what each machine and container returned. A running container can still lack a usable sample.
+- `Definition::load` evaluates a project in its own language, and every operation takes the resulting document
+- `Plan::partial` is true where a system could not be read
+- `rollout::apply` applies an environment. `plan::Proposal` holds the plan of a named one for review and applies it afterwards
+- `rollback`, `retirement` and `continuity` return to a release, remove what left the definition, and archive and restore databases
+- `access` opens a shell, a service client or a container's output. `metrics` samples machines, containers and services
+- `DeploymentError::recovery` names the operation that continues after a failure
 
-## Recover from an interrupted operation
-
-Keep the deployment record and the controller's project directory available for the next invocation. `DeploymentError::recovery` identifies a supported next action when the error contains sufficient evidence. Inspect the affected state unit before releasing a claim. A new controller must establish that the previous one has stopped making changes.
+State keeps each request before it is sent, so the next `apply` continues an interrupted one. Release another controller's claim only after it stopped.

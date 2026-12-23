@@ -4,18 +4,18 @@
 
 Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. `Networks` also holds any other `NetworkProvider`.
 
-| Resource       | AWS | Azure | DigitalOcean | Google Cloud |
-| :------------- | :-: | :---: | :----------: | :----------: |
-| Network        |  ●  |   ●   |      ●       |      ●       |
-| Subnet         |  ●  |   ●   |      ●       |      ●       |
-| Route table    |  ●  |   ●   |              |              |
-| Route          |  ●  |   ●   |      ●       |      ●       |
-| Peering        |  ●  |   ●   |      ●       |      ●       |
-| Ingress        |  ●  |   ●   |              |      ●       |
-| NAT gateway    |     |       |      ●       |              |
-| Cloud firewall |     |       |      ●       |              |
+| [INDEX] | [RESOURCE]     | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE_CLOUD] |
+| :-----: | :------------- | :---: | :-----: | :------------: | :------------: |
+|  [01]   | Network        |   ●   |    ●    |       ●        |       ●        |
+|  [02]   | Subnet         |   ●   |    ●    |       ●        |       ●        |
+|  [03]   | Route table    |   ●   |    ●    |                |                |
+|  [04]   | Route          |   ●   |    ●    |       ●        |       ●        |
+|  [05]   | Peering        |   ●   |    ●    |       ●        |       ●        |
+|  [06]   | Ingress        |   ●   |    ●    |                |       ●        |
+|  [07]   | NAT gateway    |       |         |       ●        |                |
+|  [08]   | Cloud firewall |       |         |       ●        |                |
 
-## Use
+## [01]-[USE]
 
 ```toml
 [dependencies]
@@ -44,7 +44,7 @@ pub async fn network(token: &str, request: Uuid) -> Result<Option<Network>, Prov
 }
 ```
 
-## Internet access
+## [02]-[INTERNET_ACCESS]
 
 New networks at AWS, Azure and Google Cloud refuse traffic from outside, and AWS gives them no gateway. Read what a network admits with `Networks::internet_access`, then call `Networks::enable_internet_access` with every rule it should admit, and again until it returns no operation:
 
@@ -72,9 +72,9 @@ pub async fn open(networks: &Networks, network: &Network, spec: &NetworkSpec, of
 - DigitalOcean filters nothing at the network, so `internet_access` returns `None`
 - `unmanaged` holds rules of another owner, which every change leaves in place. `Networks::delete` removes what `enable_internet_access` made
 
-## Changes
+## [03]-[CHANGES]
 
 - `Outcome::Pending` holds the provider's operation. Store it, then pass it to `status` to learn whether the change is pending, finished or expired
 - Requests take an ID chosen by the caller. Sending the same ID again continues the same change at AWS, Azure and Google Cloud
 - `routes::Routes` covers route tables on AWS and Azure, tagged static routes on Google Cloud and routes of a DigitalOcean subnet
-- `peerings::Peerings::between` connects two networks of one provider across accounts and regions, and requests, accepts and removes both sides
+- `peerings::Peerings::between` connects a pair of networks of one provider across accounts and regions, and requests, accepts and removes both sides

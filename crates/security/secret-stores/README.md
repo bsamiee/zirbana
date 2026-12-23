@@ -4,7 +4,7 @@
 
 Stores are features. `doppler` covers Doppler. No feature is on by default.
 
-## Use
+## [01]-[USE]
 
 ```toml
 [dependencies]

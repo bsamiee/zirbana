@@ -21,9 +21,10 @@ fn orders(backend: SocketAddr) -> Result<Vec<u8>, RouteError> {
 }
 ```
 
-- Start Traefik with `traefik::startup::Startup::arguments`, which names its entry points and ACME resolver. Its API answers on the loopback address of its own network namespace, so read it from inside
+- Start Traefik with `traefik::startup::Startup::arguments`, which names its entry points and ACME resolver
+- Read Traefik's API from inside its own network namespace, where it answers on the loopback address
 - Traefik requests a certificate once, as it loads a route. Publish the route's DNS records before writing its file
 - `traefik::runtime::LoadedConfiguration` decodes `Administration::configuration_url`. Traffic moves once `Routes::are_loaded` holds
 - `Routes::with_upstreams` moves every backend to another address and keeps its scheme, path and query
 - `traefik::configuration` holds the file's own types for routers, middlewares and services beyond a route
-- `traefik::certificates::Certificate::cover` takes the answer of `Administration::certificates_url` and names the longest valid certificate for each host
+- `Certificate::cover` takes the answer of `Administration::certificates_url` and names the longest valid certificate for each host

@@ -1,15 +1,37 @@
-# Deployment state
+# State with one writer
 
-`zirbana-state` keeps a serializable value beside its release and operation history in local files or S3-compatible storage. The caller chooses the type of `Snapshot::contents`, and `Exposed` writes the secrets it holds.
+`zirbana-state` keeps any serializable value for each environment of a project, with its releases and a journal of requests, in local files or an S3-compatible bucket. One claim writes at a time, and a program that stops midway finds what it had sent.
 
-## Environment claims
+```rust
+use std::path::PathBuf;
 
-Open an `environment::ClaimStore` with a directory or a configured `bucket::Store`. Use `read` for planning and `open` to acquire a claim. `Claim::state` borrows the confirmed snapshot. Compare a plan's basis with `require_basis` after opening the claim and before sending mutations.
+use zirbana::names::Name;
+use zirbana_state::environment::{ClaimStore, Holder};
+use zirbana_state::errors::StateFailure;
 
-Use `Claim::update` to publish related changes together. Draft changes become visible through the claim after publication succeeds. When an interrupted write leaves the result uncertain, `reconcile` reads stored state and returns its basis. Claims belong to one environment. File claims read the stored record before each change and expire when the holding file descriptor closes. Bucket claims use conditional requests and require the previous controller to stop before an operator unlocks them.
+async fn count_deployment(folder: PathBuf, project: Name, environment: &Name, holder: &Holder) -> Result<u64, StateFailure> {
+    let store = ClaimStore::File { store: folder, backend: project };
+    let mut claim = store.open::<u64>(environment, holder).await?;
+    let deployments = claim
+        .update(|state| {
+            state.contents += 1;
+            Ok::<_, StateFailure>(state.contents)
+        })
+        .await?;
+    claim.release().await?;
+    Ok(deployments)
+}
+```
 
-Record an operation with `intend` before sending its native request. The journal returns the same request identity when the operation resumes. Use `receive` to record native progress and `complete` to publish a receipt and the applied outcome together. Release publication preserves a revision snapshot. `inspect` reports revisions and the visible holder. `revision` reads a committed snapshot. Call `release` when finished with the claim.
+- `ClaimStore::read` reads without a claim
+- `Snapshot::basis` identifies what was read, and `Claim::require_basis` refuses a plan made from older state
+- `Claim::update` writes every change of its closure together, and the claim shows them once they are stored
+- `Claim::reconcile` reads the stored state after a write with a lost reply
+- `Claim::intend` records a request before it is sent and returns the same request ID when it is sent again
+- `Claim::receive` keeps the provider's receipt, and `Claim::complete` ends the request
+- `ClaimStore::inspect` lists revisions and the holder, and `revision` reads a retained one
+- `environment::Exposed` writes the secrets of a value, which `secrecy` leaves out
 
-## Bucket records
+File claims end with the process holding them. Bucket claims rest on conditional writes and stay after a crash. Call `bucket::Store::unlock` once their holder stopped.
 
-`bucket::Store::from_client` borrows an `aws_sdk_s3::Client` for an endpoint that honors conditional writes. `StateKey` accepts an age identity or an identity file. The first identity seals new records and every supplied identity can open existing records. Place a replacement identity first during rotation and keep earlier identities available for historical snapshots. `Claim::rekey` seals the current state and its history to the first identity.
+Bucket records are sealed with age. `StateKey` takes an identity or a file of them: the first seals, and each opens. Put a new identity first and call `Claim::rekey` to seal the current state and its history again.

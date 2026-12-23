@@ -4,7 +4,7 @@
 
 Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list and `google-compute` follows Compute Engine operations. No feature is on by default.
 
-## Use
+## [01]-[USE]
 
 ```toml
 [dependencies]
@@ -21,7 +21,7 @@ pub async fn team(token: &str) -> Result<Option<String>, ProviderError> {
 }
 ```
 
-## Accounts
+## [02]-[ACCOUNTS]
 
 - `aws::connect` takes an access key and region, or uses the SDK's credential chain. It returns the configuration every AWS SDK client accepts
 - `azure::Client` takes an access token, a client secret or the environment's identity, and sends conditional Resource Manager requests
@@ -32,7 +32,7 @@ pub async fn team(token: &str) -> Result<Option<String>, ProviderError> {
 - `incus::Client` connects over a Unix socket or over HTTPS with a client certificate
 - `http::Client` sends JSON requests to any other API with the same retries and errors. `http::pages` follows its pages and refuses a repeated one
 
-## Outcomes
+## [03]-[OUTCOMES]
 
 `ProviderError::rejected` is true when the provider refused a change or never received it. It is false when a change may have taken effect, and the resource should be read before the change is sent again.
 
