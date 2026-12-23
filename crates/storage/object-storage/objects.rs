@@ -19,14 +19,6 @@ pub struct ObjectVersion {
     pub version: Option<String>,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("the store refused to delete {key:?}: {code:?} {message:?}")]
-struct Refused {
-    key: Option<String>,
-    code: Option<String>,
-    message: Option<String>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ObjectStorage {
@@ -77,8 +69,8 @@ impl ObjectStorage {
             .map(|error| StorageError::Rejected {
                 request: Request::new(OPERATION, error.key().unwrap_or(bucket)),
                 status: None,
-                code: error.code().map(str::to_owned),
-                source: Box::new(Refused { key: error.key, code: error.code, message: error.message }),
+                code: error.code,
+                source: error.message.unwrap_or_else(|| "the store gave no reason".to_owned()).into(),
             })
             .collect())
     }

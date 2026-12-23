@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -100,7 +101,7 @@ pub enum DatabaseChange {
     SetTempFileLimit { database: String, roles: Vec<String>, kibibytes: Option<i32> },
     UpdateExtensions { database: String, extensions: BTreeMap<String, Option<String>>, library_paths: BTreeMap<String, String> },
     Configure { database: String, settings: BTreeMap<String, String> },
-    ApplySchema { database: String, roles: RoleNames, schema: Comparison, digest: String },
+    ApplySchema { database: String, roles: RoleNames, schema: Comparison, digest: String, lock_timeout: Duration },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -221,6 +222,7 @@ impl DatabaseSpec<'_> {
                 roles: roles.clone(),
                 schema: Comparison::Deferred { files, allowed_hazards: declared.allowed_hazards.clone() },
                 digest: declared.digest(),
+                lock_timeout: declared.lock_timeout,
             }),
         ];
         (changes.into_iter().flatten().collect(), refusals)
@@ -299,7 +301,7 @@ impl Server<'_> {
             .with_session(name, async |connection| {
                 let query = sqlx::query_as::<_, Row>(include_str!("databases.sql")).bind(roles.runtime()).bind(self.reserved_schemas);
                 let Row { owner, comment, temp_file_limits, has_objects } = query.fetch_one(&mut *connection).await?;
-                let privileges_current = self.pending_privileges(&mut *connection, name, roles, &[]).await?.is_empty();
+                let privileges_current = self.pending_privileges(&mut *connection, roles, &[]).await?.is_empty();
                 let drifted = match settings {
                     Some(settings) => database_settings::pending(connection, name, settings).await?.is_some(),
                     None => false,
@@ -364,6 +366,7 @@ impl Server<'_> {
     }
 
     async fn apply_target<'change, 'credentials>(&self, changes: Vec<&'change DatabaseChange>, credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync)) -> ChangeOutcome<'change> {
+        let changes = changes.into_iter().filter(|change| !matches!(change, DatabaseChange::ApplySchema { .. })).collect::<Vec<_>>();
         let mut completed = Vec::with_capacity(changes.len());
         let session = |change: &'change DatabaseChange| match (change, change.target()) {
             (DatabaseChange::CreateDatabase { .. } | DatabaseChange::AlterOwner { .. }, _) | (_, ChangeTarget::Role(_)) => self.endpoints.database,

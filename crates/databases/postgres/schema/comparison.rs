@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use backon::{ExponentialBuilder, Retryable};
@@ -19,6 +20,7 @@ pub struct SchemaObjects<'sql> {
     pub indexes: &'sql str,
     pub routines: &'sql str,
     pub rows: &'sql str,
+    pub lock_timeout: Duration = LOCK_TIMEOUT,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, derive_more::Display)]
@@ -227,7 +229,7 @@ impl Server<'_> {
         let endpoints = Endpoints { administrator: owner, superuser: false, password, ..self.endpoints };
         let attempt = async || {
             let session = endpoints.with_session(database, async |connection| {
-                execute(connection, &format!("SET lock_timeout = {}", LOCK_TIMEOUT.as_millis())).await?;
+                execute(connection, &format!("SET lock_timeout = {}", declared.lock_timeout.as_millis())).await?;
                 reconcile(connection, declared).await
             });
             session.await

@@ -15,10 +15,10 @@ doctest = false
 bench = false
 
 [features]
-aws = ["dep:aws-sdk-rds", "dep:aws-types", "dep:bytesize", "dep:futures", "zirbana-accounts/aws-pricing"]
-azure = ["dep:bytesize", "dep:futures", "zirbana-accounts/azure"]
+aws = ["dep:aws-sdk-rds", "dep:aws-types", "dep:bytesize", "dep:futures", "dep:serde_json", "zirbana-accounts/aws-pricing"]
+azure = ["dep:bytesize", "dep:futures", "dep:serde_json", "zirbana-accounts/azure"]
 digitalocean = ["dep:bytesize", "dep:jiff", "dep:reqwest", "dep:uuid", "zirbana-accounts/digitalocean"]
-google = ["dep:futures", "dep:google-cloud-sql-v1", "zirbana-accounts/google"]
+google = ["dep:bytesize", "dep:futures", "dep:google-cloud-sql-v1", "zirbana-accounts/google"]
 
 [dependencies]
 async-trait.workspace = true
@@ -33,6 +33,7 @@ jiff = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "v5"], optional = true }
 zirbana-accounts.workspace = true
 

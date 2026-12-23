@@ -1,6 +1,7 @@
 use core::iter;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
@@ -274,13 +275,13 @@ async fn compare_schema(
     (observed, changing): (&LiveState, &BTreeSet<String>),
     change: DatabaseChange,
 ) -> Result<Option<DatabaseChange>, (String, DriverError)> {
-    let DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest } = change else { return Ok(Some(change)) };
+    let DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout } = change else { return Ok(Some(change)) };
     let Some(found) = observed.databases.get(&database).filter(|_| !changing.contains(&database)) else {
-        return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest }));
+        return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout }));
     };
     match plan_schema(docker, project, instance, &database, &roles.owner, server.endpoints.password, &files, &allowed_hazards).await {
         Ok(plans) if plans.is_empty() && found.schema.digest() == Some(&digest) => Ok(None),
-        Ok(plans) => Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Planned(plans), digest })),
+        Ok(plans) => Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Planned(plans), digest, lock_timeout })),
         Err(source) => Err((database, source)),
     }
 }
@@ -305,13 +306,19 @@ async fn plan_schema(
     .await
 }
 
-async fn apply_schema(docker: &Docker, project: &Project, instance: &Name, database: &str, (owner, password): (&str, &SecretString), plans: &[SchemaPlan]) -> Result<(), DriverError> {
+async fn apply_schema(
+    (docker, project, instance): (&Docker, &Project, &Name),
+    database: &str,
+    (owner, password): (&str, &SecretString),
+    plans: &[SchemaPlan],
+    lock_timeout: Duration,
+) -> Result<(), DriverError> {
     if !plans.iter().any(SchemaPlan::is_executable) {
         return Ok(());
     }
     with_helper(docker, project, instance, HelperMode::SchemaApply, async |helper| {
         let target = ToolSession { user: owner, ..helper.administrator(instance.as_ref(), database, password) };
-        let applied = schema::apply(target, plans, &[SCHEMA]).await;
+        let applied = schema::apply(target, plans, lock_timeout, &[SCHEMA]).await;
         applied.map_err(|InterruptedApply { schema, completed, source }| DriverError::SchemaApply { database: database.to_owned(), schema, completed, source: Box::new(source) })
     })
     .await
@@ -350,7 +357,7 @@ pub(crate) async fn reconcile(
             let proxy = container(project, instance, None)?;
             let wanted = Http::read(file).map_err(DriverError::from)?;
             write_file(docker, &proxy, BUCKETS, crate::services::definitions::traefik::USER, file).await.map_err(DriverError::from)?;
-            let deadline = tokio::time::Instant::now() + core::time::Duration::from(Ready::within());
+            let deadline = tokio::time::Instant::now() + Duration::from(Ready::within());
             let mut pauses = ConstantBuilder::default().without_max_times().build();
             let mut last = None;
             let expired =
@@ -398,11 +405,11 @@ pub(crate) async fn reconcile_databases(
         .collect::<Vec<_>>()
         .await;
     let schemas = changes.iter().filter_map(|change| match change {
-        DatabaseChange::ApplySchema { database, roles, schema, digest } if is_ready(ChangeTarget::Database(database)) => Some((database, roles, schema, digest)),
+        DatabaseChange::ApplySchema { database, roles, schema, digest, lock_timeout } if is_ready(ChangeTarget::Database(database)) => Some((database, roles, schema, digest, *lock_timeout)),
         _ => None,
     });
     let outcomes = stream::iter(schemas)
-        .map(async |(database, roles, wanted, digest)| {
+        .map(async |(database, roles, wanted, digest, lock_timeout)| {
             let password = input.kept(&roles.owner, Generated::Password)?;
             let compared;
             let plans = match wanted {
@@ -412,7 +419,7 @@ pub(crate) async fn reconcile_databases(
                     &compared
                 }
             };
-            apply_schema(docker, project, instance, database, (&roles.owner, password), plans).await?;
+            apply_schema((docker, project, instance), database, (&roles.owner, password), plans, lock_timeout).await?;
             Ok::<_, DriverError>(server.record_schema_digest(database, roles, digest).await?)
         })
         .buffered(bound.get())
@@ -478,7 +485,7 @@ fn object_server(input: &StoredService<'_, '_>) -> Result<seaweedfs::Server, Dri
     let key = input.secret(Generated::AccessKeyId)?;
     let secret = input.secret(Generated::SecretAccessKey)?;
     let access = AccessKey { id: key.expose_secret(), secret: secret.expose_secret(), session_token: None };
-    Ok(seaweedfs::Server::connect(&format!("http://{address}"), zirbana_placement::catalog::REGION, access, core::time::Duration::from(Ready::within())))
+    Ok(seaweedfs::Server::connect(&format!("http://{address}"), zirbana_placement::catalog::REGION, access, Duration::from(Ready::within())))
 }
 
 pub(crate) fn postgres_port(record: &Instance, instance: &Name, port: NonZero<u16>) -> Result<NonZero<u16>, DriverError> { Ok(StoredService { name: instance, record }.port(port)?) }

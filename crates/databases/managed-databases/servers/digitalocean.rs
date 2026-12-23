@@ -28,7 +28,9 @@ impl ServerProvider for Servers {
 }
 
 impl Servers {
-    pub async fn list(&self) -> Result<Vec<Server>, ProviderError> { self.clusters().await.map(|clusters| clusters.into_iter().filter_map(|cluster| self.server(cluster).ok()).collect()) }
+    pub async fn list(&self) -> Result<Vec<Server>, ProviderError> {
+        self.clusters().await.map(|clusters| clusters.into_iter().filter(|cluster| cluster.region == self.region).filter_map(|cluster| self.server(cluster).ok()).collect())
+    }
 
     pub async fn find(&self, spec: &ServerSpec<'_>, request: Uuid) -> Result<Option<Server>, ProviderError> {
         self.clusters()
@@ -50,7 +52,7 @@ impl Servers {
             Some(current) => Ok(current),
             None => {
                 let body = Create { resize, name: spec.name, region: &self.region, engine: slug(spec.engine), version: spec.version, private_network_uuid: spec.network, tags: [owner_tag(request)] };
-                let Answer { database } = self.client.write::<Answer>(Method::POST, ["databases"], &body).await?;
+                let Answer { item: database } = self.client.write::<Answer<_>>(Method::POST, ["databases"], &body).await?;
                 self.fulfils(&database, spec).ok_or_else(|| refused(spec.name, "the create response identifies a different cluster").unconfirmed())?;
                 self.server(database).map_err(ProviderError::unconfirmed)
             }
@@ -94,9 +96,9 @@ impl Servers {
     async fn cluster(&self, id: &str) -> Result<Option<Cluster>, ProviderError> {
         let expected = id.parse::<Uuid>().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster ID"))?;
         self.client
-            .find::<Answer>(["databases", &expected.to_string()])
+            .find::<Answer<Cluster>>(["databases", &expected.to_string()])
             .await?
-            .map(|Answer { database }| (database.id == expected && database.region == self.region).then_some(database).ok_or_else(|| mismatch(Provider::Digitalocean, id, &self.region)))
+            .map(|Answer { item: database }| (database.id == expected && database.region == self.region).then_some(database).ok_or_else(|| mismatch(Provider::Digitalocean, id, &self.region)))
             .transpose()
     }
 
@@ -153,8 +155,9 @@ impl Servers {
 }
 
 #[derive(Deserialize)]
-struct Answer {
-    database: Cluster,
+struct Answer<T> {
+    #[serde(alias = "database", alias = "pool")]
+    item: T,
 }
 
 #[derive(Deserialize)]
@@ -251,10 +254,10 @@ impl Servers {
         let cluster = self.owned(server, request).await?.ok_or_else(|| refused(server, "the recorded cluster is absent"))?;
         cluster.has_pools().ok_or_else(|| refused(server, "connection pools require a PostgreSQL cluster"))?;
         let name = pool_name(request, spec.database, spec.user);
-        let settings = PoolSettings { mode: "transaction", db: spec.database, user: spec.user, size: spec.size };
+        let settings = PoolSettings { name: None, mode: "transaction", db: spec.database, user: spec.user, size: spec.size };
         let fulfils = |pool: &NativePool| pool.name == name && pool.mode == settings.mode && pool.db == spec.database && pool.user.as_deref() == Some(spec.user);
-        let pool = match client.find::<PoolAnswer>(["databases", server, "pools", &name]).await? {
-            Some(PoolAnswer { pool }) if fulfils(&pool) => {
+        let pool = match client.find::<Answer<NativePool>>(["databases", server, "pools", &name]).await? {
+            Some(Answer { item: pool }) if fulfils(&pool) => {
                 if pool.size != spec.size {
                     client.submit(Method::PUT, ["databases", server, "pools", &name], Some(&settings)).await?;
                 }
@@ -262,7 +265,8 @@ impl Servers {
             }
             Some(_) => return Err(refused(server, "the pool points to another database, role, or mode")),
             None => {
-                let PoolAnswer { pool } = client.write::<PoolAnswer>(Method::POST, ["databases", server, "pools"], &CreatePool { name: &name, settings }).await?;
+                let named = PoolSettings { name: Some(&name), ..settings };
+                let Answer { item: pool } = client.write::<Answer<_>>(Method::POST, ["databases", server, "pools"], &named).await?;
                 (fulfils(&pool) && pool.size == spec.size).then_some(pool).ok_or_else(|| refused(server, "the provider returned a different pool").unconfirmed())?
             }
         };
@@ -282,11 +286,6 @@ impl Servers {
 }
 
 #[derive(Deserialize)]
-struct PoolAnswer {
-    pool: NativePool,
-}
-
-#[derive(Deserialize)]
 struct NativePool {
     name: String,
     mode: String,
@@ -299,17 +298,12 @@ struct NativePool {
 
 #[derive(Clone, Copy, Serialize)]
 struct PoolSettings<'input> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'input str>,
     mode: &'static str,
     db: &'input str,
     user: &'input str,
     size: NonZero<u32>,
-}
-
-#[derive(Serialize)]
-struct CreatePool<'input> {
-    name: &'input str,
-    #[serde(flatten)]
-    settings: PoolSettings<'input>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

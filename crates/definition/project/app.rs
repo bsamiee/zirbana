@@ -102,9 +102,8 @@ impl App {
 
     #[must_use]
     pub fn structure(&self, postgres: &Postgres) -> Option<Structure> {
-        let Structure { folder, allow } = postgres.structure.as_ref()?;
-        let folder = self.source.folder().map_or_else(|| folder.clone(), |root| root.join(folder));
-        Some(Structure { folder, allow: allow.clone() })
+        let structure = postgres.structure.clone()?;
+        Some(Structure { folder: self.source.folder().map_or_else(|| structure.folder.clone(), |root| root.join(&structure.folder)), ..structure })
     }
 
     pub fn exposed_settings(&self) -> impl Iterator<Item = (&Key, &Setting)> { self.settings.iter().filter(|(_, setting)| !matches!((&self.source, setting), (Source::Files(_), Setting::Secret))) }

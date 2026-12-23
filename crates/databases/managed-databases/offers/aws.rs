@@ -7,7 +7,7 @@ use aws_types::SdkConfig;
 use bytesize::ByteSize;
 use futures::{future, stream};
 use itertools::Itertools;
-use serde::Deserialize;
+use serde_json::Value;
 use zirbana_accounts::aws::{products, read_error};
 use zirbana_accounts::{Provider, ProviderError};
 
@@ -70,28 +70,10 @@ impl OfferProvider for Offers {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn hardware(config: &SdkConfig, region: &str, class: &str) -> Result<(Option<u32>, Option<u64>), ProviderError> {
-    #[derive(Deserialize)]
-    struct Entry {
-        product: Product,
-    }
-
-    #[derive(Deserialize)]
-    struct Product {
-        attributes: Hardware,
-    }
-
-    #[derive(Deserialize)]
-    struct Hardware {
-        vcpu: Option<String>,
-        memory: Option<String>,
-    }
-
     let terms = [("regionCode", region), ("instanceType", class), ("databaseEngine", "PostgreSQL"), ("productFamily", "Database Instance")];
-    let rows = products::<Entry>(config, "AmazonRDS", terms).await?;
-    let attributes = rows.iter().map(|row| &row.product.attributes);
-    let cpus = attributes.clone().map(|spec| spec.vcpu.as_deref()?.trim().parse::<NonZero<u32>>().ok().map(NonZero::get)).all_equal_value().ok().flatten();
-    let memory = attributes.map(|spec| parse_memory(spec.memory.as_deref()?)).all_equal_value().ok().flatten();
-    Ok((cpus, memory))
+    let rows = products::<Value>(config, "AmazonRDS", terms).await?;
+    let attribute = |name: &'static str| rows.iter().map(move |row| row.pointer("/product/attributes")?.get(name)?.as_str());
+    let vcpus = attribute("vcpu").map(|count| count?.parse::<NonZero<u32>>().ok().map(NonZero::get)).all_equal_value().ok().flatten();
+    let memory = attribute("memory").map(|size| size?.replace(',', "").parse::<ByteSize>().ok().map(|size| size.as_u64()).filter(|&bytes| bytes > 0)).all_equal_value().ok().flatten();
+    Ok((vcpus, memory))
 }
-
-fn parse_memory(raw: &str) -> Option<u64> { raw.replace(',', "").parse::<ByteSize>().ok().map(|size| size.as_u64()).filter(|&bytes| bytes > 0) }

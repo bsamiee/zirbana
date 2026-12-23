@@ -14,6 +14,11 @@ use serde_with::{MapPreventDuplicates, TryFromInto, serde_as};
 
 use crate::decoding::{ExternallyTagged, Tagged};
 use crate::names::Folder;
+use crate::quantities::Duration;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LOCK_TIMEOUT: Duration = Duration::from_secs(NonZero::new(3).unwrap());
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -108,7 +113,7 @@ impl fmt::Display for Setting {
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry.")]
+#[schemars(description = "Wanted structure of a database: a folder of SQL in its app's folder, the hazards a change of it may carry and how long it waits for a lock.")]
 #[serde(deny_unknown_fields)]
 pub struct Structure {
     #[schemars(description = "Folder of SQL.")]
@@ -117,14 +122,17 @@ pub struct Structure {
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
     #[serde(default)]
     pub allow: BTreeSet<SchemaRisk>,
+    #[schemars(description = "How long a statement waits for a lock before it leaves the queue and tries again: 3 seconds unless stated.")]
+    #[serde(rename = "lockTimeout", default = "lock_timeout", skip_serializing_if = "is_default_lock_timeout")]
+    pub lock_timeout: Duration = LOCK_TIMEOUT,
 }
 
 impl<'de> Tagged<'de> for Structure {
-    const EXPECTED: &'static str = "a folder of SQL, or `{ folder, allow }`";
+    const EXPECTED: &'static str = "a folder of SQL, or `{ folder, allow, lockTimeout }`";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
-        Folder::try_from(PathBuf::from(word)).map(|folder| Self { folder, allow: BTreeSet::new() }).map_err(E::custom)
+        Folder::try_from(PathBuf::from(word)).map(|folder| Self { folder, allow: BTreeSet::new(), .. }).map_err(E::custom)
     }
 
     fn entries<A>(map: A) -> Result<Self, A::Error>
@@ -200,6 +208,10 @@ fn percent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<NonZero<
         stated => Ok(stated),
     }
 }
+
+const fn lock_timeout() -> Duration { LOCK_TIMEOUT }
+
+fn is_default_lock_timeout(timeout: &Duration) -> bool { *timeout == LOCK_TIMEOUT }
 
 fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema {
     let (folder, structure) = (generator.subschema_for::<Folder>(), generator.subschema_for::<Structure>());

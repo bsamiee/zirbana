@@ -184,38 +184,36 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
 // --- [STRUCTURES]
 
 #[rstest]
-#[case::node_package(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#","structure":"./sql""#, vec![], Some("apps/portfolio/sql"), &[])]
+#[case::node_package(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#","structure":"./sql""#, vec![], Some(("apps/portfolio/sql", vec![], "3s")))]
 #[case::python_project_under_the_fields_form(
     r#"{"python":{"folder":"./services/billing"}}"#,
-    r#","structure":{"folder":"./db/schema","allow":["alter-column-type"]}"#,
+    r#","structure":{"folder":"./db/schema","allow":["alter-column-type"],"lockTimeout":"10s"}"#,
     vec![],
-    Some("services/billing/db/schema"),
-    &[SchemaRisk::AlterColumnType]
+    Some(("services/billing/db/schema", vec![SchemaRisk::AlterColumnType], "10s"))
 )]
-#[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"folder":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some("apps/api/sql"), &[])]
+#[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"folder":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some(("apps/api/sql", vec![], "3s")))]
 #[case::image_from_the_definitions_folder(
     r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
     r#","structure":"./db/legacy""#,
     vec![],
-    Some("./db/legacy"),
-    &[]
+    Some(("./db/legacy", vec![], "3s"))
 )]
 #[case::pinned_and_unpinned_extensions_without_structure(
     r#"{"node":{"folder":"./apps/portfolio"}}"#,
     r#","extensions":["pg_trgm",{"name":"vector","version":"1.0.0"}]"#,
     vec![Extension::Name("pg_trgm".to_owned()), Extension::Version { name: "vector".to_owned(), version: "1.0.0".to_owned() }],
-    None,
-    &[]
+    None
 )]
 fn database_structure_resolves_from_its_app_or_definition_and_keeps_settings(
     #[case] source: &str,
     #[case] postgres: &str,
     #[case] extensions: Vec<Extension>,
-    #[case] folder: Option<&str>,
-    #[case] allow: &[SchemaRisk],
+    #[case] structure: Option<(&str, Vec<SchemaRisk>, &str)>,
 ) -> Result<(), Failure> {
     let text = document([format!(r#"{{"id":"app:portfolio","source":{source},"needs":{{"db":{{"postgres":{{"settings":{{"statement_timeout":"3s","jit":false}}{postgres}}}}}}}}}"#)]);
-    let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().copied().collect() });
+    let structure = structure
+        .map(|(folder, allow, lock_timeout)| Ok::<_, Failure>(Structure { folder: Folder::try_from(PathBuf::from(folder))?, allow: allow.into_iter().collect(), lock_timeout: lock_timeout.parse()? }));
+    let structure = structure.transpose()?;
     let settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("3s".to_owned())), ("jit".to_owned(), Setting::Boolean(false))]);
     let kind = ShareKind::Database { extensions: extensions.into_iter().collect(), settings, structure, .. };
     let want = Share { owner: of("portfolio", "db")?, kind, spelling: "portfolio_db".to_owned(), replicas: 1 };

@@ -1244,12 +1244,14 @@ export type Stream = {
     readonly retention?: Duration;
 };
 
-/** Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry. */
+/** Wanted structure of a database: a folder of SQL in its app's folder, the hazards a change of it may carry and how long it waits for a lock. */
 export type Structure = {
     /** Kinds of potentially destructive changes permitted when reconciling this database. */
     readonly allow?: ReadonlyArray<SchemaRisk>;
     /** Folder of SQL. */
     readonly folder: string;
+    /** How long a statement waits for a lock before it leaves the queue and tries again: 3 seconds unless stated. */
+    readonly lockTimeout?: Duration;
 };
 
 export type Subnet = {

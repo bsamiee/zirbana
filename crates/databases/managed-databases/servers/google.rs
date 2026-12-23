@@ -1,4 +1,7 @@
+use core::num::NonZero;
+
 use async_trait::async_trait;
+use bytesize::GIB;
 use google_cloud_sql_v1::client::SqlInstancesService;
 use google_cloud_sql_v1::model::database_instance::SqlInstanceState;
 use google_cloud_sql_v1::model::dns_name_mapping::{ConnectionType, DnsScope};
@@ -47,13 +50,14 @@ impl ServerProvider for Servers {
             };
             present(mapping.name).map(|host| postgres_endpoint(host, role, Some(private)))
         });
-        let (size, high_availability) = found.settings.map_or((None, None), |settings| {
+        let (size, storage_bytes, high_availability) = found.settings.map_or_default(|settings| {
             let high_availability = match settings.availability_type {
                 SqlAvailabilityType::Regional => Some(true),
                 SqlAvailabilityType::Zonal => Some(false),
                 _ => None,
             };
-            (present(settings.tier), high_availability)
+            let storage_bytes = settings.data_disk_size_gb.and_then(|size| u64::try_from(size).ok()?.checked_mul(GIB)).and_then(NonZero::new);
+            (present(settings.tier), storage_bytes, high_availability)
         });
         let endpoints = addresses.chain(names).collect();
         Ok(Some(Server {
@@ -65,7 +69,7 @@ impl ServerProvider for Servers {
             version,
             size,
             nodes: None,
-            storage_bytes: None,
+            storage_bytes,
             region: found.region,
             zone: present(found.gce_zone),
             ready: found.state == SqlInstanceState::Runnable,

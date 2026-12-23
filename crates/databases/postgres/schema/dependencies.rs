@@ -49,15 +49,15 @@ impl Dependency {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct SchemaCatalog {
-    pub names: BTreeSet<String>,
+pub(super) struct SchemaCatalog {
+    pub(super) names: BTreeSet<String>,
     edges: BTreeSet<Dependency>,
-    pub reserved: Vec<String>,
-    pub unsupported: Vec<String>,
+    pub(super) reserved: Vec<String>,
+    pub(super) unsupported: Vec<String>,
 }
 
 impl SchemaCatalog {
-    pub fn order<'schema>(
+    pub(super) fn order<'schema>(
         &'schema self,
         desired: &'schema Self,
         database: &str,

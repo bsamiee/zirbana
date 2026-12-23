@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -14,7 +15,7 @@ use crate::tools::{ToolSession, Tools, decode};
 
 pub mod comparison;
 pub mod definition;
-pub mod dependencies;
+mod dependencies;
 pub mod hazards;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -132,15 +133,15 @@ async fn write_settings<T: Tools>(tools: &T, reserved_schemas: &[&str]) -> Resul
 
 // --- [EXECUTION]
 
-pub async fn apply<T: Tools>(target: ToolSession<'_, T>, plans: &[SchemaPlan], reserved_schemas: &[&str]) -> Result<(), InterruptedApply<T::Failure>>
+pub async fn apply<T: Tools>(target: ToolSession<'_, T>, plans: &[SchemaPlan], lock_timeout: Duration, reserved_schemas: &[&str]) -> Result<(), InterruptedApply<T::Failure>>
 where T::Failure: core::error::Error + 'static {
     let executable = || plans.iter().filter(|plan| plan.is_executable());
     for (index, plan) in executable().enumerate() {
         let applied = async {
             write_settings(target.tools, reserved_schemas).await?;
-            let native = plan.executable(target.lock_timeout).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
+            let native = plan.executable(lock_timeout).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
             target.tools.write(PLAN, &native).await?;
-            let wait = format!("{}ms", target.lock_timeout.as_millis());
+            let wait = format!("{}ms", lock_timeout.as_millis());
             target.pgschema("apply", &plan.schema, &["--plan", PLAN, "--auto-approve", "--lock-timeout", &wait], None).await
         };
         applied.await.map_err(|source| InterruptedApply { schema: plan.schema.clone(), completed: executable().take(index).map(|prior| prior.schema.clone()).collect(), source })?;

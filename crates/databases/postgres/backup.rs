@@ -101,7 +101,7 @@ pub async fn restore<T: Tools>(administrator: ToolSession<'_, T>, database: &str
 // --- [VERIFICATION]
 
 impl VerifiedRestore {
-    pub fn compare(source: &[u8], restored: &[u8]) -> Result<Self, PostgresError> {
+    fn compare(source: &[u8], restored: &[u8]) -> Result<Self, PostgresError> {
         let read = |tool, answer| Inventory::read(answer).map_err(|failure| PostgresError::Decode { tool, source: failure });
         let (dumped, loaded) = (read("the source inventory", source)?, read("the restored inventory", restored)?);
         let differences = dumped.objects.into_iter().merge_join_by(loaded.objects, |(left, _), (right, _)| left.cmp(right)).filter_map(|entry| {

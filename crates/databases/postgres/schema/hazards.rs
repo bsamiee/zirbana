@@ -80,7 +80,7 @@ pub struct SchemaPlan {
 }
 
 impl SchemaPlan {
-    pub fn decode(schema: String, native: Vec<u8>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> {
+    pub(super) fn decode(schema: String, native: Vec<u8>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> {
         let observed = crate::tools::decode(&native)?;
         let plan = Self { schema, observed, native };
         Ok((!plan.observed.hazards.is_empty() || plan.is_executable()).then_some(plan))

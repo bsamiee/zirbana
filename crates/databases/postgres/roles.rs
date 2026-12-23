@@ -102,12 +102,8 @@ impl Server<'_> {
             (false, _) if !marked => RoleState::Foreign,
             (false, _) if account.active => RoleState::Terminating,
             (false, _) => RoleState::Disabled,
-            (true, _) if !required =>
-                if marked {
-                    RoleState::Active
-                } else {
-                    RoleState::Foreign
-                },
+            (true, _) if !required && marked => RoleState::Active,
+            (true, _) if !required => RoleState::Foreign,
             (true, None) => rejected,
             (true, Some(password)) => match PgConnection::connect_with(&self.endpoints.login(role, password, database)?).await {
                 Ok(probe) => probe.close().await.map(|()| accepted)?,

@@ -63,18 +63,7 @@ impl OfferProvider for Offers {
                 sku.supported_memory_per_vcore_mb?.checked_mul(MIB)?.checked_mul(u64::from(cores)).filter(|&bytes| bytes > 0)
             })
             .all_equal_value();
-        let high_availability = rows
-            .iter()
-            .map(|(_, _, sku)| {
-                sku.supported_ha_mode
-                    .iter()
-                    .any(|mode| matches!(mode.as_str(), "SameZone" | "ZoneRedundant"))
-                    .then_some(true)
-                    .or_else(|| (!sku.supported_ha_mode.is_empty() && sku.supported_ha_mode.iter().all(|mode| mode == "Disabled")).then_some(false))
-            })
-            .all_equal_value()
-            .ok()
-            .flatten();
+        let high_availability = rows.iter().map(|(_, _, sku)| sku.supported_ha_mode.as_ref().map(|modes| !modes.is_empty())).all_equal_value().ok().flatten();
         let warnings = rows
             .iter()
             .filter_map(|(location, _, _)| location.restriction(region))
@@ -97,17 +86,11 @@ struct Location {
     reason: Option<String>,
     restricted: Option<String>,
     #[serde(default)]
-    supported_features: Vec<Feature>,
+    supported_features: Vec<Capability>,
     #[serde(default)]
     supported_server_editions: Vec<Edition>,
     #[serde(default)]
     supported_server_versions: Vec<Capability>,
-}
-
-#[derive(Deserialize)]
-struct Feature {
-    name: String,
-    status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,8 +120,7 @@ struct Sku {
     supported_memory_per_vcore_mb: Option<u64>,
     #[serde(default)]
     supported_zones: Vec<String>,
-    #[serde(default)]
-    supported_ha_mode: Vec<String>,
+    supported_ha_mode: Option<Vec<String>>,
 }
 
 impl Location {
@@ -146,7 +128,7 @@ impl Location {
         let restrictions = self
             .supported_features
             .iter()
-            .filter(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted"))
+            .filter(|feature| matches!(feature.name.as_deref(), Some("Restricted" | "OfferRestricted")))
             .map(|feature| feature.status.as_deref())
             .chain(self.restricted.as_deref().map(Some));
         match restrictions.min_by_key(|status| match status {

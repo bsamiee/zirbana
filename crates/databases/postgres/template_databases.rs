@@ -112,7 +112,7 @@ impl Server<'_> {
         self.endpoints
             .with_session(database, async |connection| {
                 let mut transaction = connection.begin().await?;
-                self.reconcile_privileges(&mut transaction, database, roles, &transferred).await?;
+                self.reconcile_privileges(&mut transaction, roles, &transferred).await?;
                 database_settings::apply(&mut transaction, database, settings).await?;
                 Ok(transaction.commit().await?)
             })

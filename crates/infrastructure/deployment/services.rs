@@ -79,7 +79,7 @@ impl SchemaInputs {
         let inputs = requested.into_iter().filter_map(|(instance, owner, sql)| {
             let files = Arc::clone(files.get(sql.folder.as_path())?);
             let allowed_hazards = sql.allow.iter().copied().map(hazard_kind).collect();
-            let digest = DeclaredSchema { files: &files, allowed_hazards: &allowed_hazards }.approval_digest();
+            let digest = DeclaredSchema { files: &files, allowed_hazards: &allowed_hazards, .. }.approval_digest();
             Some((instance.clone(), [(owner.clone(), Arc::new(SchemaInput { files, source: sql.clone(), digest }))]))
         });
         (Self(zirbana::errors::grouped(inputs)), failed)
@@ -106,7 +106,8 @@ impl Request<'_> {
         let ShareKind::Database { extensions, settings, limits, .. } = &share.kind else { return None };
         let schema = self.schema.as_deref().map(|input| (&*input.files, &input.source.allow));
         let queues = QueueRequest { definitions: &self.queues, relay_targets: self.relay_targets, producers: &self.producers };
-        Some(DatabaseRequest { queues, limits: *limits, ..DatabaseRequest::new(&share.owner, &share.spelling, extensions, settings, schema, share.replicas) })
+        let lock_timeout = self.schema.as_deref().map(|input| input.source.lock_timeout.into());
+        Some(DatabaseRequest { lock_timeout, limits: *limits, queues, ..DatabaseRequest::new(&share.owner, &share.spelling, extensions, settings, schema, share.replicas) })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {

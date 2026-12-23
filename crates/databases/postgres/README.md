@@ -34,8 +34,11 @@ async fn declare_orders(password: &SecretString, logins: &BTreeMap<String, &Secr
 - `extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
 - `ServerSpec::open_files` is PgBouncer's descriptor limit. With it a plan holds the limits the running pooler lacks
 - `PoolerLimits` prints PgBouncer's include file, and `pgbouncer::reload` loads and confirms it
-- `schema` compares a folder of SQL with a live database through `psql` and `pgschema`, orders changes across schemas and refuses each data loss that is not allowed
-- `tools::Tools` says where those programs run. Statements wait for a lock up to `ToolSession::lock_timeout`, 3 seconds unless set, and retry
+- `Server::apply` skips `DatabaseChange::ApplySchema`. Run `schema::plan`, `schema::apply` and `Server::record_schema_digest` for it
+- `tools::Tools` says where `psql` and `pgschema` run
+- `schema` compares a folder of SQL with a live database through `psql` and `pgschema`
+- Schema plans order changes across schemas and refuse each data loss that is not allowed
+- Statements wait for a lock up to `DeclaredSchema::lock_timeout`, 3 seconds unless set, and retry
 - Concurrent index builds run without a limit
 - `schema::comparison` reconciles a schema given as statements, with no other program
 - `roles::privileges::SchemaGrant` grants, revokes and reads the privileges a role holds in one schema

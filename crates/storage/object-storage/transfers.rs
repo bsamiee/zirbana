@@ -44,7 +44,9 @@ impl ObjectStorage {
             .body(body)
             .initiate()
             .map_err(input_error(OPERATION, key))?;
-        transfer.join().await.map(drop).map_err(|source| transfer_error(OPERATION, key, source))
+        let failed =
+            |error: aws_s3_transfer::error::Error| StorageError::Unconfirmed { request: Request::new(OPERATION, key), status: None, code: error.code().map(str::to_owned), source: Box::new(error) };
+        transfer.join().await.map(drop).map_err(failed)
     }
 
     pub async fn abort_uploads(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
@@ -77,7 +79,7 @@ impl ObjectStorage {
         let result = match request.write_to_file(file).map_err(input_error(OPERATION, key))?.join().await {
             Ok(result) => result,
             Err(error) if matches!(error.code(), Some("NotFound" | "NoSuchKey")) => return Ok(None),
-            Err(error) => return Err(transfer_error(OPERATION, key, error)),
+            Err(error) => return Err(StorageError::Rejected { request: Request::new(OPERATION, key), status: None, code: error.code().map(str::to_owned), source: Box::new(error) }),
         };
         if has_checksums && let ChecksumValidation::NotValidated { reason: NotValidatedReason::Disabled | NotValidatedReason::PartialCoverage, .. } = result.integrity_checks().checksum_validation() {
             return Err(StorageError::unreadable(OPERATION, key, "no checksum over the whole object"));
@@ -98,8 +100,4 @@ impl ObjectStorage {
             })
             .await
     }
-}
-
-fn transfer_error(operation: &'static str, key: &str, source: aws_s3_transfer::error::Error) -> StorageError {
-    StorageError::Unconfirmed { request: Request::new(operation, key), status: None, code: source.code().map(str::to_owned), source: Box::new(source) }
 }

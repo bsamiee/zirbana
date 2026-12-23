@@ -132,7 +132,7 @@ pub fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<
 
 fn declared() -> SchemaObjects<'static> {
     let Definition { name, types, tables, indexes, routines, rows } = &*DECLARED;
-    SchemaObjects { name, types, tables, indexes, routines, rows }
+    SchemaObjects { name, types, tables, indexes, routines, rows, .. }
 }
 
 const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> { SchemaGrant { schema: SCHEMA, tables, sequences, routines } }

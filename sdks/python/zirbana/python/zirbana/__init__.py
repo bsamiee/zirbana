@@ -1364,12 +1364,14 @@ Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": Not
 """A stream with separate retained history and an optional transactional publishing database."""
 
 class Structure(TypedDict):
-    """Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry."""
+    """Wanted structure of a database: a folder of SQL in its app's folder, the hazards a change of it may carry and how long it waits for a lock."""
 
     allow: NotRequired[Sequence[SchemaRisk]]
     """Kinds of potentially destructive changes permitted when reconciling this database."""
     folder: str
     """Folder of SQL."""
+    lockTimeout: NotRequired[Duration]
+    """How long a statement waits for a lock before it leaves the queue and tries again: 3 seconds unless stated."""
 
 class Subnet(TypedDict):
     cidr: IpNet

@@ -63,6 +63,7 @@ pub struct DatabaseRequest<'request> {
     pub settings: BTreeMap<String, String>,
     pub files: Option<&'request BTreeMap<PathBuf, Vec<u8>>>,
     pub allowed_hazards: BTreeSet<HazardKind>,
+    pub lock_timeout: Option<Duration>,
     pub replicas: usize,
     pub limits: Limits,
     pub queues: QueueRequest<'request>,
@@ -87,6 +88,7 @@ impl<'request> DatabaseRequest<'request> {
             settings: settings(declared_settings),
             files: schema.map(|(files, _)| files),
             allowed_hazards,
+            lock_timeout: None,
             replicas,
             limits: Limits { .. },
             queues: QueueRequest::NONE,
@@ -95,7 +97,8 @@ impl<'request> DatabaseRequest<'request> {
 
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
         let Limits { reserved_connections, temp_file_percent } = self.limits;
-        let schema = self.files.map(|files| DeclaredSchema { files, allowed_hazards: &self.allowed_hazards });
+        let schema = self.files.map(|files| DeclaredSchema { files, allowed_hazards: &self.allowed_hazards, .. });
+        let schema = schema.map(|declared| DeclaredSchema { lock_timeout: self.lock_timeout.unwrap_or(declared.lock_timeout), ..declared });
         DatabaseSpec { name: self.spelling, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema, replicas: self.replicas, reserved_connections, temp_file_percent }
     }
 }

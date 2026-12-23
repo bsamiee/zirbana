@@ -19,6 +19,7 @@ async fn grant_cart(port: NonZero<u16>, administrator: &SecretString, password: 
 }
 ```
 
+- `Server::connect` opens a local port. `Server::from` takes a connection opened elsewhere, over TLS or to another host
 - `Users::plan` returns nothing for a user that already matches, and removes a user when no password is passed
 - `apply` keeps the changes the server accepts, and names the user and command of each one it refuses, `ACL SAVE` included
 - `statistics::ServerSample` reads `INFO` over a connection or from text. The `opentelemetry` feature maps it to metrics

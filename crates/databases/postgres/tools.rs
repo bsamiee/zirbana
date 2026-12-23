@@ -1,10 +1,8 @@
-use core::time::Duration;
-
 use itertools::Itertools;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use crate::connection::{ADMINISTRATOR, LOCK_TIMEOUT, MAINTENANCE_SETTINGS};
+use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
 use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -28,7 +26,6 @@ pub struct ToolSession<'server, T> {
     pub user: &'server str,
     pub password: &'server SecretString,
     pub settings: &'server [(&'server str, &'server str)],
-    pub lock_timeout: Duration,
 }
 
 impl<T> Clone for ToolSession<'_, T> {
@@ -40,7 +37,7 @@ impl<T> Copy for ToolSession<'_, T> {}
 impl<'server, T: Tools> ToolSession<'server, T> {
     #[must_use]
     pub const fn administrator(tools: &'server T, host: &'server str, port: u16, database: &'server str, password: &'server SecretString) -> Self {
-        Self { tools, host, port, database, user: ADMINISTRATOR, password, settings: MAINTENANCE_SETTINGS, lock_timeout: LOCK_TIMEOUT }
+        Self { tools, host, port, database, user: ADMINISTRATOR, password, settings: MAINTENANCE_SETTINGS }
     }
 
     async fn execute(self, program: &str, arguments: Vec<String>, input: Option<&[u8]>, additional: Option<String>) -> Result<Vec<u8>, T::Failure> {

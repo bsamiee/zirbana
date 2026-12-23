@@ -92,7 +92,7 @@ fn sent(name: Result<Owner, InvalidValue>, stream: bool, receiver: &str) -> Resu
 }
 
 fn portfolio_db() -> Result<Share, InvalidValue> {
-    let structure = Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: BTreeSet::from([SchemaRisk::DropColumn]) };
+    let structure = Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: BTreeSet::from([SchemaRisk::DropColumn]), .. };
     share("portfolio", "db", ShareKind::Database { extensions: BTreeSet::from([Extension::from("vector")]), structure: Some(structure), .. })
 }
 
@@ -259,7 +259,7 @@ fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() ->
     }},"audit":{"postgres":{"settings":{"statement_timeout":"11s"}}}}"#;
     let extensions = BTreeSet::from([Extension::from("timescaledb"), Extension::Version { name: "vector".to_owned(), version: "0.8.7".to_owned() }]);
     let settings = BTreeMap::from([("jit".to_owned(), Setting::Boolean(false)), ("statement_timeout".to_owned(), Setting::Text("3s".to_owned())), ("work_mem".to_owned(), Setting::Integer(2048))]);
-    let structure = Some(Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: BTreeSet::new() });
+    let structure = Some(Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: BTreeSet::new(), .. });
     let db = share("portfolio", "db", ShareKind::Database { extensions, settings, structure, .. })?;
     let audit_settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("11s".to_owned()))]);
     let audit = share("portfolio", "audit", ShareKind::Database { settings: audit_settings, extensions: BTreeSet::new(), structure: None, .. })?;

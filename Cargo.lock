@@ -10133,6 +10133,7 @@ dependencies = [
  "reqwest",
  "secrecy",
  "serde",
+ "serde_json",
  "uuid",
  "zirbana-accounts",
 ]

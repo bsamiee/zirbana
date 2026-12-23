@@ -1,22 +1,23 @@
 use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 
 use rstest::rstest;
-use serde_json::json;
+use secrecy::SecretString;
+use serde_json::{Value, json};
 use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::schema::definition::{DeclaredSchema, read};
-use zirbana_postgres::schema::dependencies::SchemaCatalog;
 use zirbana_postgres::schema::hazards::{Hazard, HazardKind, SchemaPlan};
+use zirbana_postgres::schema::{Comparison, PlanRequest, plan};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError};
 
-use super::fixtures::{files, requested, roles, server, spec};
+use super::fixtures::{Programs, files, requested, roles, server, session, spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -27,7 +28,28 @@ const PORTFOLIO: &str = "portfolio_db";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn structured<'request>(roles: &'request RoleNames, schema: &'request BTreeMap<PathBuf, Vec<u8>>) -> DatabaseSpec<'request> {
-    DatabaseSpec { schema: Some(DeclaredSchema { files: schema, allowed_hazards: const { &BTreeSet::new() } }), ..requested(roles) }
+    DatabaseSpec { schema: Some(DeclaredSchema { files: schema, allowed_hazards: const { &BTreeSet::new() }, .. }), ..requested(roles) }
+}
+
+async fn compared((live, desired): (&Value, &Value), plans: &[(&str, Value, Value)], allowed: &[HazardKind]) -> Result<Vec<SchemaPlan>, PostgresError> {
+    let answer = |program: &str, arguments: &[String], environment: &[String]| {
+        let stated = |word: &str| arguments.iter().any(|argument| argument == word);
+        match program {
+            "psql" if arguments.iter().any(|argument| argument.starts_with("reserved=")) => {
+                let edges = if environment.iter().any(|value| value == "PGHOST=live") { live } else { desired };
+                json!({"names":["data","api","web"],"edges":edges,"reserved":[],"unsupported":[]}).to_string().into_bytes()
+            }
+            "pgschema" => {
+                let (steps, hazards) = plans.iter().find(|(schema, ..)| stated(schema)).map_or((Value::Null, json!([])), |(_, steps, hazards)| (steps.clone(), hazards.clone()));
+                let groups = if steps.is_null() { Value::Null } else { json!([{"steps":steps}]) };
+                json!({"groups":groups,"hazards":hazards}).to_string().into_bytes()
+            }
+            _ => Vec::new(),
+        }
+    };
+    let (programs, password) = (Programs { inventory: Vec::new(), answer }, SecretString::default());
+    let request = PlanRequest { owner: "portfolio_db_owner", files: &[], allowed_hazards: &allowed.iter().copied().collect(), reserved_schemas: &[], fence: &password };
+    plan(session(&programs, "live", &password), session(&programs, "scratch", &password), request).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -54,13 +76,14 @@ async fn a_schema_directory_supplies_only_sql_to_the_database_and_keeps_its_rece
     let schema = read(directory.path()).await?;
     let allow = BTreeSet::from([HazardKind::DropColumn]);
     let names = roles(PORTFOLIO);
-    let desired = DatabaseSpec { schema: Some(DeclaredSchema { files: &schema, allowed_hazards: &allow }), ..requested(&names) };
+    let desired = DatabaseSpec { schema: Some(DeclaredSchema { files: &schema, allowed_hazards: &allow, lock_timeout: Duration::from_millis(250) }), ..requested(&names) };
     let observed = server(14);
     let expected = DatabaseChange::ApplySchema {
         database: PORTFOLIO.to_owned(),
         roles: roles(PORTFOLIO),
         schema: Comparison::Deferred { files: applied.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect(), allowed_hazards: allow.clone() },
         digest: digest.to_owned(),
+        lock_timeout: Duration::from_millis(250),
     };
     let got = spec(&[desired]).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
     assert_eq!(got.changes.last(), Some(&expected), "{entries:?}");
@@ -70,7 +93,7 @@ async fn a_schema_directory_supplies_only_sql_to_the_database_and_keeps_its_rece
 #[test]
 fn approval_changes_affect_the_plan_but_only_sql_changes_the_content_receipt() {
     let sql = files(&SAMPLE);
-    let declaration = |hazards| DeclaredSchema { files: &sql, allowed_hazards: hazards };
+    let declaration = |hazards| DeclaredSchema { files: &sql, allowed_hazards: hazards, .. };
     let empty = BTreeSet::new();
     let allowed = BTreeSet::from([HazardKind::DropType, HazardKind::DropColumn]);
     assert_eq!(declaration(&empty).digest(), declaration(&allowed).digest());
@@ -91,86 +114,45 @@ async fn sql_folders_distinguish_invalid_roots_and_broken_declarations_from_unre
     Ok(())
 }
 
-#[test]
-fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_routines() -> Result<(), Box<dyn Error>> {
-    let catalog = |edges| serde_path_to_error::deserialize::<_, SchemaCatalog>(json!({"names":["data","api","web"],"edges":edges,"reserved":[],"unsupported":[]}));
-    let plan = |schema: &str, steps| -> Result<SchemaPlan, Box<dyn Error>> {
-        let bytes = serde_json::to_vec(&json!({"groups":[{"steps":steps}],"hazards":[]}))?;
-        SchemaPlan::decode(schema.to_owned(), bytes)?.ok_or_else(|| "expected an executable plan".into())
-    };
+#[tokio::test]
+async fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_routines() -> Result<(), Box<dyn Error>> {
     let field = json!({"dependent":"api","prerequisite":"data","kind":"type","object":"data.status"});
     let method = json!({"dependent":"web","prerequisite":"data","kind":"routine","object":"data.f","signature":"(text)","view":"web.page"});
     let page = json!({"dependent":"web","prerequisite":"api","kind":"relation","object":"api.listing","view":"web.page"});
-    let live = catalog(json!([field, method, page]))?;
-    let desired = catalog(json!([method, page]))?;
-    let release = plan("api", json!([{"type":"view","operation":"alter","path":"api.listing","sql":"CREATE OR REPLACE VIEW listing AS SELECT 1"}]))?;
+    let (live, wanted) = (json!([field, method, page]), json!([method, page]));
+    let release = json!([{"type":"view","operation":"alter","path":"api.listing","sql":"CREATE OR REPLACE VIEW listing AS SELECT 1"}]);
     let drop = |parameter| {
-        plan(
-            "data",
-            json!([
-                {"type":"function","operation":"alter","path":"data.f","sql":format!("DROP FUNCTION IF EXISTS f({parameter});")},
-                {"type":"domain","operation":"drop","path":"data.status","sql":"DROP DOMAIN status"}
-            ]),
-        )
+        json!([
+            {"type":"function","operation":"alter","path":"data.f","sql":format!("DROP FUNCTION IF EXISTS f({parameter});")},
+            {"type":"domain","operation":"drop","path":"data.status","sql":"DROP DOMAIN status"}
+        ])
     };
-    let apply = |data| live.order(&desired, PORTFOLIO, [("api", release.clone()), ("data", data)].into(), &BTreeSet::new());
-    assert_eq!(apply(drop("integer")?)?.into_iter().map(|step| step.schema).collect::<Vec<_>>(), ["api", "data"]);
-    assert_matches!(apply(drop("text")?), Err(PostgresError::Refused { reason, .. }) if reason == "cannot change data.f while schema web depends on it");
-    let reconnected = catalog(json!([{"dependent":"api","prerequisite":"data","kind":"relation","object":"data.new_table"}]))?;
-    let plans = [("api", release), ("data", drop("integer")?)].into();
-    assert_matches!(live.order(&reconnected, PORTFOLIO, plans, &BTreeSet::new()), Err(PostgresError::Refused { reason, .. }) if reason.ends_with("api, data"));
+    let apply = async |desired: &Value, data| compared((&live, desired), &[("api", release.clone(), json!([])), ("data", data, json!([]))], &[]).await;
+    assert_eq!(apply(&wanted, drop("integer")).await?.into_iter().map(|step| step.schema).collect::<Vec<_>>(), ["api", "data"]);
+    assert_matches!(apply(&wanted, drop("text")).await, Err(PostgresError::Refused { reason, .. }) if reason == "cannot change data.f while schema web depends on it");
+    let reconnected = json!([{"dependent":"api","prerequisite":"data","kind":"relation","object":"data.new_table"}]);
+    assert_matches!(apply(&reconnected, drop("integer")).await, Err(PostgresError::Refused { reason, .. }) if reason.ends_with("api, data"));
     Ok(())
 }
 
-#[test]
-fn schema_plans_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(), Box<dyn Error>> {
-    let schema = "accounting";
-    let native = br#"{
-        "groups":[{"steps":[
-            {"type":"table","operation":"drop","path":"accounting.old_orders","sql":"DROP TABLE accounting.old_orders"},
-            {"type":"table.column","operation":"drop","path":"accounting.orders.old_code","sql":"ALTER TABLE accounting.orders DROP COLUMN old_code"},
-            {"type":"table.column","operation":"alter","path":"accounting.orders.total","sql":"ALTER TABLE accounting.orders ALTER COLUMN total TYPE numeric"},
-            {"type":"table.index","operation":"drop","path":"accounting.orders_total_idx","sql":"DROP INDEX accounting.orders_total_idx"}
-        ]},{"steps":[
-            {"type":"materialized_view","operation":"recreate","path":"accounting.monthly","sql":"DROP MATERIALIZED VIEW accounting.monthly"},
-            {"type":"sequence","operation":"drop","path":"accounting.legacy_id","sql":"DROP SEQUENCE accounting.legacy_id"},
-            {"type":"view","operation":"create","path":"accounting.open_orders","sql":"CREATE VIEW accounting.open_orders AS SELECT total FROM accounting.orders"}
-        ]}],
-        "hazards":[
-            {"kind":"drop-table","path":"accounting.old_orders"},
-            {"kind":"alter-column-type","path":"accounting.orders.total"},
-            {"kind":"drop-column","path":"accounting.orders.old_code"},
-            {"kind":"drop-sequence","path":"accounting.legacy_id"}
-        ]
-    }"#;
-    let plan = SchemaPlan::decode(schema.to_owned(), native.to_vec())?.ok_or("empty executable schema plan")?;
-    let hazards = plan.hazards().map(|Hazard { kind, path }| (path.as_str(), *kind)).collect::<BTreeMap<_, _>>();
-    assert_eq!(
-        hazards,
-        [
-            ("accounting.old_orders", HazardKind::DropTable),
-            ("accounting.orders.total", HazardKind::AlterColumnType),
-            ("accounting.orders.old_code", HazardKind::DropColumn),
-            ("accounting.legacy_id", HazardKind::DropSequence),
-        ]
-        .into()
-    );
-
-    let catalog = serde_path_to_error::deserialize::<_, SchemaCatalog>(json!({"names":["accounting"],"edges":[],"reserved":[],"unsupported":[]}))?;
-    for groups in [json!(null), json!([]), json!([{"steps":[]}])] {
-        let bytes = serde_json::to_vec(&json!({"groups":groups,"hazards":[{"kind":"drop-type","path":"accounting.status"}]}))?;
-        let risk = SchemaPlan::decode(schema.to_owned(), bytes)?.ok_or("lost a hazard without executable steps")?;
-        let queue = BTreeMap::from([(schema, risk)]);
-        assert_matches!(
-            catalog.order(&catalog, PORTFOLIO, queue.clone(), &BTreeSet::new()),
-            Err(PostgresError::Hazards { hazards: denied, .. }) if denied.first().kind == HazardKind::DropType && denied.first().path == "accounting.status"
-        );
-        assert_eq!(catalog.order(&catalog, PORTFOLIO, queue, &[HazardKind::DropType].into())?, []);
-    }
-    let no_changes = br#"{"groups":null,"hazards":[]}"#;
-    assert!(SchemaPlan::decode(schema.to_owned(), no_changes.to_vec())?.is_none());
-    let malformed = br#"{"groups":[{"steps":17}],"hazards":[]}"#;
-    assert_matches!(SchemaPlan::decode(schema.to_owned(), malformed.to_vec()), Err(error) if error.path().to_string() == "groups[0].steps");
+#[tokio::test]
+async fn schema_plans_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(), Box<dyn Error>> {
+    let none = json!([]);
+    let planned = async |steps, hazards, allowed: &[HazardKind]| compared((&none, &none), &[("web", steps, hazards)], allowed).await;
+    let steps = json!([
+        {"type":"table","operation":"drop","path":"web.old_orders","sql":"DROP TABLE web.old_orders"},
+        {"type":"table.column","operation":"alter","path":"web.orders.total","sql":"ALTER TABLE web.orders ALTER COLUMN total TYPE numeric"}
+    ]);
+    let risks = json!([{"kind":"drop-table","path":"web.old_orders"}, {"kind":"alter-column-type","path":"web.orders.total"}]);
+    let expected = [(HazardKind::DropTable, "web.old_orders"), (HazardKind::AlterColumnType, "web.orders.total")].map(|(kind, path)| Hazard { kind, path: path.to_owned() });
+    assert_matches!(planned(steps.clone(), risks.clone(), &[]).await, Err(PostgresError::Hazards { hazards, .. }) if hazards.iter().eq(&expected));
+    assert_matches!(planned(steps.clone(), risks.clone(), &[HazardKind::DropTable]).await, Err(PostgresError::Hazards { hazards, .. }) if hazards.iter().eq(&expected[1..]));
+    let allowed = planned(steps, risks, &[HazardKind::DropTable, HazardKind::AlterColumnType]).await?;
+    assert_matches!(&*allowed, [plan] if plan.schema == "web" && plan.hazards().eq(&expected));
+    let hidden = json!([{"kind":"drop-type","path":"web.status"}]);
+    assert_matches!(planned(json!([]), hidden.clone(), &[]).await, Err(PostgresError::Hazards { hazards, .. }) if hazards.first().path == "web.status");
+    assert_eq!(planned(json!([]), hidden, &[HazardKind::DropType]).await?, [], "an allowed hazard with no step leaves nothing to run");
+    assert_matches!(planned(json!(17), json!([]), &[]).await, Err(PostgresError::Decode { source, .. }) if source.path().to_string() == "groups[0].steps");
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
@@ -7,6 +8,7 @@ use hmac_sha256::Hash;
 use walkdir::WalkDir;
 
 use super::hazards::HazardKind;
+use crate::connection::LOCK_TIMEOUT;
 use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -15,6 +17,7 @@ use crate::errors::PostgresError;
 pub struct DeclaredSchema<'files> {
     pub files: &'files BTreeMap<PathBuf, Vec<u8>>,
     pub allowed_hazards: &'files BTreeSet<HazardKind>,
+    pub lock_timeout: Duration = LOCK_TIMEOUT,
 }
 
 impl<'files> DeclaredSchema<'files> {

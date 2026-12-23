@@ -65,10 +65,9 @@ impl SchemaGrant<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
-    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, transferred_from: &[&str]) -> Result<Vec<(i32, String)>, sqlx::Error> {
+    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, transferred_from: &[&str]) -> Result<Vec<String>, sqlx::Error> {
         let managed = core::iter::once(&roles.owner).chain(&roles.additional).collect::<Vec<_>>();
-        sqlx::query_as(include_str!("privileges.sql"))
-            .bind(database)
+        sqlx::query_scalar(include_str!("privileges.sql"))
             .bind(&roles.writer)
             .bind(&roles.reader)
             .bind(managed)
@@ -79,35 +78,23 @@ impl Server<'_> {
             .await
     }
 
-    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, transferred_from: &[&str]) -> Result<(), sqlx::Error> {
-        let mut remaining = self.pending_privileges(connection, database, roles, transferred_from).await?;
-        for phase in 0..3 {
-            let (selected, later) = remaining.into_iter().partition::<Vec<_>, _>(|(priority, _)| *priority == phase);
-            remaining = later;
-            if !selected.is_empty() {
-                for (_, statement) in selected {
-                    sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
-                }
-                remaining = self.pending_privileges(connection, database, roles, transferred_from).await?;
+    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, transferred_from: &[&str]) -> Result<(), sqlx::Error> {
+        let mut applied = Vec::new();
+        loop {
+            let pending = self.pending_privileges(connection, roles, transferred_from).await?;
+            if pending.is_empty() {
+                break Ok(());
             }
+            (pending != applied).ok_or_else(|| sqlx::Error::protocol(format!("PostgreSQL accepted `{}` without effect", pending.join("; "))))?;
+            sqlx::raw_sql(AssertSqlSafe(pending.join("; "))).execute(&mut *connection).await?;
+            applied = pending;
         }
-        let delegated = remaining.iter().filter(|(priority, _)| *priority == 3).cloned().collect::<Vec<_>>();
-        for revoke in delegated {
-            if remaining.contains(&revoke) {
-                sqlx::raw_sql(AssertSqlSafe(revoke.1)).execute(&mut *connection).await?;
-                remaining = self.pending_privileges(connection, database, roles, transferred_from).await?;
-            }
-        }
-        for (_, statement) in remaining {
-            sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
-        }
-        Ok(())
     }
 
     pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, declared_schema: bool) -> Result<(), sqlx::Error> {
         let mut transaction = connection.begin().await?;
         super::assume(&mut transaction, &roles.iter().collect::<Vec<_>>()).await?;
-        self.reconcile_privileges(&mut transaction, database, roles, &[]).await?;
+        self.reconcile_privileges(&mut transaction, roles, &[]).await?;
         let mark = Mark::read(&mut transaction, database, self.owner).await?;
         let schema = mark.as_ref().and_then(|held| held.schema.clone()).or_else(|| declared_schema.then_some(SchemaState::Pending));
         let updated = Mark { schema, ..mark.clone().unwrap_or_else(|| Mark::new(self.owner)) };
@@ -121,7 +108,7 @@ impl Server<'_> {
         self.endpoints
             .with_session(database, async |connection| {
                 let mut transaction = connection.begin().await?;
-                self.reconcile_privileges(&mut transaction, database, roles, &[]).await?;
+                self.reconcile_privileges(&mut transaction, roles, &[]).await?;
                 let mark = Mark::read(&mut transaction, database, self.owner).await?.unwrap_or_else(|| Mark::new(self.owner));
                 Mark { schema: Some(SchemaState::Applied(digest.to_owned())), ..mark }.write(&mut transaction, database).await?;
                 Ok(transaction.commit().await?)
