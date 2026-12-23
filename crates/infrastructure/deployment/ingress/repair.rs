@@ -45,7 +45,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
     let routes = held.release.configuration()?;
     let evidence = match operation.action {
         OperationAction::Publish => held.active(docker, &routes).await?.map(serde_json::to_value).transpose()?,
-        OperationAction::Drain if routes.are_loaded(&observed(docker, &held.proxy).await?) => held.drained(docker).await?.map(|()| serde_json::to_value(&held.retired)).transpose()?,
+        OperationAction::Drain if routes.are_loaded(&observed(docker, &held.proxy).await?) => Some(serde_json::to_value(held.connected(docker).await?)?),
         _ => None,
     };
     let Some(receipt) = evidence else { return Ok(false) };

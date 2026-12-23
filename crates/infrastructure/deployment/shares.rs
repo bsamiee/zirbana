@@ -176,7 +176,7 @@ pub(crate) async fn review(
             let rendered = wanted.render().map_err(DriverError::from)?;
             let update = match held.as_deref() != Some(rendered.as_slice()) {
                 true => Some(rendered),
-                false if has_buckets(&crate::ingress::local_query(docker, &proxy, "/api/rawdata").await?, &wanted) => None,
+                false if has_buckets(&crate::ingress::observed(docker, &proxy).await?, &wanted) => None,
                 false => held,
             };
             Ok((SharePlan::Routers(update), Vec::new()))
@@ -388,7 +388,7 @@ pub(crate) async fn reconcile(
             let expired =
                 |error: Option<DriverError>| NEVec::new(error.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")).into()));
             loop {
-                match tokio::time::timeout_at(deadline, crate::ingress::local_query(docker, &proxy, "/api/rawdata")).await {
+                match tokio::time::timeout_at(deadline, crate::ingress::observed(docker, &proxy)).await {
                     Ok(Ok(observed)) if has_buckets(&observed, &wanted) => break,
                     Ok(Ok(_)) => last = None,
                     Ok(Err(error)) => last = Some(error),

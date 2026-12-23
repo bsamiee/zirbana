@@ -63,7 +63,7 @@ pub fn services(
 
 #[must_use]
 pub fn readiness(member: Member) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> {
-    let ports = if member == Member::Traefik { &[traefik::ADMIN_PORT] } else { ports(member) };
+    let ports = if member == Member::Traefik { &[traefik::PING_PORT] } else { ports(member) };
     ports.iter().filter_map(|&port| Some((port, ready(member, port)?))).collect()
 }
 

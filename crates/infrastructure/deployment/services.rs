@@ -244,7 +244,9 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn ports(&self) -> impl Iterator<Item = (&Name, NonZero<u16>)> { self.entries.iter().flat_map(|part| ports(part.source.placed).iter().map(|&port| (part.source.name(), port))) }
 
-    pub(crate) fn reserved_ports(&self) -> BTreeSet<NonZero<u16>> { self.entries.iter().filter_map(|part| (part.source.placed == Member::Traefik).then_some(traefik::ADMIN_PORT)).collect() }
+    pub(crate) fn reserved_ports(&self) -> BTreeSet<NonZero<u16>> {
+        self.entries.iter().filter(|part| part.source.placed == Member::Traefik).flat_map(|_| [traefik::ADMINISTRATION.port, traefik::PING_PORT]).collect()
+    }
 
     pub(crate) fn credentials(&self, previous: Record, observed: &Observation) -> Result<Record, StateFailure> {
         let claimed = observed.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>();

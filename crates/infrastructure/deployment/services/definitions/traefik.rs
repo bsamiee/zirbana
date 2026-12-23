@@ -3,6 +3,7 @@ use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use zirbana::app::process::{Http, HttpPath, Probe, Ready, Stop};
+use zirbana_reverse_proxy::traefik::Administration;
 
 use super::ServiceDefinition;
 
@@ -14,17 +15,19 @@ pub const BUCKETS: &str = "/etc/traefik/dynamic/buckets.toml";
 
 pub const USER: (u32, u32) = (0, 0);
 
-pub const ADMIN_PORT: NonZero<u16> = NonZero::new(8080).unwrap();
+pub const ADMINISTRATION: Administration = Administration { port: NonZero::new(8080).unwrap() };
+
+pub const PING_PORT: NonZero<u16> = NonZero::new(8081).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn services() -> NEVec<ServiceDefinition> {
-    let flags = ["--ping=true", "--api.insecure=true", "--api.dashboard=false", "--global.checkNewVersion=false"];
-    let providers = ["--providers.file.directory=/etc/traefik/dynamic", "--providers.providersThrottleDuration=0s"];
+    let ping = [format!("--entryPoints.traefik-ping.address=:{PING_PORT}"), "--ping=true".to_owned(), "--ping.entryPoint=traefik-ping".to_owned()];
+    let flags = ["--global.checkNewVersion=false", "--providers.file.directory=/etc/traefik/dynamic", "--providers.providersThrottleDuration=0s"].map(str::to_owned);
     NEVec::new(ServiceDefinition {
-        command: NEVec::from(("traefik".to_owned(), iter::chain(flags, providers).map(str::to_owned).collect())),
-        port: ADMIN_PORT,
-        ready: ready(ADMIN_PORT),
+        command: NEVec::from(("traefik".to_owned(), iter::chain(ADMINISTRATION.arguments(), ping).chain(flags).collect())),
+        port: PING_PORT,
+        ready: ready(PING_PORT),
         stop: Stop { .. },
         ..
     })
