@@ -245,7 +245,7 @@ struct Printed {
 async fn typescript_await_using_releases_its_database_while_a_sibling_stays_connected() -> Result<(), Box<dyn Error>> {
     const SCRIPT: &str = "
 import { postgres } from 'zirbana';
-import { fixture } from 'zirbana/test';
+import { fixture } from 'zirbana/testing';
 import { createInterface } from 'node:readline';
 
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
@@ -264,32 +264,17 @@ await lines.next();
     let scope = home_identity(EngineHome::User(home.path()))?;
     let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
     let project = tempfile::tempdir()?;
-    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
-    let source = root.join("sdks/typescript/zirbana");
-    let package = project.path().join("node_modules/zirbana");
     let platform = project.path().join("node_modules/@zirbana").join(cfg_select! {
         all(target_os = "macos", target_arch = "aarch64") => "cli-darwin-arm64",
         all(target_os = "macos", target_arch = "x86_64") => "cli-darwin-x64",
         all(target_os = "linux", target_arch = "aarch64") => "cli-linux-arm64",
         _ => "cli-linux-x64",
     });
-    fs_err::tokio::create_dir_all(&package).await?;
     fs_err::tokio::create_dir_all(&platform).await?;
-    fs_err::tokio::copy(source.join("package.json"), package.join("package.json")).await?;
     fs_err::tokio::symlink(ENGINE, platform.join("zirbana")).await?;
+    fs_err::tokio::symlink("../zirbana", project.path().join("node_modules/zirbana")).await?;
     fs_err::tokio::write(project.path().join("fixture.mjs"), SCRIPT).await?;
-    let mut compiler = Command::new("pnpm");
-    compiler
-        .current_dir(root)
-        .args(["exec", "tsc", "--project"])
-        .arg(source.join("tsconfig.json"))
-        .arg("--outDir")
-        .arg(package.join("dist"))
-        .arg("--tsBuildInfoFile")
-        .arg(project.path().join("package.tsbuildinfo"))
-        .kill_on_drop(true);
-    let output = timeout(DEADLINE, compiler.output()).await??;
-    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana")).arg(project.path()).status().await?.exit_ok()?;
     let mut session = session(home.path()).await?;
     let mut test = Command::new("node")
         .arg("fixture.mjs")
