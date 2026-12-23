@@ -13,7 +13,6 @@ use zirbana_registry::RegistryError;
 use crate::client::transport::carried;
 use crate::containers::health::NotReady;
 use crate::containers::ports;
-use crate::networks;
 use crate::projects::plan::Resource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -28,7 +27,7 @@ pub struct Conflict {
 pub enum ConflictOwner {
     Container(Option<String>),
     Network(Option<String>),
-    NetworkSettings(NEVec<networks::Setting>),
+    NetworkSettings(NEVec<String>),
     ForeignEndpoint(String),
     ForeignNetwork { container: String },
     Volume,

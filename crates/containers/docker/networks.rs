@@ -1,16 +1,14 @@
-use core::net::{IpAddr, Ipv6Addr};
+use core::net::Ipv6Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{
-    ConfigReference, ContainerInspectResponse, EndpointIpamConfig, EndpointSettings, Ipam, IpamConfig, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse,
-    NetworkDisconnectRequest, NetworkInspect,
-};
+use bollard::models::{ContainerInspectResponse, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect};
 use bollard::query_parameters::ListContainersOptions;
 use futures::{StreamExt, stream};
-use ipnet::IpNet;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use serde::Serialize;
+use serde_json::Value;
 use validated::Validated;
 
 use crate::client::Docker;
@@ -21,29 +19,6 @@ use crate::projects::{Label, Namespace, Project, filters, warn};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const HOST_ALIAS: &str = "host.docker.internal";
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum Setting {
-    Driver,
-    Scope,
-    Internal,
-    ConfigSource,
-    Ingress,
-    Attachable,
-    Ipv4,
-    Ipv6,
-    IpamDriver,
-    IpamRanges,
-    IpamOptions,
-    DriverOptions,
-    InterContainerCommunication,
-    Ipv4GatewayMode,
-    Ipv6GatewayMode,
-    Labels,
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -67,117 +42,35 @@ pub(crate) fn requested<'spec>(project: &Project, specs: impl IntoIterator<Item 
         .collect()
 }
 
-fn canonical_ip(text: &str) -> Option<IpAddr> { text.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()) }
-
-fn agrees<T: PartialEq>(expected: Option<&String>, actual: Option<&String>, parse: impl Fn(&str) -> Option<T>) -> bool {
-    expected.is_none_or(|expected| actual.is_some_and(|actual| actual == expected || parse(actual).zip(parse(expected)).is_some_and(|(actual, expected)| actual == expected)))
-}
-
-pub(crate) fn incompatible(namespace: &Namespace, wanted: &NetworkCreateRequest, observed: &Network) -> Vec<Setting> {
-    use Setting::{
-        Attachable, ConfigSource, Driver, DriverOptions, Ingress, InterContainerCommunication, Internal, IpamDriver, IpamOptions, IpamRanges, Ipv4, Ipv4GatewayMode, Ipv6, Ipv6GatewayMode, Labels,
-        Scope,
-    };
-
-    fn driver(ipam: Option<&Ipam>) -> &str { ipam.and_then(|ipam| ipam.driver.as_deref()).filter(|driver| !driver.is_empty()).unwrap_or("default") }
-
-    fn config_from(from: Option<&ConfigReference>) -> Option<&str> { from.and_then(|from| from.network.as_deref()).filter(|name| !name.is_empty()) }
-    let bridge_option = |option: &str| observed.options.as_ref().and_then(|options| options.get(option)).map(String::as_str);
-    let ipv4_mode = bridge_option("com.docker.network.bridge.gateway_mode_ipv4");
-    let ipv6_mode = bridge_option("com.docker.network.bridge.gateway_mode_ipv6");
-    let expected_options = wanted.options.as_ref();
-    let mentioned = |option: &str| expected_options.is_some_and(|options| options.contains_key(option));
-    let requested_ipam = wanted.ipam.as_ref();
-    let live_ipam = observed.ipam.as_ref();
-    let prefix = |text: &str| text.parse::<IpNet>().ok().map(|net| net.trunc());
-    let range = |declared: &IpamConfig, held: &IpamConfig| {
-        agrees(declared.subnet.as_ref(), held.subnet.as_ref(), prefix)
-            && agrees(declared.ip_range.as_ref(), held.ip_range.as_ref(), prefix)
-            && agrees(declared.gateway.as_ref(), held.gateway.as_ref(), canonical_ip)
-            && declared.auxiliary_addresses.iter().flatten().all(|(name, address)| agrees(Some(address), held.auxiliary_addresses.as_ref().and_then(|addresses| addresses.get(name)), canonical_ip))
-    };
-    let requested_ipam_options = requested_ipam.and_then(|ipam| ipam.options.as_ref());
-    let live_ipam_options = live_ipam.and_then(|ipam| ipam.options.as_ref());
-    [
-        (wanted.driver.as_ref().is_some_and(|desired| observed.driver.as_ref() != Some(desired)), Driver),
-        (observed.scope.as_deref().is_some_and(|scope| scope != wanted.scope.as_deref().unwrap_or("local")), Scope),
-        (wanted.internal.unwrap_or_default() != observed.internal.unwrap_or_default(), Internal),
-        (wanted.config_only.unwrap_or_default() != observed.config_only.unwrap_or_default() || config_from(wanted.config_from.as_ref()) != config_from(observed.config_from.as_ref()), ConfigSource),
-        (wanted.ingress.unwrap_or_default() != observed.ingress.unwrap_or_default(), Ingress),
-        (wanted.attachable.is_some_and(|wanted| wanted != observed.attachable.unwrap_or(false)), Attachable),
-        (observed.enable_ipv4.is_some_and(|enabled| enabled != wanted.enable_ipv4.unwrap_or(true)), Ipv4),
-        (wanted.enable_ipv6.is_some_and(|wanted| wanted != observed.enable_ipv6.unwrap_or(false)), Ipv6),
-        (driver(requested_ipam) != driver(live_ipam), IpamDriver),
-        (
-            requested_ipam
-                .and_then(|ipam| ipam.config.as_ref())
-                .filter(|asked| !asked.is_empty())
-                .is_some_and(|asked| live_ipam.and_then(|ipam| ipam.config.as_ref()).is_none_or(|held| asked.iter().any(|requested| !held.iter().any(|held| range(requested, held))))),
-            IpamRanges,
-        ),
-        (requested_ipam_options.into_iter().flatten().any(|(key, value)| live_ipam_options.and_then(|options| options.get(key)) != Some(value)), IpamOptions),
-        (!namespace.admits(wanted.labels.as_ref(), observed.labels.as_ref()), Labels),
-        (expected_options.into_iter().flatten().any(|(key, value)| observed.options.as_ref().and_then(|options| options.get(key)) != Some(value)), DriverOptions),
-        (!mentioned("com.docker.network.bridge.enable_icc") && bridge_option("com.docker.network.bridge.enable_icc") == Some("false"), InterContainerCommunication),
-        (!mentioned("com.docker.network.bridge.gateway_mode_ipv4") && ipv4_mode.is_some_and(|mode| matches!(mode, "routed" | "isolated")), Ipv4GatewayMode),
-        (!mentioned("com.docker.network.bridge.gateway_mode_ipv6") && wanted.enable_ipv6 == Some(true) && ipv6_mode == Some("isolated"), Ipv6GatewayMode),
-    ]
-    .into_iter()
-    .filter_map(|(different, field)| different.then_some(field))
-    .collect()
+pub(crate) fn conflicting(request: &NetworkCreateRequest, observed: &impl Serialize) -> Result<Vec<String>, DockerError> {
+    fn agrees(wanted: &Value, held: &Value) -> bool {
+        match (wanted, held) {
+            (_, Value::Null) => true,
+            (Value::Object(wanted), Value::Object(held)) => wanted.iter().all(|(key, value)| held.get(key).is_none_or(|held| agrees(value, held))),
+            (Value::Array(wanted), Value::Array(held)) => wanted.iter().all(|value| held.iter().any(|held| agrees(value, held))),
+            _ => wanted == held,
+        }
+    }
+    let (wanted, held) = (serde_json::to_value(NetworkCreateRequest { labels: None, ..request.clone() })?, serde_json::to_value(observed)?);
+    let fields = wanted.as_object().into_iter().flatten();
+    Ok(fields.filter(|(field, value)| held.get(field).is_some_and(|held| !agrees(value, held))).map(|(field, _)| field.clone()).collect())
 }
 
 pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectResponse, network_id: impl Fn(&str) -> Option<&'id str>) -> bool {
-    fn configured_addresses(config: Option<&EndpointIpamConfig>) -> (Option<&String>, Option<&String>) {
-        let Some(config) = config else { return (None, None) };
-        (config.ipv4_address.as_ref().filter(|ip| !ip.is_empty()), config.ipv6_address.as_ref().filter(|ip| !ip.is_empty()))
-    }
-    let configured = spec.body.networking_config.as_ref().and_then(|config| config.endpoints_config.as_ref());
-    let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
     let running = held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true));
-    let stable = |desired: &EndpointSettings, observed: &EndpointSettings| {
-        let (desired_aliases, observed_aliases) = (desired.aliases.as_deref().unwrap_or_default(), observed.aliases.as_deref().unwrap_or_default());
-        let address = |expected: Option<&String>, assigned: Option<&String>, configured_ip: Option<&String>| agrees(expected, if running { assigned } else { configured_ip }, canonical_ip);
-        let (wanted_ipam, held_ipam) = (desired.ipam_config.as_ref(), observed.ipam_config.as_ref());
-        let (wanted_v4, wanted_v6) = configured_addresses(wanted_ipam);
-        let (held_v4, held_v6) = configured_addresses(held_ipam);
-        let link_local = |config: Option<&EndpointIpamConfig>| {
-            config
-                .into_iter()
-                .flat_map(|config| config.link_local_ips.iter().flatten())
-                .filter(|ip| !ip.is_empty())
-                .map(|ip| canonical_ip(ip).map_or_else(|| ip.clone(), |ip| ip.to_string()))
-                .collect::<BTreeSet<_>>()
-        };
-        let ipam = wanted_v4.is_some() == held_v4.is_some()
-            && wanted_v6.is_some() == held_v6.is_some()
-            && address(wanted_v4, observed.ip_address.as_ref(), held_v4)
-            && address(wanted_v6, observed.global_ipv6_address.as_ref(), held_v6)
-            && link_local(wanted_ipam) == link_local(held_ipam);
-        desired_aliases.iter().collect::<BTreeSet<_>>() == observed_aliases.iter().collect::<BTreeSet<_>>()
-            && desired.gw_priority.unwrap_or_default() == observed.gw_priority.unwrap_or_default()
-            && desired.links.iter().flatten().collect::<BTreeSet<_>>() == observed.links.iter().flatten().collect::<BTreeSet<_>>()
-            && desired.driver_opts.iter().flatten().all(|(option, value)| observed.driver_opts.as_ref().and_then(|options| options.get(option)) == Some(value))
-            && desired.mac_address.as_deref().filter(|mac| !mac.is_empty()).is_none_or(|mac| observed.mac_address.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(mac)))
-            && ipam
-    };
-    match (configured, attached) {
-        (Some(expected), Some(observed)) =>
-            expected.len() == observed.len()
-                && expected.iter().all(|(name, endpoint)| {
-                    observed.get(name).is_some_and(|current| {
-                        let actual_id = current.network_id.as_deref().filter(|id| !id.is_empty());
-                        let same_network = match (network_id(name), actual_id) {
-                            (Some(wanted_id), Some(actual)) => wanted_id == actual,
-                            (Some(_), None) => !running,
-                            (None, _) => false,
-                        };
-                        same_network && stable(endpoint, current)
+    let aliases = |endpoint: &EndpointSettings| endpoint.aliases.iter().flatten().cloned().collect::<BTreeSet<_>>();
+    let wanted = spec.networks().collect::<Vec<_>>();
+    match held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()) {
+        _ if spec.body.networking_config.is_none() => true,
+        None => wanted.is_empty() || !running,
+        Some(attached) =>
+            wanted.len() == attached.len()
+                && wanted.into_iter().all(|(name, endpoint)| {
+                    attached.get(name).is_some_and(|current| {
+                        let joined = current.network_id.as_deref().filter(|id| !id.is_empty());
+                        network_id(name).is_some_and(|id| joined.map_or(!running, |joined| joined == id)) && aliases(endpoint) == aliases(current)
                     })
                 }),
-        (Some(expected), None) => expected.is_empty() || !running,
-        (None, Some(observed)) => observed.is_empty(),
-        (None, None) => true,
     }
 }
 
@@ -190,29 +83,9 @@ impl Docker {
         let name = &request.name;
         let checked = |observed: NetworkInspect| {
             let id = observed.id.clone().filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(name))?;
+            let settings = conflicting(&request, &observed)?;
             let owned = namespace.admits(request.labels.as_ref(), observed.labels.as_ref()) && observed.name.as_ref().is_none_or(|actual| actual == name);
             owned.ok_or_else(|| Conflict { name: name.clone(), owner: ConflictOwner::Network(Some(id.clone())) })?;
-            let settings = incompatible(
-                namespace,
-                &request,
-                &Network {
-                    id: observed.id,
-                    name: observed.name,
-                    driver: observed.driver,
-                    scope: observed.scope,
-                    enable_ipv4: observed.enable_ipv4,
-                    enable_ipv6: observed.enable_ipv6,
-                    ipam: observed.ipam,
-                    internal: observed.internal,
-                    attachable: observed.attachable,
-                    ingress: observed.ingress,
-                    config_from: observed.config_from,
-                    config_only: observed.config_only,
-                    options: observed.options,
-                    labels: observed.labels,
-                    ..Network::default()
-                },
-            );
             NEVec::try_from_vec(settings).map_or(Ok(id), |settings| Err(Conflict { name: name.clone(), owner: ConflictOwner::NetworkSettings(settings) }.into()))
         };
         if let Some(observed) = self.network(name).await? {

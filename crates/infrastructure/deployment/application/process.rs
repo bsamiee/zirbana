@@ -244,7 +244,7 @@ async fn reusable(docker: &Docker, spec: &ContainerSpec, once: bool, instrumente
     let revision = instrumented.and_then(|_| labelled(labels(held), WorkloadLabel::Release)?.parse().ok());
     let comparable = revision.map_or(Cow::Borrowed(spec), |revision| Cow::Owned(attributed(spec, revision)));
     if once {
-        let same = comparable.differences(held, None)?.is_empty() && (is_running(held) || is_completed(held));
+        let same = comparable.differences(held)?.is_empty() && (is_running(held) || is_completed(held));
         return Ok(same.then(|| Change::Unchanged { name: spec.name.clone() }));
     }
     Ok(match docker.plan_container(&comparable, held).await? {
@@ -480,7 +480,7 @@ pub(crate) async fn task<I: core::borrow::Borrow<Runnable>>(
     let observed = docker.container(prior.as_ref().map_or(unique.as_str(), |(id, _)| id.as_str())).await?;
     let lost = || failed(format!("{reference} creation was recorded, but its native container is missing"));
     let (id, status, code, message) = match (prior.as_ref(), observed) {
-        (_, Some(found)) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.differences(&found, None)?.is_empty() => {
+        (_, Some(found)) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.differences(&found)?.is_empty() => {
             let id = found.id.ok_or_else(|| DockerError::Missing { subject: unique.clone() })?;
             let state = found.state.ok_or_else(|| DockerError::Missing { subject: unique.clone() })?;
             let message = exit_reason(&state);

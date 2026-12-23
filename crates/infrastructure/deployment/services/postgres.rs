@@ -267,7 +267,7 @@ pub(super) async fn configure(
         let (desired, expected, pooler) = servers.remove(&row.name)?;
         let bytes = file(&desired);
         row.uploads.push(upload(bytes.clone()));
-        let held = existing.get(row.name.as_str()).filter(|held| expected.is_some() || row.differences(held, None).is_ok_and(|differences| differences.is_empty()))?;
+        let held = existing.get(row.name.as_str()).filter(|held| expected.is_some() || row.differences(held).is_ok_and(|differences| differences.is_empty()))?;
         Some((
             &row.name,
             held.id.as_ref()?,

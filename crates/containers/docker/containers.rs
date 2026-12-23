@@ -18,7 +18,7 @@ use itertools::Itertools;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 
-use self::comparison::fixed;
+use self::comparison::recorded;
 use self::files::Upload;
 use self::health::Probe;
 use crate::client::Docker;
@@ -64,10 +64,9 @@ impl ContainerSpec {
     pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
         let namespace = &self.project.namespace;
         let uploads = self.uploads.iter().map(|Upload { path, mode, uid, gid, bytes }| (path, mode, uid, gid, hex::encode(Hash::hash(bytes.expose_secret())))).collect::<Vec<_>>();
-        let configuration = ContainerCreateBody { labels: None, host_config: self.body.host_config.clone().map(fixed), ..self.configuration() };
         let derived = [
             (Label::Name, self.identity.clone()),
-            (Label::ConfigHash, fingerprint(&configuration)?),
+            (Label::ConfigHash, serde_json::to_string(&recorded(&self.configuration())?)?),
             (Label::Image, self.image.digest.to_string()),
             (Label::Readiness, serde_json::to_string(&self.probe)?),
         ];

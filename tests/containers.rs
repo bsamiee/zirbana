@@ -20,8 +20,7 @@ use base64::engine::general_purpose::URL_SAFE;
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, ImageConfig,
-    ImageInspect, Network, NetworkCreateRequest, NetworkSettings, PortBinding, PortMap, RestartPolicy, RestartPolicyNameEnum,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Network, NetworkSettings, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
@@ -54,8 +53,6 @@ use crate::fixtures::decode;
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const IMAGE: &str = "docker.io/library/busybox@sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";
-
-const DIGEST: &str = "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";
 
 pub(crate) const PROJECT: &str = "tools.local";
 
@@ -273,7 +270,7 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
 
 #[rstest]
 #[case::as_held(identity, identity, |spec: ContainerSpec| Change::Unchanged { name: spec.name })]
-#[case::config_hash_differs(identity, |held| relabelled(held, "zirbana.config-hash", &"0".repeat(64)), |spec| recreated(spec, difference("Config.Labels.zirbana.config-hash")))]
+#[case::config_hash_differs(identity, |held| relabelled(held, "zirbana.config-hash", &"0".repeat(64)), |spec| recreated(spec, difference("Config")))]
 #[case::uploads_held_where_none_are_wanted(identity, |held| relabelled(held, "zirbana.uploads", &"0".repeat(64)), |spec| recreated(spec, difference("Config.Labels.zirbana.uploads")))]
 #[case::deadline_alone_differs(identity, |held| relabelled(held, "zirbana.deadline", "2026-11-30T00:00:00Z"), |spec: ContainerSpec| Change::Unchanged { name: spec.name })]
 #[case::made_and_never_started(identity, created, |spec: ContainerSpec| Change::Start { id: format!("id-{}", spec.name), spec: Box::new(spec), update: None })]
@@ -292,10 +289,7 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
     });
     ContainerInspectResponse { network_settings, ..held }
 }, |spec| recreated(spec, Difference::NETWORKS))]
-#[case::image_drift(identity, |held: ContainerInspectResponse| ContainerInspectResponse {
-    config: held.config.map(|config| ContainerConfig { image: Some("docker.io/library/busybox:1.36.1".to_owned()), ..config }),
-    ..held
-}, |spec| recreated(spec, difference("Config.Image")))]
+#[case::made_from_another_image(identity, |held| relabelled(held, "zirbana.image", &format!("sha256:{}", "a".repeat(64))), |spec| recreated(spec, Difference::IMAGE))]
 #[case::unrelated_label(identity, |held| relabelled(held, "com.example.owner", "ops"), |spec: ContainerSpec| Change::Unchanged { name: spec.name })]
 #[case::restore_default_restart_policy(
     identity,
@@ -339,76 +333,28 @@ fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_
 }
 
 #[test]
-fn native_drift_distinguishes_image_identity_from_inherited_settings_and_assigned_ports() -> Result<(), Failure> {
-    const CONTAINER: &str = "3e534fe22763";
-    const IMAGE_ID: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let mut requested = search("", Os::Linux)?;
-    requested.body.env = Some(vec!["APP_MODE=production".to_owned()]);
-    let binding = PortBinding { host_ip: None, host_port: None };
-    requested.body.host_config.get_or_insert_default().port_bindings = Some(HashMap::from([("8080/tcp".to_owned(), Some(vec![binding]))]));
-    let observed = holding(&requested)?;
-    let live = |port: &str| {
-        serde_path_to_error::deserialize::<_, PortMap>(json!({
-            "8080/tcp": [{"HostIp":"0.0.0.0","HostPort":"49160"}, {"HostIp":"::","HostPort":port}]
-        }))
+fn a_changed_container_names_each_field_and_a_rebuilt_network_replaces_its_members() -> Result<(), Failure> {
+    let requested = search("", Os::Linux)?;
+    let mut held = holding(&requested)?;
+    let plan = |spec: &ContainerSpec, observed: &ContainerInspectResponse| {
+        Ok::<_, Failure>(Plan::new(&tools()?, slice::from_ref(spec), &[], &Observation { containers: vec![observed.clone()], networks: vec![owned()], ..Observation::default() })?.levels)
     };
-    let observed = ContainerInspectResponse {
-        id: Some(CONTAINER.to_owned()),
-        image: Some(IMAGE_ID.to_owned()),
-        config: Some(ContainerConfig {
-            image: Some(format!("busybox@{DIGEST}")),
-            env: Some(vec!["LANG=C.UTF-8".to_owned(), "APP_MODE=production".to_owned()]),
-            cmd: Some(vec!["serve".to_owned()]),
-            ..observed.config.unwrap_or_default()
-        }),
-        state: Some(ContainerState { running: Some(true), status: Some(ContainerStateStatusEnum::RUNNING), ..ContainerState::default() }),
-        network_settings: Some(serde_path_to_error::deserialize(json!({
-            "Ports": live("49160")?,
-            "Networks": {"zirbana.tools.local": {"Aliases": ["search"], "NetworkID": "project-bridge", "IPAddress": "172.31.0.2"}}
-        }))?),
-        ..observed
-    };
-    let image = ImageInspect {
-        repo_digests: Some(vec![IMAGE.to_owned()]),
-        config: Some(ImageConfig { env: Some(vec!["APP_MODE=development".to_owned(), "LANG=C.UTF-8".to_owned()]), cmd: Some(vec!["serve".to_owned()]), ..ImageConfig::default() }),
-        ..ImageInspect::default()
-    };
-    let project = tools()?;
-    let plan = |held, inspected| {
-        Plan::new(
-            &project,
-            slice::from_ref(&requested),
-            &[],
-            &Observation { containers: vec![held], networks: vec![owned()], images: BTreeMap::from([(IMAGE_ID.to_owned(), inspected)]), ..Observation::default() },
-        )
-    };
-    let replace = |reasons| vec![vec![Change::Recreate { id: CONTAINER.to_owned(), spec: Box::new(requested.clone()), reasons }]];
-    assert_eq!(requested.differences(&observed, Some(&image))?, []);
-    assert_eq!(plan(observed.clone(), image.clone())?, Plan { levels: vec![vec![Change::Unchanged { name: SEARCH.to_owned() }]], ..Plan::default() });
+    let replace = |spec: &ContainerSpec, reasons| vec![vec![Change::Recreate { id: format!("id-{SEARCH}"), spec: Box::new(spec.clone()), reasons }]];
+    let mut changed = requested.clone();
+    changed.body.env = Some(vec!["APP_MODE=production".to_owned()]);
+    changed.body.cmd = Some(vec!["serve".to_owned()]);
+    changed.body.host_config.get_or_insert_default().port_bindings = Some(HashMap::from([("8080/tcp".to_owned(), Some(vec![PortBinding { host_ip: None, host_port: None }]))]));
+    assert_eq!(plan(&changed, &held)?, replace(&changed, nev![difference("Config.Cmd"), difference("Config.Env"), difference("HostConfig.PortBindings")]));
 
-    let other = ImageInspect { repo_digests: Some(vec![format!("docker.io/library/busybox@{IMAGE_ID}")]), ..image.clone() };
-    assert_eq!(requested.differences(&observed, Some(&other))?, [Difference::IMAGE]);
-    assert_eq!(plan(observed.clone(), other)?.levels, replace(nev![Difference::IMAGE]));
-
-    let misconnected = ContainerInspectResponse {
-        network_settings: Some(serde_path_to_error::deserialize(json!({
-            "Ports": live("49160")?,
-            "Networks": {"zirbana.tools.local": {"Aliases": ["search"], "NetworkID": "previous-bridge", "IPAddress": "172.31.0.2"}}
-        }))?),
-        ..observed.clone()
+    held.state = Some(ContainerState { running: Some(true), status: Some(ContainerStateStatusEnum::RUNNING), ..ContainerState::default() });
+    let on = |network: &str| NetworkSettings {
+        networks: Some(HashMap::from([("zirbana.tools.local".to_owned(), EndpointSettings { aliases: Some(vec!["search".to_owned()]), network_id: Some(network.to_owned()), ..EndpointSettings::default() })])),
+        ..NetworkSettings::default()
     };
-    assert_eq!(plan(misconnected, image.clone())?.levels, replace(nev![Difference::NETWORKS]), "the alias survives the bridge, but the running attachment still points to its prior ID");
-
-    let amended = ContainerInspectResponse {
-        config: Some(ContainerConfig {
-            env: Some(vec!["LANG=C.UTF-8".to_owned(), "APP_MODE=development".to_owned()]),
-            cmd: Some(vec!["maintenance".to_owned()]),
-            ..observed.config.clone().unwrap_or_default()
-        }),
-        network_settings: Some(NetworkSettings { ports: Some(live("0")?), ..observed.network_settings.clone().unwrap_or_default() }),
-        ..observed
-    };
-    assert_eq!(plan(amended, image)?.levels, replace(nev![difference("Config.Env"), difference("Config.Cmd"), difference("HostConfig.PortBindings")]));
+    held.network_settings = Some(on("project-bridge"));
+    assert_eq!(plan(&requested, &held)?, [[Change::Unchanged { name: SEARCH.to_owned() }]]);
+    held.network_settings = Some(on("previous-bridge"));
+    assert_eq!(plan(&requested, &held)?, replace(&requested, nev![Difference::NETWORKS]));
     Ok(())
 }
 
@@ -420,8 +366,7 @@ fn first_container_of_a_project_takes_its_pulls_and_network_before_it(#[case] fi
     let search = search(fields, Os::Linux)?;
     let application = pinned(IMAGE)?;
     let pulled = [application.clone()].into_iter().chain(helped.then(probe_image).transpose()?).collect::<Vec<_>>();
-    let bridge =
-        NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), driver: Some("bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..NetworkCreateRequest::default() };
+    let bridge = tools()?.network();
     let want = Plan { create: vec![Change::CreateNetwork(Box::new(bridge))], levels: vec![vec![Change::Create(Box::new(search.clone()))]], ..Plan::default() };
     let plan = Plan::new(&tools()?, slice::from_ref(&search), &[], &Observation::default())?;
     let other_revision = PinnedImage { digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?, ..application.clone() };

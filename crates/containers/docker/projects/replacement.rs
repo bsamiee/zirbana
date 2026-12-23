@@ -555,7 +555,7 @@ impl Docker {
     pub(crate) async fn recreate(&self, spec: &ContainerSpec, id: &str, retention: Retention) -> Result<(), NEVec<DockerError>> {
         self.recover_replacement(&spec.project, &spec.name).await?;
         match self.container(&spec.name).await? {
-            Some(held) if held.id.as_deref() != Some(id) && spec.project.matches(labels(&held)) && spec.differences(&held, None)?.is_empty() => return self.start(spec, id_of(&held)?).await,
+            Some(held) if held.id.as_deref() != Some(id) && spec.project.matches(labels(&held)) && spec.differences(&held)?.is_empty() => return self.start(spec, id_of(&held)?).await,
             None if spec.auto_removes() && self.container(id).await?.is_none() => return self.install(spec).await,
             _ => (),
         }

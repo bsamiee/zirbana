@@ -1,8 +1,7 @@
 use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, ImageInspect, Network, NetworkCreateRequest, PortMap, VolumeCreateRequest};
-use bollard::query_parameters::InspectImageOptions;
+use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, Network, NetworkCreateRequest, PortMap, VolumeCreateRequest};
 use futures::future;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
@@ -215,7 +214,9 @@ impl<'plan> Index<'plan> {
         let requested = self.requests.iter().filter_map(|(name, request)| Some((name, request, *self.networks.get(name.as_str())?)));
         let endpoints = requested.clone().flat_map(|(name, _, held)| self.foreign_members(held).map(move |id| (name.clone(), ConflictOwner::ForeignEndpoint(id.clone()))));
         let settings = requested.filter_map(|(name, request, held)| {
-            NEVec::try_from_vec(networks::incompatible(&self.project.namespace, request, held)).map(|settings| (name.clone(), ConflictOwner::NetworkSettings(settings)))
+            let labelled = self.project.namespace.admits(request.labels.as_ref(), held.labels.as_ref());
+            let fields = networks::conflicting(request, held).unwrap_or_default().into_iter().chain((!labelled).then(|| "Labels".to_owned())).collect();
+            NEVec::try_from_vec(fields).map(|fields| (name.clone(), ConflictOwner::NetworkSettings(fields)))
         });
         let attachments = self.names.iter().filter_map(|&name| Some((name, self.ours.get(name)?.network_settings.as_ref()?.networks.as_ref()?))).flat_map(|(container, attached)| {
             attached
@@ -234,10 +235,9 @@ impl<'plan> Index<'plan> {
 
     fn compare(&self, spec: &ContainerSpec, held: Option<&ContainerInspectResponse>, restoring: bool) -> Result<Change, DockerError> {
         let Some(held) = held else { return Ok(Change::Create(Box::new(spec.clone()))) };
-        let image = held.image.as_ref().and_then(|id| self.observed.images.get(id));
         let connected = networks::connected(spec, held, |name| self.networks.get(name)?.id.as_deref());
         let restart = held.id.as_ref().is_some_and(|id| self.observed.pending_restart.contains(id));
-        change(spec, held, image, [(!connected).then_some(Difference::NETWORKS), restart.then_some(Difference::PendingRestart)].into_iter().flatten(), restoring)
+        change(spec, held, [(!connected).then_some(Difference::NETWORKS), restart.then_some(Difference::PendingRestart)].into_iter().flatten(), restoring)
     }
 
     fn actions(&self, set: &NEVec<&ContainerSpec>, together: bool) -> Result<Vec<Change>, DockerError> {
@@ -362,28 +362,23 @@ impl<'plan> Index<'plan> {
 impl Docker {
     pub async fn plan_container(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<Change, DockerError> {
         spec.project.matches(labels(held)).ok_or_else(|| Conflict { name: spec.name.clone(), owner: ConflictOwner::Container(held.id.clone()) })?;
-        let image = async {
-            let id = held.image.as_deref().ok_or_else(|| DockerError::missing(format!("image of container {}", spec.name)))?;
-            found(self.api().inspect_image(id, Some(InspectImageOptions { manifests: true, ..InspectImageOptions::default() })).await)
-        };
         let networks = future::join_all(spec.networks().map(async |(name, _)| match found(self.api().inspect_network(name, None).await)? {
             Some(network) if spec.project.shares(network.labels.as_ref()) => Ok(Some((name.as_str(), network.id.ok_or_else(|| DockerError::missing(name))?))),
             Some(network) => Err(DockerError::from(Conflict { name: name.clone(), owner: ConflictOwner::Network(network.id) })),
             None => Ok(None),
         }));
-        let (image, networks) = future::join(image, networks).await;
-        let networks = networks.into_iter().flatten_ok().collect::<Result<BTreeMap<_, _>, _>>()?;
+        let networks = networks.await.into_iter().flatten_ok().collect::<Result<BTreeMap<_, _>, _>>()?;
         let connected = networks::connected(spec, held, |name| networks.get(name).map(String::as_str));
-        change(spec, held, image?.as_ref(), (!connected).then_some(Difference::NETWORKS), false)
+        change(spec, held, (!connected).then_some(Difference::NETWORKS), false)
     }
 }
 
-fn change(spec: &ContainerSpec, held: &ContainerInspectResponse, image: Option<&ImageInspect>, additional: impl IntoIterator<Item = Difference>, restoring: bool) -> Result<Change, DockerError> {
+fn change(spec: &ContainerSpec, held: &ContainerInspectResponse, additional: impl IntoIterator<Item = Difference>, restoring: bool) -> Result<Change, DockerError> {
     let unset = HostConfig::default();
     let update = live_update(spec.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset));
     let fixed = update.is_none().then_some(Difference::Field("HostConfig".into()));
     let update = update.filter(|body| body != &ContainerUpdateBody::default()).map(Box::new);
-    let reasons = spec.differences(held, image)?.into_iter().chain(additional).chain(fixed).unique().collect();
+    let reasons = spec.differences(held)?.into_iter().chain(additional).chain(fixed).unique().collect();
     let status = held.state.as_ref().and_then(|state| state.status);
     let stopped = matches!(status, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED));
     let running = matches!(status, Some(ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED));
@@ -393,7 +388,6 @@ fn change(spec: &ContainerSpec, held: &ContainerInspectResponse, image: Option<&
         .as_ref()
         .and_then(|health| health.test.as_deref())
         .filter(|test| !test.is_empty())
-        .or_else(|| image.and_then(|image| image.config.as_ref()?.healthcheck.as_ref()?.test.as_deref()))
         .or_else(|| held.config.as_ref()?.healthcheck.as_ref()?.test.as_deref());
     let probed = spec.probe.check.is_some() || healthcheck.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
     let (id, name, boxed) = (id_of(held)?.to_owned(), || spec.name.clone(), || Box::new(spec.clone()));

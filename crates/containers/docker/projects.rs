@@ -9,8 +9,8 @@ use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, ImageInspect, Network, NetworkCreateRequest, Volume};
-use bollard::query_parameters::{InspectImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
+use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, ListVolumesOptions};
 use futures::{StreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -18,7 +18,7 @@ use validated::Validated;
 
 use crate::client::Docker;
 use crate::containers::summary_id;
-use crate::errors::{DockerError, found};
+use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -125,7 +125,8 @@ impl Project {
 
     #[must_use]
     pub fn network(&self) -> NetworkCreateRequest {
-        NetworkCreateRequest { name: format!("{}.{self}", self.namespace), driver: Some("bridge".to_owned()), labels: Some(self.labels()), ..NetworkCreateRequest::default() }
+        let options = [("enable_icc", "true"), ("gateway_mode_ipv4", "nat"), ("gateway_mode_ipv6", "nat")].map(|(option, value)| (format!("com.docker.network.bridge.{option}"), value.to_owned()));
+        NetworkCreateRequest { name: format!("{}.{self}", self.namespace), driver: Some("bridge".to_owned()), options: Some(options.into()), labels: Some(self.labels()), ..NetworkCreateRequest::default() }
     }
 
     pub fn label<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&'held str>
@@ -157,7 +158,6 @@ impl Project {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Observation {
     pub containers: Vec<ContainerInspectResponse>,
-    pub images: BTreeMap<String, ImageInspect>,
     pub networks: Vec<Network>,
     pub network_members: BTreeMap<String, BTreeSet<String>>,
     pub listed: Vec<ContainerSummary>,
@@ -184,18 +184,7 @@ impl Docker {
             let owned = self.project_containers(project).await?;
             let ids = owned.iter().map(|held| summary_id(held).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
             let inspected = stream::iter(ids).map(async |id| self.container(&id).await).buffer_unordered(bound.get()).filter_map(async |answer| answer.transpose()).collect::<Vec<_>>().await;
-            let containers = inspected.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
-            let images = containers.iter().filter_map(|held| held.image.clone()).collect::<BTreeSet<_>>();
-            let images = stream::iter(images)
-                .map(async |id| {
-                    let options = InspectImageOptions { manifests: true, ..InspectImageOptions::default() };
-                    Ok(found(self.api().inspect_image(&id, Some(options)).await)?.map(|image| (id, image)))
-                })
-                .buffer_unordered(bound.get())
-                .filter_map(async |answer| answer.transpose())
-                .collect::<Vec<_>>()
-                .await;
-            Ok::<_, NEVec<DockerError>>((containers, images.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?))
+            inspected.into_iter().collect::<Validated<Vec<_>, _>>().ok()
         };
         let options = ListContainersOptions { all: true, filters: Some(filters("name", vec![format!("^/{prefix}")])), ..ListContainersOptions::default() };
         let listed = async { self.api().list_containers(Some(options)).await.map_err(DockerError::from) };
@@ -215,9 +204,8 @@ impl Docker {
         let (inspections, listed, networks, volumes) = future::join4(inspections, listed, networks, volumes).await;
         inspections
             .map_or_else(Validated::Fail, Validated::Good)
-            .map4(Validated::from(listed), networks, volumes, |(containers, images), listed, (networks, network_members), volumes| Observation {
+            .map4(Validated::from(listed), networks, volumes, |containers, listed, (networks, network_members), volumes| Observation {
                 containers,
-                images,
                 networks,
                 network_members,
                 listed,
