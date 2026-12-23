@@ -38,7 +38,7 @@ const REDIS: NonZero<u16> = NonZero::new(6379).unwrap();
 
 const S3: NonZero<u16> = NonZero::new(8333).unwrap();
 
-fn members(member: Member) -> serde_json::Value { json!({"members": [member.to_string()]}) }
+fn members(member: Member) -> Value { json!({"members": [member.to_string()]}) }
 
 async fn restarted(case: &LocalServices, category: ServiceKind, member: Member, port: NonZero<u16>, password: &SecretString) -> Result<(), Box<dyn Error>> {
     case.docker.api().restart_container(&case.container(category), None).await?;

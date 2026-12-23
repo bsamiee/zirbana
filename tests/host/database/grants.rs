@@ -147,9 +147,9 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let watched = "SELECT pid FROM pg_stat_activity WHERE usename = 'shop_db'";
     let active = sqlx::query_scalar::<_, i32>(watched).fetch_all(&mut admin).await?.into_iter().collect::<BTreeSet<_>>();
     assert_eq!((active, past.as_deref()), (pooled.iter().map(|(_, pid)| *pid).collect(), Some("53300")));
-    let (closed, pid) = pooled.pop().ok_or("no direct connection to release")?;
+    let (closed, closed_pid) = pooled.pop().ok_or("no direct connection to release")?;
     closed.close().await?;
-    ended(&mut admin, pid).await?;
+    ended(&mut admin, closed_pid).await?;
     let mut replacement = login(address.server, SHOP, key, SHOP).await?;
     assert_eq!(sqlx::query_scalar::<_, i32>("SELECT amount FROM sale").fetch_one(&mut replacement).await?, 19);
     stream::iter(pooled.into_iter().map(|(client, _)| client).chain([replacement])).then(async |session| session.close().await).try_collect::<()>().await?;

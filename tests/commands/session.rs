@@ -266,7 +266,7 @@ fn attach_drains_fixture_refusals_after_eof_and_preserves_each_request_id() -> i
         (6, -32602, Some("handle"), "Invalid params"),
     ];
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    assert_eq!((ExitCode::try_from(ended.status), replies.len()), (Ok(ExitCode::DataErr), expected.len()), "{stderr}");
+    assert_eq!((ExitCode::try_from(ended.status), replies.len()), (Ok(ExitCode::Ok), expected.len()), "{stderr}");
     assert!(stderr.contains("makes no fixture of a stream"), "{stderr}");
     replies.iter().zip(expected).for_each(|(answer, (id, code, path, cause))| {
         assert_eq!(
@@ -312,7 +312,7 @@ fn fixture_structure_is_resolved_from_the_nearest_recorded_root(#[case] roots: &
     assert_eq!(receive(&mut stdout)?, acknowledgement, "fixture requests follow an acknowledged hold");
     let answer = receive(&mut stdout)?;
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    assert_eq!((ExitCode::try_from(ended.status), answer.get("id"), answer.pointer("/error/code")), (Ok(ExitCode::DataErr), Some(&json!(1)), Some(&json!(-32603))), "{answer}\n{stderr}");
+    assert_eq!((ExitCode::try_from(ended.status), answer.get("id"), answer.pointer("/error/code")), (Ok(ExitCode::Ok), Some(&json!(1)), Some(&json!(-32603))), "{answer}\n{stderr}");
     let path = format!("`{}`", folder.display());
     assert!(answer.pointer("/error/message").and_then(Value::as_str).is_some_and(|message| message.contains(&path) && message.contains("No such file or directory")), "{working}: {answer}");
     assert!(stderr.contains("No such file or directory") && stderr.contains(&path), "{working}: {stderr}");

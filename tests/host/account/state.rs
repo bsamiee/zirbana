@@ -132,8 +132,8 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         assert_eq!((held.revisions, held.holder), (revisions.into_iter().rev().collect::<Vec<_>>(), None), "{environment} revision order");
 
         let head = native.get_object().bucket(&bucket).key(&state_key).send().await?;
-        let body = timeout(DEADLINE, head.body.collect()).await??.into_bytes();
-        let envelope = serde_json::from_slice::<Value>(&body)?;
+        let stored = timeout(DEADLINE, head.body.collect()).await??.into_bytes();
+        let envelope = serde_json::from_slice::<Value>(&stored)?;
         assert_eq!(envelope.get("claim"), Some(&Value::Null), "{state_key} after release");
         let sealed = envelope.get("state").and_then(Value::as_str).ok_or_else(|| io::Error::other(format!("{state_key} holds no sealed state")))?;
         serde_json::from_slice::<Snapshot<Deployed>>(&age::decrypt(&key, &BASE64_STANDARD.decode(sealed)?)?)?;

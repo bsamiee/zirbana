@@ -3,7 +3,7 @@ use core::future::{pending, ready};
 use core::net::Ipv4Addr;
 use core::num::{NonZero, ParseIntError};
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
