@@ -21,6 +21,7 @@ digitalocean = ["dep:bytesize", "dep:jiff", "dep:reqwest", "dep:uuid", "zirbana-
 google = ["dep:futures", "dep:google-cloud-sql-v1", "zirbana-accounts/google"]
 
 [dependencies]
+async-trait.workspace = true
 aws-sdk-rds = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 bytesize = { workspace = true, features = ["std"], optional = true }

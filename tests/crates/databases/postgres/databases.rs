@@ -47,6 +47,8 @@ fn structured() -> DatabaseChange {
     }
 }
 
+// --- [TESTS] ---------------------------------------------------------------------------
+
 #[rstest]
 #[case::fresh_with_extension(true, None, true, None, vec![
     DatabaseChange::CreateDatabase { database: PORTFOLIO.to_owned(), owner: MIGRATOR.to_owned() },

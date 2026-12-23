@@ -1,5 +1,6 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use bytesize::MIB;
 use itertools::Itertools;
 use reqwest::Method;
@@ -9,13 +10,11 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Connection, Endpoint, Engine, Role, Server, ServerSpec, mismatch};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-pub mod connection_pools;
+use super::{Connection, Endpoint, Engine, Role, Server, ServerProvider, ServerSpec, mismatch};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [SERVERS]
 
 #[derive(Debug, Clone)]
 pub struct Servers {
@@ -23,9 +22,12 @@ pub struct Servers {
     pub region: String,
 }
 
-impl Servers {
-    pub async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> { self.cluster(id).await?.map(|cluster| self.server(cluster)).transpose() }
+#[async_trait(?Send)]
+impl ServerProvider for Servers {
+    async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> { self.cluster(id).await?.map(|cluster| self.server(cluster)).transpose() }
+}
 
+impl Servers {
     pub async fn list(&self) -> Result<Vec<Server>, ProviderError> { self.clusters().await.map(|clusters| clusters.into_iter().filter_map(|cluster| self.server(cluster).ok()).collect()) }
 
     pub async fn find(&self, spec: &ServerSpec<'_>, request: Uuid) -> Result<Option<Server>, ProviderError> {
@@ -227,6 +229,89 @@ impl<'spec> Resize<'spec> {
     }
 }
 
+// --- [CONNECTION_POOLS]
+
+#[derive(Debug, Clone, Copy)]
+pub struct PoolSpec<'input> {
+    pub database: &'input str,
+    pub user: &'input str,
+    pub size: NonZero<u32>,
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pool {
+    pub endpoint: Endpoint,
+    pub database: String,
+}
+
+impl Servers {
+    pub async fn apply_pool(&self, server: &str, request: Uuid, spec: &PoolSpec<'_>) -> Result<Pool, ProviderError> {
+        let client = &self.client;
+        let cluster = self.owned(server, request).await?.ok_or_else(|| refused(server, "the recorded cluster is absent"))?;
+        cluster.has_pools().ok_or_else(|| refused(server, "connection pools require a PostgreSQL cluster"))?;
+        let name = pool_name(request, spec.database, spec.user);
+        let settings = PoolSettings { mode: "transaction", db: spec.database, user: spec.user, size: spec.size };
+        let fulfils = |pool: &NativePool| pool.name == name && pool.mode == settings.mode && pool.db == spec.database && pool.user.as_deref() == Some(spec.user);
+        let pool = match client.find::<PoolAnswer>(["databases", server, "pools", &name]).await? {
+            Some(PoolAnswer { pool }) if fulfils(&pool) => {
+                if pool.size != spec.size {
+                    client.submit(Method::PUT, ["databases", server, "pools", &name], Some(&settings)).await?;
+                }
+                pool
+            }
+            Some(_) => return Err(refused(server, "the pool points to another database, role, or mode")),
+            None => {
+                let PoolAnswer { pool } = client.write::<PoolAnswer>(Method::POST, ["databases", server, "pools"], &CreatePool { name: &name, settings }).await?;
+                (fulfils(&pool) && pool.size == spec.size).then_some(pool).ok_or_else(|| refused(server, "the provider returned a different pool").unconfirmed())?
+            }
+        };
+        let access = if spec.private { pool.private_connection } else { pool.connection };
+        access
+            .and_then(|access| Some((access.endpoint(Role::Primary, spec.private)?, access.database)))
+            .map(|(endpoint, database)| Pool { endpoint, database: database.filter(|database| !database.is_empty()).unwrap_or(pool.name) })
+            .ok_or_else(|| refused(server, "the pool has no connection on the selected network"))
+    }
+
+    pub async fn remove_pool(&self, server: &str, request: Uuid, database: &str, user: &str) -> Result<(), ProviderError> {
+        match self.owned(server, request).await? {
+            None => Ok(()),
+            Some(_) => self.client.delete(["databases", server, "pools", &pool_name(request, database, user)]).await,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PoolAnswer {
+    pool: NativePool,
+}
+
+#[derive(Deserialize)]
+struct NativePool {
+    name: String,
+    mode: String,
+    db: String,
+    user: Option<String>,
+    size: NonZero<u32>,
+    connection: Option<Access>,
+    private_connection: Option<Access>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct PoolSettings<'input> {
+    mode: &'static str,
+    db: &'input str,
+    user: &'input str,
+    size: NonZero<u32>,
+}
+
+#[derive(Serialize)]
+struct CreatePool<'input> {
+    name: &'input str,
+    #[serde(flatten)]
+    settings: PoolSettings<'input>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const fn slug(engine: Engine) -> &'static str {
@@ -239,3 +324,5 @@ const fn slug(engine: Engine) -> &'static str {
 fn owner_tag(request: Uuid) -> String { format!("database-{}", request.simple()) }
 
 fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::Configuration { provider: Provider::Digitalocean, resource: resource.to_owned(), reason } }
+
+fn pool_name(request: Uuid, database: &str, user: &str) -> String { format!("pool-{}", Uuid::new_v5(&request, format!("{database}\0{user}").as_bytes()).simple()) }

@@ -7,11 +7,6 @@ use redis::aio::ConnectionLike;
 use redis::{RedisError, cmd};
 use serde::Serialize;
 
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "opentelemetry")]
-mod metrics;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]

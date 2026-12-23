@@ -18,7 +18,6 @@ pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay};
 use self::schema::Schema;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::InitialPosition;
-use crate::worker::driver::Store;
 use crate::worker::{Worker, WorkerConfig};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -112,7 +111,7 @@ impl Postgres {
 
     fn worker(&self, target: Target, config: WorkerConfig) -> Worker {
         let changed = self.0.subscriptions.subscribe(&target.name);
-        Worker::spawn(Store::Postgres(Arc::new(QueueConsumer::new(self.clone(), target, &config))), changed, config)
+        Worker::spawn(Arc::new(QueueConsumer::new(self.clone(), target, &config)), changed, config)
     }
 
     fn hears(&self, queue: &str) -> bool { self.0.subscriptions.heard.borrow().contains(queue) }

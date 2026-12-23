@@ -1,3 +1,6 @@
+use core::num::NonZero;
+
+use async_trait::async_trait;
 use bytesize::MIB;
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
@@ -5,7 +8,7 @@ use serde::Deserialize;
 use zirbana_accounts::azure::{Client, Page, resource_url};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Offer, collect_until_failure, not_offered};
+use super::{Offer, OfferProvider, collect_until_failure, not_offered};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -21,8 +24,9 @@ pub struct Offers {
     pub tier: String,
 }
 
-impl Offers {
-    pub async fn read(&self, size: &str) -> Result<Offer, ProviderError> {
+#[async_trait(?Send)]
+impl OfferProvider for Offers {
+    async fn list(&self, size: &str, _: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let Self { client, subscription, region, tier } = self;
         let path = ["providers", "Microsoft.DBforPostgreSQL", "locations", region, "capabilities"];
         let url = resource_url(subscription, &path, API_VERSION)?;

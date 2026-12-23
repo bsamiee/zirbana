@@ -7,6 +7,8 @@ mod database_settings;
 pub mod databases;
 pub mod errors;
 pub mod extensions;
+#[cfg(feature = "opentelemetry")]
+mod metrics;
 mod ownership;
 pub mod pgbouncer;
 pub mod roles;

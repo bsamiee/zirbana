@@ -1,5 +1,6 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Provider, ProviderError};
@@ -17,32 +18,9 @@ pub mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum Servers {
-    #[cfg(feature = "aws")]
-    Aws(Box<aws::Servers>),
-    #[cfg(feature = "azure")]
-    Azure(azure::Servers),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(digitalocean::Servers),
-    #[cfg(feature = "google")]
-    Google(google::Servers),
-}
-
-impl Servers {
-    pub async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(servers) => servers.read(id).await,
-            #[cfg(feature = "azure")]
-            Self::Azure(servers) => servers.read(id).await,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(servers) => servers.read(id).await,
-            #[cfg(feature = "google")]
-            Self::Google(servers) => servers.read(id).await,
-        }
-    }
+#[async_trait(?Send)]
+pub trait ServerProvider {
+    async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]

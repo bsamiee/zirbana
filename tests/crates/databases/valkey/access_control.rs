@@ -17,13 +17,21 @@ use tokio_util::codec::Framed;
 use zirbana_valkey::access_control::{AccessChange, Users};
 use zirbana_valkey::{Server, ValkeyError};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
 const USER: &str = "portfolio_cache";
 const PASSWORD: &str = "Hq3Zt8Wm1Rk6Vx0Bn5Lp2Dy7Cf4Gs9Ja";
 const HASH: &str = "#1cef5cdbe426a9ae9e3afdc7e6f7e6d46af8f62a7ba2e51e93879992a81bb1b4";
 const COMMANDS: &str = "-@all +@read +@write +@hash +@connection +@transaction +@scripting +@pubsub -@dangerous \
     -scan -randomkey -dbsize -pubsub -client|tracking -function -script +script|load +script|exists +info +time";
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn granted(flags: &str, pattern: &str) -> String { format!("{flags} {HASH} ~{pattern} resetchannels &{pattern} {COMMANDS}") }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [PLANNING]
 
 #[rstest]
 #[case::valkey(USER, "on", "portfolio_cache:*")]
@@ -90,7 +98,7 @@ fn retirement_keeps_the_administrator_roles_and_other_user_names() {
     assert_matches!(users.plan(USER, None), Some(AccessChange::Delete { user, .. }) if user == USER);
 }
 
-// --- [REDIS TRANSACTIONS] --------------------------------------------------------------
+// --- [TRANSACTIONS]
 
 async fn request(peer: &mut Framed<TcpStream, ValueCodec>) -> Result<Vec<String>, Box<dyn Error>> { Ok(from_redis_value(peer.next().await.ok_or("Redis client closed before sending a command")??)?) }
 

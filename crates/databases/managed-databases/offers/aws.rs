@@ -1,5 +1,6 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::types::OrderableDbInstanceOption;
 use aws_types::SdkConfig;
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use zirbana_accounts::aws::{products, read_error};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Offer, collect_until_failure, major_version, not_offered};
+use super::{Offer, OfferProvider, collect_until_failure, major_version, not_offered};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,8 +20,9 @@ pub struct Offers {
     pub config: SdkConfig,
 }
 
-impl Offers {
-    pub async fn read(&self, class: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
+#[async_trait(?Send)]
+impl OfferProvider for Offers {
+    async fn list(&self, class: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let config = &self.config;
         let region = config.region().ok_or_else(|| not_offered(Provider::Aws, class, "an unset region"))?.as_ref();
         let client = Client::new(config);

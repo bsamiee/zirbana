@@ -1,4 +1,3 @@
-use core::future;
 use std::sync::Arc;
 
 use futures::future::{BoxFuture, FutureExt};
@@ -11,81 +10,32 @@ use tokio_util::task::AbortOnDropHandle;
 use super::state_machine::{Command, Input, Request, Response, WorkerState};
 use super::{Worker, WorkerConfig};
 use crate::errors::JobsError;
-use crate::memory::MemoryQueue;
 #[cfg(feature = "postgres")]
-use crate::postgres::queue::QueueConsumer;
+use crate::postgres::Postgres;
 use crate::workflow::{HandlerRequest, HandlerResponse};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-pub(crate) enum Store {
-    Memory {
-        queue: MemoryQueue,
-        version: Option<String>,
-    },
+pub(crate) trait Store: Send + Sync {
+    fn execute(self: Arc<Self>, request: Request, now: Instant, wall: Timestamp) -> BoxFuture<'static, Result<Response, JobsError>>;
+
+    fn handle(self: Arc<Self>, request: HandlerRequest, now: Instant) -> BoxFuture<'static, Result<HandlerResponse, JobsError>>;
+
     #[cfg(feature = "postgres")]
-    Postgres(Arc<QueueConsumer>),
+    fn postgres(&self) -> Option<Postgres> { None }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [STORES]
-
-impl Store {
-    fn execute(&self, request: Request, now: Instant, wall: Timestamp) -> BoxFuture<'static, Result<Response, JobsError>> {
-        match self {
-            Self::Memory { queue, version } => {
-                let answer = queue.change(|memory| match request {
-                    Request::Lease { count, duration, attempts } => {
-                        let (envelopes, again) = memory.lease(count, now, wall, duration, attempts, version.as_deref());
-                        Response::Leased { envelopes, deadline: now + duration, again }
-                    }
-                    Request::Renew { at, leases, duration } => Response::Renewed { at, statuses: memory.renew(leases, now, duration) },
-                    Request::Settle { settlements } => Response::Settled(memory.settle(settlements, now, wall)),
-                    Request::EnqueueScheduled { slot, first } => Response::Scheduled { last: memory.enqueue_scheduled(slot, first, now, wall) },
-                });
-                matches!(answer, Response::Settled(_) | Response::Scheduled { .. }).then(|| queue.changed.send_replace(()));
-                Box::pin(future::ready(Ok(answer)))
-            }
-            #[cfg(feature = "postgres")]
-            Self::Postgres(consumer) => {
-                let consumer = Arc::clone(consumer);
-                Box::pin(async move { consumer.execute(request).await })
-            }
-        }
-    }
-
-    fn handle(&self, request: HandlerRequest, now: Instant) -> BoxFuture<'static, Result<HandlerResponse, JobsError>> {
-        match self {
-            Self::Memory { queue, version: _ } => {
-                let answer = queue.change(|memory| memory.handle(request, now));
-                queue.changed.send_replace(());
-                Box::pin(future::ready(answer))
-            }
-            #[cfg(feature = "postgres")]
-            Self::Postgres(consumer) => {
-                let consumer = Arc::clone(consumer);
-                Box::pin(async move { consumer.handle(&request).await })
-            }
-        }
-    }
-}
-
-// --- [LOOP]
-
 impl Worker {
-    pub(crate) fn spawn(store: Store, mut changed: watch::Receiver<()>, config: WorkerConfig) -> Self {
+    pub(crate) fn spawn(store: Arc<dyn Store>, mut changed: watch::Receiver<()>, config: WorkerConfig) -> Self {
         let mut state = WorkerState::new(config, Instant::now(), Timestamp::now());
         let (inputs, mut received) = mpsc::channel(256);
         let (delivered, events) = mpsc::channel(1);
         let (slots, mut polls) = watch::channel(None);
         let (shutdown, mut shutdown_requests) = watch::channel(None);
         #[cfg(feature = "postgres")]
-        let postgres = match &store {
-            Store::Postgres(consumer) => Some(consumer.postgres().clone()),
-            Store::Memory { .. } => None,
-        };
+        let postgres = store.postgres();
         let task = tokio::spawn(async move {
             let mut effects = FuturesUnordered::<BoxFuture<'static, Input>>::new();
             let mut wake = None;
@@ -98,7 +48,7 @@ impl Worker {
                         Command::Complete { reply, result } => drop(reply.send(result)),
                         Command::Respond { reply, result } => drop(reply.send(result)),
                         Command::Handle { delivery, request, reply } => {
-                            let effect = tokio::spawn(store.handle(request, now));
+                            let effect = tokio::spawn(Arc::clone(&store).handle(request, now));
                             effects.push(Box::pin(async move {
                                 let result = effect.await.unwrap_or_else(|failure| std::panic::resume_unwind(failure.into_panic()));
                                 Input::HandlerResponded { delivery, result, reply }
@@ -106,7 +56,7 @@ impl Worker {
                         }
                         Command::Request(request) => {
                             let kind = request.kind();
-                            let effect = store.execute(request, now, wall);
+                            let effect = Arc::clone(&store).execute(request, now, wall);
                             effects.push(Box::pin(async move { Input::StoreResponded { request: kind, result: effect.await } }));
                         }
                         Command::Wait { until } => wake = until,

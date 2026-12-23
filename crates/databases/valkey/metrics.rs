@@ -4,7 +4,7 @@ use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, number};
 
-use super::{Keyspace, ServerSample};
+use crate::statistics::{Keyspace, ServerSample};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -1,12 +1,13 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_trait::async_trait;
 use google_cloud_sql_v1::client::{SqlFlagsService, SqlTiersService};
 use google_cloud_sql_v1::model::SqlFlagType;
 use zirbana_accounts::google::Client;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Offer, Parameter, not_offered};
+use super::{Offer, OfferProvider, Parameter, not_offered};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,8 +18,9 @@ pub struct Offers {
     pub region: String,
 }
 
-impl Offers {
-    pub async fn read(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
+#[async_trait(?Send)]
+impl OfferProvider for Offers {
+    async fn list(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let provider = Provider::Google;
         let Self { client, project, region } = self;
         let catalog = client.open(async |credentials| SqlTiersService::builder().with_credentials(credentials).build().await).await?;

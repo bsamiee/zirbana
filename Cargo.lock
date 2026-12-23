@@ -10122,6 +10122,7 @@ dependencies = [
 name = "zirbana-managed-databases"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-rds",
  "aws-types",
  "bytesize",

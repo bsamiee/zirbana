@@ -1,10 +1,13 @@
+use core::num::NonZero;
+
+use async_trait::async_trait;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Deserialize;
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Offer, not_offered};
+use super::{Offer, OfferProvider, not_offered};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -15,8 +18,9 @@ pub struct Offers {
     pub at: Timestamp,
 }
 
-impl Offers {
-    pub async fn read(&self, size: &str) -> Result<Offer, ProviderError> {
+#[async_trait(?Send)]
+impl OfferProvider for Offers {
+    async fn list(&self, size: &str, _: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let Self { client, region, at } = self;
         let response = client.get::<Catalog>(["databases", "options"], &[]).await?;
         let missing = || not_offered(Provider::Digitalocean, size, region);

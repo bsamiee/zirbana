@@ -1,5 +1,6 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::error::ProvideErrorMetadata;
 use aws_types::SdkConfig;
@@ -8,7 +9,7 @@ use itertools::Itertools;
 use zirbana_accounts::aws::read_error;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Endpoint, Engine, Role, Server, mismatch};
+use super::{Endpoint, Engine, Role, Server, ServerProvider, mismatch};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,8 +18,9 @@ pub struct Servers {
     pub config: SdkConfig,
 }
 
-impl Servers {
-    pub async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
+#[async_trait(?Send)]
+impl ServerProvider for Servers {
+    async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
         let response = match Client::new(&self.config).describe_db_instances().db_instance_identifier(id).send().await {
             Err(error) if error.as_service_error().is_some_and(|service| service.is_db_instance_not_found_fault() || service.code() == Some("DBInstanceNotFoundFault")) => return Ok(None),
             response => response.map_err(read_error("read the RDS instance"))?,

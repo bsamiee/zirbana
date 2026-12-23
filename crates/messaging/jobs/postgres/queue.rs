@@ -2,7 +2,10 @@ use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use futures::future::BoxFuture;
+use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
@@ -14,6 +17,7 @@ use super::{Postgres, commit_within, timed_out};
 use crate::errors::JobsError;
 use crate::job::{DeadLetterCause, Envelope, InitialPosition, Lease};
 use crate::worker::WorkerConfig;
+use crate::worker::driver::Store;
 use crate::worker::state_machine::{Disposition, LeaseStatus, Request, Response, Settlement};
 use crate::workflow::{HandlerRequest, HandlerResponse};
 
@@ -63,12 +67,20 @@ impl From<Leased> for Envelope {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Store for QueueConsumer {
+    fn execute(self: Arc<Self>, request: Request, _: Instant, _: Timestamp) -> BoxFuture<'static, Result<Response, JobsError>> { Box::pin(async move { self.answer(request).await }) }
+
+    fn handle(self: Arc<Self>, request: HandlerRequest, _: Instant) -> BoxFuture<'static, Result<HandlerResponse, JobsError>> {
+        Box::pin(async move { self.run(async |connection| self.postgres.schema().handle(connection, &request).await).await })
+    }
+
+    fn postgres(&self) -> Option<Postgres> { Some(self.postgres.clone()) }
+}
+
 impl QueueConsumer {
     pub(super) const fn new(postgres: Postgres, target: Target, config: &WorkerConfig) -> Self { Self { postgres, target, poll_interval: config.poll_interval.get(), lease: config.lease.get() } }
 
-    pub(crate) const fn postgres(&self) -> &Postgres { &self.postgres }
-
-    pub(crate) async fn execute(&self, request: Request) -> Result<Response, JobsError> {
+    async fn answer(&self, request: Request) -> Result<Response, JobsError> {
         match request {
             Request::Lease { count, duration, attempts } => self.lease(count, duration, attempts.get()).await,
             Request::Renew { at, leases, duration } => {
@@ -125,8 +137,6 @@ impl QueueConsumer {
         let again = due.into_iter().chain(polled).min().map(|wait| now + wait);
         Ok(Response::Leased { envelopes: leased.into_iter().map(Envelope::from).collect(), deadline, again })
     }
-
-    pub(crate) async fn handle(&self, request: &HandlerRequest) -> Result<HandlerResponse, JobsError> { self.run(async |connection| self.postgres.schema().handle(connection, request).await).await }
 
     async fn run<T>(&self, call: impl AsyncFnOnce(&mut PgConnection) -> Result<T, JobsError>) -> Result<T, JobsError> {
         let millis = |limit: Duration| limit.as_millis().clamp(1, i32::MAX.cast_unsigned().into());

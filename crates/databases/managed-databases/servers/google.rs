@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use google_cloud_sql_v1::client::SqlInstancesService;
 use google_cloud_sql_v1::model::database_instance::SqlInstanceState;
 use google_cloud_sql_v1::model::dns_name_mapping::{ConnectionType, DnsScope};
@@ -5,7 +6,7 @@ use google_cloud_sql_v1::model::{SqlAvailabilityType, SqlInstanceType, SqlIpAddr
 use zirbana_accounts::google::{Client, optional};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Engine, Role, Server, mismatch, postgres_endpoint};
+use super::{Engine, Role, Server, ServerProvider, mismatch, postgres_endpoint};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,8 +17,9 @@ pub struct Servers {
     pub region: String,
 }
 
-impl Servers {
-    pub async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
+#[async_trait(?Send)]
+impl ServerProvider for Servers {
+    async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
         let instances = self.client.open(async |credentials| SqlInstancesService::builder().with_credentials(credentials).build().await).await?;
         let Some(found) = optional(instances.get().set_project(&self.project).set_instance(id).send().await, "read the Cloud SQL instance")? else { return Ok(None) };
         let version = found.database_version.name().and_then(|version| version.strip_prefix("POSTGRES_")).map(str::to_owned);

@@ -19,11 +19,15 @@ use zirbana_object_storage::buckets::lifecycle::RuleChange;
 use zirbana_object_storage::seaweedfs::{BucketConfiguration, BucketSpec, Identity, RuleNames, Server, Tenant, TenantChange};
 use zirbana_object_storage::{AccessKey, StorageError};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
 const BUCKET: &str = "portfolio-files";
 const CURRENT: &str = "AKIACURRENTEXAMPLE1";
 const OLD: &str = "AKIAOLDESTEXAMPLE2";
 const INACTIVE: &str = "AKIARETIREDKEY0003";
 const RULES: RuleNames<'static> = RuleNames { public_statement: "PlatformPublicRead", expiration_rule: "platform-expire" };
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn access_policy(bucket: &str, lock: bool) -> Value {
     let actions = if lock {
@@ -46,6 +50,8 @@ fn keys<const N: usize>(entries: [(&str, StatusType); N], policy: Option<Value>)
 fn governance(days: u32) -> ObjectLock { ObjectLock { enabled: true, mode: Some("GOVERNANCE".to_owned()), days: Some(days), years: None } }
 
 fn key_status(key: &str, status: StatusType) -> TenantChange { TenantChange::UpdateAccessKey { user: BUCKET.to_owned(), key: key.to_owned(), status } }
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::fresh(None, false, false, vec![

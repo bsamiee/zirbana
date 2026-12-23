@@ -1,25 +1,25 @@
-pub(crate) mod stream;
-
 use core::num::NonZero;
 use core::time::Duration;
-use core::{iter, mem};
+use core::{future, iter, mem};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
-use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, JobStatus, Lease, NewJob, Replay, StreamOrigin};
+use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, InitialPosition, JobStatus, Lease, NewJob, Replay, StreamOrigin};
 use crate::retry::Attempts;
-use crate::statistics::{Queue, Snapshot};
+use crate::statistics::{ConsumerGroup, Queue, Snapshot};
 use crate::worker::driver::Store;
-use crate::worker::state_machine::{Disposition, LeaseStatus, Settlement};
+use crate::worker::state_machine::{Disposition, LeaseStatus, Request, Response, Settlement};
 use crate::worker::{Worker, WorkerConfig};
 use crate::workflow::{HandlerRequest, HandlerResponse, Operation, OperationKind, SignalResult, idempotency_key};
 
@@ -28,7 +28,7 @@ use crate::workflow::{HandlerRequest, HandlerResponse, Operation, OperationKind,
 #[derive(Debug, Clone)]
 pub struct MemoryQueue {
     state: Arc<Mutex<QueueState>>,
-    pub(crate) changed: watch::Sender<()>,
+    changed: watch::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -79,7 +79,7 @@ impl StoredJob {
 }
 
 #[derive(Debug)]
-pub(crate) struct QueueState {
+struct QueueState {
     retention: Duration,
     issued: u64,
     jobs: BTreeMap<String, StoredJob>,
@@ -94,6 +94,64 @@ pub(crate) struct QueueState {
     paused: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct MemoryStream {
+    name: Arc<str>,
+    retention: PositiveDuration,
+    log: Arc<Mutex<Log>>,
+}
+
+#[derive(Debug, Default)]
+struct Log {
+    records: VecDeque<Record>,
+    groups: BTreeMap<String, MemoryQueue>,
+    next_position: i64,
+}
+
+#[derive(Debug)]
+struct Record {
+    position: i64,
+    id: String,
+    job: NewJob,
+    at: Timestamp,
+    created: Instant,
+}
+
+impl Record {
+    fn feed(&self, group: &str, queue: &mut QueueState) {
+        let origin = StreamOrigin { group: group.to_owned(), position: self.position };
+        queue.insert(idempotency_key(&self.id, group).to_string(), self.job.clone(), Some(origin), self.at, self.created);
+    }
+}
+
+#[derive(Debug)]
+struct MemoryConsumer {
+    queue: MemoryQueue,
+    version: Option<String>,
+}
+
+impl Store for MemoryConsumer {
+    fn execute(self: Arc<Self>, request: Request, now: Instant, wall: Timestamp) -> BoxFuture<'static, Result<Response, JobsError>> {
+        let answer = self.queue.change(|memory| match request {
+            Request::Lease { count, duration, attempts } => {
+                let (envelopes, again) = memory.lease(count, now, wall, duration, attempts, self.version.as_deref());
+                Response::Leased { envelopes, deadline: now + duration, again }
+            }
+            Request::Renew { at, leases, duration } => Response::Renewed { at, statuses: memory.renew(leases, now, duration) },
+            Request::Settle { settlements } => Response::Settled(memory.settle(settlements, now, wall)),
+            Request::EnqueueScheduled { slot, first } => Response::Scheduled { last: memory.enqueue_scheduled(slot, first, now, wall) },
+        });
+        matches!(answer, Response::Settled(_) | Response::Scheduled { .. }).then(|| self.queue.changed.send_replace(()));
+        Box::pin(future::ready(Ok(answer)))
+    }
+
+    fn handle(self: Arc<Self>, request: HandlerRequest, now: Instant) -> BoxFuture<'static, Result<HandlerResponse, JobsError>> {
+        let answer = self.queue.change(|memory| memory.handle(request, now));
+        self.queue.changed.send_replace(());
+        Box::pin(future::ready(answer))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [QUEUE]
@@ -103,7 +161,7 @@ impl MemoryQueue {
     pub fn new(retention: PositiveDuration) -> Self { Self { state: Arc::new(Mutex::new(QueueState::new(retention))), changed: watch::Sender::new(()) } }
 
     #[must_use]
-    pub fn worker(&self, config: WorkerConfig) -> Worker { Worker::spawn(Store::Memory { queue: self.clone(), version: config.version.clone() }, self.changed.subscribe(), config) }
+    pub fn worker(&self, config: WorkerConfig) -> Worker { Worker::spawn(Arc::new(MemoryConsumer { queue: self.clone(), version: config.version.clone() }), self.changed.subscribe(), config) }
 
     #[must_use]
     pub fn send(&self, message: NewJob) -> String {
@@ -158,7 +216,102 @@ impl MemoryQueue {
         Snapshot { at, queues: vec![queue], consumer_groups: Vec::new(), outboxes: Vec::new() }
     }
 
-    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut QueueState) -> T) -> T { change(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner)) }
+    fn change<T>(&self, change: impl FnOnce(&mut QueueState) -> T) -> T { change(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner)) }
+}
+
+// --- [STREAM]
+
+impl MemoryStream {
+    #[must_use]
+    pub fn new(name: impl Into<Arc<str>>, retention: PositiveDuration) -> Self { Self { name: name.into(), retention, log: Arc::default() } }
+
+    #[must_use]
+    pub fn append(&self, job: NewJob) -> String {
+        let id = Uuid::now_v7().to_string();
+        self.change(|log| {
+            let record = Record { position: log.next_position, id: id.clone(), job: NewJob { delay: None, ..job }, at: Timestamp::now(), created: Instant::now() };
+            log.next_position += 1;
+            log.groups.iter().for_each(|(name, group)| {
+                group.change(|queue| record.feed(name, queue));
+                group.changed.send_replace(());
+            });
+            log.records.push_back(record);
+        });
+        id
+    }
+
+    #[must_use]
+    pub fn worker(&self, group: String, from: InitialPosition, config: WorkerConfig) -> Worker {
+        self.change(|log| {
+            let queue = log.groups.get(&group).cloned().unwrap_or_else(|| {
+                let queue = MemoryQueue::new(self.retention);
+                queue.change(|held| log.replay(&group, from, held));
+                log.groups.insert(group, queue.clone());
+                queue
+            });
+            queue.worker(config)
+        })
+    }
+
+    #[must_use]
+    pub fn dead_letters(&self, limit: NonZero<u16>) -> Vec<DeadLetter> {
+        let mut letters = self.change(|log| log.groups.values().flat_map(|group| group.dead_letters(limit)).collect::<Vec<_>>());
+        letters.sort_by_key(|letter| letter.finished);
+        letters.truncate(NonZero::<usize>::from(limit).get());
+        letters
+    }
+
+    #[must_use]
+    pub fn seek(&self, name: &str, target: InitialPosition) -> bool {
+        self.change(|log| {
+            let Some(group) = log.groups.get(name).filter(|group| !group.is_leased()) else { return false };
+            group.change(|queue| {
+                *queue = QueueState { dropped: queue.dropped, ..QueueState::new(self.retention) };
+                log.replay(name, target, queue);
+            });
+            group.changed.send_replace(());
+            true
+        })
+    }
+
+    #[must_use]
+    pub fn delete_group(&self, name: &str) -> bool { self.change(|log| log.groups.get(name).is_some_and(|group| !group.is_leased()) && log.groups.remove(name).is_some()) }
+
+    #[must_use]
+    pub fn statistics(&self) -> Snapshot {
+        let consumer_groups = self.change(|log| {
+            let group = |(name, queue): (&String, &MemoryQueue)| {
+                let (waiting, dropped) = queue.change(|held| (held.statistics(Instant::now()), held.dropped));
+                let first = queue.change(|held| held.jobs.values().filter(|job| job.state.visible().is_some()).filter_map(|job| Some(job.origin.as_ref()?.position)).min());
+                let lag = waiting.ready + waiting.delayed + waiting.leased + waiting.suspended;
+                ConsumerGroup { stream: self.name.to_string(), name: name.clone(), position: first.unwrap_or(log.next_position), lag, dropped, leased: waiting.leased }
+            };
+            log.groups.iter().map(group).collect()
+        });
+        Snapshot { at: Timestamp::now(), queues: Vec::new(), consumer_groups, outboxes: Vec::new() }
+    }
+
+    fn change<T>(&self, operation: impl FnOnce(&mut Log) -> T) -> T {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        let horizon = Instant::now().checked_sub(self.retention.get());
+        while log.records.pop_front_if(|record| horizon.is_some_and(|horizon| record.created <= horizon)).is_some() {}
+        operation(&mut log)
+    }
+}
+
+impl Log {
+    fn replay(&self, group: &str, from: InitialPosition, queue: &mut QueueState) {
+        let first = match from {
+            InitialPosition::Start => 0,
+            InitialPosition::End => self.next_position,
+            InitialPosition::At(position) => i64::try_from(position).unwrap_or(i64::MAX),
+        };
+        self.records.iter().filter(|record| record.position >= first).for_each(|record| record.feed(group, queue));
+    }
+}
+
+impl MemoryQueue {
+    fn is_leased(&self) -> bool { self.statistics().queues.iter().any(|queue| queue.leased > 0) }
 }
 
 // --- [STATE]
@@ -166,7 +319,7 @@ impl MemoryQueue {
 impl QueueState {
     // --- [OPEN]
 
-    pub(crate) const fn new(retention: PositiveDuration) -> Self {
+    const fn new(retention: PositiveDuration) -> Self {
         Self {
             retention: retention.get(),
             issued: 0,
@@ -185,12 +338,12 @@ impl QueueState {
 
     // --- [SENDS]
 
-    pub(crate) fn send(&mut self, job: NewJob, now: Instant, wall: Timestamp) -> String {
+    fn send(&mut self, job: NewJob, now: Instant, wall: Timestamp) -> String {
         self.delete_expired(now);
         match job.key.as_ref().and_then(|key| self.keys.get(key)) {
             Some(held) => held.clone(),
             None => {
-                let id = uuid::Uuid::now_v7().to_string();
+                let id = Uuid::now_v7().to_string();
                 self.keys.extend(job.key.iter().map(|key| (key.clone(), id.clone())));
                 let enqueued = Timestamp::new(wall.as_second(), wall.subsec_microsecond() * 1_000).unwrap_or(wall);
                 self.insert(id.clone(), job, None, enqueued, now);
@@ -209,7 +362,7 @@ impl QueueState {
         self.jobs.insert(id, stored);
     }
 
-    pub(crate) fn enqueue_scheduled(&mut self, slot: Timestamp, first: bool, now: Instant, wall: Timestamp) -> Timestamp {
+    fn enqueue_scheduled(&mut self, slot: Timestamp, first: bool, now: Instant, wall: Timestamp) -> Timestamp {
         match self.last_scheduled_at {
             Some(last) if first || slot <= last => last,
             Some(_) | None => {
@@ -224,7 +377,7 @@ impl QueueState {
 
     // --- [LEASES]
 
-    pub(crate) fn lease(&mut self, count: NonZero<u16>, now: Instant, wall: Timestamp, duration: Duration, attempts: Attempts, version: Option<&str>) -> (Vec<Envelope>, Option<Instant>) {
+    fn lease(&mut self, count: NonZero<u16>, now: Instant, wall: Timestamp, duration: Duration, attempts: Attempts, version: Option<&str>) -> (Vec<Envelope>, Option<Instant>) {
         self.delete_expired(now);
         if self.paused {
             return (Vec::new(), None);
@@ -245,7 +398,7 @@ impl QueueState {
                     Some(None)
                 }
                 Some(true) => {
-                    let delivery = uuid::Uuid::now_v7().to_string();
+                    let delivery = Uuid::now_v7().to_string();
                     let job = self.jobs.get_mut(&id)?;
                     job.attempt += 1;
                     let attempt = NonZero::new(job.attempt)?;
@@ -268,7 +421,7 @@ impl QueueState {
         (leased, again)
     }
 
-    pub(crate) fn renew(&mut self, leases: Vec<Lease>, now: Instant, duration: Duration) -> Vec<(Lease, LeaseStatus)> {
+    fn renew(&mut self, leases: Vec<Lease>, now: Instant, duration: Duration) -> Vec<(Lease, LeaseStatus)> {
         let renewed = |state: &mut Self, lease: &Lease| {
             let job = state.leased_job(&lease.id, &lease.delivery, now)?;
             let JobState::Waiting { visible, .. } = &mut job.state else { return None };
@@ -287,7 +440,7 @@ impl QueueState {
             .collect()
     }
 
-    pub(crate) fn settle(&mut self, settlements: Vec<Settlement>, now: Instant, wall: Timestamp) -> Vec<(Settlement, LeaseStatus)> {
+    fn settle(&mut self, settlements: Vec<Settlement>, now: Instant, wall: Timestamp) -> Vec<(Settlement, LeaseStatus)> {
         let settled = |state: &mut Self, end: &Settlement| {
             let job = state.leased_job(&end.lease.id, &end.lease.delivery, now)?;
             let unread = job.steps.len() > job.replayed;
@@ -317,7 +470,7 @@ impl QueueState {
 
     // --- [WORKFLOWS]
 
-    pub(crate) fn handle(&mut self, request: HandlerRequest, now: Instant) -> Result<HandlerResponse, JobsError> {
+    fn handle(&mut self, request: HandlerRequest, now: Instant) -> Result<HandlerResponse, JobsError> {
         match request {
             HandlerRequest::Signal { queue: _, name, payload } => Ok(HandlerResponse::Signal(self.signal(name, payload, now))),
             HandlerRequest::Key { id, name } => Ok(HandlerResponse::Key(idempotency_key(&id, &name).to_string())),
@@ -385,7 +538,7 @@ impl QueueState {
         Ok(answer)
     }
 
-    pub(crate) fn signal(&mut self, name: String, payload: Box<RawValue>, now: Instant) -> usize {
+    fn signal(&mut self, name: String, payload: Box<RawValue>, now: Instant) -> usize {
         self.delete_expired(now);
         match self.signals.entry(name) {
             Entry::Occupied(_) => 0,
@@ -406,7 +559,7 @@ impl QueueState {
 
     // --- [READ]
 
-    pub(crate) fn statistics(&mut self, now: Instant) -> Queue {
+    fn statistics(&mut self, now: Instant) -> Queue {
         self.delete_expired(now);
         let mut sample = Queue { name: String::new(), ready: 0, delayed: 0, leased: 0, suspended: 0, paused: self.paused, dead: 0, oldest_ready: None };
         self.jobs.values().for_each(|job| match &job.state {
@@ -424,7 +577,7 @@ impl QueueState {
         sample
     }
 
-    pub(crate) fn dead_letters(&mut self, now: Instant, filter: &DeadLetterFilter) -> Vec<DeadLetter> {
+    fn dead_letters(&mut self, now: Instant, filter: &DeadLetterFilter) -> Vec<DeadLetter> {
         self.delete_expired(now);
         let mut matching = self
             .finished
@@ -463,7 +616,7 @@ impl QueueState {
             .collect()
     }
 
-    pub(crate) fn status(&mut self, id: &str, now: Instant) -> Option<JobStatus> {
+    fn status(&mut self, id: &str, now: Instant) -> Option<JobStatus> {
         self.delete_expired(now);
         self.jobs.get(id).map(|job| match &job.state {
             JobState::Waiting { visible, delivery } => JobStatus::Pending { leased: delivery.is_some() && *visible > now },
@@ -471,13 +624,13 @@ impl QueueState {
         })
     }
 
-    pub(crate) fn cancel(&mut self, id: &str, now: Instant, wall: Timestamp) -> bool {
+    fn cancel(&mut self, id: &str, now: Instant, wall: Timestamp) -> bool {
         let pending = self.jobs.get(id).is_some_and(|job| matches!(job.state, JobState::Waiting { .. }));
         pending.then(|| self.finish(id, JobStatus::Cancelled { at: wall }, now));
         pending
     }
 
-    pub(crate) fn discard_dead(&mut self, id: &str) -> bool {
+    fn discard_dead(&mut self, id: &str) -> bool {
         let finished = self.jobs.get(id).and_then(|job| match job.state {
             JobState::Finished { at, status: JobStatus::Failed { .. } } => Some((at, job.issued)),
             JobState::Finished { .. } | JobState::Waiting { .. } => None,
@@ -488,14 +641,14 @@ impl QueueState {
         })
     }
 
-    pub(crate) const fn pause(&mut self, paused: bool) { self.paused = paused; }
+    const fn pause(&mut self, paused: bool) { self.paused = paused; }
 
-    pub(crate) fn route_to_version(&mut self, version: String) {
+    fn route_to_version(&mut self, version: String) {
         self.issued += 1;
         self.versions.insert(version, self.issued);
     }
 
-    pub(crate) fn replay(&mut self, id: &str, now: Instant) -> Replay {
+    fn replay(&mut self, id: &str, now: Instant) -> Replay {
         self.delete_expired(now);
         match self.jobs.get_mut(id) {
             Some(StoredJob { issued, key, origin, attempt, state: JobState::Finished { at, status: JobStatus::Failed { .. } }, replayed, .. }) =>

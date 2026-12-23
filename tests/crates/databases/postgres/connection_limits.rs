@@ -24,6 +24,8 @@ const LIMITS: &str = "max_client_conn = 985\n\n[users]\n\
                       shop_db = pool_size=1 max_user_connections=1 max_user_client_connections=654\n\
                       shop_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n";
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn role_limits(changes: &[DatabaseChange]) -> BTreeMap<&str, i32> {
     changes
         .iter()
@@ -34,7 +36,9 @@ fn role_limits(changes: &[DatabaseChange]) -> BTreeMap<&str, i32> {
         .collect()
 }
 
-// --- [CAPACITY] ------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [CAPACITY]
 
 #[rstest]
 #[case::one_byte_above_half(&[1], 11, Some(FREE), None, &[(Some(3), Some(1_048_576))])]
@@ -149,7 +153,7 @@ fn a_database_takes_its_stated_reserve_and_share_of_the_disk() -> Result<(), Box
     Ok(())
 }
 
-// --- [PGBOUNCER] -----------------------------------------------------------------------
+// --- [PGBOUNCER]
 
 #[rstest]
 #[case::absent(None, true)]

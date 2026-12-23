@@ -3,11 +3,15 @@ use core::assert_matches;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::backup::VerifiedRestore;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
 const CURRENT: &[u8] = br#"{"large_objects":[7,11],"extensions":{"citext":"1.6","plpgsql":"1.0"},"database":{"collation":"en_US","collation_version":null}}
 ["audit","changes",41]
 ["audit","shadow",null]
 ["public","events",23]
 "#;
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 fn restore_counts_relations_without_treating_unpopulated_views_as_rows() {

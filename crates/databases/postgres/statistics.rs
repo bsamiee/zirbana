@@ -9,11 +9,6 @@ use sqlx::types::Json;
 
 use crate::tools::decode;
 
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "opentelemetry")]
-mod metrics;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

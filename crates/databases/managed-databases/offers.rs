@@ -2,6 +2,7 @@ use core::fmt;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_trait::async_trait;
 #[cfg(any(feature = "aws", feature = "azure"))]
 use futures::{Stream, TryStreamExt};
 use itertools::Itertools;
@@ -21,31 +22,12 @@ pub mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum Offers {
-    #[cfg(feature = "aws")]
-    Aws(Box<aws::Offers>),
-    #[cfg(feature = "azure")]
-    Azure(azure::Offers),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(digitalocean::Offers),
-    #[cfg(feature = "google")]
-    Google(google::Offers),
-}
+#[async_trait(?Send)]
+pub trait OfferProvider {
+    async fn list(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError>;
 
-impl Offers {
-    pub async fn read(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
-        let offer = match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(offers) => offers.read(size, major).await,
-            #[cfg(feature = "azure")]
-            Self::Azure(offers) => offers.read(size).await,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(offers) => offers.read(size).await,
-            #[cfg(feature = "google")]
-            Self::Google(offers) => offers.read(size, major).await,
-        }?;
+    async fn read(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
+        let offer = self.list(size, major).await?;
         let unlisted = match major {
             _ if offer.versions.is_empty() => Some("No available PostgreSQL versions confirmed".to_owned()),
             Some(version) if !offer.versions.iter().any(|listed| major_version(listed) == Some(version)) => Some(format!("PostgreSQL {version} is not listed for {size}")),

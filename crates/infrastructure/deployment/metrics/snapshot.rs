@@ -20,8 +20,7 @@ use zirbana_docker::statistics::{Observation, observe};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::Member;
 use zirbana_placement::catalog::postgres::{POOLER, POOLER_PORT};
-use zirbana_postgres::pgbouncer;
-use zirbana_postgres::pgbouncer::statistics::PoolerSample;
+use zirbana_postgres::pgbouncer::{self, PoolerSample};
 
 use super::{CollectionError, Sampling};
 use crate::DeploymentError;

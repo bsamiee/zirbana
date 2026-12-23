@@ -1,11 +1,12 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use bytesize::GIB;
 use serde::Deserialize;
 use zirbana_accounts::azure::{Client, Resource, identified_url};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Engine, Role, Server, mismatch, postgres_endpoint};
+use super::{Engine, Role, Server, ServerProvider, mismatch, postgres_endpoint};
 use crate::offers::azure::API_VERSION;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -17,8 +18,9 @@ pub struct Servers {
     pub region: String,
 }
 
-impl Servers {
-    pub async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
+#[async_trait(?Send)]
+impl ServerProvider for Servers {
+    async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
         let endpoint = identified_url(&self.subscription, id, "Microsoft.DBforPostgreSQL", "flexibleServers", API_VERSION)?;
         let Some(found) = self.client.find::<Resource<FlexibleServer>>(&endpoint).await? else { return Ok(None) };
         let provider = Provider::Azure;

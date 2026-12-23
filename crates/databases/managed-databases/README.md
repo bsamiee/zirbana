@@ -46,4 +46,4 @@ pub async fn orders(token: &str, request: Uuid) -> Result<Server, ProviderError>
 
 Store `request` before the call. It marks the server's owner, so repeating the call after a lost reply returns the same server, and `update`, `delete` and `connection` refuse a server another request created. Creation finishes when `Server::ready` is true.
 
-`servers::Servers` and `offers::Offers` hold any provider behind one type.
+Each provider implements `servers::ServerProvider` and `offers::OfferProvider`, so one call reads any of them.

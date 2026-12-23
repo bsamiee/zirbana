@@ -41,4 +41,4 @@ async fn declare_orders(password: &SecretString, logins: &BTreeMap<String, &Secr
 - `roles::privileges::SchemaGrant` grants, revokes and reads the privileges a role holds in one schema
 - `configuration` renders the server's file, names which changes need a reload, reconnect or restart, and confirms what PostgreSQL loaded
 - `backup` dumps at a snapshot held open, and restores with a comparison of every relation, extension and locale
-- `statistics` samples the server and `pgbouncer::statistics` its pools. The `opentelemetry` feature maps both to metrics
+- `statistics` samples the server and `pgbouncer::PoolerSample` its pools. The `opentelemetry` feature maps both to metrics
