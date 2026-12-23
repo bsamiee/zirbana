@@ -374,7 +374,7 @@ pub(crate) async fn reconcile(
         SharePlan::Buckets(buckets) => {
             let server = object_server(&input)?;
             let outcome = server.apply(buckets, |user| input.kept(user, Generated::AccessKeyId).ok().zip(input.kept(user, Generated::SecretAccessKey).ok()), bound).await;
-            let errors = outcome.into_values().filter_map(|outcome| outcome.failed).flat_map(|(_, errors)| errors);
+            let errors = outcome.into_values().filter_map(|outcome| outcome.failed).map(|(_, error)| error);
             Ok((BTreeSet::new(), errors.map(DriverError::from).collect()))
         }
         SharePlan::Routers(None) => Ok((BTreeSet::new(), Vec::new())),

@@ -1,12 +1,15 @@
 use core::cmp::Reverse;
 use core::marker::PhantomData;
+use core::num::NonZero;
 use std::fs::File;
 use std::path::Path;
 
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 use zirbana_object_storage::ObjectStorage;
+use zirbana_object_storage::objects::ObjectVersion;
 use zirbana_object_storage::transfers::Upload;
 
 use crate::archives::{Archive, ArchiveFormat, Subject};
@@ -16,10 +19,10 @@ use crate::errors::RepositoryError;
 
 #[derive(Debug, Clone)]
 pub struct Repository<M> {
-    pub(crate) storage: ObjectStorage,
-    pub(crate) bucket: String,
+    storage: ObjectStorage,
+    bucket: String,
     prefix: String,
-    pub(crate) format: ArchiveFormat,
+    format: ArchiveFormat,
     metadata: PhantomData<fn() -> M>,
 }
 
@@ -56,7 +59,7 @@ impl<M> Repository<M> {
 impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
     pub async fn find(&self, subject: &Subject, id: Uuid) -> Result<Option<Archive>, RepositoryError> {
         let found = self.read(subject, id).await?;
-        found.map(|(archive, metadata)| metadata.map(|_| archive).ok_or_else(|| missing(subject, id))).transpose()
+        found.map(|(archive, metadata, _)| metadata.map(|_| archive).ok_or_else(|| missing(subject, id))).transpose()
     }
 
     pub async fn save(&self, subject: &Subject, id: Uuid, metadata: &M, file: &Path, bytes: u64) -> Result<Archive, RepositoryError> {
@@ -64,7 +67,7 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         let upload = Upload { content_type: self.format.content_type, metadata: &fields, create_only: true };
         let written = self.storage.upload(&self.bucket, &self.key(subject, id), file, bytes, upload).await;
         let stored = self.read(subject, id).await.and_then(|found| {
-            let (archive, held) = found.ok_or_else(|| missing(subject, id))?;
+            let (archive, held, _) = found.ok_or_else(|| missing(subject, id))?;
             (archive.bytes == bytes && held.as_ref() == Some(metadata)).then_some(archive).ok_or_else(|| missing(subject, id))
         });
         stored.map_err(|source| written.err().map_or(source, RepositoryError::from))
@@ -76,11 +79,26 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         self.format.decode(&key, object.content_type.as_deref(), Some(&object.metadata))?.ok_or_else(|| missing(subject, id))
     }
 
-    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<(Archive, Option<M>)>, RepositoryError> {
+    pub async fn retain(&self, current: &Archive, keep: NonZero<usize>, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
+        let earlier = self.list(Some(&current.subject)).await?.into_iter().filter(|archive| archive.id != current.id);
+        let complete = stream::iter(earlier)
+            .map(async |Archive { subject, id, .. }| {
+                let found = self.read(&subject, id).await?;
+                Ok::<_, RepositoryError>(found.and_then(|(_, metadata, version)| metadata.map(|_| ObjectVersion { key: self.key(&subject, id), version })))
+            })
+            .buffered(concurrency.get())
+            .try_collect::<Vec<_>>()
+            .await?;
+        let expired = complete.into_iter().flatten().skip(keep.get() - 1).collect::<Vec<_>>();
+        let failures = self.storage.delete_objects(&self.bucket, &expired, concurrency).await;
+        if failures.is_empty() { Ok(()) } else { Err(RepositoryError::Retention(failures)) }
+    }
+
+    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<(Archive, Option<M>, Option<String>)>, RepositoryError> {
         let key = self.key(subject, id);
         let Some(object) = self.storage.head_object(&self.bucket, &key).await? else { return Ok(None) };
         let metadata = self.format.decode(&key, object.content_type(), object.metadata())?;
-        Ok(Some((Archive::new(subject, id, object.last_modified(), object.content_length())?, metadata)))
+        Ok(Some((Archive::new(subject, id, object.last_modified(), object.content_length())?, metadata, object.version_id)))
     }
 }
 

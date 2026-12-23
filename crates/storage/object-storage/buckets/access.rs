@@ -2,7 +2,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::client::ObjectStorage;
-use crate::errors::{Request, StorageError, has_code, read_error};
+use crate::errors::{Request, StorageError, has_code, read_error, write_error};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,6 +37,14 @@ impl ObjectStorage {
             }
             Err(error) if has_code(&error, "NoSuchBucketPolicy") => Ok(None),
             Err(error) => Err(read_error(OPERATION, bucket)(error)),
+        }
+    }
+
+    #[cfg(feature = "seaweedfs")]
+    pub(crate) async fn change_policy(&self, bucket: &str, change: &PolicyChange) -> Result<(), StorageError> {
+        match change {
+            PolicyChange::Put(document) => self.s3.put_bucket_policy().bucket(bucket).policy(document.to_string()).send().await.map(drop).map_err(write_error("PutBucketPolicy", bucket)),
+            PolicyChange::Delete => self.s3.delete_bucket_policy().bucket(bucket).send().await.map(drop).map_err(write_error("DeleteBucketPolicy", bucket)),
         }
     }
 }

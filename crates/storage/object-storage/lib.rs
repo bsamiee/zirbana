@@ -4,8 +4,6 @@ pub mod buckets;
 pub mod capabilities;
 pub mod client;
 pub mod errors;
-#[cfg(feature = "seaweedfs")]
-pub mod identities;
 pub mod objects;
 mod presigned_urls;
 #[cfg(feature = "seaweedfs")]

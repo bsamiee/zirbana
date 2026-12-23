@@ -117,7 +117,7 @@ impl ObjectStorage {
         OptionFuture::from(settings.versioning.map(|enabled| self.set_versioning(bucket, enabled))).await.transpose()?;
         let current = self.lifecycle(bucket).await?;
         let change = expiration_change(current.as_ref(), bucket, &format!("expiration-{}", receipt.attempt), settings.expiration_days, false)?;
-        OptionFuture::from(change.map(|change| self.change_lifecycle(bucket, change))).await.transpose().map(drop)
+        OptionFuture::from(change.as_ref().map(|change| self.change_lifecycle(bucket, change))).await.transpose().map(drop)
     }
 
     pub async fn delete_bucket(&self, receipt: &BucketReceipt) -> Result<(), StorageError> {

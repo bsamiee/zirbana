@@ -1,5 +1,4 @@
 use std::error::Report;
-use std::io;
 
 use itertools::Itertools;
 use uuid::Uuid;
@@ -21,6 +20,4 @@ pub enum RepositoryError {
     Retention(Vec<StorageError>),
     #[error(transparent)]
     Storage(#[from] StorageError),
-    #[error(transparent)]
-    File(#[from] io::Error),
 }

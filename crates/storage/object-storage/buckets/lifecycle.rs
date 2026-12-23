@@ -73,15 +73,15 @@ impl ObjectStorage {
         }
     }
 
-    pub(crate) async fn change_lifecycle(&self, bucket: &str, change: RuleChange) -> Result<(), StorageError> {
+    pub(crate) async fn change_lifecycle(&self, bucket: &str, change: &RuleChange) -> Result<(), StorageError> {
         match change {
             RuleChange::Delete => self.s3.delete_bucket_lifecycle().bucket(bucket).send().await.map(drop).map_err(write_error("DeleteBucketLifecycle", bucket)),
             RuleChange::Put { rules, minimum } => self
                 .s3
                 .put_bucket_lifecycle_configuration()
                 .bucket(bucket)
-                .lifecycle_configuration(rules)
-                .set_transition_default_minimum_object_size(minimum)
+                .lifecycle_configuration(rules.clone())
+                .set_transition_default_minimum_object_size(minimum.clone())
                 .send()
                 .await
                 .map(drop)

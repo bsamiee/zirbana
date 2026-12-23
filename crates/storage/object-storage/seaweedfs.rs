@@ -8,13 +8,12 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule, TransitionDefaultMinimumObjectSize};
+use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule};
 use aws_types::SdkConfig;
-use aws_types::request_id::RequestId;
 use futures::{StreamExt, future, stream};
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::form_urlencoded;
 use validated::Validated;
 
@@ -24,7 +23,6 @@ use crate::buckets::lifecycle::{RuleChange, expiration_change};
 use crate::capabilities::Capabilities;
 use crate::client::{AccessKey, ObjectStorage, http_client};
 use crate::errors::{Request, StorageError, has_code, read_error, write_error};
-use crate::identities::{Identity, bucket_policy};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,6 +55,12 @@ pub struct BucketConfiguration {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct Identity {
+    pub keys: BTreeMap<String, StatusType>,
+    pub policy: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Tenant {
     pub bucket: Option<BucketConfiguration>,
     pub user: Option<Identity>,
@@ -64,15 +68,13 @@ pub struct Tenant {
 
 // --- [CHANGES]
 
-#[derive(Debug, Clone, PartialEq, strum::IntoStaticStr)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TenantChange {
     CreateBucket { bucket: String },
     PutBucketVersioning { bucket: String },
     PutObjectLockConfiguration { bucket: String, retention_days: Option<u32> },
-    PutBucketPolicy { bucket: String, policy: Value },
-    DeleteBucketPolicy { bucket: String },
-    PutBucketLifecycleConfiguration { bucket: String, lifecycle: BucketLifecycleConfiguration, minimum: Option<TransitionDefaultMinimumObjectSize> },
-    DeleteBucketLifecycle { bucket: String },
+    ChangeBucketPolicy { bucket: String, change: PolicyChange },
+    ChangeBucketLifecycle { bucket: String, change: RuleChange },
     CreateUser { user: String },
     CreateAccessKey { user: String },
     UpdateAccessKey { user: String, key: String, status: StatusType },
@@ -86,10 +88,8 @@ impl TenantChange {
             Self::CreateBucket { bucket }
             | Self::PutBucketVersioning { bucket }
             | Self::PutObjectLockConfiguration { bucket, .. }
-            | Self::PutBucketPolicy { bucket, .. }
-            | Self::DeleteBucketPolicy { bucket }
-            | Self::PutBucketLifecycleConfiguration { bucket, .. }
-            | Self::DeleteBucketLifecycle { bucket } => bucket,
+            | Self::ChangeBucketPolicy { bucket, .. }
+            | Self::ChangeBucketLifecycle { bucket, .. } => bucket,
             Self::CreateUser { user } | Self::CreateAccessKey { user } | Self::UpdateAccessKey { user, .. } | Self::PutUserPolicy { user, .. } | Self::ConfirmAccess { user } => user,
         }
     }
@@ -97,8 +97,8 @@ impl TenantChange {
 
 #[derive(Debug)]
 pub struct TenantOutcome<'change> {
-    pub completed: Vec<(&'change TenantChange, Option<String>)>,
-    pub failed: Option<(&'change TenantChange, NEVec<StorageError>)>,
+    pub completed: Vec<&'change TenantChange>,
+    pub failed: Option<(&'change TenantChange, StorageError)>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,14 +173,8 @@ impl BucketConfiguration {
         let lifecycle = expiration_change(self.lifecycle.as_ref(), bucket, names.expiration_rule, expiration_days, deletes_replaced);
         let bucket = bucket.to_owned();
         Validated::from(policy).map2(Validated::from(lifecycle), |policy, lifecycle| {
-            let policy = policy.map(|change| match change {
-                PolicyChange::Put(document) => TenantChange::PutBucketPolicy { bucket: bucket.clone(), policy: document },
-                PolicyChange::Delete => TenantChange::DeleteBucketPolicy { bucket: bucket.clone() },
-            });
-            let lifecycle = lifecycle.map(|change| match change {
-                RuleChange::Put { rules, minimum } => TenantChange::PutBucketLifecycleConfiguration { bucket: bucket.clone(), lifecycle: rules, minimum },
-                RuleChange::Delete => TenantChange::DeleteBucketLifecycle { bucket: bucket.clone() },
-            });
+            let policy = policy.map(|change| TenantChange::ChangeBucketPolicy { bucket: bucket.clone(), change });
+            let lifecycle = lifecycle.map(|change| TenantChange::ChangeBucketLifecycle { bucket: bucket.clone(), change });
             iter::chain(policy, versioned).chain(retained).chain(lifecycle).collect()
         })
     }
@@ -259,8 +253,8 @@ impl Server {
                 let mut completed = Vec::with_capacity(group.len());
                 for change in group {
                     match self.apply_change(change, &credential).await {
-                        Ok(id) => completed.push((change, id)),
-                        Err(error) => return (subject, TenantOutcome { completed, failed: Some((change, NEVec::new(error))) }),
+                        Ok(()) => completed.push(change),
+                        Err(error) => return (subject, TenantOutcome { completed, failed: Some((change, error)) }),
                     }
                 }
                 (subject, TenantOutcome { completed, failed: None })
@@ -270,59 +264,49 @@ impl Server {
             .await
     }
 
-    async fn apply_change<'credentials>(
-        &self,
-        change: &TenantChange,
-        credential: &impl Fn(&str) -> Option<(&'credentials SecretString, &'credentials SecretString)>,
-    ) -> Result<Option<String>, StorageError> {
-        let (s3, iam, operation) = (&self.storage.s3, &self.iam, <&'static str>::from(change));
+    async fn apply_change<'credentials>(&self, change: &TenantChange, credential: &impl Fn(&str) -> Option<(&'credentials SecretString, &'credentials SecretString)>) -> Result<(), StorageError> {
+        let (s3, iam) = (&self.storage.s3, &self.iam);
         let key = |user: &str| credential(user).ok_or_else(|| StorageError::Configuration { subject: user.to_owned(), reason: "no access key is recorded" });
         match change {
             TenantChange::CreateBucket { bucket } => {
                 let request = s3.create_bucket().bucket(bucket).customize().config_override(aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()));
-                request.send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket))
+                request.send().await.map(drop).map_err(write_error("CreateBucket", bucket))
             }
-            TenantChange::PutBucketVersioning { bucket } => self.storage.set_versioning(bucket, true).await.map(|()| None),
+            TenantChange::PutBucketVersioning { bucket } => self.storage.set_versioning(bucket, true).await,
             TenantChange::PutObjectLockConfiguration { bucket, retention_days } => {
                 let retention = |days: u32| DefaultRetention::builder().mode(ObjectLockRetentionMode::Governance).days(days.cast_signed()).build();
                 let rule = retention_days.map(|days| ObjectLockRule::builder().default_retention(retention(days)).build());
                 let configuration = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build();
                 let request = s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(configuration);
-                request.send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket))
+                request.send().await.map(drop).map_err(write_error("PutObjectLockConfiguration", bucket))
             }
-            TenantChange::PutBucketPolicy { bucket, policy } =>
-                s3.put_bucket_policy().bucket(bucket).policy(policy.to_string()).send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket)),
-            TenantChange::DeleteBucketPolicy { bucket } => s3.delete_bucket_policy().bucket(bucket).send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket)),
-            TenantChange::PutBucketLifecycleConfiguration { bucket, lifecycle, minimum } => {
-                let request = s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(lifecycle.clone());
-                request.set_transition_default_minimum_object_size(minimum.clone()).send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket))
-            }
-            TenantChange::DeleteBucketLifecycle { bucket } => s3.delete_bucket_lifecycle().bucket(bucket).send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket)),
+            TenantChange::ChangeBucketPolicy { bucket, change } => self.storage.change_policy(bucket, change).await,
+            TenantChange::ChangeBucketLifecycle { bucket, change } => self.storage.change_lifecycle(bucket, change).await,
             TenantChange::CreateUser { user } => {
                 let request = iam.create_user().user_name(user).customize().config_override(aws_sdk_iam::config::Builder::new().retry_config(RetryConfig::disabled()));
-                request.send().await.map(|output| request_id(&output)).map_err(write_error(operation, user))
+                request.send().await.map(drop).map_err(write_error("CreateUser", user))
             }
             TenantChange::CreateAccessKey { user } => {
                 let (id, secret) = key(user)?;
                 self.create_access_key(user, id, secret).await
             }
             TenantChange::UpdateAccessKey { user, key: held, status } =>
-                iam.update_access_key().user_name(user).access_key_id(held).status(status.clone()).send().await.map(|output| request_id(&output)).map_err(write_error(operation, user)),
+                iam.update_access_key().user_name(user).access_key_id(held).status(status.clone()).send().await.map(drop).map_err(write_error("UpdateAccessKey", user)),
             TenantChange::PutUserPolicy { user, policy } => {
                 let request = iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string());
-                request.send().await.map(|output| request_id(&output)).map_err(write_error(operation, user))
+                request.send().await.map(drop).map_err(write_error("PutUserPolicy", user))
             }
             TenantChange::ConfirmAccess { user } => {
                 let (id, secret) = key(user)?;
                 let access = AccessKey { id: id.expose_secret(), secret: secret.expose_secret(), session_token: None };
                 let config = s3.config().to_builder().credentials_provider(access.credentials()).identity_cache(IdentityCache::no_cache()).build();
                 let confirmed = aws_sdk_s3::Client::from_conf(config).list_objects_v2().bucket(user).max_keys(1).send().await;
-                confirmed.map(|output| request_id(&output)).map_err(read_error(operation, user))
+                confirmed.map(drop).map_err(read_error("ListObjectsV2 with the new access key", user))
             }
         }
     }
 
-    async fn create_access_key(&self, user: &str, id: &SecretString, secret: &SecretString) -> Result<Option<String>, StorageError> {
+    async fn create_access_key(&self, user: &str, id: &SecretString, secret: &SecretString) -> Result<(), StorageError> {
         const OPERATION: &str = "CreateAccessKey";
         let suffix = form_urlencoded::Serializer::new(String::new()).append_pair("AccessKeyId", id.expose_secret()).append_pair("SecretAccessKey", secret.expose_secret()).finish();
         let answer = self
@@ -346,9 +330,16 @@ impl Server {
             .filter(|issued| {
                 issued.user_name() == user && issued.access_key_id() == id.expose_secret() && issued.secret_access_key() == secret.expose_secret() && issued.status() == &StatusType::Active
             })
-            .map(|_| request_id(&answer))
+            .map(drop)
             .ok_or_else(|| StorageError::Incomplete { request: Request::new(OPERATION, user), field: "caller-specified active access key" })
     }
 }
 
-fn request_id(output: &impl RequestId) -> Option<String> { output.request_id().map(str::to_owned) }
+fn bucket_policy(bucket: &str, append_only: bool) -> Value {
+    let actions: &[&str] = if append_only {
+        &["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
+    } else {
+        &["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"]
+    };
+    json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": [format!("arn:aws:s3:::{bucket}"), format!("arn:aws:s3:::{bucket}/*")] }] })
+}

@@ -313,7 +313,6 @@ fn repository(error: &RepositoryError) -> ExitCode {
         RepositoryError::Encode(_) => ExitCode::Software,
         RepositoryError::Retention(errors) => errors.first().map_or(ExitCode::Unavailable, object_storage),
         RepositoryError::Storage(source) => object_storage(source),
-        RepositoryError::File(source) => source.kind().into(),
     }
 }
 

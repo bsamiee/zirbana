@@ -12,10 +12,11 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use tiny_http::{Header, Method, Response};
+use tiny_http::{Method, Response};
 use zirbana_object_storage::buckets::ObjectLock;
-use zirbana_object_storage::identities::Identity;
-use zirbana_object_storage::seaweedfs::{BucketConfiguration, BucketSpec, RuleNames, Server, Tenant, TenantChange};
+use zirbana_object_storage::buckets::access::PolicyChange;
+use zirbana_object_storage::buckets::lifecycle::RuleChange;
+use zirbana_object_storage::seaweedfs::{BucketConfiguration, BucketSpec, Identity, RuleNames, Server, Tenant, TenantChange};
 use zirbana_object_storage::{AccessKey, StorageError};
 
 const BUCKET: &str = "portfolio-files";
@@ -132,9 +133,9 @@ fn locked_buckets_keep_every_version_while_their_objects_live(
         .into_iter()
         .chain(retained.then_some(TenantChange::PutObjectLockConfiguration { bucket: other, retention_days }))
         .collect::<Vec<_>>();
-    let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|change| matches!(change, TenantChange::PutBucketLifecycleConfiguration { .. }));
+    let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|change| matches!(change, TenantChange::ChangeBucketLifecycle { .. }));
     assert_eq!(lock, expected);
-    assert_matches!(&*lifecycle, [TenantChange::PutBucketLifecycleConfiguration { lifecycle, .. }] if lifecycle.rules().iter().all(|rule| {
+    assert_matches!(&*lifecycle, [TenantChange::ChangeBucketLifecycle { change: RuleChange::Put { rules, .. }, .. }] if rules.rules().iter().all(|rule| {
         rule.noncurrent_version_expiration().is_some() && rule.expiration().and_then(LifecycleExpiration::days) == days.map(u32::cast_signed)
     }));
     Ok(())
@@ -151,7 +152,6 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
             let auth = format!("AWS4-HMAC-SHA256 Credential={id}/");
             assert!(request.headers().iter().any(|field| field.field.equiv("Authorization") && field.value.as_str().starts_with(&auth)));
         };
-        let request_id = |value: &str| Header::from_bytes(b"x-amz-request-id", value.as_bytes()).map_err(|()| io::Error::other("invalid fixture request ID"));
         let mut issue = receive("IAM key creation never reached the peer")?;
         signed_by(&issue, "administration-id");
         assert_eq!((issue.method(), issue.url()), (&Method::Post, "/"));
@@ -159,15 +159,12 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
         issue.as_reader().read_to_string(&mut form)?;
         let fields = form.split('&').collect::<BTreeSet<_>>();
         assert_eq!(fields, ["Action=CreateAccessKey", "Version=2010-05-08", "UserName=portfolio-files", "AccessKeyId=AKIACURRENTEXAMPLE1", "SecretAccessKey=sample%2B%2F%3D%26"].into());
-        issue.respond(
-            Response::from_string(concat!(
-                "<CreateAccessKeyResponse><CreateAccessKeyResult><AccessKey><UserName>portfolio-files</UserName>",
-                "<AccessKeyId>AKIACURRENTEXAMPLE1</AccessKeyId><Status>Active</Status><SecretAccessKey>sample+/=&amp;</SecretAccessKey>",
-                "<CreateDate>2026-12-19T22:45:00Z</CreateDate></AccessKey></CreateAccessKeyResult>",
-                "<ResponseMetadata><RequestId>created-key</RequestId></ResponseMetadata></CreateAccessKeyResponse>"
-            ))
-            .with_header(request_id("created-key")?),
-        )?;
+        issue.respond(Response::from_string(concat!(
+            "<CreateAccessKeyResponse><CreateAccessKeyResult><AccessKey><UserName>portfolio-files</UserName>",
+            "<AccessKeyId>AKIACURRENTEXAMPLE1</AccessKeyId><Status>Active</Status><SecretAccessKey>sample+/=&amp;</SecretAccessKey>",
+            "<CreateDate>2026-12-19T22:45:00Z</CreateDate></AccessKey></CreateAccessKeyResult>",
+            "<ResponseMetadata><RequestId>created-key</RequestId></ResponseMetadata></CreateAccessKeyResponse>"
+        )))?;
 
         let confirm = receive("the SDK never attempted to use the replacement key")?;
         signed_by(&confirm, CURRENT);
@@ -179,7 +176,7 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
         let sibling = receive("the independent bucket creation never reached the peer")?;
         signed_by(&sibling, "administration-id");
         assert_eq!((sibling.method(), sibling.url()), (&Method::Put, "/shop-files/"));
-        sibling.respond(Response::empty(200).with_header(request_id("created-shop")?))
+        sibling.respond(Response::empty(200))
     });
     let id = SecretString::from(CURRENT);
     let secret = SecretString::from("sample+/=&");
@@ -194,15 +191,13 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
     responses??;
     let portfolio = outcome.get(BUCKET).ok_or("portfolio outcome missing")?;
     let shop = outcome.get("shop-files").ok_or("shop outcome missing")?;
-    assert_eq!(portfolio.completed, [(&steps[0], Some("created-key".to_owned()))]);
+    assert_eq!(portfolio.completed, [&steps[0]]);
     assert_matches!(
         &portfolio.failed,
-        Some((step, errors)) if *step == &steps[1] && matches!(errors.split_first(),
-            (StorageError::Rejected { request, code: Some(code), source, .. }, [])
-                if (request.operation, request.subject.as_str(), code.as_str()) == ("ConfirmAccess", BUCKET, "AccessDenied")
-                    && format!("{source:?}").contains("replacement ACL has not loaded"))
+        Some((step, StorageError::Rejected { request, code: Some(code), source, .. }))
+            if *step == &steps[1] && (request.subject.as_str(), code.as_str()) == (BUCKET, "AccessDenied") && format!("{source:?}").contains("replacement ACL has not loaded")
     );
-    assert_eq!(shop.completed, [(&steps[3], Some("created-shop".to_owned()))]);
+    assert_eq!(shop.completed, [&steps[3]]);
     assert!(shop.failed.is_none());
     Ok(())
 }
@@ -239,11 +234,10 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
     let expected = [
         key_status(CURRENT, StatusType::Inactive),
         key_status(OLD, StatusType::Inactive),
-        TenantChange::PutBucketPolicy { bucket: BUCKET.to_owned(), policy: json!({ "Version": "2012-10-17", "Statement": [private] }) },
-        TenantChange::PutBucketLifecycleConfiguration {
+        TenantChange::ChangeBucketPolicy { bucket: BUCKET.to_owned(), change: PolicyChange::Put(json!({ "Version": "2012-10-17", "Statement": [private] })) },
+        TenantChange::ChangeBucketLifecycle {
             bucket: BUCKET.to_owned(),
-            lifecycle: BucketLifecycleConfiguration::builder().rules(native_rule.clone()).build()?,
-            minimum: Some(minimum.clone()),
+            change: RuleChange::Put { rules: BucketLifecycleConfiguration::builder().rules(native_rule.clone()).build()?, minimum: Some(minimum.clone()) },
         },
     ];
     let observed = Tenant { bucket: Some(bucket), user: Some(user) };

@@ -122,11 +122,7 @@ impl ServerSample {
             max_memory: read(&fields, "maxmemory"),
             last_save: read(&fields, "rdb_last_save_time").and_then(|time| Timestamp::from_second(time).ok()),
             rdb_save_ok: status("rdb_last_bgsave_status", "ok", "err"),
-            aof_enabled: get("aof_enabled").and_then(|value| match value {
-                "0" => Some(false),
-                "1" => Some(true),
-                _ => None,
-            }),
+            aof_enabled: status("aof_enabled", "1", "0"),
             aof_write_ok: status("aof_last_write_status", "ok", "err"),
             primary_link_up: status("master_link_status", "up", "down"),
             databases,
