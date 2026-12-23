@@ -53,6 +53,7 @@ environment('production', {
 - ACME suppliers are `letsEncrypt`, `googleTrust`, `zeroSsl` and `acme({ directory })` for step-ca or OpenBao
 - Certificates managed by AWS, Google Cloud, Azure or Cloudflare serve that provider's load balancer or CDN alone
 - Zones without an API delegate `_acme-challenge` by CNAME to one with an API, or use HTTP-01
+- HTTP-01 orders follow address records confirmed at every authoritative server, as their challenge arrives through them
 - Controllers renew inside the window of ACME Renewal Information (RFC 9773), exempt from Let's Encrypt's rate limits
 - Let's Encrypt issues 50 certificates per registered domain and 5 per identical name set in 7 days. Previews share one wildcard
 

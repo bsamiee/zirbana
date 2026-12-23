@@ -23,7 +23,7 @@ use zirbana_state::unit::Revision;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 
-// --- [EVIDENCE] -------------------------------------------------------------------------
+// --- [EVIDENCE] ------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
@@ -48,7 +48,7 @@ pub struct DnsRetirement {
     pub records: Vec<RecordSet>,
 }
 
-// --- [PUBLICATION] ----------------------------------------------------------------------
+// --- [PUBLICATION] ---------------------------------------------------------------------
 
 pub(super) enum Destination<'addresses> {
     Direct { origins: &'addresses [IpAddr], ttl: Option<NonZero<u32>> },
@@ -126,7 +126,7 @@ pub(super) async fn published(
     Ok(())
 }
 
-// --- [RETIREMENT] -----------------------------------------------------------------------
+// --- [RETIREMENT] ----------------------------------------------------------------------
 
 pub(crate) fn obsolete<'state>(
     state: &'state Snapshot,
@@ -255,11 +255,14 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
     let zone = authority_zone(named, &authority)?;
     let bound = accounts.zone_client(zone).await?;
     let current = bound.zone();
-    if !matches!(authority.identity, ZoneIdentity::External) && !bound.plan(&project.to_string(), &previous, &desired, true).await?.changes().is_empty() {
-        return Ok(false);
-    }
     if !current.is_same(&authority) {
         return Ok(false);
+    }
+    let external = matches!(authority.identity, ZoneIdentity::External);
+    let owner = project.to_string();
+    if !external && !bound.plan(&owner, &previous, &desired, true).await?.changes().is_empty() {
+        let untouched = operation.action == OperationAction::Publish && bound.plan(&owner, &previous, &previous, true).await?.changes().is_empty();
+        return if untouched { rejected(claim, operation).await } else { Ok(false) };
     }
     let deadline = super::observation_deadline(within)?;
     match operation.action {
@@ -267,7 +270,7 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
             for record in &desired {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() || !propagation(current, record, remaining).await?.is_published() {
-                    return Ok(false);
+                    return if external { rejected(claim, operation).await } else { Ok(false) };
                 }
             }
             if !already_observed {
@@ -282,11 +285,17 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
                     return Ok(false);
                 }
             }
-            retire_cache(zone, current, host, &project.to_string(), &previous, accounts).await?;
+            retire_cache(zone, current, host, &owner, &previous, accounts).await?;
             claim.complete(operation, NativeReceipt::Removed, Timestamp::now()).await.map(|()| true).map_err(DeploymentError::from)
         }
         _ => Ok(false),
     }
+}
+
+async fn rejected(claim: &mut Claim<'_>, operation: &OperationId) -> Result<bool, DeploymentError> {
+    let reason = "the zone serves the records from before this release".to_owned();
+    claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
+    Ok(true)
 }
 
 async fn retire_cache(zone: &DnsZone, authority: &Zone, host: &Domain, owner: &str, records: &[RecordSet], accounts: &Accounts) -> Result<(), DeploymentError> {

@@ -3,11 +3,11 @@ use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 
-use super::{Gateway, finish, observed, publication};
+use super::gateway::{Gateway, observed, retained_proxy};
+use super::publication::{Publication, finish};
 use crate::DeploymentError;
-use crate::containers::read_file;
 
-// --- [RECOVERY] -------------------------------------------------------------------------
+// --- [RECOVERY] ------------------------------------------------------------------------
 
 pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim<'_>, operation: &OperationId) -> Result<bool, DeploymentError> {
     let OperationTarget::Ingress(owner) = &operation.target else { return Ok(false) };
@@ -17,7 +17,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
     let publish = OperationId { action: OperationAction::Publish, ..operation.clone() };
     let Some(stored) = claim.state().journal().get(&publish) else { return Ok(false) };
     let gateway = Gateway::new(docker, project, owner);
-    let Some(held) = publication(stored)? else {
+    let Some(held) = Publication::recorded(stored)? else {
         if operation != &publish {
             return Ok(false);
         }
@@ -39,12 +39,21 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
         (OperationTarget::Tunnel { name, .. }, OperationAction::Create) if name == &project_name => entry.outcome().is_none(),
         _ => false,
     });
-    if incomplete || gateway.identity().await?.as_deref() != Some(&held.proxy) || read_file(docker, &held.proxy, &gateway.file).await?.as_deref() != Some(&held.release.configuration) {
+    if retained_proxy(docker, project).await?.as_deref() != Some(&held.proxy) {
         return Ok(false);
     }
-    let routes = held.release.configuration()?;
+    let installed = gateway.installed(&held.proxy).await?;
+    if installed != held.release.configuration && installed == held.previous && !draining {
+        let reason = "the proxy serves the routes from before this release".to_owned();
+        claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
+        return Ok(true);
+    }
+    if incomplete || installed != held.release.configuration {
+        return Ok(false);
+    }
+    let routes = held.release.routes()?;
     let evidence = match operation.action {
-        OperationAction::Publish => held.active(docker, &routes).await?.map(serde_json::to_value).transpose()?,
+        OperationAction::Publish => held.active(&gateway, &routes).await?.map(serde_json::to_value).transpose()?,
         OperationAction::Drain if routes.are_loaded(&observed(docker, &held.proxy).await?) => Some(serde_json::to_value(held.connected(docker).await?)?),
         _ => None,
     };

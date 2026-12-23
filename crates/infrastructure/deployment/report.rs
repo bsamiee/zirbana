@@ -14,7 +14,7 @@ use zirbana::provider::ExistingBucket;
 use zirbana::quantities::{Days, Duration};
 use zirbana::reference::{Id, Kind, Owner, ProcessReference};
 use zirbana::resource::postgres::{Extension, Setting, Structure};
-use zirbana::route::{Target, Visibility};
+use zirbana::route::{Edge, Target, Visibility};
 use zirbana::service::{Form, Move, ServiceKind};
 use zirbana_docker::projects::Observation;
 use zirbana_lima::Change;
@@ -239,7 +239,7 @@ pub struct Route {
     pub to: String,
     pub visibility: Visibility,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub edge: Option<zirbana::provider::cloudflare::Edge>,
+    pub edge: Option<Edge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
 }

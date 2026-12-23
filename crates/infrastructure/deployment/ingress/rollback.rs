@@ -10,7 +10,9 @@ use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
 
-use super::{Gateway, Publication, Release, backend_locations, publication, refused};
+use super::gateway::{Gateway, retained_proxy};
+use super::publication::{Publication, Release, backend_locations};
+use super::refused;
 use crate::DeploymentError;
 
 // --- [HISTORY] -------------------------------------------------------------------------
@@ -21,7 +23,7 @@ fn release(state: &Snapshot, revision: Revision) -> Result<Option<(&Id<{ Kind::M
         .for_revision(revision)
         .find_map(|(id, operation)| match &id.target {
             OperationTarget::Ingress(owner) if id.action == OperationAction::Publish && operation.outcome() == Some(&OperationOutcome::Applied) =>
-                Some(publication(operation).and_then(|receipt| receipt.map(|held| (owner, held)).ok_or_else(|| refused(owner.name(), "the release has no native ingress receipt")))),
+                Some(Publication::recorded(operation).and_then(|receipt| receipt.map(|held| (owner, held)).ok_or_else(|| refused(owner.name(), "the release has no native ingress receipt")))),
             _ => None,
         })
         .transpose()
@@ -60,7 +62,7 @@ pub(crate) fn rollback_source(environment: &Name, state: &Snapshot, stable: Revi
     if active == stable || release(state, active)?.is_some() { Ok(active) } else { pending(stable).map(|()| stable) }
 }
 
-// --- [RESTORE] --------------------------------------------------------------------------
+// --- [RESTORE] -------------------------------------------------------------------------
 
 pub(crate) async fn rollback(
     project: &Project,
@@ -73,7 +75,7 @@ pub(crate) async fn rollback(
     let owner = owner.clone();
     let docker = |name: &Name| engines.get(name).ok_or_else(|| refused(name, "the retained release's ingress engine is unreachable"));
     let gateway = Gateway::new(docker(owner.name())?, project, &owner);
-    let proxy = gateway.identity().await?.filter(|id| *id == current.proxy).ok_or_else(|| refused(owner.name(), "the native ingress proxy differs from the release receipt"))?;
+    let proxy = retained_proxy(gateway.docker, project).await?.filter(|id| *id == current.proxy).ok_or_else(|| refused(owner.name(), "the native ingress proxy differs from the release receipt"))?;
     let bound = crate::host::processors()?;
     let resolved = stream::iter(&prior.release.backends)
         .map(async |(archived, held)| {
@@ -89,8 +91,8 @@ pub(crate) async fn rollback(
         .map_err(DeploymentError::observations)?;
     let backends = backend_locations(owner.name(), resolved.iter().map(|(_, live)| live))?;
     let addresses = resolved.into_iter().map(|(archived, (live, _))| (archived, live)).collect();
-    let routes = prior.release.configuration()?.with_upstreams(&addresses)?;
+    let routes = prior.release.routes()?.with_upstreams(&addresses)?;
     let release = Release { configuration: routes.render()?, backends, names: prior.release.names };
     let id = OperationId { revision: transition, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    gateway.switch(proxy, release, Some(&current.release.configuration()?), (claim, id), (within, bound), async |_, _| Ok(())).await
+    gateway.switch(proxy, release, Some(&current.release.routes()?), (claim, id), (within, bound), async |_, _, _| Ok(())).await
 }

@@ -1,37 +1,39 @@
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
 
+use bollard::models::ContainerCreateBody;
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use reqwest::Url;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Domain;
 use zirbana::provider::{DnsZone, cloudflare};
-use zirbana::reference::{Id, Kind};
+use zirbana::route::Edge;
 use zirbana_dns::{Name, RecordSet, Ttl, ZoneIdentity};
-use zirbana_docker::Project;
+use zirbana_docker::Daemon;
 use zirbana_edge::cache_rules::cloudflare::CacheRules;
 use zirbana_edge::tunnels::cloudflare::Tunnels;
 use zirbana_edge::tunnels::{Status, Tunnel};
+use zirbana_placement::catalog::Member;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
 
-use super::{await_observation, dns};
+use super::gateway::{Entry, Gateway};
+use super::{dns, observe_until};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 
-// --- [CONNECTORS] ---------------------------------------------------------------------
+// --- [CONNECTORS] ----------------------------------------------------------------------
 
 #[derive(Debug)]
-pub(super) struct Connector {
-    pub token: SecretString,
-    pub tunnel: Tunnel,
+struct Connector {
+    token: SecretString,
+    tunnel: Tunnel,
     routes: Vec<Route>,
 }
 
@@ -44,17 +46,31 @@ struct Route {
     caches: bool,
 }
 
-pub(super) async fn prepare<'route>(
-    (project, machine): (&Project, &Id<{ Kind::Machine }>),
-    declarations: impl IntoIterator<Item = (&'route Domain, &'route DnsZone, &'route cloudflare::Tunnel)>,
-    origin: (&str, u16),
-    claim: &mut Claim<'_>,
-    revision: Revision,
+pub(super) async fn published(
+    gateway: &Gateway<'_>,
+    daemon: &Daemon,
+    routes: &[(&Domain, &DnsZone, &Edge)],
+    (claim, revision): (&mut Claim<'_>, Revision),
     accounts: &Accounts,
-) -> Result<Vec<Connector>, DeploymentError> {
-    let origin = Url::parse(&format!("http://{}:{}", origin.0, origin.1)).map_err(io::Error::other)?;
-    let prepared = stream::iter(declarations)
-        .then(async |(domain, zone, tunnel)| {
+    deadline: Instant,
+) -> Result<(), DeploymentError> {
+    for connector in prepared(gateway, routes, claim, revision, accounts).await? {
+        let body = ContainerCreateBody {
+            cmd: Some(["tunnel", "--no-autoupdate", "run"].map(str::to_owned).into()),
+            env: Some(vec![format!("TUNNEL_TOKEN={}", connector.token.expose_secret())]),
+            ..ContainerCreateBody::default()
+        };
+        gateway.converge(daemon, &format!("{}-{}", gateway.name, connector.tunnel.id), Member::Cloudflared, body).await?;
+        serve(gateway, &connector, claim, revision, accounts, deadline).await?;
+    }
+    Ok(())
+}
+
+async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)], claim: &mut Claim<'_>, revision: Revision, accounts: &Accounts) -> Result<Vec<Connector>, DeploymentError> {
+    let project = gateway.project;
+    let origin = Url::parse(&format!("http://{}:{}", gateway.name, Entry::Edge.port())).map_err(io::Error::other)?;
+    let prepared = stream::iter(declared)
+        .then(async |&(domain, zone, Edge::Tunnel(tunnel))| {
             let (tunnels, cache_rules) = route_clients(zone, tunnel, accounts).await?;
             Ok::<_, DeploymentError>(Route { host: domain.clone(), zone: zone.clone(), tunnels, cache_rules, caches: tunnel.cache })
         })
@@ -71,7 +87,7 @@ pub(super) async fn prepare<'route>(
         let id = previous.map_or(OperationId { revision, target, action: OperationAction::Create }, |(id, _)| id.clone());
         let held = match previous.and_then(|(_, operation)| operation.receipts().last()) {
             Some(NativeReceipt::ProviderAllocation { identity, .. }) => Some(identity.parse::<Uuid>().map_err(io::Error::other)?),
-            Some(_) => return Err(super::refused(machine.name(), "the recorded allocation belongs to a different resource")),
+            Some(_) => return Err(super::refused(gateway.owner.name(), "the recorded allocation belongs to a different resource")),
             None => None,
         };
         let resumed = previous.is_some();
@@ -95,18 +111,10 @@ pub(super) async fn prepare<'route>(
     Ok(connectors)
 }
 
-pub(super) async fn published(
-    connector: &Connector,
-    (project, machine): (&Project, &Id<{ Kind::Machine }>),
-    claim: &mut Claim<'_>,
-    revision: Revision,
-    accounts: &Accounts,
-    within: Duration,
-) -> Result<(), DeploymentError> {
+async fn serve(gateway: &Gateway<'_>, connector: &Connector, claim: &mut Claim<'_>, revision: Revision, accounts: &Accounts, deadline: Instant) -> Result<(), DeploymentError> {
     let Some(Route { tunnels, .. }) = connector.routes.first() else { return Ok(()) };
-    let start = Instant::now();
-    await_observation(within, async || Ok(tunnels.read(connector.tunnel.id).await?.is_some_and(|tunnel| tunnel.status == Status::Healthy).then_some(()))).await?;
-    let owner = project.to_string();
+    observe_until(deadline, async || Ok(tunnels.read(connector.tunnel.id).await?.is_some_and(|tunnel| tunnel.status == Status::Healthy).then_some(()))).await?;
+    let owner = gateway.project.to_string();
     let target = Name::from_ascii(&connector.tunnel.hostname).map_err(io::Error::other)?;
     for Route { host, zone, cache_rules, caches, .. } in &connector.routes {
         let name = Name::from_ascii(host.as_ref()).map_err(io::Error::other)?;
@@ -116,8 +124,8 @@ pub(super) async fn published(
         } else {
             cache_rules.delete(host.as_ref(), &owner).await?;
         }
-        let remaining = within.saturating_sub(start.elapsed());
-        dns::published((project, machine), (host, zone), dns::Destination::Records(vec![record]), claim, revision, accounts, remaining).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        dns::published((gateway.project, gateway.owner), (host, zone), dns::Destination::Records(vec![record]), claim, revision, accounts, remaining).await?;
     }
     Ok(())
 }
@@ -126,7 +134,7 @@ pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut
     let (OperationAction::Create, OperationTarget::Tunnel { account, .. }, Some(record)) = (operation.action, &operation.target, claim.state().journal().get(operation)) else { return Ok(false) };
     let native = record.request().to_string();
     let routes = named.routes.iter().filter_map(|route| match (&route.edge, route.zone.as_ref().or(named.zone.as_ref())) {
-        (Some(cloudflare::Edge::Tunnel(tunnel)), Some(zone)) => Some((zone, tunnel)),
+        (Some(Edge::Tunnel(tunnel)), Some(zone)) => Some((zone, tunnel)),
         _ => None,
     });
     let mut client = None;

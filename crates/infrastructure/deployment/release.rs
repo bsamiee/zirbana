@@ -21,7 +21,7 @@ use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_placement::resources::Run;
 use zirbana_registry::PinnedImage;
 use zirbana_state::environment::{Claim, DeploymentIdentity, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
 
 use crate::accounts::credentials::app_variable;
@@ -63,7 +63,9 @@ impl<'definition> Release<'definition> {
             })
             .collect::<BTreeMap<_, _>>();
         let fingerprint = state.release_fingerprint(&(declared, input.as_ref().map(BuildInput::identity)), &secrets)?;
-        let revision = state.releases().find(|previous| previous.fingerprint == fingerprint).map_or_else(|| Revision::new(host.started), |previous| previous.revision);
+        let abandoned = state.pending().filter(|pending| state.journal().for_revision(pending.revision).any(|(_, held)| matches!(held.outcome(), Some(OperationOutcome::Rejected { .. }))));
+        let held = state.releases().find(|previous| previous.fingerprint == fingerprint && Some(*previous) != abandoned);
+        let revision = held.map_or_else(|| Revision::new(host.started), |previous| previous.revision);
         let resumed = state.pending().or_else(|| state.applied()).is_some_and(|current| current.revision == revision);
         let ambiguous = state.journal().unsettled().filter(|(id, _)| id.revision != revision).find(|(id, entry)| match (&id.target, id.action, entry.receipts().first()) {
             (OperationTarget::Seed { app, process, .. }, OperationAction::Run, Some(NativeReceipt::Task { .. })) => !reusable_seed(state, runs, resumed, (id, entry), (app, process)),

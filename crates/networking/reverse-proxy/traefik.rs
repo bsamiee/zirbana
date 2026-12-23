@@ -1,5 +1,6 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::configuration::{Http, LoadBalancer, Router, Server, Service, Timeouts, Tls, Transport, literal, segment_rule};
@@ -11,6 +12,7 @@ use crate::routes::{Listener, Route, RouteError};
 pub mod certificates;
 pub mod configuration;
 pub mod runtime;
+pub mod startup;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -87,6 +89,12 @@ impl Routes {
 
     #[must_use]
     pub fn are_loaded(&self, loaded: &LoadedConfiguration) -> bool { loaded.has(&self.0) }
+
+    #[must_use]
+    pub fn response_timeout(&self) -> Option<Duration> {
+        let timeouts = self.0.transports.values().filter_map(|transport| transport.forwarding_timeouts.as_ref());
+        timeouts.filter_map(|timeouts| timeouts.response_header_timeout.strip_suffix("ns")?.parse().ok()).map(Duration::from_nanos).max()
+    }
 
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.0.services.values().flat_map(|service| service.load_balancer.upstreams()) }
 }

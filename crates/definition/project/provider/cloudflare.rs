@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
 use crate::reference::ZoneId;
-use crate::schema::{Annotation, builder};
+use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -15,14 +15,6 @@ pub struct R2 {
     pub bucket: String,
     #[schemars(description = "Prefix of the R2 endpoint and credential variables for this account.")]
     pub credential: Option<VariableName>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub enum Edge {
-    #[serde(rename = "cloudflare.tunnel")]
-    #[schemars(transform = builder(&[]))]
-    Tunnel(Tunnel),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

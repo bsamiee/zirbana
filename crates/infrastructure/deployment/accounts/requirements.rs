@@ -9,9 +9,9 @@ use zirbana::errors::{Refusal, Subject};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::provider::{DnsZone, cloudflare};
+use zirbana::provider::DnsZone;
 use zirbana::reference::{Kind, Owner};
-use zirbana::route::Visibility;
+use zirbana::route::{Edge, Visibility};
 use zirbana::service::{Form, On, Served, ServiceKind};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, form};
@@ -68,7 +68,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
     let zones = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
     let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
     let edges = environment.routes.iter().filter_map(|route| match (route.visibility, route.edge.as_ref(), route.zone.as_ref().or(environment.zone.as_ref())) {
-        (Visibility::Public, Some(cloudflare::Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(&zone.id))),
+        (Visibility::Public, Some(Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(&zone.id))),
         _ => None,
     });
     let backup = matches!(scope, Scope::Backup | Scope::Deploy(_));

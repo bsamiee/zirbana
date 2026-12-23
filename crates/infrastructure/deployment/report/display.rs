@@ -87,7 +87,7 @@ impl fmt::Display for Plan {
             }
             for Route { name, to, visibility, timeout, edge } in routes {
                 write!(f, "{visibility} route {name} to {to}")?;
-                if let Some(zirbana::provider::cloudflare::Edge::Tunnel(tunnel)) = edge {
+                if let Some(zirbana::route::Edge::Tunnel(tunnel)) = edge {
                     f.write_str(" via Cloudflare Tunnel")?;
                     if tunnel.cache {
                         f.write_str(" with caching")?;

@@ -22,11 +22,11 @@ use crate::errors::{By, Field, Refusal, Row, Subject, grouped, repeated};
 use crate::names::Domain;
 use crate::network::Endpoint;
 use crate::project::{Index, Lookup, duplicates};
-use crate::provider::DnsZone;
+use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind, ProcessReference, ZoneId};
 use crate::resource::Request;
-use crate::schema::Annotation;
+use crate::schema::{Annotation, builder};
 use crate::service::Part;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -53,7 +53,7 @@ pub struct Route {
     pub zone: Option<DnsZone> = None,
     #[serde(default)]
     pub visibility: Visibility = Visibility::Public,
-    pub edge: Option<crate::provider::cloudflare::Edge> = None,
+    pub edge: Option<Edge> = None,
 }
 
 impl Route {
@@ -117,6 +117,16 @@ impl<'de> Tagged<'de> for Target {
     where A: MapAccess<'de> {
         ProcessReference::deserialize(MapAccessDeserializer::new(map)).map(Self::Process)
     }
+}
+
+// --- [EDGE]
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub enum Edge {
+    #[serde(rename = "cloudflare.tunnel")]
+    #[schemars(transform = builder(&[]))]
+    Tunnel(cloudflare::Tunnel),
 }
 
 // --- [INGRESS]
