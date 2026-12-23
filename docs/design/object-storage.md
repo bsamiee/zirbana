@@ -53,7 +53,8 @@ Apps read `UPLOADS_ENDPOINT`, `UPLOADS_BUCKET`, `UPLOADS_REGION`, `UPLOADS_ACCES
 |  [10]   | `s3Compatible()`         | Stated      | Tested by the first apply        | Stated                                    |
 
 - Object Lock retains every version and accepts a new one above it. S3 adds a policy denying deletes and any write without `If-None-Match`
-- Default retention is `GOVERNANCE` for as long as an object lives, 36,500 days for `lock: true`, the longest period S3 takes. The administrator key alone bypasses it
+- Default retention is `GOVERNANCE` for as long as an object lives, 36,500 days for `lock: true`, the longest period S3 takes
+- Administrator keys alone bypass it
 - Versions left behind by an expired object, or by a removed `lock`, are deleted a day after their retention ends
 - Self-hosted stores refuse replacements at their proxy, which adds `If-None-Match: *`. SigV4 checks listed headers alone, and signatures stay valid
 - `expires` shorter than `lock` is refused

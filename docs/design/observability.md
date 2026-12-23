@@ -35,7 +35,8 @@ Machine agents configure one OpenTelemetry Collector on each machine, or a Daemo
 - Files are read, not Docker's log API, which loses and repeats lines across a restart
 - Refused or dropped records are a metric with an alert
 - `request` and `response` of a `telemetry()` value limit the engine's exports, 64 MiB and 4 MiB unless stated
-- Database metrics take the names, units and attributes of the Collector's `postgresql` and `redis` receivers, and PgBouncer's pools those of `db.client.connection.*`
+- Database metrics take the names, units and attributes of the Collector's `postgresql` and `redis` receivers
+- PgBouncer's pools take those of `db.client.connection.*`
 - Values no published metric holds follow the semantic conventions: seconds and bytes, and a count per state in one metric
 
 Processes receive OpenTelemetry's own variables, and values stated in `env` replace them:

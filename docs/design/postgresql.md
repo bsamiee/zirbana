@@ -34,7 +34,8 @@ Apps read `DB_URL` for sessions, `DB_POOL_URL` for transactions and `DB_READ_URL
 
 - PgBouncer for RDS and Cloud SQL runs on each machine. Environments without machines use RDS Proxy, or Cloud SQL's own pooling on Enterprise Plus
 - New databases take the newest major the supplier's API lists for production. `major` states another, and an unserved one is refused
-- Hosted servers take the plan self-hosted ones take. Roles and the supplier's pools divide the connections the server leaves, and a removed database keeps its data while its logins and pool end
+- Hosted servers take the plan self-hosted ones take. Roles and the supplier's pools divide the connections the server leaves
+- Removed databases keep their data while their logins and pool end
 - Roles, grants, extensions and schema are SQL on every supplier. Server settings are `ALTER SYSTEM`, a parameter group, flags or server parameters
 
 ## [03]-[SERVER]
