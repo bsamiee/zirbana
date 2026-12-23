@@ -105,7 +105,7 @@ Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`
 |  [33]   | `hosts`          | `leases`            | Resources held by connections or for a time, cleaned after the last holder   |
 |  [34]   | `hosts`          | `lima`              | Linux virtual machine on a Mac                                               |
 |  [35]   | `infrastructure` | `code-hosts`        | Commits, change requests, status and pipelines of code hosts                 |
-|  [36]   | `observability`  | `monitoring`        | Probes, objectives, alerts, incidents and status pages                       |
+|  [36]   | `observability`  | `monitoring`        | Probes, objectives, alerts, dashboards and status pages                       |
 
 Packages arriving with roadmap work, created with their first working operation:
 
