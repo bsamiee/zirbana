@@ -1205,6 +1205,8 @@ export type Stream = {
     readonly from?: string | {
         readonly postgres: Postgres;
     };
+    /** Entries of one partition, which retention drops whole: 200,000 unless stated. */
+    readonly partition?: number;
     /** How long an entry no group read is kept: 7 days unless stated. */
     readonly retention?: Duration;
 };

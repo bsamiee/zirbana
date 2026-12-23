@@ -120,7 +120,7 @@ create table jobs.stream (
     name            text primary key,
     number          int generated always as identity unique,
     next_position   bigint not null default 0,
-    partition_size  bigint not null default 200000,
+    partition_size  bigint not null check (partition_size > 0),
     max_bytes       bigint,
     dropped_records bigint not null default 0
 );

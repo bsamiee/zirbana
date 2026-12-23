@@ -1,8 +1,10 @@
-create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null) returns void language sql as $$
+create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null, partition_size bigint default 200000, max_bytes bigint default null) returns void language sql as $$
     insert into jobs.queue (name, stream, retention, senders, remote_app)
         values (define_queue.name, define_queue.stream, coalesce(define_queue.retention, '7 days'), define_queue.senders, define_queue.remote_app)
         on conflict (name) do update set stream = excluded.stream, retention = coalesce(define_queue.retention, queue.retention), senders = excluded.senders, remote_app = excluded.remote_app;
-    insert into jobs.stream (name) select define_queue.name where define_queue.stream and define_queue.remote_app is null on conflict do nothing;
+    insert into jobs.stream (name, partition_size, max_bytes)
+        select define_queue.name, define_queue.partition_size, define_queue.max_bytes where define_queue.stream and define_queue.remote_app is null
+        on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
 $$;
 
 create or replace function jobs.find_queue(name text) returns jobs.queue language plpgsql stable as $$

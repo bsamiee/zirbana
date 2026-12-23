@@ -1,11 +1,11 @@
 use core::fmt;
+use core::num::NonZero;
 use std::sync::Arc;
 
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
-use crate::queue::QueueKind;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,8 +57,18 @@ pub enum Routines {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueDefinition {
     pub name: String,
-    pub kind: QueueKind,
+    pub stream: Option<StreamStorage>,
     pub location: QueueLocation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStorage {
+    pub partition_size: NonZero<u32>,
+    pub max_bytes: Option<NonZero<u64>>,
+}
+
+impl Default for StreamStorage {
+    fn default() -> Self { Self { partition_size: const { NonZero::new(200_000).unwrap() }, max_bytes: None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,12 +136,22 @@ impl Schema {
             remote_app: Option<String>,
             retention: i64,
             senders: Vec<String>,
+            partition_size: Option<i64>,
+            max_bytes: Option<i64>,
         }
-        let rows = sqlx::query_as::<_, Row>(self.sql("SELECT name, stream, remote_app, (extract(epoch FROM retention) * 1000000)::bigint AS retention, senders FROM jobs.queue ORDER BY name"));
+        let rows = sqlx::query_as::<_, Row>(self.sql(
+            "SELECT q.name, q.stream, q.remote_app, (extract(epoch FROM q.retention) * 1000000)::bigint AS retention, q.senders, s.partition_size, s.max_bytes
+             FROM jobs.queue q LEFT JOIN jobs.stream s ON s.name = q.name AND q.stream AND q.remote_app IS NULL ORDER BY q.name",
+        ));
         rows.fetch_all(executor)
             .await?
             .into_iter()
-            .map(|Row { name, stream, remote_app, retention, senders }| {
+            .map(|Row { name, stream, remote_app, retention, senders, partition_size, max_bytes }| {
+                let default = StreamStorage::default();
+                let storage = StreamStorage {
+                    partition_size: partition_size.and_then(|size| NonZero::new(u32::try_from(size).ok()?)).unwrap_or(default.partition_size),
+                    max_bytes: max_bytes.and_then(|bytes| NonZero::new(u64::try_from(bytes).ok()?)),
+                };
                 let location = match remote_app {
                     Some(app) => QueueLocation::Remote { app },
                     None => QueueLocation::Local {
@@ -142,19 +162,21 @@ impl Schema {
                         senders,
                     },
                 };
-                Ok(QueueDefinition { name, kind: if stream { QueueKind::Stream } else { QueueKind::Queue }, location })
+                Ok(QueueDefinition { name, stream: stream.then_some(storage), location })
             })
             .collect()
     }
 
     pub async fn define<'executor>(&self, executor: impl PgExecutor<'executor>, queue: &QueueDefinition) -> Result<(), JobsError> {
-        let QueueDefinition { name, kind, location } = queue;
+        let QueueDefinition { name, stream, location } = queue;
         let (retention, senders, app) = match location {
             QueueLocation::Local { retention, senders } => (Some(retention.get()), senders.as_slice(), None),
             QueueLocation::Remote { app } => (None, [].as_slice(), Some(app)),
         };
-        let define = sqlx::query(self.sql("SELECT jobs.define_queue($1, $2, $3, $4, $5)")).bind(name).bind(*kind == QueueKind::Stream).bind(retention).bind(senders).bind(app);
-        define.execute(executor).await?;
+        let storage = stream.unwrap_or_default();
+        let define = sqlx::query(self.sql("SELECT jobs.define_queue($1, $2, $3, $4, $5, $6, $7)")).bind(name).bind(stream.is_some()).bind(retention).bind(senders).bind(app);
+        let max_bytes = storage.max_bytes.map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX));
+        define.bind(NonZero::<i64>::from(storage.partition_size)).bind(max_bytes).execute(executor).await?;
         Ok(())
     }
 

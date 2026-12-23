@@ -1307,7 +1307,7 @@ type StorageDisposition = Literal["retain", "delete"]
 
 type _StreamFrom = str | RequestPostgres
 type _StreamRetention = Duration
-Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "retention": NotRequired[_StreamRetention]})
+Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": NotRequired[int], "retention": NotRequired[_StreamRetention]})
 """A stream with separate retained history and an optional transactional publishing database."""
 
 class Structure(TypedDict):
@@ -1712,14 +1712,15 @@ def kv() -> Literal["kv"]:
     """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
     return zirbana.values.written("kv")
 
-def stream(*, from_: RequestPostgres | None = None, retention: Duration | None = None) -> RequestStream:
+def stream(*, from_: RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None) -> RequestStream:
     """A stream, with how long it keeps an entry no group read.
 
     Args:
         from_: The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.
+        partition: Entries of one partition, which retention drops whole: 200,000 unless stated.
         retention: How long an entry no group read is kept: 7 days unless stated.
     """
-    return zirbana.values.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
+    return zirbana.values.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"partition": partition} if not (partition is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
 
 class RequestQueueName(RequestQueue):
     queue: ReadOnly[QueueName]

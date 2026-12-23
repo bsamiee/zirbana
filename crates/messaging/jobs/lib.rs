@@ -25,7 +25,7 @@ pub use memory::MemoryQueue;
 pub use memory::stream::MemoryStream;
 #[cfg(feature = "postgres")]
 pub use postgres::Postgres;
-pub use queue::{NewJob, QueueKind};
+pub use queue::NewJob;
 pub use retry::{Attempts, RetryPolicy};
 pub use schedule::{Cron, DstRule, MissedTimes, ScheduleError};
 pub use stream::{CommitPolicy, InitialPosition, StreamOrigin, StreamRecord};

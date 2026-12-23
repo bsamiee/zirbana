@@ -57,13 +57,13 @@ Enable `postgres`, for PostgreSQL 19.
 ```rust
 use sqlx::PgPool;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
-use zirbana_jobs::{JobsError, NewJob, PositiveDuration, QueueKind};
+use zirbana_jobs::{JobsError, NewJob, PositiveDuration};
 
 async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
     let schema = Schema::default();
     schema.install(&mut *pool.acquire().await?).await?;
     let location = QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() };
-    schema.define(pool, &QueueDefinition { name: "receipts".to_owned(), kind: QueueKind::Queue, location }).await?;
+    schema.define(pool, &QueueDefinition { name: "receipts".to_owned(), stream: None, location }).await?;
 
     let mut transaction = pool.begin().await?;
     let id = schema.send(&mut *transaction, "receipts", &NewJob::new(&42_u32)?).await?;
@@ -73,6 +73,7 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 ```
 
 - `Schema` names the database schema, `jobs` unless `Schema::new` says otherwise. `install` creates it in a database without one
+- `StreamStorage` sets entries per partition, 200,000 unless stated, and the bytes a stream keeps. Retention drops whole partitions
 - `definition` and `Role::privileges` give the same objects and grants as data for a tool that compares and applies schemas
 - `Postgres::send` groups independent sends into one transaction, and `Schema::send` writes inside a transaction of yours
 - `with_notifications` listens on a direct connection, and each send wakes the workers of its queue. Transaction pooling uses polling

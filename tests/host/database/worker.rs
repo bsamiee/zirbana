@@ -24,11 +24,11 @@ use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::dead_letters::{DeadLetterCause, Replay};
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema, StreamStorage};
 use zirbana_jobs::postgres::{Expired, OutboxRelay, RelayOutcome};
 use zirbana_jobs::{
-    CancellationReason, CommitPolicy, DeadLetter, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, QueueKind, ScheduleError, Shutdown,
-    Worker, WorkerConfig, WorkerEvent,
+    CancellationReason, CommitPolicy, DeadLetter, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, ScheduleError, Shutdown, Worker,
+    WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
 use zirbana_placement::catalog::postgres::PORT;
@@ -82,7 +82,7 @@ struct Numbered {
 #[derive(Clone, Copy)]
 pub(super) struct Local<'name> {
     name: &'name str,
-    kind: QueueKind,
+    stream: Option<StreamStorage>,
     retention: PositiveDuration,
     senders: &'name [&'name str],
 }
@@ -97,18 +97,18 @@ impl Served {
         PgPoolOptions::new().max_connections(4).connect_with(options).await
     }
 
-    async fn database(&self, database: &str, queues: &[Local<'_>], remote: &[(&str, &str, QueueKind)]) -> Result<PgPool, JobsError> {
+    async fn database(&self, database: &str, queues: &[Local<'_>], remote: &[(&str, &str, Option<StreamStorage>)]) -> Result<PgPool, JobsError> {
         let admin = self.pool("postgres", "postgres").await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}"))).execute(&admin).await?;
         admin.close().await;
         let pool = self.pool("postgres", database).await?;
         let schema = Schema::default();
         schema.install(&mut *pool.acquire().await?).await?;
-        let local = queues.iter().map(|&Local { name, kind, retention, senders }| {
+        let local = queues.iter().map(|&Local { name, stream, retention, senders }| {
             let location = QueueLocation::Local { retention, senders: senders.iter().map(|&sender| sender.to_owned()).collect() };
-            QueueDefinition { name: name.to_owned(), kind, location }
+            QueueDefinition { name: name.to_owned(), stream, location }
         });
-        let remote = remote.iter().map(|&(name, app, kind)| QueueDefinition { name: name.to_owned(), kind, location: QueueLocation::Remote { app: app.to_owned() } });
+        let remote = remote.iter().map(|&(name, app, stream)| QueueDefinition { name: name.to_owned(), stream, location: QueueLocation::Remote { app: app.to_owned() } });
         for queue in local.chain(remote) {
             schema.define(&pool, &queue).await?;
         }
@@ -210,20 +210,20 @@ async fn await_lock(pool: &PgPool, statement: &str, blocked: bool) -> Result<(),
 
 pub(super) const UPLOADS: Local<'static> = {
     const WEEK: PositiveDuration = PositiveDuration::new(Duration::from_hours(168)).unwrap();
-    Local { name: "uploads", kind: QueueKind::Queue, retention: WEEK, senders: &[] }
+    Local { name: "uploads", stream: None, retention: WEEK, senders: &[] }
 };
 const TRANSCODED: Local<'static> = Local { name: "transcoded", ..UPLOADS };
-const ACTIVITY: Local<'static> = Local { name: "activity", kind: QueueKind::Stream, ..UPLOADS };
+const ACTIVITY: Local<'static> = Local { name: "activity", stream: Some(StreamStorage { partition_size: NonZero::new(10).unwrap(), max_bytes: None }), ..UPLOADS };
 const NONE: Poll = Poll { slots: 0 };
 
 async fn pair(server: &Served, case: u8) -> Result<(PgPool, PgPool), JobsError> {
-    let api = server.database(&format!("api{case}"), &[TRANSCODED], &[(UPLOADS.name, "media", QueueKind::Queue)]).await?;
-    Ok((api, server.database(&format!("media{case}"), &[UPLOADS], &[(TRANSCODED.name, "api", QueueKind::Queue)]).await?))
+    let api = server.database(&format!("api{case}"), &[TRANSCODED], &[(UPLOADS.name, "media", None)]).await?;
+    Ok((api, server.database(&format!("media{case}"), &[UPLOADS], &[(TRANSCODED.name, "api", None)]).await?))
 }
 
 pub(super) async fn stored<T>(server: &Served, case: &str, run: impl AsyncFnOnce(&PgPool) -> Result<T, Failed>) -> Result<T, Failed> {
     let database = format!("case_{}", case.replace('-', "_"));
-    let pool = server.database(&database, &[UPLOADS], &[(TRANSCODED.name, "api", QueueKind::Queue)]).await?;
+    let pool = server.database(&database, &[UPLOADS], &[(TRANSCODED.name, "api", None)]).await?;
     let output = run(&pool).await;
     pool.close().await;
     output
@@ -538,9 +538,7 @@ async fn schedule_enqueues_an_occurrence_only_past_the_last_one_its_queue_enqueu
     let enqueued = stored(server, "fired", async |pool| {
         sqlx::query("SELECT jobs.define_queue('nightly', false, '7 days', '{}')").execute(pool).await?;
         let enqueued = stream::iter(OCCURRENCES)
-            .then(async |(queue, due)| {
-                sqlx::query_scalar::<_, bool>("SELECT jobs.enqueue_scheduled($1, $2::timestamptz, false) = $2::timestamptz").bind(queue).bind(due).fetch_one(pool).await
-            })
+            .then(async |(queue, due)| sqlx::query_scalar::<_, bool>("SELECT jobs.enqueue_scheduled($1, $2::timestamptz, false) = $2::timestamptz").bind(queue).bind(due).fetch_one(pool).await)
             .try_collect::<Vec<_>>()
             .await?;
         Ok((enqueued, count(pool, "SELECT count(*) FROM jobs.job").await?))
@@ -576,7 +574,7 @@ async fn a_resend_whose_record_differs_from_its_receipt_conflicts_unacknowledged
 async fn a_rerun_after_its_destination_is_restored_sends_the_ids_of_its_first_run() -> Result<(), Failed> {
     let (sent, resent, first, moved, jobs) = on("w6", async |server| {
         let api = server.database("api6", &[TRANSCODED], &[]).await?;
-        let source = server.database("media6", &[UPLOADS], &[(TRANSCODED.name, "api", QueueKind::Queue)]).await?;
+        let source = server.database("media6", &[UPLOADS], &[(TRANSCODED.name, "api", None)]).await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"u\":1}')").execute(&source).await?;
         let (id, delivery) = leased(&source, "uploads", "1 min").await?;
         let completed = async |pool: &PgPool, holder: &str| {
@@ -737,7 +735,7 @@ async fn sends_gathered_into_one_statement_fit_work_mem_by_their_encoded_bytes()
 async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other() -> Result<(), Failed> {
     let sent = on("sender", async |server| {
         let admitting = Local { senders: &["sender"], ..UPLOADS };
-        let owner = server.database("sending", &[admitting, Local { name: "private", ..TRANSCODED }], &[(TRANSCODED.name, "api", QueueKind::Queue)]).await?;
+        let owner = server.database("sending", &[admitting, Local { name: "private", ..TRANSCODED }], &[(TRANSCODED.name, "api", None)]).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE sender LOGIN PASSWORD '{PASSWORD}'; GRANT USAGE ON SCHEMA jobs TO sender; GRANT EXECUTE ON FUNCTION jobs.send, jobs.signal TO sender")))
             .execute(&owner)
             .await?;
@@ -832,8 +830,7 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_
 async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool, (Option<String>, usize, i32, i64)) -> Result<T, Failed>) -> Result<T, Failed> {
     on(case, async |server| {
         let events = server.database("events", &[ACTIVITY], &[]).await?;
-        let api = server.database("api", &[], &[(ACTIVITY.name, "events", QueueKind::Stream)]).await?;
-        sqlx::query("UPDATE jobs.stream SET partition_size = 10").execute(&events).await?;
+        let api = server.database("api", &[], &[(ACTIVITY.name, "events", ACTIVITY.stream)]).await?;
         sqlx::query("SELECT count(jobs.send('activity', json_build_object('n', g))) FROM generate_series(1, 15) g").execute(&api).await?;
         let keyed = sqlstate(sqlx::query("SELECT jobs.send('activity', '{}', 'k')").execute(&api).await)?;
         let admitted = relay(&api, &events).await?;
@@ -928,7 +925,10 @@ async fn stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_repor
     let trimmed = streamed("stream-trim", async |events, _| {
         let token = sqlx::query_scalar::<_, String>("SELECT jobs.acquire_group('activity', 'api/feed', true, '30 s')::text").fetch_one(events).await?;
         sqlx::query("UPDATE jobs.consumer_group SET position = 4").execute(events).await?;
-        sqlx::query("UPDATE jobs.stream SET max_bytes = 1").execute(events).await?;
+        let location = QueueLocation::Local { retention: ACTIVITY.retention, senders: Vec::new() };
+        let limited = QueueDefinition { name: ACTIVITY.name.to_owned(), stream: ACTIVITY.stream.map(|storage| StreamStorage { max_bytes: Some(NonZero::<u64>::MIN), ..storage }), location };
+        Schema::default().define(events, &limited).await?;
+        assert_eq!(Schema::default().queues(events).await?, [limited], "a changed limit is updated in place");
         let unread = store(events).drop_expired_partitions().await?;
         let kept = sqlx::query_scalar::<_, i64>("SELECT position FROM jobs.stream_record ORDER BY position").fetch_all(events).await?;
         let read = sqlx::query_scalar::<_, i64>("SELECT position FROM jobs.fetch_records('activity', 'api/feed', $1::uuid, NULL, NULL, '30 s', 1)").bind(&token).fetch_one(events).await?;

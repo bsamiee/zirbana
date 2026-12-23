@@ -45,7 +45,7 @@ impl NewJob {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QueueKind {
+pub(crate) enum QueueKind {
     Queue,
     Stream,
 }

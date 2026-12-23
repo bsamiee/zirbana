@@ -4,9 +4,9 @@ use std::sync::LazyLock;
 use itertools::Itertools;
 use secrecy::SecretString;
 use zirbana::service::ServiceKind;
+use zirbana_jobs::PositiveDuration;
 use zirbana_jobs::postgres::Postgres;
-use zirbana_jobs::postgres::schema::{Definition, QueueDefinition, QueueLocation, Role, Routines, Schema};
-use zirbana_jobs::{PositiveDuration, QueueKind};
+use zirbana_jobs::postgres::schema::{Definition, QueueDefinition, QueueLocation, Role, Routines, Schema, StreamStorage};
 use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Home, Work, spelled};
 use zirbana_postgres::Server;
@@ -79,20 +79,21 @@ impl QueueChange {
 
 #[must_use]
 pub fn queue_definitions(queues: &BTreeSet<Work>, streams: &BTreeSet<Work>) -> (Vec<QueueDefinition>, BTreeMap<String, usize>) {
-    let kinds = [(queues, ServiceKind::Queue, QueueKind::Queue), (streams, ServiceKind::Stream, QueueKind::Stream)];
-    let (queues, producers): (Vec<_>, Vec<_>) = kinds
+    let (queues, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
         .into_iter()
-        .flat_map(|(listed, category, kind)| listed.iter().map(move |work| (work, category, kind)))
-        .map(|(Work { name, home }, category, kind)| {
-            let (location, producers) = match home {
-                Home::Here { retention, senders } => {
+        .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
+        .map(|(Work { name, home }, category)| {
+            let stream = (category == ServiceKind::Stream).then(StreamStorage::default);
+            let (stream, location, producers) = match home {
+                Home::Here { retention, partition, senders } => {
+                    let stream = stream.map(|storage| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), ..storage });
                     let producers = senders.iter().map(|(owner, &replicas)| (spelled(owner, ServiceKind::RelationalDatabase), replicas)).collect::<Vec<_>>();
                     let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
-                    (QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
+                    (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
                 }
-                Home::There(app) => (QueueLocation::Remote { app: app.name().to_string() }, Vec::new()),
+                Home::There(app) => (stream, QueueLocation::Remote { app: app.name().to_string() }, Vec::new()),
             };
-            (QueueDefinition { name: spelled(name, category), kind, location }, producers)
+            (QueueDefinition { name: spelled(name, category), stream, location }, producers)
         })
         .unzip();
     (queues, producers.into_iter().flatten().collect())
