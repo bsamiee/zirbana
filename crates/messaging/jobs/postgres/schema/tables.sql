@@ -38,8 +38,10 @@ create table jobs.job (
     finished_at     timestamptz,
     dead_cause      jobs.dead_letter_cause,
     cancelled       boolean not null default false,
-    stream_group    text,
+    stream_group    text not null default '',
     stream_position bigint,
+    ordering_key    text,
+    check ((stream_group = '') = (stream_position is null)),
     check ((delivery is null) = (lease_until is null)),
     check (state = 'waiting' or delivery is null),
     check ((state = 'waiting') = (finished_at is null)),
@@ -128,6 +130,7 @@ create table jobs.stream (
 create table jobs.stream_buffer (
     id      uuid primary key,
     stream  text not null,
+    key     text,
     payload json not null,
     headers jobs.headers not null default '{}',
     sent_at timestamptz not null
@@ -137,6 +140,7 @@ create table jobs.stream_record (
     stream   text not null,
     position bigint not null,
     id       uuid not null,
+    key      text,
     sent_at  timestamptz not null,
     payload  json not null,
     headers  jobs.headers not null,
@@ -152,16 +156,9 @@ create table jobs.stream_partition (
 );
 
 create table jobs.consumer_group (
-    stream            text not null,
-    name              text not null,
-    position          bigint not null,
-    delivered_through bigint,
-    token             uuid,
-    leased_until      timestamptz,
-    attempt           int not null default 0 check (attempt >= 0),
-    retry_at          timestamptz,
-    retried_delivery  uuid,
-    dropped_records   bigint not null default 0,
-    primary key (stream, name),
-    check ((token is null) = (leased_until is null))
+    stream          text not null,
+    name            text not null,
+    position        bigint not null,
+    dropped_records bigint not null default 0,
+    primary key (stream, name)
 );

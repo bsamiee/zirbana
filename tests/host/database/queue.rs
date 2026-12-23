@@ -16,7 +16,7 @@ use zirbana_deployment::services::postgres::DatabaseRequest;
 use zirbana_deployment::services::queues::{QueueRequest, queue_definitions, roles};
 use zirbana_deployment::shares::{self, DatabasePlan, SharePlan, ShareRequests};
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::postgres::{OutboxRelay, RelayOutcome};
+use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::{InitialPosition, Outcome, Poll, Postgres, WorkerEvent};
 use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::connection::Bindings;
@@ -26,6 +26,7 @@ use zirbana_postgres::Endpoints;
 use zirbana_state::record::CredentialKind;
 
 use super::server::{begun, login, options, sqlstate};
+use super::worker::relay;
 
 #[tokio::test]
 async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_destination() -> Result<(), Box<dyn Error>> {
@@ -89,7 +90,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     let event = sqlx::query_scalar::<_, Uuid>("SELECT jobs.send('api_events', '{\"kind\":\"uploaded\",\"id\":17}'::json)").fetch_one(&mut *together).await?;
     let uploads = "SELECT id FROM upload ORDER BY id";
     assert!(sqlx::query_scalar::<_, i32>(uploads).fetch_all(&mut observer).await?.is_empty());
-    assert_eq!((source.relay_batch(&home).await?, source.relay_batch(&log).await?), (Vec::new(), Vec::new()));
+    assert_eq!((relay(source.pool(), home.pool()).await?, relay(source.pool(), log.pool()).await?), (Vec::new(), Vec::new()));
     together.commit().await?;
     let mut undone = api.begin().await?;
     sqlx::query("INSERT INTO upload VALUES (29)").execute(&mut *undone).await?;
@@ -142,7 +143,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     appended?;
     completion??;
     assert_eq!(sqlx::query("UPDATE jobs.outbox SET acknowledged_at = NULL, accepted_position = NULL WHERE id = $1").bind(committed).execute(source.pool()).await?.rows_affected(), 1);
-    assert_eq!(source.relay_batch(&home).await?, [RelayOutcome::Duplicate]);
+    assert_eq!(relay(source.pool(), home.pool()).await?, ["duplicate"]);
 
     let mut media = open("media_inbox", "media_inbox").await?;
     let messages = sqlx::query_as::<_, (Uuid, i32)>("SELECT id, (message->>'id')::int FROM jobs.lease('uploads', 5, 5, '30 seconds', NULL)").fetch_all(&mut media).await?;
@@ -158,8 +159,8 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     reader.complete(entry.lease.completion(Outcome::Completed)).await?;
     reader.shutdown(Default::default());
     assert!(matches!(timeout(Duration::from_secs(5), reader.poll(Poll { slots: 0 })).await??, WorkerEvent::Shutdown));
-    let cursor = sqlx::query_as::<_, (i64, bool)>("SELECT position, token IS NULL FROM jobs.consumer_group WHERE stream = 'api_events' AND name = 'api/notifications'").fetch_one(log.pool()).await?;
-    assert_eq!(cursor, (1, true));
+    let groups = Schema::default().statistics(log.pool()).await?.consumer_groups;
+    assert!(matches!(groups.as_slice(), [group] if group.name == "api/notifications" && (group.position, group.leased) == (1, 0)));
     let rows = sqlx::query_as::<_, (String, bool, Option<String>)>("SELECT name, stream, remote_app FROM jobs.queue ORDER BY name").fetch_all(&mut api).await?;
     assert_eq!(rows, [("api_events".to_owned(), true, Some("api".to_owned())), ("uploads".to_owned(), false, Some("media".to_owned()))]);
 

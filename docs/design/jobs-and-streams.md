@@ -76,7 +76,8 @@ Outbox relays carry sends between databases and to brokers:
 - Equal identities with different content are held back with an alert
 - Receipts last until the source reports them past its own recovery window
 - Relays run in the machine agent beside the source, or in the controller where every database is hosted
-- `LISTEN` on a direct connection wakes workers and relays. Pooled connections poll each second
+- `LISTEN` on a direct connection wakes workers and relays, and an idle worker sleeps until its next job is due. Pooled connections poll each second
+- Relays listen on their destinations too, and a queue defined after its messages receives them at once
 
 ## [03]-[SCHEDULES]
 
@@ -98,7 +99,8 @@ Expressions have five fields, in UTC unless `zone` names an IANA zone. `dst` is 
 |  [05]   | `azure.eventHubs()`                                    | Per partition key | 7 days, 90 on Premium  | 1 MB, 20 MB dedicated |
 
 - Sends use `jobs.append` in the app's transaction, and one writer assigns positions
-- Consumer groups are `<app>/<worker>`. Records with equal keys go to one replica in order, others spread over replicas
+- Consumer groups are `<app>/<worker>`, and each record a group takes is a leased job
+- Records with equal keys run one at a time in order, others spread over replicas
 - New groups start at the oldest record unless `from` is `'end'` or a position
 - Failing records hold their key back through `attempts`, then become dead letters, and the key continues
 - PostgreSQL keeps `partition` records in each range partition, 200,000 unless stated

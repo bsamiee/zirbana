@@ -5,8 +5,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
-use zirbana_jobs::dead_letters::Replay;
-use zirbana_jobs::{DeadLetter, Envelope, HandlerResponse, JobsError, MemoryQueue, Outcome, Poll, ScheduleError, Worker, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{DeadLetter, Envelope, HandlerResponse, JobsError, MemoryQueue, Outcome, Poll, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
 
 mod contract;
 

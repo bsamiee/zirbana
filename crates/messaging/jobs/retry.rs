@@ -8,13 +8,13 @@ use crate::duration::PositiveDuration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryPolicy {
-    pub attempts: Attempts,
-    pub cap: PositiveDuration,
-    pub initial: PositiveDuration,
+    pub attempts: Attempts = const { Attempts::new(5).unwrap() },
+    pub cap: PositiveDuration = const { PositiveDuration::new(Duration::from_mins(5)).unwrap() },
+    pub initial: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
     pub jitter: bool,
 }
 
@@ -32,17 +32,6 @@ impl RetryPolicy {
             ceiling
         };
         Duration::from_micros(u64::try_from(chosen).unwrap_or(u64::MAX))
-    }
-}
-
-impl Default for RetryPolicy {
-    fn default() -> Self {
-        Self {
-            attempts: const { Attempts::new(5).unwrap() },
-            cap: const { PositiveDuration::new(Duration::from_mins(5)).unwrap() },
-            initial: const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
-            jitter: false,
-        }
     }
 }
 

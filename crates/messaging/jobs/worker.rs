@@ -1,6 +1,7 @@
 pub(crate) mod driver;
 pub(crate) mod state_machine;
 
+use core::mem;
 use core::num::NonZero;
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -12,29 +13,27 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinError;
 use tokio::time;
 use tracing::Instrument;
 
-use self::driver::{PendingPoll, UndeliveredEvents, cancellation_reason};
 use self::state_machine::Input;
 use crate::duration::PositiveDuration;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
-use crate::propagation::continue_trace;
 use crate::retry::RetryPolicy;
 use crate::schedule::{Cron, MissedTimes};
-use crate::stream::CommitPolicy;
-use crate::workflow::{Delivery, HandlerRequest, HandlerResponse};
+use crate::workflow::{Delivery, HandlerRequest, HandlerResponse, cancellation_reason};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Worker {
     pub(crate) inputs: Sender<Input>,
-    pub(crate) undelivered: Arc<UndeliveredEvents>,
+    slots: watch::Sender<Option<u16>>,
+    events: Mutex<Receiver<Result<WorkerEvent, JobsError>>>,
     pub(crate) shutdown: watch::Sender<Option<Shutdown>>,
     stopped: Shared<BoxFuture<'static, Result<(), Arc<JoinError>>>>,
     #[cfg(feature = "postgres")]
@@ -49,9 +48,8 @@ pub struct WorkerConfig {
     pub version: Option<String>,
     pub schedule: Option<Cron>,
     pub missed: MissedTimes,
-    pub lease: Option<PositiveDuration>,
-    pub poll_interval: Option<PositiveDuration>,
-    pub stream_commit: CommitPolicy,
+    pub lease: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(30)).unwrap() },
+    pub poll_interval: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
 }
 
 #[derive(Debug, Serialize)]
@@ -70,15 +68,11 @@ pub struct Poll {
     pub slots: u16,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct Shutdown {
-    pub grace_period: PositiveDuration,
-}
-
-impl Default for Shutdown {
-    fn default() -> Self { Self { grace_period: const { PositiveDuration::new(Duration::from_secs(8)).unwrap() } } }
+    pub grace_period: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(8)).unwrap() },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -86,14 +80,16 @@ impl Default for Shutdown {
 impl Worker {
     async fn joined<T>(&self, result: Result<T, JobsError>) -> Result<T, JobsError> { self.stopped.clone().await.map_err(|source| JobsError::WorkerStopped { source: Some(source) }).and(result) }
 
-    pub async fn poll(&self, poll: Poll) -> Result<WorkerEvent, JobsError> {
-        let Poll { slots } = poll;
-        let (reply, answer) = oneshot::channel();
-        drop(self.inputs.send(Input::PollReceived { slots, reply }).await);
-        let mut answering = PendingPoll { worker: self, answer };
-        match (&mut answering.answer).await {
-            Ok(answered) => answered,
-            Err(_ended) => self.joined(Ok(WorkerEvent::Shutdown)).await,
+    pub async fn poll(&self, Poll { slots }: Poll) -> Result<WorkerEvent, JobsError> {
+        let mut events = self.events.lock().await;
+        let _asking = match events.try_recv() {
+            Ok(event) => return event,
+            Err(_) => mem::DropGuard::new(&self.slots, |asked| asked.send_modify(|demand| *demand = None)),
+        };
+        self.slots.send_replace(Some(slots));
+        match events.recv().await {
+            Some(event) => event,
+            None => self.joined(Ok(WorkerEvent::Shutdown)).await,
         }
     }
 
@@ -101,7 +97,7 @@ impl Worker {
 
     pub async fn handle(&self, request: HandlerRequest) -> Result<HandlerResponse, JobsError> { self.answered(|reply| Input::HandlerRequested { request, reply }).await }
 
-    async fn answered<T>(&self, input: impl FnOnce(oneshot::Sender<Result<T, JobsError>>) -> Input) -> Result<T, JobsError> {
+    pub(crate) async fn answered<T>(&self, input: impl FnOnce(oneshot::Sender<Result<T, JobsError>>) -> Input) -> Result<T, JobsError> {
         let (reply, answer) = oneshot::channel();
         drop(self.inputs.send(input(reply)).await);
         match answer.await {
@@ -115,18 +111,10 @@ impl Worker {
     pub async fn close(self, shutdown: Shutdown) -> Result<(), JobsError> {
         self.shutdown(shutdown);
         let mut failure = None;
-        loop {
-            match self.poll(Poll { slots: 0 }).await {
-                Ok(WorkerEvent::Shutdown) => return self.joined(failure.map_or(Ok(()), Err)).await,
-                Ok(WorkerEvent::Cancel(_) | WorkerEvent::Work(_)) => {}
-                Err(error) => {
-                    if self.inputs.is_closed() {
-                        return Err(failure.unwrap_or(error));
-                    }
-                    failure.get_or_insert(error);
-                }
-            }
+        while !self.inputs.is_closed() {
+            failure = failure.or(self.poll(Poll { slots: 0 }).await.err());
         }
+        self.joined(failure.map_or(Ok(()), Err)).await
     }
 
     pub async fn run<T: DeserializeOwned>(
@@ -160,7 +148,7 @@ impl Worker {
                     delivery = %lease.delivery,
                     position = delivery.envelope.position,
                 );
-                continue_trace(&span, &delivery.envelope.headers);
+                delivery.envelope.continue_trace(&span);
                 let handled = AssertUnwindSafe(async { process(&delivery).await }).catch_unwind().instrument(span);
                 let mut handled = core::pin::pin!(handled);
                 let completed = |result: Result<Outcome, Box<dyn core::any::Any + Send>>| {

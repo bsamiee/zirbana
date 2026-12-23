@@ -277,7 +277,7 @@ fn query(error: &sqlx::Error) -> ExitCode {
 const fn queues(error: &JobsError) -> ExitCode {
     match error {
         JobsError::UnexpectedReply => ExitCode::Protocol,
-        JobsError::CommitUnknown { .. } | JobsError::SendUnconfirmed { .. } | JobsError::WorkerStopped { .. } => ExitCode::Unavailable,
+        JobsError::CommitUnknown { .. } | JobsError::WorkerStopped { .. } => ExitCode::Unavailable,
         _ if error.is_transient() => ExitCode::Unavailable,
         _ => ExitCode::DataErr,
     }

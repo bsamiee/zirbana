@@ -73,8 +73,8 @@ begin
             perform jobs.deliver_signal(destination.name, entry->>'signal', (entry->'message')::jsonb);
             outcome := 'signal';
         elsif destination.stream then
-            insert into jobs.stream_buffer (id, stream, payload, headers, sent_at)
-                values ((entry->>'id')::uuid, destination.name, entry->'message', (entry->'headers')::jsonb, (entry->>'sent_at')::timestamptz);
+            insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at)
+                values ((entry->>'id')::uuid, destination.name, entry->>'key', entry->'message', (entry->'headers')::jsonb, (entry->>'sent_at')::timestamptz);
             perform jobs.notify_relay(null);
             outcome := 'job';
         else
@@ -90,14 +90,14 @@ begin
     return array_to_json(answered);
 end $$;
 
-create or replace function jobs.acknowledge(answers json) returns int language sql as $$
-    with acked as (update jobs.outbox o
-                   set acknowledged_at = case when a->>'outcome' = 'conflict' then null else clock_timestamp() end,
-                       conflicted_at = case when a->>'outcome' = 'conflict' then clock_timestamp() end,
-                       accepted_position = (a->>'position')::bigint
-                   from json_array_elements(acknowledge.answers) a
-                   where o.id = (a->>'id')::uuid and o.acknowledged_at is null and o.conflicted_at is null returning 1)
-    select count(*)::int from acked
+create or replace function jobs.acknowledge(answers json) returns table (delivered bigint, conflicts bigint) language sql as $$
+    with answered as (update jobs.outbox o
+                      set acknowledged_at = case when a->>'outcome' = 'conflict' then null else clock_timestamp() end,
+                          conflicted_at = case when a->>'outcome' = 'conflict' then clock_timestamp() end,
+                          accepted_position = (a->>'position')::bigint
+                      from json_array_elements(acknowledge.answers) a
+                      where o.id = (a->>'id')::uuid and o.acknowledged_at is null and o.conflicted_at is null returning o.conflicted_at)
+    select count(*) filter (where conflicted_at is null), count(conflicted_at) from answered
 $$;
 
 create or replace function jobs.relayed_positions() returns json language sql stable as $$

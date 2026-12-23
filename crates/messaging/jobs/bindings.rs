@@ -1,9 +1,9 @@
 use serde::Deserialize;
 
 use crate::duration::PositiveDuration;
+use crate::job::InitialPosition;
 use crate::retry::RetryPolicy;
 use crate::schedule::{Cron, MissedTimes};
-use crate::stream::InitialPosition;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

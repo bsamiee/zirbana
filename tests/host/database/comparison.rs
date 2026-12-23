@@ -18,7 +18,7 @@ async fn a_declared_schema_repairs_drift_without_reissuing_jobs_or_deliveries() 
             let origin = sqlx::query_scalar::<_, String>("SELECT origin::text FROM jobs.installation").fetch_one(pool).await?;
             sqlx::raw_sql(
                 "DROP INDEX jobs.job_ready; DROP TABLE jobs.attempt_result; \
-                 ALTER TABLE jobs.consumer_group DROP COLUMN retry_at, DROP COLUMN retried_delivery; ALTER TABLE jobs.job ALTER COLUMN attempt SET DEFAULT 9; \
+                 ALTER TABLE jobs.consumer_group DROP COLUMN dropped_records; ALTER TABLE jobs.job ALTER COLUMN attempt SET DEFAULT 9; \
                  ALTER FUNCTION jobs.send(text, json, text, interval, jsonb) IMMUTABLE",
             )
             .execute(&mut *connection)

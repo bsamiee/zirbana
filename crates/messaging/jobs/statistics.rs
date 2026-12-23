@@ -30,7 +30,7 @@ pub struct ConsumerGroup {
     pub position: i64,
     pub lag: u64,
     pub dropped: u64,
-    pub leased: bool,
+    pub leased: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

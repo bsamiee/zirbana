@@ -58,8 +58,8 @@ begin
     if send.delay < interval '0' then
         raise exception 'queue % takes no negative delay', send.name using errcode = 'JB003';
     end if;
-    if named.stream and (send.key is not null or send.delay is not null) then
-        raise exception 'stream % takes no key and no delay', send.name using errcode = 'JB003';
+    if named.stream and send.delay is not null then
+        raise exception 'stream % takes no delay', send.name using errcode = 'JB003';
     end if;
     if named.remote_app is not null then
         insert into jobs.outbox (id, queue, message, headers, key, delay, digest)
@@ -69,7 +69,7 @@ begin
         return made;
     end if;
     if named.stream then
-        insert into jobs.stream_buffer (id, stream, payload, headers, sent_at) values (made, send.name, send.message, send.headers, clock_timestamp()) on conflict do nothing;
+        insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at) values (made, send.name, send.key, send.message, send.headers, clock_timestamp()) on conflict do nothing;
         perform jobs.notify_relay(null);
         return made;
     end if;
@@ -104,7 +104,7 @@ create or replace function jobs.dead_letters(name text, wanted int, caused text 
     returns table (id uuid, attempt int, cause text, enqueued timestamptz, finished timestamptz, headers jsonb, payload json, stream_group text, stream_position bigint)
     language sql as $$
     select j.id, j.attempt, j.dead_cause::text, j.enqueued_at, j.finished_at,
-           j.headers::jsonb, j.message, j.stream_group, j.stream_position
+           j.headers::jsonb, j.message, nullif(j.stream_group, ''), j.stream_position
     from jobs.job j join jobs.queue q on q.name = j.queue
     where q.name = dead_letters.name and q.remote_app is null and j.state = 'dead' and j.finished_at > clock_timestamp() - q.retention
       and (dead_letters.caused is null or j.dead_cause::text = dead_letters.caused)
@@ -119,7 +119,7 @@ begin
     update jobs.job j set state = 'waiting', attempt = 0, replayed = 0, finished_at = null,
                             visible_at = jobs.visible_after(null), dead_cause = null
     from jobs.queue q
-    where j.id = replay.id and q.name = j.queue and q.remote_app is null and not q.stream
+    where j.id = replay.id and q.name = j.queue and q.remote_app is null
       and j.state = 'dead' and j.finished_at > clock_timestamp() - q.retention returning j.queue into replayed;
     if found then
         perform jobs.notify_workers(replayed);
@@ -139,14 +139,24 @@ create or replace function jobs.route_to_version(name text, version text) return
     select jobs.notify_workers(route_to_version.name);
 $$;
 
-create or replace function jobs.lease(name text, attempts int, wanted int, lease interval, version text)
-    returns table (id uuid, delivery uuid, attempt int, enqueued_at timestamptz, headers jsonb, message json) language plpgsql as $$
+create or replace function jobs.is_latest(name text, version text) returns boolean language sql stable as $$
+    select is_latest.version is not null and not exists (
+        select from jobs.worker_version c where c.queue = is_latest.name and c.version <> is_latest.version
+            and c.first_leased_at > coalesce((select o.first_leased_at from jobs.worker_version o where o.queue = is_latest.name and o.version = is_latest.version), 'infinity'))
+$$;
+
+create or replace function jobs.is_first(waiting jobs.job) returns boolean language sql stable as $$
+    select waiting.ordering_key is null or not exists (
+        select from jobs.job e where e.queue = waiting.queue and e.stream_group = waiting.stream_group and e.ordering_key = waiting.ordering_key
+            and e.state = 'waiting' and e.stream_group <> '' and e.stream_position < waiting.stream_position)
+$$;
+
+create or replace function jobs.lease(name text, attempts int, wanted int, lease interval, version text, group_name text default '')
+    returns table (id uuid, delivery uuid, attempt int, enqueued_at timestamptz, headers jsonb, message json, stream_position bigint) language plpgsql as $$
 #variable_conflict use_column
 declare
-    named jobs.queue := jobs.require_local_queue(lease.name, false);
-    latest boolean := lease.version is not null and not exists (
-        select from jobs.worker_version c where c.queue = lease.name and c.version <> lease.version
-            and c.first_leased_at > coalesce((select o.first_leased_at from jobs.worker_version o where o.queue = lease.name and o.version = lease.version), 'infinity'));
+    named jobs.queue := jobs.require_local_queue(lease.name, lease.group_name <> '');
+    latest boolean := jobs.is_latest(lease.name, lease.version);
     budget bigint := pg_size_bytes(current_setting('work_mem'));
     observed timestamptz := clock_timestamp();
 begin
@@ -156,9 +166,9 @@ begin
                octet_length(w.message::text)::bigint + octet_length(w.headers::text) + pg_column_size(w.id) * 2
                  + pg_column_size(w.attempt) + pg_column_size(w.enqueued_at) as bytes
         from jobs.job w
-        where not named.paused and w.queue = lease.name and w.state = 'waiting' and w.visible_at between named.visible_from and observed
+        where not named.paused and w.queue = lease.name and w.stream_group = lease.group_name and w.state = 'waiting' and w.visible_at between named.visible_from and observed
           and (w.delivery is null or w.lease_until <= observed)
-          and (w.run_version is null or w.run_version = lease.version or latest)
+          and (w.run_version is null or w.run_version = lease.version or latest) and jobs.is_first(w)
         order by w.visible_at, w.id limit (lease.wanted::bigint * 4) for update skip locked
     ), ranked as (
         select c.*, sum(case when c.exhausted then 0 else c.bytes end) over ordered as spent,
@@ -176,13 +186,35 @@ begin
             replayed = 0, lease_version = lease.version,
             run_version = case when j.run_version is not null and not r.exhausted then lease.version else j.run_version end
         from ranked r where j.id = r.id and (r.exhausted or (r.eligible <= lease.wanted and (r.spent <= budget or r.spent = r.bytes)))
-        returning j.id, j.delivery, j.attempt, j.enqueued_at, j.headers::jsonb as headers, j.message, r.visible_at as prior
+        returning j.id, j.delivery, j.attempt, j.enqueued_at, j.headers::jsonb as headers, j.message, j.stream_position, r.visible_at as prior
     )
-    select c.id, c.delivery, c.attempt, c.enqueued_at, c.headers, c.message from claimed c
-    where c.delivery is not null order by c.prior, c.id;
+    select c.id, c.delivery, c.attempt, c.enqueued_at, c.headers, c.message, c.stream_position from claimed c
+    where c.delivery is not null order by c.stream_position, c.prior, c.id;
     if lease.version is not null and found then
         insert into jobs.worker_version (queue, version, first_leased_at) values (lease.name, lease.version, observed) on conflict do nothing;
     end if;
+end $$;
+
+create or replace function jobs.next_visible(name text, version text, group_name text default '') returns table (due bigint, unread boolean) language sql stable as $$
+    select (select (extract(epoch from w.visible_at - clock_timestamp()) * 1000000)::bigint
+            from jobs.job w
+            where w.queue = q.name and w.stream_group = next_visible.group_name and w.state = 'waiting' and w.visible_at >= q.visible_from and jobs.is_first(w)
+              and (w.run_version is null or w.run_version = next_visible.version or jobs.is_latest(q.name, next_visible.version))
+            order by w.visible_at limit 1),
+           exists (select from jobs.consumer_group g where g.stream = q.name and g.name = next_visible.group_name and jobs.has_unread(g))
+    from jobs.queue q where q.name = next_visible.name and not q.paused
+$$;
+
+create or replace function jobs.cancel(name text, id uuid) returns boolean language plpgsql as $$
+declare
+    ordered boolean;
+begin
+    update jobs.job j set state = 'done', cancelled = true, finished_at = clock_timestamp(), delivery = null, lease_until = null
+        where j.queue = cancel.name and j.id = cancel.id and j.state = 'waiting' returning j.ordering_key is not null into ordered;
+    if ordered then
+        perform jobs.notify_workers(cancel.name);
+    end if;
+    return ordered is not null;
 end $$;
 
 create or replace function jobs.renew(ids uuid[], deliveries uuid[], lease interval) returns setof jobs.lease_status language plpgsql as $$
@@ -211,14 +243,19 @@ begin
                      case when a.disposition = 'done' and f.replayed < f.recorded then 'diverged' else a.disposition end as disposition
                      from unlocked f join asked a on a.id = f.id and a.delivery = f.delivery
                      where f.lease_until > clock_timestamp() order by f.id, f.delivery, a.n),
-         ended as (update jobs.job j
+         removed as (delete from jobs.job j using decided d where j.id = d.id and d.disposition = 'done' and j.stream_group <> ''
+                     returning j.id, d.delivery, d.requested, d.delay, j.queue, j.ordering_key is not null as unblocks),
+         moved as (update jobs.job j
                    set state = case when d.disposition = 'done' then 'done' when d.disposition in ('retry', 'release') then 'waiting' else 'dead' end::jobs.job_state,
                        attempt = j.attempt - case when d.disposition = 'release' then 1 else 0 end,
                        finished_at = case when d.disposition not in ('retry', 'release') then clock_timestamp() end,
                        visible_at = case when d.disposition in ('retry', 'release') then jobs.visible_after(d.delay) else j.visible_at end,
                        dead_cause = case when d.disposition not in ('done', 'retry', 'release') then d.disposition::jobs.dead_letter_cause end,
                        delivery = null, lease_until = null
-                   from decided d where j.id = d.id returning j.id, d.delivery, d.requested, d.delay),
+                   from decided d where j.id = d.id and not (d.disposition = 'done' and j.stream_group <> '')
+                   returning j.id, d.delivery, d.requested, d.delay, j.queue, j.state = 'waiting' or j.ordering_key is not null as unblocks),
+         ended as (select * from removed union all select * from moved),
+         woken as (select jobs.notify_workers(w.queue) from (select distinct e.queue from ended e where e.unblocks) w),
          recorded as (insert into jobs.attempt_result (job, delivery, disposition, delay)
                       select e.id, e.delivery, e.requested, e.delay from ended e
                       on conflict do nothing returning job, delivery, disposition, delay)
@@ -230,7 +267,7 @@ begin
                 when exists (select from jobs.job j where j.id = a.id and j.delivery = a.delivery and j.lease_until > clock_timestamp())
                   and not exists (select from unlocked f where f.id = a.id and f.delivery = a.delivery) then 'busy'
                 else 'lost' end
-    from asked a order by a.n;
+    from asked a cross join (select count(*) from woken) woke order by a.n;
 end $$;
 
 create or replace function jobs.complete(id uuid, delivery uuid) returns boolean language plpgsql as $$
@@ -251,7 +288,19 @@ begin
     perform jobs.set_operation_context(complete.id, 0);
     update jobs.job j set state = 'done', finished_at = clock_timestamp(), delivery = null, lease_until = null where j.id = complete.id;
     insert into jobs.attempt_result (job, delivery, disposition) values (complete.id, complete.delivery, 'done');
+    if got.ordering_key is not null then
+        perform jobs.notify_workers(got.queue);
+    end if;
     return true;
+end $$;
+
+create or replace function jobs.pause(name text, paused boolean) returns boolean language plpgsql as $$
+begin
+    update jobs.queue q set paused = pause.paused where q.name = pause.name and q.remote_app is null and q.paused is distinct from pause.paused;
+    if found then
+        perform jobs.notify_workers(pause.name);
+    end if;
+    return found;
 end $$;
 
 create or replace function jobs.advance_visibility_floor() returns boolean language plpgsql as $$
@@ -272,9 +321,11 @@ begin
     end if;
     if sampled.floor_sampled_at is not null then
         update jobs.queue q
-            set visible_from = greatest(q.visible_from, least(sampled.floor_sampled_at, coalesce(
-                (select min(j.visible_at) from jobs.job j where j.queue = q.name and j.state = 'waiting' and j.visible_at >= q.visible_from), sampled.floor_sampled_at)))
-            where q.remote_app is null and not q.stream;
+            set visible_from = greatest(q.visible_from, least(sampled.floor_sampled_at, coalesce((
+                select min(w.visible_at) from (select '' as name union all select g.name from jobs.consumer_group g where g.stream = q.name) held cross join lateral (
+                    select j.visible_at from jobs.job j where j.queue = q.name and j.stream_group = held.name and j.state = 'waiting' and j.visible_at >= q.visible_from order by j.visible_at limit 1
+                ) w), sampled.floor_sampled_at)))
+            where q.remote_app is null;
     end if;
     update jobs.installation set floor_sampled_at = taken, floor_writers = writers;
     return sampled.floor_sampled_at is not null;

@@ -6,7 +6,7 @@ use secrecy::SecretString;
 use zirbana::service::ServiceKind;
 use zirbana_jobs::PositiveDuration;
 use zirbana_jobs::postgres::Postgres;
-use zirbana_jobs::postgres::schema::{Definition, QueueDefinition, QueueLocation, Role, Routines, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Definition, Privileges, QueueDefinition, QueueLocation, Schema, StreamStorage};
 use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Home, Work, spelled};
 use zirbana_postgres::Server;
@@ -135,17 +135,16 @@ fn declared() -> SchemaObjects<'static> {
     SchemaObjects { name, types, tables, indexes, routines, rows }
 }
 
-const fn grant(role: Role) -> SchemaGrant<'static> {
-    let Some(held) = role.privileges() else { return SchemaGrant { schema: SCHEMA, tables: &[], sequences: &[], routines: privileges::Routines::Named(&[]) } };
-    let routines = match held.routines {
-        Routines::All => privileges::Routines::All,
-        Routines::Named(names) => privileges::Routines::Named(names),
+const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> {
+    let routines = match routines {
+        None => privileges::Routines::All,
+        Some(names) => privileges::Routines::Named(names),
     };
-    SchemaGrant { schema: SCHEMA, tables: held.tables, sequences: held.sequences, routines }
+    SchemaGrant { schema: SCHEMA, tables, sequences, routines }
 }
 
-const WORKER: SchemaGrant<'static> = grant(Role::Worker);
-const PRODUCER: SchemaGrant<'static> = grant(Role::Producer);
+const WORKER: SchemaGrant<'static> = grant(Privileges::WORKER);
+const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
 
 // --- [PLANNING]
 

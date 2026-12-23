@@ -33,7 +33,7 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 - `NewJob::new` adds the current OpenTelemetry context as `traceparent`, and the handler's span continues that trace
 - `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version and schedule
 - `Worker::run` calls one handler per slot, renews leases, retries with backoff and drains at shutdown
-- `Worker::poll` and `Worker::complete` give a caller the slots directly
+- `Worker::poll` and `Worker::complete` give a caller the slots directly, one poll at a time
 - Failed jobs are kept as dead letters with their cause. `replay` keeps the job's identity and recorded steps
 - `Cron` takes a time zone and a daylight saving rule. Workers sharing a queue send each due time once
 - `WorkerConfig::missed` sends the newest time no worker ran for, all of them or none
@@ -47,8 +47,10 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 
 ## Streams
 
-- `MemoryStream` and `Postgres::stream` give each consumer group its own position, and `seek` moves an inactive group
-- `CommitPolicy::Windowed` joins consecutive completions into one commit, and a crash before it repeats them
+- `MemoryStream` and `Postgres::stream` give each consumer group its own position and every record of a stream
+- Workers opening one group share its records. Records with one key are handled in order, others side by side
+- A failing record holds back its key alone, until it succeeds or becomes a dead letter
+- `seek` moves a group with no record in hand
 
 ## PostgreSQL
 
@@ -74,11 +76,12 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 
 - `Schema` names the database schema, `jobs` unless `Schema::new` says otherwise. `install` creates it in a database without one
 - `StreamStorage` sets entries per partition, 200,000 unless stated, and the bytes a stream keeps. Retention drops whole partitions
-- `definition` and `Role::privileges` give the same objects and grants as data for a tool that compares and applies schemas
-- `Postgres::send` groups independent sends into one transaction, and `Schema::send` writes inside a transaction of yours
-- `with_notifications` listens on a direct connection, and each send wakes the workers of its queue. Transaction pooling uses polling
+- `definition` and `Privileges` give the same objects and grants as data for a tool that compares and applies schemas
+- Every operation of `Schema` takes a pool, a connection or your open transaction
+- `with_notifications` listens on a direct connection. Sends wake the workers of their queue
+- Listening workers sleep until the next job is due. Transaction pooling uses polling
 - `Delivery::step_in_transaction` and `Delivery::complete_in_transaction` commit database writes together with the recorded result
-- `JobsError::CommitUnknown` and `JobsError::SendUnconfirmed` report a lost commit reply. Look the job up before repeating an effect
+- `JobsError::CommitUnknown` reports a lost commit reply. Look the job up before repeating an effect
 - `OutboxRelay` wakes on each send, carries jobs and signals to queues of other databases and appends stream records
 - Messages arrive once after a lost reply, and `conflicts` lists messages with a receipt that disagrees
 
@@ -86,7 +89,7 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 | :------- | :----------------- | :------------------------------------------------------ |
 | `JB001`  | `LeaseExpired`     | A delivery or consumer group no longer holds its lease  |
 | `JB002`  | `UnknownQueue`     | The database has no queue or stream with this name      |
-| `JB003`  | `InvalidArgument`  | A delay, key or signal does not fit the queue           |
+| `JB003`  | `InvalidArgument`  | A delay or signal does not fit the queue                |
 | `JB004`  | `NonDeterministic` | A run differs from its recorded steps                   |
 | `JB005`  | `WrongQueueKind`   | The queue is stored elsewhere, or is of the other kind  |
 

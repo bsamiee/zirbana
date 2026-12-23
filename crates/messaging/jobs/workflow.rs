@@ -1,6 +1,4 @@
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "postgres")]
-use std::sync::Arc;
 
 use md5::{Digest, Md5};
 use serde::de::DeserializeOwned;
@@ -14,9 +12,6 @@ use crate::errors::{JobsError, StepError};
 use crate::job::Lease;
 use crate::job::{CancellationReason, Envelope};
 use crate::worker::Worker;
-#[cfg(feature = "postgres")]
-use crate::worker::driver::CommitGuard;
-use crate::worker::driver::cancellation_reason;
 #[cfg(feature = "postgres")]
 use crate::worker::state_machine::Input;
 
@@ -165,51 +160,50 @@ impl<T> Delivery<'_, T> {
         effect: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<R, E>,
     ) -> Result<R, StepError<E>> {
         let _turn = self.turn.lock().await;
-        let (lease, schema, _) = self.postgres_lease()?;
-        let result = schema.step(transaction, lease, name, effect).await;
-        match &result {
-            Err(StepError::Worker(error)) => drop(self.worker.inputs.send(Input::TransactionFailed { lease: lease.clone(), error: error.clone() }).await),
-            Ok(_) | Err(StepError::Handler(_)) => {}
+        let schema = self.postgres()?.schema();
+        let request = |result| {
+            let Lease { id, delivery, .. } = self.envelope.lease.clone();
+            HandlerRequest::Step { id, delivery, name: name.to_owned(), result }
+        };
+        let recorded = self.reported(schema.handle(&mut **transaction, &request(None)).await).await?;
+        match recorded {
+            HandlerResponse::Step { result: Some(recorded) } => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?),
+            _ => {
+                let result = effect(transaction).await.map_err(StepError::Handler)?;
+                let written = to_raw_value(&result).map_err(JobsError::from)?;
+                self.reported(schema.handle(&mut **transaction, &request(Some(written))).await).await?;
+                Ok(result)
+            }
         }
-        result
     }
 
     #[cfg(feature = "postgres")]
     pub async fn complete_in_transaction<E>(&self, effect: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
         let _turn = self.turn.lock().await;
-        let (lease, schema, pool) = self.postgres_lease()?;
-        let mut transaction = pool.begin().await.map_err(JobsError::from)?;
-        let required = match schema.complete(&mut *transaction, &lease.id, &lease.delivery).await {
-            Ok(required) => required,
-            Err(error) => {
-                drop(transaction);
-                drop(self.worker.inputs.send(Input::TransactionFailed { lease: lease.clone(), error: error.clone() }).await);
-                return Err(error.into());
-            }
-        };
-        if required {
+        let (postgres, lease) = (self.postgres()?, &self.envelope.lease);
+        let mut transaction = postgres.pool().begin().await.map_err(JobsError::from)?;
+        if self.reported(postgres.schema().complete(&mut *transaction, &lease.id, &lease.delivery).await).await? {
             effect(&mut transaction).await.map_err(StepError::Handler)?;
         }
-        let owner = Arc::new(());
-        let evidence = Arc::downgrade(&owner);
-        let active = CommitGuard { owner: Some(owner), ready: &self.worker.undelivered.ready };
-        let (answer, receipt) = tokio::sync::oneshot::channel();
-        self.worker.inputs.send(Input::Committing { lease: lease.clone(), owner: evidence, answer }).await.map_err(|_| JobsError::WorkerStopped { source: None })?;
-        receipt.await.map_err(|_| JobsError::WorkerStopped { source: None })??;
+        let inputs = &self.worker.inputs;
+        let owner = core::mem::DropGuard::new(std::sync::Arc::new(()), |owner| {
+            drop(owner);
+            drop(inputs.try_send(Input::Tick));
+        });
+        self.worker.answered(|reply| Input::Committing { lease: lease.clone(), owner: std::sync::Arc::downgrade(&owner), reply }).await?;
         self.released.store(true, Ordering::Relaxed);
-        let committed = crate::postgres::commit(transaction).await;
-        drop(active);
-        Ok(committed?)
+        Ok(crate::postgres::commit(transaction).await?)
     }
 
     #[cfg(feature = "postgres")]
-    fn postgres_lease(&self) -> Result<(&Lease, &crate::postgres::schema::Schema, &sqlx::PgPool), JobsError> {
-        self.worker
-            .postgres
-            .as_ref()
-            .filter(|_| self.envelope.position.is_none())
-            .map(|postgres| (&self.envelope.lease, postgres.schema(), postgres.pool()))
-            .ok_or(JobsError::UnsupportedOperation { operation: "record transactional queue work" })
+    fn postgres(&self) -> Result<&crate::postgres::Postgres, JobsError> { self.worker.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "join a transaction" }) }
+
+    #[cfg(feature = "postgres")]
+    async fn reported<R>(&self, answer: Result<R, JobsError>) -> Result<R, JobsError> {
+        if let Err(error) = &answer {
+            drop(self.worker.inputs.send(Input::TransactionFailed { lease: self.envelope.lease.clone(), error: error.clone() }).await);
+        }
+        answer
     }
 
     async fn record_step(&self, name: &str, result: Option<Box<RawValue>>) -> Result<Option<Box<RawValue>>, JobsError> {
@@ -222,6 +216,10 @@ impl<T> Delivery<'_, T> {
 }
 
 pub(crate) fn idempotency_key(job: &str, name: &str) -> uuid::Uuid { uuid::Uuid::from_bytes(Md5::new().chain_update(job).chain_update(b"/key:").chain_update(name).finalize().into()) }
+
+pub(crate) async fn cancellation_reason(mut receiver: watch::Receiver<Option<CancellationReason>>) -> CancellationReason {
+    receiver.wait_for(Option::is_some).await.map_or(CancellationReason::Lost, |reason| reason.unwrap_or(CancellationReason::Lost))
+}
 
 fn present<'de, D>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error>
 where D: Deserializer<'de> {

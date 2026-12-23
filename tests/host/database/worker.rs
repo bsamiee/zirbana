@@ -1,7 +1,7 @@
+use core::assert_matches;
 use core::future::ready;
 use core::num::{NonZero, ParseIntError};
 use core::time::Duration;
-use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -23,11 +23,10 @@ use zirbana_deployment::services::definitions::{self, ServiceMode};
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
-use zirbana_jobs::dead_letters::{DeadLetterCause, Replay};
+use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema, StreamStorage};
-use zirbana_jobs::postgres::{Expired, OutboxRelay, RelayOutcome};
 use zirbana_jobs::{
-    CancellationReason, CommitPolicy, DeadLetter, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, ScheduleError, Shutdown, Worker,
+    CancellationReason, DeadLetter, DeadLetterCause, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, Replay, ScheduleError, Shutdown, Worker,
     WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
@@ -183,13 +182,21 @@ pub(super) async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(S
 
 fn store(pool: &PgPool) -> Postgres { Postgres::new(pool.clone(), Schema::default()) }
 
-async fn relay(source: &PgPool, target: &PgPool) -> Result<Vec<RelayOutcome>, JobsError> { store(source).relay_batch(&store(target)).await }
+pub(super) async fn relay(source: &PgPool, target: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    let receipts = accepted(source, target).await?;
+    sqlx::query("SELECT jobs.acknowledge($1::json)").bind(&receipts).execute(source).await?;
+    sqlx::query_scalar("SELECT value->>'outcome' FROM json_array_elements($1::json)").bind(receipts).fetch_all(source).await
+}
 
-async fn crashed(source: &PgPool, target: &PgPool) -> Result<(), sqlx::Error> {
+async fn accepted(source: &PgPool, target: &PgPool) -> Result<String, sqlx::Error> {
     let queues = sqlx::query_scalar::<_, String>("SELECT jobs.local_queues()::text").fetch_one(target).await?;
     let batch = sqlx::query_scalar::<_, String>("SELECT jobs.read_outbox($1::json)::text").bind(queues).fetch_one(source).await?;
-    sqlx::query("SELECT jobs.accept_messages($1::json)").bind(batch).execute(target).await?;
-    Ok(())
+    sqlx::query_scalar("SELECT jobs.accept_messages($1::json)::text").bind(batch).fetch_one(target).await
+}
+
+async fn delete_receipts(source: &PgPool, target: &PgPool) -> Result<i32, sqlx::Error> {
+    let (origin, relayed) = sqlx::query_as::<_, (Uuid, String)>("SELECT origin, jobs.relayed_positions()::text FROM jobs.installation").fetch_one(source).await?;
+    sqlx::query_scalar("SELECT jobs.delete_receipts($1, $2::json)").bind(origin).bind(relayed).fetch_one(target).await
 }
 
 fn cancelled(answer: WorkerEvent) -> Option<(String, CancellationReason)> {
@@ -239,9 +246,9 @@ struct Queued<'case> {
 impl Store for Queued<'_> {
     fn worker(&self, config: WorkerConfig) -> Worker { self.database.queue(UPLOADS.name.to_owned(), config) }
 
-    async fn send(&self, job: NewJob) -> Result<String, JobsError> { self.database.send(UPLOADS.name, job).await }
+    async fn send(&self, job: NewJob) -> Result<String, JobsError> { Schema::default().send(self.pool, UPLOADS.name, &job).await }
 
-    async fn signal(&self, name: &str, payload: &serde_json::value::RawValue) -> Result<usize, JobsError> { self.database.signal(UPLOADS.name, name, &payload).await }
+    async fn signal(&self, name: &str, payload: &serde_json::value::RawValue) -> Result<usize, JobsError> { Schema::default().signal(self.pool, UPLOADS.name, name, &payload).await }
 
     async fn dead_letters(&self, limit: NonZero<u16>) -> Result<Vec<DeadLetter>, JobsError> { Schema::default().dead_letters(self.pool, UPLOADS.name, limit).await }
 
@@ -328,10 +335,10 @@ async fn handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(se
     const SIBLINGS: usize = 50;
     stored(server, "held", async |pool| {
         let sends = store(&pool);
-        let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig { lease: PositiveDuration::new(Duration::from_secs(8)), ..WorkerConfig::default() });
+        let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig { lease: const { PositiveDuration::new(Duration::from_secs(8)).unwrap() }, ..WorkerConfig::default() });
         stream::iter((0..=SIBLINGS).map(Ok))
             .try_for_each(async |index| {
-                sends.send("uploads", NewJob::new(&serde_json::json!({ "n": index }))?).await?;
+                Schema::default().send(pool, "uploads", &NewJob::new(&serde_json::json!({ "n": index }))?).await?;
                 Ok::<(), Failed>(())
             })
             .await?;
@@ -359,12 +366,12 @@ async fn completion_whose_row_another_transaction_holds_lets_other_work_go_out(s
     stored(server, "busy", async |pool| {
         let sends = store(&pool);
         let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig::default());
-        sends.send("uploads", decoded(r#"{"payload":{"n":1}}"#)?).await?;
+        Schema::default().send(pool, "uploads", &decoded(r#"{"payload":{"n":1}}"#)?).await?;
         let held = work(&queue).await?;
         let mut stepping = pool.begin().await?;
         sqlx::query("SELECT jobs.step($1::uuid, $2::uuid, 'hold', NULL)").bind(&held.lease.id).bind(&held.lease.delivery).execute(&mut *stepping).await?;
         let mut completing = core::pin::pin!(completed(&queue, &held, Outcome::Completed));
-        let sibling = sends.send("uploads", decoded(r#"{"payload":{"n":2}}"#)?).await?;
+        let sibling = Schema::default().send(pool, "uploads", &decoded(r#"{"payload":{"n":2}}"#)?).await?;
         let handed = tokio::select! {
             result = &mut completing => panic!("completion returned while its transaction held the row: {result:?}"),
             handed = time::timeout(Duration::from_secs(20), work(&queue)) => handed??,
@@ -422,7 +429,7 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
     on("wake", async |server| {
         let (api, media) = pair(server, 20).await?;
         let [source, target] = [&api, &media].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
-        let config = WorkerConfig { poll_interval: PositiveDuration::new(Duration::from_hours(1)), ..WorkerConfig::default() };
+        let config = WorkerConfig { poll_interval: const { PositiveDuration::new(Duration::from_hours(1)).unwrap() }, ..WorkerConfig::default() };
         let worker = store(&media).with_notifications(target.clone()).queue(UPLOADS.name.to_owned(), config);
         let mut other = PgListener::connect_with(&media).await?;
         let channel = sqlx::query_scalar::<_, String>("SELECT jobs.channel('transcoded')").fetch_one(&media).await?;
@@ -446,7 +453,7 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
         relayed?;
         assert_matches!(other.next_buffered(), None, "another queue's channel stays silent");
         assert_matches!(time::timeout(Duration::from_millis(100), other.recv()).await, Err(Elapsed { .. }), "another queue's channel stays silent");
-        let snapshot = store(&media).statistics().await?.ok_or_else(|| io::Error::other("the jobs schema is absent"))?;
+        let snapshot = Schema::default().statistics(&media).await?;
         assert_matches!(snapshot.queues.as_slice(), [queue] if queue.name == UPLOADS.name && (queue.ready, queue.leased, queue.oldest_ready) == (0, 0, None));
         Ok(())
     })
@@ -477,16 +484,16 @@ async fn a_receipt_outlives_an_acknowledgment_that_never_committed() -> Result<(
     let retired = on("w3", async |server| {
         let (api, media) = pair(server, 3).await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":1}')").execute(&api).await?;
-        crashed(&api, &media).await?;
-        let unacknowledged = store(&api).delete_receipts(&store(&media)).await?;
+        accepted(&api, &media).await?;
+        let unacknowledged = delete_receipts(&api, &media).await?;
         let retried = relay(&api, &media).await?;
         let jobs = sqlx::query_scalar::<_, i32>("SELECT (message->>'n')::int FROM jobs.job").fetch_all(&media).await?;
         sqlx::query("UPDATE jobs.outbox SET acknowledged_at = acknowledged_at - interval '1 day'").execute(&api).await?;
-        Schema::default().delete_expired(&api).await?;
-        Ok((unacknowledged, retried, jobs, store(&api).delete_receipts(&store(&media)).await?))
+        sqlx::query("SELECT jobs.delete_expired()").execute(&api).await?;
+        Ok((unacknowledged, retried, jobs, delete_receipts(&api, &media).await?))
     })
     .await?;
-    assert_eq!(retired, (0, vec![RelayOutcome::Duplicate], vec![1], 1), "the receipt survives until the source acknowledges the same payload and its recovery window closes");
+    assert_eq!(retired, (0, vec!["duplicate".to_owned()], vec![1], 1), "the receipt survives until the source acknowledges the same payload and its recovery window closes");
     Ok(())
 }
 
@@ -497,8 +504,8 @@ async fn a_restored_destination_requeues_what_it_lost_and_nothing_deleted() -> R
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":\"A\"}')").execute(&api).await?;
         relay(&api, &kept).await?;
         sqlx::query("UPDATE jobs.outbox SET acknowledged_at = acknowledged_at - interval '1 day'").execute(&api).await?;
-        Schema::default().delete_expired(&api).await?;
-        let retired = store(&api).delete_receipts(&store(&kept)).await?;
+        sqlx::query("SELECT jobs.delete_expired()").execute(&api).await?;
+        let retired = delete_receipts(&api, &kept).await?;
         sqlx::query("DELETE FROM jobs.job").execute(&kept).await?;
         let pointed = server.point(kept, "media4").await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":\"B\"}')").execute(&api).await?;
@@ -506,13 +513,14 @@ async fn a_restored_destination_requeues_what_it_lost_and_nothing_deleted() -> R
         let media = server.restore(pointed, "media4").await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":\"C\"}')").execute(&api).await?;
         let suspended = relay(&api, &media).await?;
-        let reopened = store(&api).requeue_after_restore(&store(&media)).await?;
+        let local = sqlx::query_scalar::<_, String>("SELECT jobs.local_queues()::text").fetch_one(&media).await?;
+        let reopened = sqlx::query_scalar::<_, i32>("SELECT jobs.requeue_after_restore($1::json)").bind(local).fetch_one(&api).await?;
         let moved = relay(&api, &media).await?;
         let jobs = sqlx::query_scalar::<_, String>("SELECT string_agg(message->>'n', ',' ORDER BY message->>'n') FROM jobs.job").fetch_one(&media).await?;
         Ok((retired, suspended, reopened, moved, jobs))
     })
     .await?;
-    assert_eq!(reopened, (1, Vec::new(), 1, vec![RelayOutcome::Job; 2], "B,C".to_owned()), "transfer waits until the restored home's high-water reopens B, which then moves before C");
+    assert_eq!(reopened, (1, Vec::new(), 1, vec!["job".to_owned(); 2], "B,C".to_owned()), "transfer waits until the restored home's high-water reopens B, which then moves before C");
     Ok(())
 }
 
@@ -524,7 +532,7 @@ async fn a_receipt_outlives_the_send_a_restore_of_its_source_took_away() -> Resu
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":1}')").execute(&pointed).await?;
         relay(&pointed, &media).await?;
         let api = server.restore(pointed, "api5").await?;
-        let retired = store(&api).delete_receipts(&store(&media)).await?;
+        let retired = delete_receipts(&api, &media).await?;
         Ok((retired, count(&media, "SELECT count(*) FROM jobs.inbox").await?))
     })
     .await?;
@@ -566,7 +574,7 @@ async fn a_resend_whose_record_differs_from_its_receipt_conflicts_unacknowledged
         Ok((conflicted, continued, held))
     })
     .await?;
-    assert_eq!(parked, (vec![RelayOutcome::Conflict], vec![RelayOutcome::Job], (true, true)), "later sends move while the changed record stays parked and unacknowledged");
+    assert_eq!(parked, (vec!["conflict".to_owned()], vec!["job".to_owned()], (true, true)), "later sends move while the changed record stays parked and unacknowledged");
     Ok(())
 }
 
@@ -600,7 +608,7 @@ async fn a_rerun_after_its_destination_is_restored_sends_the_ids_of_its_first_ru
     })
     .await?;
     assert_eq!(sent, resent, "replaying the same application transaction reuses both send identities in order");
-    assert_eq!((first, moved), (vec![RelayOutcome::Job; 2], vec![RelayOutcome::Duplicate; 2]));
+    assert_eq!((first, moved), (vec!["job".to_owned(); 2], vec!["duplicate".to_owned(); 2]));
     assert_eq!(jobs, sent.into_iter().zip([720, 1080]).collect::<Vec<_>>(), "the destination retains one original job for each send");
     Ok(())
 }
@@ -691,47 +699,6 @@ async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refuse
 // --- [STORE]
 
 #[tokio::test]
-async fn sends_made_at_once_share_one_statement_and_a_refused_one_fails_alone() -> Result<(), Failed> {
-    const GATHERED: usize = 50;
-    let (ids, transactions, alone) = on("gathered", async |server| {
-        let pool = server.database("gathered", &[UPLOADS, ACTIVITY], &[]).await?;
-        let sends = store(&pool);
-        let messages = (0..GATHERED).map(|index| NewJob::new(&serde_json::json!({ "n": index }))).collect::<Result<Vec<_>, _>>()?;
-        let receipts = futures::future::join_all(messages.into_iter().map(|message| sends.send("uploads", message))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let saved = sqlx::query_scalar::<_, String>("SELECT id::text FROM jobs.job ORDER BY (message->>'n')::int").fetch_all(&pool).await?;
-        assert_eq!(receipts, saved, "each sender receives its own committed ID");
-        let transactions = count(&pool, "SELECT count(DISTINCT xmin::text) FROM jobs.job").await?;
-        let three = [r#"{"payload":{"n":"a"}}"#, r#"{"payload":{"n":"b"},"key":"k"}"#, r#"{"payload":{"n":"c"}}"#].map(decoded::<NewJob>);
-        let [first, keyed, last] = three;
-        let (first, keyed, last) = tokio::join!(sends.send("activity", first?), sends.send("activity", keyed?), sends.send("activity", last?));
-        let refused = keyed.err().and_then(|failure| failure.code());
-        let accepted = sqlx::query_as::<_, (String, String)>("SELECT id::text, payload->>'n' FROM jobs.stream_buffer ORDER BY payload->>'n'").fetch_all(&pool).await?;
-        assert_eq!(accepted, [(first?, "a".to_owned()), (last?, "c".to_owned())]);
-        Ok((receipts.len(), transactions, refused))
-    })
-    .await?;
-    assert_eq!((ids, transactions), (GATHERED, 1), "one process's sends made at once are gathered into one statement");
-    assert_eq!(alone, Some(ErrorCode::InvalidArgument), "a refused send fails its own sender alone");
-    Ok(())
-}
-
-#[tokio::test]
-async fn sends_gathered_into_one_statement_fit_work_mem_by_their_encoded_bytes() -> Result<(), Failed> {
-    let transactions = on("encoded", async |server| {
-        let pool = server.database("encoded", &[UPLOADS], &[]).await?;
-        sqlx::query("ALTER DATABASE encoded SET work_mem = '64kB'").execute(&pool).await?;
-        let sends = store(&server.pool("postgres", "encoded").await?);
-        let quoted = || NewJob::new(&serde_json::json!({})).map(|send| send.with_header("q".to_owned(), "\"".repeat(20_000)));
-        let (first, second) = tokio::join!(sends.send("uploads", quoted()?), sends.send("uploads", quoted()?));
-        let (_, _) = (first?, second?);
-        Ok(count(&pool, "SELECT count(DISTINCT xmin::text) FROM jobs.job").await?)
-    })
-    .await?;
-    assert_eq!(transactions, 2, "two sends whose headers of 20,000 quotes encode to 40,002 bytes each, against 64 kB of `work_mem`");
-    Ok(())
-}
-
-#[tokio::test]
 async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other() -> Result<(), Failed> {
     let sent = on("sender", async |server| {
         let admitting = Local { senders: &["sender"], ..UPLOADS };
@@ -740,8 +707,7 @@ async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other()
             .execute(&owner)
             .await?;
         let sender = server.pool("sender", "sending").await?;
-        let sends = store(&sender);
-        sends.send("uploads", decoded(r#"{"payload":{"n":1}}"#)?).await?;
+        Schema::default().send(&sender, "uploads", &decoded(r#"{"payload":{"n":1}}"#)?).await?;
         let emitted = sqlstate(sqlx::query("SELECT jobs.signal('uploads', 'approved:1', '{}')").execute(&sender).await)?;
         let private = sqlstate(sqlx::query("SELECT jobs.send('private', '{}')").execute(&sender).await)?;
         let elsewhere = sqlstate(sqlx::query("SELECT jobs.send('transcoded', '{}')").execute(&sender).await)?;
@@ -781,7 +747,7 @@ async fn task_renews_a_lease_past_a_renewal_its_lock_wait_ended_and_keeps_its_de
         let pool = server.database("store", &[UPLOADS], &[]).await?;
         let database = store(&pool);
         let holder = database.queue(UPLOADS.name.to_owned(), WorkerConfig::default());
-        let id = database.send(UPLOADS.name, NewJob::new(&serde_json::json!({}))?).await?;
+        let id = Schema::default().send(&pool, UPLOADS.name, &NewJob::new(&serde_json::json!({}))?).await?;
         let taken = work(&holder).await?;
         let first = sqlx::query_scalar::<_, String>(DEADLINE).bind(&id).fetch_one(&pool).await?;
         let mut locking = pool.begin().await?;
@@ -827,231 +793,158 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_
 
 // --- [STREAMS]
 
-async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool, (Option<String>, usize, i32, i64)) -> Result<T, Failed>) -> Result<T, Failed> {
+async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool) -> Result<T, Failed>) -> Result<T, Failed> {
     on(case, async |server| {
         let events = server.database("events", &[ACTIVITY], &[]).await?;
         let api = server.database("api", &[], &[(ACTIVITY.name, "events", ACTIVITY.stream)]).await?;
-        sqlx::query("SELECT count(jobs.send('activity', json_build_object('n', g))) FROM generate_series(1, 15) g").execute(&api).await?;
-        let keyed = sqlstate(sqlx::query("SELECT jobs.send('activity', '{}', 'k')").execute(&api).await)?;
-        let admitted = relay(&api, &events).await?;
+        sqlx::query("SELECT count(jobs.send('activity', json_build_object('n', g), CASE WHEN g <= 3 THEN 'cart' END)) FROM generate_series(1, 15) g").execute(&api).await?;
+        relay(&api, &events).await?;
         sqlx::query("SELECT count(jobs.send('activity', json_build_object('n', g))) FROM generate_series(16, 25) g").execute(&events).await?;
-        let moved = Schema::default().append_records(&events, "activity").await?;
-        let next = count(&events, "SELECT next_position FROM jobs.stream").await?;
-        run(&events, (keyed, admitted.len(), moved, next)).await
+        assert_eq!(count(&events, "SELECT jobs.append_records('activity')::bigint").await?, 25, "the outbox and the stream buffer reach one stream");
+        run(&events).await
     })
     .await
 }
 
-async fn fetch<'pool>(executor: impl sqlx::PgExecutor<'pool>, token: &str, commit: Option<(i64, &str)>, size: i32) -> Result<Vec<(i64, String, i32)>, sqlx::Error> {
-    const FETCH: &str = "SELECT position, delivery::text, attempt FROM jobs.fetch_records('activity', 'api/feed', $1::uuid, $2, $3::uuid, '1 min', $4)";
-    let (position, delivery) = commit.unzip();
-    sqlx::query_as::<_, (i64, String, i32)>(FETCH).bind(token).bind(position).bind(delivery).bind(size).fetch_all(executor).await
-}
+fn feed(pool: &PgPool) -> Worker { store(pool).stream(ACTIVITY.name.to_owned(), "api/feed".to_owned(), InitialPosition::Start, WorkerConfig::default()) }
 
 #[tokio::test]
-async fn stream_group_hands_windows_in_order_with_a_delivery_per_entry_attempt_and_parks_past_an_entry() -> Result<(), Failed> {
-    let (moved, read) = streamed("stream-read", async |events, moved| {
-        let claim = async || sqlx::query_scalar::<_, Option<String>>("SELECT jobs.acquire_group('activity', 'api/feed', true, '1 min')::text").fetch_one(events).await;
-        let token = claim().await?.ok_or_else(|| io::Error::other("no lease of the group"))?;
-        let second = claim().await?;
-        let first = fetch(events, &token, None, 3).await?;
-        let last = first.last().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
-        let next = fetch(events, &token, Some((3, &last)), 2).await?;
-        let kept = next.first().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
-        let again = fetch(events, &token, None, 1).await?;
-        let retried = again.first().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
-        let stale = sqlstate(fetch(events, &token, Some((4, &kept)), 1).await)?;
-        sqlx::query("SELECT jobs.settle_record('activity', 'api/feed', $1::uuid, NULL, NULL, 3, $2::uuid, 'failed', NULL)").bind(&token).bind(&retried).execute(events).await?;
-        let after = fetch(events, &token, None, 1).await?;
+async fn replicas_of_a_group_share_a_stream_and_records_of_one_key_stay_in_order() -> Result<(), Failed> {
+    streamed("stream-replicas", async |events| {
+        let (one, two) = (feed(events), feed(events));
+        let first = work(&one).await?;
+        let other = work(&two).await?;
+        assert_eq!((first.position, other.position), (Some(0), Some(3)), "the second replica passes the two records held back by the first one's key");
+        completed(&one, &first, Outcome::Failed).await?;
+        let next = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let entry = work(&one).await?;
+                match entry.position {
+                    Some(1) => break Ok::<_, Failed>(entry),
+                    _ => completed(&one, &entry, Outcome::Completed).await?,
+                }
+            }
+        })
+        .await??;
+        assert_eq!(next.decode::<Numbered>()?.number, 2, "a dead letter lets its key continue");
         let dead = Schema::default().dead_letters(events, ACTIVITY.name, NonZero::<u16>::MIN).await?;
         let [letter] = dead.as_slice() else { return Err(io::Error::other(format!("expected one dead letter, got {dead:?}")).into()) };
-        let origin = letter.stream.as_ref().map(|entry| (entry.group.clone(), entry.position));
-        let replay = Schema::default().replay(events, &letter.id).await?;
-        let orphan = Schema::default().dead_letters(events, UPLOADS.name, NonZero::<u16>::MIN).await?;
-        let parked = (letter.cause, letter.attempt.get(), origin, letter.decode::<Numbered>()?.number, replay, orphan.len());
-        let positions = |window: &[(i64, String, i32)]| window.iter().map(|(position, _, attempt)| (*position, *attempt)).collect::<Vec<_>>();
-        Ok((moved, (second, positions(&first), positions(&next), (positions(&again), kept != retried), (stale, positions(&after), parked))))
+        let origin = letter.stream.as_ref().map(|entry| (entry.group.as_str(), entry.position));
+        assert_eq!((&letter.id, letter.cause, origin), (&first.lease.id, DeadLetterCause::Failed, Some(("api/feed", 0))));
+        completed(&two, &other, Outcome::Completed).await?;
+        one.close(Shutdown::default()).await?;
+        let snapshot = Schema::default().statistics(events).await?;
+        assert_matches!(snapshot.consumer_groups.as_slice(), [group] if (group.position, group.leased) == (1, 0), "shutdown gives back the record in hand");
+        assert!(Schema::default().seek(events, ACTIVITY.name, "api/feed", InitialPosition::At(24)).await?, "a group with no record in hand moves while a worker waits");
+        let last = time::timeout(Duration::from_secs(5), work(&two)).await??;
+        assert_eq!(last.position, Some(24));
+        assert!(!Schema::default().seek(events, ACTIVITY.name, "api/feed", InitialPosition::Start).await?, "a group with a record in hand stays");
+        completed(&two, &last, Outcome::Completed).await?;
+        assert_matches!(Schema::default().replay(events, &letter.id).await?, Replay::Queued);
+        assert_eq!(time::timeout(Duration::from_secs(5), work(&two)).await??.lease.id, first.lease.id, "a replayed record returns to its group");
+        Ok(())
     })
-    .await?;
-    assert_eq!(moved, (Some("JB003".to_owned()), 15, 25, 25), "outbox and stream buffer reach one stream, positions given once each, and a key is refused");
-    assert_eq!(read.0, None, "a second claim while the first holds");
-    assert_eq!((read.1, read.2), (vec![(0, 1), (1, 1), (2, 1)], vec![(3, 1), (4, 1)]), "windows in order, completing below each next window's `want`");
-    assert_eq!(read.3, (vec![(3, 2)], true), "a second read of the kept entry counts its attempt, alone below the reach, under a fresh delivery");
-    assert_eq!(
-        read.4,
-        (Some("JB001".to_owned()), vec![(4, 2)], (DeadLetterCause::Failed, 2, Some(("api/feed".to_owned(), 3)), 4, Replay::Unavailable, 0)),
-        "the stale delivery changes nothing, the failed stream entry remains inspectable under its original group and position, and the next entry is retried"
-    );
-    Ok(())
+    .await
 }
 
 #[tokio::test]
-async fn entries_past_the_first_of_a_window_settle_under_their_own_delivery_and_a_gap_counts_its_positions() -> Result<(), Failed> {
-    const RENEW: &str = "SELECT jobs.renew_group('activity', 'api/feed', $1::uuid, '1 min', $2, $3::uuid)::text";
-    let read = streamed("stream-window", async |events, _| {
-        let token = sqlx::query_scalar::<_, String>("SELECT jobs.acquire_group('activity', 'api/feed', true, '1 min')::text").fetch_one(events).await?;
-        let unhanded = sqlx::query_scalar::<_, String>(RENEW)
-            .bind(&token)
-            .bind(1_i64)
-            .bind(sqlx::query_scalar::<_, String>("SELECT jobs.delivery_id($1::uuid, 0, 0)::text").bind(&token).fetch_one(events).await?)
-            .fetch_one(events)
-            .await?;
-        let window = fetch(events, &token, None, 3).await?;
-        let delivery = |at: usize| window.get(at).map(|(_, handed, _)| handed.clone()).ok_or_else(|| io::Error::other("a short window"));
-        let flushed = sqlx::query_scalar::<_, String>(RENEW).bind(&token).bind(1_i64).bind(delivery(0)?).fetch_one(events).await?;
-        let parked = sqlx::query_scalar::<_, String>("SELECT jobs.settle_record('activity', 'api/feed', $1::uuid, NULL, NULL, 1, $2::uuid, 'failed', NULL)::text")
-            .bind(&token)
-            .bind(delivery(1)?)
-            .fetch_one(events)
-            .await?;
-        let retried = fetch(events, &token, None, 1).await?;
-        let again = retried.first().map(|(_, handed, _)| handed.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
-        let completed = sqlx::query_scalar::<_, String>(RENEW).bind(&token).bind(3_i64).bind(&again).fetch_one(events).await?;
-        sqlx::query("DELETE FROM jobs.stream_record WHERE position BETWEEN 3 AND 5").execute(events).await?;
-        let past = fetch(events, &token, None, 1).await?;
-        let dropped = count(events, "SELECT dropped_records FROM jobs.consumer_group").await?;
-        let positions = |handed: &[(i64, String, i32)]| handed.iter().map(|(position, _, attempt)| (*position, *attempt)).collect::<Vec<_>>();
-        Ok(((unhanded, flushed, parked), (positions(&retried), again != delivery(2)?, completed), (positions(&past), dropped)))
+async fn a_record_whose_lease_lapses_goes_to_another_replica_under_a_fresh_delivery() -> Result<(), Failed> {
+    streamed("stream-takeover", async |events| {
+        let (one, two) = (feed(events), feed(events));
+        let first = work(&one).await?;
+        sqlx::query("UPDATE jobs.job SET lease_until = clock_timestamp(), visible_at = clock_timestamp()").execute(events).await?;
+        let taken = work(&two).await?;
+        assert_eq!((&taken.lease.id, taken.position, taken.lease.attempt.get()), (&first.lease.id, Some(0), 2));
+        assert_eq!(completed(&one, &first, Outcome::Completed).await.err().and_then(|error| error.code()), Some(ErrorCode::LeaseExpired), "only the replacement can settle the record");
+        completed(&two, &taken, Outcome::Completed).await?;
+        Ok(())
     })
-    .await?;
-    assert_eq!(read.0, ("lost".to_owned(), "applied".to_owned(), "applied".to_owned()), "no entry completes before it was handed, and the second entry of a window parks once the first completed");
-    assert_eq!(read.1, (vec![(2, 2)], true, "applied".to_owned()), "a retry of the third entry counts a second attempt under a fresh delivery, which completes it");
-    assert_eq!(read.2, (vec![(6, 1)], 3), "positions 3 to 5 gone past retention are skipped and counted where earlier entries stay");
-    Ok(())
+    .await
 }
 
 #[tokio::test]
-async fn stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_reports_the_gap() -> Result<(), Failed> {
-    let trimmed = streamed("stream-trim", async |events, _| {
-        let token = sqlx::query_scalar::<_, String>("SELECT jobs.acquire_group('activity', 'api/feed', true, '30 s')::text").fetch_one(events).await?;
-        sqlx::query("UPDATE jobs.consumer_group SET position = 4").execute(events).await?;
+async fn a_stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_reports_the_gap() -> Result<(), Failed> {
+    streamed("stream-trim", async |events| {
+        let reader = feed(events);
+        let first = work(&reader).await?;
         let location = QueueLocation::Local { retention: ACTIVITY.retention, senders: Vec::new() };
         let limited = QueueDefinition { name: ACTIVITY.name.to_owned(), stream: ACTIVITY.stream.map(|storage| StreamStorage { max_bytes: Some(NonZero::<u64>::MIN), ..storage }), location };
         Schema::default().define(events, &limited).await?;
         assert_eq!(Schema::default().queues(events).await?, [limited], "a changed limit is updated in place");
-        let unread = store(events).drop_expired_partitions().await?;
-        let kept = sqlx::query_scalar::<_, i64>("SELECT position FROM jobs.stream_record ORDER BY position").fetch_all(events).await?;
-        let read = sqlx::query_scalar::<_, i64>("SELECT position FROM jobs.fetch_records('activity', 'api/feed', $1::uuid, NULL, NULL, '30 s', 1)").bind(&token).fetch_one(events).await?;
-        Ok((unread, count(events, "SELECT dropped_records FROM jobs.stream").await?, kept, read, count(events, "SELECT dropped_records FROM jobs.consumer_group").await?))
-    })
-    .await?;
-    assert_eq!(trimmed, (16, 16, (20..25).collect(), 20, 16), "the two oldest whole partitions go counted unread, and the group's next read reports the 16 it never read");
-    Ok(())
-}
-
-#[tokio::test]
-async fn partition_detaches_while_a_group_reads_it_refusing_no_read_and_dropping_only_what_was_read() -> Result<(), Failed> {
-    let read = streamed("stream-detach", async |events, _| {
-        let token = sqlx::query_scalar::<_, String>("SELECT jobs.acquire_group('activity', 'api/feed', true, '1 min')::text").fetch_one(events).await?;
-        let mut reading = events.begin().await?;
-        let first = fetch(&mut *reading, &token, None, 10).await?;
-        let last = first.last().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
-        sqlx::query("UPDATE jobs.queue SET retention = '0 s' WHERE name = 'activity'").execute(events).await?;
-        let draining = store(events);
-        let trimmed = draining.drop_expired_partitions();
-        let reading_on = async {
-            await_lock(events, "%detach partition%", true).await?;
-            let beside = sqlx::query_scalar::<_, i64>("SELECT position FROM jobs.stream_record ORDER BY position").fetch_all(events).await?;
-            let second = fetch(&mut *reading, &token, Some((10, &last)), 10).await?;
-            let end = second.last().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
-            sqlx::query("SELECT jobs.renew_group('activity', 'api/feed', $1::uuid, '1 min', 20, $2::uuid)").bind(&token).bind(&end).execute(&mut *reading).await?;
-            reading.commit().await?;
-            Ok::<_, Failed>((beside, second))
-        };
-        let (unread, read_on) = tokio::join!(trimmed, reading_on);
-        let ((beside, second), unread) = (read_on?, unread?);
-        let kept = sqlx::query_scalar::<_, i64>("SELECT position FROM jobs.stream_record ORDER BY position").fetch_all(events).await?;
-        let positions = iter::chain(&first, &second).map(|(position, _, _)| *position).collect::<Vec<_>>();
-        Ok((positions, beside, (unread, kept)))
-    })
-    .await?;
-    let (reads, visible, trimmed) = read;
-    assert_eq!(reads, (0..20).collect::<Vec<_>>(), "the reader's windows go on in order across the detach");
-    assert_eq!(visible, (10..25).collect::<Vec<_>>(), "new snapshots exclude only the partition whose detach is already committed");
-    assert_eq!(trimmed, (0, (20..25).collect()), "the two whole partitions past retention go, every entry of them read");
-    Ok(())
-}
-
-#[tokio::test]
-async fn stream_worker_hands_its_group_the_log_in_order_one_entry_at_a_time() -> Result<(), Failed> {
-    let handed = streamed("stream-worker", async |events, _| {
-        let reader = store(&events).stream(ACTIVITY.name.to_owned(), "api/feed".to_owned(), InitialPosition::Start, WorkerConfig::default());
-        let payloads = stream::iter(1..=3)
-            .then(async |position| {
-                let entry = work(&reader).await?;
-                let number = entry.decode::<Numbered>()?.number;
-                completed(&reader, &entry, Outcome::Completed).await?;
-                let committed = count(events, "SELECT position FROM jobs.consumer_group").await?;
-                assert_eq!((entry.position, committed), (Some(position - 1), position), "completion acknowledges the delivered position and commits the next cursor");
-                Ok::<_, Failed>(number)
-            })
-            .try_collect::<Vec<_>>()
-            .await?;
-        reader.shutdown(Shutdown::default());
-        let ended = reader.poll(NONE).await?;
-        let kept = sqlx::query_as::<_, (i64, bool)>("SELECT position, token IS NULL FROM jobs.consumer_group").fetch_one(events).await?;
-        let database = store(&events);
-        let resumed = database.stream(ACTIVITY.name.to_owned(), "api/feed".to_owned(), InitialPosition::At(8), WorkerConfig::default());
-        let audit = database.stream(ACTIVITY.name.to_owned(), "audit/feed".to_owned(), InitialPosition::At(8), WorkerConfig { stream_commit: CommitPolicy::Windowed, ..WorkerConfig::default() });
-        let next = work(&resumed).await?;
-        let WorkerEvent::Work(selected) = audit.poll(Poll { slots: 2 }).await? else {
-            return Err(io::Error::other("the explicitly positioned group received no entry").into());
-        };
-        assert_eq!((next.position, next.decode::<Numbered>()?.number), (Some(3), 4));
-        assert_eq!((selected.position, selected.decode::<Numbered>()?.number), (Some(8), 9));
-        tokio::try_join!(completed(&resumed, &next, Outcome::Completed), completed(&audit, &selected, Outcome::Completed))?;
-        let cursors = "SELECT name, position, token IS NULL FROM jobs.consumer_group ORDER BY name";
-        assert_eq!(
-            sqlx::query_as::<_, (String, i64, bool)>(cursors).fetch_all(events).await?,
-            [("api/feed".to_owned(), 4, false), ("audit/feed".to_owned(), 8, false)],
-            "immediate completion advances its group while the partial window remains pending"
-        );
-        resumed.shutdown(Shutdown::default());
-        audit.shutdown(Shutdown::default());
-        let (resumed, audit) = tokio::try_join!(resumed.poll(NONE), audit.poll(NONE))?;
-        assert_matches!((resumed, audit), (WorkerEvent::Shutdown, WorkerEvent::Shutdown));
-        assert_eq!(
-            sqlx::query_as::<_, (String, i64, bool)>(cursors).fetch_all(events).await?,
-            [("api/feed".to_owned(), 4, true), ("audit/feed".to_owned(), 9, true)],
-            "shutdown flushes the completed prefix of the window and releases both group leases"
-        );
-        Ok((payloads, matches!(ended, WorkerEvent::Shutdown), kept))
-    })
-    .await?;
-    assert_eq!(handed, (vec![1, 2, 3], true, (3, true)), "the group's first three entries in log order, kept and released by its shutdown");
-    Ok(())
-}
-
-#[tokio::test]
-async fn stream_worker_losing_its_lease_resumes_at_the_group_s_committed_position() -> Result<(), Failed> {
-    streamed("stream-takeover", async |events, _| {
-        time::timeout(Duration::from_secs(15), async {
-            let reader = store(&events).stream(ACTIVITY.name.to_owned(), "api/feed".to_owned(), InitialPosition::Start, WorkerConfig::default());
-            let first = work(&reader).await?;
-            let cursor =
-                sqlx::query_as::<_, (i64, Option<i64>)>("SELECT position, delivered_through FROM jobs.consumer_group WHERE stream = 'activity' AND name = 'api/feed'").fetch_one(events).await?;
-            assert_eq!((first.decode::<Numbered>()?.number, first.position, cursor), (1, Some(0), (0, Some(0))), "the handler holds exactly the first entry");
-
-            let mut handoff = events.begin().await?;
-            sqlx::query("UPDATE jobs.consumer_group SET leased_until = clock_timestamp() WHERE stream = 'activity' AND name = 'api/feed'").execute(&mut *handoff).await?;
-            let token = sqlx::query_scalar::<_, String>("SELECT jobs.acquire_group('activity', 'api/feed', true, '1 min')::text").fetch_one(&mut *handoff).await?;
-            handoff.commit().await?;
-            let (repeated, settled) = (fetch(events, &token, None, 1).await?, completed(&reader, &first, Outcome::Completed).await);
-            assert_eq!(settled.err().and_then(|error| error.code()), Some(ErrorCode::LeaseExpired), "only the replacement can settle the first entry");
-            let [(0, retried, 2)] = repeated.as_slice() else { return Err(io::Error::other(format!("the replacement did not retry position zero: {repeated:?}")).into()) };
-            let later = fetch(events, &token, Some((1, retried)), 1).await?;
-            let [(1, delivery, 1)] = later.as_slice() else { return Err(io::Error::other(format!("the replacement did not reach position one: {later:?}")).into()) };
-            let released = sqlx::query_scalar::<_, String>("SELECT jobs.renew_group('activity', 'api/feed', $1::uuid, '0 s', 2, $2::uuid)::text").bind(&token).bind(delivery).fetch_one(events).await?;
-            assert_eq!(released, "applied", "the replacement commits both entries before releasing its lease");
-            let third = work(&reader).await?;
-            assert_eq!((third.decode::<Numbered>()?.number, third.position, third.lease.attempt.get()), (3, Some(2), 1), "the worker rejoins at the group's committed position");
-            completed(&reader, &third, Outcome::Completed).await?;
-            reader.shutdown(Shutdown::default());
-            assert_matches!(reader.poll(NONE).await?, WorkerEvent::Shutdown);
+        let options = PgConnectOptions::clone(&events.connect_options());
+        let shutdown = CancellationToken::new();
+        let relaying = OutboxRelay::new(options, Schema::default());
+        let trimmed = async {
+            while count(events, "SELECT min(position) FROM jobs.stream_record").await? < 20 {
+                time::sleep(Duration::from_millis(50)).await;
+            }
+            shutdown.cancel();
             Ok::<_, Failed>(())
-        })
-        .await
-        .map_err(|_| io::Error::other("stream lease takeover did not finish within its bound"))?
+        };
+        let (relayed, trimmed) = tokio::join!(relaying.run(&[], shutdown.clone()), trimmed);
+        relayed?;
+        trimmed?;
+        completed(&reader, &first, Outcome::Completed).await?;
+        assert_eq!(work(&reader).await?.position, Some(20));
+        assert_eq!(count(events, "SELECT dropped_records FROM jobs.consumer_group").await?, 19, "the group's next read reports the records it never read");
+        Ok(())
+    })
+    .await
+}
+
+// --- [WAKING]
+
+#[tokio::test]
+async fn a_listening_worker_sleeps_until_the_next_job_is_due() -> Result<(), Failed> {
+    on("due", async |server| {
+        let pool = server.database("due", &[UPLOADS], &[]).await?;
+        let direct = PgConnectOptions::clone(&pool.connect_options());
+        let working = PgPoolOptions::new().max_connections(1).connect_with(direct.clone().application_name("worker")).await?;
+        let worker = store(&working).with_notifications(direct).queue(UPLOADS.name.to_owned(), WorkerConfig::default());
+        let delay = const { PositiveDuration::new(Duration::from_secs(8)).unwrap() };
+        let sent = Schema::default().send(&pool, UPLOADS.name, &NewJob::new(&serde_json::json!({ "n": 1 }))?.with_delay(delay)).await?;
+        let asked = async || sqlx::query_scalar::<_, String>("SELECT query_start::text FROM pg_stat_activity WHERE application_name = 'worker'").fetch_one(&pool).await;
+        let started = time::Instant::now();
+        let mut receiving = core::pin::pin!(work(&worker));
+        assert!(time::timeout(Duration::from_secs(2), &mut receiving).await.is_err(), "the job is not due");
+        let before = asked().await?;
+        assert!(time::timeout(Duration::from_secs(4), &mut receiving).await.is_err(), "the job is not due");
+        assert_eq!(asked().await?, before, "an idle worker asks nothing before the next job is due");
+        let received = receiving.await?;
+        assert_eq!(received.lease.id, sent);
+        assert!((7..10).contains(&started.elapsed().as_secs()), "the job comes when it is due");
+        completed(&worker, &received, Outcome::Completed).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<(), Failed> {
+    on("late-queue", async |server| {
+        let api = server.database("late_api", &[], &[(UPLOADS.name, "media", None)]).await?;
+        let media = server.database("late_media", &[TRANSCODED], &[]).await?;
+        sqlx::query("SELECT jobs.send('uploads', '{\"n\":1}')").execute(&api).await?;
+        let [source, target] = [&api, &media].map(|pool| OutboxRelay::new(PgConnectOptions::clone(&pool.connect_options()), Schema::default()));
+        let shutdown = CancellationToken::new();
+        let targets = [target];
+        let defining = async {
+            time::sleep(Duration::from_secs(3)).await;
+            let location = QueueLocation::Local { retention: UPLOADS.retention, senders: Vec::new() };
+            Schema::default().define(&media, &QueueDefinition { name: UPLOADS.name.to_owned(), stream: None, location }).await?;
+            let received = time::timeout(Duration::from_secs(3), async {
+                while count(&media, "SELECT count(*) FROM jobs.job").await? == 0 {
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok::<_, Failed>(())
+            })
+            .await;
+            shutdown.cancel();
+            received?
+        };
+        let (relayed, received) = tokio::join!(source.run(&targets, shutdown.clone()), defining);
+        relayed?;
+        received
     })
     .await
 }
@@ -1072,12 +965,11 @@ async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_no
             .try_collect::<()>()
             .await?;
         sqlx::query("UPDATE jobs.job SET state = 'done', finished_at = clock_timestamp() - interval '2 s', delivery = NULL, lease_until = NULL WHERE message->>'n' = '1'").execute(&jobs).await?;
-        let removed = Schema::default().delete_expired(&jobs).await?;
+        let removed = sqlx::query_as::<_, (i32, i32, i32, i32)>("SELECT * FROM jobs.delete_expired()").fetch_one(&jobs).await?;
         Ok((removed, sqlx::query_as::<_, (String, i64)>("SELECT (SELECT string_agg(message->>'n', ',') FROM jobs.job), (SELECT count(*) FROM jobs.workflow_step)").fetch_one(&jobs).await?))
     })
     .await?;
-    let removed = Expired { jobs: 1, signals: 0, messages: 0, records: 0 };
-    assert_eq!(swept, (removed, ("2".to_owned(), 1)), "the finished job past retention goes with its operation, and the unfinished run 2 keeps its own");
+    assert_eq!(swept, ((1, 0, 0, 0), ("2".to_owned(), 1)), "the finished job past retention goes with its operation, and the unfinished run 2 keeps its own");
     Ok(())
 }
 
@@ -1090,10 +982,10 @@ async fn the_visibility_floor_waits_on_an_open_writer_of_jobs_and_on_no_reader_s
         sqlx::query("SELECT count(*) FROM jobs.job").execute(&mut *reading).await?;
         let mut writing = pool.begin().await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":\"C\"}')").execute(&mut *writing).await?;
-        let recorded = Schema::default().advance_visibility_floor(&pool).await?;
-        let held = Schema::default().advance_visibility_floor(&pool).await?;
+        let recorded = sqlx::query_scalar::<_, bool>("SELECT jobs.advance_visibility_floor()").fetch_one(&pool).await?;
+        let held = sqlx::query_scalar::<_, bool>("SELECT jobs.advance_visibility_floor()").fetch_one(&pool).await?;
         writing.commit().await?;
-        let raised = Schema::default().advance_visibility_floor(&pool).await?;
+        let raised = sqlx::query_scalar::<_, bool>("SELECT jobs.advance_visibility_floor()").fetch_one(&pool).await?;
         let message = sqlx::query_scalar::<_, String>("SELECT message::text FROM jobs.lease('uploads', 5, 1, '1 min', NULL)").fetch_one(&pool).await?;
         reading.rollback().await?;
         Ok(((recorded, held, raised), message))

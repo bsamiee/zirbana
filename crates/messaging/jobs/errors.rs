@@ -9,29 +9,13 @@ use crate::workflow::Operation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "kebab-case")]
 pub enum ErrorCode {
-    Closed,
     LeaseExpired,
     UnknownQueue,
     InvalidArgument,
     NonDeterministic,
     WrongQueueKind,
-    Unreachable,
-    Rollback,
-    Resources,
     Unavailable,
-    OperatorIntervention,
-    System,
     Refused,
-}
-
-impl ErrorCode {
-    #[must_use]
-    pub const fn is_transient(self) -> bool {
-        match self {
-            Self::Unreachable | Self::Rollback | Self::Resources | Self::Unavailable | Self::OperatorIntervention | Self::System => true,
-            Self::Closed | Self::LeaseExpired | Self::UnknownQueue | Self::InvalidArgument | Self::NonDeterministic | Self::WrongQueueKind | Self::Refused => false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -44,23 +28,13 @@ pub enum JobsError {
     WorkerStopped { source: Option<Arc<JoinError>> },
     #[error("the store returned an unexpected reply")]
     UnexpectedReply,
-    #[error("this delivery cannot {operation}")]
+    #[error("this worker's store cannot {operation}")]
     UnsupportedOperation { operation: &'static str },
-    #[error("stream position {position} exceeds the supported range")]
-    Position { position: u64 },
-    #[error("the payload could not be encoded")]
-    Payload { source: Arc<serde_json::Error> },
-    #[error("the payload could not be decoded")]
-    Decode { source: Arc<serde_path_to_error::Error<serde_json::Error>> },
-    #[cfg(feature = "postgres")]
-    #[error("invalid job identity {id}")]
-    JobIdentity { id: String, source: uuid::Error },
+    #[error("a payload is not the JSON it stands for")]
+    Payload { source: Arc<serde_path_to_error::Error<serde_json::Error>> },
     #[cfg(feature = "postgres")]
     #[error("PostgreSQL did not confirm the commit")]
     CommitUnknown { source: Arc<sqlx::Error> },
-    #[cfg(feature = "postgres")]
-    #[error("PostgreSQL did not confirm the send of {id}")]
-    SendUnconfirmed { id: String, source: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
     #[error("the store answered {code}")]
     Store { code: ErrorCode, source: Arc<sqlx::Error> },
@@ -72,34 +46,30 @@ impl JobsError {
         match self {
             Self::NonDeterministic { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
-            Self::UnsupportedOperation { .. } | Self::Position { .. } => Some(ErrorCode::InvalidArgument),
+            Self::UnsupportedOperation { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::Store { code, .. } => Some(*code),
-            #[cfg(feature = "postgres")]
-            Self::CommitUnknown { .. } | Self::SendUnconfirmed { .. } | Self::JobIdentity { .. } => None,
-            Self::WorkerStopped { .. } | Self::UnexpectedReply | Self::Payload { .. } | Self::Decode { .. } => None,
+            _ => None,
         }
     }
 
     #[must_use]
-    pub const fn is_transient(&self) -> bool { matches!(self.code(), Some(code) if code.is_transient()) }
+    pub const fn is_transient(&self) -> bool { matches!(self.code(), Some(ErrorCode::Unavailable)) }
 
-    #[cfg(feature = "postgres")]
-    #[must_use]
-    pub fn database_error(&self) -> Option<&sqlx::postgres::PgDatabaseError> {
-        match self {
-            Self::Store { source, .. } | Self::CommitUnknown { source } | Self::SendUnconfirmed { source, .. } => source.as_database_error()?.try_downcast_ref(),
-            _ => None,
+    pub(crate) const fn is_unconfirmed(&self) -> bool {
+        cfg_select! {
+            feature = "postgres" => matches!(self, Self::CommitUnknown { .. }),
+            _ => false,
         }
     }
 }
 
 impl From<serde_json::Error> for JobsError {
-    fn from(source: serde_json::Error) -> Self { Self::Payload { source: Arc::new(source) } }
+    fn from(source: serde_json::Error) -> Self { serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source).into() }
 }
 
 impl From<serde_path_to_error::Error<serde_json::Error>> for JobsError {
-    fn from(source: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Decode { source: Arc::new(source) } }
+    fn from(source: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Payload { source: Arc::new(source) } }
 }
 
 #[derive(Debug, thiserror::Error)]

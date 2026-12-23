@@ -1,4 +1,5 @@
-create index job_ready on jobs.job (queue, visible_at, id) where state = 'waiting';
+create index job_ready on jobs.job (queue, stream_group, visible_at, id) where state = 'waiting';
+create index job_ordered on jobs.job (queue, stream_group, ordering_key, stream_position) where state = 'waiting' and stream_group <> '';
 create unique index job_key on jobs.job (queue, key) where state = 'waiting' and key is not null;
 create index job_finished on jobs.job (finished_at) where state <> 'waiting';
 create index attempt_result_recorded on jobs.attempt_result (recorded_at);

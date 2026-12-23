@@ -8,10 +8,9 @@ use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::error::Category;
 use zirbana_jobs::bindings::{Queue, Source, Stream, WorkerOptions};
-use zirbana_jobs::dead_letters::{DeadLetterCause, Replay};
 use zirbana_jobs::{
-    Cancellation, CancellationReason, Completion, DeadLetter, Envelope, HandlerRequest, HandlerResponse, InitialPosition, Lease, NewJob, Outcome, Poll, PositiveDuration, RetryPolicy, Shutdown,
-    SignalResult, StreamOrigin, WorkerConfig, WorkerEvent,
+    Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, Envelope, HandlerRequest, HandlerResponse, InitialPosition, Lease, NewJob, Outcome, Poll, PositiveDuration, Replay,
+    RetryPolicy, Shutdown, SignalResult, StreamOrigin, WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Failed, decoded};
 
@@ -61,8 +60,8 @@ fn queue_opening_preserves_retention_version_and_retry_defaults() -> Result<(), 
     assert_eq!((bare.version.as_deref(), full.version.as_deref()), (None, Some("build-7")), "the journal version survives opening");
     let config = decoded::<WorkerConfig>(r#"{"lease":"4s","poll_interval":"20ms","timeout":"1s","retry":{"attempts":2},"version":"release-4"}"#)?;
     assert_eq!(
-        (config.lease.map(PositiveDuration::get), config.poll_interval.map(PositiveDuration::get), config.timeout.map(PositiveDuration::get), config.retry.attempts.get(), config.version.as_deref()),
-        (Some(Duration::from_secs(4)), Some(Duration::from_millis(20)), Some(Duration::from_secs(1)), 2, Some("release-4")),
+        (config.lease.get(), config.poll_interval.get(), config.timeout.map(PositiveDuration::get), config.retry.attempts.get(), config.version.as_deref()),
+        (Duration::from_secs(4), Duration::from_millis(20), Some(Duration::from_secs(1)), 2, Some("release-4")),
         "worker configuration preserves each independently declared timing and version",
     );
     Ok(())

@@ -8,8 +8,9 @@ use rstest::rstest;
 use tokio::runtime::Builder;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_jobs::dead_letters::{DeadLetterCause, Replay};
-use zirbana_jobs::{HandlerRequest, HandlerResponse, InitialPosition, JobsError, MemoryQueue, MemoryStream, NewJob, Outcome, PositiveDuration, Shutdown, SignalResult, StreamRecord, WorkerConfig};
+use zirbana_jobs::{
+    DeadLetterCause, HandlerRequest, HandlerResponse, InitialPosition, JobsError, MemoryQueue, MemoryStream, NewJob, Outcome, PositiveDuration, Replay, Shutdown, SignalResult, WorkerConfig,
+};
 use zirbana_jobs_tests::{Case, Failed, ONE, completed, work};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -39,12 +40,12 @@ async fn queue_contract(#[case] case: Case) -> Result<(), Failed> { case.run(&Me
 async fn a_retained_stream_lease_keeps_its_failure_payload_after_the_record_ages_out() -> Result<(), Failed> {
     let lifetime = Duration::from_secs(1);
     let stream = MemoryStream::new("changes", const { PositiveDuration::new(Duration::from_secs(1)).unwrap() });
-    let _record = stream.append(StreamRecord::new(&73_u32)?);
+    let _record = stream.append(NewJob::new(&73_u32)?);
     let indexed = stream.worker("index".to_owned(), InitialPosition::Start, WorkerConfig::default());
     let delivered = work(&indexed).await?;
     assert_eq!((delivered.position, delivered.decode::<u32>()?), (Some(0), 73));
     time::advance(lifetime).await;
-    let _next_record = stream.append(StreamRecord::new(&74_u32)?);
+    let _next_record = stream.append(NewJob::new(&74_u32)?);
     let exported = stream.worker("export".to_owned(), InitialPosition::Start, WorkerConfig::default());
     let next = work(&exported).await?;
     assert_eq!((next.position, next.decode::<u32>()?), (Some(1), 74));
@@ -57,6 +58,35 @@ async fn a_retained_stream_lease_keeps_its_failure_payload_after_the_record_ages
     completed(&exported, &next, Outcome::Completed).await?;
     indexed.close(Shutdown::default()).await?;
     exported.close(Shutdown::default()).await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn replicas_of_a_group_share_a_stream_and_records_of_one_key_stay_in_order() -> Result<(), Failed> {
+    let stream = MemoryStream::new("changes", PositiveDuration::week());
+    let append = |key: Option<&str>, number: u32| Ok::<_, Failed>(stream.append(NewJob { key: key.map(str::to_owned), ..NewJob::new(&number)? }));
+    for (key, number) in [(Some("cart"), 1), (Some("cart"), 2), (None, 3)] {
+        append(key, number)?;
+    }
+    let replica = || stream.worker("index".to_owned(), InitialPosition::Start, WorkerConfig::default());
+    let (one, two) = (replica(), replica());
+    let first = work(&one).await?;
+    let unkeyed = work(&two).await?;
+    assert_eq!((first.decode::<u32>()?, unkeyed.decode::<u32>()?), (1, 3), "the second replica passes the record held back by its key");
+    append(Some("order"), 4)?;
+    completed(&two, &unkeyed, Outcome::Completed).await?;
+    let other = work(&two).await?;
+    assert_eq!(other.decode::<u32>()?, 4, "another key continues");
+    completed(&one, &first, Outcome::Failed).await?;
+    let next = work(&one).await?;
+    assert_eq!((next.decode::<u32>()?, next.position), (2, Some(1)), "a dead letter lets its key continue");
+    completed(&one, &next, Outcome::Completed).await?;
+    completed(&two, &other, Outcome::Completed).await?;
+    let groups = stream.statistics().consumer_groups;
+    assert_matches!(groups.as_slice(), [group] if (group.position, group.lag, group.leased) == (4, 0, 0));
+    assert!(stream.seek("index", InitialPosition::At(3)), "an idle group moves with its workers running");
+    assert_eq!(work(&one).await?.decode::<u32>()?, 4);
+    assert!(!stream.seek("index", InitialPosition::Start), "a group with a record in hand stays");
     Ok(())
 }
 

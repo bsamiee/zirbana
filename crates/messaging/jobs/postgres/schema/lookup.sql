@@ -1,12 +1,3 @@
-create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null, partition_size bigint default 200000, max_bytes bigint default null) returns void language sql as $$
-    insert into jobs.queue (name, stream, retention, senders, remote_app)
-        values (define_queue.name, define_queue.stream, coalesce(define_queue.retention, '7 days'), define_queue.senders, define_queue.remote_app)
-        on conflict (name) do update set stream = excluded.stream, retention = coalesce(define_queue.retention, queue.retention), senders = excluded.senders, remote_app = excluded.remote_app;
-    insert into jobs.stream (name, partition_size, max_bytes)
-        select define_queue.name, define_queue.partition_size, define_queue.max_bytes where define_queue.stream and define_queue.remote_app is null
-        on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
-$$;
-
 create or replace function jobs.find_queue(name text) returns jobs.queue language plpgsql stable as $$
 declare
     named jobs.queue;
@@ -37,9 +28,7 @@ begin
             using errcode = 'JB005';
     end if;
     if named.stream <> require_local_queue.stream then
-        raise exception '%', case when named.stream then format('%s is a stream, which groups read and no lease takes', require_local_queue.name)
-                                  else format('%s is a queue, which leases take and no group reads', require_local_queue.name) end
-            using errcode = 'JB005';
+        raise exception '% is a %', require_local_queue.name, case when named.stream then 'stream' else 'queue' end using errcode = 'JB005';
     end if;
     return named;
 end $$;
@@ -70,4 +59,22 @@ $$;
 
 create or replace function jobs.notify_relay(remote_queue text) returns void language sql as $$
     select pg_notify(jobs.channel(null), notify_relay.remote_queue)
+$$;
+
+create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null, partition_size bigint default 200000, max_bytes bigint default null) returns void language sql as $$
+    insert into jobs.queue (name, stream, retention, senders, remote_app)
+        values (define_queue.name, define_queue.stream, coalesce(define_queue.retention, '7 days'), define_queue.senders, define_queue.remote_app)
+        on conflict (name) do update set stream = excluded.stream, retention = coalesce(define_queue.retention, queue.retention), senders = excluded.senders, remote_app = excluded.remote_app;
+    insert into jobs.stream (name, partition_size, max_bytes)
+        select define_queue.name, define_queue.partition_size, define_queue.max_bytes where define_queue.stream and define_queue.remote_app is null
+        on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
+    select jobs.notify_workers('');
+$$;
+
+create or replace function jobs.finished_through(held jobs.consumer_group) returns bigint language sql stable as $$
+    select coalesce(min(j.stream_position), held.position) from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.state = 'waiting'
+$$;
+
+create or replace function jobs.has_unread(held jobs.consumer_group) returns boolean language sql stable as $$
+    select held.position < s.next_position and held.position - jobs.finished_through(held) < s.partition_size from jobs.stream s where s.name = held.stream
 $$;

@@ -30,9 +30,9 @@ begin
         taken := taken || entry.id;
         spent := spent + entry.size;
     end loop;
-    with gone as (delete from jobs.stream_buffer i where i.id = any(taken) returning i.id, i.sent_at, i.payload, i.headers)
-    insert into jobs.stream_record (stream, position, id, sent_at, payload, headers)
-        select append_records.stream, target.next_position + row_number() over (order by g.sent_at, g.id) - 1, g.id, g.sent_at, g.payload, g.headers from gone g;
+    with gone as (delete from jobs.stream_buffer i where i.id = any(taken) returning i.id, i.key, i.sent_at, i.payload, i.headers)
+    insert into jobs.stream_record (stream, position, id, key, sent_at, payload, headers)
+        select append_records.stream, target.next_position + row_number() over (order by g.sent_at, g.id) - 1, g.id, g.key, g.sent_at, g.payload, g.headers from gone g;
     get diagnostics given = row_count;
     update jobs.stream h set next_position = h.next_position + given where h.name = append_records.stream;
     if given > 0 then
@@ -47,148 +47,67 @@ create or replace function jobs.resolve_position(stream text, from_start boolean
     from jobs.stream h where h.name = resolve_position.stream
 $$;
 
-create or replace function jobs.acquire_group(stream text, group_name text, from_start boolean, lease interval, at_position bigint default null) returns uuid language plpgsql as $$
+create or replace function jobs.lease_records(stream text, group_name text, attempts int, wanted int, lease interval, version text, from_start boolean, at_position bigint)
+    returns table (id uuid, delivery uuid, attempt int, enqueued_at timestamptz, headers jsonb, message json, stream_position bigint) language plpgsql as $$
+#variable_conflict use_column
 declare
-    taken uuid := uuidv7();
+    held jobs.consumer_group;
+    first_retained bigint;
+    taken int;
 begin
-    perform jobs.require_local_queue(acquire_group.stream, true);
+    return query select * from jobs.lease(lease_records.stream, lease_records.attempts, lease_records.wanted, lease_records.lease, lease_records.version, lease_records.group_name);
+    get diagnostics taken = row_count;
+    if taken = lease_records.wanted then
+        return;
+    end if;
     insert into jobs.consumer_group (stream, name, position)
-        values (acquire_group.stream, acquire_group.group_name, jobs.resolve_position(acquire_group.stream, acquire_group.from_start, acquire_group.at_position))
-        on conflict do nothing;
-    update jobs.consumer_group r set token = taken, leased_until = clock_timestamp() + acquire_group.lease
-        where r.stream = acquire_group.stream and r.name = acquire_group.group_name and (r.token is null or r.leased_until <= clock_timestamp());
-    return case when found then taken end;
+        values (lease_records.stream, lease_records.group_name, jobs.resolve_position(lease_records.stream, lease_records.from_start, lease_records.at_position)) on conflict do nothing;
+    select * into held from jobs.consumer_group g where g.stream = lease_records.stream and g.name = lease_records.group_name for update;
+    if not jobs.has_unread(held) or (select q.paused from jobs.queue q where q.name = lease_records.stream) then
+        return;
+    end if;
+    first_retained := coalesce((select min(r.position) from jobs.stream_record r where r.stream = lease_records.stream and r.position >= held.position),
+                               (select s.next_position from jobs.stream s where s.name = lease_records.stream));
+    with unread as materialized (
+        select r.* from jobs.stream_record r where r.stream = lease_records.stream and r.position >= first_retained order by r.position limit lease_records.wanted - taken
+    ), fed as (
+        insert into jobs.job as j (id, queue, message, headers, visible_at, enqueued_at, stream_group, stream_position, ordering_key)
+            select md5(r.id::text || '/' || held.name)::uuid, r.stream, r.payload, r.headers, jobs.visible_after(null), r.sent_at, held.name, r.position, r.key from unread r
+        on conflict (id) do update set state = 'waiting', attempt = 0, delivery = null, lease_until = null, replayed = 0, visible_at = excluded.visible_at, finished_at = null, dead_cause = null, cancelled = false
+            where j.state <> 'waiting'
+    )
+    update jobs.consumer_group g
+        set position = coalesce((select max(r.position) + 1 from unread r), first_retained), dropped_records = g.dropped_records + first_retained - held.position
+        where g.stream = lease_records.stream and g.name = lease_records.group_name;
+    return query select * from jobs.lease(lease_records.stream, lease_records.attempts, lease_records.wanted - taken, lease_records.lease, lease_records.version, lease_records.group_name);
+end $$;
+
+create or replace function jobs.clear_group(stream text, group_name text) returns boolean language plpgsql as $$
+begin
+    perform jobs.require_local_queue(clear_group.stream, true);
+    perform from jobs.consumer_group g where g.stream = clear_group.stream and g.name = clear_group.group_name for update;
+    if not found or exists (select from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting' and j.lease_until > clock_timestamp()) then
+        return false;
+    end if;
+    delete from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting';
+    return true;
 end $$;
 
 create or replace function jobs.seek(stream text, group_name text, from_start boolean, at_position bigint) returns boolean language plpgsql as $$
 begin
-    perform jobs.require_local_queue(seek.stream, true);
-    update jobs.consumer_group r set position = jobs.resolve_position(seek.stream, seek.from_start, seek.at_position),
-                               delivered_through = null, token = null, leased_until = null, attempt = 0, retry_at = null, retried_delivery = null
-        where r.stream = seek.stream and r.name = seek.group_name and (r.leased_until is null or r.leased_until <= clock_timestamp());
-    return found;
+    if not jobs.clear_group(seek.stream, seek.group_name) then
+        return false;
+    end if;
+    update jobs.consumer_group g set position = jobs.resolve_position(seek.stream, seek.from_start, seek.at_position) where g.stream = seek.stream and g.name = seek.group_name;
+    perform jobs.notify_workers(seek.stream);
+    return true;
 end $$;
 
-create or replace function jobs.delivery_id(token uuid, "position" bigint, attempt int) returns uuid language sql immutable as $$
-    select md5(concat_ws('/', delivery_id.token, delivery_id."position", delivery_id.attempt))::uuid
-$$;
-
-create or replace function jobs.lock_group(stream text, group_name text, token uuid) returns jobs.consumer_group language plpgsql as $$
-declare
-    got jobs.consumer_group;
+create or replace function jobs.delete_group(stream text, group_name text) returns boolean language plpgsql as $$
 begin
-    select * into got from jobs.consumer_group r where r.stream = lock_group.stream and r.name = lock_group.group_name for update;
-    if (found and got.token is not distinct from lock_group.token and got.leased_until > clock_timestamp()) is not true then
-        raise exception 'token % of group % no longer holds stream %', lock_group.token, lock_group.group_name, lock_group.stream using errcode = 'JB001';
+    if not jobs.clear_group(delete_group.stream, delete_group.group_name) then
+        return false;
     end if;
-    return got;
-end $$;
-
-create or replace function jobs.advance_group(got jobs.consumer_group, "position" bigint, skipped bigint) returns jobs.consumer_group language sql as $$
-    update jobs.consumer_group r set position = advance_group."position", attempt = case when advance_group."position" <= coalesce(r.delivered_through, -1) then 1 else 0 end,
-                               dropped_records = r.dropped_records + advance_group.skipped, retry_at = null, retried_delivery = null
-        where r.stream = (advance_group.got).stream and r.name = (advance_group.got).name
-        returning r.*
-$$;
-
-create or replace function jobs.commit_through(got jobs.consumer_group, commit_position bigint, commit_delivery uuid) returns jobs.consumer_group language plpgsql as $$
-begin
-    if commit_through.commit_position is null or commit_through.commit_position <= got.position then
-        return got;
-    end if;
-    if (commit_through.commit_delivery is not distinct from jobs.delivery_id(got.token, commit_through.commit_position - 1, case when commit_through.commit_position - 1 = got.position then got.attempt else 1 end)
-        and commit_through.commit_position - 1 <= coalesce(got.delivered_through, -1)) is not true then
-        raise exception 'delivery % holds no entry below % of group % on stream %', commit_through.commit_delivery, commit_through.commit_position, got.name, got.stream using errcode = 'JB001';
-    end if;
-    return jobs.advance_group(got, commit_through.commit_position, 0);
-end $$;
-
-create or replace function jobs.fetch_records(stream text, group_name text, token uuid, commit_position bigint, commit_delivery uuid, lease interval, batch_size int)
-    returns table ("position" bigint, id uuid, delivery uuid, attempt int, sent_at timestamptz, headers jsonb, payload json) language plpgsql as $$
-#variable_conflict use_column
-declare
-    got jobs.consumer_group := jobs.commit_through(jobs.lock_group(fetch_records.stream, fetch_records.group_name, fetch_records.token), fetch_records.commit_position, fetch_records.commit_delivery);
-    low bigint := coalesce((select min(l.position) from jobs.stream_record l where l.stream = fetch_records.stream and l.position >= got.position),
-                           (select h.next_position from jobs.stream h where h.name = fetch_records.stream));
-    gap bigint := greatest(low - got.position, 0);
-    budget bigint := pg_size_bytes(current_setting('work_mem'));
-    bound int;
-    taken jobs.stream_record[];
-begin
-    if gap > 0 then
-        got := jobs.advance_group(got, got.position + gap, gap);
-    end if;
-    update jobs.consumer_group r set leased_until = clock_timestamp() + fetch_records.lease where r.stream = fetch_records.stream and r.name = fetch_records.group_name returning * into got;
-    if got.retry_at > clock_timestamp() then
-        return;
-    end if;
-    bound := case when got.position <= coalesce(got.delivered_through, -1) then 1 else fetch_records.batch_size end;
-    select coalesce(array_agg(w.entry order by (w.entry).position), '{}') into taken
-        from (select l as entry, sum(octet_length(l.payload::text)::bigint + octet_length(l.headers::text)
-              + 2 * octet_length(l.id::text) + pg_column_size(l.position) + pg_column_size(l.sent_at) + pg_column_size(got.attempt)) over (order by l.position) as spent
-              from jobs.stream_record l where l.stream = fetch_records.stream and l.position >= got.position order by l.position limit bound) w
-        where w.spent <= budget or (w.entry).position = got.position;
-    if cardinality(taken) > 0 and taken[1].position = got.position then
-        update jobs.consumer_group r set attempt = r.attempt + 1 where r.stream = fetch_records.stream and r.name = fetch_records.group_name returning * into got;
-    end if;
-    update jobs.consumer_group r set delivered_through = greatest(coalesce(r.delivered_through, -1), coalesce(taken[cardinality(taken)].position, -1)),
-                              retry_at = null
-        where r.stream = fetch_records.stream and r.name = fetch_records.group_name;
-    return query
-    select t.position, md5(t.id::text || '/' || fetch_records.group_name)::uuid,
-           jobs.delivery_id(got.token, t.position, case when t.position = got.position then got.attempt else 1 end),
-           case when t.position = got.position then got.attempt else 1 end, t.sent_at, t.headers::jsonb, t.payload
-    from unnest(taken) t order by t.position;
-end $$;
-
-create or replace function jobs.renew_group(stream text, group_name text, token uuid, lease interval, commit_position bigint, commit_delivery uuid) returns jobs.lease_status language plpgsql as $$
-declare
-    got jobs.consumer_group;
-begin
-    got := jobs.commit_through(jobs.lock_group(renew_group.stream, renew_group.group_name, renew_group.token), renew_group.commit_position, renew_group.commit_delivery);
-    update jobs.consumer_group r set token = case when renew_group.lease > '0' then r.token end, leased_until = case when renew_group.lease > '0' then clock_timestamp() + renew_group.lease end
-        where r.stream = renew_group.stream and r.name = renew_group.group_name;
-    return 'applied';
-exception when sqlstate 'JB001' then
-    return 'lost';
-end $$;
-
-create or replace function jobs.settle_record(stream text, group_name text, token uuid, commit_position bigint, commit_delivery uuid, "position" bigint, delivery uuid, disposition text, delay interval) returns jobs.lease_status
-    language plpgsql as $$
-declare
-    subject uuid := md5(jsonb_build_array(settle_record.stream, settle_record.group_name, settle_record."position")::text)::uuid;
-    receipt jobs.attempt_result;
-    got jobs.consumer_group;
-    logged jobs.stream_record;
-begin
-    perform from jobs.consumer_group r where r.stream = settle_record.stream and r.name = settle_record.group_name for update;
-    select * into receipt from jobs.attempt_result s where s.job = subject and s.delivery = settle_record.delivery;
-    if found then
-        return case when (receipt.disposition, receipt.delay) is not distinct from (settle_record.disposition, settle_record.delay) then 'applied' else 'lost' end;
-    end if;
-    got := jobs.commit_through(jobs.lock_group(settle_record.stream, settle_record.group_name, settle_record.token), settle_record.commit_position, settle_record.commit_delivery);
-    if (got.position = settle_record."position" and got.position <= got.delivered_through
-        and settle_record.delivery = jobs.delivery_id(got.token, got.position, got.attempt)) is not true then
-        raise exception 'delivery % holds no entry % of group % on stream %', settle_record.delivery, settle_record."position", settle_record.group_name, settle_record.stream using errcode = 'JB001';
-    end if;
-    case settle_record.disposition
-        when 'done' then perform jobs.advance_group(got, got.position + 1, 0);
-        when 'retry' then
-            update jobs.consumer_group r set retry_at = clock_timestamp() + settle_record.delay, retried_delivery = settle_record.delivery
-                where r.stream = settle_record.stream and r.name = settle_record.group_name;
-        else
-            select * into logged from jobs.stream_record l where l.stream = settle_record.stream and l.position = settle_record."position";
-            if found then
-                insert into jobs.job (id, queue, message, headers, state, attempt, visible_at, enqueued_at, finished_at, dead_cause, stream_group, stream_position)
-                    values (md5(logged.id::text || '/' || settle_record.group_name)::uuid, settle_record.stream, logged.payload, logged.headers,
-                            'dead', got.attempt, jobs.visible_after(null), logged.sent_at, clock_timestamp(), settle_record.disposition::jobs.dead_letter_cause,
-                            settle_record.group_name, settle_record."position")
-                    on conflict do nothing;
-            end if;
-            perform jobs.advance_group(got, got.position + 1, case when logged.id is null then 1 else 0 end);
-    end case;
-    insert into jobs.attempt_result (job, delivery, disposition, delay) values (subject, settle_record.delivery, settle_record.disposition, settle_record.delay);
-    return 'applied';
-exception when sqlstate 'JB001' then
-    return 'lost';
+    delete from jobs.consumer_group g where g.stream = delete_group.stream and g.name = delete_group.group_name;
+    return true;
 end $$;

@@ -1,8 +1,9 @@
 use core::fmt;
 use core::num::NonZero;
+use core::time::Duration;
 use std::sync::Arc;
 
-use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
@@ -35,23 +36,15 @@ pub struct Definition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Relay,
-    Worker,
-    Producer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Privileges {
     pub tables: &'static [&'static str],
     pub sequences: &'static [&'static str],
-    pub routines: Routines,
+    pub routines: Option<&'static [&'static str]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Routines {
-    All,
-    Named(&'static [&'static str]),
+impl Privileges {
+    pub const WORKER: Self = Self { tables: &["SELECT", "INSERT", "UPDATE", "DELETE"], sequences: &["USAGE", "SELECT"], routines: None };
+    pub const PRODUCER: Self = Self { tables: &[], sequences: &[], routines: Some(&["send", "signal"]) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,14 +54,10 @@ pub struct QueueDefinition {
     pub location: QueueLocation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StreamStorage {
-    pub partition_size: NonZero<u32>,
+    pub partition_size: NonZero<u32> = const { NonZero::new(200_000).unwrap() },
     pub max_bytes: Option<NonZero<u64>>,
-}
-
-impl Default for StreamStorage {
-    fn default() -> Self { Self { partition_size: const { NonZero::new(200_000).unwrap() }, max_bytes: None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,17 +67,6 @@ pub enum QueueLocation {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Role {
-    #[must_use]
-    pub const fn privileges(self) -> Option<Privileges> {
-        match self {
-            Self::Relay => None,
-            Self::Worker => Some(Privileges { tables: &["SELECT", "INSERT", "UPDATE", "DELETE"], sequences: &["USAGE", "SELECT"], routines: Routines::All }),
-            Self::Producer => Some(Privileges { tables: &[], sequences: &[], routines: Routines::Named(&["send", "signal"]) }),
-        }
-    }
-}
 
 impl Default for Schema {
     fn default() -> Self { Self(DEFAULT_NAME.into()) }
@@ -128,46 +106,28 @@ impl Schema {
         Ok(absent)
     }
 
-    pub async fn queues<'executor>(&self, executor: impl PgExecutor<'executor>) -> Result<Vec<QueueDefinition>, JobsError> {
-        #[derive(FromRow)]
-        struct Row {
-            name: String,
-            stream: bool,
-            remote_app: Option<String>,
-            retention: i64,
-            senders: Vec<String>,
-            partition_size: Option<i64>,
-            max_bytes: Option<i64>,
-        }
-        let rows = sqlx::query_as::<_, Row>(self.sql(
-            "SELECT q.name, q.stream, q.remote_app, (extract(epoch FROM q.retention) * 1000000)::bigint AS retention, q.senders, s.partition_size, s.max_bytes
+    pub async fn queues(&self, executor: impl PgExecutor<'_>) -> Result<Vec<QueueDefinition>, JobsError> {
+        let rows = sqlx::query_as::<_, (String, Option<String>, i64, Vec<String>, bool, Option<i64>, Option<i64>)>(self.sql(
+            "SELECT q.name, q.remote_app, (extract(epoch FROM q.retention) * 1000000)::bigint, q.senders, q.stream, s.partition_size, s.max_bytes
              FROM jobs.queue q LEFT JOIN jobs.stream s ON s.name = q.name AND q.stream AND q.remote_app IS NULL ORDER BY q.name",
         ));
-        rows.fetch_all(executor)
-            .await?
-            .into_iter()
-            .map(|Row { name, stream, remote_app, retention, senders, partition_size, max_bytes }| {
-                let default = StreamStorage::default();
-                let storage = StreamStorage {
-                    partition_size: partition_size.and_then(|size| NonZero::new(u32::try_from(size).ok()?)).unwrap_or(default.partition_size),
-                    max_bytes: max_bytes.and_then(|bytes| NonZero::new(u64::try_from(bytes).ok()?)),
-                };
-                let location = match remote_app {
-                    Some(app) => QueueLocation::Remote { app },
-                    None => QueueLocation::Local {
-                        retention: u64::try_from(retention)
-                            .ok()
-                            .and_then(|micros| PositiveDuration::new(core::time::Duration::from_micros(micros)))
-                            .ok_or_else(|| sqlx::Error::Decode(format!("queue {name} has no positive retention").into()))?,
-                        senders,
-                    },
-                };
-                Ok(QueueDefinition { name, stream: stream.then_some(storage), location })
-            })
-            .collect()
+        let queue = |(name, remote_app, retention, senders, is_stream, partition_size, max_bytes): (String, Option<String>, i64, Vec<String>, bool, Option<i64>, Option<i64>)| {
+            let storage = is_stream.then(|| StreamStorage {
+                partition_size: partition_size.and_then(|size| NonZero::new(u32::try_from(size).ok()?)).unwrap_or(StreamStorage::default().partition_size),
+                max_bytes: max_bytes.and_then(|bytes| NonZero::new(u64::try_from(bytes).ok()?)),
+            });
+            let retention = u64::try_from(retention).ok().map(Duration::from_micros).and_then(PositiveDuration::new);
+            let location = match (remote_app, retention) {
+                (Some(app), _) => QueueLocation::Remote { app },
+                (None, Some(retention)) => QueueLocation::Local { retention, senders },
+                (None, None) => return Err(sqlx::Error::Decode(format!("queue {name} has no positive retention").into()).into()),
+            };
+            Ok(QueueDefinition { name, stream: storage, location })
+        };
+        rows.fetch_all(executor).await?.into_iter().map(queue).collect()
     }
 
-    pub async fn define<'executor>(&self, executor: impl PgExecutor<'executor>, queue: &QueueDefinition) -> Result<(), JobsError> {
+    pub async fn define(&self, executor: impl PgExecutor<'_>, queue: &QueueDefinition) -> Result<(), JobsError> {
         let QueueDefinition { name, stream, location } = queue;
         let (retention, senders, app) = match location {
             QueueLocation::Local { retention, senders } => (Some(retention.get()), senders.as_slice(), None),

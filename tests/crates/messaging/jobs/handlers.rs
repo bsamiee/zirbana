@@ -15,8 +15,7 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use zirbana_jobs::dead_letters::DeadLetterCause;
-use zirbana_jobs::{CancellationReason, HandlerRequest, HandlerResponse, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, SignalResult, WorkerConfig};
+use zirbana_jobs::{CancellationReason, DeadLetterCause, HandlerRequest, HandlerResponse, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, SignalResult, WorkerConfig};
 use zirbana_jobs_tests::{Failed, completed, work};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -152,7 +151,7 @@ async fn typed_steps_recover_one_effect_through_sleep_and_wait() -> Result<(), F
 async fn a_handler_continues_the_trace_of_its_send() -> Result<(), Failed> {
     set_text_map_propagator(TraceContextPropagator::new());
     let provider = SdkTracerProvider::builder().build();
-    let _subscriber = tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("jobs"))).set_default();
+    tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("jobs"))).init();
     let trace = || Span::current().context().span().span_context().trace_id();
     let queue = MemoryQueue::new(PositiveDuration::week());
     let sent = tracing::info_span!("send").in_scope(|| {

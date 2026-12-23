@@ -1,3 +1,5 @@
+pub(crate) mod stream;
+
 use core::num::NonZero;
 use core::time::Duration;
 use core::{iter, mem};
@@ -11,11 +13,9 @@ use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::dead_letters::{DeadLetter, DeadLetterCause, DeadLetterFilter, Replay};
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
-use crate::job::{Envelope, JobStatus, Lease};
-use crate::queue::{NewJob, QueueKind};
+use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, JobStatus, Lease, NewJob, Replay, StreamOrigin};
 use crate::retry::Attempts;
 use crate::statistics::{Queue, Snapshot};
 use crate::worker::driver::Store;
@@ -62,6 +62,7 @@ impl JobState {
 struct StoredJob {
     issued: u64,
     key: Option<String>,
+    origin: Option<StreamOrigin>,
     enqueued: Timestamp,
     headers: BTreeMap<String, String>,
     payload: Box<RawValue>,
@@ -73,6 +74,10 @@ struct StoredJob {
     run_version: Option<String>,
 }
 
+impl StoredJob {
+    fn is_unread(&self, horizon: Instant) -> bool { self.origin.is_some() && self.attempt == 0 && matches!(self.state, JobState::Waiting { visible, delivery: None } if visible <= horizon) }
+}
+
 #[derive(Debug)]
 pub(crate) struct QueueState {
     retention: Duration,
@@ -81,6 +86,8 @@ pub(crate) struct QueueState {
     visible: BTreeMap<(Instant, u64), String>,
     finished: BTreeMap<(Instant, u64), String>,
     keys: BTreeMap<String, String>,
+    ordered: BTreeMap<String, BTreeSet<i64>>,
+    dropped: u64,
     signals: BTreeMap<String, (Instant, Box<RawValue>)>,
     versions: BTreeMap<String, u64>,
     last_scheduled_at: Option<Timestamp>,
@@ -96,7 +103,7 @@ impl MemoryQueue {
     pub fn new(retention: PositiveDuration) -> Self { Self { state: Arc::new(Mutex::new(QueueState::new(retention))), changed: watch::Sender::new(()) } }
 
     #[must_use]
-    pub fn worker(&self, config: WorkerConfig) -> Worker { Worker::spawn(Store::Memory { queue: self.clone(), version: config.version.clone() }, self.changed.subscribe(), QueueKind::Queue, config) }
+    pub fn worker(&self, config: WorkerConfig) -> Worker { Worker::spawn(Store::Memory { queue: self.clone(), version: config.version.clone() }, self.changed.subscribe(), config) }
 
     #[must_use]
     pub fn send(&self, message: NewJob) -> String {
@@ -167,6 +174,8 @@ impl QueueState {
             visible: BTreeMap::new(),
             finished: BTreeMap::new(),
             keys: BTreeMap::new(),
+            ordered: BTreeMap::new(),
+            dropped: 0,
             signals: BTreeMap::new(),
             versions: BTreeMap::new(),
             last_scheduled_at: None,
@@ -178,32 +187,26 @@ impl QueueState {
 
     pub(crate) fn send(&mut self, job: NewJob, now: Instant, wall: Timestamp) -> String {
         self.delete_expired(now);
-        let NewJob { payload, key, delay, headers } = job;
-        match key.as_ref().and_then(|named| self.keys.get(named)) {
+        match job.key.as_ref().and_then(|key| self.keys.get(key)) {
             Some(held) => held.clone(),
             None => {
-                let id = self.issue();
-                self.keys.extend(key.iter().map(|named| (named.clone(), id.clone())));
-                let visible = now + delay.map_or(Duration::ZERO, PositiveDuration::get);
-                self.visible.insert((visible, self.issued), id.clone());
+                let id = uuid::Uuid::now_v7().to_string();
+                self.keys.extend(job.key.iter().map(|key| (key.clone(), id.clone())));
                 let enqueued = Timestamp::new(wall.as_second(), wall.subsec_microsecond() * 1_000).unwrap_or(wall);
-                let stored = StoredJob {
-                    issued: self.issued,
-                    key,
-                    enqueued,
-                    headers,
-                    payload,
-                    attempt: 0,
-                    state: JobState::Waiting { visible, delivery: None },
-                    steps: Vec::new(),
-                    replayed: 0,
-                    lease_version: None,
-                    run_version: None,
-                };
-                self.jobs.insert(id.clone(), stored);
+                self.insert(id.clone(), job, None, enqueued, now);
                 id
             }
         }
+    }
+
+    fn insert(&mut self, id: String, NewJob { payload, key, delay, headers }: NewJob, origin: Option<StreamOrigin>, enqueued: Timestamp, now: Instant) {
+        self.issued += 1;
+        let visible = now + delay.map_or(Duration::ZERO, PositiveDuration::get);
+        self.visible.insert((visible, self.issued), id.clone());
+        origin.iter().zip(&key).for_each(|(origin, key)| self.ordered.entry(key.clone()).or_default().extend([origin.position]));
+        let state = JobState::Waiting { visible, delivery: None };
+        let stored = StoredJob { issued: self.issued, key, origin, enqueued, headers, payload, attempt: 0, state, steps: Vec::new(), replayed: 0, lease_version: None, run_version: None };
+        self.jobs.insert(id, stored);
     }
 
     pub(crate) fn enqueue_scheduled(&mut self, slot: Timestamp, first: bool, now: Instant, wall: Timestamp) -> Timestamp {
@@ -227,9 +230,13 @@ impl QueueState {
             return (Vec::new(), None);
         }
         let latest = version.is_some_and(|named| self.versions.get(named).is_none_or(|first| self.versions.values().all(|active| active <= first)));
-        let compatible = |job: &StoredJob| latest || job.run_version.as_deref().is_none_or(|journal| Some(journal) == version);
+        let is_first = |ordered: &BTreeMap<String, BTreeSet<i64>>, job: &StoredJob| {
+            let positions = job.origin.as_ref().zip(job.key.as_ref()).and_then(|(origin, key)| Some((origin.position, *ordered.get(key)?.first()?)));
+            positions.is_none_or(|(position, first)| position <= first)
+        };
+        let compatible = |ordered: &BTreeMap<String, BTreeSet<i64>>, job: &StoredJob| (latest || job.run_version.as_deref().is_none_or(|journal| Some(journal) == version)) && is_first(ordered, job);
         let leased = iter::from_fn(|| {
-            let (at, id) = self.visible.range(..=(now, u64::MAX)).find(|(_, id)| self.jobs.get(id.as_str()).is_some_and(compatible)).map(|(&at, id)| (at, id.clone()))?;
+            let (at, id) = self.visible.range(..=(now, u64::MAX)).find(|(_, id)| self.jobs.get(id.as_str()).is_some_and(|job| compatible(&self.ordered, job))).map(|(&at, id)| (at, id.clone()))?;
             self.visible.remove(&at);
             match self.jobs.get(&id).map(|job| job.attempt < attempts.get()) {
                 None => Some(None),
@@ -238,7 +245,7 @@ impl QueueState {
                     Some(None)
                 }
                 Some(true) => {
-                    let delivery = self.issue();
+                    let delivery = uuid::Uuid::now_v7().to_string();
                     let job = self.jobs.get_mut(&id)?;
                     job.attempt += 1;
                     let attempt = NonZero::new(job.attempt)?;
@@ -249,17 +256,15 @@ impl QueueState {
                     job.state = JobState::Waiting { visible: until, delivery: Some(delivery.clone()) };
                     self.visible.insert((until, job.issued), id.clone());
                     let lease = Lease { id, delivery, attempt };
-                    Some(Some(Envelope { lease, enqueued: job.enqueued, position: None, headers: job.headers.clone(), payload: job.payload.clone() }))
+                    Some(Some(Envelope { lease, enqueued: job.enqueued, position: job.origin.as_ref().map(|origin| origin.position), headers: job.headers.clone(), payload: job.payload.clone() }))
                 }
             }
         })
         .flatten()
         .take(NonZero::<usize>::from(count).get())
         .collect::<Vec<_>>();
-        version.filter(|_| !leased.is_empty()).into_iter().for_each(|named| {
-            self.versions.entry(named.to_owned()).or_insert(self.issued);
-        });
-        let again = self.visible.iter().find(|(_, id)| self.jobs.get(id.as_str()).is_some_and(compatible)).map(|((at, _), _)| *at);
+        version.filter(|named| !leased.is_empty() && !self.versions.contains_key(*named)).into_iter().for_each(|named| self.route_to_version(named.to_owned()));
+        let again = self.visible.iter().find(|(_, id)| self.jobs.get(id.as_str()).is_some_and(|job| compatible(&self.ordered, job))).map(|((at, _), _)| *at);
         (leased, again)
     }
 
@@ -452,7 +457,7 @@ impl QueueState {
                     finished,
                     headers: job.headers.clone(),
                     payload: job.payload.clone(),
-                    stream: None,
+                    stream: job.origin.clone(),
                 })
             })
             .collect()
@@ -493,27 +498,26 @@ impl QueueState {
     pub(crate) fn replay(&mut self, id: &str, now: Instant) -> Replay {
         self.delete_expired(now);
         match self.jobs.get_mut(id) {
-            Some(StoredJob { issued, key, attempt, state: JobState::Finished { at, status: JobStatus::Failed { .. } }, replayed, .. }) => match key.as_ref().and_then(|key| self.keys.get(key)) {
-                Some(_) => Replay::KeyInUse,
-                None => {
-                    self.keys.extend(key.iter().map(|key| (key.clone(), id.to_owned())));
-                    self.finished.remove(&(*at, *issued));
-                    *attempt = 0;
-                    *replayed = 0;
-                    self.make_visible(id, now);
-                    Replay::Queued
-                }
-            },
+            Some(StoredJob { issued, key, origin, attempt, state: JobState::Finished { at, status: JobStatus::Failed { .. } }, replayed, .. }) =>
+                match key.as_ref().filter(|key| origin.is_none() && self.keys.contains_key(*key)) {
+                    Some(_) => Replay::KeyInUse,
+                    None => {
+                        key.iter().for_each(|key| match origin {
+                            None => drop(self.keys.insert(key.clone(), id.to_owned())),
+                            Some(origin) => self.ordered.entry(key.clone()).or_default().extend([origin.position]),
+                        });
+                        self.finished.remove(&(*at, *issued));
+                        *attempt = 0;
+                        *replayed = 0;
+                        self.make_visible(id, now);
+                        Replay::Queued
+                    }
+                },
             Some(_) | None => Replay::Unavailable,
         }
     }
 
     // --- [TRANSITIONS]
-
-    fn issue(&mut self) -> String {
-        self.issued += 1;
-        uuid::Uuid::now_v7().to_string()
-    }
 
     fn leased_job(&mut self, id: &str, delivery: &str, now: Instant) -> Option<&mut StoredJob> {
         self.jobs.get_mut(id).filter(|job| matches!(&job.state, JobState::Waiting { visible, delivery: Some(held) } if held == delivery && *visible > now))
@@ -531,13 +535,20 @@ impl QueueState {
         self.jobs.get_mut(id).into_iter().for_each(|job| {
             job.state.visible().into_iter().for_each(|previous| drop(self.visible.remove(&(previous, job.issued))));
             job.state = JobState::Finished { at: now, status };
-            job.key.as_ref().into_iter().for_each(|key| drop(self.keys.remove(key)));
+            job.key.iter().for_each(|key| match &job.origin {
+                None => drop(self.keys.remove(key)),
+                Some(origin) => self.ordered.get_mut(key).into_iter().for_each(|positions| positions.retain(|position| *position != origin.position)),
+            });
             self.finished.insert((now, job.issued), id.to_owned());
         });
     }
 
     fn delete_expired(&mut self, now: Instant) {
         now.checked_sub(self.retention).into_iter().for_each(|horizon| {
+            while let Some(id) = self.visible.first_key_value().map(|(_, id)| id.clone()).filter(|id| self.jobs.get(id).is_some_and(|job| job.is_unread(horizon))) {
+                self.finish(&id, JobStatus::Cancelled { at: Timestamp::MIN }, horizon);
+                self.dropped += 1;
+            }
             while self.finished.first_key_value().is_some_and(|(&(at, _), _)| at <= horizon) {
                 self.finished.pop_first().into_iter().for_each(|(_, id)| drop(self.jobs.remove(&id)));
             }

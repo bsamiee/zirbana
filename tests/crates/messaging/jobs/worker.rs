@@ -8,9 +8,9 @@ use std::task::Wake;
 use rstest::rstest;
 use tokio::sync::Notify;
 use tokio::time::{self, Instant};
-use zirbana_jobs::dead_letters::DeadLetterCause;
 use zirbana_jobs::{
-    Attempts, Cancellation, CancellationReason, HandlerRequest, JobsError, Lease, MemoryQueue, NewJob, Outcome, Poll, PositiveDuration, RetryPolicy, Shutdown, Worker, WorkerConfig, WorkerEvent,
+    Attempts, Cancellation, CancellationReason, DeadLetterCause, HandlerRequest, JobsError, Lease, MemoryQueue, NewJob, Outcome, Poll, PositiveDuration, RetryPolicy, Shutdown, Worker, WorkerConfig,
+    WorkerEvent,
 };
 use zirbana_jobs_tests::{Failed, ONE, completed, work};
 
@@ -75,7 +75,7 @@ async fn timeout_cancels_a_handler_and_the_lease_remains_held_until_expiry() -> 
     let lease = Duration::from_secs(12);
     let timeout = Duration::from_secs(4);
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let worker = queue.worker(WorkerConfig { timeout: PositiveDuration::new(timeout), lease: PositiveDuration::new(lease), ..WorkerConfig::default() });
+    let worker = queue.worker(WorkerConfig { timeout: PositiveDuration::new(timeout), lease: PositiveDuration::new(lease).unwrap_or(PositiveDuration::MAX), ..WorkerConfig::default() });
     let start = Instant::now();
     let inside_id = queue.send(NewJob::new(&73)?);
     let lapsing_id = queue.send(NewJob::new(&74)?);
@@ -120,7 +120,7 @@ async fn repeated_lease_expiry_buries_exhausted_work_and_allows_the_next_job() -
     let timeout = Duration::from_secs(4);
     let worker_config = WorkerConfig {
         timeout: PositiveDuration::new(timeout),
-        lease: PositiveDuration::new(lease),
+        lease: PositiveDuration::new(lease).unwrap_or(PositiveDuration::MAX),
         retry: RetryPolicy { attempts: const { Attempts::new(2).unwrap() }, ..RetryPolicy::default() },
         ..WorkerConfig::default()
     };
@@ -186,14 +186,10 @@ async fn buffered_work_is_cancelled_when_first_handed_after_its_timeout() -> Res
     assert_eq!(&initial.lease.id, &first, "the first slot takes the older send");
     completed(&worker, &initial, Outcome::Completed).await?;
     let at = start + timeout + Duration::from_secs(1);
-    let handing = async {
-        time::sleep_until(at).await;
-        work(&worker).await
-    };
-    let (cancel, held) = tokio::join!(answer(&worker, NONE), handing);
-    let held = held?;
+    time::sleep_until(at).await;
+    let held = work(&worker).await?;
     assert_eq!((&held.lease.id, held.lease.attempt.get(), Instant::now()), (&second, 1, at), "the second slot remains buffered past its timeout");
-    assert_cancel(cancel?, &held.lease, CancellationReason::Timeout);
+    assert_cancel(answer(&worker, NONE).await?, &held.lease, CancellationReason::Timeout);
     completed(&worker, &held, Outcome::Completed).await?;
     Ok(())
 }
@@ -206,7 +202,7 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
     let lease = Duration::from_secs(12);
     let limit = Duration::from_secs(2);
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let worker = queue.worker(WorkerConfig { timeout: PositiveDuration::new(limit), lease: PositiveDuration::new(lease), ..WorkerConfig::default() });
+    let worker = queue.worker(WorkerConfig { timeout: PositiveDuration::new(limit), lease: PositiveDuration::new(lease).unwrap_or(PositiveDuration::MAX), ..WorkerConfig::default() });
     let id = queue.send(NewJob::new(&73)?);
     {
         let mut dropped = core::pin::pin!(worker.poll(ONE));
@@ -224,27 +220,11 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
         time::sleep_until(leased_at + unread_for).await
     };
 
-    match unread_for.cmp(&limit) {
-        core::cmp::Ordering::Less => {
-            let restored = work(&worker).await?;
-            assert_eq!((&restored.lease.id, restored.lease.attempt.get()), (&id, 1), "the unanswered poll spent no attempt and the unread answer is reusable");
-            assert_cancel(answer(&worker, NONE).await?, &restored.lease, CancellationReason::Timeout);
-            assert_eq!(leased_at.elapsed(), limit, "rehanding a delivery keeps its original timeout");
-            completed(&worker, &restored, Outcome::Completed).await?;
-        }
-        core::cmp::Ordering::Equal | core::cmp::Ordering::Greater => {
-            let cancelled = answer(&worker, ONE).await?;
-            let restored = work(&worker).await?;
-            assert_matches!(
-                cancelled,
-                WorkerEvent::Cancel(Cancellation { lease: expired, reason: CancellationReason::Timeout }) if expired.id == id
-                        && expired.attempt.get() == 1 && expired.delivery != restored.lease.delivery,
-                "dropping the unread timed-out answer still delivers its cancellation",
-            );
-            assert_eq!((&restored.lease.id, restored.lease.attempt.get(), leased_at.elapsed()), (&id, 2, lease), "the timed-out delivery is issued again only at its lease expiry");
-            completed(&worker, &restored, Outcome::Completed).await?;
-        }
-    }
+    let restored = work(&worker).await?;
+    assert_eq!((&restored.lease.id, restored.lease.attempt.get()), (&id, 1), "the unanswered poll spent no attempt and the unread answer is reusable");
+    assert_cancel(answer(&worker, NONE).await?, &restored.lease, CancellationReason::Timeout);
+    assert_eq!(leased_at.elapsed(), limit.max(unread_for), "an unread delivery keeps its original timeout");
+    completed(&worker, &restored, Outcome::Completed).await?;
     Ok(())
 }
 
