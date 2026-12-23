@@ -51,7 +51,7 @@ use zirbana_placement::resources::resolved;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, Host, PinnedImage, RegistryError};
 
-use crate::document::decode;
+use crate::fixtures::decode;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

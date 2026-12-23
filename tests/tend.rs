@@ -30,7 +30,7 @@ use zirbana_machine::Machine;
 use zirbana_placement::resources::resolved;
 use zirbana_service_manager::{Installed, Manager, Scope, ServiceId, ServiceManager};
 
-use crate::document::decode;
+use crate::fixtures::decode;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

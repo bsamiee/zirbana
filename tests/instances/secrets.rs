@@ -5,8 +5,8 @@ use zirbana::reference::{Kind, Owner, ZoneId};
 use zirbana_deployment::accounts::credentials::{BACKBLAZE, CLOUDFLARE, CredentialSets, DIGITALOCEAN, R2, SPACES, Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
 
-use super::{Failure, observed, solved};
-use crate::document::{decode, thing};
+use crate::solutions::{observed, solved};
+use crate::fixtures::{decode, thing};
 
 // --- [REQUIREMENTS] --------------------------------------------------------------------
 
@@ -114,9 +114,9 @@ fn each_operation_requests_only_the_inputs_of_its_owners(
     #[case] text: &str,
     #[case] want: fn() -> Result<Vec<Required>, Refusal>,
     #[case(default(None))] variables: Option<(&[&str], &[&str])>,
-) -> Result<(), Failure> {
+) -> Result<(), Box<dyn core::error::Error>> {
     let document = decode(text)?;
-    let environment = document.environments.first().ok_or(Failure::Environment)?;
+    let environment = document.environments.first().ok_or("the fixture requires an environment")?;
     let placement = solved(&document, environment, observed(environment))?;
     let expected = want()?;
     let expected = |operation| expected.iter().filter(|requirement| requirement.first <= operation).map(|requirement| (requirement.value.clone(), requirement.owner.clone())).collect();

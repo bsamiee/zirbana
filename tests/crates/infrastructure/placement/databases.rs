@@ -10,13 +10,16 @@ use zirbana::names::{Folder, Name};
 use zirbana::reference::{Id, Owner};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana::service::ServiceKind;
+use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::{Home, Share, ShareKind, Work};
 
-use super::{Failure, app};
-use crate::document::{assert_refusals, checked, decode};
+use super::app;
+use crate::Failure;
+use crate::fixtures::decode;
+use crate::refusals::{assert_refusals, checked};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -75,7 +78,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     ]
     .map(|share| (ServiceKind::RelationalDatabase, Member::Postgres, vec![share]));
     let definition = decode(&text)?;
-    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(Failure::Declaration)?;
+    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
     let got = instances.iter().map(|instance| (instance.category, instance.placed, instance.shares.clone())).sorted().collect::<Vec<_>>();
     assert_eq!(got, want.into_iter().sorted().collect::<Vec<_>>());
     let bindings = Bindings::new(&instances);
@@ -224,7 +227,7 @@ fn database_structure_resolves_from_its_app_or_definition_and_keeps_settings(
     let kind = ShareKind::Database { extensions: extensions.into_iter().collect(), settings, structure, .. };
     let want = Share { owner: of("portfolio", "db")?, kind, spelling: "portfolio_db".to_owned(), replicas: 1 };
     let definition = decode(&text)?;
-    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(Failure::Declaration)?;
+    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
     assert_eq!(instances.into_iter().flat_map(|instance| instance.shares).collect::<Vec<_>>(), vec![want], "{text}");
     Ok(())
 }

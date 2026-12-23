@@ -9569,6 +9569,7 @@ dependencies = [
  "nutype",
  "oci-spec",
  "petgraph",
+ "rstest",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -10022,6 +10023,7 @@ dependencies = [
 name = "zirbana-edge"
 version = "0.0.0"
 dependencies = [
+ "itertools 0.16.0",
  "reqwest",
  "secrecy",
  "serde",
@@ -10082,6 +10084,8 @@ dependencies = [
  "croner",
  "insta",
  "jiff 1.1.1",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "proptest",
  "rstest",
  "schemars 1.2.3",
@@ -10090,6 +10094,9 @@ dependencies = [
  "serde_path_to_error",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "zirbana-jobs",
 ]
 
@@ -10128,9 +10135,11 @@ dependencies = [
  "hex-literal",
  "nonempty-collections",
  "reqwest",
+ "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "zirbana-filesystem",
@@ -10155,6 +10164,7 @@ dependencies = [
  "oci-spec",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "rstest",
  "rustix",
  "semver",
  "serde",
@@ -10165,12 +10175,14 @@ dependencies = [
  "strum 0.28.0",
  "sysctl",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "uuid",
  "zirbana-filesystem",
  "zirbana-ssh",
+ "zirbana-ssh-tests",
  "zirbana-telemetry",
 ]
 
@@ -10300,13 +10312,17 @@ dependencies = [
  "microlp",
  "nonempty-collections",
  "petgraph",
+ "rstest",
  "rust_decimal",
  "secrecy",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "strum 0.28.0",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
+ "uuid",
  "validated",
  "zirbana",
 ]
@@ -10406,6 +10422,7 @@ dependencies = [
  "backon",
  "croner",
  "derive_more",
+ "fs-err",
  "futures",
  "hmac-sha256",
  "http",
@@ -10417,17 +10434,21 @@ dependencies = [
  "nonempty-collections",
  "petgraph",
  "plist",
+ "rstest",
  "rustix",
  "serde",
  "serde_json",
  "serde_with",
+ "shlex",
  "strum 0.28.0",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "validated",
  "zirbana-machine",
  "zirbana-ssh",
+ "zirbana-ssh-tests",
 ]
 
 [[package]]
@@ -10444,6 +10465,19 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zirbana-terminal",
+]
+
+[[package]]
+name = "zirbana-ssh-tests"
+version = "0.0.0"
+dependencies = [
+ "rand 0.10.5",
+ "rstest",
+ "russh",
+ "rustix",
+ "tokio",
+ "zirbana-ssh",
  "zirbana-terminal",
 ]
 

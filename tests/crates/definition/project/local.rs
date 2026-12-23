@@ -17,7 +17,9 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind};
 use zirbana::service::self_hosted::SelfHosted;
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
+use crate::assert_refused_at;
+use crate::fixtures::{decode, thing};
+use crate::refusals::{assert_refusals, checked};
 
 fn with_local(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#) }
 

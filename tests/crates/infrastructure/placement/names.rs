@@ -6,19 +6,22 @@ use zirbana::host::Os;
 use zirbana::provider::aws;
 use zirbana::reference::{Kind, Owner};
 use zirbana::service::{Form, ServiceKind};
+use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::services::Hosting;
 
-use super::{Failure, ONE, app, document, planned, realized};
-use crate::document::{assert_refusals, checked, decode, thing};
+use super::{ONE, app, document, planned, realized};
+use crate::Failure;
+use crate::fixtures::{decode, thing};
+use crate::refusals::{assert_refusals, checked};
 
 // --- [IDENTITIES] ----------------------------------------------------------------------
 
 #[test]
 fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(), Failure> {
-    let document = decode(include_str!("../fixtures/definitions/spellings-full/document.json"))?;
-    let resources = resolved(&document, Os::Linux).map_err(Failure::Declaration)?;
+    let document = decode(include_str!("../../../fixtures/definitions/spellings-full/document.json"))?;
+    let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
     let shares = resources
         .instances
         .iter()
@@ -78,7 +81,7 @@ fn reserved_bucket_names_are_refused_after_case_folding(#[case] application: &st
             assert_refusals(&text, |text| checked(text).map(|result| result.and_then(|document| resolved(&document, Os::Linux))), &[refused], key);
         }
         Some(spelling) => {
-            let resources = resolved(&decode(&text)?, Os::Linux).map_err(Failure::Declaration)?;
+            let resources = resolved(&decode(&text)?, Os::Linux).map_err(PlanError::Refused)?;
             let shares = resources.instances.iter().flat_map(|instance| &instance.shares).map(|share| (&share.owner, share.spelling.as_str())).collect::<Vec<_>>();
             assert_eq!(shares, [(&owner, spelling)]);
         }

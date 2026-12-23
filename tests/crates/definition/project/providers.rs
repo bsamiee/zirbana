@@ -4,7 +4,9 @@ use zirbana::machine::{ExistingPolicy, ProviderLocation, Server};
 use zirbana::names::Name;
 use zirbana::reference::{Kind, ZoneId};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, project, thing};
+use crate::assert_refused_at;
+use crate::fixtures::{project, thing};
+use crate::refusals::{assert_refusals, checked};
 
 fn backend(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio",{fields}}}"#) }
 

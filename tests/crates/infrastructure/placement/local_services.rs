@@ -18,7 +18,7 @@ use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
 
-use crate::document::checked;
+use crate::refusals::checked;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -100,7 +100,7 @@ fn portfolio_db() -> Result<Share, Refusal> {
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let want = alone(vec![postgres("main-app-portfolio-db", database("portfolio", "db", &[])?)?]);
-    assert_eq!(derived(include_str!("../fixtures/definitions/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
+    assert_eq!(derived(include_str!("../../../fixtures/definitions/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
     Ok(())
 }
 
@@ -119,7 +119,7 @@ fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(O
         instance("cache-app-resize-cache", ServiceKind::Cache, Member::Valkey, vec![share("resize", "cache", ShareKind::Prefix)?])?,
         instance("reverse-proxy", ServiceKind::ReverseProxy, Member::Traefik, vec![])?,
     ]);
-    let planned = derived(include_str!("../fixtures/definitions/needs-full/document.json"), system)?;
+    let planned = derived(include_str!("../../../fixtures/definitions/needs-full/document.json"), system)?;
     let held = planned.as_ref().map(|resources| {
         (
             resources.containers.iter().map(|container| (container.id.name().as_ref(), container.image.registry(), container.image.repository(), container.image.tag())).collect::<Vec<_>>(),
@@ -154,11 +154,11 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
         instance("key-value-app-portfolio-sessions", ServiceKind::KeyValue, redis_implementation, vec![portfolio("sessions", ShareKind::Prefix)?])?,
         instance("reverse-proxy", ServiceKind::ReverseProxy, Member::Traefik, vec![])?,
     ]);
-    let fixture = include_str!("../fixtures/definitions/portfolio/document.json");
+    let fixture = include_str!("../../../fixtures/definitions/portfolio/document.json");
     let mut declaration = zirbana::decoding::read::<serde_json::Value>(fixture.as_bytes())?;
     let processes = declaration.pointer_mut("/apps/0/processes").and_then(serde_json::Value::as_object_mut).ok_or("portfolio processes")?;
     assert_eq!(processes.insert("publish".to_owned(), serde_json::json!({"entry":["node","dist/publish.js"],"once":true})), None, "portfolio fixture already declares publish");
-    let document = crate::document::decode(&declaration.to_string())?;
+    let document = crate::fixtures::decode(&declaration.to_string())?;
     let document = Document { local: Local { members: members.to_vec(), ..document.local }, ..document };
     let planned = resolved(&document, Os::Linux).map(|resources| Resources { instances: sorted(resources.instances), ..resources });
     assert_eq!(planned, Ok(alone(want)), "local catalog overrides {members:?}");

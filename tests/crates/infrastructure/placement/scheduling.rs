@@ -17,8 +17,11 @@ use zirbana_placement::placement::placed;
 use zirbana_placement::scheduling::Workload;
 use zirbana_placement::services::Hosting;
 
-use super::{Failure, ONE, app, observed, planned, process, realized, solved};
-use crate::document::{assert_refusals, decode, thing};
+use super::{ONE, app, planned, realized};
+use crate::fixtures::{decode, thing};
+use crate::refusals::assert_refusals;
+use crate::solutions::{observed, solved};
+use crate::{Failure, process};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -138,7 +141,7 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     let (box_name, web) = (Name::try_new("box")?, Name::try_new("web")?);
     let mut evidence = observed(environment);
     evidence.machines.get_mut(&box_name).ok_or(Failure::Missing("box evidence"))?.available = false;
-    let intent = placed(&definition, environment).map_err(Failure::Declaration)?;
+    let intent = placed(&definition, environment).map_err(PlanError::Refused)?;
     let initial = intent.schedule(&definition, environment, evidence.clone())?;
     let unavailable = PlacementConflict::Unavailable { workload: workload.clone(), machine: box_name };
     let eligible = initial.eligibility(&workload).map(|(host, bounds)| (host.name().as_ref(), bounds)).collect::<BTreeMap<_, _>>();
