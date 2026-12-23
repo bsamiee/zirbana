@@ -1,20 +1,45 @@
-# Zirbana
+# [ZIRBANA]
 
-One typed definition should carry a company from a laptop to a regional deployment without moving application code. Keep the product independent of infrastructure frameworks and their providers.
+One typed definition and one Rust engine for a company's whole backend. Zirbana is a published product for any company, and nothing in it comes from the owner's accounts, machines or repositories.
 
-## Start here
+## [01]-[DOCUMENTS]
 
-- `docs/BRIEF.md` sets the first-release scope. `docs/SHAPE.md` describes the consumer contract. `docs/ARCHITECTURE.md` assigns behavior to code. `docs/PLAN.md` separates working capabilities from outstanding work.
-- Keep each decision with its subject. Update its consumers in the same change. Retire research, historical instructions, scratch output and superseded paths once their useful conclusions are in place.
-- Use the applicable language coding skill, `code:rebuild` for code and configuration, `code:reduce` for reductions and review, `code:test` for tests, and `writing:prose` for text. Use `terminal:history` for prior work, `search:code` for dependency sources and `search:web` for external facts.
+- [Brief](docs/BRIEF.md): product, principles, companies and scope
+- [Shape](docs/SHAPE.md): what a team writes, runs and receives
+- [Architecture](docs/ARCHITECTURE.md): roles, operation graph, contracts and packages
+- [Roadmap](docs/ROADMAP.md): unfinished work and its home
+- `docs/design/`: contract of each subject
+- `docs/quality/`: [Architecture](docs/quality/Architecture.md), [API](docs/quality/API.md), [FileOrganization](docs/quality/FileOrganization.md), [Naming](docs/quality/Naming.md), [Functional](docs/quality/Functional.md), [Rust](docs/quality/Rust.md)
 
-## Engineering
+## [02]-[DIRECTION]
 
-- Read the current owner SDK or specification. Use its types and operations directly. Keep protocol spelling at the boundary. Pin the newest usable releases including prereleases, declare direct dependencies where used and update the lock with them.
-- Follow `docs/quality/functional-code.md` and `docs/quality/Rust.md`. Construct valid values once. Combine independent diagnostics and short-circuit dependencies. Preserve each completed effect under its own identity. Derive limits and timings from the declaration, protocol or host.
-- Keep one public path per concept. Group code by behavior and ownership. Give roots real work or a small module tree. Remove duplicate layers, broad export lists, speculative extension points and compatibility paths. Update every caller.
-- Keep source commentary to section dividers and required tool directives. Use a section label in brackets with dashes to column 90 and a short label for a subgroup. Use domain names, no aliases, wildcard imports or `src` folders.
-- Describe infrastructure and database structure as desired state. Keep image builds in the engine and schema reconciliation against the live catalog. No loose Dockerfiles or ordered SQL updates.
-- Keep behavioral cases under `tests/`. Start from an independent expected result that a plausible mistake changes. Exercise a common contract once across implementations. Own fixtures and cleanup. Wait for evidence of the event and fail on deadline. A different failure cannot satisfy a refusal case.
-- Use native tool profiles for platforms and build modes. Keep local commands direct and CI for builds, releases and remote hosts. No hooks, parallel check scripts or production test paths.
-- Delegate by goal, context and scope. Read the edited files and reconcile interfaces before accepting the work.
+- Judge designs against the finished product and the ten companies. Code and plans that fall short are replaced, never extended or defended
+- Give every category a self-hosted implementation and hosted ones across providers. Supporting one provider alone is unfinished work
+- Never let one supplier imply another, become a default for its own sake or appear outside its module
+- Advance every category. No single subject, PostgreSQL and tests included, holds the others back
+- Finish capabilities through create, change, observe, move, recover and remove. Offer in the definition what the engine performs
+- Settle a question with an objective answer by research. Ask the owner about intent alone
+
+## [03]-[CODE]
+
+- Capability packages install alone, take plain values and never read the definition model
+- Give a capability with more than one implementation one trait and one module per implementation. Adding one edits its module and one registration
+- Call the owner's SDK, protocol or specification directly. Generate clients from the published specification where no SDK is maintained
+- Numbers a user can want to change are fields with a stated default. Derive every other limit, timeout and interval from the protocol, provider or target
+- Add an error type where a caller recovers differently, and an enum variant where a caller acts differently. Text alone earns neither
+- Report every fault of a user's definition together. Elsewhere return the first failure and keep completed results
+- Support the newest release alone. No path reads an earlier Zirbana layout, protocol or tool version
+- State the net lines a change adds. Growth beyond the capability it adds is a defect in the change
+
+## [04]-[TESTS]
+
+- Test what a user notices: data kept, a resource created once, a connection that works, a refusal before an effect
+- Exercise each provider operation against the real service, and each contract once over all its implementations
+- Delete tests of wording, constants, copied fields, generated text and compiler guarantees. Removal needs no replacement
+- Suites mirror package paths under `tests/`, own their fixtures and leave nothing behind
+
+## [05]-[DOCUMENTATION]
+
+- State the present rule in the subject's file and delete what it replaces in the same commit
+- Commits finishing roadmap rows delete them. No status reports, decision logs, research notes or process terms enter the repository
+- Run the `writing:prose` script over changed Markdown and source with `uv run --frozen --script`

@@ -1,56 +1,154 @@
-# How the engine works
+# [ARCHITECTURE]
 
-One Rust engine interprets the definition. A declaration package runs ordinary language code and emits a document. The engine resolves it, reads actual systems, plans changes and drives the systems that own each effect. Applications consume generated values. They do not load the engine to use their own database.
+One Rust engine reads the definition, compares it with real systems and drives the system owning each effect. Capabilities live in packages usable without the engine.
 
-## Ownership
+## [01]-[ROLES]
 
-| Crate | Owns |
-| --- | --- |
-| `zirbana-cli` | Arguments, declaration host invocation, diagnostics, process lifetime and exit status |
-| `zirbana-document` | Decoding, names, typed references, catalog, supported inputs, semantic refusals and schema description |
-| `zirbana-codegen` | Language builders and app interfaces derived from the description, including language-specific project layout |
-| `zirbana-session` | Local session protocol, socket ownership, connected and timed holds, fixture handles and cleanup after release |
-| `zirbana-plan` | Pure resolution of requests, placement, budgets, addressing, connection values and state units |
-| `zirbana-deployment` | Selection and ordering of effects, observations, executable actions, deployment records and reports |
-| `zirbana-state` | Ownership, credentials, port assignments, environment claims and file or object persistence |
-| `zirbana-shares` | Service-specific operations that give a request its database, role, prefix, bucket or router |
-| `zirbana-docker` | Local, guest and remote Engine endpoints, object identity, convergence, readiness, expiry and cleanup |
-| `zirbana-image` | Source identity, build inputs, registry resolution, image acquisition, BuildKit and transfer |
-| `zirbana-machine` | Linux prerequisites and the changes needed to make an SSH account usable |
-| `zirbana-files` | Durable directory creation, staged writes and atomic file replacement on the local host |
-| `zirbana-ssh` | Connections, commands, files, channel forwarding and cancellation |
-| `zirbana-supervisor` | launchd and systemd services, timers, files, observed state and process control |
-| `zirbana-terminal` | Terminal modes and cancellable interactive input and output |
-| `zirbana-vendors` | Cloud API clients, offer evidence, resource identity, DNS, network peers, hosted catalogs and secret inputs |
-| `zirbana-metrics` | Container, PostgreSQL, pooler and Redis observations, availability, history, Prometheus ingestion and OpenTelemetry transport |
-| `zirbana-worker` | In-memory and PostgreSQL work stores, deliveries, leases, settlement, retry, scheduling and durable steps |
+One binary runs in three roles:
 
-An SDK owns a domain operation, the types its consumer needs and the reason that operation can fail. Keep wire types at the client boundary. Use the underlying client directly when that is already the right interface. The command layer chooses work. It should not decide how PostgreSQL quotes identifiers, a cloud interprets quota or a supervisor retains a job.
+| [INDEX] | [ROLE]        | [RUNS_ON]                       | [OWNS]                                                                       |
+| :-----: | :------------ | :------------------------------ | :--------------------------------------------------------------------------- |
+|  [01]   | Client        | Laptop, CI job, agent           | Evaluating the definition, building, planning, showing results               |
+|  [02]   | Controller    | One machine of an environment   | Applying plans, schedules, drift, renewal, alerts, previews, provider events |
+|  [03]   | Machine agent | Every machine of an environment | Containers, probes, proxy routes, telemetry queue, local backups             |
 
-## From request to process
+Clients perform every role for an environment with no controller. Work that must continue after a client exits (backups, certificate renewal, probes, alerts) belongs to the controller or the machine holding the data.
 
-1. The CLI selects one declaration entry. TypeScript and Python hosts emit the same document format. Decode once into identities and requests. Keep an app's request key, a declared reference and the name of a physical resource distinct. Aggregate independent faults with paths to the corresponding inputs. A compiled project owns its document and lookup indexes. The document's source map locates the primary and related sites for both declaration and runtime refusals.
-2. Resolve each request to a share on an instance. A share identifies what one consumer owns within a service. An instance chooses the implementation and where it runs. Explicit sharing joins compatible requests. Independent requests retain separate ownership. A sender, receiver, database owner and reader can refer to the same system with different privileges.
-3. Collect account, registry, state, machine, Docker and service evidence. Reading a plan must not create infrastructure. Retain unknown values and failures. A current machine observation is stronger evidence than a provider offer. Eligible process placements must fit resources, image architectures and requested copy counts. A failed assignment has no effective placement.
-4. Bind the request to the observed service and the process to its execution context. A CLI client on the developer machine needs a forwarded or loopback address. A peer container needs the service endpoint on its network. Generate each app's settings and connection properties from that binding.
-5. Apply effects by identity. Dependency edges order acquisition, network and storage preparation, service readiness, share reconciliation and process start. Tasks that run once use completion receipts. Continuous processes must meet their declared readiness. Remove obsolete resources only when their replacements and remaining dependents permit it.
+## [02]-[OPERATION_GRAPH]
 
-The current local and named plans share domain rules and drivers. A named report describes placement and observed evidence. It does not yet serialize every executable effect. Applying reconstructs work, obtains ownership and reads the target again. A durable plan that can be handed to another controller must also carry the observations and identities that justified it.
+```mermaid
+flowchart LR
+    definition["Definition"] --> resolution["Resolution"]
+    evidence["Observed systems"] --> planning["Planning"]
+    records["Recorded state"] --> planning
+    resolution --> planning
+    planning --> plan["Plan: operations and edges"]
+    plan --> execution["Execution"]
+    execution --> records
+```
 
-## Execution and ownership
+1. Language hosts evaluate the definition into one document with source positions
+2. Resolution turns the document and an environment into resources, services, workloads and routes, each with one address
+3. Planning reads recorded state and live systems in bulk and asks each owner for the difference
+4. Plans are arrays of operations. Each holds its target, cause, inputs, dependencies, interruption, data effect, cost and the evidence it relies on
+5. Execution starts operations with finished dependencies, limited by each account's or host's quota. A failure stops its dependents alone
+6. Each effect records its intent, the owner's receipt and the outcome, and any controller can resume it
 
-**Local.** A durable apply assigns ports and credentials under the user state store, reconciles Docker services, declared containers and OS jobs, and retains them after exit. A development session additionally launches application processes. It reuses durable services and owns temporary objects separately. Session labels and held connections determine cleanup. A fixture uses the service's actual implementation with isolated data. The owner of the last live handle releases it.
+Plan and apply share one `Operation` type for local work, named environments, rollback, promotion, previews, moves and removal. An input produced by another operation names that operation and field.
 
-**Named.** The controller reads an environment and acquires its claim. It records a pending identity, resolves existing machines or resumes a supported purchase, then connects over SSH. Docker requests use the remote Engine transport. Host-side service administration can use scoped forwarded ports. Remote app containers and supervisor jobs remain under the target's control when SSH closes. The controller stores the applied identity after the required actions complete.
+## [03]-[CONTRACTS]
 
-**State.** Local and named state can live on the invoking machine. A configured object store can hold named state. Native file locks and conditional object writes have different failure modes. The record owns stable assignments, generated values, volume placement and native service identity. A lost cluster is different from a service that has yet to start. An allocation request is different from an observed server. Keep those distinctions through retries.
+### [03.1]-[RESOURCE]
 
-**Recovery.** The current implementation uses several native receipts. A deployment records pending and applied identities. A container replacement identifies its predecessor and candidate. A job can hold a lease and a settlement record. These scopes are independent. Losing an SSH reply does not prove the command failed. Restoring a container cannot reverse a write to a shared volume. A cross-machine move without a transfer operation must stop before another empty volume is created.
+`Resource` in `infrastructure/provisioning` is the lifecycle of anything a provider or host owns:
 
-## Interfaces and delivery
+| [INDEX] | [OPERATION]                   | [RULE]                                                                                     |
+| :-----: | :---------------------------- | :----------------------------------------------------------------------------------------- |
+|  [01]   | Read, list                    | Return identity, owner, revision, readiness and dependents. Absent differs from unreadable |
+|  [02]   | Difference                    | Name changed fields and whether each updates or replaces                                   |
+|  [03]   | Create, update, adopt, delete | Return a receipt. The owner's mark and the request identity are sent with the call         |
+|  [04]   | Status                        | Resume a receipt after a lost reply                                                        |
+|  [05]   | Guarantee                     | State what a repeated request does: idempotency token, unique name, readable mark, nothing |
 
-Declaration packages produce definitions. The app file provides typed access in TypeScript, Python, C# or Rust. A package distributing a CLI binary has a different purpose from a declaration host. The worker library is separately usable by a program that consumes background work. The engine can operate its infrastructure without that program importing an infrastructure SDK.
+One convergence loop, one recovery and one removal order serve every resource kind. Providers implement the contract in their module and register it once.
 
-Cargo builds the CLI and its integration targets together. The workspace also owns the worker suite and the maintenance tool for generating language packages and updating pins. Nix supplies the development environment and assembles the catalog's PostgreSQL images. A published multi-platform digest binds a release to concrete artifacts. Building and distributing Zirbana itself is separate from delivering a customer's app.
+### [03.2]-[SERVICE]
 
-The intended deployment record must eventually identify immutable app artifacts, each provider action, the state revision it used, the traffic destination and the last recoverable data position. Native evidence belongs with the corresponding operation. A single success flag for the entire environment cannot represent a partially completed release.
+`Service` in `infrastructure/deployment` is a category's supplier: observe, plan, apply, connect, back up, restore, move and remove. PostgreSQL on a machine and RDS implement the same contract. A supplier declares the options it lacks, and planning refuses them before any effect.
+
+### [03.3]-[STATE]
+
+- Records are stored per address and committed by one conditional write of a small head object per unit
+- Claims are exclusive for changed addresses and shared for dependencies, expire unless renewed, and carry a generation hosts enforce
+- Journal entries are separate objects. Checkpoints drop settled entries older than the retained releases
+- Records and saved plans are sealed to operators, CI and key services. Secrets are references in both
+- Local files, S3-compatible stores, Google Cloud Storage, Azure Blob and PostgreSQL implement one store
+
+## [04]-[PACKAGES]
+
+Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`.
+
+| [INDEX] | [CATEGORY]       | [PACKAGE]           | [OWNS]                                                                       |
+| :-----: | :--------------- | :------------------ | :--------------------------------------------------------------------------- |
+|  [01]   | `definition`     | `project`           | Definition model, checks, JSON Schema. Rust SDK published as `zirbana`       |
+|  [02]   | `definition`     | `bindings`          | Builders in other languages from the schema                                  |
+|  [03]   | `definition`     | `configuration`     | Typed access to an app's variables, written where its compiler reads it      |
+|  [04]   | `infrastructure` | `deployment`        | Resolution, planning, execution, releases, recovery, sessions                |
+|  [05]   | `infrastructure` | `provisioning`      | Resource contract, journal, graph, convergence, recovery, removal            |
+|  [06]   | `infrastructure` | `placement`         | Assignment of workloads to hosts under capacity, quota and spread            |
+|  [07]   | `infrastructure` | `state`             | Locked, versioned, sealed records over files and object stores               |
+|  [08]   | `infrastructure` | `mcp`               | Engine operations as agent tools and resources                               |
+|  [09]   | `cloud`          | `accounts`          | Authenticated clients and operation polling shared by provider modules       |
+|  [10]   | `cloud`          | `compute`           | Machines, disks, images, addresses, offers and quotas                        |
+|  [11]   | `cloud`          | `costs`             | Prices and charges                                                           |
+|  [12]   | `networking`     | `dns`               | Zones, records, delegation and propagation                                   |
+|  [13]   | `networking`     | `virtual-networks`  | Networks, routes, peering, NAT, firewalls, load balancers                    |
+|  [14]   | `networking`     | `mesh-networks`     | Peers, enrollment, routes and policy of WireGuard meshes                     |
+|  [15]   | `networking`     | `reverse-proxy`     | Routes, publication, drain and certificates a proxy serves                   |
+|  [16]   | `networking`     | `edge`              | CDN, cache rules, tunnels and signed access                                  |
+|  [17]   | `databases`      | `postgres`          | Roles, schema, extensions, settings, pooler, statistics, backup, replication |
+|  [18]   | `databases`      | `valkey`            | Users, persistence, replication, statistics                                  |
+|  [19]   | `databases`      | `managed-databases` | Hosted servers, pools, replicas and offers                                   |
+|  [20]   | `storage`        | `object-storage`    | Buckets, access, lifecycle and transfers on any store                        |
+|  [21]   | `storage`        | `backup`            | Archives, retention, verification and copies                                 |
+|  [22]   | `messaging`      | `jobs`              | Queues, streams, schedules and workflows                                     |
+|  [23]   | `observability`  | `telemetry`         | Signals, export, receipt, storage, objectives and alerts                     |
+|  [24]   | `security`       | `secret-stores`     | Read, write and rotate secrets in a store                                    |
+|  [25]   | `containers`     | `docker`            | Docker Engine client planning and applying containers, networks and images   |
+|  [26]   | `containers`     | `registry`          | References, platforms, manifests, credentials, layouts and signatures        |
+|  [27]   | `containers`     | `build`             | Application source to image through BuildKit                                 |
+|  [28]   | `hosts`          | `machine`           | Facts, commands, files and preparation of a host, local or over SSH          |
+|  [29]   | `hosts`          | `ssh`               | Connections, commands, files, forwarding                                     |
+|  [30]   | `hosts`          | `service-manager`   | Services and timers under systemd and launchd                                |
+|  [31]   | `hosts`          | `terminal`          | Streams, raw mode, pseudoterminals, processes                                |
+|  [32]   | `hosts`          | `filesystem`        | Atomic replacement, locks, verified downloads, caches                        |
+|  [33]   | `hosts`          | `leases`            | Resources held by connections or for a time, cleaned after the last holder   |
+|  [34]   | `hosts`          | `lima`              | Linux virtual machine on a Mac                                               |
+|  [35]   | `delivery`       | `code-hosts`        | Commits, change requests, status and pipelines of code hosts                 |
+
+Packages arriving with roadmap work, created with their first working operation:
+
+| [INDEX] | [PATH]                                                             | [OWNS]                                                         |
+| :-----: | :----------------------------------------------------------------- | :------------------------------------------------------------- |
+|  [01]   | `networking/certificates`                                          | ACME orders, renewal, provider-managed certificates            |
+|  [02]   | `databases/clickhouse`, `databases/search`                         | Analytical database, text and vector indexes                   |
+|  [03]   | `messaging/brokers`                                                | MQTT, NATS and Kafka topics, access and consumers              |
+|  [04]   | `messaging/webhooks`, `messaging/notifications`                    | Signed events in and out. Mail, SMS and push                   |
+|  [05]   | `security/identity`, `security/authorization`, `security/api-keys` | Directories, relationship stores, customer keys and metering   |
+|  [06]   | `containers/kubernetes`, `containers/k3s`, `containers/sandboxes`  | Workloads on any cluster, K3s installation, isolated execution |
+|  [07]   | `commerce/payments`                                                | Products, meters and event endpoints of payment providers      |
+|  [08]   | `ai/model-gateway`                                                 | Model routing, budgets and serving                             |
+
+`cli/` holds the binary, `packages/<ecosystem>/` the published language packages, `xtask/` repository maintenance, `tests/<category>/<package>` the suites and `nix/` the PostgreSQL images. The workspace root holds no package.
+
+## [05]-[DEPENDENCIES]
+
+```mermaid
+flowchart BT
+    hosts --> networking
+    hosts --> containers
+    provisioning --> cloud
+    provisioning --> networking
+    provisioning --> databases
+    provisioning --> storage
+    cloud --> networking
+    cloud --> databases
+    cloud --> storage
+    containers --> deployment
+    networking --> deployment
+    databases --> deployment
+    storage --> deployment
+    messaging --> deployment
+    observability --> deployment
+    project["definition/project"] --> deployment
+    deployment --> mcp
+    deployment --> cli
+    mcp --> cli
+```
+
+- Capability packages take plain values and never read the definition. The engine converts
+- `definition/project` depends on no other package. `bindings`, `configuration`, `deployment`, `mcp`, `cli` and `xtask` read it
+- Provider SDKs sit behind one feature per provider in the package of their field. Clients two fields share sit in `cloud/accounts`
+- Provider clients come from the provider's maintained SDK, else are generated from its published specification
+- Exit statuses, messages and next steps are rendered in `cli/`. Libraries return typed failures
+- Services Zirbana runs of its own (event gateway, API key authorization) are roles of the engine binary over their packages
