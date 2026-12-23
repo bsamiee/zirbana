@@ -46,7 +46,9 @@ providers! {
 impl Addresses {
     pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> { addresses!(self, addresses => addresses.read(lookup).await) }
 
-    pub async fn create(&self, family: AddressFamily, owner: Uuid) -> Result<Submitted, ProviderError> { addresses!(self, addresses => addresses.create(family, owner).await) }
+    pub async fn create(&self, family: AddressFamily, machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        addresses!(self, addresses => addresses.create(family, machine, owner).await)
+    }
 
     pub async fn assign(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, request: Uuid) -> Result<Submitted, ProviderError> {
         addresses!(self, addresses => addresses.assign(address, machine, interface, request).await)
@@ -58,7 +60,8 @@ impl Addresses {
 
     pub async fn delete(&self, address: &Found<Address>, request: Uuid) -> Result<Submitted, ProviderError> {
         let owner = address.owner.ok_or_else(|| ProviderError::configuration(self.provider(), &address.identity.id, "releasing an address requires its recorded owner"))?;
-        match self.read(Lookup::Id(&address.identity.id)).await? {
+        let unmarked = self.provider() == zirbana_accounts::Provider::Digitalocean;
+        match self.read(Lookup::Id(&address.identity.id)).await?.map(|current| Found { owner: current.owner.or_else(|| unmarked.then_some(owner)), ..current }) {
             None => Ok(Submitted::unchanged(&address.identity.id)),
             Some(current) if current.is_unchanged(self.provider(), address) && current.observed.assigned.is_empty() =>
                 addresses!(self, addresses => addresses.delete(&current.identity, owner, request).await),

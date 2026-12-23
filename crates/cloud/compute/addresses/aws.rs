@@ -25,7 +25,7 @@ impl Addresses {
 
     pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> { find(&self.client, lookup).await?.map(|address| describe(&address)).transpose() }
 
-    pub(crate) async fn create(&self, family: AddressFamily, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create(&self, family: AddressFamily, _machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
         (family == AddressFamily::Ipv4).ok_or_else(|| ProviderError::configuration(Provider::Aws, "an Elastic IP", "Elastic IP allocation supplies IPv4"))?;
         let created = self
             .client

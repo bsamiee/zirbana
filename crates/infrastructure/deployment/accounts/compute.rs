@@ -54,7 +54,7 @@ pub(crate) enum AssetChange<'asset> {
     AttachDisk { disk: &'asset Identity, machine: MachineIdentity<'asset>, slot: Option<&'asset DiskSlot>, owner: Option<Uuid> },
     DetachDisk { disk: &'asset Identity, machine: MachineIdentity<'asset>, interface: Option<&'asset str>, owner: Option<Uuid> },
     CreateSnapshot { disk: &'asset Identity, owner: Option<Uuid> },
-    CreateAddress { family: AddressFamily },
+    CreateAddress { family: AddressFamily, machine: Option<MachineIdentity<'asset>> },
     AssignAddress { address: &'asset Identity, machine: MachineIdentity<'asset>, interface: Option<&'asset str> },
     UnassignAddress { address: &'asset Identity, machine: MachineIdentity<'asset>, interface: Option<&'asset str> },
     CreateImage { machine: MachineIdentity<'asset> },
@@ -93,7 +93,7 @@ impl Assets<'_> {
             }
             AssetChange::DetachDisk { disk, machine, interface, owner } => self.disks().await?.detach(disk, machine, interface, owner, request).await,
             AssetChange::CreateSnapshot { disk, owner } => self.disks().await?.create_snapshot(disk, owner, request).await,
-            AssetChange::CreateAddress { family } => self.addresses().await?.create(family, request).await,
+            AssetChange::CreateAddress { family, machine } => self.addresses().await?.create(family, machine, request).await,
             AssetChange::AssignAddress { address, machine, interface } => self.addresses().await?.assign(address, machine, interface, request).await,
             AssetChange::UnassignAddress { address, machine, interface } => self.addresses().await?.unassign(address, machine, interface, request).await,
             AssetChange::CreateImage { machine } => self.images().await?.create(machine, request).await,

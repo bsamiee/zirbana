@@ -48,7 +48,7 @@ impl Addresses {
         Ok(Some(Found::new(id, immutable, tagged_owner(&held), properties.provisioning_state == Some(PollerStatus::Succeeded), Address { ip, assigned })))
     }
 
-    pub(crate) async fn create(&self, family: AddressFamily, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create(&self, family: AddressFamily, _machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
         let url = self.owned_url(owner)?;
         let version = match family {
             AddressFamily::Ipv4 => "IPv4",

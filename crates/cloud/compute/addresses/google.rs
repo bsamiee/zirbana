@@ -44,7 +44,7 @@ impl Addresses {
         found_as(held.name, held.id, labelled_owner(&held.labels), ready, Address { ip, assigned }).map(Some)
     }
 
-    pub(crate) async fn create(&self, family: AddressFamily, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create(&self, family: AddressFamily, _machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
         (family == AddressFamily::Ipv4)
             .ok_or_else(|| ProviderError::configuration(Provider::Google, "an external address", "a Compute Engine external IPv6 range needs a subnet and an endpoint type"))?;
         let region = region(&self.client, &self.zone).await?;

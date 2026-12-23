@@ -11,7 +11,7 @@ use zirbana_accounts::{Progress, Provider, ProviderError};
 
 use super::{Attachment, Disk, Slot, gibibytes};
 use crate::machines::MachineIdentity;
-use crate::machines::digitalocean::{assign_tag, droplet_id, is_tagged, owner_tag, start_action, tagged_owner};
+use crate::machines::digitalocean::{OWNER_TAG, assign_tag, droplet_id, is_tagged, owner_tag, start_action, tagged_owner};
 use crate::resource::{Found, Identity, Lookup, Operation, Submitted};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -174,7 +174,7 @@ struct Snapshots {
 }
 
 impl Snapshot {
-    pub(crate) fn owner(&self) -> Option<Uuid> { tagged_owner(self.tags.as_deref().unwrap_or_default()) }
+    pub(crate) fn owner(&self) -> Option<Uuid> { tagged_owner(self.tags.as_deref().unwrap_or_default(), OWNER_TAG) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -259,7 +259,7 @@ fn describe(held: Volume) -> Result<Found<Disk>, ProviderError> {
     let size = held.size_gigabytes.map(NonZero::get).ok_or_else(|| error("the provider omitted the volume capacity"))?;
     let attach = held.droplet_ids.ok_or_else(|| error("the provider omitted the Droplet attachments"))?;
     let attached = attach.into_iter().map(|machine| Attachment { machine: machine.to_string(), interface: None }).collect();
-    Ok(Found::new(&id, &id, tagged_owner(held.tags.as_deref().unwrap_or_default()), true, Disk { bytes: Some(ByteSize::gib(size).as_u64()), attached }))
+    Ok(Found::new(&id, &id, tagged_owner(held.tags.as_deref().unwrap_or_default(), OWNER_TAG), true, Disk { bytes: Some(ByteSize::gib(size).as_u64()), attached }))
 }
 
 fn volume_id(identity: &Identity) -> Result<Uuid, ProviderError> {
