@@ -9720,6 +9720,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-costs",
 ]
 
 [[package]]

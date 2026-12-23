@@ -37,7 +37,7 @@ pub enum Credential<'credential> {
 #[derive(Debug, Clone)]
 pub struct Client {
     credentials: Credentials,
-    services: Arc<Mutex<BTreeMap<TypeId, Arc<OnceCell<Box<dyn Any + Send + Sync>>>>>>,
+    values: Arc<Mutex<BTreeMap<TypeId, Arc<OnceCell<Box<dyn Any + Send + Sync>>>>>>,
 }
 
 impl Client {
@@ -48,18 +48,20 @@ impl Client {
             Credential::ExternalAccount(json) => external_account::Builder::new(decode(json)?).with_scopes([SCOPE]).build(),
             Credential::ApplicationDefault => credentials::Builder::default().with_scopes([SCOPE]).build(),
         }
-        .map(|credentials| Self { credentials, services: Arc::default() })
+        .map(|credentials| Self { credentials, values: Arc::default() })
         .map_err(ProviderError::sdk(Provider::Google, "build credential"))
     }
 
     pub async fn open<T>(&self, build: impl AsyncFnOnce(Credentials) -> Result<T, client_builder::Error>) -> Result<T, ProviderError>
     where T: Clone + Send + Sync + 'static {
-        let slot = Arc::clone(self.services.lock().unwrap_or_else(PoisonError::into_inner).entry(TypeId::of::<T>()).or_default());
-        let service = slot
-            .get_or_try_init(async || build(self.credentials.clone()).await.map(|service| Box::new(service) as Box<dyn Any + Send + Sync>))
-            .await
-            .map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))?;
-        service.downcast_ref::<T>().cloned().ok_or_else(|| ProviderError::sdk(Provider::Google, "open a Google Cloud client")("the cached client has another type"))
+        self.cached(async || build(self.credentials.clone()).await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
+    }
+
+    pub async fn cached<T>(&self, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
+    where T: Clone + Send + Sync + 'static {
+        let slot = Arc::clone(self.values.lock().unwrap_or_else(PoisonError::into_inner).entry(TypeId::of::<T>()).or_default());
+        let value = slot.get_or_try_init(async || load().await.map(|value| Box::new(value) as Box<dyn Any + Send + Sync>)).await?;
+        value.downcast_ref::<T>().cloned().ok_or_else(|| ProviderError::sdk(Provider::Google, "read a cached value")("the value has another type"))
     }
 }
 

@@ -179,7 +179,7 @@ pub struct Price {
 }
 
 impl Price {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean"))]
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
     const fn public(product: String, currency: String, amount: Decimal, charge: Charge, period: Period) -> Self {
         Self { product, scope: PriceScope::Public, currency, amount, charge, period, count: 1, first_amount: None }
     }
