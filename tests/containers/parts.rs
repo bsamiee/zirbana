@@ -237,16 +237,8 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
     let cache = parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
     let queue = parted(&home, "queue", nev![server()], &[(SERVED, 49157)], &[])??;
     let valkey = pinned(Member::Valkey.image());
-    let fingerprint = fingerprint(&home)?;
     let volume = |instance: &str| {
-        let identity = format!("container:{instance}");
-        let owner = labels([
-            ("zirbana.project", PROJECT),
-            ("zirbana.name", identity.as_str()),
-            ("zirbana.session", PROJECT),
-            ("zirbana.engine", env!("CARGO_PKG_VERSION")),
-            ("zirbana.home", fingerprint.as_str()),
-        ]);
+        let owner = labels([("zirbana.project", PROJECT), ("zirbana.name", &format!("container:{instance}"))]);
         Change::CreateVolume { name: format!("zirbana.tools.local.{instance}"), body: Box::new(VolumeCreateRequest { labels: Some(owner), ..VolumeCreateRequest::default() }) }
     };
     let first = super::pinned(IMAGE)?;
