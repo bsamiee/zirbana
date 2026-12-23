@@ -23,7 +23,10 @@ impl Images {
     pub const fn new(client: Client) -> Self { Self { client } }
 
     pub(crate) async fn read(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
-        let found = lookup.resolve(async |id| find(&self.client, id).await, async |owner| recover(&self.client, &image_name(owner), owner).await).await?;
+        let found = match lookup {
+            Lookup::Id(id) => find(&self.client, id).await,
+            Lookup::Owner(owner) => recover(&self.client, &image_name(owner), owner).await,
+        }?;
         Ok(found.map(|image| Found::new(&image.fingerprint, &image.fingerprint, image.owner(), true, ())))
     }
 

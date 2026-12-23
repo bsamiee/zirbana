@@ -13,12 +13,11 @@ use google_cloud_compute_v1::model::{
 use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
 use itertools::{Either, Itertools};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::google::{Client, Location, Operation, optional, resource_path};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
-use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, NetworkAttachment, PowerState};
+use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, NetworkAttachment, PowerState, Receipt};
 use crate::hardware::Hardware;
 use crate::resource::{self, Submitted};
 use crate::{disks, offers};
@@ -28,6 +27,14 @@ use crate::{disks, offers};
 pub(crate) const OWNER_LABEL: &str = "owner";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+macro_rules! submit {
+    ($call:expr, $request:expr, $operation:literal) => {
+        $call.set_request_id($request.to_string()).with_idempotency(true).send().await.map_err(zirbana_accounts::google::write_error($operation))
+    };
+}
+
+pub(crate) use submit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zone {
@@ -108,7 +115,7 @@ impl Machines {
         Ok(Some(Machine { id: immutable.to_string(), state, power, region: region?, zone: Some(zone), size, hardware: Hardware { vcpus, gpus, ..hardware }, public, private }))
     }
 
-    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Creation, ProviderError> {
+    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
         let &CreateRequest { name: description, owner, network: attachment, .. } = request;
         let name = instance_name(owner);
         let (network, subnetwork) = self.launch_network(launch, attachment)?;
@@ -133,58 +140,41 @@ impl Machines {
                 ]))
                 .set_disks([boot])
                 .set_network_interfaces([interface]);
-        let answer = instances(&self.client)
-            .await?
-            .insert()
-            .set_project(&self.zone.project)
-            .set_zone(&self.zone.name)
-            .set_request_id(owner.to_string())
-            .with_idempotency(true)
-            .set_body(body)
-            .send()
-            .await
-            .map_err(ProviderError::sdk(Provider::Google, "insert the Compute Engine instance"))
-            .map_err(ProviderError::mutation)?;
-        let immutable = answer.target_id;
-        let (operation, _) = Operation::submitted(&self.zone.project, Location::Zone(self.zone.name.clone()), &name, owner, answer)?;
-        Ok(Creation { name, owner, immutable, operation: Some(operation) })
+        let answer = submit!(instances(&self.client).await?.insert().set_project(&self.zone.project).set_zone(&self.zone.name).set_body(body), owner, "insert the Compute Engine instance")?;
+        self.inserted(name, owner, answer)
     }
 
-    pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Creation>) -> Result<Option<Creation>, ProviderError> {
-        if let Some(held) = held.filter(|held| held.immutable.is_some()) {
-            return Ok(Some(held.clone()));
-        }
+    fn inserted(&self, name: String, owner: Uuid, answer: model::Operation) -> Result<Receipt, ProviderError> {
+        let immutable = answer.target_id.map(|id| id.to_string());
+        let (operation, _) = Operation::submitted(&self.zone.project, Location::Zone(self.zone.name.clone()), &name, owner, answer)?;
+        Ok(Receipt { id: name, owner, immutable, operation: Some(resource::Operation::Google(operation)) })
+    }
+
+    pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
         let owner = request.owner;
         let name = instance_name(owner);
-        held.is_none_or(|held| held.name == name && held.owner == owner).ok_or_else(|| ProviderError::configuration(Provider::Google, &name, "the recorded instance has another name or owner"))?;
         let found = match describe(&instances(&self.client).await?, &self.zone, &name).await? {
             Some(instance) => {
                 require_owner(&instance, &name, owner)?;
-                Some(Creation { name, owner, immutable: instance.id, operation: None })
+                Some(Receipt { id: name, owner, immutable: instance.id.map(|id| id.to_string()), operation: None })
             }
             None => self.find_insert(&name, owner).await?,
         };
-        Ok(match (found, held) {
-            (found, None) => found,
-            (found, Some(held)) => {
-                let (immutable, operation) = found.map_or((None, None), |found| (found.immutable, found.operation));
-                Some(Creation { immutable, operation: held.operation.clone().or(operation), ..held.clone() })
-            }
-        })
+        Ok(Receipt::recovered(held, found))
     }
 
-    pub(crate) async fn is_created(&self, creation: &Creation) -> Result<bool, ProviderError> {
+    pub(crate) async fn is_created(&self, creation: &Receipt) -> Result<bool, ProviderError> {
         let progress = match &creation.operation {
-            Some(operation) => Progress::from_operation(operation.is_finished(&self.client).await)?,
+            Some(operation) => self.status(operation.try_into()?).await?,
             None => Progress::Expired,
         };
         match progress {
             Progress::Finished => Ok(true),
             Progress::Pending => Ok(false),
             Progress::Expired => {
-                let Some(found) = describe(&instances(&self.client).await?, &self.zone, &creation.name).await? else { return Ok(false) };
-                creation.immutable.map(|immutable| require_identity(&found, &creation.name, immutable)).transpose()?;
-                require_owner(&found, &creation.name, creation.owner)?;
+                let Some(found) = describe(&instances(&self.client).await?, &self.zone, &creation.id).await? else { return Ok(false) };
+                creation.immutable.as_deref().map(|immutable| require_identity(&found, &creation.id, immutable)).transpose()?;
+                require_owner(&found, &creation.id, creation.owner)?;
                 Ok(matches!(found.status, Some(Status::Running | Status::Terminated | Status::Stopped | Status::Suspended)))
             }
         }
@@ -196,24 +186,22 @@ impl Machines {
         let client = instances(&self.client).await?;
         let current = existing(&client, &self.zone, machine).await?;
         match current.labels.get(OWNER_LABEL) {
-            Some(label) if label == &owner => Ok(Submitted::new(id, None)),
+            Some(label) if label == &owner => Ok(Submitted::unchanged(id)),
             Some(label) => Err(ProviderError::sdk(Provider::Google, "adopt the Compute Engine instance")(format!("{id} already has recorded owner {label}"))),
             None => {
                 let immutable = current.id;
                 let fingerprint = current.label_fingerprint.ok_or_else(|| ProviderError::sdk(Provider::Google, "read the Compute Engine label fingerprint")(id.to_owned()))?;
                 let labels = current.labels.into_iter().chain([(OWNER_LABEL.to_owned(), owner)]);
-                let answer = client
-                    .set_labels()
-                    .set_project(&self.zone.project)
-                    .set_zone(&self.zone.name)
-                    .set_instance(id)
-                    .set_request_id(request.to_string())
-                    .with_idempotency(true)
-                    .set_body(InstancesSetLabelsRequest::new().set_label_fingerprint(fingerprint).set_labels(labels))
-                    .send()
-                    .await
-                    .map_err(ProviderError::sdk(Provider::Google, "adopt the Compute Engine instance"))
-                    .map_err(ProviderError::mutation)?;
+                let answer = submit!(
+                    client
+                        .set_labels()
+                        .set_project(&self.zone.project)
+                        .set_zone(&self.zone.name)
+                        .set_instance(id)
+                        .set_body(InstancesSetLabelsRequest::new().set_label_fingerprint(fingerprint).set_labels(labels)),
+                    request,
+                    "adopt the Compute Engine instance"
+                )?;
                 submitted_in(&self.zone, id, immutable, request, answer)
             }
         }
@@ -239,31 +227,21 @@ impl Machines {
         let current = owned(&client, &self.zone, machine).await?;
         let answer = match (current.status, running) {
             (Some(Status::Running | Status::Provisioning | Status::Staging), true) | (Some(Status::Terminated | Status::Stopped | Status::Stopping | Status::PendingStop), false) =>
-                return Ok(Submitted::new(id, None)),
-            (Some(Status::Terminated | Status::Stopped), true) => client
-                .start()
-                .set_project(&self.zone.project)
-                .set_zone(&self.zone.name)
-                .set_instance(id)
-                .set_request_id(request.to_string())
-                .with_idempotency(true)
-                .send()
-                .await
-                .map_err(ProviderError::sdk(Provider::Google, "start the Compute Engine instance")),
-            (Some(Status::Running), false) => client
-                .stop()
-                .set_project(&self.zone.project)
-                .set_zone(&self.zone.name)
-                .set_instance(id)
-                .set_request_id(request.to_string())
-                .with_idempotency(true)
-                .set_or_clear_discard_local_ssd(current.disks.iter().any(|disk| disk.r#type.as_ref() == Some(&attached_disk::Type::Scratch)).then_some(false))
-                .send()
-                .await
-                .map_err(ProviderError::sdk(Provider::Google, "stop the Compute Engine instance")),
+                return Ok(Submitted::unchanged(id)),
+            (Some(Status::Terminated | Status::Stopped), true) =>
+                submit!(client.start().set_project(&self.zone.project).set_zone(&self.zone.name).set_instance(id), request, "start the Compute Engine instance"),
+            (Some(Status::Running), false) => submit!(
+                client
+                    .stop()
+                    .set_project(&self.zone.project)
+                    .set_zone(&self.zone.name)
+                    .set_instance(id)
+                    .set_or_clear_discard_local_ssd(current.disks.iter().any(|disk| disk.r#type.as_ref() == Some(&attached_disk::Type::Scratch)).then_some(false)),
+                request,
+                "stop the Compute Engine instance"
+            ),
             (state, _) => return Err(ProviderError::sdk(Provider::Google, "change the Compute Engine instance's power state")(format!("{id} is {state:?}"))),
-        }
-        .map_err(ProviderError::mutation)?;
+        }?;
         submitted_in(&self.zone, id, current.id, request, answer)
     }
 
@@ -273,20 +251,13 @@ impl Machines {
         let current = owned(&client, &self.zone, machine).await?;
         let desired = self.machine_type_path();
         match (current.machine_type.as_deref().map(|link| self.zone.path(link)), current.status) {
-            (Some(actual), _) if actual == desired => Ok(Submitted::new(id, None)),
+            (Some(actual), _) if actual == desired => Ok(Submitted::unchanged(id)),
             (_, Some(Status::Terminated | Status::Stopped)) => {
-                let answer = client
-                    .set_machine_type()
-                    .set_project(&self.zone.project)
-                    .set_zone(&self.zone.name)
-                    .set_instance(id)
-                    .set_request_id(request.to_string())
-                    .with_idempotency(true)
-                    .set_body(InstancesSetMachineTypeRequest::new().set_machine_type(desired))
-                    .send()
-                    .await
-                    .map_err(ProviderError::sdk(Provider::Google, "resize the stopped Compute Engine instance"))
-                    .map_err(ProviderError::mutation)?;
+                let answer = submit!(
+                    client.set_machine_type().set_project(&self.zone.project).set_zone(&self.zone.name).set_instance(id).set_body(InstancesSetMachineTypeRequest::new().set_machine_type(desired)),
+                    request,
+                    "resize the stopped Compute Engine instance"
+                )?;
                 submitted_in(&self.zone, id, current.id, request, answer)
             }
             (_, state) => Err(ProviderError::sdk(Provider::Google, "resize the Compute Engine instance")(format!("{id} must be stopped, found {state:?}"))),
@@ -296,35 +267,27 @@ impl Machines {
     async fn retain_disks(&self, machine: MachineIdentity<'_>, retention: DiskRetention, request: Uuid) -> Result<Submitted, ProviderError> {
         let id = machine.id;
         let client = instances(&self.client).await?;
-        let Some(current) = describe(&client, &self.zone, id).await? else { return Ok(Submitted::new(id, None)) };
+        let Some(current) = describe(&client, &self.zone, id).await? else { return Ok(Submitted::unchanged(id)) };
         require(&current, machine)?;
         let delete = retention == DiskRetention::Delete;
         let disks = self.persistent_disks(&current, machine, retention).await?;
-        let Some(disk) = disks.into_iter().find(|disk| disk.auto_delete != Some(delete)) else { return Ok(Submitted::new(id, None)) };
+        let Some(disk) = disks.into_iter().find(|disk| disk.auto_delete != Some(delete)) else { return Ok(Submitted::unchanged(id)) };
         let disk_request = Uuid::new_v5(&request, disk.device.as_bytes());
-        let answer = client
-            .set_disk_auto_delete()
-            .set_project(&self.zone.project)
-            .set_zone(&self.zone.name)
-            .set_instance(id)
-            .set_device_name(disk.device)
-            .set_auto_delete(delete)
-            .set_request_id(disk_request.to_string())
-            .with_idempotency(true)
-            .send()
-            .await
-            .map_err(ProviderError::sdk(Provider::Google, "change the Compute Engine disk's deletion policy"))
-            .map_err(ProviderError::mutation)?;
+        let answer = submit!(
+            client.set_disk_auto_delete().set_project(&self.zone.project).set_zone(&self.zone.name).set_instance(id).set_device_name(disk.device).set_auto_delete(delete),
+            disk_request,
+            "change the Compute Engine disk's deletion policy"
+        )?;
         submitted_in(&self.zone, id, current.id, disk_request, answer)
     }
 
     pub(crate) async fn delete(&self, machine: MachineIdentity<'_>, retention: DiskRetention, request: Uuid) -> Result<Submitted, ProviderError> {
         let id = machine.id;
         let client = instances(&self.client).await?;
-        let Some(current) = describe(&client, &self.zone, id).await? else { return Ok(Submitted::new(id, None)) };
+        let Some(current) = describe(&client, &self.zone, id).await? else { return Ok(Submitted::unchanged(id)) };
         require(&current, machine)?;
         match current.status {
-            Some(Status::Deprovisioning) => Ok(Submitted::new(id, None)),
+            Some(Status::Deprovisioning) => Ok(Submitted::unchanged(id)),
             Some(Status::Terminated | Status::Stopped) => {
                 let delete = retention == DiskRetention::Delete;
                 self.persistent_disks(&current, machine, retention)
@@ -332,17 +295,7 @@ impl Machines {
                     .iter()
                     .all(|disk| disk.auto_delete == Some(delete))
                     .ok_or_else(|| ProviderError::sdk(Provider::Google, "delete the Compute Engine instance")(format!("{id} must be stopped with each disk configured for {retention:?}")))?;
-                let answer = client
-                    .delete()
-                    .set_project(&self.zone.project)
-                    .set_zone(&self.zone.name)
-                    .set_instance(id)
-                    .set_request_id(request.to_string())
-                    .with_idempotency(true)
-                    .send()
-                    .await
-                    .map_err(ProviderError::sdk(Provider::Google, "delete the stopped Compute Engine instance"))
-                    .map_err(ProviderError::mutation)?;
+                let answer = submit!(client.delete().set_project(&self.zone.project).set_zone(&self.zone.name).set_instance(id), request, "delete the stopped Compute Engine instance")?;
                 submitted_in(&self.zone, id, current.id, request, answer)
             }
             state => Err(ProviderError::sdk(Provider::Google, "delete the Compute Engine instance")(format!("{id} must be stopped, found {state:?}"))),
@@ -372,7 +325,7 @@ impl Machines {
         }
     }
 
-    async fn find_insert(&self, name: &str, owner: Uuid) -> Result<Option<Creation>, ProviderError> {
+    async fn find_insert(&self, name: &str, owner: Uuid) -> Result<Option<Receipt>, ProviderError> {
         let operations = self.client.open(async |credentials| ZoneOperations::builder().with_credentials(credentials).build().await).await?;
         let request = owner.to_string();
         let target = format!("zones/{}/instances/{name}", self.zone.name);
@@ -398,11 +351,7 @@ impl Machines {
             .into_iter()
             .at_most_one()
             .map_err(|_| ProviderError::sdk(Provider::Google, "recover the Compute Engine launch operation")(format!("more than one operation matches {owner} and {name}")))?
-            .map(|answer| {
-                let immutable = answer.target_id;
-                let (operation, _) = Operation::submitted(&self.zone.project, Location::Zone(self.zone.name.clone()), name, owner, answer)?;
-                Ok(Creation { name: name.to_owned(), owner, immutable, operation: Some(operation) })
-            })
+            .map(|answer| self.inserted(name.to_owned(), owner, answer))
             .transpose()
     }
 
@@ -454,14 +403,6 @@ pub struct Launch {
     pub user: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Creation {
-    pub name: String,
-    pub owner: Uuid,
-    pub immutable: Option<u64>,
-    pub operation: Option<Operation>,
-}
-
 struct PersistentDisk<'instance> {
     device: &'instance str,
     source: &'instance str,
@@ -489,7 +430,7 @@ async fn describe(client: &Instances, zone: &Zone, id: &str) -> Result<Option<In
 
 async fn existing(client: &Instances, zone: &Zone, machine: MachineIdentity<'_>) -> Result<Instance, ProviderError> {
     let current = describe(client, zone, machine.id).await?.ok_or_else(|| ProviderError::configuration(Provider::Google, machine.id, "the instance does not exist"))?;
-    require_identity(&current, machine.id, numeric(machine.immutable)?)?;
+    require_identity(&current, machine.id, machine.immutable)?;
     Ok(current)
 }
 
@@ -501,12 +442,13 @@ pub(crate) async fn owned(client: &Instances, zone: &Zone, machine: MachineIdent
 }
 
 fn require(current: &Instance, machine: MachineIdentity<'_>) -> Result<(), ProviderError> {
-    require_identity(current, machine.id, numeric(machine.immutable)?)?;
+    require_identity(current, machine.id, machine.immutable)?;
     require_owner(current, machine.id, machine.owner(Provider::Google)?)
 }
 
-fn require_identity(found: &Instance, id: &str, expected: u64) -> Result<(), ProviderError> {
-    (found.id == Some(expected)).ok_or_else(|| ProviderError::sdk(Provider::Google, "identify the Compute Engine instance")(format!("{id} has numeric ID {:?}, expected {expected}", found.id)))
+fn require_identity(found: &Instance, id: &str, expected: &str) -> Result<(), ProviderError> {
+    (found.id == Some(numeric(expected)?))
+        .ok_or_else(|| ProviderError::sdk(Provider::Google, "identify the Compute Engine instance")(format!("{id} has numeric ID {:?}, expected {expected}", found.id)))
 }
 
 fn require_owner(found: &Instance, id: &str, owner: Uuid) -> Result<(), ProviderError> {

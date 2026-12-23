@@ -1,3 +1,4 @@
+#![feature(macro_metavar_expr)]
 #![cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
 
 // --- [MODULES] -------------------------------------------------------------------------

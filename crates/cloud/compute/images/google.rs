@@ -8,7 +8,7 @@ use zirbana_accounts::{Progress, Provider, ProviderError};
 
 use crate::disks::google::{found_as, recovered, resource_name};
 use crate::machines::MachineIdentity;
-use crate::machines::google::{OWNER_LABEL, Zone, instances, labelled_owner, numeric, owned, submitted};
+use crate::machines::google::{OWNER_LABEL, Zone, instances, labelled_owner, numeric, owned, submit, submitted};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -26,15 +26,13 @@ impl Images {
     pub(crate) async fn read(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
         let client = images(&self.client).await?;
         let get = async |name: &str| optional(client.get().set_project(&self.zone.project).set_image(name).send().await, "observe the Compute Engine image");
-        let found = lookup
-            .resolve(
-                async |name| get(name).await,
-                async |owner| {
-                    let name = resource_name(owner);
-                    recovered(get(&name).await?, &name, owner, |image| (image.name.as_deref(), labelled_owner(&image.labels)))
-                },
-            )
-            .await?;
+        let found = match lookup {
+            Lookup::Id(name) => get(name).await?,
+            Lookup::Owner(owner) => {
+                let name = resource_name(owner);
+                recovered(get(&name).await?, &name, owner, |image| (image.name.as_deref(), labelled_owner(&image.labels)))?
+            }
+        };
         found.map(|held| found_as(held.name, held.id, labelled_owner(&held.labels), held.status == Some(image::Status::Ready), ())).transpose()
     }
 
@@ -49,32 +47,16 @@ impl Images {
             .and_then(|disk| disk.source.as_deref())
             .ok_or_else(|| ProviderError::configuration(Provider::Google, machine.id, "an image requires a single persistent boot disk"))?;
         let name = resource_name(owner);
-        let answer = images(&self.client)
-            .await?
-            .insert()
-            .set_project(&self.zone.project)
-            .set_request_id(owner.to_string())
-            .with_idempotency(true)
-            .set_body(Image::new().set_name(&name).set_source_disk(boot).set_labels([(OWNER_LABEL, owner.to_string())]))
-            .send()
-            .await
-            .map_err(ProviderError::sdk(Provider::Google, "capture the Compute Engine image"))
-            .map_err(ProviderError::mutation)?;
+        let answer = submit!(
+            images(&self.client).await?.insert().set_project(&self.zone.project).set_body(Image::new().set_name(&name).set_source_disk(boot).set_labels([(OWNER_LABEL, owner.to_string())])),
+            owner,
+            "capture the Compute Engine image"
+        )?;
         submitted(&self.zone.project, Location::Global, &name, None, owner, answer)
     }
 
     pub(crate) async fn delete(&self, image: &Identity, _owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let answer = images(&self.client)
-            .await?
-            .delete()
-            .set_project(&self.zone.project)
-            .set_image(&image.id)
-            .set_request_id(request.to_string())
-            .with_idempotency(true)
-            .send()
-            .await
-            .map_err(ProviderError::sdk(Provider::Google, "delete the Compute Engine image"))
-            .map_err(ProviderError::mutation)?;
+        let answer = submit!(images(&self.client).await?.delete().set_project(&self.zone.project).set_image(&image.id), request, "delete the Compute Engine image")?;
         submitted(&self.zone.project, Location::Global, &image.id, Some(numeric(&image.immutable)?), request, answer)
     }
 

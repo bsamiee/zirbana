@@ -8,7 +8,7 @@ use uuid::Uuid;
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
 use crate::hardware::Hardware;
-use crate::resource::{Operation, Submitted, is_same, variants};
+use crate::resource::{Operation, Submitted, is_same, providers};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -105,51 +105,17 @@ pub struct NetworkAttachment {
     pub ip_forwarding: bool,
 }
 
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum Launch {
-    #[cfg(feature = "aws")]
-    Aws(aws::Launch),
-    #[cfg(feature = "azure")]
-    Azure(azure::Launch),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(digitalocean::Launch),
-    #[cfg(feature = "google")]
-    Google(google::Launch),
-    #[cfg(feature = "hostinger")]
-    Hostinger(hostinger::Launch),
-    #[cfg(feature = "incus")]
-    Incus(incus::Launch),
-}
-
-impl Launch {
-    #[must_use]
-    pub const fn provider(&self) -> Provider {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(_) => Provider::Aws,
-            #[cfg(feature = "azure")]
-            Self::Azure(_) => Provider::Azure,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Provider::Digitalocean,
-            #[cfg(feature = "google")]
-            Self::Google(_) => Provider::Google,
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(_) => Provider::Hostinger,
-            #[cfg(feature = "incus")]
-            Self::Incus(_) => Provider::Incus,
-        }
+providers! {
+    #[derive(Debug, Clone)]
+    Launch {
+        "aws" Aws(aws::Launch),
+        "azure" Azure(azure::Launch),
+        "digitalocean" Digitalocean(digitalocean::Launch),
+        "google" Google(google::Launch),
+        "hostinger" Hostinger(hostinger::Launch),
+        "incus" Incus(incus::Launch),
     }
 }
-
-variants!(Launch:
-    "aws" Aws(aws::Launch) beside ["azure" "digitalocean" "google" "hostinger" "incus"],
-    "azure" Azure(azure::Launch) beside ["aws" "digitalocean" "google" "hostinger" "incus"],
-    "digitalocean" Digitalocean(digitalocean::Launch) beside ["aws" "azure" "google" "hostinger" "incus"],
-    "google" Google(google::Launch) beside ["aws" "azure" "digitalocean" "hostinger" "incus"],
-    "hostinger" Hostinger(hostinger::Launch) beside ["aws" "azure" "digitalocean" "google" "incus"],
-    "incus" Incus(incus::Launch) beside ["aws" "azure" "digitalocean" "google" "hostinger"],
-);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -166,144 +132,86 @@ pub enum DiskRetention {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "provider", content = "machine", rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum Creation {
-    #[cfg(feature = "aws")]
-    Aws(aws::Creation),
-    #[cfg(feature = "azure")]
-    Azure(azure::Creation),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(digitalocean::Creation),
-    #[cfg(feature = "google")]
-    Google(google::Creation),
+    Instance(Receipt),
     #[cfg(feature = "hostinger")]
     Hostinger(hostinger::Creation),
-    #[cfg(feature = "incus")]
-    Incus(incus::Creation),
 }
 
 impl Creation {
-    #[must_use]
-    pub const fn provider(&self) -> Provider {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(_) => Provider::Aws,
-            #[cfg(feature = "azure")]
-            Self::Azure(_) => Provider::Azure,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Provider::Digitalocean,
-            #[cfg(feature = "google")]
-            Self::Google(_) => Provider::Google,
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(_) => Provider::Hostinger,
-            #[cfg(feature = "incus")]
-            Self::Incus(_) => Provider::Incus,
-        }
-    }
-
     #[cfg_attr(not(feature = "hostinger"), expect(clippy::unnecessary_wraps, reason = "a Hostinger order has no machine until it is paid"))]
     #[must_use]
     pub fn id(&self) -> Option<Cow<'_, str>> {
         match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(held) => Some(Cow::Borrowed(&held.id)),
-            #[cfg(feature = "azure")]
-            Self::Azure(held) => Some(Cow::Borrowed(&held.id)),
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(held) => Some(Cow::Borrowed(&held.id)),
-            #[cfg(feature = "google")]
-            Self::Google(held) => Some(Cow::Borrowed(&held.name)),
+            Self::Instance(held) => Some(Cow::Borrowed(&held.id)),
             #[cfg(feature = "hostinger")]
             Self::Hostinger(held) => held.machine.map(|id| Cow::Owned(id.to_string())),
-            #[cfg(feature = "incus")]
-            Self::Incus(held) => Some(Cow::Borrowed(&held.name)),
         }
     }
 
     #[must_use]
     pub fn immutable_id(&self) -> Option<Cow<'_, str>> {
         match self {
-            #[cfg(feature = "azure")]
-            Self::Azure(held) => held.immutable.as_deref().map(Cow::Borrowed),
-            #[cfg(feature = "google")]
-            Self::Google(held) => held.immutable.map(|id| Cow::Owned(id.to_string())),
-            #[cfg(feature = "incus")]
-            Self::Incus(held) => held.immutable.as_deref().map(Cow::Borrowed),
-            #[cfg(any(feature = "aws", feature = "digitalocean", feature = "hostinger"))]
-            _ => self.id(),
+            Self::Instance(held) => held.immutable.as_deref().map(Cow::Borrowed),
+            #[cfg(feature = "hostinger")]
+            Self::Hostinger(_) => self.id(),
         }
     }
 }
 
-variants!(Creation:
-    "aws" Aws(aws::Creation) beside ["azure" "digitalocean" "google" "hostinger" "incus"],
-    "azure" Azure(azure::Creation) beside ["aws" "digitalocean" "google" "hostinger" "incus"],
-    "digitalocean" Digitalocean(digitalocean::Creation) beside ["aws" "azure" "google" "hostinger" "incus"],
-    "google" Google(google::Creation) beside ["aws" "azure" "digitalocean" "hostinger" "incus"],
-    "hostinger" Hostinger(hostinger::Creation) beside ["aws" "azure" "digitalocean" "google" "incus"],
-    "incus" Incus(incus::Creation) beside ["aws" "azure" "digitalocean" "google" "hostinger"],
-);
+impl From<Receipt> for Creation {
+    fn from(held: Receipt) -> Self { Self::Instance(held) }
+}
+
+impl<'held> TryFrom<&'held Creation> for &'held Receipt {
+    type Error = ProviderError;
+
+    fn try_from(creation: &'held Creation) -> Result<Self, Self::Error> {
+        match creation {
+            Creation::Instance(held) => Ok(held),
+            #[cfg(feature = "hostinger")]
+            Creation::Hostinger(_) => Err(ProviderError::configuration(Provider::Hostinger, "the recorded creation", "it is a Hostinger order")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub id: String,
+    pub owner: Uuid,
+    pub immutable: Option<String>,
+    pub operation: Option<Operation>,
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
+impl Receipt {
+    pub(crate) fn recovered(held: Option<&Self>, found: Option<Self>) -> Option<Self> {
+        match (held.cloned(), found) {
+            (Some(held), Some(found)) => Some(Self { operation: held.operation.or(found.operation), ..found }),
+            (held, found) => found.or(held),
+        }
+    }
+}
 
 // --- [PROVIDERS]
 
-macro_rules! dispatch {
-    ($machines:expr, $provider:ident => $operation:expr) => {
-        match $machines {
-            #[cfg(feature = "aws")]
-            Machines::Aws($provider) => $operation,
-            #[cfg(feature = "azure")]
-            Machines::Azure($provider) => $operation,
-            #[cfg(feature = "digitalocean")]
-            Machines::Digitalocean($provider) => $operation,
-            #[cfg(feature = "google")]
-            Machines::Google($provider) => $operation,
-            #[cfg(feature = "hostinger")]
-            Machines::Hostinger($provider) => $operation,
-            #[cfg(feature = "incus")]
-            Machines::Incus($provider) => $operation,
-        }
-    };
-}
-
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum Machines {
-    #[cfg(feature = "aws")]
-    Aws(Box<aws::Machines>),
-    #[cfg(feature = "azure")]
-    Azure(azure::Machines),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(digitalocean::Machines),
-    #[cfg(feature = "google")]
-    Google(google::Machines),
-    #[cfg(feature = "hostinger")]
-    Hostinger(hostinger::Machines),
-    #[cfg(feature = "incus")]
-    Incus(incus::Machines),
+providers! {
+    #[derive(Debug, Clone)]
+    Machines as machines {
+        "aws" Aws(Box<aws::Machines>),
+        "azure" Azure(azure::Machines),
+        "digitalocean" Digitalocean(digitalocean::Machines),
+        "google" Google(google::Machines),
+        "hostinger" Hostinger(hostinger::Machines),
+        "incus" Incus(incus::Machines),
+    }
 }
 
 impl Machines {
     #[must_use]
-    pub const fn provider(&self) -> Provider {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(_) => Provider::Aws,
-            #[cfg(feature = "azure")]
-            Self::Azure(_) => Provider::Azure,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Provider::Digitalocean,
-            #[cfg(feature = "google")]
-            Self::Google(_) => Provider::Google,
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(_) => Provider::Hostinger,
-            #[cfg(feature = "incus")]
-            Self::Incus(_) => Provider::Incus,
-        }
-    }
-
-    #[must_use]
-    pub fn matches_size(&self, machine: &Machine) -> bool { dispatch!(self, machines => machines.matches_size(machine)) }
+    pub fn matches_size(&self, machine: &Machine) -> bool { machines!(self, machines => machines.matches_size(machine)) }
 
     #[must_use]
     pub const fn can_resize(&self, machine: &Machine) -> bool {
@@ -314,59 +222,23 @@ impl Machines {
         }
     }
 
-    pub async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> { dispatch!(self, machines => machines.read(id).await) }
+    pub async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> { machines!(self, machines => machines.read(id).await) }
 
     pub async fn create(&self, request: &CreateRequest<'_>, public_key: &str) -> Result<Creation, ProviderError> {
         self.check(request)?;
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(machines) => machines.create(request.launch.try_into()?, request, public_key).await.map(Creation::Aws),
-            #[cfg(feature = "azure")]
-            Self::Azure(machines) => machines.create(request.launch.try_into()?, request, public_key).await.map(Creation::Azure),
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(machines) => machines.create(request.launch.try_into()?, request, public_key).await.map(Creation::Digitalocean),
-            #[cfg(feature = "google")]
-            Self::Google(machines) => machines.create(request.launch.try_into()?, request, public_key).await.map(Creation::Google),
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(machines) => machines.create(request.launch.try_into()?, request, public_key).await.map(Creation::Hostinger),
-            #[cfg(feature = "incus")]
-            Self::Incus(machines) => machines.create(request.launch.try_into()?, request, public_key).await.map(Creation::Incus),
-        }
+        machines!(self, machines => machines.create(request.launch.try_into()?, request, public_key).await.map(Creation::from))
     }
 
     pub async fn recover(&self, request: &CreateRequest<'_>, held: Option<&Creation>) -> Result<Option<Creation>, ProviderError> {
         self.check(request)?;
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(machines) => machines.recover(request.launch.try_into()?, request, held.map(TryInto::try_into).transpose()?).await.map(|found| found.map(Creation::Aws)),
-            #[cfg(feature = "azure")]
-            Self::Azure(machines) => machines.recover(request.launch.try_into()?, request, held.map(TryInto::try_into).transpose()?).await.map(|found| found.map(Creation::Azure)),
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(machines) => machines.recover(request.launch.try_into()?, request, held.map(TryInto::try_into).transpose()?).await.map(|found| found.map(Creation::Digitalocean)),
-            #[cfg(feature = "google")]
-            Self::Google(machines) => machines.recover(request.launch.try_into()?, request, held.map(TryInto::try_into).transpose()?).await.map(|found| found.map(Creation::Google)),
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(machines) => machines.recover(request.launch.try_into()?, request, held.map(TryInto::try_into).transpose()?).await.map(|found| found.map(Creation::Hostinger)),
-            #[cfg(feature = "incus")]
-            Self::Incus(machines) => machines.recover(request.launch.try_into()?, request, held.map(TryInto::try_into).transpose()?).await.map(|found| found.map(Creation::Incus)),
+        if let Some(Creation::Instance(Receipt { immutable: Some(_), .. })) = held {
+            return Ok(held.cloned());
         }
+        machines!(self, machines => machines.recover(request.launch.try_into()?, request, held.map(TryInto::try_into).transpose()?).await.map(|found| found.map(Creation::from)))
     }
 
     pub async fn created(&self, creation: &Creation) -> Result<Option<Machine>, ProviderError> {
-        let ready = match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(machines) => machines.is_created(creation.try_into()?).await,
-            #[cfg(feature = "azure")]
-            Self::Azure(machines) => machines.is_created(creation.try_into()?).await,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(machines) => machines.is_created(creation.try_into()?).await,
-            #[cfg(feature = "google")]
-            Self::Google(machines) => machines.is_created(creation.try_into()?).await,
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(machines) => machines.is_created(creation.try_into()?).await,
-            #[cfg(feature = "incus")]
-            Self::Incus(machines) => machines.is_created(creation.try_into()?).await,
-        }?;
+        let ready = machines!(self, machines => machines.is_created(creation.try_into()?).await)?;
         let found = match creation.id().filter(|_| ready) {
             Some(id) => self.read(&id).await?,
             None => None,
@@ -378,21 +250,21 @@ impl Machines {
         }
     }
 
-    pub async fn adopt(&self, machine: MachineIdentity<'_>, request: Uuid) -> Result<Submitted, ProviderError> { dispatch!(self, machines => machines.adopt(machine, request).await) }
+    pub async fn adopt(&self, machine: MachineIdentity<'_>, request: Uuid) -> Result<Submitted, ProviderError> { machines!(self, machines => machines.adopt(machine, request).await) }
 
-    pub async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> { dispatch!(self, machines => machines.is_adopted(machine).await) }
+    pub async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> { machines!(self, machines => machines.is_adopted(machine).await) }
 
     pub async fn update(&self, machine: MachineIdentity<'_>, change: Change, request: Uuid) -> Result<Submitted, ProviderError> {
-        dispatch!(self, machines => machines.update(machine, change, request).await)
+        machines!(self, machines => machines.update(machine, change, request).await)
     }
 
     pub async fn delete(&self, machine: MachineIdentity<'_>, disks: DiskRetention, request: Uuid) -> Result<Submitted, ProviderError> {
-        dispatch!(self, machines => machines.delete(machine, disks, request).await)
+        machines!(self, machines => machines.delete(machine, disks, request).await)
     }
 
-    pub async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> { dispatch!(self, machines => machines.is_deleted(machine).await) }
+    pub async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> { machines!(self, machines => machines.is_deleted(machine).await) }
 
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { dispatch!(self, machines => machines.status(operation.try_into()?).await) }
+    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { machines!(self, machines => machines.status(operation.try_into()?).await) }
 
     fn check(&self, request: &CreateRequest<'_>) -> Result<(), ProviderError> {
         request

@@ -29,7 +29,10 @@ impl Addresses {
     pub const fn new(client: Client, location: Location, resource_group: String) -> Self { Self { client, location, resource_group } }
 
     pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
-        let found = lookup.resolve(async |id| self.client.find(&self.url(id)?).await, async |owner| self.recover(owner).await).await?;
+        let found = match lookup {
+            Lookup::Id(id) => self.client.find(&self.url(id)?).await,
+            Lookup::Owner(owner) => self.recover(owner).await,
+        }?;
         let Some(held) = found else { return Ok(None) };
         require_region(held.location.as_deref(), &self.location.region)?;
         let id = held.id.as_deref().ok_or_else(|| omitted("public address ARM ID"))?;
@@ -80,7 +83,7 @@ impl Addresses {
             configurations.iter().enumerate().exactly_one().map_err(|_| ProviderError::configuration(Provider::Azure, &id, "the network interface needs a single IP configuration"))?;
         let settings = selected.properties.as_ref().ok_or_else(|| error(format!("{id} omitted its IP configuration")))?;
         match settings.public_ip_address.as_ref().and_then(|current| current.id.as_deref()) {
-            Some(current) if current.eq_ignore_ascii_case(&address.id) => Ok(Submitted::new(&address.id, None)),
+            Some(current) if current.eq_ignore_ascii_case(&address.id) => Ok(Submitted::unchanged(&address.id)),
             Some(current) => Err(error(format!("{id} already uses {current}"))),
             None => {
                 let reserved = change.address.properties.as_ref().filter(|properties| properties.ip_configuration.is_none() && properties.nat_gateway.is_none());
@@ -109,7 +112,7 @@ impl Addresses {
                 .properties
                 .as_ref()
                 .is_some_and(|properties| properties.ip_configuration.is_none() && properties.nat_gateway.is_none())
-                .then(|| Submitted::new(&address.id, None))
+                .then(|| Submitted::unchanged(&address.id))
                 .ok_or_else(|| ProviderError::sdk(Provider::Azure, "unassign the Azure public address")(format!("{id} does not have a configuration for {}", address.id))),
         }
     }
@@ -117,7 +120,7 @@ impl Addresses {
     pub(crate) async fn delete(&self, address: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
         let url = self.url(&address.id)?;
         match self.client.find::<Resource<PublicIp>>(&url).await? {
-            None => Ok(Submitted::new(&address.id, None)),
+            None => Ok(Submitted::unchanged(&address.id)),
             Some(held) if owns(&url, owner, &held) && held.properties.as_ref().is_some_and(|properties| same_id(properties.resource_guid.as_deref(), Some(&address.immutable))) =>
                 delete_resource(&self.client, &address.id, &url, held.etag.as_deref(), request).await,
             Some(_) => Err(ProviderError::configuration(Provider::Azure, &address.id, "the public address has another identity or owner")),

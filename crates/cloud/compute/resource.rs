@@ -4,8 +4,46 @@ use zirbana_accounts::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-macro_rules! variants {
-    ($set:ident: $($feature:literal $variant:ident($held:ty) beside [$($other:literal)+]),+ $(,)?) => {$(
+macro_rules! providers {
+    ($(#[$meta:meta])* $set:ident as $each:ident { $($feature:literal $variant:ident($held:ty)),+ $(,)? }) => {
+        $crate::resource::providers! {
+            $(#[$meta])*
+            $set { $($feature $variant($held)),+ }
+        }
+
+        macro_rules! $each {
+            ($$held:expr, $$provider:ident => $$operation:expr) => {
+                match $$held {
+                    $(#[cfg(feature = $feature)] $set::$variant($$provider) => $$operation),+
+                }
+            };
+        }
+    };
+    ($(#[$meta:meta])* $set:ident { $($feature:literal $variant:ident($held:ty)),+ $(,)? }) => {
+        $(#[$meta])*
+        #[non_exhaustive]
+        pub enum $set {
+            $(#[cfg(feature = $feature)] $variant($held)),+
+        }
+
+        impl $set {
+            #[must_use]
+            pub const fn provider(&self) -> zirbana_accounts::Provider {
+                match self {
+                    $(#[cfg(feature = $feature)] Self::$variant(_) => zirbana_accounts::Provider::$variant),+
+                }
+            }
+        }
+
+        $crate::resource::providers!(@held $set [] $($feature $variant($held))+);
+    };
+    (@held $set:ident [$($before:literal)*]) => {};
+    (@held $set:ident [$($before:literal)*] $feature:literal $variant:ident($held:ty) $($after:literal $next:ident($type:ty))*) => {
+        #[cfg(feature = $feature)]
+        impl From<$held> for $set {
+            fn from(held: $held) -> Self { Self::$variant(held) }
+        }
+
         #[cfg(feature = $feature)]
         impl<'held> TryFrom<&'held $set> for &'held $held {
             type Error = zirbana_accounts::ProviderError;
@@ -13,19 +51,17 @@ macro_rules! variants {
             fn try_from(set: &'held $set) -> Result<Self, Self::Error> {
                 match set {
                     $set::$variant(held) => Ok(held),
-                    #[cfg(any($(feature = $other),+))]
-                    _ => Err(zirbana_accounts::ProviderError::Configuration {
-                        provider: set.provider(),
-                        resource: stringify!($set).to_owned(),
-                        reason: "it belongs to another resource or provider",
-                    }),
+                    #[cfg(any($(feature = $before,)* $(feature = $after),*))]
+                    _ => Err(zirbana_accounts::ProviderError::configuration(set.provider(), stringify!($set), "it belongs to another provider")),
                 }
             }
         }
-    )+};
+
+        $crate::resource::providers!(@held $set [$($before)* $feature] $($after $next($type))*);
+    };
 }
 
-pub(crate) use variants;
+pub(crate) use providers;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
@@ -37,20 +73,6 @@ pub struct Identity {
 pub enum Lookup<'resource> {
     Id(&'resource str),
     Owner(Uuid),
-}
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
-impl<'resource> Lookup<'resource> {
-    pub(crate) async fn resolve<T>(
-        self,
-        by_id: impl AsyncFnOnce(&'resource str) -> Result<Option<T>, zirbana_accounts::ProviderError>,
-        by_owner: impl AsyncFnOnce(Uuid) -> Result<Option<T>, zirbana_accounts::ProviderError>,
-    ) -> Result<Option<T>, zirbana_accounts::ProviderError> {
-        match self {
-            Self::Id(id) => by_id(id).await,
-            Self::Owner(owner) => by_owner(owner).await,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,64 +102,24 @@ pub struct Submitted {
 }
 
 impl Submitted {
-    pub(crate) fn new(id: impl Into<String>, operation: Option<Operation>) -> Self { Self { id: Some(id.into()), operation } }
+    pub(crate) fn new(id: impl Into<String>, operation: Option<impl Into<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.map(Into::into) } }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
+    pub(crate) fn unchanged(id: impl Into<String>) -> Self { Self { id: Some(id.into()), operation: None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "provider", content = "operation", rename_all = "kebab-case")]
-#[non_exhaustive]
-pub enum Operation {
-    #[cfg(feature = "aws")]
-    ElasticIp(crate::addresses::aws::Operation),
-    #[cfg(feature = "aws")]
-    EbsVolume(crate::disks::aws::Operation),
-    #[cfg(feature = "aws")]
-    Ec2Image(crate::images::aws::Operation),
-    #[cfg(feature = "aws")]
-    Ec2Instance(crate::machines::aws::Operation),
-    #[cfg(feature = "azure")]
-    Azure(zirbana_accounts::azure::Operation),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(zirbana_accounts::digitalocean::ActionId),
-    #[cfg(feature = "google")]
-    Google(zirbana_accounts::google::Operation),
-    #[cfg(feature = "hostinger")]
-    Hostinger(crate::machines::hostinger::ActionId),
-    #[cfg(feature = "incus")]
-    Incus(zirbana_accounts::incus::OperationId),
-}
-
-impl Operation {
-    #[must_use]
-    pub const fn provider(&self) -> Provider {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::ElasticIp(_) | Self::EbsVolume(_) | Self::Ec2Image(_) | Self::Ec2Instance(_) => Provider::Aws,
-            #[cfg(feature = "azure")]
-            Self::Azure(_) => Provider::Azure,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Provider::Digitalocean,
-            #[cfg(feature = "google")]
-            Self::Google(_) => Provider::Google,
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(_) => Provider::Hostinger,
-            #[cfg(feature = "incus")]
-            Self::Incus(_) => Provider::Incus,
-        }
+providers! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "provider", content = "operation", rename_all = "kebab-case")]
+    Operation {
+        "aws" Aws(crate::machines::aws::Operation),
+        "azure" Azure(zirbana_accounts::azure::Operation),
+        "digitalocean" Digitalocean(zirbana_accounts::digitalocean::ActionId),
+        "google" Google(zirbana_accounts::google::Operation),
+        "hostinger" Hostinger(crate::machines::hostinger::ActionId),
+        "incus" Incus(zirbana_accounts::incus::OperationId),
     }
 }
-
-variants!(Operation:
-    "aws" ElasticIp(crate::addresses::aws::Operation) beside ["aws"],
-    "aws" EbsVolume(crate::disks::aws::Operation) beside ["aws"],
-    "aws" Ec2Image(crate::images::aws::Operation) beside ["aws"],
-    "aws" Ec2Instance(crate::machines::aws::Operation) beside ["aws"],
-    "azure" Azure(zirbana_accounts::azure::Operation) beside ["aws" "digitalocean" "google" "hostinger" "incus"],
-    "digitalocean" Digitalocean(zirbana_accounts::digitalocean::ActionId) beside ["aws" "azure" "google" "hostinger" "incus"],
-    "google" Google(zirbana_accounts::google::Operation) beside ["aws" "azure" "digitalocean" "hostinger" "incus"],
-    "hostinger" Hostinger(crate::machines::hostinger::ActionId) beside ["aws" "azure" "digitalocean" "google" "incus"],
-    "incus" Incus(zirbana_accounts::incus::OperationId) beside ["aws" "azure" "digitalocean" "google" "hostinger"],
-);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

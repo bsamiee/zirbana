@@ -48,7 +48,7 @@ pub async fn connect(key: Option<AccessKey<'_>>, region: Option<&str>) -> SdkCon
     .await
 }
 
-pub fn http_client() -> SharedHttpClient {
+fn http_client() -> SharedHttpClient {
     static CLIENT: OnceLock<SharedHttpClient> = OnceLock::new();
     CLIENT.get_or_init(|| aws_smithy_http_client::Builder::new().tls_provider(Rustls(CryptoMode::AwsLc)).build_https()).clone()
 }

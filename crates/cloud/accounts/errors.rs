@@ -45,7 +45,8 @@ impl ProviderError {
     where E: Into<Box<dyn error::Error + Send + Sync>> {
         move |source| {
             let source = source.into();
-            Self::Sdk { provider, operation, status: native_status(source.as_ref()), code: native_code(source.as_ref()), source }
+            let Answer { status, code, .. } = answer(source.as_ref());
+            Self::Sdk { provider, operation, status, code, source }
         }
     }
 
@@ -70,7 +71,7 @@ impl ProviderError {
     pub fn mutation(self) -> Self {
         let rejected = match &self {
             Self::Unconfirmed(_) | Self::Client(_) | Self::Request { .. } | Self::Configuration { .. } => true,
-            Self::Sdk { source, .. } if unsent(source.as_ref()) => true,
+            Self::Sdk { source, .. } if answer(source.as_ref()).unsent => true,
             _ => self.status().is_some_and(|status| status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT)),
         };
         if rejected { self } else { self.unconfirmed() }
@@ -87,36 +88,23 @@ impl ProviderError {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Answer {
+    pub status: Option<StatusCode>,
+    pub code: Option<String>,
+    pub unsent: bool,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn native_status(source: &(dyn error::Error + 'static)) -> Option<StatusCode> {
-    let native: [fn(&(dyn error::Error + 'static)) -> Option<StatusCode>; _] = [
+fn answer(source: &(dyn error::Error + 'static)) -> Answer {
+    let providers: [fn(&(dyn error::Error + 'static)) -> Option<Answer>; _] = [
         #[cfg(feature = "azure")]
-        crate::azure::error_status,
+        crate::azure::answer,
         #[cfg(feature = "google")]
-        crate::google::error_status,
+        crate::google::answer,
     ];
-    native.into_iter().find_map(|status| status(source))
-}
-
-fn native_code(source: &(dyn error::Error + 'static)) -> Option<String> {
-    let native: [fn(&(dyn error::Error + 'static)) -> Option<String>; _] = [
-        #[cfg(feature = "azure")]
-        crate::azure::error_code,
-        #[cfg(feature = "google")]
-        crate::google::error_code,
-    ];
-    native.into_iter().find_map(|code| code(source))
-}
-
-fn unsent(source: &(dyn error::Error + 'static)) -> bool {
-    let native: [fn(&(dyn error::Error + 'static)) -> bool; _] = [
-        #[cfg(feature = "azure")]
-        crate::azure::is_unsent,
-        #[cfg(feature = "google")]
-        crate::google::is_unsent,
-    ];
-    native.into_iter().any(|unsent| unsent(source))
+    providers.into_iter().find_map(|read| read(source)).unwrap_or_default()
 }
 
 fn causes(source: &(dyn error::Error + 'static)) -> impl fmt::Display { fmt::from_fn(move |line| write!(line, "{}", iter::successors(Some(source), |&cause| cause.source()).format(": "))) }

@@ -328,6 +328,21 @@ pub struct Creation {
     pub setup_started: bool,
 }
 
+impl From<Creation> for super::Creation {
+    fn from(held: Creation) -> Self { Self::Hostinger(held) }
+}
+
+impl<'held> TryFrom<&'held super::Creation> for &'held Creation {
+    type Error = ProviderError;
+
+    fn try_from(creation: &'held super::Creation) -> Result<Self, Self::Error> {
+        match creation {
+            super::Creation::Hostinger(held) => Ok(held),
+            super::Creation::Instance(held) => Err(ProviderError::configuration(PROVIDER, &held.id, "the recorded creation is not a Hostinger order")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
     pub id: Option<NonZero<u64>>,

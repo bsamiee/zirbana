@@ -31,20 +31,18 @@ impl Disks {
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, region } }
 
     pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
-        lookup
-            .resolve(
-                async |id| volume(&self.client, id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the block volume ID"))?).await,
-                async |owner| recover_volume(&self.client, &volume_name(owner), self.region()?, &owner_tag(owner)).await,
-            )
-            .await?
-            .map(describe)
-            .transpose()
+        match lookup {
+            Lookup::Id(id) => volume(&self.client, id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the block volume ID"))?).await,
+            Lookup::Owner(owner) => recover_volume(&self.client, &volume_name(owner), self.region()?, &owner_tag(owner)).await,
+        }?
+        .map(describe)
+        .transpose()
     }
 
     pub(crate) async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
         let snapshot = snapshot.map(volume_id).transpose()?;
         let id = create_volume(&self.client, &volume_name(owner), self.region()?, gibibytes(PROVIDER, bytes)?.into(), snapshot, &owner_tag(owner)).await?;
-        Ok(Submitted::new(id.to_string(), None))
+        Ok(Submitted::unchanged(id.to_string()))
     }
 
     pub(crate) async fn adopt(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> {
@@ -53,7 +51,7 @@ impl Disks {
         if !is_tagged(held.tags.as_deref().unwrap_or_default(), &owner, format_args!("volume {id}"))? {
             assign_tag(&self.client, &owner, "volume", id).await?;
         }
-        Ok(Submitted::new(&disk.id, None))
+        Ok(Submitted::unchanged(&disk.id))
     }
 
     pub(crate) async fn grow(&self, disk: &Identity, bytes: NonZero<u64>, owner: Option<Uuid>, _request: Uuid) -> Result<Submitted, ProviderError> {
@@ -70,7 +68,7 @@ impl Disks {
     }
 
     pub(crate) async fn delete(&self, disk: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        self.client.delete(["volumes", &volume_id(disk)?.to_string()]).await.map(|()| Submitted::new(&disk.id, None))
+        self.client.delete(["volumes", &volume_id(disk)?.to_string()]).await.map(|()| Submitted::unchanged(&disk.id))
     }
 
     pub(crate) async fn read_snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
@@ -91,11 +89,11 @@ impl Disks {
 
     pub(crate) async fn create_snapshot(&self, disk: &Identity, disk_owner: Option<Uuid>, owner: Uuid) -> Result<Submitted, ProviderError> {
         let snapshot = create_snapshot(&self.client, volume_id(disk)?, &volume_name(owner), &recorded_tag(disk, disk_owner)?, &owner_tag(owner)).await?;
-        Ok(Submitted::new(snapshot.id, None))
+        Ok(Submitted::unchanged(snapshot.id))
     }
 
     pub(crate) async fn delete_snapshot(&self, snapshot: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        self.client.delete(["snapshots", &volume_id(snapshot)?.to_string()]).await.map(|()| Submitted::new(&snapshot.id, None))
+        self.client.delete(["snapshots", &volume_id(snapshot)?.to_string()]).await.map(|()| Submitted::unchanged(&snapshot.id))
     }
 
     pub(crate) async fn status(&self, action: &ActionId) -> Result<Progress, ProviderError> { self.client.action(*action).await }

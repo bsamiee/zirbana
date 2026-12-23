@@ -36,12 +36,6 @@ impl Response {
     pub fn refused(self) -> ProviderError { ProviderError::Answered { call: self.call, status: self.status, body: String::from_utf8_lossy(&self.body).into_owned() } }
 }
 
-struct Reply {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Bytes,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CLIENTS]
@@ -59,25 +53,36 @@ pub fn bearer(provider: Provider, token: &str) -> Result<HeaderValue, ProviderEr
     Ok(authorization)
 }
 
+pub fn address<'path>(provider: Provider, endpoint: &str, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
+    let mut url = Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?;
+    url.path_segments_mut().map_err(|()| ProviderError::sdk(provider, "form the API path")("expected a hierarchical URL"))?.pop_if_empty().extend(path);
+    Ok(url)
+}
+
 // --- [REQUESTS]
 
 pub async fn send(provider: Provider, request: RequestBuilder) -> Result<Response, ProviderError> {
     let (client, built) = request.build_split();
     let built = built.map_err(|source| ProviderError::Request { provider, source })?;
     let call = Call { provider, endpoint: Box::new(built.url().clone()) };
-    let answered = match *built.method() {
-        Method::GET | Method::HEAD if built.body().is_none() => retried(&client, built).await,
-        _ => received(&client, built).await,
-    };
-    match answered {
-        Ok(Reply { status, headers, body }) => Ok(Response { call, status, headers, body }),
-        Err(source) => Err(ProviderError::Exchange { call, source }),
+    match *built.method() {
+        Method::GET | Method::HEAD if built.body().is_none() => retried(&client, built, &call).await,
+        _ => received(&client, built, &call).await,
     }
+    .map_err(|source| ProviderError::Exchange { call, source })
 }
 
 pub async fn read<T>(provider: Provider, request: RequestBuilder) -> Result<T, ProviderError>
 where T: DeserializeOwned {
     send(provider, request).await?.decode()
+}
+
+pub async fn find<T>(provider: Provider, request: RequestBuilder) -> Result<Option<T>, ProviderError>
+where T: DeserializeOwned {
+    match send(provider, request).await? {
+        response if response.status == StatusCode::NOT_FOUND => Ok(None),
+        response => response.decode().map(Some),
+    }
 }
 
 pub async fn write<T>(provider: Provider, request: RequestBuilder) -> Result<(StatusCode, T), ProviderError>
@@ -102,51 +107,51 @@ where T: Deserialize<'body> {
     Ok(value)
 }
 
-async fn received(client: &Client, request: Request) -> Result<Reply, reqwest::Error> {
+async fn received(client: &Client, request: Request, call: &Call) -> Result<Response, reqwest::Error> {
     let mut response = client.execute(request).await?;
     let status = response.status();
     let headers = core::mem::take(response.headers_mut());
     let body = response.bytes().await?;
-    Ok(Reply { status, headers, body })
+    Ok(Response { call: call.clone(), status, headers, body })
 }
 
-async fn retried(client: &Client, request: Request) -> Result<Reply, reqwest::Error> {
+async fn retried(client: &Client, request: Request, call: &Call) -> Result<Response, reqwest::Error> {
     enum Failure {
-        Reply(Reply),
+        Response(Response),
         Exchange(reqwest::Error),
         Streaming,
     }
 
     let answered = (async || {
-        let request = request.try_clone().ok_or(Failure::Streaming)?;
-        let reply = received(client, request).await.map_err(Failure::Exchange)?;
-        match reply.status {
+        let repeated = request.try_clone().ok_or(Failure::Streaming)?;
+        let response = received(client, repeated, call).await.map_err(Failure::Exchange)?;
+        match response.status {
             StatusCode::REQUEST_TIMEOUT
             | StatusCode::TOO_MANY_REQUESTS
             | StatusCode::INTERNAL_SERVER_ERROR
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::BAD_GATEWAY
-            | StatusCode::GATEWAY_TIMEOUT => Err(Failure::Reply(reply)),
-            _ => Ok(reply),
+            | StatusCode::GATEWAY_TIMEOUT => Err(Failure::Response(response)),
+            _ => Ok(response),
         }
     })
     .retry(ExponentialBuilder::default().with_jitter())
     .when(|failure| match failure {
-        Failure::Reply(_) => true,
+        Failure::Response(_) => true,
         Failure::Exchange(error) => error.is_connect() || error.is_timeout() || error.is_body(),
         Failure::Streaming => false,
     })
     .adjust(|failure, proposed| {
         proposed.and_then(|delay| match failure {
-            Failure::Reply(reply) => retry_after(&reply.headers).map_or(Some(delay), |wait| (wait <= Duration::from_mins(1)).then_some(wait)),
+            Failure::Response(response) => retry_after(&response.headers).map_or(Some(delay), |wait| (wait <= Duration::from_mins(1)).then_some(wait)),
             Failure::Exchange(_) | Failure::Streaming => Some(delay),
         })
     })
     .await;
     match answered {
-        Ok(reply) | Err(Failure::Reply(reply)) => Ok(reply),
+        Ok(response) | Err(Failure::Response(response)) => Ok(response),
         Err(Failure::Exchange(error)) => Err(error),
-        Err(Failure::Streaming) => received(client, request).await,
+        Err(Failure::Streaming) => received(client, request, call).await,
     }
 }
 

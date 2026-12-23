@@ -9,7 +9,7 @@ use google_cloud_gax::error::rpc::Code;
 use reqwest::StatusCode;
 use tokio::sync::OnceCell;
 
-use crate::errors::ProviderError;
+use crate::errors::{Answer, ProviderError};
 use crate::http::parse;
 use crate::provider::Provider;
 
@@ -68,13 +68,19 @@ impl Client {
 pub fn optional<T>(answer: Result<T, google_cloud_gax::error::Error>, operation: &'static str) -> Result<Option<T>, ProviderError> {
     match answer {
         Ok(value) => Ok(Some(value)),
-        Err(error) if error_status(&error) == Some(StatusCode::NOT_FOUND) => Ok(None),
+        Err(error) if status(&error) == Some(StatusCode::NOT_FOUND) => Ok(None),
         Err(error) => Err(ProviderError::sdk(Provider::Google, operation)(error)),
     }
 }
 
-pub(crate) fn error_status(source: &(dyn error::Error + 'static)) -> Option<StatusCode> {
+pub fn write_error(operation: &'static str) -> impl Fn(google_cloud_gax::error::Error) -> ProviderError { move |source| ProviderError::sdk(Provider::Google, operation)(source).mutation() }
+
+pub(crate) fn answer(source: &(dyn error::Error + 'static)) -> Option<Answer> {
     let failure = source.downcast_ref::<google_cloud_gax::error::Error>()?;
+    Some(Answer { status: status(failure), code: failure.status().map(|report| report.code.name().to_owned()), unsent: failure.is_binding() || failure.is_serialization() })
+}
+
+fn status(failure: &google_cloud_gax::error::Error) -> Option<StatusCode> {
     failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok()).or_else(|| match failure.status()?.code {
         Code::InvalidArgument | Code::OutOfRange => Some(StatusCode::BAD_REQUEST),
         Code::Unauthenticated => Some(StatusCode::UNAUTHORIZED),
@@ -87,10 +93,4 @@ pub(crate) fn error_status(source: &(dyn error::Error + 'static)) -> Option<Stat
         Code::Unavailable => Some(StatusCode::SERVICE_UNAVAILABLE),
         _ => None,
     })
-}
-
-pub(crate) fn error_code(source: &(dyn error::Error + 'static)) -> Option<String> { source.downcast_ref::<google_cloud_gax::error::Error>()?.status().map(|report| report.code.name().to_owned()) }
-
-pub(crate) fn is_unsent(source: &(dyn error::Error + 'static)) -> bool {
-    source.downcast_ref::<google_cloud_gax::error::Error>().is_some_and(|failure| failure.is_binding() || failure.is_serialization())
 }

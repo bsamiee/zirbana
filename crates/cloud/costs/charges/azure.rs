@@ -55,7 +55,7 @@ impl BillingAccount {
                 .map(|(index, row)| charge(&answer.columns, row).ok_or_else(|| format!("Azure Cost Management returned an invalid or incomplete row {} at {current}", index + 1)))
                 .collect();
             let next = answer.next_link.as_deref().map(str::trim).filter(|next| !next.is_empty()).map(|next| match current.join(next) {
-                Ok(mut url) if url.origin() == first.origin() && url.username().is_empty() && url.password().is_none() && url.path().eq_ignore_ascii_case(first.path()) => {
+                Ok(mut url) if url.path().eq_ignore_ascii_case(first.path()) => {
                     url.set_fragment(None);
                     Ok(url)
                 }

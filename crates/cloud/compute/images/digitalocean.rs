@@ -52,7 +52,7 @@ impl Images {
     }
 
     pub(crate) async fn delete(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        self.client.delete(["snapshots", &image.id]).await.map(|()| Submitted::new(&image.id, None))
+        self.client.delete(["snapshots", &image.id]).await.map(|()| Submitted::unchanged(&image.id))
     }
 
     pub(crate) async fn status(&self, action: &ActionId) -> Result<Progress, ProviderError> { self.client.action(*action).await }

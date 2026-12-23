@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zirbana_accounts::incus::{Client, OperationId};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
-use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, PowerState};
+use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, PowerState, Receipt};
 use crate::cloud_init::user_data;
 use crate::hardware::{Hardware, architecture};
 use crate::images::incus::{ImageSource, Source, launch_image};
@@ -98,7 +98,7 @@ impl Machines {
         }))
     }
 
-    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Creation, ProviderError> {
+    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
         #[derive(Serialize)]
         struct Create<'input> {
             name: &'input str,
@@ -121,36 +121,29 @@ impl Machines {
         let devices = devices::launch_devices(&self.client, profiles, launch).await?;
         let body = Create { name: &name, kind: "virtual-machine", source: source.into(), config, devices, profiles, start: true };
         let operation = self.client.start(self.client.request(Method::POST, &["instances"])?.json(&body)).await?;
-        Ok(Creation { name, owner: request.owner, immutable: None, operation: Some(operation) })
+        Ok(Receipt { id: name, owner: request.owner, immutable: None, operation: Some(Operation::Incus(operation)) })
     }
 
-    pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Creation>) -> Result<Option<Creation>, ProviderError> {
+    pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
         let name = machine_name(request.owner);
-        match held {
-            Some(held) if held.name != name || held.owner != request.owner => Err(ProviderError::configuration(PROVIDER, request.name, "the recorded instance belongs to another request")),
-            Some(held) if held.immutable.is_some() => Ok(Some(held.clone())),
-            held => {
-                let immutable = match find(&self.client, &name).await? {
-                    Some((instance, _)) => {
-                        owns(&instance, request.owner)?;
-                        self.read(&name).await?.map(|machine| machine.id)
-                    }
-                    None => None,
-                };
-                let operation = held.and_then(|held| held.operation);
-                Ok((held.is_some() || immutable.is_some()).then_some(Creation { name, owner: request.owner, immutable, operation }))
+        let found = match find(&self.client, &name).await? {
+            Some((instance, _)) => {
+                owns(&instance, request.owner)?;
+                Some(Receipt { id: name, owner: request.owner, immutable: instance.uuid().map(str::to_owned), operation: None })
             }
-        }
+            None => None,
+        };
+        Ok(Receipt::recovered(held, found))
     }
 
-    pub(crate) async fn is_created(&self, creation: &Creation) -> Result<bool, ProviderError> {
-        let progress = match creation.operation {
-            Some(operation) => self.client.operation(operation).await?,
+    pub(crate) async fn is_created(&self, creation: &Receipt) -> Result<bool, ProviderError> {
+        let progress = match &creation.operation {
+            Some(operation) => self.status(operation.try_into()?).await?,
             None => Progress::Expired,
         };
         match progress {
             Progress::Pending => Ok(false),
-            Progress::Finished | Progress::Expired => find(&self.client, &creation.name).await?.map_or(Ok(false), |(instance, _)| owns(&instance, creation.owner).map(|()| true)),
+            Progress::Finished | Progress::Expired => find(&self.client, &creation.id).await?.map_or(Ok(false), |(instance, _)| owns(&instance, creation.owner).map(|()| true)),
         }
     }
 
@@ -171,7 +164,7 @@ impl Machines {
             Change::Resize => self.change(machine, InstanceChange::Resize(self.limits)).await,
             Change::DiskRetention(disks) => {
                 require_deleted_disk(machine, disks)?;
-                self.is_deleted(machine).await.map(|_| Submitted::new(machine.id, None))
+                self.is_deleted(machine).await.map(|_| Submitted::unchanged(machine.id))
             }
         }
     }
@@ -253,14 +246,6 @@ pub struct Launch {
     pub network: Option<String>,
     pub profiles: Vec<String>,
     pub user: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Creation {
-    pub name: String,
-    pub owner: Uuid,
-    pub immutable: Option<String>,
-    pub operation: Option<OperationId>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

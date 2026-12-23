@@ -1,15 +1,13 @@
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{DeviceType, Image, ImageState, InstanceStateName, ResourceType};
 use aws_types::SdkConfig;
-use aws_types::request_id::RequestId;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
 use crate::machines::MachineIdentity;
-use crate::machines::aws::{attribute, is_ready, machine_for, owner_filter, owner_tags, tagged_owner, unique, without_retry};
-use crate::resource::{self, Found, Identity, Lookup, Submitted};
+use crate::machines::aws::{Effect, Operation, is_ready, machine_for, own_account, owner_tags, selection, tagged_owner, unique, without_retry};
+use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,7 +22,7 @@ impl Images {
     pub fn new(config: &SdkConfig, zone: Option<String>) -> Self { Self { client: Client::new(config), zone } }
 
     pub(crate) async fn read(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
-        lookup.resolve(async |id| find(&self.client, id).await, async |owner| recover(&self.client, owner).await).await?.map(|image| describe(&image)).transpose()
+        find(&self.client, lookup).await?.map(|image| describe(&image)).transpose()
     }
 
     pub(crate) async fn create(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
@@ -47,18 +45,18 @@ impl Images {
             .map_err(write_error("capture the EC2 machine image"))?;
         created
             .image_id()
-            .map(|image| Operation::submitted(image, &created, Effect::Create(owner)))
+            .map(|image| Submitted::new(image, Some(Operation::new(image, Effect::Create(owner)))))
             .ok_or_else(|| ProviderError::sdk(Provider::Aws, "read the EC2 image creation")("the provider omitted the image ID").unconfirmed())
     }
 
     pub(crate) async fn delete(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let response = self.client.deregister_image().image_id(&image.id).delete_associated_snapshots(false).send().await.map_err(write_error("deregister the EC2 image"))?;
-        Ok(Operation::submitted(&image.id, &response, Effect::Delete))
+        self.client.deregister_image().image_id(&image.id).delete_associated_snapshots(false).send().await.map_err(write_error("deregister the EC2 image"))?;
+        Ok(Submitted::new(&image.id, Some(Operation::new(&image.id, Effect::Delete))))
     }
 
     pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.id.as_str();
-        let found = find(&self.client, id).await?;
+        let found = find(&self.client, Lookup::Id(id)).await?;
         let state = found.as_ref().and_then(Image::state);
         match (&operation.effect, &found, state) {
             (Effect::Delete, _, None | Some(ImageState::Deregistered)) => Ok(Progress::Finished),
@@ -66,51 +64,27 @@ impl Images {
             (Effect::Create(_), Some(_), Some(state @ (ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Disabled | ImageState::Deregistered))) =>
                 Err(ProviderError::sdk(Provider::Aws, "observe the EC2 image creation")(format!("the machine image {id} is in state {}", state.as_str()))),
             (Effect::Create(owner), Some(image), _) => is_ready(id, &describe(image)?, *owner).map(Progress::from),
+            _ => Err(operation.foreign()),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Operation {
-    id: String,
-    request: Option<String>,
-    effect: Effect,
-}
-
-impl Operation {
-    fn submitted(id: &str, response: &impl RequestId, effect: Effect) -> Submitted {
-        Submitted::new(id, Some(resource::Operation::Ec2Image(Self { id: id.to_owned(), request: response.request_id().map(str::to_owned), effect })))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum Effect {
-    Create(Uuid),
-    Delete,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn find(client: &Client, id: &str) -> Result<Option<Image>, ProviderError> {
-    let lookup = "observe the EC2 machine image";
-    let found = client.describe_images().include_disabled(true).filters(attribute("image-id", id)).into_paginator().items().send().try_collect().await.map_err(read_error(lookup))?;
-    unique(found.into_iter().filter(|item: &Image| item.image_id() == Some(id)), id, lookup)
-}
-
-async fn recover(client: &Client, identity: Uuid) -> Result<Option<Image>, ProviderError> {
+async fn find(client: &Client, lookup: Lookup<'_>) -> Result<Option<Image>, ProviderError> {
+    let operation = "observe the EC2 machine image";
     let found = client
         .describe_images()
-        .owners("self")
+        .set_owners(own_account(lookup))
         .include_disabled(true)
-        .filters(owner_filter(identity))
+        .filters(selection("image-id", lookup))
         .into_paginator()
         .items()
         .send()
         .try_collect()
         .await
-        .map_err(read_error("recover the EC2 machine image"))?;
-    unique(found, &identity.to_string(), "recover the EC2 machine image")
+        .map_err(read_error(operation))?;
+    unique(found, lookup, operation)
 }
 
 fn describe(native: &Image) -> Result<Found<()>, ProviderError> {

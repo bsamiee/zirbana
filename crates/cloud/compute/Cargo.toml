@@ -15,7 +15,7 @@ doctest = false
 bench = false
 
 [features]
-aws = ["dep:aws-sdk-cloudwatch", "dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-types", "dep:base64", "dep:ipnet", "zirbana-accounts/aws-pricing"]
+aws = ["dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-types", "dep:base64", "dep:ipnet", "zirbana-accounts/aws-pricing"]
 azure = ["dep:azure_core", "zirbana-accounts/azure"]
 digitalocean = ["zirbana-accounts/digitalocean"]
 google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-compute"]
@@ -23,7 +23,6 @@ hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
 incus = ["dep:serde_with", "zirbana-accounts/incus"]
 
 [dependencies]
-aws-sdk-cloudwatch = { workspace = true, optional = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-servicequotas = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }

@@ -59,7 +59,7 @@ impl Addresses {
         let (found, droplet_id) = (self.existing(address).await?, droplet_id(machine)?);
         match found.assigned_to() {
             None => self.start(&found, address, Assignment::Assign { droplet_id }).await,
-            Some(held) if held == droplet_id => Ok(Submitted::new(&address.id, None)),
+            Some(held) if held == droplet_id => Ok(Submitted::unchanged(&address.id)),
             Some(_) => Err(ProviderError::configuration(PROVIDER, &address.id, "the reserved IP is assigned to another Droplet")),
         }
     }
@@ -67,7 +67,7 @@ impl Addresses {
     pub(crate) async fn unassign(&self, address: &Identity, machine: MachineIdentity<'_>, _interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
         let (found, droplet_id) = (self.existing(address).await?, droplet_id(machine)?);
         match found.assigned_to() {
-            None => Ok(Submitted::new(&address.id, None)),
+            None => Ok(Submitted::unchanged(&address.id)),
             Some(held) if held == droplet_id => self.start(&found, address, Assignment::Unassign).await,
             Some(_) => Err(ProviderError::configuration(PROVIDER, &address.id, "the reserved IP is no longer assigned to the recorded Droplet")),
         }

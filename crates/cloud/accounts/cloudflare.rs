@@ -3,7 +3,7 @@ use core::num::NonZero;
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, RequestBuilder, Url};
+use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -29,9 +29,7 @@ impl Client {
     pub fn connect(token: &str) -> Result<Self, ProviderError> { Ok(Self { http: http::client()?, authorization: http::bearer(PROVIDER, token)? }) }
 
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
-        let mut url = Url::parse(ENDPOINT).map_err(ProviderError::sdk(PROVIDER, "address the Cloudflare API"))?;
-        url.path_segments_mut().map_err(|()| ProviderError::sdk(PROVIDER, "form the API path")("expected a hierarchical URL"))?.pop_if_empty().extend(path);
-        Ok(self.http.request(method, url).header(AUTHORIZATION, self.authorization.clone()))
+        Ok(self.http.request(method, http::address(PROVIDER, ENDPOINT, path)?).header(AUTHORIZATION, self.authorization.clone()))
     }
 
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>

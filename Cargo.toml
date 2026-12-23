@@ -186,7 +186,6 @@ rust_decimal = { version = "1.43.0", default-features = false, features = ["serd
 # --- [AWS]
 
 aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
-aws-sdk-cloudwatch = { version = "1.149.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-costexplorer = { version = "1.147.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1.292.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-iam = { version = "1.145.1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }

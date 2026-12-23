@@ -35,7 +35,10 @@ impl Disks {
     pub const fn new(client: Client, location: Location, resource_group: String) -> Self { Self { client, location, resource_group } }
 
     pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
-        let found = lookup.resolve(async |id| self.client.find(&self.url("disks", id)?).await, async |owner| self.recover("disks", owner, |_| true).await).await?;
+        let found = match lookup {
+            Lookup::Id(id) => self.client.find(&self.url("disks", id)?).await,
+            Lookup::Owner(owner) => self.recover("disks", owner, |_| true).await,
+        }?;
         match found {
             Some(found) => self.describe(found).await.map(Some),
             None => Ok(None),
@@ -76,7 +79,7 @@ impl Disks {
         let (held, etag) = self.inspect(&url, disk).await?;
         let wanted = owner.to_string();
         match held.tag(OWNER_TAG) {
-            Some(actual) if actual == wanted => Ok(Submitted::new(&disk.id, None)),
+            Some(actual) if actual == wanted => Ok(Submitted::unchanged(&disk.id)),
             Some(actual) => Err(ProviderError::sdk(Provider::Azure, "adopt the managed disk")(format!("{} already belongs to {actual}", disk.id))),
             None => {
                 let mut tags = held.tags.unwrap_or_default();
@@ -92,7 +95,7 @@ impl Disks {
         let current = held.properties.and_then(|properties| properties.disk_size_gb).ok_or_else(|| ProviderError::sdk(Provider::Azure, "read the managed disk size")(disk.id.clone()))?;
         let size = size(bytes)?;
         match size.cmp(&current) {
-            Ordering::Equal => Ok(Submitted::new(&disk.id, None)),
+            Ordering::Equal => Ok(Submitted::unchanged(&disk.id)),
             Ordering::Greater => self.patch(&url, disk, etag.as_deref(), &json!({ "properties": { "diskSizeGB": size } }), request).await,
             Ordering::Less => Err(ProviderError::sdk(Provider::Azure, "grow the managed disk")(format!("{} cannot shrink from {current} GiB to {size} GiB", disk.id))),
         }
@@ -108,7 +111,7 @@ impl Disks {
         let attached = self.data_disks(disk, machine, owner).await?;
         let holds = |current: &DataDisk| same_id(current.id(), Some(&disk.id));
         match attached.iter().find(|current| holds(current)).or_else(|| attached.iter().find(|current| Some(current.lun) == unit)) {
-            Some(current) if holds(current) && unit.is_none_or(|unit| unit == current.lun) && !same_id(current.delete_option.as_deref(), Some("Delete")) => Ok(Submitted::new(&disk.id, None)),
+            Some(current) if holds(current) && unit.is_none_or(|unit| unit == current.lun) && !same_id(current.delete_option.as_deref(), Some("Delete")) => Ok(Submitted::unchanged(&disk.id)),
             Some(current) if holds(current) =>
                 Err(error(format!("{} already attaches {} at LUN {} with delete option {}", machine.id, disk.id, current.lun, current.delete_option.as_deref().unwrap_or("unspecified")))),
             Some(current) => Err(error(format!("{} already has another attachment at LUN {}", machine.id, current.lun))),
@@ -125,7 +128,7 @@ impl Disks {
     pub(crate) async fn detach(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
         let unit = interface.map(|unit| unit.parse().map_err(ProviderError::sdk(Provider::Azure, "read the logical unit number")).and_then(logical_unit)).transpose()?;
         match self.data_disks(disk, machine, owner).await?.iter().find(|current| same_id(current.id(), Some(&disk.id))) {
-            None => Ok(Submitted::new(&disk.id, None)),
+            None => Ok(Submitted::unchanged(&disk.id)),
             Some(current) if unit.is_some_and(|unit| unit != current.lun) =>
                 Err(ProviderError::sdk(Provider::Azure, "detach the managed data disk")(format!("{} attaches {} at LUN {}, expected {unit:?}", machine.id, disk.id, current.lun))),
             Some(_) => self.change_attachments(disk, machine, &json!({ "dataDisksToDetach": [{ "diskId": disk.id }] }), request).await,
@@ -140,15 +143,11 @@ impl Disks {
     }
 
     pub(crate) async fn read_snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
-        let found = lookup
-            .resolve(
-                async |id| self.client.find(&self.url("snapshots", id)?).await,
-                async |owner| match disk {
-                    Some(disk) => self.recover("snapshots", owner, |snapshot| snapshot.copies(&disk.id)).await,
-                    None => Ok(None),
-                },
-            )
-            .await?;
+        let found = match (lookup, disk) {
+            (Lookup::Id(id), _) => self.client.find(&self.url("snapshots", id)?).await,
+            (Lookup::Owner(owner), Some(disk)) => self.recover("snapshots", owner, |snapshot| snapshot.copies(&disk.id)).await,
+            (Lookup::Owner(_), None) => Ok(None),
+        }?;
         found
             .map(|held: Resource<ManagedDisk>| {
                 require_region(held.location.as_deref(), &self.location.region)?;

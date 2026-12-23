@@ -24,15 +24,11 @@ impl Images {
     pub const fn new(client: Client, location: Location, resource_group: String) -> Self { Self { client, location, resource_group } }
 
     pub(crate) async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
-        let found = lookup
-            .resolve(
-                async |id| self.client.find(&self.url(id)?).await,
-                async |owner| match machine {
-                    Some(machine) => self.recover(machine.id, owner).await,
-                    None => Ok(None),
-                },
-            )
-            .await?;
+        let found = match (lookup, machine) {
+            (Lookup::Id(id), _) => self.client.find(&self.url(id)?).await,
+            (Lookup::Owner(owner), Some(machine)) => self.recover(machine.id, owner).await,
+            (Lookup::Owner(_), None) => Ok(None),
+        }?;
         found
             .map(|held: Resource<Image>| {
                 require_region(held.location.as_deref(), &self.location.region)?;
@@ -62,7 +58,7 @@ impl Images {
     pub(crate) async fn delete(&self, image: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
         let url = self.url(&image.id)?;
         match self.client.find::<Resource<Image>>(&url).await? {
-            None => Ok(Submitted::new(&image.id, None)),
+            None => Ok(Submitted::unchanged(&image.id)),
             Some(held) if owns(&url, owner, &held) => delete_resource(&self.client, &image.id, &url, held.etag.as_deref(), request).await,
             Some(_) => Err(ProviderError::configuration(Provider::Azure, &image.id, "the image has another owner")),
         }

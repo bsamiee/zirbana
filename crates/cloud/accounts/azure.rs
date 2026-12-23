@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use std::env;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use azure_core::cloud::CloudConfiguration;
+use azure_core::cloud::resource_manager::CloudConfigurationExt;
 use azure_core::credentials::{Secret, TokenCredential};
 use azure_core::error::ErrorKind;
 use azure_core::http::headers::{AUTHORIZATION, HeaderName, IF_MATCH};
@@ -17,7 +19,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use crate::errors::ProviderError;
+use crate::errors::{Answer, ProviderError};
 use crate::http::parse;
 use crate::provider::Provider;
 
@@ -47,30 +49,32 @@ pub struct Client {
     queries: Pipeline,
     mutations: Pipeline,
     bearer: Option<Secret>,
+    endpoint: Url,
 }
 
 impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
+        let cloud = cloud()?;
         let provider: Arc<dyn TokenCredential> = match credential {
-            Credential::AccessToken(token) => return Self::new(Vec::new(), Some(Secret::new(token.to_owned()))),
+            Credential::AccessToken(token) => return Self::new(&cloud, Vec::new(), Some(Secret::new(token.to_owned()))),
             Credential::ClientSecret { tenant, client, secret } =>
                 ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), None).map_err(ProviderError::sdk(Provider::Azure, "build client credential"))?,
             Credential::Environment => environment()?,
         };
-        let policy = BearerTokenAuthorizationPolicy::new(provider, [format!("{ENDPOINT}.default")]);
-        Self::new(vec![Arc::new(policy)], None)
+        let scope = cloud.default_scope().map_err(ProviderError::sdk(Provider::Azure, "select the token scope"))?;
+        Self::new(&cloud, vec![Arc::new(BearerTokenAuthorizationPolicy::new(provider, [scope]))], None)
     }
 
-    fn new(auth: Vec<Arc<dyn Policy>>, bearer: Option<Secret>) -> Result<Self, ProviderError> {
+    fn new(cloud: &CloudConfiguration, auth: Vec<Arc<dyn Policy>>, bearer: Option<Secret>) -> Result<Self, ProviderError> {
+        let endpoint = Url::parse(cloud.endpoint().unwrap_or(ENDPOINT)).map_err(ProviderError::sdk(Provider::Azure, "address Azure Resource Manager"))?;
         let transport = Transport::new(Arc::new(crate::http::client()?));
         let pipeline = |retry, policies| Pipeline::new(None, None, ClientOptions { transport: Some(transport.clone()), retry, ..ClientOptions::default() }, Vec::new(), policies, None);
-        Ok(Self { queries: pipeline(RetryOptions::default(), auth.clone()), mutations: pipeline(RetryOptions::none(), auth), bearer })
+        Ok(Self { queries: pipeline(RetryOptions::default(), auth.clone()), mutations: pipeline(RetryOptions::none(), auth), bearer, endpoint })
     }
 
     async fn exchange(&self, mut request: Request, context: &Context<'_>) -> azure_core::Result<RawResponse> {
-        let url = request.url();
-        validate_endpoint(url)?;
-        let operation = format!("{} {url}", request.method());
+        *request.url_mut() = self.locate(request.url())?;
+        let operation = format!("{} {}", request.method(), request.url());
         if let Some(token) = &self.bearer {
             request.insert_header(AUTHORIZATION, format!("Bearer {}", token.secret()));
         }
@@ -79,6 +83,14 @@ impl Client {
             _ => &self.mutations,
         };
         pipeline.send(context, &mut request, None).await.map_err(|error| error.with_context_fn(|| operation))
+    }
+
+    fn locate(&self, url: &Url) -> azure_core::Result<Url> {
+        let mut located = url.clone();
+        let is_at = |endpoint: &Url| url.origin() == endpoint.origin() && url.username().is_empty() && url.password().is_none();
+        (is_at(&self.endpoint) || is_at(&Url::parse(ENDPOINT)?) && located.set_host(self.endpoint.host_str()).is_ok())
+            .then_some(located)
+            .ok_or_else(|| azure_core::Error::with_message(ErrorKind::DataConversion, format!("invalid Azure Resource Manager endpoint {url}")))
     }
 
     pub async fn send(&self, request: Request) -> azure_core::Result<RawResponse> { self.exchange(request, &Context::default()).await }
@@ -92,8 +104,7 @@ impl Client {
         attempt: Option<Uuid>,
         body: Option<&impl Serialize>,
     ) -> Result<RawResponse, ProviderError> {
-        validate_endpoint(url).map_err(ProviderError::sdk(Provider::Azure, operation))?;
-        let mut request = Request::new(url.clone(), method);
+        let mut request = Request::new(self.locate(url).map_err(ProviderError::sdk(Provider::Azure, operation))?, method);
         match revision {
             Some(Revision::New) => request.insert_header(HeaderName::from_static("if-none-match"), "*"),
             Some(Revision::Match(etag)) => request.insert_header(IF_MATCH, etag.to_owned()),
@@ -140,8 +151,10 @@ impl Client {
                         return Ok(PagerResult::Done { response });
                     };
                     let continued = url.join(&link)?;
-                    let invalid = || azure_core::Error::with_message(ErrorKind::DataConversion, format!("invalid or repeated Azure Resource Manager page link {continued} from {url}"));
-                    (same_origin(&continued, &url) && seen.lock().unwrap_or_else(PoisonError::into_inner).insert(continued.clone())).then_some(()).ok_or_else(invalid)?;
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(continued.clone())
+                        .ok_or_else(|| azure_core::Error::with_message(ErrorKind::DataConversion, format!("repeated Azure Resource Manager page link {continued} from {url}")))?;
                     Ok(PagerResult::More { response, continuation: PagerContinuation::Link(continued) })
                 })
             },
@@ -163,25 +176,22 @@ fn environment() -> Result<Arc<dyn TokenCredential>, ProviderError> {
     })
 }
 
-fn same_origin(left: &Url, right: &Url) -> bool { left.origin() == right.origin() && left.username().is_empty() && left.password().is_none() }
-
-fn validate_endpoint(url: &Url) -> azure_core::Result<()> {
-    Url::parse(ENDPOINT)
-        .is_ok_and(|endpoint| same_origin(url, &endpoint))
-        .ok_or_else(|| azure_core::Error::with_message(ErrorKind::DataConversion, format!("invalid Azure Resource Manager endpoint {url}")))
-}
-
-pub(crate) fn error_status(source: &(dyn error::Error + 'static)) -> Option<reqwest::StatusCode> {
-    source.downcast_ref::<azure_core::Error>()?.http_status().map(u16::from).and_then(|status| reqwest::StatusCode::from_u16(status).ok())
-}
-
-pub(crate) fn error_code(source: &(dyn error::Error + 'static)) -> Option<String> {
-    match source.downcast_ref::<azure_core::Error>()?.kind() {
-        ErrorKind::HttpResponse { error_code, .. } => error_code.clone(),
-        _ => None,
+fn cloud() -> Result<CloudConfiguration, ProviderError> {
+    let authority = env::var("AZURE_AUTHORITY_HOST").unwrap_or_default();
+    match authority.trim_start_matches("https://").trim_end_matches('/') {
+        "" | "login.microsoftonline.com" => Ok(CloudConfiguration::AzurePublic),
+        "login.microsoftonline.us" => Ok(CloudConfiguration::AzureGovernment),
+        "login.chinacloudapi.cn" | "login.partner.microsoftonline.cn" => Ok(CloudConfiguration::AzureChina),
+        host => Err(ProviderError::configuration(Provider::Azure, host, "AZURE_AUTHORITY_HOST names no known Azure cloud")),
     }
 }
 
-pub(crate) fn is_unsent(source: &(dyn error::Error + 'static)) -> bool {
-    source.downcast_ref::<azure_core::Error>().is_some_and(|error| matches!(error.kind(), ErrorKind::Connection | ErrorKind::Credential))
+pub(crate) fn answer(source: &(dyn error::Error + 'static)) -> Option<Answer> {
+    let failure = source.downcast_ref::<azure_core::Error>()?;
+    let code = match failure.kind() {
+        ErrorKind::HttpResponse { error_code, .. } => error_code.clone(),
+        _ => None,
+    };
+    let status = failure.http_status().map(u16::from).and_then(|status| reqwest::StatusCode::from_u16(status).ok());
+    Some(Answer { status, code, unsent: matches!(failure.kind(), ErrorKind::Connection | ErrorKind::Credential) })
 }

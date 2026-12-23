@@ -102,7 +102,7 @@ impl Disks {
             .await?
             .ok_or_else(|| ProviderError::sdk(PROVIDER, "adopt a volume")(format!("volume {pool}/{name} does not exist")))?;
         match held.config.get(OWNER_KEY) {
-            Some(_) => owns_volume(&held, name, owner).map(|()| Submitted::new(name, None)),
+            Some(_) => owns_volume(&held, name, owner).map(|()| Submitted::unchanged(name)),
             None => {
                 let mut config = held.config;
                 config.insert(OWNER_KEY.to_owned(), owner.to_string());
@@ -133,7 +133,7 @@ impl Disks {
             })
             .transpose()?;
         match observed {
-            Some(old) if old == size.get() => Ok(Submitted::new(name, None)),
+            Some(old) if old == size.get() => Ok(Submitted::unchanged(name)),
             Some(old) if old > size.get() => Err(ProviderError::sdk(PROVIDER, "resize a volume")(format!("refusing to shrink {pool}/{name} from {old} to {size} bytes"))),
             _ => {
                 let mut config = held.config;
@@ -166,7 +166,7 @@ impl Disks {
                 owns_volume(&held, name, owner)?;
                 self.client.submit(if_match(self.client.request(Method::DELETE, &route)?, etag)).await.map(|operation| Submitted::new(name, operation.map(Operation::Incus)))
             }
-            None => Ok(Submitted::new(name, None)),
+            None => Ok(Submitted::unchanged(name)),
         }
     }
 
@@ -201,7 +201,7 @@ impl Disks {
         let (volume, name) = snapshot_parts(&snapshot.id)?;
         let path = ["storage-pools", pool, "volumes", "custom", volume, "snapshots", name];
         match self.client.find_named(&path, name, |found: &VolumeSnapshot| &found.name).await? {
-            None => Ok(Submitted::new(&snapshot.id, None)),
+            None => Ok(Submitted::unchanged(&snapshot.id)),
             Some((held, revision)) if held.owner() == Some(owner) =>
                 self.client.submit(if_match(self.client.request(Method::DELETE, &path)?, revision)).await.map(|operation| Submitted::new(&snapshot.id, operation.map(Operation::Incus))),
             Some(_) => Err(ProviderError::sdk(PROVIDER, "match the snapshot owner")(format!("snapshot {pool}/{volume}/{name} does not belong to {owner}"))),

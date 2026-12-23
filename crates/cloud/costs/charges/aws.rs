@@ -1,7 +1,6 @@
 use core::ops::Range;
 
 use aws_sdk_costexplorer::Client;
-use aws_sdk_costexplorer::config::{Builder, Region};
 use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, GroupDefinition, GroupDefinitionType};
 use aws_types::SdkConfig;
 use jiff::civil::Date;
@@ -26,7 +25,7 @@ impl BillingAccount {
         let filter = Expression::builder().dimensions(DimensionValues::builder().key(Dimension::LinkedAccount).values(&account).build()).build();
         let group = |dimension: Dimension| GroupDefinition::builder().r#type(GroupDefinitionType::Dimension).key(dimension.as_str()).build();
         let metric = "UnblendedCost";
-        let request = Client::from_conf(Builder::from(&self.config).region(Region::new("us-east-1")).build())
+        let request = Client::new(&self.config)
             .get_cost_and_usage()
             .time_period(interval)
             .granularity(Granularity::Daily)

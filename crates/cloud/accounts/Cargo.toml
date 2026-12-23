@@ -17,7 +17,7 @@ bench = false
 [features]
 aws = ["dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-http-client", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
-azure = ["dep:azure_core", "dep:azure_identity", "dep:tokio", "dep:uuid"]
+azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio", "dep:uuid"]
 cloudflare = []
 digitalocean = []
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:tokio"]

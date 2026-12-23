@@ -39,11 +39,7 @@ impl Client {
 
     pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
     where T: DeserializeOwned {
-        match http::read(PROVIDER, self.request(Method::GET, path)?).await {
-            Ok(value) => Ok(Some(value)),
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-            Err(error) => Err(error),
-        }
+        http::find(PROVIDER, self.request(Method::GET, path)?).await
     }
 
     pub async fn list<'path, 'query, T, Item>(
@@ -162,10 +158,6 @@ struct Next {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn endpoint<'path>(path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
-    let mut url = Url::parse(ENDPOINT).map_err(ProviderError::sdk(PROVIDER, "address the DigitalOcean API"))?;
-    url.path_segments_mut().map_err(|()| ProviderError::sdk(PROVIDER, "form the API path")("expected a hierarchical URL"))?.pop_if_empty().extend(path);
-    Ok(url)
-}
+pub fn endpoint<'path>(path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> { http::address(PROVIDER, ENDPOINT, path) }
 
 pub fn omitted(operation: &'static str, field: impl Display) -> ProviderError { ProviderError::sdk(PROVIDER, operation)(format!("the provider omitted {field}")) }

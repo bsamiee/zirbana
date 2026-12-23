@@ -102,7 +102,7 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
     let price_applicable = on_demand && (selected.is_none() || zone_type == Some("availability-zone"));
     let price = async { if price_applicable { prices(machines).await } else { Ok(Vec::new()) } };
     let hardware = hardware(&spec);
-    let applied = async { if on_demand { quotas::aws::read(machines, &kind, hardware.vcpus, at).await.map(Some) } else { Ok(None) } };
+    let applied = async { if on_demand { quotas::aws::read(machines, hardware.vcpus).await.map(Some) } else { Ok(None) } };
     let reserved = async { if on_demand { reservations::aws::read(machines, at).await } else { Ok(Vec::new()) } };
     let (quota, prices, reservations) = future::join3(applied, price, reserved).await;
     let warnings = [offered.as_ref().err(), zones.as_ref().err(), quota.as_ref().err(), reservations.as_ref().err()]

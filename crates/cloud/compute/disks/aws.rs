@@ -8,18 +8,16 @@ use aws_sdk_ec2::types::{
     AttachmentStatus, EbsInstanceBlockDevice, Instance, ResourceType, Snapshot, SnapshotState, Tag, Volume, VolumeAttachment, VolumeAttachmentState, VolumeModificationState, VolumeState, VolumeType,
 };
 use aws_types::SdkConfig;
-use aws_types::request_id::RequestId;
 use bytesize::ByteSize;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
 use super::{Attachment, Disk, Slot, gibibytes};
 use crate::machines::MachineIdentity;
-use crate::machines::aws::{OWNER_TAG, attribute, is_ready, machine_for, owner_filter, owner_tags, tagged_owner, unique, without_retry};
-use crate::resource::{self, Found, Identity, Lookup, Submitted};
+use crate::machines::aws::{Effect, OWNER_TAG, Operation, attribute, is_ready, machine_for, own_account, owner_tags, selection, tagged_owner, unique, without_retry};
+use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,9 +31,7 @@ impl Disks {
     #[must_use]
     pub fn new(config: &SdkConfig, zone: Option<String>) -> Self { Self { client: Client::new(config), zone } }
 
-    pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
-        lookup.resolve(async |id| find(&self.client, id).await, async |owner| recover(&self.client, owner).await).await?.map(|volume| self.describe(&volume)).transpose()
-    }
+    pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { find(&self.client, lookup).await?.map(|volume| self.describe(&volume)).transpose() }
 
     pub(crate) async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
         let rejected = ProviderError::sdk(Provider::Aws, "create the EBS volume");
@@ -60,22 +56,22 @@ impl Disks {
             .send()
             .await
             .map_err(write_error("create the EBS volume"))?;
-        created_as(created.volume_id(), &created, Effect::Create { snapshot: false, owner })
+        created_as(created.volume_id(), Effect::Create(owner))
     }
 
     pub(crate) async fn adopt(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> {
         let id = disk.id.as_str();
         let operation = ProviderError::sdk(Provider::Aws, "adopt the EBS volume");
-        let volume = find(&self.client, id).await?.ok_or_else(|| operation(format!("{id} is absent")))?;
+        let volume = find(&self.client, Lookup::Id(id)).await?.ok_or_else(|| operation(format!("{id} is absent")))?;
         let ownership = owner.to_string();
         match self::owner(&volume) {
-            Some(tag) if tag == ownership => Ok(Submitted::new(id, None)),
+            Some(tag) if tag == ownership => Ok(Submitted::unchanged(id)),
             Some(tag) => Err(operation(format!("{id} already belongs to {tag}"))),
             None => match failed_state(&volume) {
                 Some(state) => Err(operation(format!("{id} is in state {}", state.as_str()))),
                 None => {
-                    let response = self.client.create_tags().resources(id).tags(Tag::builder().key(OWNER_TAG).value(ownership).build()).send().await.map_err(write_error("adopt the EBS volume"))?;
-                    Ok(Operation::submitted(id, &response, Effect::Adopt(owner)))
+                    self.client.create_tags().resources(id).tags(Tag::builder().key(OWNER_TAG).value(ownership).build()).send().await.map_err(write_error("adopt the EBS volume"))?;
+                    Ok(Submitted::new(id, Some(Operation::new(id, Effect::Adopt(owner)))))
                 }
             },
         }
@@ -90,10 +86,10 @@ impl Disks {
             return Err(error(format!("{} is in state {}", disk.id, state.as_str())));
         }
         match size.cmp(&current) {
-            Ordering::Equal => Ok(Submitted::new(&disk.id, None)),
+            Ordering::Equal => Ok(Submitted::unchanged(&disk.id)),
             Ordering::Greater => {
-                let response = self.client.modify_volume().volume_id(&disk.id).size(size).send().await.map_err(write_error("grow the EBS volume"))?;
-                Ok(Operation::submitted(&disk.id, &response, Effect::Grow(size)))
+                self.client.modify_volume().volume_id(&disk.id).size(size).send().await.map_err(write_error("grow the EBS volume"))?;
+                Ok(Submitted::new(&disk.id, Some(Operation::new(&disk.id, Effect::Grow(size)))))
             }
             Ordering::Less => Err(error(format!("{} cannot shrink from {current} GiB to {size} GiB", disk.id))),
         }
@@ -117,7 +113,7 @@ impl Disks {
         {
             Some(mapping) if mapping.ebs().and_then(EbsInstanceBlockDevice::volume_id) == Some(volume) => match mapping.ebs().and_then(EbsInstanceBlockDevice::status) {
                 Some(AttachmentStatus::Detaching) => Err(ProviderError::sdk(provider, "attach the EBS volume")(format!("{volume} is detaching from {instance} at {device}"))),
-                _ => Ok(Submitted::new(volume, None)),
+                _ => Ok(Submitted::unchanged(volume)),
             },
             Some(_) => Err(ProviderError::sdk(provider, "attach the EBS volume")(format!("{instance} already owns a different device at {device}"))),
             None => {
@@ -128,10 +124,10 @@ impl Disks {
                         if attached.instance_id() == Some(instance)
                             && attached.device() == Some(device)
                             && matches!(attached.state(), Some(VolumeAttachmentState::Attached | VolumeAttachmentState::Attaching)) =>
-                        Ok(Submitted::new(volume, None)),
+                        Ok(Submitted::unchanged(volume)),
                     Ok(None) if same_zone && found.state() == Some(&VolumeState::Available) => {
-                        let response = self.client.attach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map_err(write_error("attach the available EBS volume"))?;
-                        Ok(Operation::submitted(volume, &response, Effect::Attach { instance: instance.to_owned(), device: device.to_owned() }))
+                        self.client.attach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map_err(write_error("attach the available EBS volume"))?;
+                        Ok(Submitted::new(volume, Some(Operation::new(volume, Effect::Attach { instance: instance.to_owned(), device: device.to_owned() }))))
                     }
                     _ => Err(ProviderError::sdk(provider, "attach the EBS volume")(format!("{volume} must be available in the instance's zone {zone:?}"))),
                 }
@@ -149,7 +145,7 @@ impl Disks {
             .iter()
             .find(|mapping| mapping.ebs().and_then(EbsInstanceBlockDevice::volume_id) == Some(volume) && mapping.ebs().and_then(EbsInstanceBlockDevice::status) != Some(&AttachmentStatus::Detached))
         {
-            None => Ok(Submitted::new(volume, None)),
+            None => Ok(Submitted::unchanged(volume)),
             Some(mapping) => {
                 let device = mapping
                     .device_name()
@@ -157,10 +153,10 @@ impl Disks {
                     .ok_or_else(|| ProviderError::sdk(Provider::Aws, "detach the EBS data volume")(format!("{volume} is a boot volume or has no device on {instance}")))?;
                 interface.is_none_or(|expected| expected == device).ok_or_else(|| ProviderError::sdk(Provider::Aws, "detach the EBS data volume")(format!("{volume} is attached at {device}")))?;
                 match mapping.ebs().and_then(EbsInstanceBlockDevice::status) {
-                    Some(AttachmentStatus::Detaching) => Ok(Submitted::new(volume, None)),
+                    Some(AttachmentStatus::Detaching) => Ok(Submitted::unchanged(volume)),
                     _ => {
-                        let response = self.client.detach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map_err(write_error("detach the EBS data volume"))?;
-                        Ok(Operation::submitted(volume, &response, Effect::Detach(instance.to_owned())))
+                        self.client.detach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map_err(write_error("detach the EBS data volume"))?;
+                        Ok(Submitted::new(volume, Some(Operation::new(volume, Effect::Detach(instance.to_owned())))))
                     }
                 }
             }
@@ -168,16 +164,12 @@ impl Disks {
     }
 
     pub(crate) async fn delete(&self, disk: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let response = self.client.delete_volume().volume_id(&disk.id).send().await.map_err(write_error("delete the EBS volume"))?;
-        Ok(Operation::submitted(&disk.id, &response, Effect::Delete { snapshot: false }))
+        self.client.delete_volume().volume_id(&disk.id).send().await.map_err(write_error("delete the EBS volume"))?;
+        Ok(Submitted::new(&disk.id, Some(Operation::new(&disk.id, Effect::Delete))))
     }
 
     pub(crate) async fn read_snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
-        lookup
-            .resolve(async |id| find_snapshot(&self.client, id).await, async |owner| recover_snapshot(&self.client, disk.map(|source| source.id.as_str()), owner).await)
-            .await?
-            .map(|snapshot| describe_snapshot(&snapshot))
-            .transpose()
+        find_snapshot(&self.client, disk.map(|source| source.id.as_str()), lookup).await?.map(|snapshot| describe_snapshot(&snapshot)).transpose()
     }
 
     pub(crate) async fn create_snapshot(&self, disk: &Identity, disk_owner: Option<Uuid>, owner: Uuid) -> Result<Submitted, ProviderError> {
@@ -192,12 +184,12 @@ impl Disks {
             .send()
             .await
             .map_err(write_error("start the EBS snapshot"))?;
-        created_as(created.snapshot_id(), &created, Effect::Create { snapshot: true, owner })
+        created_as(created.snapshot_id(), Effect::CreateSnapshot(owner))
     }
 
     pub(crate) async fn delete_snapshot(&self, snapshot: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let response = self.client.delete_snapshot().snapshot_id(&snapshot.id).send().await.map_err(write_error("delete the EBS snapshot"))?;
-        Ok(Operation::submitted(&snapshot.id, &response, Effect::Delete { snapshot: true }))
+        self.client.delete_snapshot().snapshot_id(&snapshot.id).send().await.map_err(write_error("delete the EBS snapshot"))?;
+        Ok(Submitted::new(&snapshot.id, Some(Operation::new(&snapshot.id, Effect::DeleteSnapshot))))
     }
 
     pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.is_finished(operation).await.map(Progress::from) }
@@ -207,12 +199,12 @@ impl Disks {
         let id = operation.id.as_str();
         let failed = |detail| ProviderError::sdk(Provider::Aws, "observe the EBS operation")(detail);
         match &operation.effect {
-            Effect::Create { snapshot: true, owner } => match find_snapshot(client, id).await? {
+            Effect::CreateSnapshot(owner) => match find_snapshot(client, None, Lookup::Id(id)).await? {
                 Some(native) if native.state() == Some(&SnapshotState::Error) => Err(failed(format!("the snapshot {id} failed"))),
                 Some(native) => is_ready(id, &describe_snapshot(&native)?, *owner),
                 None => Ok(false),
             },
-            Effect::Create { snapshot: false, owner } => match find(client, id).await? {
+            Effect::Create(owner) => match find(client, Lookup::Id(id)).await? {
                 Some(native) => match failed_state(&native) {
                     Some(state) => Err(failed(format!("the EBS volume {id} is in state {}", state.as_str()))),
                     None => is_ready(id, &self.describe(&native)?, *owner),
@@ -253,22 +245,23 @@ impl Disks {
             }
             Effect::Detach(instance) =>
                 Ok(self.live(id).await?.attachments().iter().all(|attachment| attachment.instance_id() != Some(instance) || attachment.state() == Some(&VolumeAttachmentState::Detached))),
-            Effect::Delete { snapshot: true } => find_snapshot(client, id).await.map(|found| found.is_none()),
-            Effect::Delete { snapshot: false } => find(client, id).await.map(|found| found.is_none_or(|volume| volume.state() == Some(&VolumeState::Deleted))),
+            Effect::DeleteSnapshot => find_snapshot(client, None, Lookup::Id(id)).await.map(|found| found.is_none()),
+            Effect::Delete => find(client, Lookup::Id(id)).await.map(|found| found.is_none_or(|volume| volume.state() == Some(&VolumeState::Deleted))),
+            _ => Err(operation.foreign()),
         }
     }
 
     async fn owned(&self, identity: &Identity, owner: Option<Uuid>) -> Result<Volume, ProviderError> {
         let error = ProviderError::sdk(Provider::Aws, "resolve the recorded EBS volume");
         (identity.id == identity.immutable).ok_or_else(|| error(format!("{} differs from its recorded identity", identity.id)))?;
-        let found = find(&self.client, &identity.id).await?.ok_or_else(|| error(format!("{} is absent", identity.id)))?;
+        let found = find(&self.client, Lookup::Id(&identity.id)).await?.ok_or_else(|| error(format!("{} is absent", identity.id)))?;
         let expected = owner.map(|owner| owner.to_string());
         (expected.as_deref() == self::owner(&found)).then_some(found).ok_or_else(|| error(format!("{} has different ownership", identity.id)))
     }
 
     async fn live(&self, id: &str) -> Result<Volume, ProviderError> {
         let failed = |detail| ProviderError::sdk(Provider::Aws, "observe the EBS operation")(detail);
-        let volume = find(&self.client, id).await?.ok_or_else(|| failed(format!("{id} is absent")))?;
+        let volume = find(&self.client, Lookup::Id(id)).await?.ok_or_else(|| failed(format!("{id} is absent")))?;
         match failed_state(&volume).cloned() {
             Some(state) => Err(failed(format!("the EBS volume {id} is in state {}", state.as_str()))),
             None => Ok(volume),
@@ -298,43 +291,14 @@ impl Disks {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Operation {
-    id: String,
-    request: Option<String>,
-    effect: Effect,
-}
-
-impl Operation {
-    fn submitted(id: &str, response: &impl RequestId, effect: Effect) -> Submitted {
-        Submitted::new(id, Some(resource::Operation::EbsVolume(Self { id: id.to_owned(), request: response.request_id().map(str::to_owned), effect })))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum Effect {
-    Create { snapshot: bool, owner: Uuid },
-    Adopt(Uuid),
-    Grow(i32),
-    Attach { instance: String, device: String },
-    Detach(String),
-    Delete { snapshot: bool },
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [VOLUMES]
 
-pub(crate) async fn find(client: &Client, id: &str) -> Result<Option<Volume>, ProviderError> {
-    let lookup = "observe the EBS volume";
-    let found = client.describe_volumes().filters(attribute("volume-id", id)).into_paginator().items().send().try_collect().await.map_err(read_error(lookup))?;
-    unique(found.into_iter().filter(|item: &Volume| item.volume_id() == Some(id)), id, lookup)
-}
-
-async fn recover(client: &Client, identity: Uuid) -> Result<Option<Volume>, ProviderError> {
-    let found = client.describe_volumes().filters(owner_filter(identity)).into_paginator().items().send().try_collect().await.map_err(read_error("recover the EBS volume"))?;
-    unique(found, &identity.to_string(), "recover the EBS volume")
+pub(crate) async fn find(client: &Client, lookup: Lookup<'_>) -> Result<Option<Volume>, ProviderError> {
+    let operation = "observe the EBS volume";
+    let found = client.describe_volumes().filters(selection("volume-id", lookup)).into_paginator().items().send().try_collect().await.map_err(read_error(operation))?;
+    unique(found, lookup, operation)
 }
 
 pub(crate) fn owner(volume: &Volume) -> Option<&str> { volume.tags().iter().find(|tag| tag.key() == Some(OWNER_TAG)).and_then(|tag| tag.value()) }
@@ -372,30 +336,17 @@ fn free_device(instance: &str, current: &Instance, volume: &Volume) -> Result<St
 
 fn size(bytes: NonZero<u64>) -> Result<i32, ProviderError> { i32::try_from(gibibytes(Provider::Aws, bytes)?.get()).map_err(ProviderError::sdk(Provider::Aws, "represent the EBS volume size in GiB")) }
 
-fn created_as(id: Option<&str>, response: &impl RequestId, effect: Effect) -> Result<Submitted, ProviderError> {
-    id.map(|id| Operation::submitted(id, response, effect)).ok_or_else(|| ProviderError::sdk(Provider::Aws, "read the EBS creation")("the provider omitted the resource ID").unconfirmed())
+fn created_as(id: Option<&str>, effect: Effect) -> Result<Submitted, ProviderError> {
+    id.map(|id| Submitted::new(id, Some(Operation::new(id, effect)))).ok_or_else(|| ProviderError::sdk(Provider::Aws, "read the EBS creation")("the provider omitted the resource ID").unconfirmed())
 }
 
 // --- [SNAPSHOTS]
 
-async fn find_snapshot(client: &Client, id: &str) -> Result<Option<Snapshot>, ProviderError> {
-    let lookup = "observe the EBS snapshot";
-    let found = client.describe_snapshots().filters(attribute("snapshot-id", id)).into_paginator().items().send().try_collect().await.map_err(read_error(lookup))?;
-    unique(found.into_iter().filter(|item: &Snapshot| item.snapshot_id() == Some(id)), id, lookup)
-}
-
-async fn recover_snapshot(client: &Client, volume: Option<&str>, identity: Uuid) -> Result<Option<Snapshot>, ProviderError> {
-    let owned = client
-        .describe_snapshots()
-        .owner_ids("self")
-        .set_filters(Some(core::iter::once(owner_filter(identity)).chain(volume.map(|volume| attribute("volume-id", volume))).collect()))
-        .into_paginator()
-        .items()
-        .send()
-        .try_collect()
-        .await
-        .map_err(read_error("recover the EBS snapshot"))?;
-    unique(owned, &identity.to_string(), "recover the EBS snapshot")
+async fn find_snapshot(client: &Client, volume: Option<&str>, lookup: Lookup<'_>) -> Result<Option<Snapshot>, ProviderError> {
+    let operation = "observe the EBS snapshot";
+    let filters = core::iter::once(selection("snapshot-id", lookup)).chain(volume.map(|volume| attribute("volume-id", volume))).collect();
+    let found = client.describe_snapshots().set_owner_ids(own_account(lookup)).set_filters(Some(filters)).into_paginator().items().send().try_collect().await.map_err(read_error(operation))?;
+    unique(found, lookup, operation)
 }
 
 fn describe_snapshot(native: &Snapshot) -> Result<Found<()>, ProviderError> {

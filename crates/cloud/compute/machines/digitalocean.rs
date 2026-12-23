@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Action, ActionId, Client, omitted};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
-use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, NetworkAttachment, PowerState};
+use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, NetworkAttachment, PowerState, Receipt};
 use crate::cloud_init::user_data;
 use crate::hardware::Hardware;
 use crate::resource::{Operation, Submitted};
@@ -47,7 +47,7 @@ impl Machines {
             .ok_or_else(|| ProviderError::configuration(PROVIDER, id, "the Droplet is in another region"))
     }
 
-    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Creation, ProviderError> {
+    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
         #[derive(Serialize)]
         struct Create<'reply> {
             name: &'reply str,
@@ -101,29 +101,29 @@ impl Machines {
                 droplet
                     .name
                     .eq_ignore_ascii_case(name)
-                    .then_some(Creation { id: droplet.id.to_string(), action: links.and_then(|links| links.action("create")) })
+                    .then(|| receipt(droplet.id, request.owner, links.and_then(|links| links.action("create"))))
                     .ok_or_else(|| ProviderError::sdk(PROVIDER, operation)(format!("the response returned unexpected Droplet {}", droplet.id)))
             })
             .map_err(ProviderError::unconfirmed)
     }
 
-    pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Creation>) -> Result<Option<Creation>, ProviderError> {
-        match held {
-            Some(held) => Ok(Some(held.clone())),
-            None => find_tagged(&self.client, request.name, &owner_tag(request.owner)).await.map(|id| id.map(|id| Creation { id, action: None })),
-        }
+    pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
+        let found = find_tagged(&self.client, request.name, &owner_tag(request.owner)).await?;
+        Ok(Receipt::recovered(held, found.map(|id| receipt(id, request.owner, None))))
     }
 
-    pub(crate) async fn is_created(&self, creation: &Creation) -> Result<bool, ProviderError> {
-        let Creation { id, action: Some(ActionId { id: action }) } = creation else { return Ok(true) };
-        let operation = "observe the Droplet creation";
-        let resource = id.parse::<NonZero<u64>>().map_err(ProviderError::sdk(PROVIDER, operation))?;
-        match self.client.find::<DropletActionResponse>(["droplets", id, "actions", &action.to_string()]).await? {
-            None => Ok(find(&self.client, resource).await?.is_some_and(|droplet| matches!(droplet.status.as_str(), "active" | "off"))),
-            Some(found)
-                if found.action.action.id == *action && found.action.resource_id.is_none_or(|actual| actual == resource.get()) && found.action.kind.as_deref().is_none_or(|kind| kind == "create") =>
-                found.action.action.progress().map(|progress| progress == Progress::Finished),
-            Some(_) => Err(omitted(operation, format_args!("action {action} for Droplet {id}"))),
+    pub(crate) async fn is_created(&self, creation: &Receipt) -> Result<bool, ProviderError> {
+        let progress = match &creation.operation {
+            Some(operation) => self.status(operation.try_into()?).await?,
+            None => Progress::Finished,
+        };
+        match progress {
+            Progress::Finished => Ok(true),
+            Progress::Pending => Ok(false),
+            Progress::Expired => {
+                let id = creation.id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID"))?;
+                Ok(find(&self.client, id).await?.is_some_and(|droplet| matches!(droplet.status.as_str(), "active" | "off")))
+            }
         }
     }
 
@@ -133,7 +133,7 @@ impl Machines {
         if !is_tagged(&held.tags, &owner, id)? {
             assign_tag(&self.client, &owner, "droplet", id).await?;
         }
-        Ok(Submitted::new(machine.id, None))
+        Ok(Submitted::unchanged(machine.id))
     }
 
     pub(crate) async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
@@ -185,7 +185,7 @@ impl Machines {
             owns(&held, &owner)?;
             self.client.delete(["droplets", machine.id]).await?;
         }
-        Ok(Submitted::new(machine.id, None))
+        Ok(Submitted::unchanged(machine.id))
     }
 
     pub(crate) async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
@@ -202,12 +202,6 @@ pub struct Launch {
     pub vpc: Option<String>,
     pub subnet: Option<String>,
     pub ipv6: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Creation {
-    pub id: String,
-    pub action: Option<ActionId>,
 }
 
 #[derive(Deserialize)]
@@ -287,20 +281,6 @@ struct Link {
     rel: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct DropletAction {
-    #[serde(flatten)]
-    action: Action,
-    resource_id: Option<u64>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct DropletActionResponse {
-    action: DropletAction,
-}
-
 impl Links {
     pub(crate) fn action(&self, kind: &str) -> Option<ActionId> {
         self.actions.iter().filter(|link| link.rel.as_deref() == Some(kind)).filter_map(|link| link.id).unique().exactly_one().ok().map(|id| ActionId { id })
@@ -350,7 +330,7 @@ pub(crate) async fn find(client: &Client, id: NonZero<u64>) -> Result<Option<Dro
         .transpose()
 }
 
-async fn find_tagged(client: &Client, name: &str, ownership: &str) -> Result<Option<String>, ProviderError> {
+async fn find_tagged(client: &Client, name: &str, ownership: &str) -> Result<Option<NonZero<u64>>, ProviderError> {
     let operation = "find a Droplet by its owner tag";
     let (tagged_cpu, accelerators) =
         join(client.list(["droplets"], [("tag_name", ownership)], |page: Multiple| page.droplets), client.list(["droplets"], [("type", "gpus")], |page: Multiple| page.droplets)).await;
@@ -369,7 +349,7 @@ async fn find_tagged(client: &Client, name: &str, ownership: &str) -> Result<Opt
         })
         .collect::<Result<BTreeSet<_>, _>>()?;
     match identities.len() {
-        0 | 1 => Ok(identities.first().map(ToString::to_string)),
+        0 | 1 => Ok(identities.first().copied()),
         _ => Err(ProviderError::sdk(PROVIDER, operation)(format!("tag {ownership} identifies multiple Droplets ({})", identities.iter().format(", ")))),
     }
 }
@@ -389,6 +369,10 @@ pub(crate) async fn start_action(client: &Client, path: &[&str], body: &impl Ser
 pub(crate) fn droplet_id(machine: MachineIdentity<'_>) -> Result<NonZero<u64>, ProviderError> {
     (machine.id == machine.immutable).ok_or_else(|| ProviderError::configuration(PROVIDER, machine.id, "the recorded Droplet ID differs from the target"))?;
     machine.id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID"))
+}
+
+fn receipt(id: NonZero<u64>, owner: Uuid, action: Option<ActionId>) -> Receipt {
+    Receipt { id: id.to_string(), owner, immutable: Some(id.to_string()), operation: action.map(Operation::Digitalocean) }
 }
 
 fn recorded(machine: MachineIdentity<'_>) -> Result<(NonZero<u64>, String), ProviderError> { Ok((droplet_id(machine)?, owner_tag(machine.owner(PROVIDER)?))) }

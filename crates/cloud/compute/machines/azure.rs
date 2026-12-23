@@ -1,18 +1,18 @@
 use core::net::IpAddr;
 
-use azure_core::http::headers::{ETAG, HeaderName};
+use azure_core::http::headers::ETAG;
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{Method, RawResponse, Request, StatusCode, Url};
 use futures::future::{join, join_all};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, Client, NETWORK_API, NetworkInterface, Operation, Reference, Resource, Revision, identified_url, resource_url};
 use zirbana_accounts::http::parse;
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
-use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, NetworkAttachment, PowerState};
+use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, NetworkAttachment, PowerState, Receipt};
 use crate::hardware::Hardware;
 use crate::offers::azure::{Skus, hardware};
 use crate::resource::{self, Submitted};
@@ -116,7 +116,7 @@ impl Machines {
         Ok(Some(Machine { id: immutable, state, power, region, zone, size, hardware: Hardware { vcpus, ..hardware }, public, private }))
     }
 
-    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Creation, ProviderError> {
+    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
         let &CreateRequest { name, owner, network, .. } = request;
         let url = self.owned_url(launch, owner)?;
         self.check_interface(&launch.network_interface, network).await?;
@@ -153,39 +153,29 @@ impl Machines {
             .and_then(|machine| machine.properties?.vm_id)
             .filter(|vm_id| !vm_id.is_empty());
         let operation = operation_of(&url, &url, &response, true).map_err(ProviderError::unconfirmed)?;
-        let correlation = response.headers().get_optional_str(&HeaderName::from_static("x-ms-request-id")).map(str::to_owned);
-        Ok(Creation { id: url.path().to_owned(), owner, immutable, operation, request: correlation })
+        Ok(Receipt { id: url.path().to_owned(), owner, immutable, operation: operation.map(resource::Operation::Azure) })
     }
 
-    pub(crate) async fn recover(&self, launch: &Launch, request: &CreateRequest<'_>, held: Option<&Creation>) -> Result<Option<Creation>, ProviderError> {
-        if let Some(held) = held.filter(|held| held.immutable.is_some()) {
-            return Ok(Some(held.clone()));
-        }
+    pub(crate) async fn recover(&self, launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
         let owner = request.owner;
         let url = self.owned_url(launch, owner)?;
-        held.is_none_or(|held| held.id.eq_ignore_ascii_case(url.path()) && held.owner == owner)
-            .ok_or_else(|| ProviderError::configuration(Provider::Azure, url.path(), "the recorded virtual machine has another resource ID or owner"))?;
         let found = self
             .client
             .find::<Resource<VirtualMachine>>(&url)
             .await?
             .map(|machine| {
-                owns(&url, owner, &machine)
-                    .then(|| machine.properties.and_then(|properties| properties.vm_id))
-                    .ok_or_else(|| ProviderError::sdk(Provider::Azure, "recover the Azure virtual machine")(format!("{} does not belong to {owner}", url.path())))
+                require_owner(&url, owner, &machine)?;
+                let immutable = machine.properties.and_then(|properties| properties.vm_id);
+                Ok::<_, ProviderError>(Receipt { id: url.path().to_owned(), owner, immutable, operation: Some(resource::Operation::Azure(Operation::Resource(url.to_string()))) })
             })
             .transpose()?;
-        Ok(match (found, held) {
-            (None, None) => None,
-            (Some(immutable), None) => Some(Creation { id: url.path().to_owned(), owner, immutable, operation: Some(Operation::Resource(url.to_string())), request: None }),
-            (immutable, Some(held)) => Some(Creation { immutable: immutable.flatten(), ..held.clone() }),
-        })
+        Ok(Receipt::recovered(held, found))
     }
 
-    pub(crate) async fn is_created(&self, creation: &Creation) -> Result<bool, ProviderError> {
+    pub(crate) async fn is_created(&self, creation: &Receipt) -> Result<bool, ProviderError> {
         let url = machine_url(&self.location, &creation.id)?;
         let progress = match &creation.operation {
-            Some(operation) => Progress::from_operation(operation.is_finished(&self.client).await)?,
+            Some(operation) => self.status(operation.try_into()?).await?,
             None => Progress::Finished,
         };
         match progress {
@@ -213,7 +203,7 @@ impl Machines {
         let url = machine_url(&self.location, id)?;
         let found = existing(&self.client, &self.location, machine).await?;
         match found.tag(OWNER_TAG) {
-            Some(held) if held == owner => Ok(Submitted::new(id, None)),
+            Some(held) if held == owner => Ok(Submitted::unchanged(id)),
             Some(held) => Err(ProviderError::sdk(Provider::Azure, "adopt the virtual machine")(format!("{id} already has recorded owner {held}"))),
             None => {
                 let mut tags = found.tags.unwrap_or_default();
@@ -245,7 +235,7 @@ impl Machines {
         let state = properties.and_then(VirtualMachine::power_state);
         let persistent = properties.and_then(|properties| properties.storage_profile.as_ref()?.os_disk.as_ref()).is_some_and(|disk| disk.diff_disk_settings.is_none());
         let action = match (state, running) {
-            (Some("running" | "starting"), true) | (Some("deallocated" | "deallocating"), false) => return Ok(Submitted::new(id, None)),
+            (Some("running" | "starting"), true) | (Some("deallocated" | "deallocating"), false) => return Ok(Submitted::unchanged(id)),
             (Some("stopped" | "deallocated"), true) => "start",
             (Some("running" | "stopped"), false) if persistent => "deallocate",
             (Some("running" | "stopped"), false) =>
@@ -264,7 +254,7 @@ impl Machines {
         let properties = found.properties.as_ref().ok_or_else(|| ProviderError::sdk(Provider::Azure, "read the virtual machine's hardware and power")(id.to_owned()))?;
         let size = properties.hardware_profile.as_ref().and_then(|profile| profile.size.as_deref());
         match (size, properties.power_state()) {
-            (Some(size), _) if size.eq_ignore_ascii_case(&self.size) => Ok(Submitted::new(id, None)),
+            (Some(size), _) if size.eq_ignore_ascii_case(&self.size) => Ok(Submitted::unchanged(id)),
             (_, Some("deallocated")) => {
                 let update = json!({ "properties": { "hardwareProfile": { "vmSize": self.size } } });
                 self.patch(&machine_url(&self.location, id)?, found.etag.as_deref(), &update, request).await
@@ -277,7 +267,7 @@ impl Machines {
         let id = machine.id;
         let url = machine_url(&self.location, id)?;
         let response = match self.client.send(Request::new(url.clone(), Method::Get)).await {
-            Err(error) if error.http_status() == Some(StatusCode::NotFound) => return Ok(Submitted::new(id, None)),
+            Err(error) if error.http_status() == Some(StatusCode::NotFound) => return Ok(Submitted::unchanged(id)),
             response => response.map_err(ProviderError::sdk(Provider::Azure, "load disk settings for the virtual machine"))?,
         };
         let mut body: Value = parse(response.body().as_ref()).map_err(ProviderError::sdk(Provider::Azure, "read disk settings for the virtual machine"))?;
@@ -286,7 +276,7 @@ impl Machines {
         require_owner(&url, machine.owner(Provider::Azure)?, &found)?;
         let storage = self.check_disks(machine, retention, &found).await?;
         if has_retention(storage, retention) {
-            return Ok(Submitted::new(id, None));
+            return Ok(Submitted::unchanged(id));
         }
         let revision = found.etag.as_deref().or_else(|| response.headers().get_optional_str(&ETAG));
         let mut settings =
@@ -304,7 +294,7 @@ impl Machines {
         let id = machine.id;
         let owner = machine.owner(Provider::Azure)?;
         let url = machine_url(&self.location, id)?;
-        let Some(found) = describe(&self.client, &url).await? else { return Ok(Submitted::new(id, None)) };
+        let Some(found) = describe(&self.client, &url).await? else { return Ok(Submitted::unchanged(id)) };
         require_identity(&self.location, machine, &found)?;
         require_owner(&url, owner, &found)?;
         let storage = self.check_disks(machine, retention, &found).await?;
@@ -416,15 +406,6 @@ pub struct Launch {
 pub enum Image {
     Id(String),
     Marketplace { publisher: String, offer: String, sku: String, version: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Creation {
-    pub id: String,
-    pub owner: Uuid,
-    pub immutable: Option<String>,
-    pub operation: Option<Operation>,
-    pub request: Option<String>,
 }
 
 // --- [ANSWERS]
@@ -613,7 +594,7 @@ pub(crate) async fn create_resource(client: &Client, url: &Url, settings: &Value
 
 pub(crate) async fn delete_resource(client: &Client, id: &str, url: &Url, revision: Option<&str>, request: Uuid) -> Result<Submitted, ProviderError> {
     match client.mutate("delete the owned Azure resource", Method::Delete, url, revision.map(Revision::Match), Some(request), None::<&Value>).await {
-        Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(Submitted::new(id, None)),
+        Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(Submitted::unchanged(id)),
         response => submitted(id, url, url, &response?, false),
     }
 }
