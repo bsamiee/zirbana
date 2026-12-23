@@ -11,18 +11,17 @@ use sqlx::{Connection, PgConnection};
 use zirbana::names::Name;
 use zirbana::resource::postgres::Extension;
 use zirbana::service::ServiceKind;
-use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_deployment::DriverError;
+use zirbana_deployment::containers::pinned;
 use zirbana_deployment::ingress::proxies::listeners;
+use zirbana_deployment::ownership::project;
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
 use zirbana_deployment::services::definitions::traefik::{FRONTS, USER};
 use zirbana_deployment::services::definitions::{self, ServiceMode};
 use zirbana_deployment::shares::RecordError;
-use zirbana_docker::container::published;
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::endpoint::{Docker, observe_daemon};
-use zirbana_docker::project::{Label, Project, name, project};
-use zirbana_docker::rollout::{changed, observe_project, planned};
+use zirbana_docker::containers::ports::published;
+use zirbana_docker::projects::plan::Plan;
+use zirbana_docker::{Docker, ImageReference, Label, Project};
 use zirbana_placement::catalog::postgres::installation::Installation;
 use zirbana_placement::catalog::postgres::{POOLER_PORT, PORT};
 use zirbana_placement::catalog::{Generated, Member, requirements};
@@ -82,10 +81,10 @@ pub(crate) async fn begun<'request>(
     let (backend, instance, (category, member)) = (Name::try_new(unique(case))?, Name::try_new("postgres")?, (ServiceKind::RelationalDatabase, Member::Postgres));
     let project = project(&backend, &Name::try_new("local").map_err(io::Error::other)?);
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
-    let seen = observe_project(&docker, &project, BOUND).await.map_err(|errors| io::Error::other(format!("Docker observation failed: {errors:?}")))?;
+    let seen = docker.observe_project(&project, BOUND).await.map_err(|errors| io::Error::other(format!("Docker observation failed: {errors:?}")))?;
     let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
     let stated = requirements(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine requirements"))?;
-    let (owned, volume) = (instance.clone(), name(&project, &instance));
+    let (owned, volume) = (instance.clone(), project.container_name(&instance));
     let (mut record, ()) = update(store.path(), &backend, move |record| {
         let drawn =
             draw_secrets(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets }], &names, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
@@ -103,16 +102,15 @@ pub(crate) async fn begun<'request>(
     let mut formed = definitions::services((category, member), &instance, ServiceMode::Deployed, &kept.secrets)
         .map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?
         .ok_or_else(|| io::Error::other("no service definition of PostgreSQL"))?;
-    let daemon = observe_daemon(&docker).await?;
+    let daemon = docker.daemon().await?;
     definitions::postgres::configure(formed.first_mut(), &installation, &BTreeMap::new()).map_err(io::Error::other)?;
-    let pinned = Image::resolve(installation.image());
-    let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
+    let image = pinned(&installation.image());
+    let formed = vec![Formed { instance: instance.clone(), image: ImageReference::from(&image), category, member, services: formed, ports: &kept.ports }];
     let (flags, bytes) = listeners(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
     let upload = Upload { path: FRONTS.to_owned(), uid: USER.0, gid: USER.1, bytes: bytes.into(), .. };
     let parts = parts(&project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable).map_err(|errors| io::Error::other(format!("PostgreSQL part could not requirements: {errors:?}")))?;
-    let steps = planned(&project, &[], &parts, &seen)?;
-    let acquisitions = select_acquisitions(&steps, [&pinned]);
-    let applying = steps.apply::<_, _, _, DriverError>(async |pulled| acquire(&docker, &pulled).await, async |change| Box::pin(changed(&docker, change)).await, BOUND, acquisitions, Image::selector);
-    Box::pin(applying).await.map_err(|errors| io::Error::other(format!("PostgreSQL setup failed: {errors:?}")))?;
+    let plan = Plan::new(&project, &[], &parts, &seen)?;
+    let images = plan.images([&image])?;
+    Box::pin(docker.apply_plan(&project, plan, images, &BTreeSet::new(), BOUND)).await.map_err(|errors| io::Error::other(format!("PostgreSQL setup failed: {errors:?}")))?;
     Ok(Started { docker, project, backend, instance, held: kept, cleanup })
 }

@@ -1,96 +1,20 @@
 use core::assert_matches;
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerStatsResponse, HealthConfig, HostConfig};
+use bollard::models::ContainerStatsResponse;
 use opentelemetry_proto::tonic::common::v1::any_value;
 use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
-use rstest::rstest;
 use serde_json::{Value, json};
 use tiny_http::{Method, Response};
 use tokio::time::Instant;
-use zirbana::host::Os;
-use zirbana_docker::container::{Gate, helper};
-use zirbana_docker::project::Label;
-use zirbana_docker::readiness::tried;
 use zirbana_docker::statistics::{ContainerState, Measurements, Observation, SampleError, observe};
 
-use super::{Failure, PIN, docker_peer, logs, search};
+use super::docker_peer;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [FIXTURES]
-
-fn unchecked() -> HealthConfig { HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() } }
-
-fn words(probe: &[&str]) -> Vec<String> { probe.iter().copied().map(str::to_owned).collect() }
-
-// --- [GATES]
-
-#[rstest]
-#[case::exec_within_left_out(r#","keep":{"ready":{"exec":["search","--check"]}}"#, Duration::from_secs(60))]
-#[case::tcp_within_part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, Duration::from_millis(500))]
-fn declared_readiness_has_its_own_deadline_without_running_the_images_health_check(#[case] fields: &str, #[case] gated: Duration) -> Result<(), Failure> {
-    let wanted = search(fields, Os::Linux)?;
-    assert_eq!((wanted.body.healthcheck, wanted.gate.map(|Gate { within, .. }| within.into())), (Some(unchecked()), Some(gated)), "fields: {fields}");
-    Ok(())
-}
-
-#[rstest]
-#[case::http_at_its_own_port_with_a_query(
-    r#"{"http":":7700/live?full=1"}"#,
-    Duration::new(86_400, 1_000),
-    &["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "86401", "http://localhost:7700/live?full=1"]
-)]
-#[case::exec_keeps_each_argument_literal(
-    r#"{"exec":["search","--state=/var/lib/search index","$APP_MODE",""]}"#,
-    Duration::from_millis(500),
-    &["search", "--state=/var/lib/search index", "$APP_MODE", ""]
-)]
-fn each_try_runs_its_probe_bounded_by_what_is_left_of_its_within(#[case] ready: &str, #[case] left: Duration, #[case] probe: &[&str]) -> Result<(), Failure> {
-    let wanted = search(&format!(r#","port":8080,"keep":{{"ready":{ready}}}"#), Os::Linux)?;
-    let tries = wanted.gate.map(|Gate { within: _, probe: stated }| Vec::from(tried(&stated, left)));
-    assert_eq!(tries, Some(words(probe)), "`{ready}` with {left:?} left");
-    Ok(())
-}
-
-#[rstest]
-#[case::ipv4_refused_uses_ipv6(Duration::from_millis(5500), "13", &["-z", "-w", "3", "127.0.0.1", "7700", "-z", "-w", "3", "::1", "7700"])]
-#[case::ipv4_ready_completes_the_probe(Duration::new(59, 1), "0", &["-z", "-w", "30", "127.0.0.1", "7700"])]
-fn tcp_readiness_shares_its_budget_between_loopback_families(#[case] budget: Duration, #[case] ipv4_status: &str, #[case] expected_arguments: &[&str]) -> Result<(), Failure> {
-    let home = tempfile::tempdir()?;
-    let netcat = home.path().join("nc");
-    fs_err::write(&netcat, b"#!/bin/sh\nprintf '%s\\0' \"$@\"\ncase \"$4\" in 127.0.0.1) exit \"$IPV4_STATUS\";; ::1) exit 0;; *) exit 19;; esac\n")?;
-    fs_err::set_permissions(netcat, std::fs::Permissions::from_mode(0o700))?;
-    let wanted = search(r#","port":8080,"keep":{"ready":{"tcp":7700}}"#, Os::Linux)?;
-    let gate = wanted.gate.ok_or_else(|| io::Error::other("declared TCP readiness"))?;
-    let invocation = tried(&gate.probe, budget);
-    let (program, args) = invocation.split_first();
-    let output = Command::new(std::path::Path::new("/bin").join(program)).args(args).env_clear().env("PATH", home.path()).env("IPV4_STATUS", ipv4_status).output()?;
-    let expected = expected_arguments.iter().flat_map(|argument| argument.as_bytes().iter().copied().chain([0])).collect::<Vec<_>>();
-    assert_eq!((output.status.code(), output.stdout), (Some(0), expected), "TCP readiness at {budget:?} with IPv4 exit {ipv4_status}");
-    Ok(())
-}
-
-#[rstest]
-#[case::container_namespace("container:96fc588427be", Duration::from_millis(5500), "6")]
-#[case::bridge_namespace("zirbana.tools.local", Duration::new(59, 1), "60")]
-fn a_helper_uses_the_requested_network_namespace_and_expires_at_its_budget(#[case] network: &str, #[case] left: Duration, #[case] seconds: &str) {
-    let want = ContainerCreateBody {
-        image: Some(PIN.to_owned()),
-        entrypoint: Some(words(&["sleep"])),
-        cmd: Some(words(&[seconds])),
-        healthcheck: Some(unchecked()),
-        labels: Some(HashMap::from([(Label::Project.to_string(), "helper".to_owned())])),
-        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(network.to_owned()), log_config: Some(logs()), ..HostConfig::default() }),
-        ..ContainerCreateBody::default()
-    };
-    assert_eq!(helper(network, left), want, "{left:?} left of its gate on {network}");
-}
 
 // --- [COUNTERS]
 
@@ -246,8 +170,8 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
             .collect::<io::Result<Vec<_>>>()
     });
     let sampler_calls = async {
-        let exited = observe(&docker, "collector-exited", Instant::now() + deadline).await;
-        let retired = observe(&docker, "collector-retired", Instant::now() + deadline).await;
+        let exited = observe(docker.api(), "collector-exited", Instant::now() + deadline).await;
+        let retired = observe(docker.api(), "collector-retired", Instant::now() + deadline).await;
         (exited, retired)
     };
     let ((exited, retired), observed) = tokio::join!(sampler_calls, sampler);

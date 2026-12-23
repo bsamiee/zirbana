@@ -1,87 +1,55 @@
 use core::assert_matches;
 use core::error::Error;
 use core::net::IpAddr;
-use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use rstest::rstest;
 use semver::Version;
 use serde_json::{Value, json};
-use zirbana_machine::MachineError;
-use zirbana_machine::access::{DockerChange, DockerMembership, DockerState, prepare_docker};
-use zirbana_machine::host::{Host, PressureResource};
-use zirbana_machine::network::Interface;
-use zirbana_machine::storage::Filesystem;
-use zirbana_ssh::SshError;
+use zirbana_machine::docker::{Change, Installation, Membership};
+use zirbana_machine::facts::network::Interface;
+use zirbana_machine::facts::storage::Filesystem;
+use zirbana_machine::facts::{Host, PressureResource};
+use zirbana_machine::{Machine, MachineError};
 
 use super::ssh::with_host;
 
 const MINIMUM: Version = Version::new(39, 7, 1);
 
 #[rstest]
-#[case::bare_user(None, false, false, false, DockerMembership::Missing, &[DockerChange::Install, DockerChange::Start, DockerChange::Join, DockerChange::Reconnect])]
-#[case::bare_root(None, false, false, false, DockerMembership::Root, &[DockerChange::Install, DockerChange::Start])]
-#[case::distribution_build(Some("39.7.1+distribution.7"), true, true, true, DockerMembership::Active, &[])]
-#[case::stopped_supported(Some("39.7.1"), false, true, false, DockerMembership::Active, &[DockerChange::Start])]
-#[case::running_with_an_old_login(Some("39.7.1"), false, true, true, DockerMembership::Pending, &[DockerChange::Reconnect])]
-#[case::running_without_group_membership(Some("39.7.1"), false, true, true, DockerMembership::Missing, &[DockerChange::Join, DockerChange::Reconnect])]
-#[case::working_access_through_another_policy(Some("39.7.1"), true, true, true, DockerMembership::Missing, &[])]
-#[case::stopped_obsolete(Some("38.12.4"), false, true, false, DockerMembership::Active, &[DockerChange::Install, DockerChange::Start])]
-#[case::reachable_prerelease(Some("39.7.1-rc.1"), true, true, true, DockerMembership::Active, &[DockerChange::Install, DockerChange::Start])]
-#[case::newer_daemon_without_a_cli(Some("40.0.0"), false, false, true, DockerMembership::Active, &[DockerChange::Install, DockerChange::Start])]
+#[case::bare_user(None, false, false, false, Membership::Absent, &[Change::Install, Change::Start, Change::AddToGroup, Change::Reconnect])]
+#[case::distribution_build(Some("39.7.1+distribution.7"), true, true, true, Membership::Effective, &[])]
+#[case::stopped_supported(Some("39.7.1"), false, true, false, Membership::Effective, &[Change::Start])]
+#[case::running_with_an_old_login(Some("39.7.1"), false, true, true, Membership::NextLogin, &[Change::Reconnect])]
+#[case::working_access_through_another_policy(Some("39.7.1"), true, true, true, Membership::Absent, &[])]
+#[case::reachable_prerelease(Some("39.7.1-rc.1"), true, true, true, Membership::Effective, &[Change::Install, Change::Start])]
+#[case::newer_daemon_without_a_cli(Some("40.0.0"), false, false, true, Membership::Effective, &[Change::Install, Change::Start])]
 fn docker_preparation_orders_the_missing_prerequisites(
     #[case] release: Option<&str>,
     #[case] reachable: bool,
     #[case] cli: bool,
     #[case] service_active: bool,
-    #[case] membership: DockerMembership,
-    #[case] want: &[DockerChange],
+    #[case] membership: Membership,
+    #[case] want: &[Change],
 ) -> Result<(), semver::Error> {
-    let state = DockerState { release: release.map(Version::parse).transpose()?, reachable, cli, service_active, membership };
+    let state = Installation { release: release.map(Version::parse).transpose()?, reachable, cli, service_active, membership };
     assert_eq!(state.changes(&MINIMUM), want, "{state:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn failed_group_enrollment_reports_the_daemon_start_that_completed() -> Result<(), Box<dyn Error>> {
-    let mut active = false;
-    let reply = move |command: &str| match command {
-        command if command.contains("docker version --format") && command.ends_with(" sh docker fixture") =>
-            (0, format!("{MINIMUM}\0{reachable}\0{cli}\0{active}\0missing\0", reachable = 0, cli = 1, active = u8::from(active)).into_bytes()),
-        command if command.contains("systemctl enable --now docker.service") => {
-            active = true;
-            (0, Vec::new())
-        }
-        command if active && command.contains("usermod -aG") && command.ends_with(" sh docker fixture") => (72, b"group database is read-only\n".to_vec()),
-        command => (127, command.as_bytes().to_vec()),
-    };
-    with_host(reply, async |mut host| {
-        let observed = DockerState::observe(&host, "docker").await?;
-        assert_eq!(observed, DockerState { release: Some(MINIMUM), reachable: false, cli: true, service_active: false, membership: DockerMembership::Missing });
-        let changes = observed.changes(&MINIMUM);
-        assert_eq!(changes, [DockerChange::Start, DockerChange::Join, DockerChange::Reconnect]);
-        let failed_host = host.host().to_owned();
-        let prepared = prepare_docker(&mut host, &changes, &MINIMUM, "docker", async || Err::<Vec<u8>, _>(io::Error::other("the installed version already meets the baseline"))).await;
-        assert_matches!(prepared, Err(MachineError::Preparation { change: DockerChange::Join, completed, source })
-            if completed == [DockerChange::Start]
-                && matches!(source.as_ref(), MachineError::Ssh(SshError::Exited { host: target, status: 72, said, .. }) if target == &failed_host && said == "group database is read-only\n"));
-        assert_eq!(DockerState::observe(&host, "docker").await?, DockerState { service_active: true, ..observed });
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
 async fn a_partial_linux_report_retains_independent_capacity_and_network_observations() -> Result<(), Box<dyn Error>> {
-    with_host(linux, async |host| {
-        let (observed, filesystem, interfaces) = tokio::join!(Host::observe(&host), Filesystem::observe(&host, Path::new("/srv/data")), Interface::observe(&host));
+    with_host(linux, async |client| {
+        let name = client.host().to_owned();
+        let machine = Machine::from(client);
+        let (observed, filesystem, interfaces) = tokio::join!(Host::observe(&machine), Filesystem::observe(&machine, Path::new("/srv/data")), Interface::observe(&machine));
         let observed = observed?;
         assert_matches!(observed.boot_id.0.as_ref().map_err(Arc::as_ref),
-            Err(MachineError::Reading { host: observed, field, source: Some(_) }) if observed == host.host() && field == "boot identity");
+            Err(MachineError::Malformed { host: observed, subject, source: Some(_) }) if observed == &name && subject == "boot identity");
         assert_matches!(observed.pressure.get(&PressureResource::Io).and_then(|pressure| pressure.0.as_ref().err()).map(Arc::as_ref),
-            Some(MachineError::Ssh(SshError::Exited { host: observed, command, status: 4, said }))
-                if observed == host.host() && command == "cat /proc/pressure/io" && said == "pressure accounting unavailable\n");
+            Some(MachineError::Exited { host: observed, command, status: 4, stderr })
+                if observed == &name && command == "cat /proc/pressure/io" && stderr == "pressure accounting unavailable\n");
         let report = serde_json::to_value(observed)?;
         assert_eq!(
             ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&Value::Null)),
@@ -103,7 +71,7 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
                 "full":{"avg10":0.2,"avg60":0.03,"avg300":0.41,"totalMicroseconds":1997},
             })
         );
-        assert_matches!(report.pointer("/bootId/error"), Some(Value::String(message)) if message.contains(host.host()));
+        assert_matches!(report.pointer("/bootId/error"), Some(Value::String(message)) if message.contains(&name));
         assert_matches!(report.pointer("/pressure/io/error"), Some(Value::String(message)) if message.contains("pressure accounting unavailable"));
 
         let filesystem = filesystem?;

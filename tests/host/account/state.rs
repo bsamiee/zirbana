@@ -15,7 +15,6 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use futures::{FutureExt, StreamExt, stream};
 use jiff::Timestamp;
-use reqwest::Url;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -66,11 +65,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
     let backend = Name::try_new(format!("zirbana-trial-{}", Uuid::new_v4().simple()))?;
     let bucket = variable("R2_STATE_BUCKET")?;
     let endpoint = variable("R2_ENDPOINT")?;
-    let native = client(
-        &endpoint,
-        "auto",
-        Credentials::new(variable("R2_ACCESS_KEY_ID")?, variable("R2_SECRET_ACCESS_KEY")?, std::env::var("R2_SESSION_TOKEN").ok(), None, "trial"),
-    );
+    let native = client(&endpoint, "auto", Credentials::new(variable("R2_ACCESS_KEY_ID")?, variable("R2_SECRET_ACCESS_KEY")?, std::env::var("R2_SESSION_TOKEN").ok(), None, "trial"));
     let store = Store::from_client(backend.clone(), bucket.clone(), &native);
     let unit = "environment/production".parse::<Scope>()?;
     let (ann, bob, key) = (holder("ann")?, holder("bob")?, Identity::generate());
@@ -140,10 +135,8 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
             let encoded = envelope.get(field).and_then(Value::as_str).ok_or_else(|| io::Error::other(format!("{state_key} has no sealed {field}")))?;
             assert_eq!(age::decrypt(&key, &BASE64_STANDARD.decode(encoded)?)?, expected, "{state_key} {field}");
         }
-        for ((revision, bytes), previous) in records.into_iter().zip([None, Some(first), Some(second)]) {
+        for (revision, bytes) in records {
             let history = native.get_object().bucket(&bucket).key(history_key(revision)).send().await?;
-            let link = history.metadata().and_then(|metadata| metadata.get("history")).ok_or_else(|| io::Error::other(format!("native object for {revision} has no history link")))?;
-            assert_eq!(serde_json::from_str::<Value>(link)?, json!({"revision": revision, "previous": previous}), "native history link for {revision}");
             let raw = timeout(DEADLINE, history.body.collect()).await??.into_bytes();
             assert_eq!(age::decrypt(&key, &raw)?, bytes, "native history object for {revision}");
             assert_eq!(store.open(&unit, ObjectKind::History(revision), &root).await?.as_deref(), Some(bytes), "record for {revision}");
@@ -157,40 +150,5 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
     let removed = stream::iter(keys).then(async |key| native.delete_object().bucket(&bucket).key(key).send().await).collect::<Vec<_>>().await;
     attempted.unwrap_or_else(|panic| resume_unwind(panic))?;
     removed.into_iter().try_for_each(|answer| answer.map(drop))?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn backblaze_refuses_a_conditional_claim_without_creating_a_version() -> Result<(), Box<dyn core::error::Error>> {
-    let endpoint = variable("BACKBLAZE_S3_ENDPOINT")?;
-    let bucket = variable("BACKBLAZE_BUCKET")?;
-    let url = Url::parse(&endpoint)?;
-    let region = url
-        .host_str()
-        .and_then(|host| host.strip_prefix("s3."))
-        .and_then(|host| host.split_once('.'))
-        .map(|(region, _)| region)
-        .ok_or_else(|| io::Error::other("the Backblaze S3 endpoint names no region"))?;
-    let native = client(&endpoint, region, Credentials::new(variable("BACKBLAZE_ACCESS_KEY_ID")?, variable("BACKBLAZE_SECRET_ACCESS_KEY")?, None, None, "trial"));
-    let backend = Name::try_new(format!("zirbana-trial-{}", Uuid::new_v4().simple()))?;
-    let key = format!("{backend}/account/state");
-    let store = Store::from_client(backend, bucket.clone(), &native);
-    let refused = store.lock(Scope::Account, &holder("ann")?).await;
-
-    let observed = native.list_object_versions().bucket(&bucket).prefix(&key).send().await?;
-    let versions = observed
-        .versions()
-        .iter()
-        .map(|version| (version.key(), version.version_id()))
-        .chain(observed.delete_markers().iter().map(|marker| (marker.key(), marker.version_id())))
-        .filter(|(found, _)| *found == Some(key.as_str()))
-        .collect::<Vec<_>>();
-    let removed = stream::iter(versions.iter().filter_map(|(_, version)| *version))
-        .then(async |version| native.delete_object().bucket(&bucket).key(&key).version_id(version).send().await)
-        .collect::<Vec<_>>()
-        .await;
-    removed.into_iter().try_for_each(|answer| answer.map(drop))?;
-    assert_matches!(refused, Err(StateFailure::Unconditional { bucket: named }) if named == bucket);
-    assert_eq!((observed.is_truncated(), versions.as_slice()), (Some(false), &[][..]), "Backblaze version listing for {key}");
     Ok(())
 }

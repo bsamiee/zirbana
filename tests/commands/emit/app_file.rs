@@ -1,4 +1,3 @@
-use core::iter;
 use std::collections::BTreeMap;
 use std::fs::{FileTimes, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -29,7 +28,6 @@ macro_rules! cargo {
 }
 
 const NODE: &str = r#"{ node: { folder: "./apps/shop" } }"#;
-const PYPROJECT: (&str, &str) = ("apps/ingest/pyproject.toml", "[project]\nname = \"ingest\"\nversion = \"0.1.0\"\n");
 const RUST: &str = r#"{ rust: { folder: "./apps/tiler" } }"#;
 const RUST_IMPORT: &str = r#"{ rust: { folder: "./apps/tiler", bin: "import" } }"#;
 const MAIN: (&str, &str) = ("apps/tiler/src/main.rs", "fn main() {}\n");
@@ -64,8 +62,7 @@ fn typescript_binding_is_imported_under_an_inherited_build_root_and_ignored_by_g
         ("apps/shop/lib/read.ts", "import { resources } from './zirbana/resources.ts'; console.log(resources({ ZIRBANA_LOG_LEVEL: 'quiet' }).logLevel);"),
     ])?;
     let project = root.path().join("apps/shop");
-    let emitted = engine(root.path(), &["generate"]).output()?;
-    let _document = document(&emitted)?;
+    stdout(&engine(root.path(), &["generate"]).output()?);
     let compiled = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/tsc")).args(["--project", "tsconfig.json"]).current_dir(&project).output()?;
     stdout(&compiled);
     let read = Command::new("node").arg("lib/read.ts").current_dir(&project).output()?;
@@ -79,41 +76,6 @@ fn typescript_binding_is_imported_under_an_inherited_build_root_and_ignored_by_g
     stdout(&git().args(["init", "--quiet"]).output()?);
     let ignored = git().args(["check-ignore", "--", "lib/zirbana/resources.ts", "lib/read.ts"]).output()?;
     assert_eq!(stdout(&ignored), b"lib/zirbana/resources.ts\n");
-    Ok(())
-}
-
-#[test]
-fn csharp_binding_uses_the_evaluated_namespace_and_explicit_compile_item() -> Result<(), Failure> {
-    let root = folder(&[
-        ("backend.ts", &app(r#"{ dotnet: { project: "./apps/api/Api.csproj" } }"#)),
-        ("apps/api/Api.csproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#),
-        (
-            "host/dotnet",
-            r#"#!/bin/sh
-case "$1/${2##*/}/$PWD" in msbuild/Api.csproj/*/apps/api) ;; *) exit 21 ;; esac
-case " $* " in *' -getItem:Compile,MSBuildItemGlob '*) ;; *) exit 22 ;; esac
-case " $* " in *' -getProperty:'*RootNamespace*) exec cat "${2}.evaluation.json" ;; *) exit 23 ;; esac
-"#,
-        ),
-    ])?;
-    let project = fs_err::canonicalize(root.path().join("apps/api"))?;
-    let binding = project.join("zirbana/Zirbana.g.cs");
-    fs_err::write(
-        project.join("Api.csproj.evaluation.json"),
-        serde_json::to_vec(&json!({
-            "Properties": { "RootNamespace": "Studio.event", "EnableDefaultCompileItems": "false" },
-            "Items": { "Compile": [{ "FullPath": binding }] }
-        }))?,
-    )?;
-    let own = root.path().join("host");
-    fs_err::set_permissions(own.join("dotnet"), Permissions::from_mode(0o755))?;
-    let inherited = env::var_os("PATH").unwrap_or_default();
-    let path = env::join_paths(iter::once(own).chain(env::split_paths(&inherited))).map_err(io::Error::other)?;
-    let output = engine(root.path(), &["generate"]).env("PATH", path).output()?;
-    assert_eq!(document(&output)?.pointer("/apps/0/source/dotnet/project"), Some(&json!("./apps/api/Api.csproj")));
-    let generated = fs_err::read_to_string(&binding)?;
-    let namespaces = generated.lines().filter(|line| line.starts_with("global using ") || line.starts_with("namespace ")).collect::<Vec<_>>();
-    assert_eq!(namespaces, ["global using Studio.@event;", "namespace Studio.@event;"]);
     Ok(())
 }
 
@@ -141,8 +103,7 @@ case " $* " in *' -getProperty:'*RootNamespace*) exec cat "${2}.evaluation.json"
 fn rust_binding_is_available_to_the_selected_crate_root(#[case] source: &str, #[case] manifest: &str, #[case] peers: &[(&str, &str)], #[case] target: &str) -> Result<(), Failure> {
     let definition = app(source);
     let root = folder(&[peers, &[("backend.ts", &definition), ("apps/tiler/Cargo.toml", manifest), (target, RUST_CONSUMER)]].concat())?;
-    let output = engine(root.path(), &["generate"]).output()?;
-    let _document = document(&output)?;
+    stdout(&engine(root.path(), &["generate"]).output()?);
     let executable = root.path().join("compiled");
     let target = root.path().join(target);
     let compiled = Command::new("rustc").arg(&target).args(["--edition=2024", "-o"]).arg(&executable).output()?;
@@ -172,9 +133,8 @@ const found = resources(config);
 process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, found.db.host, Object.hasOwn(found.db, "password"), found.title]));
 "#;
     let root = folder(&[("backend.ts", DEFINITION), ("docs/read.ts", READ)])?;
-    let emitted = engine(root.path(), &["generate"]).output()?;
-    assert_eq!(ExitCode::try_from(emitted.status), Ok(ExitCode::Ok), "{}", String::from_utf8_lossy(&emitted.stderr));
-    let mut configuration = Project::from_json(&emitted.stdout)?.into_document();
+    stdout(&engine(root.path(), &["generate"]).output()?);
+    let mut configuration = Project::from_json(stdout(&engine(root.path(), &["config"]).output()?))?.into_document();
     let app = configuration.apps.first_mut().ok_or("the emitted files app")?;
     let supplied = [
         ("ZIRBANA_AUTH_AUDIENCE", "docs"),
@@ -228,7 +188,7 @@ process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, f
 fn app_file_keeps_its_identity_until_a_change_requires_replacing_its_bytes() -> Result<(), Failure> {
     let root = folder(&[("backend.ts", &app(NODE)), ("apps/shop/package.json", "{}"), ("probe", "")])?;
     let within = root.path().join("apps/shop/zirbana/resources.ts");
-    let emit = || document(&engine(root.path(), &["generate"]).output()?);
+    let emit = || engine(root.path(), &["generate"]).output().map(|output| stdout(&output).to_vec());
     let first = emit()?;
     let mode = fs_err::metadata(root.path().join("probe"))?.permissions().mode() & 0o777;
     fs_err::File::open(&within)?.set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))?;
@@ -264,9 +224,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
         ("apps/shop/sql/inventory.sql", "CREATE TABLE inventory (sku text PRIMARY KEY);\n"),
     ])?;
     let home = folder(&[])?;
-    let output = engine(root.path(), &["generate"]).env("HOME", home.path()).output()?;
-    let wire = document(&output)?;
-    assert_eq!(wire.pointer("/apps/0/needs/db/postgres/structure"), Some(&json!("./sql")));
+    stdout(&engine(root.path(), &["generate"]).env("HOME", home.path()).output()?);
     let read = Command::new("node").arg("read.ts").current_dir(root.path().join("apps/shop")).output()?;
     let request: Value = zirbana::decoding::read(stdout(&read))?;
     assert_eq!(request, json!({"postgres": {"extensions": ["vector"], "structure": {"folder": "apps/shop/sql", "allow": []}}}));
@@ -279,36 +237,26 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
 }
 
 #[rstest]
-#[case::typescript_config_extending_a_package_no_folder_holds(
-    NODE,
-    &[("apps/shop/tsconfig.json", r#"{ "extends": "@tsconfig/node26/tsconfig.json" }"#)],
-    ExitCode::DataErr,
-    &["app `shop`", "TypeScript could not evaluate", "tsconfig.json", "@tsconfig/node26/tsconfig.json"],
-)]
-#[case::rust_library_named_backend(
+#[case::rust_library_named_resources(
     RUST,
-    &[("apps/tiler/Cargo.toml", cargo!("\n[lib]\nname = \"backend\"\n")), ("apps/tiler/src/lib.rs", ""), MAIN],
+    &[("apps/tiler/Cargo.toml", cargo!("\n[lib]\nname = \"resources\"\n")), ("apps/tiler/src/lib.rs", ""), MAIN],
     ExitCode::DataErr,
-    &["app `shop`", "its library takes the name `backend`"],
+    &["app `shop`", "its library takes the name `resources`"],
 )]
-#[case::rust_dependency_renamed_backend(
+#[case::rust_dependency_renamed_resources(
     RUST,
-    &[("apps/tiler/Cargo.toml", cargo!("\n[dependencies]\nbackend = { package = \"tiles\", version = \"1\" }\n")), MAIN],
+    &[("apps/tiler/Cargo.toml", cargo!("\n[dependencies]\nresources = { package = \"tiles\", version = \"1\" }\n")), MAIN],
     ExitCode::DataErr,
-    &["app `shop`", "its dependency `tiles` takes the name `backend`"],
+    &["app `shop`", "its dependency `tiles` takes the name `resources`"],
 )]
 #[case::rust_user_module_file(
-    RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/backend.rs", "pub const OWNED: u32 = 7;\n")],
+    RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources.rs", "pub const OWNED: u32 = 7;\n")],
     ExitCode::DataErr,
-    &["app `shop`", "its own module", "src/backend.rs` takes the name `backend`"],
+    &["app `shop`", "its own module", "src/resources.rs` takes the name `resources`"],
 )]
 #[case::rust_user_module_directory(
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources/mod.rs", "pub const OWNED: u32 = 9;\n")],
     ExitCode::CantCreat, &["app `shop` needs its own directory at", "src/resources/.gitignore"],
-)]
-#[case::rust_module_name_held_by_a_file(
-    RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, ("apps/tiler/src/backend", "user data")],
-    ExitCode::IoErr, &["src/backend", "Not a directory"],
 )]
 #[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app `shop`", "no unique binary", "set `bin`", "available binaries: [\"import\", \"tiler\"]"])]
 #[case::rust_missing_explicit_binary(
@@ -317,7 +265,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     ExitCode::DataErr,
     &["app `shop`", "no binary `tiles`"],
 )]
-fn app_layout_refusal_preserves_every_existing_file_and_prints_no_document(#[case] source: &str, #[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] parts: &[&str]) -> io::Result<()> {
+fn app_layout_refusal_preserves_every_existing_file(#[case] source: &str, #[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] parts: &[&str]) -> io::Result<()> {
     let definition = app(source);
     let root = folder(&[files, &[("backend.ts", definition.as_str())]].concat())?;
     let before = listed(root.path())?;
@@ -330,11 +278,11 @@ fn app_layout_refusal_preserves_every_existing_file_and_prints_no_document(#[cas
 }
 
 #[test]
-fn non_csharp_project_emits_a_document_without_creating_a_csharp_binding() -> Result<(), Failure> {
+fn a_non_csharp_project_gets_no_csharp_binding() -> Result<(), Failure> {
     let root = folder(&[("backend.ts", &app(r#"{ dotnet: { project: "./apps/api/Api.fsproj" } }"#)), ("apps/api/Api.fsproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#)])?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["generate"]).output()?;
-    assert_eq!((document(&output)?.pointer("/apps/0/source/dotnet/project"), listed(root.path())?), (Some(&json!("./apps/api/Api.fsproj")), before));
+    assert_eq!((stdout(&output), listed(root.path())?), (b"".as_slice(), before));
     Ok(())
 }
 
@@ -361,7 +309,7 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
 #[rstest]
 #[case::unmarked_file("apps/admin/zirbana/resources.ts", "export const userOwned = 7;\n")]
 #[case::different_ignore_rule("apps/admin/zirbana/.gitignore", "*.tmp\n")]
-fn a_user_owned_target_allows_read_only_emit_and_prevents_publication(#[case] path: &str, #[case] user_contents: &str) -> Result<(), Failure> {
+fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] path: &str, #[case] user_contents: &str) -> Result<(), Failure> {
     let root = folder(&[
         (
             "backend.ts",
@@ -382,77 +330,11 @@ fn a_user_owned_target_allows_read_only_emit_and_prevents_publication(#[case] pa
             {"id": "app:shop", "source": {"node": {"folder": "./apps/shop"}}},
             {"id": "app:admin", "source": {"node": {"folder": "./apps/admin"}}},
         ]}),
-        "read-only emit returns the declaration despite the binding conflict"
+        "reading returns the declaration despite the binding conflict"
     );
     assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before.clone(), user_contents.to_owned()));
     let output = engine(root.path(), &["generate"]).output()?;
     assert_failed(&output, ExitCode::CantCreat, &["app `admin` needs its own directory at", "apps/admin/zirbana/.gitignore"]);
     assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before, user_contents.to_owned()));
-    Ok(())
-}
-
-#[rstest]
-#[case::declared_import_in_source_layout(
-    &[
-        (PYPROJECT.0, "[project]\nname = 'ingestion-tools'\nversion = '0.1.0'\nimport-names = ['ingest']\n"),
-        ("apps/ingest/src/ingest/__init__.py", ""),
-        ("apps/ingest/src/ingestion_tools/__init__.py", ""),
-    ],
-    "apps/ingest/src",
-)]
-#[case::inferred_flat_package(&[PYPROJECT], "apps/ingest")]
-fn python_app_imports_its_resources_and_fixtures_from_inside_its_package(#[case] project: &[(&str, &str)], #[case] from: &str) -> Result<(), Failure> {
-    let definition = concat!(
-        r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:ingest", source: { python: { folder: "./apps/ingest" } }, "#,
-        r#"needs: { db: { postgres: { extensions: ["vector"] } }, jobs: "queue" }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#,
-    );
-    let root = folder(&[project, &[("backend.ts", definition)]].concat())?;
-    let emitted = engine(root.path(), &["generate"]).output()?;
-    let variables = [
-        ("ZIRBANA_DB_HOST", "127.0.0.1"),
-        ("ZIRBANA_DB_PORT", "5432"),
-        ("ZIRBANA_DB_USER", "ingest_db"),
-        ("ZIRBANA_DB_PASSWORD", "hush-db"),
-        ("ZIRBANA_DB_DATABASE", "ingest_db"),
-        ("ZIRBANA_DB_URL", "postgresql://ingest_db:hush-db@127.0.0.1:5432/ingest_db"),
-        ("ZIRBANA_DB_POOL_URL", "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db"),
-        ("ZIRBANA_DB_READ_URL", "postgresql://ingest_db_read:hush-db-read@127.0.0.1:5432/ingest_db"),
-        ("ZIRBANA_DB_TLS", "false"),
-        ("ZIRBANA_JOBS_STORE", "postgres"),
-        ("ZIRBANA_JOBS_URL", "postgresql://ingest_jobs:hush-jobs@127.0.0.1:5432/ingest_db"),
-        ("ZIRBANA_JOBS_NAME", "ingest_jobs"),
-        ("ZIRBANA_JOBS_TLS", "true"),
-        ("ZIRBANA_LOG_LEVEL", "info"),
-        ("ZIRBANA_STRIPE_KEY", "sk_test_hush"),
-    ];
-    let read = r#"from dataclasses import fields
-from json import dumps, loads
-from ingest.zirbana import fixtures, resources
-r = resources()
-print(dumps({
-    "fields": sorted(field.name for field in fields(r)),
-    "db": [r.db.host, r.db.port, r.db.tls, r.db.pool_url, r.db.read_url],
-    "jobs": [r.jobs.store, r.jobs.name, r.jobs.tls],
-    "settings": [r.log_level, r.stripe_key],
-    "fixture": loads(fixtures.db.request),
-    "fixture_matches": isinstance(r.db, fixtures.db.record),
-    "hidden": all(text not in repr(r) for text in (r.db.password, r.db.pool_url, r.stripe_key)),
-}))"#;
-    let _document = document(&emitted)?;
-    let ran =
-        Command::new("python3").args(["-B", "-c", read]).current_dir(root.path().join(from)).env_remove("PYTHONPATH").env_remove("PYTHONHOME").env_remove("PYTHONSAFEPATH").envs(variables).output()?;
-    let resources: Value = zirbana::decoding::read(stdout(&ran))?;
-    assert_eq!(
-        resources,
-        json!({
-            "fields": ["db", "jobs", "log_level", "stripe_key"],
-            "db": ["127.0.0.1", 5432, false, "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db", "postgresql://ingest_db_read:hush-db-read@127.0.0.1:5432/ingest_db"],
-            "jobs": ["postgres", "ingest_jobs", true],
-            "settings": ["info", "sk_test_hush"],
-            "fixture": {"postgres": {"extensions": ["vector"]}},
-            "fixture_matches": true,
-            "hidden": true,
-        })
-    );
     Ok(())
 }

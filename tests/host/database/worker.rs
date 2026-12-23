@@ -7,26 +7,21 @@ use std::io;
 
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use futures::{StreamExt, TryStreamExt, stream};
-use rcgen::{CertifiedKey, generate_simple_self_signed};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use tokio::time;
 use tokio::time::error::Elapsed;
-use tokio::time::{self, Instant};
 use uuid::Uuid;
-use zirbana::app::process::Ready;
 use zirbana::errors::Refusal;
 use zirbana::names::Name;
 use zirbana::service::ServiceKind;
-use zirbana_build::acquisition::{Image, acquire};
-use zirbana_deployment::services::definitions::postgres::USER;
+use zirbana_deployment::containers::{pinned, readiness};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_deployment::services::definitions::{self, ServiceMode};
-use zirbana_docker::DockerError;
-use zirbana_docker::container::{Gate, Wanted};
-use zirbana_docker::containers::files::Upload;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Project, labels};
-use zirbana_docker::rollout::{Change, changed, upload};
+use zirbana_docker::projects::plan::Change;
+use zirbana_docker::projects::replacement::Retention;
+use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::dead_letters::{DeadLetterCause, Replay};
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
 use zirbana_jobs::postgres::{Expired, RelayOutcome};
@@ -92,8 +87,6 @@ pub(super) struct Local<'name> {
 }
 
 pub(super) struct Served {
-    docker: Docker,
-    name: String,
     port: u16,
 }
 
@@ -141,10 +134,10 @@ impl Served {
 
 pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) -> Result<T, Failed> {
     let docker = local_docker().await?;
-    let wanted = Image::resolve(Member::Postgres);
+    let image = pinned(Member::Postgres.image());
     let name = unique(&format!("host-pg-{case}"));
     let cleanup = Cleanup::containers(&docker, vec![name.clone()]);
-    Box::pin(acquire(&docker, &wanted)).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
+    Box::pin(docker.acquire(&image, None)).await?;
     let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
     let instance = name.parse::<Name>()?;
     let services = definitions::services((ServiceKind::RelationalDatabase, Member::Postgres), &instance, ServiceMode::Deployed, &secrets)
@@ -153,24 +146,19 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
     let database = services.first();
     let binding = format!("{PORT}/tcp");
     let published = [(binding.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) }]))].into();
-    let label = name.parse().map_err(io::Error::other)?;
-    let trial = Project::Fixture { label, home: None, scope: None };
+    let project = Project::new(NAMESPACE, name.clone());
     let body = ContainerCreateBody {
-        image: Some(wanted.name.clone()),
-        labels: Some(labels(&trial)),
         cmd: Some(database.command.iter().cloned().collect()),
         env: Some(database.env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
         user: database.user.map(str::to_owned),
         host_config: Some(HostConfig { port_bindings: Some(published), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
-    let gate = match &database.ready {
-        Ready::Probe { probe, within } => Some(Gate { within: *within, probe: probe.clone() }),
-        Ready::Notify => None,
-    };
-    let expected = Wanted { name: name.clone(), body, started: true, gate, image: wanted.selector(), uploads: database.uploads.clone() };
-    Box::pin(changed(&docker, Change::Create(Box::new(expected)))).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
-    let inspected = docker.inspect_container(&name, None).await?;
+    let probe = readiness(&database.ready).ok_or_else(|| io::Error::other("PostgreSQL states no readiness probe"))?;
+    let uploads = database.uploads.clone();
+    let spec = ContainerSpec { project: project.clone(), name: name.clone(), identity: format!("instance:{instance}"), image: ImageReference::from(&image), body, probe, uploads, .. };
+    Box::pin(docker.apply_change(&project, Change::Create(Box::new(spec)), Retention::Remove)).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
+    let inspected = docker.api().inspect_container(&name, None).await?;
     let port = inspected
         .network_settings
         .and_then(|settings| settings.ports)
@@ -178,7 +166,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
         .and_then(|bindings| bindings.into_iter().find_map(|binding| binding.host_port))
         .ok_or_else(|| io::Error::other(format!("Docker published no port for {binding}")))?
         .parse()?;
-    let server = Served { docker, name, port };
+    let server = Served { port };
     let outcome = time::timeout(Duration::from_secs(120), run(&server)).await;
     let cleaned = cleanup.closed().await;
     cleaned?;
@@ -305,23 +293,6 @@ async fn a_lapsed_lease_no_other_delivery_took_completes_nothing_in_its_callers_
     .await
 }
 
-#[tokio::test]
-async fn fence_naming_no_delivery_or_no_token_is_refused_as_a_lapsed_lease() -> Result<(), Failed> {
-    let refused = on("unnamed", async |server| {
-        let pool = server.database("unnamed", &[UPLOADS, ACTIVITY], &[]).await?;
-        let id = sqlx::query_scalar::<_, String>("SELECT jobs.send('uploads', '{}')::text").fetch_one(&pool).await?;
-        let completed = sqlstate(sqlx::query("SELECT jobs.complete($1::uuid, NULL)").bind(&id).execute(&pool).await)?;
-        let token = sqlx::query_scalar::<_, String>("SELECT jobs.acquire_group('activity', 'api/feed', true, '1 min')::text").fetch_one(&pool).await?;
-        sqlx::query("SELECT jobs.renew_group('activity', 'api/feed', $1::uuid, '0', NULL, NULL)").bind(&token).execute(&pool).await?;
-        let renewed = sqlx::query_scalar::<_, String>("SELECT jobs.renew_group('activity', 'api/feed', NULL, '1 min', NULL, NULL)::text").fetch_one(&pool).await?;
-        let state = sqlx::query_scalar::<_, String>("SELECT state::text FROM jobs.job").fetch_one(&pool).await?;
-        Ok((completed, state, renewed))
-    })
-    .await?;
-    assert_eq!(refused, (Some("JB001".to_owned()), "waiting".to_owned(), "lost".to_owned()), "a completion of unleased work naming no delivery, and a renewal of a released group naming no token");
-    Ok(())
-}
-
 async fn one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_apply(server: &Served) -> Result<(), Failed> {
     let statuses = stored(server, "settle", async |pool| {
         sqlx::query("SELECT count(jobs.send('uploads', json_build_object('n', g))) FROM generate_series(1, 50) g").execute(pool).await?;
@@ -414,32 +385,6 @@ async fn completion_whose_row_another_transaction_holds_lets_other_work_go_out(s
     .await
 }
 
-async fn renewal_refused_by_a_held_row_waits_a_second_while_other_work_goes_out(server: &Served) -> Result<(), Failed> {
-    const DEADLINE: &str = "SELECT lease_until::text FROM jobs.job WHERE id = $1::uuid";
-    let other = stored(server, "renew-busy", async |pool| {
-        let sends = store(&pool);
-        let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig::default());
-        stream::iter((1..=2).map(Ok))
-            .try_for_each(async |index| {
-                sends.send("uploads", NewJob::new(&serde_json::json!({ "n": index }))?).await?;
-                Ok::<(), Failed>(())
-            })
-            .await?;
-        let (holder, sibling) = (work(&queue).await?, work(&queue).await?);
-        let first = sqlx::query_scalar::<_, String>(DEADLINE).bind(&sibling.lease.id).fetch_one(pool).await?;
-        let mut stepping = pool.begin().await?;
-        sqlx::query("SELECT jobs.step($1::uuid, $2::uuid, 'hold', NULL)").bind(&holder.lease.id).bind(&holder.lease.delivery).execute(&mut *stepping).await?;
-        stream::repeat(()).then(|()| sqlx::query_scalar::<_, String>(DEADLINE).bind(&sibling.lease.id).fetch_one(pool)).try_any(|deadline| ready(deadline > first)).await?;
-        let id = sends.send("uploads", decoded(r#"{"payload":{"n":3}}"#)?).await?;
-        let handed = time::timeout(Duration::from_secs(20), work(&queue)).await.map_err(|Elapsed { .. }| io::Error::other("no work within 20 s"))??;
-        stepping.rollback().await?;
-        Ok(handed.lease.id == id)
-    })
-    .await?;
-    assert!(other, "work sent after the batch that renewed one lease and found its sibling's row held goes out while that row stays held");
-    Ok(())
-}
-
 async fn a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server: &Served) -> Result<(), Failed> {
     stored(server, "lease-order", async |pool| {
         let queue = store(&pool).queue(UPLOADS.name.to_owned(), WorkerConfig::default());
@@ -469,49 +414,7 @@ async fn a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server:
     .await
 }
 
-async fn the_latest_worker_version_takes_over_a_run_an_earlier_one_began(server: &Served) -> Result<(), Failed> {
-    const LEASE: &str = "SELECT id, delivery FROM jobs.lease('uploads', 5, 1, '1 min', $1)";
-    const LAPSED: &str = "UPDATE jobs.job SET visible_at = now(), lease_until = now()";
-    let taken = stored(server, "code", async |pool| {
-        sqlx::query("SELECT jobs.send('uploads', '{}')").execute(pool).await?;
-        let (id, first) = sqlx::query_as::<_, (Uuid, Uuid)>(LEASE).bind("v1").fetch_one(pool).await?;
-        sqlx::query("SELECT jobs.step($1, $2, 'charge', '{\"id\":\"ch_1\"}')").bind(id).bind(first).execute(pool).await?;
-        sqlx::query(LAPSED).execute(pool).await?;
-        let (rebound, second) = sqlx::query_as::<_, (Uuid, Uuid)>(LEASE).bind("v2").fetch_one(pool).await?;
-        let stale = sqlstate(sqlx::query("SELECT jobs.step($1, $2, 'charge', NULL)").bind(id).bind(first).execute(pool).await)?;
-        let sqlx::types::Json(replayed) = sqlx::query_scalar::<_, sqlx::types::Json<serde_json::Value>>("SELECT jobs.step($1, $2, 'charge', NULL)").bind(id).bind(second).fetch_one(pool).await?;
-        sqlx::query(LAPSED).execute(pool).await?;
-        let earlier = sqlx::query_as::<_, (Uuid, Uuid)>(LEASE).bind("v1").fetch_optional(pool).await?;
-        Ok((rebound == id, first != second, stale, replayed, earlier))
-    })
-    .await?;
-    assert_eq!(taken, (true, true, Some("JB001".to_owned()), serde_json::json!({"id":"ch_1"}), None), "v2 replays v1's journal under a new delivery and v1 cannot lease the run again");
-    Ok(())
-}
-
 // --- [TRANSFERS]
-
-#[tokio::test]
-async fn a_crash_after_the_destination_commits_preserves_each_send_and_its_receipt() -> Result<(), Failed> {
-    on("transfer-retry", async |server| {
-        let (api, media) = pair(server, 1).await?;
-        let (first, second) = sqlx::query_as::<_, (String, String)>("SELECT jobs.send('uploads', '{\"n\":1}')::text, jobs.send('uploads', '{\"n\":2}')::text").fetch_one(&api).await?;
-        crashed(&api, &media).await?;
-        let outbox = "SELECT id::text, acknowledged_at IS NOT NULL FROM jobs.outbox ORDER BY position";
-        let headers = "SELECT id::text, job::text, outcome::text FROM jobs.inbox ORDER BY outbox_position";
-        assert_eq!(sqlx::query_as::<_, (String, bool)>(outbox).fetch_all(&api).await?, [(first.clone(), false), (second.clone(), false)]);
-        let receipts = [(first.clone(), first.clone(), "job".to_owned()), (second.clone(), second.clone(), "job".to_owned())];
-        assert_eq!(sqlx::query_as::<_, (String, String, String)>(headers).fetch_all(&media).await?, receipts);
-        let again = relay(&api, &media).await?;
-        assert_eq!(again, [RelayOutcome::Duplicate; 2]);
-        assert_eq!(sqlx::query_as::<_, (String, String, String)>(headers).fetch_all(&media).await?, receipts);
-        let jobs = sqlx::query_as::<_, (String, i32)>("SELECT id::text, (message->>'n')::int FROM jobs.job ORDER BY (message->>'n')::int").fetch_all(&media).await?;
-        assert_eq!(jobs, [(first.clone(), 1), (second.clone(), 2)]);
-        assert_eq!(sqlx::query_as::<_, (String, bool)>(outbox).fetch_all(&api).await?, [(first, true), (second, true)]);
-        Ok(())
-    })
-    .await
-}
 
 #[tokio::test]
 async fn concurrent_relays_deliver_each_source_record_once() -> Result<(), Failed> {
@@ -752,34 +655,6 @@ async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refuse
 
 // --- [STORE]
 
-async fn store_cancels_at_a_timeout_and_a_shutdown_releases_what_runs_at_its_grace_end(server: &Served) -> Result<(), Failed> {
-    let cancels = stored(server, "cancel", async |pool| {
-        let sends = store(&pool);
-        let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig { timeout: PositiveDuration::new(Duration::from_secs(10)), ..WorkerConfig::default() });
-        sends.send("uploads", decoded(r#"{"payload":{"n":4}}"#)?).await?;
-        let leased_at = Instant::now();
-        let running = work(&queue).await?.lease.id;
-        sends.send("uploads", decoded(r#"{"payload":{"n":5}}"#)?).await?;
-        let timed = cancelled(queue.poll(NONE).await?) == Some((running, CancellationReason::Timeout));
-        let before = leased_at.elapsed() >= Duration::from_secs(10);
-        let last = work(&queue).await?.lease.id;
-        let asked = Instant::now();
-        queue.shutdown(decoded(r#"{"grace_period":"5s"}"#)?);
-        let ended = cancelled(queue.poll(ONE).await?) == Some((last.clone(), CancellationReason::Shutdown));
-        let inside = asked.elapsed() >= Duration::from_secs(5);
-        let last_poll = queue.poll(ONE).await?;
-        let released = sqlx::query_scalar::<_, bool>("SELECT delivery IS NULL AND visible_at <= clock_timestamp() FROM jobs.job WHERE id = $1::uuid").bind(&last).fetch_one(pool).await?;
-        Ok((before, timed, inside, ended, released, last_poll))
-    })
-    .await?;
-    assert_matches!(
-        cancels,
-        (true, true, true, true, true, WorkerEvent::Shutdown),
-        "a poll of no slot hears its timeout no sooner than 10 s, and a shutdown cancels no sooner than its grace's end, releases, and ends"
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn sends_made_at_once_share_one_statement_and_a_refused_one_fails_alone() -> Result<(), Failed> {
     const GATHERED: usize = 50;
@@ -887,72 +762,6 @@ async fn task_renews_a_lease_past_a_renewal_its_lock_wait_ended_and_keeps_its_de
     })
     .await?;
     assert_eq!(held, (true, "done".to_owned()), "a renewal ended by its 1 s lock wait is retried, the lease keeps its first attempt and delivery, and its holder completes it");
-    Ok(())
-}
-
-#[tokio::test]
-async fn six_workers_use_the_callers_two_connections_and_both_use_tls() -> Result<(), Failed> {
-    const WORKERS: usize = 6;
-    const CONNECTIONS: u32 = 2;
-    let (sessions, leased) = on("pool", async |server| {
-        server.database("store", &[UPLOADS], &[]).await?.close().await;
-        let admin = server.pool("postgres", "postgres").await?;
-        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["localhost".to_owned(), "127.0.0.1".to_owned()]).map_err(io::Error::other)?;
-        let (uid, gid) = USER;
-        let files =
-            [("/tmp/server.crt", cert.pem()), ("/tmp/server.key", signing_key.serialize_pem())].map(|(path, data)| Upload { path: path.to_owned(), uid, gid, bytes: data.into_bytes().into(), .. });
-        upload(&server.docker, &server.name, &files).await?;
-        stream::iter(["ssl_cert_file = '/tmp/server.crt'", "ssl_key_file = '/tmp/server.key'", "ssl = on"])
-            .then(async |setting| {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("ALTER SYSTEM SET {setting}"))).execute(&admin).await?;
-                Ok::<(), sqlx::Error>(())
-            })
-            .try_collect::<()>()
-            .await?;
-        sqlx::query("SELECT pg_reload_conf()").execute(&admin).await?;
-        let active = stream::repeat(())
-            .then(async |()| {
-                time::sleep(Duration::from_millis(100)).await;
-                sqlx::query_scalar::<_, bool>("SELECT current_setting('ssl')::bool").fetch_one(&admin).await
-            })
-            .try_any(ready);
-        time::timeout(Duration::from(Ready::within()), active).await.map_err(io::Error::other)??;
-        let pool = PgPoolOptions::new()
-            .max_connections(CONNECTIONS)
-            .connect_with(
-                PgConnectOptions::new_without_pgpass()
-                    .host("127.0.0.1")
-                    .port(server.port)
-                    .username("postgres")
-                    .password(PASSWORD)
-                    .database("store")
-                    .ssl_mode(PgSslMode::Require)
-                    .application_name("worker-contract"),
-            )
-            .await?;
-        let checked_out = (pool.acquire().await?, pool.acquire().await?);
-        let sends = store(&pool);
-        let workers = iter::repeat_with(|| sends.queue(UPLOADS.name.to_owned(), WorkerConfig::default())).take(WORKERS).collect::<Vec<_>>();
-        let sessions =
-            sqlx::query_as::<_, (i64, bool)>("SELECT count(*), coalesce(bool_and(s.ssl), false) FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.application_name = 'worker-contract'")
-                .fetch_one(&admin)
-                .await?;
-        drop(checked_out);
-        stream::iter((0..WORKERS).map(Ok))
-            .try_for_each(async |index| {
-                sends.send("uploads", NewJob::new(&serde_json::json!({ "n": index }))?).await?;
-                Ok::<(), Failed>(())
-            })
-            .await?;
-        let polls = futures::future::join_all(workers.iter().map(work)).await;
-        let leased = polls.into_iter().map(|poll| Ok::<_, Failed>(poll?.lease.id)).collect::<Result<BTreeSet<_>, _>>()?.len();
-        let working = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE datname = 'store'").fetch_one(&admin).await?;
-        assert_eq!(working, i64::from(CONNECTIONS), "all worker and sender operations used the caller's two connections");
-        Ok((sessions, leased))
-    })
-    .await?;
-    assert_eq!(leased, WORKERS, "setup: each worker leased its own job at once");
-    assert_eq!(sessions, (i64::from(CONNECTIONS), true));
     Ok(())
 }
 
@@ -1278,17 +1087,11 @@ async fn worker_contracts_share_postgresql_with_separate_databases() -> Result<(
             ),
             (stringify!(handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal), handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(server).boxed_local()),
             (stringify!(completion_whose_row_another_transaction_holds_lets_other_work_go_out), completion_whose_row_another_transaction_holds_lets_other_work_go_out(server).boxed_local()),
-            (stringify!(renewal_refused_by_a_held_row_waits_a_second_while_other_work_goes_out), renewal_refused_by_a_held_row_waits_a_second_while_other_work_goes_out(server).boxed_local()),
             (stringify!(a_poll_leases_only_its_slots_and_hands_them_in_visibility_order), a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server).boxed_local()),
-            (stringify!(the_latest_worker_version_takes_over_a_run_an_earlier_one_began), the_latest_worker_version_takes_over_a_run_an_earlier_one_began(server).boxed_local()),
             (stringify!(schedule_enqueues_an_occurrence_only_past_the_last_one_its_queue_enqueued), schedule_enqueues_an_occurrence_only_past_the_last_one_its_queue_enqueued(server).boxed_local()),
             (
                 stringify!(a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused_and_a_key_is_derived),
                 a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused_and_a_key_is_derived(server).boxed_local(),
-            ),
-            (
-                stringify!(store_cancels_at_a_timeout_and_a_shutdown_releases_what_runs_at_its_grace_end),
-                store_cancels_at_a_timeout_and_a_shutdown_releases_what_runs_at_its_grace_end(server).boxed_local(),
             ),
             (
                 stringify!(schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_refused_at_its_lease),

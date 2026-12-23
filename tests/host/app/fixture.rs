@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::process::{Output, Stdio};
 
@@ -8,19 +8,16 @@ use bollard::models::ContainerInspectResponse;
 use bollard::query_parameters::ListContainersOptions;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use oci_spec::distribution::Reference;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use zirbana::host::SYSTEM;
 use zirbana::names::Name;
-use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_build::registry::Client;
-use zirbana_deployment::DriverError;
-use zirbana_docker::container::wanted;
-use zirbana_docker::endpoint::{Docker, observe_daemon};
-use zirbana_docker::project::{Label, Project, project};
-use zirbana_docker::rollout::{Change, ProjectObservation, Steps, observe_project, planned};
+use zirbana_deployment::containers::declared;
+use zirbana_deployment::ownership::project;
+use zirbana_docker::projects::plan::{Change, Plan};
+use zirbana_docker::{Docker, DockerError, ImageReference, Label, Project};
 use zirbana_placement::resources::resolved;
+use zirbana_registry::{PinnedImage, RegistryError};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -35,36 +32,19 @@ pub(super) struct Trial {
     project: Project,
 }
 
-#[derive(Debug)]
-pub(super) struct Plan {
-    pub(super) images: Vec<Image>,
-    steps: Steps,
-}
-
-impl Plan {
-    pub(super) fn changes(&self) -> impl Iterator<Item = &Change> { self.steps.prepared.iter().chain(self.steps.waves.iter().flatten()).chain(&self.steps.cleared) }
-
-    pub(super) async fn apply(self, docker: &Docker) -> Result<(), NEVec<DriverError>> {
-        self.steps.apply(async |image| acquire(docker, &image).await, async |change| Box::pin(zirbana_docker::rollout::changed(docker, change)).await, BOUND, self.images, Image::selector).await
-    }
-}
-
 impl Trial {
     pub(super) fn bridge(&self) -> String { format!("zirbana.{}.local", self.backend) }
 
     pub(super) fn name(&self, name: &str) -> String { format!("{}.{name}", self.bridge()) }
 
-    pub(super) async fn inspect(&self, name: &str) -> Result<ContainerInspectResponse, bollard::errors::Error> { self.docker.inspect_container(&self.name(name), None).await }
-
-    async fn observe(&self) -> Result<ProjectObservation, io::Error> {
-        observe_project(&self.docker, &self.project, BOUND).await.map_err(|errors| io::Error::other(format!("observe project: {errors:?}")))
-    }
+    pub(super) async fn inspect(&self, name: &str) -> Result<ContainerInspectResponse, bollard::errors::Error> { self.docker.api().inspect_container(&self.name(name), None).await }
 
     pub(super) async fn containers(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
         let prefix = format!("{}.", self.bridge());
         let options = ListContainersOptions { all: true, filters: Some(HashMap::from([("name".to_owned(), vec![self.bridge()])])), ..ListContainersOptions::default() };
         Ok(self
             .docker
+            .api()
             .list_containers(Some(options))
             .await?
             .into_iter()
@@ -78,32 +58,24 @@ impl Trial {
         let declaration = json!({"schema":env!("CARGO_PKG_VERSION"), "backend":self.backend, "local":{"containers":rows}});
         let document = zirbana::project::Project::from_json(&serde_json::to_vec(&declaration)?)?.into_document();
         let resources = resolved(&document, SYSTEM).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
-        let references = resources.containers.iter().map(|row| &row.image).collect::<HashSet<_>>();
-        let (pinned, floating): (Vec<&Reference>, Vec<_>) = references.into_iter().partition(|reference| reference.digest().is_some());
-        let registry = Client::new(None)?;
-        let (seen, daemon, images) = tokio::join!(self.observe(), observe_daemon(&self.docker), registry.inspect_all(floating, BOUND));
-        let (seen, gateway, now) = (seen?, daemon?.gateway, Timestamp::now());
-        let images = images
-            .into_iter()
-            .map(|(reference, result)| result.map(|found| (reference, found.image)))
-            .chain(pinned.into_iter().filter_map(|reference| Some(Ok((reference, Image::from_reference(&reference.to_string(), reference.digest()?))))))
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        let desired = resources
-            .containers
-            .iter()
-            .map(|row| {
-                let image = images.get(&row.image).ok_or_else(|| format!("registry omitted {}", row.image))?;
-                Ok::<_, Box<dyn Error>>(wanted(&self.project, row, gateway, &image.selector(), now, &seen.containers, &BTreeMap::new())?)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let steps = planned(&self.project, &desired, &[], &seen)?;
-        Ok(Plan { images: select_acquisitions(&steps, images.values()), steps })
+        let (seen, daemon) = tokio::join!(self.docker.observe_project(&self.project, BOUND), self.docker.daemon());
+        let (seen, gateway) = (seen.map_err(|errors| format!("observe project: {errors:?}"))?, daemon?.gateway);
+        let (now, image, deadlines) = (Timestamp::now(), ImageReference::from(&PinnedImage::parse(BASE)?), BTreeMap::new());
+        let desired = resources.containers.iter().map(|row| declared(&self.project, row, gateway, &image, now, (&seen.containers, &deadlines))).collect::<Result<Vec<_>, _>>()?;
+        Ok(Plan::new(&self.project, &desired, &[], &seen)?)
     }
 
-    pub(super) async fn apply(&self, rows: Value) -> Result<(), Box<dyn Error>> {
-        self.plan(rows).await?.apply(&self.docker).await.map_err(|errors| format!("apply local containers: {errors:?}").into())
+    pub(super) async fn execute(&self, plan: Plan) -> Result<(), NEVec<DockerError>> {
+        let images = images(&plan).map_err(DockerError::from)?;
+        self.docker.apply_plan(&self.project, plan, images, &BTreeSet::new(), BOUND).await
     }
+
+    pub(super) async fn apply(&self, rows: Value) -> Result<(), Box<dyn Error>> { self.execute(self.plan(rows).await?).await.map_err(|errors| format!("apply local containers: {errors:?}").into()) }
 }
+
+pub(super) fn images(plan: &Plan) -> Result<Vec<PinnedImage>, RegistryError> { plan.images([&PinnedImage::parse(BASE)?]) }
+
+pub(super) fn changes(plan: &Plan) -> Vec<&Change> { plan.create.iter().chain(plan.levels.iter().flatten()).chain(&plan.remove).collect() }
 
 pub(super) async fn trial(purpose: &str, run: impl AsyncFnOnce(&Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let backend = unique(purpose);

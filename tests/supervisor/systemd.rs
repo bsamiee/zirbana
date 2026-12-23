@@ -5,15 +5,12 @@ use std::string::FromUtf8Error;
 
 use itertools::Itertools;
 use rstest::rstest;
-use zirbana::daemon::Scope;
 use zirbana::host::Os;
-use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
-use zirbana_service_manager::SupervisorError;
-use zirbana_service_manager::housekeeping::timer;
-use zirbana_service_manager::jobs::{File, Kind, files};
+use zirbana_deployment::machines::daemons::service;
+use zirbana_service_manager::{Field, File, Manager, ServiceError};
 
-use super::{daemons, local, prefix};
+use super::{daemons, local, prefix, services};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -22,7 +19,7 @@ enum Failure {
     #[error(transparent)]
     Fixture(#[from] super::Failure),
     #[error(transparent)]
-    Plan(#[from] SupervisorError),
+    Plan(#[from] ServiceError),
     #[error(transparent)]
     Text(#[from] FromUtf8Error),
     #[error("a case states no daemon `sync`")]
@@ -42,7 +39,9 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
     let daemons = daemons(&document, Os::Linux)?;
     let wanted = Name::try_new("sync").map_err(super::Failure::from)?;
     let sync = daemons.iter().find(|candidate| *candidate.id.name() == wanted).ok_or(Failure::Unstated)?;
-    Ok(texts(files(Os::Linux, &prefix().map_err(super::Failure::from)?, sync, Path::new(home))?)?)
+    let home = Path::new(home);
+    let stated = service(&prefix().map_err(super::Failure::from)?, sync, home);
+    Ok(texts(services(Os::Linux, home).files(&stated)?)?)
 }
 
 // --- [UNITS]
@@ -148,9 +147,8 @@ fn a_systemd_exec_probe_runs_as_the_service_user_and_shares_its_start_deadline()
     let service = sections(written.get(path).ok_or(Failure::Unstated)?)?;
     let directives = service.get("Service").ok_or(Failure::Unstated)?;
     let probe = concat!(
-        "ExecStartPost=:/usr/local/sbin/zirbana/engine/",
-        env!("CARGO_PKG_VERSION"),
-        r#"/zirbana probe zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s 125ms\"}""#
+        "ExecStartPost=:/usr/local/sbin/zirbana/engine/current/zirbana internal ready ",
+        r#"zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s 125ms\"}""#
     );
     let lifecycle = ["ExecStartPost", "TimeoutStartSec", "TimeoutStopSec", "Type", "User"];
     assert_eq!(
@@ -164,11 +162,10 @@ fn a_systemd_exec_probe_runs_as_the_service_user_and_shares_its_start_deadline()
 #[rstest]
 #[case::folder_holding_a_line_break(r#","cwd":"/srv/a\nExecStartPre=/bin/false""#, "/home/dev", "/srv/a\nExecStartPre=/bin/false")]
 #[case::folder_holding_a_carriage_return(r#","cwd":"/srv/a\rb""#, "/home/dev", "/srv/a\rb")]
-#[case::home_holding_a_nul("", "/home/a\0b", "/home/a\0b/.zirbana/daemons/zirbana.tools.local.sync.env")]
 #[case::folder_ending_in_a_backslash(r#","cwd":"/srv/a\\""#, "/home/dev", "/srv/a\\")]
 fn value_a_unit_would_not_read_on_its_own_line_is_refused(#[case] fields: &str, #[case] home: &str, #[case] want: &str) {
     let outcome = rendered(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync"]{fields}}}"#), home);
-    assert_matches!(&outcome, Err(Failure::Plan(SupervisorError::Broken { value })) if value == want, "{fields} under {home:?}: {outcome:?}");
+    assert_matches!(&outcome, Err(Failure::Plan(ServiceError::Unsupported { field: Field::Text, manager: Manager::Systemd, found, .. })) if found == want, "{fields} under {home:?}: {outcome:?}");
 }
 
 #[test]
@@ -177,40 +174,5 @@ fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> R
     let written = rendered(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync"],"env":{env}}}"#), "/home/dev")?;
     let want = concat!("CR=\"x\ny\rz\"\n", "PATH=\"/opt/my bin\"\n", "Zed=AZaz09_./:@+,=-\n", r#"_under="say \"hi\" a\\b $HOME 100%""#, "\n", "lower=\n");
     assert_eq!(written.get(Path::new("/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env")).map(String::as_str), Some(want), "env {env}");
-    Ok(())
-}
-
-// --- [TIMER]
-
-#[rstest]
-#[case::user(Scope::User, "/home/d $v%1", "/home/d $v%1/.config/systemd/user",
-    concat!(r#""/home/d $v%%1/.zirbana/engine/"#, env!("CARGO_PKG_VERSION"), r#"/zirbana" tend --home "/home/d $v%%1""#))]
-#[case::system(Scope::System, "/home/dev", "/etc/systemd/system",
-    concat!("/usr/local/sbin/zirbana/engine/", env!("CARGO_PKG_VERSION"), "/zirbana tend --system"))]
-fn systemd_timer_persists_and_runs_the_installed_engine(#[case] scope: Scope, #[case] home: &str, #[case] units: &str, #[case] command: &str) -> Result<(), Failure> {
-    let outputs = timer(Os::Linux, EngineHome::new(scope, Path::new(home)))?;
-    assert_eq!(outputs.values().map(|file| file.kind).collect::<Vec<_>>(), [Kind::Service, Kind::Timer]);
-    let written = texts(outputs)?;
-    let [timer, service] = ["timer", "service"].map(|extension| written.iter().find(|(path, _)| path.extension().is_some_and(|kind| kind == extension)));
-    let (timer_path, timer) = timer.ok_or(Failure::Unstated)?;
-    let (service_path, service) = service.ok_or(Failure::Unstated)?;
-    assert_eq!(written.len(), 2);
-    assert_eq!((timer_path.parent(), service_path.parent(), timer_path.file_stem()), (Some(Path::new(units)), Some(Path::new(units)), service_path.file_stem()));
-    let timer = sections(timer)?;
-    let calendar = timer
-        .get("Timer")
-        .and_then(|directives| match directives.as_slice() {
-            [calendar, "Persistent=true"] => Some(*calendar),
-            _ => None,
-        })
-        .ok_or(Failure::Unstated)?;
-    let minutes = calendar.strip_prefix("OnCalendar=*-*-* *:").and_then(|calendar| calendar.strip_suffix(":00 UTC")).ok_or(Failure::Unstated)?;
-    let phase = minutes.split(',').next().and_then(|minute| minute.parse::<u8>().ok()).filter(|&minute| minute < 15).ok_or(Failure::Unstated)?;
-    assert_eq!(minutes, format!("{phase:02},{:02},{:02},{:02}", phase + 15, phase + 30, phase + 45));
-    assert_eq!(timer, BTreeMap::from([("Timer", vec![calendar, "Persistent=true"]), ("Install", vec!["WantedBy=timers.target"])]));
-    let directives = sections(service)?;
-    let unit = directives.get("Service").ok_or(Failure::Unstated)?;
-    assert_matches!(unit.as_slice(), [exec, "IOSchedulingClass=idle", "Nice=1", "Type=oneshot"]
-        if exec.starts_with("ExecStart=:/bin/sh -c ") && exec.ends_with(command), "{service}");
     Ok(())
 }

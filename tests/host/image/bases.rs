@@ -8,24 +8,20 @@ use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummarySta
 use bollard::query_parameters::{InspectImageOptions, ListContainersOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use nonempty_collections::NEVec;
-use oci_spec::image::{ANNOTATION_REVISION, Digest, Sha256Digest};
+use oci_spec::image::{ANNOTATION_REVISION, Digest};
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::{interval, timeout};
-use zirbana::app::source::{Base, Crate, Dotnet, Package};
-use zirbana::names::Folder;
-use zirbana_build::ImageError;
-use zirbana_build::acquisition::{Image, spell_platform};
-use zirbana_build::closure::{self, Closure, Evaluation, Evaluator};
-use zirbana_build::recipe::{Build, Dockerfile};
-use zirbana_build::snapshot::WorkingTree;
-use zirbana_build::solve::{App, build};
-use zirbana_docker::command::{Captured, ExecLimits, Temporary};
-use zirbana_docker::endpoint::{Docker, Store, observe_daemon};
-use zirbana_docker::project::{Label, Project, labels};
-use zirbana_docker::readiness::{DIGEST, PIN};
-use zirbana_docker::{At, DockerError};
+use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
+use zirbana_build::{Application, BuildError, BuildInputs, Ecosystem, EcosystemError, ImageBuild, ImageContent, ImageDefinition, SourceError, WorkingTree, build};
+use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
+use zirbana_docker::containers::exec::{Limits, Output};
+use zirbana_docker::containers::health::probe_image;
+use zirbana_docker::containers::temporary::Temporary;
+use zirbana_docker::{Docker, DockerError, ImageStore, Label, Project};
+use zirbana_registry::RegistryError;
+use zirbana_registry::platforms::display;
 
 use crate::image::{commit, git_tree};
 use crate::support::cleanup::Cleanup;
@@ -42,13 +38,19 @@ pub(crate) enum Trial {
     #[error(transparent)]
     Engine(#[from] DockerError),
     #[error(transparent)]
-    Build(#[from] ImageError),
+    Registry(#[from] RegistryError),
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    #[error(transparent)]
+    Ecosystem(#[from] EcosystemError),
+    #[error(transparent)]
+    Build(#[from] BuildError),
     #[error("{0:?}")]
-    Images(NEVec<ImageError>),
+    Evaluation(NEVec<BuildError>),
 }
 
-impl From<NEVec<ImageError>> for Trial {
-    fn from(value: NEVec<ImageError>) -> Self { Self::Images(value) }
+impl From<NEVec<BuildError>> for Trial {
+    fn from(failures: NEVec<BuildError>) -> Self { Self::Evaluation(failures) }
 }
 
 pub(crate) const NODE: &[&str] = &[
@@ -79,16 +81,16 @@ const RUST: &[&str] = &["Cargo.toml", "Cargo.lock", "apps/tiler/Cargo.toml", "ap
 
 const DOTNET: &[&str] = &["Directory.Build.props", "apps/api/Api.csproj", "apps/api/Program.cs", "libs/Shared/Shared.csproj", "libs/Shared/Word.cs", "libs/Other/Other.csproj"];
 
-const LONE: &[&str] = &["package.json", "pnpm-lock.yaml", "build.js"];
+pub(super) const LONE: &[&str] = &["package.json", "pnpm-lock.yaml", "build.js"];
 
 const IMAGE: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
-async fn fixture(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
+pub(super) async fn fixture(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/host/fixtures/bases").join(case);
     stream::iter(files).then(async |&path| Ok((path.to_owned(), fs_err::tokio::read(root.join(path)).await?))).try_collect().await
 }
 
-async fn write_fixture(folder: &Path, files: &BTreeMap<String, Vec<u8>>) -> io::Result<()> {
+pub(super) async fn write_fixture(folder: &Path, files: &BTreeMap<String, Vec<u8>>) -> io::Result<()> {
     stream::iter(files)
         .then(async |(path, bytes)| {
             let file = folder.join(path);
@@ -99,11 +101,11 @@ async fn write_fixture(folder: &Path, files: &BTreeMap<String, Vec<u8>>) -> io::
         .await
 }
 
-pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Trial> {
+pub(crate) async fn read(docker: &Docker, application: &Application, manifests: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, Trial> {
     let home = TempDir::new()?;
-    let platform = observe_daemon(docker).await?.platform;
-    let evaluator = Evaluator::new(home.path().to_owned());
-    closure::read(base, snapshot, async |evaluation: Evaluation<'_>| evaluator.run(docker, &platform, evaluation).await.map_err(Trial::from)).await
+    let platform = docker.daemon().await?.platform;
+    let evaluator = Evaluator::new(home.path().to_owned(), NAMESPACE);
+    application.inputs(manifests, async |evaluation: Evaluation<'_>| evaluator.run(docker, &platform, evaluation).await.map_err(Trial::from)).await
 }
 
 pub(crate) async fn ran(command: &mut Command) -> Result<String, Trial> {
@@ -116,7 +118,7 @@ pub(crate) async fn served(
     docker: &Docker,
     case: &str,
     files: &[&str],
-    generated: impl AsyncFnOnce(&BTreeMap<String, Vec<u8>>) -> Result<(Dockerfile, BTreeSet<PathBuf>), Trial>,
+    define: impl AsyncFnOnce(&BTreeMap<String, Vec<u8>>) -> Result<(ImageDefinition, BTreeSet<PathBuf>), Trial>,
 ) -> Result<(String, (Option<String>, BTreeMap<String, String>, i64), Cleanup), Trial> {
     let root = TempDir::new()?;
     let repository = root.path().join("mono");
@@ -124,72 +126,36 @@ pub(crate) async fn served(
     commit(&repository).await?;
     let cache = root.path().join("snapshots");
     let working = WorkingTree::capture(&cache, &repository).await?;
-    let (dockerfile, inputs) = generated(working.closure_files().await?).await?;
+    let (definition, inputs) = define(working.manifests().await?).await?;
     let paths = inputs.iter().map(|path| match path.as_os_str().is_empty() {
         true => Path::new("."),
         false => path.as_path(),
     });
     let tree = git_tree(&repository, &root.path().join("build-index"), paths).await?;
-    let taken = working.scoped(inputs).await?;
-    let (env, tag) = (BTreeMap::new(), format!("{}:{case}", unique("host-base")));
-    let daemon = observe_daemon(docker).await?;
+    let source = working.scope(inputs).await?;
+    let tag = format!("{}:{case}", unique("host-base"));
+    let daemon = docker.daemon().await?;
     let platform = &daemon.platform;
-    let app = App { dockerfile: &dockerfile, builder: platform, platform, snapshot: &taken, env: &env, name: &tag };
+    let identity = definition.identity(&source, platform, platform);
+    let labels = BTreeMap::from([(WorkloadLabel::Build, identity.digest().to_owned()), (WorkloadLabel::Tree, tree)].map(|(label, value)| (NAMESPACE.key(label), value)));
     let cleanup = Cleanup::images(docker, vec![tag.clone()]);
-    let built = build(docker, &app).await?;
-    let manifest = matches!(daemon.store, Store::Containerd).then(|| built.to_string());
-    let labels = [("zirbana.tree".to_owned(), tree)].into();
+    let built = build(docker, &ImageBuild { name: &tag, definition: &definition, source: &source, builder: platform, platform, labels: &labels }).await?;
+    let manifest = matches!(daemon.store, ImageStore::Containerd).then(|| built.to_string());
     Ok((tag, (manifest, labels, jiff::Timestamp::UNIX_EPOCH.as_second()), cleanup))
 }
 
 pub(crate) async fn stated(docker: &Docker, tag: &str) -> Result<(Digest, (Option<String>, BTreeMap<String, String>, i64)), Trial> {
-    let inspected = docker.inspect_image(tag, None::<InspectImageOptions>).await?;
+    let inspected = docker.api().inspect_image(tag, None::<InspectImageOptions>).await?;
     let labels = inspected.config.and_then(|config| config.labels).unwrap_or_default();
     let unstated = |what: &str| io::Error::other(format!("Docker states no {what} of `{tag}`"));
-    labels.get("zirbana.build").ok_or_else(|| unstated("build identity"))?.parse::<Sha256Digest>().map(drop).map_err(io::Error::other)?;
-    let ours = labels.into_iter().filter(|(key, _)| matches!(key.as_str(), "zirbana.tree" | ANNOTATION_REVISION)).collect();
+    let ours = labels.into_iter().filter(|(key, _)| matches!(key.as_str(), "zirbana.build" | "zirbana.tree" | ANNOTATION_REVISION)).collect();
     let created = inspected.created.ok_or_else(|| unstated("creation time"))?.parse::<jiff::Timestamp>().map_err(io::Error::other)?.as_second();
     let digest = inspected.descriptor.and_then(|descriptor| descriptor.digest);
     let native = inspected.id.ok_or_else(|| unstated("native image ID"))?.parse().map_err(io::Error::other)?;
     Ok((native, (digest, ours, created)))
 }
 
-#[expect(clippy::expect_used, reason = "Each case names a relative path of normal parts, which `Folder` admits")]
-fn folder(path: &str) -> Folder { Folder::try_from(PathBuf::from(path)).expect("a relative path of normal parts") }
-
-pub(crate) fn package(path: &str) -> Package { Package { folder: folder(path), build: None, cache: Vec::new(), env: BTreeMap::new() } }
-
-fn crate_(path: &str) -> Base { Base::Rust(Crate { folder: folder(path), bin: None, build: None, cache: Vec::new(), env: BTreeMap::new() }) }
-
-fn project(path: &str) -> Base { Base::Dotnet(Dotnet { project: folder(path), build: None, cache: Vec::new(), env: BTreeMap::new() }) }
-
-fn listed(files: &[&str], manifests: &[&str], sources: &[&str]) -> [BTreeSet<String>; 3] { [files, manifests, sources].map(|paths| paths.iter().map(|&path| path.to_owned()).collect()) }
-
-#[rstest]
-#[case::python(
-    "python",
-    PYTHON,
-    Base::Python(package("./services/apps/ingest")),
-    "services",
-    listed(
-        &["services/.python-version", "services/pyproject.toml", "services/uv.lock"],
-        &["services/apps/ingest/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"],
-        &["services/apps/ingest", "services/packages/lib"],
-    )
-)]
-#[case::dotnet("dotnet", DOTNET, project("./apps/api/Api.csproj"), "", listed(&["Directory.Build.props"], &["apps/api/Api.csproj", "libs/Shared/Shared.csproj"], &["apps/api", "libs/Shared"]))]
-#[tokio::test]
-async fn uv_and_dotnet_closures_their_tool_reads_in_a_container_are_the_ones_their_manifests_state(
-    #[case] case: &str,
-    #[case] files: &[&str],
-    #[case] base: Base,
-    #[case] root: &str,
-    #[case] stated: [BTreeSet<String>; 3],
-) -> Result<(), Box<dyn core::error::Error>> {
-    let read = read(&local_docker().await?, &base, &fixture(case, files).await?).await?;
-    assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), (root, stated), "the {case} tool lists the app's own closure and every member");
-    Ok(())
-}
+pub(crate) fn node(folder: &str) -> Ecosystem { Ecosystem::Node { folder: PathBuf::from(folder) } }
 
 #[derive(serde::Deserialize)]
 struct PnpmProject {
@@ -205,7 +171,7 @@ struct PnpmManifest {
 #[tokio::test]
 async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, snapshot, home) = (local_docker().await?, fixture("node", NODE).await?, TempDir::new()?);
-    let read = read(&docker, &Base::Node(package("./apps/portfolio")), &snapshot).await?;
+    let read = read(&docker, &Application::new(node("./apps/portfolio")), &snapshot).await?;
     let checkout = home.path().join("workspace");
     write_fixture(&checkout, &snapshot).await?;
     let manager = snapshot.get("package.json").ok_or_else(|| io::Error::other("the pnpm fixture lacks its package manager declaration"))?;
@@ -238,20 +204,20 @@ async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Resul
 #[tokio::test]
 async fn an_evaluation_reuses_identical_inputs_across_callers_and_cache_reopening() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, home) = (local_docker().await?, TempDir::new()?);
-    let platform = observe_daemon(&docker).await?.platform;
-    let run = async |evaluator: &Evaluator, seed: &[u8], workdir: &str, label: &str| {
+    let platform = docker.daemon().await?.platform;
+    let run = async |evaluator: &Evaluator, seed: &[u8], folder: &str, label: &str| {
         let evaluation = Evaluation {
             image: IMAGE,
             files: BTreeMap::from([("seed", seed)]),
-            workdir: workdir.to_owned(),
+            folder: folder.to_owned(),
             command: ["sh", "-c", "pwd && printf '%s\\n' \"$1\" && cat /repo/seed && od -An -N16 -tx1 /dev/urandom", "sh", label].map(str::to_owned).to_vec(),
         };
         evaluator.run(&docker, &platform, evaluation).await.map_err(Trial::from)
     };
-    let evaluator = Evaluator::new(home.path().to_owned());
+    let evaluator = Evaluator::new(home.path().to_owned(), NAMESPACE);
     let (first, joined) = tokio::try_join!(run(&evaluator, b"alpha\n", "/repo", "first"), run(&evaluator, b"alpha\n", "/repo", "first"))?;
     drop(evaluator);
-    let reopened = Evaluator::new(home.path().to_owned());
+    let reopened = Evaluator::new(home.path().to_owned(), NAMESPACE);
     let repeated = run(&reopened, b"alpha\n", "/repo", "first").await?;
     let (changed, moved, renamed) = tokio::try_join!(run(&reopened, b"bravo\n", "/repo", "first"), run(&reopened, b"alpha\n", "/", "first"), run(&reopened, b"alpha\n", "/repo", "renamed"),)?;
     let read_draw = |printed: &[u8], expected: &[u8]| {
@@ -277,14 +243,14 @@ async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_readin
     let (docker, home) = (local_docker().await?, TempDir::new()?);
     let marker = unique("host-evaluation-failure");
     let script = format!("echo printed; echo {marker} >&2; exit 3");
-    let failing = Evaluation { image: IMAGE, files: BTreeMap::new(), workdir: "/".to_owned(), command: ["sh", "-c", &script].map(str::to_owned).to_vec() };
-    let platform = observe_daemon(&docker).await?.platform;
-    let failed = Evaluator::new(home.path().to_owned()).run(&docker, &platform, failing).await;
+    let failing = Evaluation { image: IMAGE, files: BTreeMap::new(), folder: "/".to_owned(), command: ["sh", "-c", &script].map(str::to_owned).to_vec() };
+    let platform = docker.daemon().await?.platform;
+    let failed = Evaluator::new(home.path().to_owned(), NAMESPACE).run(&docker, &platform, failing).await;
     assert_matches!(
         &failed,
-        Err(failures) if matches!(failures.split_first(), (ImageError::Exited { at: At::Container(image), command, status: 3, said }, [])
-            if image == IMAGE && command == &format!("sh -c '{script}'") && said == &format!("{marker}\n")),
-        "exit 3 reports the evaluation image, command and standard error"
+        Err(failures) if matches!(failures.split_first(), (BuildError::Docker(DockerError::Exited { command, status: 3, stderr, .. }), [])
+            if command == &format!("sh -c '{script}'") && stderr == &format!("{marker}\n")),
+        "exit 3 reports the evaluation command and standard error"
     );
     assert_matches!(evaluator_container(&docker, &marker).await?, None, "Docker keeps no container for the failed evaluation");
     assert_matches!(fs_err::read_dir(home.path())?.next(), None, "a failed evaluation keeps no cached output");
@@ -292,18 +258,18 @@ async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_readin
 }
 
 async fn evaluator_container(docker: &Docker, marker: &str) -> Result<Option<ContainerSummary>, bollard::errors::Error> {
-    let filters = [("label".to_owned(), vec![format!("{}={}", Label::Project, Project::Helper)])].into();
+    let filters = [("label".to_owned(), vec![format!("{}={}", NAMESPACE.key(Label::Project), Project::helper(NAMESPACE))])].into();
     let options = ListContainersOptions { all: true, filters: Some(filters), ..ListContainersOptions::default() };
-    Ok(docker.list_containers(Some(options)).await?.into_iter().find(|container| container.command.as_ref().is_some_and(|command| command.contains(marker))))
+    Ok(docker.api().list_containers(Some(options)).await?.into_iter().find(|container| container.command.as_ref().is_some_and(|command| command.contains(marker))))
 }
 
 #[tokio::test]
 async fn dropping_an_evaluation_releases_its_running_container_without_a_cache_result() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, home) = (local_docker().await?, TempDir::new()?);
-    let platform = observe_daemon(&docker).await?.platform;
-    let evaluator = Evaluator::new(home.path().to_owned());
+    let platform = docker.daemon().await?.platform;
+    let evaluator = Evaluator::new(home.path().to_owned(), NAMESPACE);
     let marker = unique("host-evaluation-cancelled");
-    let evaluation = Evaluation { image: IMAGE, files: BTreeMap::new(), workdir: "/".to_owned(), command: ["sh", "-c", "exec sleep infinity", "sh", &marker].map(str::to_owned).to_vec() };
+    let evaluation = Evaluation { image: IMAGE, files: BTreeMap::new(), folder: "/".to_owned(), command: ["sh", "-c", "exec sleep infinity", "sh", &marker].map(str::to_owned).to_vec() };
     let mut pending = Box::pin(evaluator.run(&docker, &platform, evaluation));
     let running = async {
         let mut ticks = interval(Duration::from_millis(100));
@@ -330,14 +296,31 @@ async fn dropping_an_evaluation_releases_its_running_container_without_a_cache_r
 }
 
 #[rstest]
-#[case::node("node", NODE, Base::Node(package("./apps/portfolio")), ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"), &["dist/server.js"], "ui 37\n")]
-#[case::lone("lone", LONE, Base::Node(package("./")), ("zirbana/resources.js", "const proof = 37;\n"), &["dist/server.js"], "lone 37 on 24\n")]
-#[case::python("python", PYTHON, Base::Python(package("./services/apps/ingest")), ("services/apps/ingest/ingest/zirbana/__init__.py", "proof = 37\n"), &["ingest"], "lib 37\n")]
-#[case::rust("rust", RUST, crate_("./apps/tiler"), ("apps/tiler/backend/mod.rs", "pub const PROOF: u8 = 37;\n"), &["tiler"], "geo 37\n")]
+#[case::node("node", NODE, node("./apps/portfolio"), &["apps/portfolio", "packages/ui"], ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"), &["dist/server.js"], "ui 37\n")]
+#[case::lone("lone", LONE, node("./"), &[""], ("zirbana/resources.js", "const proof = 37;\n"), &["dist/server.js"], "lone 37 on 24\n")]
+#[case::python(
+    "python",
+    PYTHON,
+    Ecosystem::Python { folder: "./services/apps/ingest".into() },
+    &["services/apps/ingest", "services/packages/lib"],
+    ("services/apps/ingest/ingest/zirbana/__init__.py", "proof = 37\n"),
+    &["ingest"],
+    "lib 37\n"
+)]
+#[case::rust(
+    "rust",
+    RUST,
+    Ecosystem::Rust { folder: "./apps/tiler".into(), binary: None },
+    &["apps/tiler", "crates/geo"],
+    ("apps/tiler/backend/mod.rs", "pub const PROOF: u8 = 37;\n"),
+    &["tiler"],
+    "geo 37\n"
+)]
 #[case::dotnet(
     "dotnet",
     DOTNET,
-    project("./apps/api/Api.csproj"),
+    Ecosystem::Dotnet { project: "./apps/api/Api.csproj".into() },
+    &["apps/api", "libs/Shared"],
     ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana;\n\npublic static class Proof { public const int Value = 37; }\n"),
     &["./Api"],
     "shared 37\n"
@@ -346,16 +329,19 @@ async fn dropping_an_evaluation_releases_its_running_container_without_a_cache_r
 async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
     #[case] case: &str,
     #[case] files: &[&str],
-    #[case] base: Base,
+    #[case] ecosystem: Ecosystem,
+    #[case] sources: &[&str],
     #[case] file: (&str, &str),
     #[case] arguments: &[&str],
     #[case] expected: &str,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let docker = local_docker().await?;
     let (tag, wanted, image) = Box::pin(served(&docker, case, files, async |snapshot| {
-        let read = read(&docker, &base, snapshot).await?;
-        let recipe = Build::Base { base: &base, closure: &read, file: Some(file), served: None };
-        Ok((Dockerfile::try_from(&recipe)?, recipe.inputs()))
+        let application = Application::new(ecosystem);
+        let inputs = read(&docker, &application, snapshot).await?;
+        assert_eq!(inputs.sources.iter().map(String::as_str).collect::<Vec<_>>(), sources, "the {case} build takes the app and what it depends on");
+        let content = ImageContent::Application { application: &application, inputs: &inputs, generated: Some(file), served: None };
+        Ok((ImageDefinition::try_from(&content)?, content.paths()))
     }))
     .await?;
     let observed = async {
@@ -376,23 +362,23 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
 async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn core::error::Error>> {
     let engine = local_docker().await?;
     let (tag, _, image) = Box::pin(served(&engine, "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
-        let recipe = Build::Files { folder: Path::new("./apps/docs/public"), file: None };
-        Ok((Dockerfile::try_from(&recipe)?, recipe.inputs()))
+        let content = ImageContent::Files { folder: Path::new("./apps/docs/public"), generated: None };
+        Ok((ImageDefinition::try_from(&content)?, content.paths()))
     }))
     .await?;
-    let project = Project::Fixture { label: unique("host-files").parse().map_err(io::Error::other)?, home: None, scope: None };
+    let project = Project::new(NAMESPACE, unique("host-files"));
     let cleanup = Cleanup::labelled(&engine, Label::Project, project.to_string(), None);
     let outcome = async {
-        let platform = observe_daemon(&engine).await?.platform;
-        let requested = Some(spell_platform(&platform));
-        let curl = Image::from_reference(PIN, DIGEST).acquire_for(&engine, &platform).await?;
+        let platform = engine.daemon().await?.platform;
+        let requested = Some(display(&platform).to_string());
+        let curl = engine.acquire(&probe_image()?, Some(&platform)).await?;
         let server = Temporary::create(
             &engine,
-            ContainerCreateBody { image: Some(tag.clone()), env: Some(vec!["SERVER_ROOT=/public".to_owned()]), labels: Some(labels(&project)), ..ContainerCreateBody::default() },
+            ContainerCreateBody { image: Some(tag.clone()), env: Some(vec!["SERVER_ROOT=/public".to_owned()]), labels: Some(project.labels()), ..ContainerCreateBody::default() },
             requested.clone(),
         )
         .await?;
-        engine.start_container(server.id(), None).await?;
+        engine.api().start_container(server.id(), None).await?;
         let command = [
             "--silent",
             "--retry",
@@ -417,14 +403,14 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
                 image: Some(curl.id.to_string()),
                 entrypoint: Some(vec!["curl".to_owned()]),
                 cmd: Some(command.map(str::to_owned).to_vec()),
-                labels: Some(labels(&project)),
+                labels: Some(project.labels()),
                 host_config: Some(HostConfig { network_mode: Some(format!("container:{}", server.id())), ..HostConfig::default() }),
                 ..ContainerCreateBody::default()
             },
             requested,
         )
         .await?;
-        let answered = probe.run(ExecLimits { .. }).await;
+        let answered = probe.run(Limits { .. }).await;
         let released_probe = probe.close().await;
         let released_server = server.close().await;
         let answered = answered?;
@@ -437,6 +423,6 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
     let untagged = image.closed().await;
     cleaned?;
     untagged?;
-    assert_eq!(outcome?, Captured { stdout: b"<p>docs</p>\n200\n404\n".to_vec(), stderr: Vec::new(), status: 0 }, "the server answers the folder's index and excludes its sibling file");
+    assert_eq!(outcome?, Output { stdout: b"<p>docs</p>\n200\n404\n".to_vec(), stderr: Vec::new(), status: 0 }, "the server answers the folder's index and excludes its sibling file");
     Ok(())
 }

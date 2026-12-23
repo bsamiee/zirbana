@@ -18,8 +18,8 @@ use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana::host::paths::{EngineHome, Location};
 use zirbana_deployment::development::sessions::VERSION;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::session_labels;
+use zirbana_deployment::ownership::{self, NAMESPACE};
+use zirbana_docker::{Docker, Label};
 use zirbana_leases::{Client, LeaseKey, LeaseState};
 
 use crate::support::cleanup::Cleanup;
@@ -51,8 +51,8 @@ async fn attach(engine: &Path, home: &Path) -> Result<(Child, LeaseKey), Box<dyn
 
 async fn allocate(docker: &Docker, name: &str, labels: HashMap<String, String>) -> Result<String, Box<dyn core::error::Error>> {
     let (network, volume) = tokio::join!(
-        docker.create_network(NetworkCreateRequest { name: name.to_owned(), labels: Some(labels.clone()), ..NetworkCreateRequest::default() }),
-        docker.create_volume(VolumeCreateRequest { name: Some(name.to_owned()), labels: Some(labels.clone()), ..VolumeCreateRequest::default() })
+        docker.api().create_network(NetworkCreateRequest { name: name.to_owned(), labels: Some(labels.clone()), ..NetworkCreateRequest::default() }),
+        docker.api().create_volume(VolumeCreateRequest { name: Some(name.to_owned()), labels: Some(labels.clone()), ..VolumeCreateRequest::default() })
     );
     network?;
     volume?;
@@ -68,9 +68,10 @@ async fn allocate(docker: &Docker, name: &str, labels: HashMap<String, String>) 
         }),
         ..ContainerCreateBody::default()
     };
-    let container = docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
-    docker.start_container(&container.id, None).await?;
+    let container = docker.api().create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
+    docker.api().start_container(&container.id, None).await?;
     Ok(docker
+        .api()
         .inspect_container(&container.id, None)
         .await?
         .mounts
@@ -89,7 +90,8 @@ async fn present(docker: &Docker, name: &str, anonymous: &str) -> Result<[bool; 
         Err(Error::DockerResponseServerError { status_code: 404, .. }) => Ok(false),
         Err(error) => Err(error),
     };
-    let (container, network, volume, anonymous) = tokio::join!(docker.inspect_container(name, None), docker.inspect_network(name, None), docker.inspect_volume(name), docker.inspect_volume(anonymous));
+    let (container, network, volume, anonymous) =
+        tokio::join!(docker.api().inspect_container(name, None), docker.api().inspect_network(name, None), docker.api().inspect_volume(name), docker.api().inspect_volume(anonymous));
     Ok([found(container.map(drop))?, found(network.map(drop))?, found(volume.map(drop))?, found(anonymous.map(drop))?])
 }
 
@@ -136,7 +138,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
     let [owned, peer, version, foreign] = ["owned", "peer", "version", "foreign"].map(|kind| format!("{base}-{kind}"));
     let names = [&owned, &peer, &version, &foreign].map(String::clone).to_vec();
     let cleanup = Cleanup::named(&docker, names.clone(), names.clone(), names, Vec::new());
-    docker.create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+    docker.api().create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
     let mut server = crate::support::session(home.path()).await?;
     let result = async {
         let session_home = EngineHome::User(home.path());
@@ -154,10 +156,11 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         let holders = |holders| LeaseState::Held { holders, expires_in_ms: None };
         let status = time::timeout(WAIT, observer.status()).await??;
         assert_eq!(status.leases, BTreeMap::from([(label.clone(), holders(2)), (peer_label.clone(), holders(1))]));
-        let marks = session_labels(session_home, label.as_ref())?;
-        let versioned = marks.clone().into_iter().chain([(zirbana_docker::project::Label::Engine.to_string(), "0.0.1-trial".to_owned())]).collect();
-        let peer_marks = session_labels(session_home, peer_label.as_ref())?;
-        let foreign_marks = session_labels(EngineHome::User(other_home.path()), label.as_ref())?;
+        let labels = |home, label: &LeaseKey| ownership::session(home, label.as_ref()).map(|owner| owner.labels(&NAMESPACE));
+        let marks = labels(session_home, &label)?;
+        let versioned = marks.clone().into_iter().chain([(NAMESPACE.key(Label::Engine), "0.0.1-trial".to_owned())]).collect();
+        let peer_marks = labels(session_home, &peer_label)?;
+        let foreign_marks = labels(EngineHome::User(other_home.path()), &label)?;
         let (first, second, third, fourth) =
             tokio::join!(allocate(&docker, &owned, marks), allocate(&docker, &peer, peer_marks), allocate(&docker, &version, versioned), allocate(&docker, &foreign, foreign_marks));
         let (first, second, third, fourth) = (first?, second?, third?, fourth?);

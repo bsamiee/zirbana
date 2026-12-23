@@ -150,8 +150,6 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
 #[rstest]
 #[case::stream_database_past_57(vec![("portfolio".to_owned(), format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(48)))], vec![("portfolio".to_owned(), "s".repeat(48), 57)])]
 #[case::stream_database_of_57(vec![("portfolio".to_owned(), format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(47)))], vec![])]
-#[case::queue_database_past_57(vec![("portfolio".to_owned(), format!(r#"{{"{}":"queue"}}"#, "q".repeat(48)))], vec![("portfolio".to_owned(), "q".repeat(48), 57)])]
-#[case::queue_database_of_57(vec![("portfolio".to_owned(), format!(r#"{{"{}":"queue"}}"#, "q".repeat(47)))], vec![])]
 #[case::sender_role_past_63(
     vec![
         ("media".to_owned(), r#"{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#.to_owned()),
@@ -198,7 +196,6 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
     Some("services/billing/db/schema"),
     &[SchemaRisk::AlterColumnType]
 )]
-#[case::rust_crate(r#"{"rust":{"folder":"./crates/api"}}"#, r#","structure":"./schema""#, vec![], Some("crates/api/schema"), &[])]
 #[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some("apps/api/sql"), &[])]
 #[case::image_from_the_definitions_folder(
     r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,

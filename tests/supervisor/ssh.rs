@@ -85,7 +85,7 @@ impl Peer {
     }
 }
 
-pub(super) async fn with_host<T>(reply: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static, test: impl AsyncFnOnce(zirbana_ssh::Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
+pub(crate) async fn with_host<T>(reply: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static, test: impl AsyncFnOnce(zirbana_ssh::Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
     with_peer(Requests::Answer(Box::new(reply)), test).await
 }
 

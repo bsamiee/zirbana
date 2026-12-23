@@ -113,7 +113,8 @@ pub fn configuration(settings: &zirbana::machine::Docker) -> Configuration {
     }
 }
 
-fn provision(installer: String) -> Vec<Provision> {
+#[must_use]
+pub fn provision(installer: String) -> Vec<Provision> {
     const INSTALL: &str = "/usr/local/lib/zirbana/install.sh";
     let update = format!(
         "#!/bin/sh\nset -eu\n\

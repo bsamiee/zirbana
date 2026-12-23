@@ -10,32 +10,34 @@ Paths opening with `deployment` sit under `crates/infrastructure`.
 
 Wrong behavior of present code. Rows need no other row and precede new capability in their package.
 
-| [INDEX] | [BEHAVIOR]                                                                  | [HOME]                                      | [CORRECT_BEHAVIOR]                                         |
-| :-----: | :-------------------------------------------------------------------------- | :------------------------------------------ | :--------------------------------------------------------- |
-|  [01]   | Requests recorded and never sent stay pending forever                       | `deployment/machines`                       | Send again, look up or stop by the provider's guarantee    |
-|  [02]   | Routes load before their DNS records exist, and the first certificate fails | `deployment/routes`                         | Records are confirmed before a certificate is requested    |
-|  [03]   | Backup timers run on the computer that applied                              | `deployment/backups`                        | Timers run where the data is                               |
-|  [04]   | Proxy administration answers every container on its network                 | `networking/reverse-proxy`                  | Administration answers the engine alone                    |
-|  [05]   | Connections open at the drain deadline fail a release that already switched | `networking/reverse-proxy`                  | Remaining connections close and the release finishes       |
-|  [06]   | Probes dial loopback inside the container                                   | `containers/docker`                         | Probes dial the address peers use                          |
-|  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration | `deployment/retirement`                     | Plans remove them or name what is kept                     |
-|  [08]   | Created networks lack a gateway on AWS and an ingress rule on Google Cloud  | `networking/virtual-networks`               | Created machines are reachable                             |
-|  [09]   | Schema changes wait for locks without limit inside a five-minute deadline   | `databases/postgres`                        | Lock waits are bounded and index builds are not            |
-|  [10]   | Locked buckets on SeaweedFS permit an overwrite                             | `storage/object-storage`                    | Overwrites are refused and versions kept                   |
-|  [11]   | Release identity digests report text                                        | `deployment/releases`                       | Identity digests the resolved model                        |
-|  [12]   | Checkouts of one project share containers and databases                     | `deployment/development`                    | Each checkout has its own                                  |
-|  [13]   | Units with a probe name a versioned engine path and restart at each upgrade | `hosts/service-manager`                     | Unit files change when the service changes                 |
-|  [14]   | SSH from the engine has no timeout, agent, certificate or jump host         | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
-|  [15]   | Database sessions idle in a transaction end after a fixed minute            | `databases/postgres`                        | Limit is a field with a stated default                     |
-|  [16]   | Pinned Traefik and Zitadel images have published advisories                 | `deployment/services`                       | Pins with a published advisory are replaced                |
-|  [17]   | Metric names and units differ from OpenTelemetry's conventions              | `databases`, `hosts/machine`                | Published dashboards and alert rules read them             |
-|  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal       | `databases/postgres`                        | Hosted servers take the plan self-hosted ones take         |
-|  [19]   | Connection reserve and temporary file share are fixed                       | `databases/postgres`                        | Both are fields with a stated default                      |
-|  [20]   | One send wakes every worker of every queue, and the relay polls             | `messaging/jobs`                            | Sends wake the workers and relay of their queue            |
-|  [21]   | Traces stop at a queue                                                      | `messaging/jobs`                            | Jobs hold the `traceparent` of their send                  |
-|  [22]   | Schedules enqueue the newest missed time alone                              | `messaging/jobs`                            | Catch-up is a field: every missed time, the newest or none |
-|  [23]   | Telemetry queries decode every batch and hold every duration in memory      | `observability/telemetry`                   | Queries read columns, and durations are histograms         |
-|  [24]   | Partition size and message limits are fixed                                 | `messaging/jobs`, `observability/telemetry` | Each is a field with a stated default                      |
+| [INDEX] | [BEHAVIOR]                                                                      | [HOME]                                      | [CORRECT_BEHAVIOR]                                         |
+| :-----: | :------------------------------------------------------------------------------ | :------------------------------------------ | :--------------------------------------------------------- |
+|  [01]   | Pruning reads a Docker label as a path and removes objects outside its sessions | `deployment/development`                    | Labels are validated, and stale sockets are removed        |
+|  [02]   | Requests recorded and never sent stay pending forever                           | `deployment/machines`                       | Send again, look up or stop by the provider's guarantee    |
+|  [03]   | Routes load before their DNS records exist, and the first certificate fails     | `deployment/routes`                         | Records are confirmed before a certificate is requested    |
+|  [04]   | Backup timers run on the computer that applied                                  | `deployment/backups`                        | Timers run where the data is                               |
+|  [05]   | Proxy administration answers every container on its network                     | `networking/reverse-proxy`                  | Administration answers the engine alone                    |
+|  [06]   | Connections open at the drain deadline fail a release that already switched     | `networking/reverse-proxy`                  | Remaining connections close and the release finishes       |
+|  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
+|  [08]   | Created networks lack a gateway on AWS and an ingress rule on Google Cloud      | `networking/virtual-networks`               | Created machines are reachable                             |
+|  [09]   | Schema changes wait for locks without limit inside a five-minute deadline       | `databases/postgres`                        | Lock waits are bounded and index builds are not            |
+|  [10]   | Locked buckets on SeaweedFS permit an overwrite                                 | `storage/object-storage`                    | Overwrites are refused and versions kept                   |
+|  [11]   | Release identity digests report text                                            | `deployment/releases`                       | Identity digests the resolved model                        |
+|  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
+|  [13]   | Units with a probe name a versioned engine path and restart at each upgrade     | `hosts/service-manager`                     | Unit files change when the service changes                 |
+|  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
+|  [15]   | Database sessions idle in a transaction end after a fixed minute                | `databases/postgres`                        | Limit is a field with a stated default                     |
+|  [16]   | Pinned Traefik and Zitadel images have published advisories                     | `deployment/services`                       | Pins with a published advisory are replaced                |
+|  [17]   | Metric names and units differ from OpenTelemetry's conventions                  | `databases`, `hosts/machine`                | Published dashboards and alert rules read them             |
+|  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal           | `databases/postgres`                        | Hosted servers take the plan self-hosted ones take         |
+|  [19]   | Connection reserve and temporary file share are fixed                           | `databases/postgres`                        | Both are fields with a stated default                      |
+|  [20]   | One send wakes every worker of every queue, and the relay polls                 | `messaging/jobs`                            | Sends wake the workers and relay of their queue            |
+|  [21]   | Traces stop at a queue                                                          | `messaging/jobs`                            | Jobs hold the `traceparent` of their send                  |
+|  [22]   | Schedules enqueue the newest missed time alone                                  | `messaging/jobs`                            | Catch-up is a field: every missed time, the newest or none |
+|  [23]   | Telemetry queries decode every batch and hold every duration in memory          | `observability/telemetry`                   | Queries read columns, and durations are histograms         |
+|  [24]   | Partition size and message limits are fixed                                     | `messaging/jobs`, `observability/telemetry` | Each is a field with a stated default                      |
+|  [25]   | Containers with a lifetime of zero are accepted                                 | `containers/docker`                         | Zero is refused                                            |
+|  [26]   | Python project names holding a NUL reach a build                                | `containers/build`                          | Names are refused with their file                          |
 
 ## [02]-[FOUNDATION]
 

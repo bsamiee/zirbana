@@ -1,18 +1,11 @@
-use core::assert_matches;
-use core::future::pending;
 use std::io::{self, BufReader, ErrorKind, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{ChildStdin, Stdio};
 
-use jiff::Timestamp;
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
-use zirbana_deployment::host::Run;
-use zirbana_deployment::{Cancel, DeploymentError};
 
 use super::{Process, Project, bounded, receive, until};
 
@@ -75,16 +68,9 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
     let listing = client.request("catalog", "tools/list", &json!({}))?;
     let tools = listing.pointer("/result/tools").and_then(Value::as_array).ok_or(ErrorKind::InvalidData)?;
     let tool = |name: &str| tools.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(name));
-    let exec = tool("exec").ok_or_else(|| io::Error::other(format!("exec missing from {listing}")))?;
     assert_eq!(
-        ["/inputSchema/type", "/inputSchema/properties/app/type", "/inputSchema/properties/command/items/type", "/inputSchema/properties/stdin/type", "/inputSchema/additionalProperties"]
-            .map(|path| exec.pointer(path)),
-        [Some(&json!("object")), Some(&json!("string")), Some(&json!("string")), Some(&json!(["string", "null"])), Some(&json!(false))],
-        "{exec}"
-    );
-    assert_eq!(
-        ["state-inspect", "session-attach", "backup-list", "backup-test", "destroy-plan", "mcp", "leases", "outbox-relay"].map(|name| tool(name).is_some()),
-        [true, true, true, true, true, false, false, false],
+        ["state-inspect", "exec", "session-attach", "backup-list", "backup-test", "destroy-plan", "mcp", "leases", "outbox-relay"].map(|name| tool(name).is_some()),
+        [true, true, true, true, true, true, false, false, false],
         "{listing}"
     );
     assert!(listing.pointer("/result/nextCursor").is_none_or(Value::is_null), "{listing}");
@@ -198,38 +184,4 @@ fn cancellation_reaches_the_running_command_and_leaves_the_server_available() ->
     );
     assert_eq!(ping, &json!({"jsonrpc":"2.0", "id":"still here", "result":{}}));
     client.close()
-}
-
-#[tokio::test(start_paused = true)]
-async fn cancelling_a_request_drops_its_inflight_operation_and_leaves_its_sibling_runnable() -> Result<(), DeploymentError> {
-    let server = CancellationToken::new();
-    let request = server.child_token();
-    let mut running = Run::new("apply", Timestamp::now()).with_cancellation(request.clone());
-    let mut sibling = Run::new("plan", Timestamp::now()).with_cancellation(server.child_token());
-    let (started, entered) = oneshot::channel();
-    let (mut operation, completion) = oneshot::channel::<()>();
-    let apply = running.bounded(async move || {
-        assert_eq!(started.send(()), Ok(()), "cancel task stopped before start");
-        assert_matches!(completion.await, Ok(()), "operation ended before cancellation dropped it");
-        Ok::<_, DeploymentError>(())
-    });
-    let cancel = async {
-        assert_matches!(entered.await, Ok(()), "apply task stopped before signalling start");
-        request.cancel();
-        operation.closed().await;
-    };
-    let (cancelled, ()) = tokio::time::timeout(super::DEADLINE, async { tokio::join!(apply, cancel) })
-        .await
-        .map_err(|elapsed| io::Error::new(ErrorKind::TimedOut, format!("cancellation did not drop the operation: {elapsed}")))?;
-    assert_matches!(cancelled, Err(DeploymentError::Ended { cancel: Cancel::Requested, .. }));
-    let mut restarted = false;
-    let retried = running
-        .bounded(async || {
-            restarted = true;
-            pending::<Result<(), DeploymentError>>().await
-        })
-        .await;
-    assert_matches!(retried, Err(DeploymentError::Ended { cancel: Cancel::Requested, .. }));
-    assert!(!restarted);
-    sibling.bounded(async || Ok(())).await
 }

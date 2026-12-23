@@ -5,7 +5,7 @@
       "ports": { "5432": 49153, "6432": 49154 },
       "shares": {
         "portfolio": {
-          "migrated": { "password": "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf", "migrator": "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU" }
+          "login": { "password": "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf" }
         }
       }
     }

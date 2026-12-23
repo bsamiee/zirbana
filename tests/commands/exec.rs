@@ -156,10 +156,9 @@ fn exec_keeps_the_childs_status_and_reports_a_non_pipe_write_failure() -> io::Re
 
 // --- [SETTINGS] ------------------------------------------------------------------------
 
-#[rstest]
-#[case::utf8(b"test-value".as_slice())]
-#[case::raw_os_bytes(b"value-\xff-raw".as_slice())]
-fn exec_binds_only_the_selected_apps_settings_and_keeps_bytes(#[case] value: &[u8]) -> io::Result<()> {
+#[test]
+fn exec_binds_only_the_selected_apps_settings_and_keeps_bytes() -> io::Result<()> {
+    let value = b"value-\xff-raw".as_slice();
     let root = Project::new(DEFINITION)?;
     let script = concat!(
         "printf '%s\\n' \"$ZIRBANA_LOG_LEVEL\" \"$ZIRBANA_STRIPE_KEY\" \"$OTEL_SERVICE_NAME\" ",

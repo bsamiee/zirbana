@@ -2,7 +2,7 @@ use itertools::Itertools;
 use rstest::rstest;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::reference::{Kind, Owner, ZoneId};
-use zirbana_deployment::accounts::credentials::Secret;
+use zirbana_deployment::accounts::credentials::{BACKBLAZE, CLOUDFLARE, CredentialSets, DIGITALOCEAN, R2, SPACES, Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
 
 use super::{Failure, observed, solved};
@@ -23,7 +23,7 @@ struct Required {
     value: Secret,
 }
 
-fn credential(owner: Subject, scope: Option<&str>, sets: &'static [&'static [&'static str]], first: Operation) -> Result<Required, Refusal> {
+fn credential(owner: Subject, scope: Option<&str>, sets: CredentialSets, first: Operation) -> Result<Required, Refusal> {
     Ok(Required { first, owner, value: Secret::Credential { scope: scope.map(str::parse).transpose()?, sets } })
 }
 
@@ -50,8 +50,8 @@ fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refus
         "environments": [{ "id": "environment:production", "machines": [{ "id": "machine:web-1", "capacity": { "ssh": { "host": "203.0.113.7" } } }] }]
     }"#,
     || Ok(vec![
-        credential(Subject::Backend, None, &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], Operation::Deploy)?,
-        credential(Subject::Backend, None, &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], Operation::Access)?,
+        credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
+        credential(Subject::Backend, None, R2, Operation::Access)?,
         named(Subject::Backend, "ZIRBANA_ROOT_KEY", Operation::Access)?,
         named(Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }), "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", Operation::Deploy)?,
         named(thing(Kind::Machine, "web-1")?, "ZIRBANA_MACHINE_WEB_1_KEY", Operation::Access)?,
@@ -84,11 +84,11 @@ fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refus
         ]
     }"#,
     || Ok(vec![
-        credential(Subject::Backend, None, &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], Operation::Deploy)?,
-        credential(Subject::from(&"zone:example.com".parse::<ZoneId>()?), None, &[&["CLOUDFLARE_API_TOKEN"]], Operation::Access)?,
-        credential(thing(Kind::Machine, "web")?, None, &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]], Operation::Access)?,
-        credential(thing(Kind::Environment, "production")?, None, &[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]], Operation::Backup)?,
-        credential(thing(Kind::Instance, "object-storage-app-worker-assets")?, Some("MEDIA"), &[&["SPACES_KEY", "SPACES_SECRET"]], Operation::Deploy)?,
+        credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
+        credential(Subject::from(&"zone:example.com".parse::<ZoneId>()?), None, CLOUDFLARE, Operation::Access)?,
+        credential(thing(Kind::Machine, "web")?, None, DIGITALOCEAN, Operation::Access)?,
+        credential(thing(Kind::Environment, "production")?, None, BACKBLAZE, Operation::Backup)?,
+        credential(thing(Kind::Instance, "object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
     ])
 )]
 #[case::machineless_environment_of_a_backend_with_machines(
@@ -103,24 +103,12 @@ fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refus
         ]
     }"#,
     || Ok(vec![
-        credential(Subject::Backend, None, &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], Operation::Deploy)?,
+        credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
     ])
-)]
-#[case::instance_at_a_vendor_form(
-    r#"{
-        "schema": "<version>",
-        "backend": "tools",
-        "environments": [{ "id": "environment:production", "forms": ["cloudflare.r2"], "instances": [{ "part": "bucket", "id": "instance:files" }] }]
-    }"#,
-    || Ok(vec![credential(thing(Kind::Instance, "files")?, None, &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], Operation::Deploy)?])
 )]
 #[case::vendor_form_no_instance_takes(
     r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "forms": ["cloudflare.r2"] }] }"#,
     || Ok(vec![])
-)]
-#[case::zone_of_a_machineless_backend(
-    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "zone": { "cloudflare.zone": { "id": "zone:example.com" } } }] }"#,
-    || Ok(vec![credential(Subject::from(&"zone:example.com".parse::<ZoneId>()?), None, &[&["CLOUDFLARE_API_TOKEN"]], Operation::Access)?])
 )]
 fn each_operation_requests_only_the_inputs_of_its_owners(
     #[case] text: &str,

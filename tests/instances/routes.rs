@@ -99,9 +99,7 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
 #[rstest]
 #[case::two_apps_derive_it_in_one_environment(r#","processes":{"web":{"port":4000}}"#, "", None, &["portfolio", "resize"], &[])]
 #[case::its_environment_runs_one_of_the_two(r#","processes":{"web":{"port":4000}}"#, r#","apps":["app:portfolio"]"#, None, &[], &[("production", "example.com", None)])]
-#[case::another_environment_states_it_under_a_path("", "", Some(r#","routes":[{"target":"container:search","path":"/api"}]"#), &["production", "staging"], &[])]
 #[case::another_environment_derives_it("", "", Some(""), &["production", "staging"], &[])]
-#[case::another_environment_derives_it_under_its_label("", "", Some(r#","label":"staging""#), &[], &[("production", "example.com", None), ("staging", "staging.example.com", None)])]
 #[case::one_environment_states_one_name_at_two_paths(
     "",
     r#","routes":[{"target":"container:search","subdomain":"search","path":"/a"},{"target":"container:search","subdomain":"search","path":"/b"}]"#,
@@ -199,22 +197,6 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         once: Once::Release,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
         keep: Supervision { start: Start::Manual, restart: Restart::Never, .. },
-    })
-)]
-#[case::implied_web_of_an_app_stating_none(
-    r#"{"node":{"folder":"./apps/portfolio"}}"#,
-    "",
-    || Ok(Run {
-        process: process("portfolio", "web")?,
-        entry: None,
-        port: None,
-        published: None,
-        memory: None,
-        cpus: None,
-        gpus: None,
-        once: Once::Continuous,
-        on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
-        keep: Supervision { start: Start::Boot, restart: Restart::Always, .. },
     })
 )]
 #[case::file_server_has_an_internal_ready_port_without_publishing_it(

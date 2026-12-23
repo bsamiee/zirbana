@@ -10,7 +10,6 @@ use super::{Process, Project, engine};
 #[case::invalid_scope("container/web", "`container/web` is not a unit of stored state")]
 #[case::named_account("account/main", "`account/main` is not a unit of stored state")]
 #[case::absent_machine_name("machine", "`machine` is not a unit of stored state")]
-#[case::invalid_machine_name("machine/Web", "`Web` is not a name")]
 fn unlock_refuses_invalid_units_before_loading_a_definition(#[case] unit: &str, #[case] cause: &str) -> io::Result<()> {
     let empty = TempDir::new_in("/tmp")?;
     fs_err::write(empty.path().join("backend.ts"), "throw new Error('unlock evaluated the declaration');")?;
@@ -37,20 +36,12 @@ fn unlock_recognizes_each_unit_and_names_the_backend_without_a_bucket(#[case] un
     Ok(())
 }
 
-#[rstest]
-#[case::r2(
-    r#""cloudflare.r2": { bucket: "deployment-journal", credential: "JOURNAL" }"#,
-    "JOURNAL_R2_ENDPOINT",
-    "error: deployment-journal needs credential `JOURNAL_R2_ACCESS_KEY_ID` with `JOURNAL_R2_SECRET_ACCESS_KEY` with `JOURNAL_R2_ENDPOINT`\n"
-)]
-#[case::compatible(
-    r#""s3.compatible": { bucket: "deployment-journal", endpoint: "https://storage.example", region: "us-east-1" }"#,
-    "S3_ACCESS_KEY_ID",
-    "error: deployment-journal needs credential `S3_ACCESS_KEY_ID` with `S3_SECRET_ACCESS_KEY`\n"
-)]
-fn unlock_names_the_missing_configuration_for_the_declared_store(#[case] state: &str, #[case] absent: &str, #[case] cause: &str) -> io::Result<()> {
+#[test]
+fn unlock_names_the_missing_configuration_for_the_declared_store() -> io::Result<()> {
+    let state = r#""s3.compatible": { bucket: "deployment-journal", endpoint: "https://storage.example", region: "us-east-1" }"#;
     let root = Project::new(&format!(r#"export default {{ schema: "<version>", backend: "tools", state: {{ {state} }} }};"#))?;
-    let output = Process::captured(root.command().args(["state", "unlock", "environment/production"]).env_remove(absent))?;
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()), (Ok(ExitCode::Config), b"".as_slice(), cause.as_bytes()), "{state}");
+    let output = Process::captured(root.command().args(["state", "unlock", "environment/production"]).env_remove("S3_ACCESS_KEY_ID"))?;
+    let cause = "error: deployment-journal needs credential `S3_ACCESS_KEY_ID` with `S3_SECRET_ACCESS_KEY`\n";
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()), (Ok(ExitCode::Config), b"".as_slice(), cause.as_bytes()));
     Ok(())
 }

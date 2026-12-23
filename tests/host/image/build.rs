@@ -8,17 +8,14 @@ use std::path::Path;
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{ContainerArchiveInfoOptions, InspectImageOptions};
-use oci_spec::image::{ANNOTATION_REVISION, Digest, Sha256Digest};
-use rstest::rstest;
+use nonempty_collections::nev;
+use oci_spec::image::{ANNOTATION_REVISION, Digest};
 use tempfile::TempDir;
-use zirbana_build::ImageError;
-use zirbana_build::recipe::{Build, Dockerfile};
-use zirbana_build::snapshot::{Snapshot, WorkingTree};
-use zirbana_build::solve::{App, build, solve};
-use zirbana_docker::command::Temporary;
-use zirbana_docker::endpoint::{Store, observe_daemon};
+use zirbana_build::{Application, BuildError, ImageBuild, ImageContent, ImageDefinition, Snapshot, WorkingTree, build};
+use zirbana_docker::ImageStore;
+use zirbana_docker::containers::temporary::Temporary;
 
-use crate::image::bases::Trial;
+use crate::image::bases::{LONE, Trial, fixture, node, read, write_fixture};
 use crate::image::{commit, git, git_tree};
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
@@ -50,32 +47,32 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     let tree = git_tree(&repository, &independent_index, [selected]).await?;
 
     let docker = local_docker().await?;
-    let daemon = observe_daemon(&docker).await?;
+    let daemon = docker.daemon().await?;
     let platform = &daemon.platform;
     let repository_name = unique("host-build");
     let [first, repeat, changed] = ["first", "repeat", "changed"].map(|tag| format!("{repository_name}:{tag}"));
     let cleanup = Cleanup::images(&docker, vec![first.clone(), repeat.clone(), changed.clone()]);
-    let recipe = Build::Files { folder: folder.strip_prefix(&project)?, file: None };
-    let dockerfile = Dockerfile::try_from(&recipe)?;
+    let content = ImageContent::Files { folder: folder.strip_prefix(&project)?, generated: None };
+    let definition = ImageDefinition::try_from(&content)?;
     let cache = home.path().join("snapshots");
-    let capture = async || WorkingTree::capture(&cache, &project).await?.scoped(recipe.inputs()).await.map_err(Trial::from);
-    let build_tag = async |name: &str, taken: &Snapshot, body: &[u8]| {
-        let app = App { dockerfile: &dockerfile, builder: platform, platform, snapshot: taken, env: &BTreeMap::new(), name };
-        let exported = build(&docker, &app).await?;
-        let inspected = docker.inspect_image(name, None::<InspectImageOptions>).await?;
+    let capture = async || WorkingTree::capture(&cache, &project).await?.scope(content.paths()).await.map_err(Trial::from);
+    let build_tag = async |name: &str, source: &Snapshot, body: &[u8]| {
+        let labels = BTreeMap::from([("fixture.tree".to_owned(), source.tree().to_string())]);
+        let exported = build(&docker, &ImageBuild { name, definition: &definition, source, builder: platform, platform, labels: &labels }).await?;
+        let inspected = docker.api().inspect_image(name, None::<InspectImageOptions>).await?;
         assert_eq!(
             (inspected.os, inspected.architecture),
             (Some(platform.os().to_string()), Some(platform.architecture().to_string())),
             "the tagged image for {name} runs on the requested Engine platform"
         );
         let manifest = inspected.descriptor.and_then(|descriptor| descriptor.digest);
-        let expected = matches!(daemon.store, Store::Containerd).then(|| exported.to_string());
+        let expected = matches!(daemon.store, ImageStore::Containerd).then(|| exported.to_string());
         assert_eq!(manifest, expected, "{name} has the exported descriptor in Docker's containerd store");
         let labels = inspected.config.and_then(|config| config.labels).ok_or_else(|| io::Error::other(format!("Docker states no image labels for {name}")))?;
         let read_label = |key: &str| labels.get(key).cloned().ok_or_else(|| io::Error::other(format!("Docker states no {key} label for {name}")));
         let created = inspected.created.ok_or_else(|| io::Error::other(format!("Docker states no creation time for {name}")))?.parse::<jiff::Timestamp>().map_err(io::Error::other)?.as_second();
         let container = Temporary::create(&docker, ContainerCreateBody { image: Some(name.to_owned()), ..ContainerCreateBody::default() }, None).await?;
-        let stat = async |path: &str| docker.get_container_archive_info(container.id(), Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await;
+        let stat = async |path: &str| docker.api().get_container_archive_info(container.id(), Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await;
         let files = tokio::join!(
             docker.read_file(container.id(), "/public/index.html", body.len()),
             docker.read_file(container.id(), "/public/nested/records.bin", many_bytes.len()),
@@ -96,8 +93,8 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
         Ok::<_, Trial>((
             exported,
             inspected.id.ok_or_else(|| io::Error::other(format!("Docker states no image ID for {name}")))?.parse::<Digest>().map_err(io::Error::other)?,
-            read_label("zirbana.build")?.parse::<Sha256Digest>().map_err(io::Error::other)?,
-            read_label("zirbana.tree")?,
+            definition.identity(source, platform, platform),
+            read_label("fixture.tree")?,
             labels.get(ANNOTATION_REVISION).cloned(),
             created,
         ))
@@ -130,26 +127,29 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     Ok(())
 }
 
-const BUSYBOX: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
-
-#[rstest]
-#[case::required_build_input("RUN --mount=type=secret,id=fixture-input,required=true printf 'build command ran\\n' >&2", "no active sessions", "")]
-#[case::program_exit("RUN printf 'fixture refused the build\\n' >&2; exit 17", "exit code: 17", "fixture refused the build")]
 #[tokio::test]
-async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag(#[case] step: &str, #[case] cause: &str, #[case] diagnostic: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let name = unique("host-refused-build");
+async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag() -> Result<(), Box<dyn core::error::Error>> {
+    let (home, name) = (TempDir::new()?, unique("host-refused-build"));
+    let repository = home.path().join("lone");
+    write_fixture(&repository, &fixture("lone", LONE).await?).await?;
+    commit(&repository).await?;
     let docker = local_docker().await?;
     let cleanup = Cleanup::images(&docker, vec![name.clone()]);
-    let platform = observe_daemon(&docker).await?.platform;
-    let dockerfile = Dockerfile { text: format!("FROM {BUSYBOX}\n{step}\n"), builder_images: Vec::new(), target_images: vec![BUSYBOX.parse()?] };
-    let refused = solve(&docker, &dockerfile, &platform, &platform, [], &name).await;
-    let named = docker.inspect_image(&name, None::<InspectImageOptions>).await.map(drop);
+    let platform = docker.daemon().await?.platform;
+    let working = WorkingTree::capture(&home.path().join("snapshots"), &repository).await?;
+    let command = nev!["sh".to_owned(), "-c".to_owned(), "printf 'fixture refused the build\\n' >&2; exit 17".to_owned()];
+    let application = Application { command: Some(command), ..Application::new(node("./")) };
+    let inputs = read(&docker, &application, working.manifests().await?).await?;
+    let content = ImageContent::Application { application: &application, inputs: &inputs, generated: None, served: None };
+    let (definition, source) = (ImageDefinition::try_from(&content)?, working.scope(content.paths()).await?);
+    let refused = build(&docker, &ImageBuild { name: &name, definition: &definition, source: &source, builder: &platform, platform: &platform, labels: &BTreeMap::new() }).await;
+    let named = docker.api().inspect_image(&name, None::<InspectImageOptions>).await.map(drop);
     cleanup.closed().await?;
     assert_matches!(
         &refused,
-        Err(ImageError::Unsolved { name: wanted, output, source })
-            if wanted == &name && source.message().contains(cause) && output.as_ref() == diagnostic,
-        "{step} must reach BuildKit and report {cause} and {diagnostic:?}"
+        Err(BuildError::Solve { name: wanted, output, source })
+            if wanted == &name && source.message().contains("exit code: 17") && output.as_ref() == "fixture refused the build",
+        "the command's exit and its standard error reach the caller"
     );
     assert_matches!(named, Err(Error::DockerResponseServerError { status_code: 404, .. }), "Docker must report the failed build's tag absent");
     Ok(())

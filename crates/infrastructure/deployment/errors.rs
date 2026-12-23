@@ -53,6 +53,8 @@ pub enum Exchange {
     Hold,
     #[display("fixture exchange")]
     Fixture,
+    #[display("serving")]
+    Serve,
 }
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -359,7 +361,7 @@ impl From<crate::development::sessions::Failure> for DeploymentError {
     fn from(value: crate::development::sessions::Failure) -> Self {
         match value {
             crate::development::sessions::Failure::Deployment(source) => source,
-            crate::development::sessions::Failure::Endpoint(source) => Self::Session { exchange: Exchange::Fixture, source },
+            crate::development::sessions::Failure::Endpoint(source) => Self::Session { exchange: Exchange::Serve, source },
             crate::development::sessions::Failure::Operations { preceding: None, failures } => Self::observations(failures),
             crate::development::sessions::Failure::Operations { preceding: Some(first), failures } => {
                 let mut all = NEVec::new(Self::from(*first));

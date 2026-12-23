@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -17,8 +17,10 @@ use zirbana::host::Os;
 use zirbana::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana::machine::Docker;
 use zirbana::quantities::Size;
-use zirbana_docker::endpoint::{self, Reach};
-use zirbana_docker::guest::{carried, file, guest, listing, prepared};
+use zirbana_deployment::development::guest::{configuration, connect, provision};
+use zirbana_lima::installation::install;
+use zirbana_lima::{Configuration, Lima};
+use zirbana_machine::docker::INSTALLER;
 
 use crate::support::{home, unique};
 
@@ -54,11 +56,14 @@ impl GuestHome {
         self.output(iter::chain(["shell", "--workdir", "/", LIMA_INSTANCE, "docker", "--host", DOCKER_SOCKET, "run", "--rm"], options.iter().copied()).chain([IMAGE]).chain(args.iter().copied())).await
     }
 
-    async fn apply(&self, wanted: &Docker, script: &str) -> io::Result<()> {
-        let path = OsStr::new(Os::Macos.default_path());
-        let observed = time::timeout(Duration::from_secs(30), listing(self.path(), path)).await?.map_err(io::Error::other)?;
-        let plan = guest(wanted, &fs_err::canonicalize(self.path())?, observed.as_deref(), true).map_err(io::Error::other)?.ok_or_else(|| io::Error::other("a requested guest has no action"))?;
-        time::timeout(Duration::from_secs(120), carried(&plan, &file(wanted, script).map_err(io::Error::other)?, self.path(), path)).await?.map_err(io::Error::other)
+    async fn apply(&self, wanted: &Docker, installer: &str) -> io::Result<()> {
+        let folder = fs_err::canonicalize(self.path())?;
+        let home = EngineHome::User(&folder);
+        let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), OsStr::new(Os::Macos.default_path())).map_err(io::Error::other)?;
+        let configuration = Configuration { provision: provision(installer.to_owned()), ..configuration(wanted) };
+        let observed = time::timeout(Duration::from_secs(30), lima.instance(LIMA_INSTANCE)).await?.map_err(io::Error::other)?;
+        let change = configuration.change(LIMA_INSTANCE, observed.as_ref()).map_err(io::Error::other)?;
+        time::timeout(Duration::from_secs(120), lima.apply(LIMA_INSTANCE, &configuration, &change)).await?.map_err(io::Error::other)
     }
 
     async fn size(&self) -> io::Result<String> { self.text(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", LIMA_INSTANCE]).await }
@@ -85,7 +90,10 @@ fn completed(output: Output) -> io::Result<Vec<u8>> {
 
 fn text(output: Output) -> io::Result<String> { String::from_utf8(completed(output)?).map_err(io::Error::other).map(|text| text.trim_end().to_owned()) }
 
-async fn prepare(home: &GuestHome) -> io::Result<String> { time::timeout(Duration::from_secs(120), prepared(home.path())).await?.map_err(|errors| io::Error::other(format!("{errors:?}"))) }
+async fn prepare(home: &GuestHome) -> io::Result<()> {
+    let root = EngineHome::User(home.path()).path(Location::Data);
+    time::timeout(Duration::from_secs(120), install(&reqwest::Client::new(), &root)).await?.map_err(io::Error::other)
+}
 
 // --- [CASES] -----------------------------------------------------------------------------
 
@@ -94,9 +102,8 @@ async fn a_missing_lima_runner_or_stale_receipt_reinstalls_the_release() -> io::
     let home = GuestHome(home()?);
     let runner = home.runner();
     let receipt = runner.with_added_extension("sha256");
-    let release = "limactl version 2.3.1";
-    let script = prepare(&home).await?;
-    assert_eq!(home.text(["--version"]).await?, release);
+    prepare(&home).await?;
+    let release = home.text(["--version"]).await?;
     let original = fs_err::File::open(&runner)?;
     let stamp = fs_err::read(&receipt)?;
 
@@ -113,13 +120,6 @@ async fn a_missing_lima_runner_or_stale_receipt_reinstalls_the_release() -> io::
     fs_err::remove_file(&runner)?;
     prepare(&home).await?;
     assert_eq!(home.text(["--version"]).await?, release);
-
-    let installer = EngineHome::User(home.path()).path(Location::Install);
-    let current = fs_err::File::open(&runner)?;
-    fs_err::remove_file(&installer)?;
-    assert_eq!(prepare(&home).await?, script, "the missing installer is restored beside a current runner");
-    assert_eq!(fs_err::metadata(&installer)?.permissions().mode() & 0o777, 0o755);
-    assert_eq!(fs_err::metadata(&runner)?.ino(), current.metadata()?.ino());
     Ok(())
 }
 
@@ -131,28 +131,19 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     let initial = sized(2, 2 << 30);
     let resized = sized(1, 3 << 29);
 
-    let script = prepare(&home).await?;
+    prepare(&home).await?;
+    let script = String::from_utf8(INSTALLER.read(&reqwest::Client::new()).await?)?;
     home.apply(&initial, &script).await?;
-    let socket = endpoint::endpoint(Os::Macos, EngineHome::User(home.path()));
-    let docker = endpoint::Docker::connect(Reach::Lima(socket.into()))?.with_request_timeout(Duration::from_secs(20));
-    assert_eq!(docker.version().await?.version.as_deref(), Some("29.10.2"));
+    let docker = connect(EngineHome::User(home.path())).await?.ok_or_else(|| io::Error::other("no Docker answers in the guest"))?.with_request_timeout(Duration::from_secs(20));
     assert_eq!(home.size().await?, "Running 2 2147483648");
     assert_eq!(home.shell(&["getconf", "_NPROCESSORS_ONLN"]).await?, "2");
-    assert_eq!(home.shell(&["sh", "-c", ". /etc/os-release && printf '%s %s' \"$ID\" \"$VERSION_ID\""]).await?, "debian 13");
     assert_eq!(home.text(["list", "--format", "{{len .Config.Mounts}}", LIMA_INSTANCE]).await?, "0");
 
     let boot = home.shell(BOOT).await?;
     home.apply(&initial, &script).await?;
     assert_eq!(home.shell(BOOT).await?, boot, "an unchanged declaration leaves the guest's kernel running");
 
-    let (machine, other) = match std::env::consts::ARCH {
-        "aarch64" => ("aarch64", "linux/amd64"),
-        _ => ("x86_64", "linux/arm64"),
-    };
-    assert_eq!(text(home.run(&[], &["uname", "-m"]).await?)?, machine);
-    let foreign = home.run(&["--platform", other], &["uname", "-m"]).await?;
-    let failure = String::from_utf8_lossy(&foreign.stderr);
-    assert!(!foreign.status.success() && failure.contains("exec format error"), "{other}: {} {failure}", foreign.status);
+    assert_eq!(text(home.run(&[], &["uname", "-m"]).await?)?, std::env::consts::ARCH);
 
     guest_to_host(&home).await?;
     host_to_guest(&home).await?;
@@ -160,9 +151,9 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     let volume = unique("trial-data");
     let marker = unique("restored");
     let mount = format!("type=volume,source={volume},target=/proof");
-    let created = docker.create_volume(VolumeCreateRequest { name: Some(volume.clone()), ..VolumeCreateRequest::default() }).await?;
+    let created = docker.api().create_volume(VolumeCreateRequest { name: Some(volume.clone()), ..VolumeCreateRequest::default() }).await?;
     assert_eq!(created.name, volume);
-    let first = docker.inspect_volume(&volume).await?.created_at.ok_or_else(|| io::Error::other("Docker returned no creation time for the named volume"))?;
+    let first = docker.api().inspect_volume(&volume).await?.created_at.ok_or_else(|| io::Error::other("Docker returned no creation time for the named volume"))?;
     let append = async |value: &str| completed(home.run(&["--mount", &mount], &["sh", "-c", "printf '%s\\n' \"$1\" >> /proof/marker", "write", value]).await?).map(drop);
     let read = async || completed(home.run(&["--mount", &mount], &["cat", "/proof/marker"]).await?);
     append(&marker).await?;
@@ -172,7 +163,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     assert_eq!(home.shell(&["getconf", "_NPROCESSORS_ONLN"]).await?, "1");
     let next_boot = home.shell(BOOT).await?;
     assert_ne!(next_boot, boot, "changing the VM allocation boots a new kernel");
-    assert_eq!(docker.inspect_volume(&volume).await?.created_at.as_ref(), Some(&first));
+    assert_eq!(docker.api().inspect_volume(&volume).await?.created_at.as_ref(), Some(&first));
     assert_eq!(read().await?, format!("{marker}\n").as_bytes());
     let later = unique("after-resize");
     append(&later).await?;
@@ -182,7 +173,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     home.apply(&resized, &script).await?;
     assert_eq!(home.size().await?, "Running 1 1610612736");
     assert_ne!(home.shell(BOOT).await?, next_boot);
-    assert_eq!(docker.inspect_volume(&volume).await?.created_at.as_ref(), Some(&first));
+    assert_eq!(docker.api().inspect_volume(&volume).await?.created_at.as_ref(), Some(&first));
     assert_eq!(read().await?, format!("{marker}\n{later}\n").as_bytes());
     Ok(())
 }

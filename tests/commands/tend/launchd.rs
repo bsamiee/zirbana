@@ -3,21 +3,16 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use plist::{Dictionary, Value};
+use serde_json::json;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 
 use super::{listed, tended};
 
-fn job(path: &Path, label: &str, limits: Option<(u64, Option<u64>)>, arguments: &[&str]) -> io::Result<()> {
+fn job(path: &Path, label: &str, arguments: &[&str]) -> io::Result<()> {
     let mut fields = Dictionary::new();
     fields.insert("Label".to_owned(), label.into());
     fields.insert("ProgramArguments".to_owned(), Value::Array(arguments.iter().copied().map(Value::from).collect()));
-    limits.into_iter().for_each(|(size, count)| {
-        fields.insert("ZirbanaLogsMaxSize".to_owned(), Value::Integer(size.into()));
-        count.into_iter().for_each(|count| {
-            fields.insert("ZirbanaLogsMaxFiles".to_owned(), Value::Integer(count.into()));
-        });
-    });
     plist::to_file_xml(path, &fields).map_err(io::Error::other)
 }
 
@@ -33,10 +28,16 @@ fn tend_rotates_a_live_file_and_retains_only_named_engine_copies_and_logs() -> i
     fs_err::write(&executable, b"timer's engine")?;
     fs_err::write(stale.join("zirbana"), b"unreferenced engine")?;
     let program = executable.to_str().ok_or(io::ErrorKind::InvalidData)?;
-    job(&agents.join("zirbana.tend.plist"), "zirbana.tend", None, &[program, "tend"])?;
-    [(&agents, "zirbana.tools.local.writer", Some(5)), (&daemons, "zirbana.tools.local.manual", None), (&agents, "zirbana.tools.local.exact", Some(2))]
+    job(&agents.join("zirbana.prune.plist"), "zirbana.prune", &[program, "prune"])?;
+    [(&agents, "zirbana.tools.local.writer"), (&daemons, "zirbana.tools.local.manual"), (&agents, "zirbana.tools.local.exact")]
         .into_iter()
-        .try_for_each(|(directory, label, count)| job(&directory.join(format!("{label}.plist")), label, Some((8, count)), &["/bin/cat"]))?;
+        .try_for_each(|(directory, label)| job(&directory.join(format!("{label}.plist")), label, &["/bin/cat"]))?;
+    let limits = json!({
+        "zirbana.tools.local.writer": {"maxSize": "8 B", "maxFiles": 5},
+        "zirbana.tools.local.manual": {"maxSize": "8 B"},
+        "zirbana.tools.local.exact": {"maxSize": "8 B", "maxFiles": 2}
+    });
+    fs_err::write(logs.join("limits.json"), limits.to_string())?;
     [
         ("zirbana.tools.local.writer.log", "0123456789\n"),
         ("zirbana.tools.local.writer.log.1", "first\n"),
@@ -77,6 +78,7 @@ fn tend_rotates_a_live_file_and_retains_only_named_engine_copies_and_logs() -> i
         ("zirbana.tools.local.exact.log.1", "prior\n"),
         ("session.log", "active session\n"),
         ("other.log", "outside the engine\n"),
+        ("limits.json", limits.to_string().as_str()),
     ])
     .into_iter()
     .map(|(file, content)| (file.to_owned(), content.to_owned()))
@@ -101,8 +103,10 @@ fn tend_reports_independent_failures_and_still_retires_an_obsolete_copy() -> io:
     let healthy_label = "zirbana.tools.local.healthy";
     let healthy = logs.join(format!("{healthy_label}.log"));
     [agents.as_path(), blocked.as_path(), stale.as_path()].into_iter().try_for_each(fs_err::create_dir_all)?;
-    job(&agents.join(format!("{label}.plist")), label, Some((8, Some(5))), &["/bin/cat"])?;
-    job(&agents.join(format!("{healthy_label}.plist")), healthy_label, Some((8, Some(2))), &["/bin/cat"])?;
+    job(&agents.join(format!("{label}.plist")), label, &["/bin/cat"])?;
+    job(&agents.join(format!("{healthy_label}.plist")), healthy_label, &["/bin/cat"])?;
+    let limits = BTreeMap::from([(label, json!({"maxSize": "8 B", "maxFiles": 5})), (healthy_label, json!({"maxSize": "8 B", "maxFiles": 2}))]);
+    fs_err::write(logs.join("limits.json"), json!(limits).to_string())?;
     fs_err::write(&log, "0123456789\n")?;
     fs_err::write(&third, "third\n")?;
     fs_err::write(&healthy, "different daemon\n")?;
