@@ -70,7 +70,7 @@ impl Forward {
                 drop(release);
                 task.await.map_err(|source| SshError::Listen { host: self.host.to_string(), address: self.address, source: source.into() })?
             }
-            Listener::Remote(listener) => listener.close(self.address).await,
+            Listener::Remote(listener) => listener.close().await,
         }
     }
 }
