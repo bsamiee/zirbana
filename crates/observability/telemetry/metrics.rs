@@ -18,19 +18,22 @@ pub enum Instrument {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Series {
-    pub time: u64,
-    pub start: u64,
+    pub time: Timestamp,
+    pub start: Option<Timestamp>,
     pub name: &'static str,
     pub unit: &'static str,
 }
 
 impl Series {
     #[must_use]
-    pub fn since(self, start: Option<Timestamp>) -> Self { Self { start: start.and_then(unix_nanos).filter(|at| *at < self.time).unwrap_or_default(), ..self } }
-
-    #[must_use]
     pub fn point(self, value: Value, attributes: impl IntoIterator<Item = KeyValue>) -> NumberDataPoint {
-        NumberDataPoint { attributes: Attributes::from(attributes).0, time_unix_nano: self.time, start_time_unix_nano: self.start, value: Some(value), ..NumberDataPoint::default() }
+        NumberDataPoint {
+            attributes: Attributes::from(attributes).0,
+            time_unix_nano: unix_nanos(self.time),
+            start_time_unix_nano: self.start.filter(|start| *start < self.time).map_or_default(unix_nanos),
+            value: Some(value),
+            ..NumberDataPoint::default()
+        }
     }
 
     #[must_use]

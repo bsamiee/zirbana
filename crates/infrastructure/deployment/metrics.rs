@@ -27,7 +27,7 @@ use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::prometheus::{ScrapeError, scrape};
-use zirbana_telemetry::resources::resource_metrics;
+use zirbana_telemetry::signals::resource_metrics;
 
 use crate::host::paths::EngineHome;
 use crate::observation::telemetry::APPLICATION;
@@ -162,23 +162,18 @@ impl Collection {
                             .collect();
                         (!metrics.is_empty()).then(|| {
                             let application = container.application.as_ref();
-                            let attributes = Attributes::from(
-                                [
-                                    Some(KeyValue::new(SERVICE_NAMESPACE, namespace.to_owned())),
-                                    Some(KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_owned())),
-                                    Some(KeyValue::new(CONTAINER_ID, id.clone())),
-                                    Some(KeyValue::new("zirbana.project", project.clone())),
-                                    host.map(|name| KeyValue::new(HOST_NAME, name.to_owned())),
-                                    container.name.as_ref().map(|name| KeyValue::new(CONTAINER_NAME, name.clone())),
-                                    application.map(|process| KeyValue::new(APPLICATION, process.hostname().to_string())),
-                                    Some(KeyValue::new(SERVICE_INSTANCE_ID, id.clone())),
-                                    Some(KeyValue::new(SERVICE_NAME, application.map(|process| process.app.name().to_string()).or_else(|| container.name.clone()).unwrap_or_else(|| project.clone()))),
-                                ]
-                                .into_iter()
-                                .flatten(),
-                            )
-                            .0;
-                            resource_metrics(Resource { attributes, ..Resource::default() }, metrics)
+                            let attributes = [
+                                Some(KeyValue::new(SERVICE_NAMESPACE, namespace.to_owned())),
+                                Some(KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_owned())),
+                                Some(KeyValue::new(CONTAINER_ID, id.clone())),
+                                Some(KeyValue::new("zirbana.project", project.clone())),
+                                host.map(|name| KeyValue::new(HOST_NAME, name.to_owned())),
+                                container.name.as_ref().map(|name| KeyValue::new(CONTAINER_NAME, name.clone())),
+                                application.map(|process| KeyValue::new(APPLICATION, process.hostname().to_string())),
+                                Some(KeyValue::new(SERVICE_INSTANCE_ID, id.clone())),
+                                Some(KeyValue::new(SERVICE_NAME, application.map(|process| process.app.name().to_string()).or_else(|| container.name.clone()).unwrap_or_else(|| project.clone()))),
+                            ];
+                            resource_metrics(attributes.into_iter().flatten(), metrics)
                         })
                     })
                 })
@@ -186,17 +181,12 @@ impl Collection {
                     HostSample::Observed { observed, host } => {
                         let metrics = host.metrics(*observed).collect::<Vec<_>>();
                         (!metrics.is_empty()).then(|| {
-                            let attributes = Attributes::from(
-                                [
-                                    Some(KeyValue::new(SERVICE_NAMESPACE, namespace.to_owned())),
-                                    Some(KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_owned())),
-                                    name.map(|name| KeyValue::new(HOST_NAME, name.to_string())),
-                                ]
-                                .into_iter()
-                                .flatten(),
-                            )
-                            .0;
-                            resource_metrics(Resource { attributes, ..Resource::default() }, metrics)
+                            let attributes = [
+                                Some(KeyValue::new(SERVICE_NAMESPACE, namespace.to_owned())),
+                                Some(KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_owned())),
+                                name.map(|name| KeyValue::new(HOST_NAME, name.to_string())),
+                            ];
+                            resource_metrics(attributes.into_iter().flatten(), metrics)
                         })
                     }
                     HostSample::Failed { .. } => None,
@@ -317,16 +307,9 @@ async fn prometheus(document: &Document, environment: &Environment, sampling: &S
                     .0;
                     let resource = Resource { attributes, ..Resource::default() };
                     let timeout = Duration::from(target.timeout.or(document.timeout).unwrap_or_else(Ready::within));
-                    let now = Instant::now();
-                    let deadline = sampling.until.into_iter().chain(now.checked_add(timeout)).min().unwrap_or_else(|| now + Duration::from(Ready::within()));
+                    let remaining = sampling.until.map_or(timeout, |until| timeout.min(until.saturating_duration_since(Instant::now())));
                     let limit = target.maximum.map_or(SCRAPE_LIMIT, |size| size.0);
-                    match deadline.checked_duration_since(now).filter(|remaining| !remaining.is_zero()) {
-                        Some(remaining) => timeout_at(deadline, scrape(client, target.endpoint.as_ref(), remaining, limit, resource)).await,
-                        None => timeout_at(deadline, core::future::pending()).await,
-                    }
-                    .map_err(ScrapeError::Deadline)
-                    .and_then(core::convert::identity)
-                    .map_err(Arc::new)
+                    scrape(client, target.endpoint.as_ref(), remaining, limit, resource).await.map_err(Arc::new)
                 }
                 Err(error) => Err(Arc::clone(error)),
             };

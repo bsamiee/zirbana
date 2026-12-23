@@ -2,17 +2,14 @@ use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::AnyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
-use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::transform::common::tonic::Attributes;
-use opentelemetry_semantic_conventions::SCHEMA_URL;
 use opentelemetry_semantic_conventions::attribute::{
     DEPLOYMENT_ENVIRONMENT_NAME, ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PEER_ADDRESS, SERVICE_NAME, SERVICE_NAMESPACE, URL_FULL,
 };
 use reqwest::Response;
 use zirbana_telemetry::Batch;
-use zirbana_telemetry::resources::instrumentation_scope;
-use zirbana_telemetry::signals::unix_nanos;
+use zirbana_telemetry::signals::{resource_logs, unix_nanos};
 
 use crate::probes::Check;
 
@@ -37,8 +34,8 @@ impl Check<'_> {
         .chain(response.and_then(Response::remote_addr).map(|peer| KeyValue::new(NETWORK_PEER_ADDRESS, peer.ip().to_string())))
         .chain(self.failure.clone().map(|failure| KeyValue::new(ERROR_TYPE, failure)));
         let record = LogRecord {
-            time_unix_nano: unix_nanos(self.started).unwrap_or_default(),
-            observed_time_unix_nano: unix_nanos(self.observed).unwrap_or_default(),
+            time_unix_nano: unix_nanos(self.started),
+            observed_time_unix_nano: unix_nanos(self.observed),
             severity_number: severity.into(),
             severity_text: text.to_owned(),
             body: Some(AnyValue { value: Some(Value::StringValue(self.to_string())) }),
@@ -47,13 +44,7 @@ impl Check<'_> {
             ..LogRecord::default()
         };
         let identity = [(SERVICE_NAMESPACE, self.probe.namespace), (DEPLOYMENT_ENVIRONMENT_NAME, self.probe.environment), (SERVICE_NAME, self.probe.name)];
-        let resource = Attributes::from(identity.map(|(key, value)| KeyValue::new(key, value.to_owned()))).0;
-        Batch::Logs(ExportLogsServiceRequest {
-            resource_logs: vec![ResourceLogs {
-                resource: Some(Resource { attributes: resource, ..Resource::default() }),
-                scope_logs: vec![ScopeLogs { scope: Some(instrumentation_scope()), log_records: vec![record], schema_url: SCHEMA_URL.to_owned() }],
-                schema_url: SCHEMA_URL.to_owned(),
-            }],
-        })
+        let identity = identity.map(|(key, value)| KeyValue::new(key, value.to_owned()));
+        Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(identity, vec![record])] })
     }
 }

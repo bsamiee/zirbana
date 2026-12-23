@@ -36,28 +36,25 @@ export = [
     "dep:serde_with",
     "dep:tonic",
     "dep:tonic-types",
-    "dep:url",
     "opentelemetry-proto/gen-tonic",
-    "tokio/sync",
     "tokio/time",
 ]
-prometheus = ["dep:prometheus-scraper", "dep:reqwest", "tokio/rt", "tokio/time"]
+prometheus = ["dep:hex", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt"]
 receive = [
     "storage",
     "dep:axum",
-    "dep:flate2",
     "dep:prometheus-client",
     "dep:tonic",
     "dep:tonic-types",
+    "dep:tower-http",
     "dep:tracing",
     "opentelemetry-proto/gen-tonic",
     "tokio/net",
-    "tokio/rt",
     "tokio/sync",
     "tokio/time",
     "tonic/router",
 ]
-storage = ["dep:fs-err", "dep:futures", "dep:sqlx", "dep:uuid", "fs-err/tokio"]
+storage = ["dep:fs-err", "dep:futures", "dep:hex", "dep:sqlx", "dep:uuid", "fs-err/tokio"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
@@ -67,7 +64,8 @@ axum = { workspace = true, features = ["http1", "http2", "json", "query", "tokio
 backon = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
-futures = { workspace = true, features = ["alloc"], optional = true }
+futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
+hex = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde", "std"] }
 opentelemetry = { workspace = true, features = ["trace"] }
@@ -88,8 +86,8 @@ thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tonic = { workspace = true, features = ["tls-native-roots", "tls-aws-lc", "gzip"], optional = true }
 tonic-types = { workspace = true, optional = true }
+tower-http = { workspace = true, features = ["decompression-gzip", "timeout"], optional = true }
 tracing = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]

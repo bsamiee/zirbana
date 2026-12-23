@@ -150,7 +150,7 @@ fn a_database_takes_its_stated_reserve_and_share_of_the_disk() -> Result<(), Box
         _ => None,
     });
     assert_eq!((connections.get("shop_db_read"), connections.get("blog_db_read")), (Some(&7), Some(&3)), "one pooled session, one for each replica and the reserve");
-    assert_eq!(connections.get("shop_db").zip(connections.get("blog_db")).map(|(shop, blog)| shop - blog), Some(4));
+    assert_eq!(connections.get("shop_db").zip(connections.get("blog_db")).map(|(larger, smaller)| larger - smaller), Some(4));
     assert_eq!(bounds.collect::<BTreeMap<_, _>>(), [("shop_db", 32_768), ("blog_db", 131_072)].into());
     Ok(())
 }

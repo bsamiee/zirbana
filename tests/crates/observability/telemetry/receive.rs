@@ -20,8 +20,8 @@ use tokio::time::timeout;
 use tonic_types::Status;
 use zirbana_telemetry::prometheus::scrape;
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::storage::{Query, QueryKind, Retention};
-use zirbana_telemetry::{Batch, OtlpReceiver, TelemetryStore};
+use zirbana_telemetry::storage::{Query, Retention};
+use zirbana_telemetry::{Batch, OtlpReceiver, Signal, TelemetryStore};
 
 use crate::fixtures::{DEADLINE, OPENMETRICS, PROTOBUF, attribute, gauge, retention};
 
@@ -125,7 +125,7 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
                     && point.bucket_counts.iter().sum::<u64>() == 3
                     && point.sum.is_some_and(|sum| sum.is_finite() && sum >= 0.0)));
 
-        let report = history.batches(&Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, QueryKind::Metrics.signals(), Timestamp::now()).await?;
+        let report = history.batches(&Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, Some(Signal::Metrics), Timestamp::now()).await?;
         assert_matches!(report.records.as_slice(), [record] if matches!(&record.batch, Batch::Metrics(stored) if *stored == latest));
         Ok::<_, Box<dyn Error>>(())
     };

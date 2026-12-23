@@ -7,10 +7,9 @@ use std::io;
 
 use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse};
 use prost::Message;
-use reqwest::header::HeaderMap;
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use tiny_http::{Method, Response, Server};
-use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations, MessageLimits, Protocol};
+use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations, Protocol};
 use zirbana_telemetry::{Batch, OtlpExporter};
 
 use crate::fixtures::{DEADLINE, PROTOBUF, gauge, header, media, request_header};
@@ -48,7 +47,7 @@ async fn exporter_preserves_the_request_and_distinguishes_collector_receipts() -
             })
             .collect::<Result<Vec<_>, _>>()
     });
-    let collector = OtlpExporter::new(Client::new(), &Destinations::from(Destination { endpoint, protocol: Some(Protocol::HttpProtobuf) }), HeaderMap::new(), DEADLINE);
+    let collector = OtlpExporter::new(&Destinations { timeout: DEADLINE, ..Destination { endpoint, protocol: Some(Protocol::HttpProtobuf) }.into() }, [])?;
     let accepted = collector.send(&batch).await;
     let untyped = collector.send(&batch).await;
     let warning = collector.send(&batch).await;
@@ -61,8 +60,8 @@ async fn exporter_preserves_the_request_and_distinguishes_collector_receipts() -
         (accepted?, warning?, rejected?),
         (Delivery::Accepted { warning: None }, Delivery::Accepted { warning: Some("retention shortened".to_owned()) }, Delivery::Rejected { records: 1, reason: "series limit".to_owned() },),
     );
-    assert_matches!(untyped, Err(DeliveryError::ContentType { actual: None, expected: PROTOBUF }));
-    assert_matches!(impossible, Err(DeliveryError::Count { reported: 3, sent: 2 }));
+    assert_matches!(untyped, Err(DeliveryError::Response(_)));
+    assert_matches!(impossible, Err(DeliveryError::Response(_)));
     assert_matches!(unavailable, Err(DeliveryError::Status { status: StatusCode::SERVICE_UNAVAILABLE, retry_after: Some(value), message: None }) if value == Duration::from_secs(60));
     Ok(())
 }
@@ -83,7 +82,7 @@ async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Re
             exchange.respond(Response::empty(200))?;
             Ok::<_, io::Error>(sent)
         });
-        let delivered = OtlpExporter::from_variables(&destinations, variables.clone())?.send(&batch).await;
+        let delivered = OtlpExporter::new(&destinations, variables.clone())?.send(&batch).await;
         assert_eq!(peer.await??, (path.to_owned(), Some("token".to_owned())));
         assert_eq!(delivered?, Delivery::Accepted { warning: None });
     }
@@ -103,8 +102,8 @@ async fn an_export_past_a_stated_limit_is_refused_before_it_is_sent_or_read() ->
         [(); 2].map(|()| server.recv_timeout(DEADLINE)?.ok_or_else(|| io::Error::other("missing OTLP export"))?.respond(Response::from_data(reply.clone()).with_header(media(PROTOBUF)?)))
     });
     let export = async |request, response| {
-        let destinations = Destinations { limits: MessageLimits { request, response }, ..Destinations::from(destination.clone()) };
-        OtlpExporter::new(Client::new(), &destinations, HeaderMap::new(), DEADLINE).send(&batch).await
+        let destinations = Destinations { request_bytes: request, response_bytes: response, timeout: DEADLINE, ..destination.clone().into() };
+        OtlpExporter::new(&destinations, [])?.send(&batch).await
     };
     let oversized = export(less(whole)?, read).await;
     let accepted = export(whole, read).await;

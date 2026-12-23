@@ -1,22 +1,23 @@
 use core::fmt;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use futures::TryStreamExt;
 use jiff::Timestamp;
+use opentelemetry::trace::SpanId;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::tonic::trace::v1::Span;
-use opentelemetry_semantic_conventions::attribute::{CODE_FILE_PATH, CODE_FUNCTION_NAME, EXCEPTION_MESSAGE, EXCEPTION_STACKTRACE, EXCEPTION_TYPE};
+use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
+use opentelemetry_semantic_conventions::attribute::{CODE_FILE_PATH, CODE_FUNCTION_NAME, EXCEPTION_MESSAGE, EXCEPTION_STACKTRACE, EXCEPTION_TYPE, HTTP_RESPONSE_STATUS_CODE};
 use serde::Serialize;
 use sqlx::QueryBuilder;
 use sqlx::types::{Json, Text};
 
-use crate::logs::record_time;
-use crate::resources::{ServiceIdentity, string_attribute};
-use crate::signals::{Batch, Encoding, Signal, timestamp};
-use crate::storage::{Page, Query, QueryKind, StoreError, TelemetryStore, from_nanoseconds, nanoseconds};
-use crate::traces::{is_failed, span_id, trace_id};
+use super::records::trace_id;
+use super::{Page, Query, ServiceIdentity, StoreError, TelemetryStore, from_nanoseconds, nanoseconds};
+use crate::signals::{Batch, Encoding, Signal, attribute, record_time, text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,7 +88,7 @@ struct ErrorRow {
 // --- [RECORDS]
 
 impl ErrorRecord {
-    pub(crate) fn from_log(log: &LogRecord, record: u64, received: Timestamp) -> Option<Self> {
+    pub(super) fn from_log(log: &LogRecord, record: u64, received: Timestamp) -> Option<Self> {
         let origin = ExceptionOrigin::read(&log.attributes, &[]);
         (origin.kind.is_some() || log.severity_number >= SeverityNumber::Error.into()).then(|| Self {
             record,
@@ -96,24 +97,24 @@ impl ErrorRecord {
             span: None,
             at: nanoseconds(record_time(log, received)),
             origin,
-            message: read(&log.attributes, EXCEPTION_MESSAGE),
+            message: text(&log.attributes, EXCEPTION_MESSAGE).map(str::to_owned),
         })
     }
 
-    pub(crate) fn from_span(span: &Span, record: u64, received: Timestamp) -> Vec<Self> {
+    pub(super) fn from_span(span: &Span, record: u64, received: Timestamp) -> Vec<Self> {
         let ended = timestamp(span.end_time_unix_nano).or_else(|| timestamp(span.start_time_unix_nano)).unwrap_or(received);
-        let failure = |event, at, origin, message| Self {
+        let failure = |event, at, origin, message: Option<&str>| Self {
             record,
             event: Some(event),
             trace: trace_id(&span.trace_id).map(|trace| trace.to_string()),
             span: span_id(&span.span_id).map(|span| span.to_string()),
             at: nanoseconds(at),
             origin,
-            message,
+            message: message.map(str::to_owned),
         };
         let exceptions = (0..).zip(&span.events).filter(|(_, event)| event.name == "exception").filter_map(|(position, event)| {
             let origin = Some(ExceptionOrigin::read(&event.attributes, &span.attributes)).filter(|origin| origin.kind.is_some())?;
-            Some(failure(position, timestamp(event.time_unix_nano).unwrap_or(ended), origin, read(&event.attributes, EXCEPTION_MESSAGE)))
+            Some(failure(position, timestamp(event.time_unix_nano).unwrap_or(ended), origin, text(&event.attributes, EXCEPTION_MESSAGE)))
         });
         let exceptions = exceptions.collect::<Vec<_>>();
         if exceptions.is_empty() && is_failed(span) { vec![failure(-1, ended, ExceptionOrigin::default(), None)] } else { exceptions }
@@ -122,25 +123,29 @@ impl ErrorRecord {
 
 impl ExceptionOrigin {
     fn read(attributes: &[KeyValue], context: &[KeyValue]) -> Self {
-        let code = |key| read(attributes, key).or_else(|| read(context, key));
+        let code = |key| text(attributes, key).or_else(|| text(context, key)).map(str::to_owned);
         let (function, file) = (code(CODE_FUNCTION_NAME), code(CODE_FILE_PATH));
-        let frame = (function.is_none() && file.is_none()).then(|| first_frame(string_attribute(attributes, EXCEPTION_STACKTRACE)?)).flatten().map(str::to_owned);
-        Self { kind: read(attributes, EXCEPTION_TYPE), function, file, frame }
+        let frame = (function.is_none() && file.is_none()).then(|| first_frame(text(attributes, EXCEPTION_STACKTRACE)?)).flatten().map(str::to_owned);
+        Self { kind: text(attributes, EXCEPTION_TYPE).map(str::to_owned), function, file, frame }
     }
 }
-
-fn read(attributes: &[KeyValue], key: &str) -> Option<String> { string_attribute(attributes, key).filter(|value| !value.is_empty()).map(str::to_owned) }
 
 fn first_frame(stacktrace: &str) -> Option<&str> {
     let mut lines = stacktrace.lines().map(str::trim);
     lines.clone().find(|line| line.starts_with("at ")).or_else(|| lines.rfind(|line| line.starts_with("File ")))
 }
 
+pub(super) fn is_failed(span: &Span) -> bool {
+    span.status.as_ref().is_some_and(|status| status.code() == StatusCode::Error) || matches!(attribute(&span.attributes, HTTP_RESPONSE_STATUS_CODE), Some(Value::IntValue(500..=599)))
+}
+
+pub(super) fn span_id(bytes: &[u8]) -> Option<SpanId> { Some(SpanId::from_bytes(bytes.try_into().ok()?)).filter(|span| *span != SpanId::INVALID) }
+
 // --- [QUERIES]
 
 impl TelemetryStore {
     pub async fn errors(&self, query: &Query, now: Timestamp) -> Result<Page<ErrorEvent>, StoreError> {
-        let selection = query.window(QueryKind::Errors, now)?;
+        let selection = query.window(now)?;
         let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
         let mut snapshot = readers.begin().await?;
         let mut select = QueryBuilder::new(
@@ -162,37 +167,40 @@ impl TelemetryStore {
             .fetch_all(&mut *snapshot)
             .await?;
         let total = rows.first().map_or(0, |row| row.total);
-        let (exceptions, others): (Vec<_>, Vec<_>) = rows.into_iter().enumerate().partition(|(_, row)| row.origin.kind.is_some());
-        let holders = others.iter().map(|(_, row)| row.batch).collect::<Vec<_>>();
-        let mut events = exceptions.into_iter().map(|(position, row)| Ok((position, row.exception()?))).collect::<Result<BTreeMap<_, _>, sqlx::Error>>()?;
-        let mut batches = sqlx::query_as::<_, (i64, Text<Signal>, Vec<u8>)>("SELECT sequence, signal, payload FROM telemetry_batch WHERE sequence IN (SELECT value FROM json_each(?))")
+        let holders = rows.iter().filter(|row| row.origin.kind.is_none()).map(|row| row.batch).collect::<Vec<_>>();
+        let batches = sqlx::query_as::<_, (i64, Text<Signal>, Vec<u8>)>("SELECT sequence, signal, payload FROM telemetry_batch WHERE sequence IN (SELECT value FROM json_each(?))")
             .bind(Json(holders))
-            .fetch(&mut *snapshot);
-        while let Some((sequence, Text(signal), payload)) = batches.try_next().await? {
-            let batch = Batch::decode(signal, Encoding::Protobuf, &payload).map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
-            let held = others.iter().filter(|(_, row)| row.batch == sequence);
-            events.extend(held.filter_map(|(position, row)| Some((*position, row.record_of(&batch)?))));
-        }
-        let records = events.into_values().collect::<Vec<_>>();
-        Ok(Page { omitted: usize::try_from(total).unwrap_or(usize::MAX) - records.len(), ..selection.page(records) })
+            .fetch(&mut *snapshot)
+            .and_then(async |(sequence, Text(signal), payload)| Ok((sequence, Batch::decode(signal, Encoding::Protobuf, &payload).map_err(|source| sqlx::Error::Decode(source.into()))?)))
+            .try_collect::<BTreeMap<_, _>>()
+            .await?;
+        let records = rows.into_iter().filter_map(|row| row.event(&batches).transpose()).collect::<Result<Vec<_>, _>>()?;
+        Ok(Page { omitted: NonZero::new(total - records.len() as u64), ..selection.page(records) })
     }
 }
 
 impl ErrorRow {
-    fn exception(self) -> Result<ErrorEvent, sqlx::Error> {
-        let Self { trace, at, origin, message, service, first, first_deployment, span_events, occurrences, .. } = self;
+    fn event(self, batches: &BTreeMap<i64, Batch>) -> sqlx::Result<Option<ErrorEvent>> {
+        let Self { batch, record, event, trace, at, origin, message, service, first, first_deployment, span_events, occurrences, .. } = self;
         let time = |nanos| from_nanoseconds(nanos).map_err(sqlx::Error::Decode);
-        let (first, last, log_records) = (time(first)?, time(at)?, occurrences - span_events);
-        Ok(ErrorEvent::Exception(Box::new(ExceptionGroup { service, origin, first, last, span_events, log_records, latest_trace: trace, message, first_deployment })))
-    }
-
-    fn record_of(&self, batch: &Batch) -> Option<ErrorEvent> {
-        let at = from_nanoseconds(self.at).ok()?;
-        let position = self.record as usize;
-        match self.event {
-            Some(_) => batch.spans().nth(position).map(|(resource, span)| ErrorEvent::FailedSpan { at, resource: resource.to_vec(), span: Box::new(span.clone()) }),
-            None => batch.logs().nth(position).map(|(resource, log)| ErrorEvent::ErrorLog { at, resource: resource.to_vec(), log: Box::new(log.clone()) }),
-        }
+        let (at, position) = (time(at)?, record as usize);
+        Ok(match (&origin.kind, event) {
+            (Some(_), _) => Some(ErrorEvent::Exception(Box::new(ExceptionGroup {
+                service,
+                origin,
+                first: time(first)?,
+                last: at,
+                span_events,
+                log_records: occurrences - span_events,
+                latest_trace: trace,
+                message,
+                first_deployment,
+            }))),
+            (None, Some(_)) =>
+                batches.get(&batch).and_then(|held| held.spans().nth(position)).map(|(resource, span)| ErrorEvent::FailedSpan { at, resource: resource.to_vec(), span: Box::new(span.clone()) }),
+            (None, None) =>
+                batches.get(&batch).and_then(|held| held.log_records().nth(position)).map(|(resource, log)| ErrorEvent::ErrorLog { at, resource: resource.to_vec(), log: Box::new(log.clone()) }),
+        })
     }
 }
 
@@ -204,14 +212,12 @@ impl fmt::Display for ErrorEvent {
             Self::Exception(group) => write!(out, "{} · {} · {} span events and {} log records", group.last, group.origin.kind.as_deref().unwrap_or_default(), group.span_events, group.log_records),
             Self::FailedSpan { at, span, .. } => write!(out, "{at} · failed span {}", span.name),
             Self::ErrorLog { at, log, .. } => {
-                let severity = Some(log.severity_text.as_str()).filter(|text| !text.is_empty()).unwrap_or_else(|| log.severity_number().as_str_name());
-                let detail = Some(log.event_name.as_str())
-                    .filter(|text| !text.is_empty())
-                    .or_else(|| match log.body.as_ref()?.value.as_ref()? {
-                        Value::StringValue(text) if !text.is_empty() => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .unwrap_or("log");
+                let severity = Some(log.severity_text.as_str()).filter(|name| !name.is_empty()).unwrap_or_else(|| log.severity_number().as_str_name());
+                let body = log.body.as_ref().and_then(|body| match body.value.as_ref()? {
+                    Value::StringValue(body) => Some(body.as_str()),
+                    _ => None,
+                });
+                let detail = [Some(log.event_name.as_str()), body].into_iter().flatten().find(|detail| !detail.is_empty()).unwrap_or("log");
                 write!(out, "{at} · {severity} {detail}")
             }
         }

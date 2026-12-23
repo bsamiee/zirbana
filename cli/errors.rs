@@ -178,8 +178,8 @@ fn observation(error: &Failure) -> ExitCode {
         Failure::Telemetry(StoreError::Open { .. } | StoreError::Database(_))
         | Failure::Monitoring(zirbana_monitoring::storage::StoreError::Open { .. } | zirbana_monitoring::storage::StoreError::Database(_)) => ExitCode::IoErr,
         Failure::Telemetry(StoreError::ReadOnly) | Failure::Monitoring(zirbana_monitoring::storage::StoreError::ReadOnly) | Failure::NotificationPayload(_) => ExitCode::Software,
-        Failure::Telemetry(_) | Failure::Probe(_) | Failure::Objective(_) | Failure::Period { .. } | Failure::Export(export::DeliveryError::Size { .. }) => ExitCode::DataErr,
-        Failure::Export(export::DeliveryError::ContentType { .. } | export::DeliveryError::Response(_) | export::DeliveryError::Count { .. }) => ExitCode::Protocol,
+        Failure::Telemetry(StoreError::Query(_) | StoreError::TooLarge { .. }) | Failure::Setting(_) | Failure::Period { .. } | Failure::Export(export::DeliveryError::Size { .. }) => ExitCode::DataErr,
+        Failure::Export(export::DeliveryError::Response(_)) => ExitCode::Protocol,
         _ => ExitCode::Unavailable,
     }
 }

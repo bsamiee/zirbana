@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use serde::Serialize;
 
+use crate::errors::InvalidSetting;
 use crate::probes::CheckResult;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -65,26 +66,12 @@ pub struct AlertState {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Interval(Duration);
 
-#[derive(Debug, thiserror::Error)]
-pub enum ObjectiveError {
-    #[error("a check interval must be longer than zero")]
-    Interval,
-    #[error("an availability target of {0} must lie between zero and one")]
-    Target(f64),
-    #[error("an objective window must hold between one and {} check intervals", u32::MAX - 1)]
-    Window,
-    #[error("alert windows {:?} and {:?} must ascend, at least one check interval and at most the objective window long", .0.short, .0.long)]
-    AlertWindows(AlertRule),
-    #[error("an alert budget share of {} must be above zero, at most one and below {max_budget_share}, the most that {:?} can consume", .rule.budget, .rule.long)]
-    Budget { rule: AlertRule, max_budget_share: f64 },
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [INTERVALS]
 
 impl Interval {
-    pub(crate) fn new(length: Duration) -> Option<Self> { (!length.is_zero()).then_some(Self(length)) }
+    pub(crate) fn new(length: Duration) -> Result<Self, InvalidSetting> { (!length.is_zero()).then_some(Self(length)).ok_or(InvalidSetting::new("interval", "is zero")) }
 
     const fn nanos(self) -> i128 { self.0.as_nanos().cast_signed() }
 
@@ -98,14 +85,16 @@ impl Interval {
 // --- [EVALUATION]
 
 impl ServiceLevelObjective {
-    pub fn new(target: f64, window: Duration, interval: Duration, alerts: impl IntoIterator<Item = AlertRule>) -> Result<Self, ObjectiveError> {
-        let objective = Self { target, window, interval: Interval::new(interval).ok_or(ObjectiveError::Interval)?, alerts: alerts.into_iter().collect() };
-        (0.0 < target && target < 1.0).ok_or(ObjectiveError::Target(target))?;
-        (1..u32::MAX).contains(&objective.interval.count(window)).ok_or(ObjectiveError::Window)?;
-        objective.alerts.iter().try_for_each(|rule| {
-            [interval, rule.short, rule.long, window].is_sorted().ok_or(ObjectiveError::AlertWindows(*rule))?;
-            let max_budget_share = objective.max_budget_share(rule);
-            (0.0 < rule.budget && rule.budget <= 1.0 && rule.budget < max_budget_share).ok_or(ObjectiveError::Budget { rule: *rule, max_budget_share })
+    pub fn new(target: f64, window: Duration, interval: Duration, alerts: impl IntoIterator<Item = AlertRule>) -> Result<Self, InvalidSetting> {
+        let objective = Self { target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
+        (0.0 < target && target < 1.0).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
+        (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
+        objective.alerts.iter().try_for_each(|rule @ AlertRule { budget, short, long }| {
+            [interval, *short, *long, window]
+                .is_sorted()
+                .ok_or_else(|| InvalidSetting::new("alert", format!("has windows {short:?} and {long:?} out of order between {interval:?} and {window:?}")))?;
+            let share = objective.max_budget_share(rule);
+            (0.0 < *budget && *budget <= 1.0 && *budget < share).ok_or_else(|| InvalidSetting::new("alert", format!("spends {budget} of the budget, where {long:?} spends less than {share}")))
         })?;
         Ok(objective)
     }

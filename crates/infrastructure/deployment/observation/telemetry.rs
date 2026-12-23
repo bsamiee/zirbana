@@ -8,10 +8,10 @@ use zirbana::app::source::{Base, Source};
 use zirbana::network::Endpoint;
 use zirbana::quantities::Size;
 use zirbana::telemetry::{OtlpProtocol, Telemetry};
-use zirbana_telemetry::export::{DeliveryError, Destination, Destinations, MessageLimits, Protocol};
+use zirbana_telemetry::export::{DeliveryError, Destination, Destinations, Protocol};
 use zirbana_telemetry::{OtlpExporter, Signal};
 
-pub fn exporter(settings: Option<&Telemetry>) -> Result<OtlpExporter, DeliveryError> { OtlpExporter::from_variables(&destinations(settings), env::vars_os()) }
+pub fn exporter(settings: Option<&Telemetry>) -> Result<OtlpExporter, DeliveryError> { OtlpExporter::new(&destinations(settings), env::vars_os()) }
 
 fn destinations(settings: Option<&Telemetry>) -> Destinations {
     let destination = |url: &Endpoint, transport: Option<OtlpProtocol>| Destination {
@@ -27,10 +27,15 @@ fn destinations(settings: Option<&Telemetry>) -> Destinations {
         .into_iter()
         .filter_map(|(signal, target)| target.as_ref().map(|export| (signal, destination(&export.endpoint, export.protocol))))
         .collect();
-    let defaults = MessageLimits::default();
+    let defaults = Destinations::default();
     let bytes = |stated: Option<Size>, default| stated.map_or(default, |Size(size)| NonZero::<usize>::try_from(size).unwrap_or(NonZero::<usize>::MAX));
-    let limits = MessageLimits { request: bytes(settings.request, defaults.request), response: bytes(settings.response, defaults.response) };
-    Destinations { base: Some(destination(&settings.endpoint, settings.protocol)), signals, limits }
+    Destinations {
+        base: Some(destination(&settings.endpoint, settings.protocol)),
+        signals,
+        request_bytes: bytes(settings.request, defaults.request_bytes),
+        response_bytes: bytes(settings.response, defaults.response_bytes),
+        ..defaults
+    }
 }
 
 pub(crate) const APPLICATION: &str = "zirbana.application";

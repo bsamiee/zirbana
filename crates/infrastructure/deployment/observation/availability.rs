@@ -7,8 +7,8 @@ use reqwest::{Client, Url};
 use serde::Serialize;
 use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::objectives::ObjectiveReport;
-use zirbana_monitoring::probes::{Check, CheckResult, ProbeError, ProbeIdentity};
-use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
+use zirbana_monitoring::probes::{Check, CheckResult, ProbeIdentity};
+use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::storage::WriteResult;
 
@@ -104,7 +104,7 @@ pub async fn notify(store: &MonitoringStore, endpoint: Url, timeout: Duration, r
         window: Duration,
         interval: u128,
     }
-    matches!(endpoint.scheme(), "http" | "https").then_some(()).ok_or(ProbeError::Endpoint)?;
+    matches!(endpoint.scheme(), "http" | "https").ok_or_else(|| InvalidSetting { setting: "webhook", reason: "is no HTTP or HTTPS address".to_owned() })?;
     let evidence = &report.evidence;
     let declared = Declared { target: evidence.target, window: evidence.window, interval: evidence.interval.as_nanos() };
     let identity = serde_json::to_string(&(&report.probe, endpoint.as_str(), declared, rule))?;

@@ -13,6 +13,7 @@ use serde::{Serialize, Serializer};
 use tokio::time::{Instant, sleep};
 use url::Position;
 
+use crate::errors::InvalidSetting;
 use crate::objectives::Interval;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -62,16 +63,6 @@ impl From<&Check<'_>> for CheckResult {
     fn from(check: &Check<'_>) -> Self { Self { started: check.started, failure: check.failure.clone() } }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ProbeError {
-    #[error("a check interval must be longer than zero")]
-    Interval,
-    #[error("the expected HTTP status range is empty")]
-    Status,
-    #[error("a probe endpoint must use HTTP or HTTPS")]
-    Endpoint,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CHECKS]
@@ -92,12 +83,12 @@ impl<'name> Probe<'name> {
         }
     }
 
-    pub async fn check(&self) -> Result<Check<'name>, ProbeError> {
+    pub async fn check(&self) -> Result<Check<'name>, InvalidSetting> {
         self.interval()?;
         Ok(self.perform(Timestamp::now()).await)
     }
 
-    pub fn checks(self) -> Result<impl Stream<Item = Check<'name>>, ProbeError> {
+    pub fn checks(self) -> Result<impl Stream<Item = Check<'name>>, InvalidSetting> {
         let schedule = self.interval()?;
         Ok(stream::unfold((None, schedule, self), async |(last, interval, probe)| {
             let (index, started) = next_interval(interval, last).await;
@@ -105,10 +96,10 @@ impl<'name> Probe<'name> {
         }))
     }
 
-    fn interval(&self) -> Result<Interval, ProbeError> {
-        (!self.expected.is_empty()).ok_or(ProbeError::Status)?;
-        matches!(self.endpoint.scheme(), "http" | "https").ok_or(ProbeError::Endpoint)?;
-        Interval::new(self.interval).ok_or(ProbeError::Interval)
+    fn interval(&self) -> Result<Interval, InvalidSetting> {
+        (!self.expected.is_empty()).ok_or_else(|| InvalidSetting::new("status", "names no HTTP status"))?;
+        matches!(self.endpoint.scheme(), "http" | "https").ok_or_else(|| InvalidSetting::new("endpoint", "is no HTTP or HTTPS address"))?;
+        Interval::new(self.interval)
     }
 
     async fn perform(&self, started: Timestamp) -> Check<'name> {

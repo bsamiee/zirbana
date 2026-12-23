@@ -8,9 +8,8 @@ use jiff::Timestamp;
 use url::Url;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_monitoring::objectives::{AlertRule, ObjectiveError};
-use zirbana_monitoring::probes::ProbeError;
-use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
+use zirbana_monitoring::objectives::AlertRule;
+use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::export::{Delivery, DeliveryError};
 use zirbana_telemetry::storage::{Retention, StoreError};
@@ -41,9 +40,7 @@ pub enum Failure {
     #[error("a named environment is required for deployment observation")]
     Environment,
     #[error(transparent)]
-    Probe(#[from] ProbeError),
-    #[error(transparent)]
-    Objective(#[from] ObjectiveError),
+    Setting(#[from] InvalidSetting),
     #[error("objective end {through} is later than its evaluation at {evaluated_at}")]
     Period { through: Timestamp, evaluated_at: Timestamp },
     #[error("the endpoint did not meet its HTTP availability expectation")]

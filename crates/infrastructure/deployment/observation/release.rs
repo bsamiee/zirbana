@@ -12,11 +12,10 @@ use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry::{Array, KeyValue};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
-use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
-use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
+use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
 use serde::{Serialize, Serializer};
@@ -27,8 +26,7 @@ use zirbana::project::Document;
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
 use zirbana_telemetry::export::{Delivery, DeliveryError};
-use zirbana_telemetry::resources::instrumentation_scope;
-use zirbana_telemetry::signals::unix_nanos;
+use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::{StoreError, WriteResult};
 use zirbana_telemetry::{Batch, OtlpExporter, Signal, TelemetryStore};
 
@@ -129,7 +127,8 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
     let trace = TraceId::from_bytes(*revision.id.as_bytes());
     let correlation = if trace == TraceId::INVALID { Vec::new() } else { trace.to_bytes().to_vec() };
     let mut groups = BTreeMap::<_, (Vec<Span>, Vec<LogRecord>)>::new();
-    operations.iter().filter_map(|(id, operation)| Some((id, operation, unix_nanos(operation.at())?))).for_each(|(id, operation, start)| {
+    operations.iter().for_each(|(id, operation)| {
+        let start = unix_nanos(operation.at());
         let service = match &id.target {
             OperationTarget::Artifact { app, .. }
             | OperationTarget::ArtifactReplica { app, .. }
@@ -162,7 +161,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
         let request = operation.request();
         let name = id.action.to_string();
         let outcome = operation.completed_at().zip(operation.outcome());
-        let ended = outcome.and_then(|(at, _)| unix_nanos(at));
+        let ended = outcome.map(|(at, _)| unix_nanos(at));
         let failure = outcome.and_then(|(_, outcome)| match outcome {
             OperationOutcome::Applied => None,
             OperationOutcome::Rejected { reason } => Some(reason.as_str()),
@@ -203,27 +202,15 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
     let (traces, logs): (Vec<_>, Vec<_>) = groups
         .into_iter()
         .map(|((service, machine), (spans, logs))| {
-            let attributes = Attributes::from(
-                [
-                    KeyValue::new(SERVICE_NAMESPACE, backend.to_string()),
-                    KeyValue::new(SERVICE_NAME, service.to_owned()),
-                    KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_string()),
-                    KeyValue::new(DEPLOYMENT_ID, revision.clone()),
-                    KeyValue::new(SERVICE_VERSION, revision.clone()),
-                ]
-                .into_iter()
-                .chain(machine.map(|machine| KeyValue::new(HOST_NAME, machine.to_owned()))),
-            )
-            .0;
-            let resource = Resource { attributes, ..Resource::default() };
-            (
-                (!spans.is_empty()).then(|| ResourceSpans {
-                    resource: Some(resource.clone()),
-                    scope_spans: vec![ScopeSpans { scope: Some(instrumentation_scope()), spans, ..ScopeSpans::default() }],
-                    ..ResourceSpans::default()
-                }),
-                ResourceLogs { resource: Some(resource), scope_logs: vec![ScopeLogs { scope: Some(instrumentation_scope()), log_records: logs, ..ScopeLogs::default() }], ..ResourceLogs::default() },
-            )
+            let attributes = [
+                KeyValue::new(SERVICE_NAMESPACE, backend.to_string()),
+                KeyValue::new(SERVICE_NAME, service.to_owned()),
+                KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_string()),
+                KeyValue::new(DEPLOYMENT_ID, revision.clone()),
+                KeyValue::new(SERVICE_VERSION, revision.clone()),
+            ];
+            let attributes = attributes.into_iter().chain(machine.map(|machine| KeyValue::new(HOST_NAME, machine.to_owned())));
+            ((!spans.is_empty()).then(|| resource_spans(attributes.clone(), spans)), resource_logs(attributes, logs))
         })
         .unzip();
     [Batch::Traces(ExportTraceServiceRequest { resource_spans: traces.into_iter().flatten().collect() }), Batch::Logs(ExportLogsServiceRequest { resource_logs: logs })]

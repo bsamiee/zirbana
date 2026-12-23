@@ -1,15 +1,20 @@
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
-use opentelemetry_proto::tonic::common::v1::KeyValue;
-use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics, ScopeMetrics};
 use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+use opentelemetry_proto::transform::common::tonic::Attributes;
+use opentelemetry_semantic_conventions::SCHEMA_URL;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! signals {
-    ($($module:ident: $signal:ident($request:ident)),+ $(,)?) => {
+    ($($module:ident: $signal:ident($request:ident) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString)]
         #[serde(rename_all = "snake_case")]
         #[strum(serialize_all = "snake_case")]
@@ -39,14 +44,45 @@ macro_rules! signals {
 
             #[must_use]
             pub fn encoded_len(&self) -> usize { match self { $(Self::$signal(request) => request.encoded_len()),+ } }
+
+            $(pub fn $records(&self) -> impl Iterator<Item = (&[KeyValue], &$record)> {
+                match self { Self::$signal(request) => request.$groups.as_slice(), _ => &[] }
+                    .iter()
+                    .flat_map(|group| group.$scopes.iter().flat_map(|scope| &scope.$records).map(move |record| (described(group.resource.as_ref()), record)))
+            })+
+
+            #[cfg(feature = "storage")]
+            pub(crate) fn groups(&self) -> Vec<(&[KeyValue], Vec<&dyn crate::storage::Record>)> {
+                match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
+                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records).map(|record| core::convert::identity::<&dyn crate::storage::Record>(record));
+                    (described(group.resource.as_ref()), records.collect())
+                }).collect()),+ }
+            }
+
+            #[cfg(feature = "storage")]
+            pub(crate) fn retain(&mut self, describes: impl Fn(&[KeyValue]) -> bool, keep: impl Fn(&mut dyn crate::storage::Record) -> bool) -> bool {
+                use crate::storage::retain;
+                match self { $(Self::$signal(request) => retain(&mut request.$groups, |group| {
+                    describes(described(group.resource.as_ref())) && retain(&mut group.$scopes, |scope| retain(&mut scope.$records, |record| keep(record)))
+                })),+ }
+            }
         }
+
+        $(#[must_use]
+        pub fn $groups(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, $records: Vec<$record>) -> $group {
+            $group {
+                resource: Some(Resource { attributes: Attributes::from(attributes).0, ..Resource::default() }),
+                $scopes: vec![$scope { scope: Some(instrumentation_scope()), $records, schema_url: SCHEMA_URL.to_owned() }],
+                schema_url: SCHEMA_URL.to_owned(),
+            }
+        })+
     };
 }
 
 signals!(
-    metrics: Metrics(ExportMetricsServiceRequest),
-    logs: Logs(ExportLogsServiceRequest),
-    trace: Traces(ExportTraceServiceRequest),
+    metrics: Metrics(ExportMetricsServiceRequest) resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric,
+    logs: Logs(ExportLogsServiceRequest) resource_logs: ResourceLogs, scope_logs: ScopeLogs, log_records: LogRecord,
+    trace: Traces(ExportTraceServiceRequest) resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
@@ -76,22 +112,22 @@ pub enum DecodeError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-macro_rules! metrics_data {
-    ($data:expr, $metric:ident => $common:expr) => {
-$crate::signals::metrics_data!($data, $metric => $common, $common)
+macro_rules! metric_points {
+    ($data:expr, $metric:ident => $points:expr) => {
+$crate::signals::metric_points!($data, $metric => $points, $metric => $points)
     };
-    ($data:expr, $metric:ident => $common:expr, $summary:expr) => {
+    ($data:expr, $metric:ident => $points:expr, $summary:pat => $quantiles:expr) => {
         match $data {
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric) => $common,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric) => $common,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric) => $common,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric) => $common,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($metric) => $summary,
+            opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric) => $points,
+            opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric) => $points,
+            opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric) => $points,
+            opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric) => $points,
+            opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($summary) => $quantiles,
         }
     };
 }
 
-pub(crate) use metrics_data;
+pub(crate) use metric_points;
 
 impl Batch {
     #[must_use]
@@ -100,33 +136,44 @@ impl Batch {
     #[must_use]
     pub fn record_count(&self) -> usize {
         match self {
-            Self::Metrics(_) => self.metric_data().map(|data| metrics_data!(data, series => series.data_points.len())).sum(),
-            Self::Logs(_) => self.logs().count(),
+            Self::Metrics(_) => self.metrics().filter_map(|(_, metric)| metric.data.as_ref()).map(|data| metric_points!(data, series => series.data_points.len())).sum(),
+            Self::Logs(_) => self.log_records().count(),
             Self::Traces(_) => self.spans().count(),
         }
     }
-
-    pub(crate) fn metric_data(&self) -> impl Iterator<Item = &Data> {
-        match self {
-            Self::Metrics(request) => request.resource_metrics.as_slice(),
-            Self::Logs(_) | Self::Traces(_) => &[],
-        }
-        .iter()
-        .flat_map(|group| &group.scope_metrics)
-        .flat_map(|scope| &scope.metrics)
-        .filter_map(|metric| metric.data.as_ref())
-    }
 }
 
-pub(crate) fn attributes(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], |resource| &resource.attributes) }
+pub(crate) fn instrumentation_scope() -> InstrumentationScope {
+    InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }
+}
+
+fn described(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], |resource| &resource.attributes) }
 
 pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_slice(text);
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
 }
 
-#[must_use]
-pub fn unix_nanos(time: Timestamp) -> Option<u64> { u64::try_from(time.as_nanosecond()).ok().filter(|&nanos| nanos != 0) }
+#[cfg(feature = "storage")]
+pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
+    attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()
+}
+
+#[cfg(feature = "storage")]
+pub(crate) fn text<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes str> {
+    match attribute(attributes, key)? {
+        Value::StringValue(value) if !value.is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+// --- [TIME]
 
 #[must_use]
-pub fn timestamp(nanos: u64) -> Option<Timestamp> { (nanos != 0).then(|| Timestamp::from_nanosecond(i128::from(nanos)).ok()).flatten() }
+pub fn unix_nanos(time: Timestamp) -> u64 { u64::try_from(time.as_nanosecond()).unwrap_or_default() }
+
+#[must_use]
+pub fn timestamp(nanos: u64) -> Option<Timestamp> { (nanos != 0).then(|| Timestamp::from_nanosecond(nanos.into()).ok()).flatten() }
+
+#[must_use]
+pub fn record_time(log: &LogRecord, received: Timestamp) -> Timestamp { timestamp(log.time_unix_nano).or_else(|| timestamp(log.observed_time_unix_nano)).unwrap_or(received) }

@@ -62,11 +62,11 @@
     const traces = new Set([latest_trace, record.span?.traceId, record.log?.traceId, ...spans.map(span => span.traceId), ...logs.map(log => log.traceId)]
       .filter(trace => typeof trace === 'string' && /^[a-f\d]{32}$/i.test(trace) && /[1-9a-f]/i.test(trace)));
     const ms = nanos => (nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 });
-    const comparison = record.current_requests != null;
-    const comparisonRoute = comparison && [record.route.service, record.route.method, record.route.route].filter(Boolean).join(' ');
+    const comparison = 'baseline' in record;
+    const p95 = side => side ? `p95 ${ms(side.p95_ns)} ms` : 'no requests';
     const title = batch ? `#${sequence} · ${batch.signal} · ${received}`
       : evidence ? [record.kind ?? record.span?.name ?? record.log?.eventName, at ?? last, evidence].filter(Boolean).join(' · ')
-      : comparison ? `${comparisonRoute || 'Unknown service'} · ${record.current_requests} current requests · ${record.baseline_requests} baseline requests · ${record.p95_delta_ns == null ? 'p95 unavailable' : `p95 change ${ms(record.p95_delta_ns)} ms`}`
+      : comparison ? `${subject || 'Unknown service'} · ${p95(record.current)} · baseline ${p95(record.baseline)}`
       : `${subject || 'Unknown service'} · ${record.requests} requests · ${record.failed} failed · p95 ${ms(record.p95_ns)} ms`;
     detail.append(element('summary', title), element('pre', JSON.stringify(batch?.data ?? record, null, 2)));
     for (const trace of traces) {
@@ -107,15 +107,14 @@
       for (const field of ['since', 'until', 'before']) query.set(field, page[field]);
     }
     try {
-      const response = await fetch(`query/${view}?${query}`, { signal: pending.signal });
+      const response = await fetch(`query/${view === 'compare' ? 'services' : view}?${query}`, { signal: pending.signal });
       if (!response.ok) throw new Error(await response.text());
       const loaded = await response.json();
       if (pending.signal.aborted) return;
       page = loaded;
-      const rows = (page.records ?? page.changes).map(row);
+      const rows = page.records.map(row);
       results.replaceChildren(...(rows.length ? rows : [element('p', 'No records matched.')]));
-      const window = page.current ?? page;
-      status.textContent = `${window.since} · ${window.until}${page.omitted ? ` · ${page.omitted} earlier errors omitted` : ''}`;
+      status.textContent = `${page.since} · ${page.until}${page.omitted ? ` · ${page.omitted} earlier errors omitted` : ''}`;
       earlier.hidden = page.before == null;
     } catch (error) {
       if (pending.signal.aborted) return;

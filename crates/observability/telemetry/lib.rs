@@ -1,25 +1,17 @@
+#![cfg_attr(feature = "export", feature(default_field_values))]
 #![cfg_attr(feature = "receive", feature(error_reporter))]
-#![cfg_attr(feature = "storage", feature(array_try_map))]
+#![cfg_attr(feature = "storage", feature(try_blocks_heterogeneous))]
 
-#[cfg(feature = "storage")]
-pub mod exceptions;
 #[cfg(feature = "export")]
 pub mod export;
-#[cfg(feature = "storage")]
-pub mod latency;
-pub mod logs;
 pub mod metrics;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
 #[cfg(feature = "receive")]
 pub mod receive;
-#[cfg(feature = "storage")]
-pub mod releases;
-pub mod resources;
 pub mod signals;
 #[cfg(feature = "storage")]
 pub mod storage;
-pub mod traces;
 
 #[cfg(feature = "export")]
 pub use export::OtlpExporter;
