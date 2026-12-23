@@ -10,8 +10,8 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use sysexits::ExitCode;
 use zirbana_bindings::DeclarationError;
-use zirbana_build::acquisition::spell_platform;
 use zirbana_build::ImageError;
+use zirbana_build::acquisition::spell_platform;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failure {

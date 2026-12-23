@@ -11,18 +11,18 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
-use zirbana_docker::container::wanted;
-use zirbana_docker::deadline::{Expiry, Record, held, renewed};
-use zirbana_docker::endpoint::observe_daemon;
-use zirbana_docker::project::{Label, labelled, network, project};
-use zirbana_docker::rollout::{changed, observe_project, planned};
-use zirbana_docker::sweep::{Observation, cleared, swept};
 use zirbana::catalog::{Member, ports};
 use zirbana::definition::Project;
 use zirbana::host::SYSTEM;
 use zirbana::host::paths::{EngineHome, Location};
 use zirbana::names::Name;
 use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
+use zirbana_docker::container::wanted;
+use zirbana_docker::deadline::{Expiry, Record, held, renewed};
+use zirbana_docker::endpoint::observe_daemon;
+use zirbana_docker::project::{Label, labelled, network, project};
+use zirbana_docker::rollout::{changed, observe_project, planned};
+use zirbana_docker::sweep::{Observation, cleared, swept};
 use zirbana_placement::resources::resolved;
 
 use crate::support::cleanup::Cleanup;
@@ -66,15 +66,16 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
             let expiry = Expiry::declared(&project, &container.id, container.lifetime).ok_or_else(|| io::Error::other("the declared cache has no expiry identity"))?;
             let steps = planned(&project, &[planned_container], &[], &seen)?;
             let acquisitions = select_acquisitions(&steps, core::slice::from_ref(&image));
-            steps.apply::<_, _, _, zirbana_deployment::DriverError>(
-                async |image| acquire(&docker, &image).await,
-                async |step| Box::pin(changed(&docker, step)).await,
-                NonZero::<usize>::MIN,
-                acquisitions,
-                Image::selector,
-            )
-            .await
-            .map_err(super::diagnostics)?;
+            steps
+                .apply::<_, _, _, zirbana_deployment::DriverError>(
+                    async |image| acquire(&docker, &image).await,
+                    async |step| Box::pin(changed(&docker, step)).await,
+                    NonZero::<usize>::MIN,
+                    acquisitions,
+                    Image::selector,
+                )
+                .await
+                .map_err(super::diagnostics)?;
             let listed = docker.project_containers(&project).await?;
             let current = listed.into_iter().find(|container| project.current_container(container)).ok_or_else(|| io::Error::other(format!("Docker lists no {name}")))?;
             Ok::<_, Box<dyn core::error::Error>>((current, expiry))

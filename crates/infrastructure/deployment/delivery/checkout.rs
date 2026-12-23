@@ -29,11 +29,7 @@ pub(super) async fn clone(url: &Url, source: ReleaseSource, credential: Option<&
     });
     let run = async |arguments: &[&str], authenticated: bool| {
         let mut git = Command::new("git");
-        git.current_dir(checkout.path())
-            .args(arguments)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+        git.current_dir(checkout.path()).args(arguments).env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         [
             "GIT_DIR",
             "GIT_WORK_TREE",
@@ -59,18 +55,14 @@ pub(super) async fn clone(url: &Url, source: ReleaseSource, credential: Option<&
         let captured = Group::capture(&mut git, None, (sink(), &mut stderr), Stop::within().into(), pending::<()>()).await?;
         let status = match (captured.wait_error, captured.code, captured.signal) {
             (Some(error), _, _) => Err(error),
-            (None, Some(code), _) => Ok(ExitStatus::from_raw((code & 0xff) << 8)),
-            (None, None, Some(signal)) => Ok(ExitStatus::from_raw(signal & 0x7f)),
+            (None, Some(code), _) => Ok(ExitStatus::from_raw((code & 0xFF) << 8)),
+            (None, None, Some(signal)) => Ok(ExitStatus::from_raw(signal & 0x7F)),
             (None, None, None) => Err(io::Error::other("git exited without status")),
         }?;
         match (status.success(), captured.stdout_error.or(captured.stderr_error)) {
             (true, None) => Ok(()),
             (true, Some(error)) => Err(error.into()),
-            (false, _) => Err(GitHubError::Clone {
-                commit: source.commit,
-                status,
-                stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
-            }),
+            (false, _) => Err(GitHubError::Clone { commit: source.commit, status, stderr: String::from_utf8_lossy(&stderr).trim().to_owned() }),
         }
     };
     let commit = source.commit.to_string();

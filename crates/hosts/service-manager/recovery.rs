@@ -235,7 +235,10 @@ pub(crate) async fn pending(on: Endpoint<'_>, home: &Path, prefix: &str) -> Resu
 
 pub(crate) async fn recover(on: Endpoint<'_>, home: &Path, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<SupervisorError>> {
     let published = published(on, home, prefix).await?;
-    let parallel = match os(on) { Os::Linux => 1, Os::Macos => bound.get() };
+    let parallel = match os(on) {
+        Os::Linux => 1,
+        Os::Macos => bound.get(),
+    };
     let failed = stream::iter(published)
         .map(async |(file, bytes, owner)| intent(on, home, &file, &bytes, owner)?.settle(on, file, owner).await)
         .buffered(parallel)

@@ -11,31 +11,31 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Digest;
 use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
-use zirbana_docker::archive::Entry;
-use zirbana_docker::command::Exit;
-use zirbana_docker::container::{Wanted, created};
-use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_docker::{At, DockerError};
-use zirbana_docker::project::{Label, Project, config_hash, labelled, network};
-use zirbana_docker::readiness::{DIGEST, PIN, ready_at};
-use zirbana_docker::rollout::{Change, changed, create, inspect_container, plan_container};
 use zirbana::application::{App, Process};
 use zirbana::definition::Document;
 use zirbana::environment::Environment;
+use zirbana::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use zirbana::identity::{Id, ProcessReference};
 use zirbana::local::Container;
 use zirbana::names::Name;
 use zirbana::process::{Keep, Lifetime, Probe, Ready, Restart, Start};
-use crate::observation::telemetry::{Instrumentation, RESOURCE_ATTRIBUTES, release_attributes};
-use zirbana::host::paths::{EngineHome, RESOURCE_PREFIX, Location};
+use zirbana_docker::archive::Entry;
+use zirbana_docker::command::Exit;
+use zirbana_docker::container::{Wanted, created};
+use zirbana_docker::endpoint::{Daemon, Docker};
+use zirbana_docker::project::{Label, Project, config_hash, labelled, network};
+use zirbana_docker::readiness::{DIGEST, PIN, ready_at};
+use zirbana_docker::rollout::{Change, changed, create, inspect_container, plan_container};
+use zirbana_docker::{At, DockerError};
 use zirbana_placement::resources::Run;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{NativeReceipt, OperationId, OperationOutcome};
 
-use super::replacement::{Replacement, Stored, completed, running};
 use super::image::Runnable;
+use super::replacement::{Replacement, Stored, completed, running};
 use super::{LaunchFailure, Runtime};
 use crate::DeploymentError;
+use crate::observation::telemetry::{Instrumentation, RESOURCE_ATTRIBUTES, release_attributes};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -362,7 +362,9 @@ pub(super) async fn run(
         };
         match Box::pin(attempt).await {
             Ok((outcome, id)) => {
-                let retained = if retain_previous { replacement.predecessor(docker, &id).await? } else {
+                let retained = if retain_previous {
+                    replacement.predecessor(docker, &id).await?
+                } else {
                     replacement.committed(docker, &wanted).await?;
                     None
                 };
@@ -392,7 +394,9 @@ pub(crate) async fn task<I: core::borrow::Borrow<Runnable>>(
 ) -> Result<(), DeploymentError> {
     let failed = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
     let held = claim.state().journal().get(operation);
-    if let Some(entry) = held && entry.machine() != machine {
+    if let Some(entry) = held
+        && entry.machine() != machine
+    {
         return Err(failed(format!("{operation} was recorded on a different machine")));
     }
     match held.and_then(|entry| entry.outcome()) {
@@ -479,10 +483,12 @@ async fn settle_task(
         }
         (code, message) => {
             let reason = message.as_ref().map_or_else(|| format!("{reference} exited with status {code}"), |message| format!("{reference} exited with status {code} ({message})"));
-            claim.update(|state| {
-                state.journal_mut().receive(operation, evidence)?;
-                state.journal_mut().finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now())
-            }).await?;
+            claim
+                .update(|state| {
+                    state.journal_mut().receive(operation, evidence)?;
+                    state.journal_mut().finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now())
+                })
+                .await?;
             Err(exited(docker, reference, name, id, code, message.unwrap_or_default()).await.into())
         }
     }
@@ -492,9 +498,7 @@ fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
     DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }
 }
 
-fn stated_local_device(process: &Process, machine: Option<&Id<{ zirbana::identity::Kind::Machine }>>) -> Option<DeviceRequest> {
-    process.gpus.filter(|_| machine.is_none()).map(gpu_request)
-}
+fn stated_local_device(process: &Process, machine: Option<&Id<{ zirbana::identity::Kind::Machine }>>) -> Option<DeviceRequest> { process.gpus.filter(|_| machine.is_none()).map(gpu_request) }
 
 fn exit_reason(state: &ContainerState) -> Option<String> {
     (state.oom_killed == Some(true)).then(|| "Docker killed the process after it ran out of memory".to_owned()).or_else(|| state.error.clone().filter(|error| !error.is_empty()))

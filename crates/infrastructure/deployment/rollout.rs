@@ -6,35 +6,35 @@ use std::error::Report;
 
 use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
+use zirbana::definition::Document;
+use zirbana::host::SYSTEM;
+use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana::identity::LOCAL;
+use zirbana::literal;
+use zirbana::local::Container;
+use zirbana::names::Name;
+use zirbana::process::{Keep, Restart, Start};
 use zirbana_docker::container::published;
-use crate::services::assembly::PartLifetime;
 use zirbana_docker::endpoint::{Daemon, Docker};
 use zirbana_docker::guest::{Guest, file, prepared};
 use zirbana_docker::project::{Label, Project, SessionHome, labelled, project};
 use zirbana_docker::rollout::observe_project;
-use zirbana::literal;
-use zirbana::definition::Document;
-use zirbana::host::SYSTEM;
-use zirbana::identity::LOCAL;
-use zirbana::local::Container;
-use zirbana::names::Name;
-use zirbana::process::{Keep, Restart, Start};
-use zirbana::host::paths::{EngineHome, Location, Directory};
 use zirbana_placement::services::Instance;
+use zirbana_service_manager::endpoint::Endpoint;
+use zirbana_service_manager::housekeeping::Install;
+use zirbana_service_manager::jobs::Act;
 use zirbana_state::environment::{DeploymentIdentity, StateBasis};
 use zirbana_state::file::update;
 use zirbana_state::journal::ReleaseSource;
 use zirbana_state::record::{Record, Replaced, assign_ports};
-use zirbana_service_manager::endpoint::Endpoint;
-use zirbana_service_manager::jobs::Act;
-use zirbana_service_manager::housekeeping::Install;
 
+use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::host::{Host, Run, locked, processors};
 use crate::plan::{Mode, Target, agent, local, local_resources};
 use crate::report::{Local, Plan};
+use crate::services::assembly::PartLifetime;
 use crate::services::{Services, apply_with_ports};
-use crate::DeploymentError;
 
 // --- [RESULT] ---------------------------------------------------------------------------
 
@@ -195,13 +195,14 @@ pub(crate) async fn applied_services(
         crate::application::seeds::claimed(document, host, async |claim| {
             let revision = zirbana_state::unit::Revision::new(host.started);
             let claim = tokio::sync::Mutex::new(claim);
-            let effects = services.reconcile(docker, &applied.record, async |instance, plan| {
-                crate::application::seeds::intend(document, instances, instance, plan, revision, None, *claim.lock().await).await
-            }).await?;
+            let effects = services
+                .reconcile(docker, &applied.record, async |instance, plan| crate::application::seeds::intend(document, instances, instance, plan, revision, None, *claim.lock().await).await)
+                .await?;
             let acknowledged = crate::application::seeds::acknowledge((docker, project), document, instances, (&effects.created, effects.failures.is_none()), None, claim.into_inner()).await;
             let failures = effects.failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).collect::<Vec<_>>();
             NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors)))
-        }).await?;
+        })
+        .await?;
     }
     Ok((applied.record, replaced))
 }

@@ -342,7 +342,6 @@ pub(super) async fn retired(spec: &Ec2, (id, ownership): (&str, Uuid), config: S
     }
 }
 
-
 pub(super) async fn find(client: &Client, id: &str) -> Result<Option<aws_sdk_ec2::types::Instance>, VendorsError> {
     let error = aws_error("describe the EC2 instance");
     match client.describe_instances().instance_ids(id).send().await {

@@ -181,9 +181,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Channel<T> {
 
 // --- [MESSAGES] ------------------------------------------------------------------------
 
-pub(crate) fn response(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>) -> Result<Bytes, SessionError> {
-    success(id, value, limit).or_else(|error| refusal(id, &error, limit))
-}
+pub(crate) fn response(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>) -> Result<Bytes, SessionError> { success(id, value, limit).or_else(|error| refusal(id, &error, limit)) }
 
 pub(crate) fn success(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>) -> Result<Bytes, ErrorObjectOwned> {
     encode(&Response::new(ResponsePayload::success(value), id.clone()), limit).map_err(|error| match error {

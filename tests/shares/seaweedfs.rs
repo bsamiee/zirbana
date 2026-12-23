@@ -25,7 +25,11 @@ const OLD: &str = "AKIAOLDESTEXAMPLE2";
 const INACTIVE: &str = "AKIARETIREDKEY0003";
 
 fn access_policy(bucket: &str, lock: bool) -> Value {
-    let actions = if lock { vec!["s3:GetObject", "s3:PutObject", "s3:ListBucket"] } else { vec!["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"] };
+    let actions = if lock {
+        vec!["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
+    } else {
+        vec!["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"]
+    };
     json!({
         "Version": "2012-10-17",
         "Statement": [{

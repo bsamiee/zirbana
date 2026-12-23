@@ -5,10 +5,6 @@ use std::io;
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_docker::container::{Gate, Wanted};
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Project, labels};
-use zirbana_docker::rollout::{Change, changed};
 use zirbana::catalog::postgres::installation::Installation;
 use zirbana::catalog::postgres::{Extension, Setting};
 use zirbana::catalog::{Member, ServiceMode, form};
@@ -17,6 +13,10 @@ use zirbana::names::Name;
 use zirbana::process::Ready;
 use zirbana::secret::Generated;
 use zirbana_build::acquisition::{Image, acquire};
+use zirbana_docker::container::{Gate, Wanted};
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Project, labels};
+use zirbana_docker::rollout::{Change, changed};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;

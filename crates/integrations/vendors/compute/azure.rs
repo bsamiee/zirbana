@@ -441,7 +441,10 @@ pub(super) async fn observe(spec: &VirtualMachine, id: &str, manager: &ResourceM
         .collect::<Result<Vec<_>, _>>()?;
     let interfaces = related(
         "read attached virtual machine network interfaces",
-        interfaces.into_iter().unique_by(|identifier| identifier.to_ascii_lowercase()).map(async |identifier| manager.get::<Resource<NetworkInterface>>(arm(&identifier, "Microsoft.Network", "networkInterfaces", NETWORK_API)?).await),
+        interfaces
+            .into_iter()
+            .unique_by(|identifier| identifier.to_ascii_lowercase())
+            .map(async |identifier| manager.get::<Resource<NetworkInterface>>(arm(&identifier, "Microsoft.Network", "networkInterfaces", NETWORK_API)?).await),
     );
     let region = vm.location.ok_or_else(|| missing("its region"))?;
     let zone = vm.zones.into_iter().next();

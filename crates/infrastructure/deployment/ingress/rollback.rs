@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, stream};
 use validated::Validated;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::Project;
 use zirbana::identity::{Id, Kind};
 use zirbana::names::Name;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::Project;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
@@ -48,20 +48,17 @@ pub(crate) fn rollback_source(environment: &Name, state: &Snapshot, stable: Revi
         state
             .journal()
             .for_revision(revision)
-            .find(|(id, operation)| {
-                operation.outcome().is_none() && matches!(id.target, OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. })
-            })
+            .find(|(id, operation)| operation.outcome().is_none() && matches!(id.target, OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }))
             .map_or(Ok(()), |(id, _)| {
-                let machine = match &id.target { OperationTarget::Ingress(owner) => owner.name(), _ => environment };
+                let machine = match &id.target {
+                    OperationTarget::Ingress(owner) => owner.name(),
+                    _ => environment,
+                };
                 Err(refused(machine, format!("{} requires repair before rollback", id.target)))
             })
     };
     pending(active)?;
-    if active == stable || release(state, active)?.is_some() {
-        Ok(active)
-    } else {
-        pending(stable).map(|()| stable)
-    }
+    if active == stable || release(state, active)?.is_some() { Ok(active) } else { pending(stable).map(|()| stable) }
 }
 
 // --- [RESTORE] --------------------------------------------------------------------------

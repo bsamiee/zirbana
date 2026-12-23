@@ -187,9 +187,8 @@ impl Server {
                         .map(|output| {
                             let document = output?.policy_document;
                             let trimmed = document.trim_start();
-                            let decoded = (!trimmed.starts_with('{') && !trimmed.contains(['&', '=']))
-                                .then(|| form_urlencoded::parse(trimmed.as_bytes()).next().map(|(body, _)| body.into_owned()))
-                                .flatten();
+                            let decoded =
+                                (!trimmed.starts_with('{') && !trimmed.contains(['&', '='])).then(|| form_urlencoded::parse(trimmed.as_bytes()).next().map(|(body, _)| body.into_owned())).flatten();
                             zirbana::wire::read(decoded.as_deref().unwrap_or(&document).as_bytes()).map_err(undecoded)
                         })
                         .transpose();

@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use validated::Validated;
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::project::Project;
-use zirbana_docker::rollout::{ProjectObservation, observe_project};
 use zirbana::definition::Document;
 use zirbana::environment::{Environment, Visibility};
 use zirbana::identity::{Id, Kind};
 use zirbana::names::{Domain, Name};
-use zirbana_state::unit::Revision;
+use zirbana_docker::endpoint::{Docker, dialed};
+use zirbana_docker::project::Project;
+use zirbana_docker::rollout::{ProjectObservation, observe_project};
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::dns::{Edit, Plan};
 use zirbana_vendors::doppler::Secrets;
@@ -76,7 +76,15 @@ pub(super) struct Discovery {
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(&self, project: &Project, accounts: &Accounts, state: &Snapshot, selection: Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
+    pub(super) async fn discover(
+        &self,
+        project: &Project,
+        accounts: &Accounts,
+        state: &Snapshot,
+        selection: Selection,
+        revision: Revision,
+        bound: NonZero<usize>,
+    ) -> Result<Discovery, DeploymentError> {
         let named = self.named;
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
@@ -88,16 +96,12 @@ impl Inputs<'_> {
                         .map_err(|error| DeploymentError::from(DriverError::from(error)))
                         .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::UnknownEngine.into()));
                     Validated::from(engine)
-                        .map3(
-                            Validated::from(view.map_err(DeploymentError::from)),
-                            Validated::from(live),
-                            |engine, view, live| Runtime {
-                                docker,
-                                engine,
-                                view,
-                                upstreams: live.into_iter().map(|address| SocketAddr::new(address.ip().to_canonical(), address.port())).collect(),
-                            },
-                        )
+                        .map3(Validated::from(view.map_err(DeploymentError::from)), Validated::from(live), |engine, view, live| Runtime {
+                            docker,
+                            engine,
+                            view,
+                            upstreams: live.into_iter().map(|address| SocketAddr::new(address.ip().to_canonical(), address.port())).collect(),
+                        })
                         .ok()
                         .map_err(DeploymentError::observations)
                 }
@@ -108,18 +112,16 @@ impl Inputs<'_> {
             .collect::<BTreeMap<_, _>>()
             .await;
         let counts = reached.values().filter_map(|runtime| runtime.as_ref().ok()).map(|runtime| runtime.engine.clone()).counts();
-        let (machines, mut outcomes): (BTreeMap<_, _>, Vec<_>) = reached
-            .into_iter()
-            .partition_map(|(machine, runtime)| {
-                let runtime = runtime.and_then(|runtime| match counts.get(&runtime.engine) {
-                    Some(1) => Ok(runtime),
-                    _ => Err(RemovalError::RepeatedEngine(runtime.engine).into()),
-                });
-                match runtime {
-                    Ok(runtime) => itertools::Either::Left((machine, runtime)),
-                    Err(error) => itertools::Either::Right(unavailable(Location::Machine(machine.name().clone()), error)),
-                }
+        let (machines, mut outcomes): (BTreeMap<_, _>, Vec<_>) = reached.into_iter().partition_map(|(machine, runtime)| {
+            let runtime = runtime.and_then(|runtime| match counts.get(&runtime.engine) {
+                Some(1) => Ok(runtime),
+                _ => Err(RemovalError::RepeatedEngine(runtime.engine).into()),
             });
+            match runtime {
+                Ok(runtime) => itertools::Either::Left((machine, runtime)),
+                Err(error) => itertools::Either::Right(unavailable(Location::Machine(machine.name().clone()), error)),
+            }
+        });
         let (dns, providers) = tokio::join!(
             stream::iter(dns::obsolete(state, &self.desired.public_domains, revision))
                 .map(async |(domain, retirement)| {
@@ -208,8 +210,5 @@ fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage)
 }
 
 pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
-    state
-        .journal()
-        .unsettled_for(target, OperationAction::Retire)
-        .map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
+    state.journal().unsettled_for(target, OperationAction::Retire).map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
 }

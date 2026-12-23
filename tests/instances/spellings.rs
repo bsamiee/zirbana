@@ -51,13 +51,8 @@ fn only_a_machine_database_claims_its_pooler_name(#[case] form: &str, #[case] re
         assert_refusals(&text, planned, &[refusal], form);
     } else {
         let placement = realized(&text)?;
-        let got = placement
-            .resources
-            .instances
-            .iter()
-            .map(|instance| (instance.name().as_ref(), instance.category, &instance.placed.form))
-            .sorted_unstable_by_key(|(name, ..)| *name)
-            .collect::<Vec<_>>();
+        let got =
+            placement.resources.instances.iter().map(|instance| (instance.name().as_ref(), instance.category, &instance.placed.form)).sorted_unstable_by_key(|(name, ..)| *name).collect::<Vec<_>>();
         let database = Hosting::Vendor(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None }));
         let cache = Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? };
         assert_eq!(got, [("ledger", Category::RelationalDatabase, &database), ("ledger-pgbouncer", Category::Cache, &cache)]);

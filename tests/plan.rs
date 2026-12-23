@@ -8,12 +8,6 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_deployment::inventory::Inventory;
-use zirbana_deployment::report::local::Action;
-use zirbana_deployment::report::{Local, Plan, Scope};
-use zirbana_docker::container::Wanted;
-use zirbana_docker::guest::Guest;
-use zirbana_docker::rollout::{ProjectObservation, Steps};
 use zirbana::definition::DocumentError;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::host::paths::EngineHome;
@@ -25,8 +19,14 @@ use zirbana::registry::Registry;
 use zirbana::secret::Secret;
 use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth};
 use zirbana_build::registry::Credential;
-use zirbana_placement::errors::PlacementConflict;
+use zirbana_deployment::inventory::Inventory;
+use zirbana_deployment::report::local::Action;
+use zirbana_deployment::report::{Local, Plan, Scope};
+use zirbana_docker::container::Wanted;
+use zirbana_docker::guest::Guest;
+use zirbana_docker::rollout::{ProjectObservation, Steps};
 use zirbana_placement::PlanError;
+use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::scheduling::{Evidence, Limits, Resource, Workload};
@@ -204,7 +204,11 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
         waves: vec![
             vec![
                 zirbana_docker::rollout::Change::Create(Box::new(wanted("zirbana.tools.local.postgres"))),
-                zirbana_docker::rollout::Change::Recreate { id: "cache".to_owned(), wanted: Box::new(wanted("zirbana.tools.local.cache")), reasons: nev![zirbana_docker::container::Drift::ImageIdentity] },
+                zirbana_docker::rollout::Change::Recreate {
+                    id: "cache".to_owned(),
+                    wanted: Box::new(wanted("zirbana.tools.local.cache")),
+                    reasons: nev![zirbana_docker::container::Drift::ImageIdentity],
+                },
                 zirbana_docker::rollout::Change::Update { name: "zirbana.tools.local.queue".to_owned(), id: "queue".to_owned(), body: Box::<ContainerUpdateBody>::default() },
                 zirbana_docker::rollout::Change::Unchanged { name: "zirbana.tools.local.mail".to_owned() },
             ],

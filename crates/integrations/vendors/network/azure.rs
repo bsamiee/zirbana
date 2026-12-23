@@ -38,11 +38,7 @@ pub(super) async fn create(
     let submitted = submit(manager, url.clone(), &body, attempt).await?;
     match submitted {
         Some(operation) => Ok(pending(owner, operation)),
-        None => network(manager, url, region, owner, false)
-            .await
-            .and_then(|found| found.ok_or_else(|| missing(owner)))
-            .map(Outcome::Ready)
-            .map_err(VendorsError::unconfirmed),
+        None => network(manager, url, region, owner, false).await.and_then(|found| found.ok_or_else(|| missing(owner))).map(Outcome::Ready).map_err(VendorsError::unconfirmed),
     }
 }
 
@@ -88,11 +84,7 @@ pub(super) async fn create_subnet(accounts: &Accounts, subscription: &str, group
     let submitted = submit(manager, url.clone(), &body, attempt).await?;
     match submitted {
         Some(operation) => Ok(pending(owner, operation)),
-        None => segment(manager, url, owner)
-            .await
-            .and_then(|found| found.ok_or_else(|| missing(owner)))
-            .map(Outcome::Ready)
-            .map_err(VendorsError::unconfirmed),
+        None => segment(manager, url, owner).await.and_then(|found| found.ok_or_else(|| missing(owner))).map(Outcome::Ready).map_err(VendorsError::unconfirmed),
     }
 }
 
@@ -156,8 +148,7 @@ fn ready(owner: &str, state: Option<PollerStatus>) -> Result<bool, VendorsError>
     match state {
         Some(PollerStatus::Succeeded) => Ok(true),
         Some(PollerStatus::InProgress) => Ok(false),
-        Some(PollerStatus::UnknownValue(state))
-            if ["Accepted", "Creating", "Updating", "Deleting", "NotStarted", "Running"].into_iter().any(|pending| state.eq_ignore_ascii_case(pending)) =>
+        Some(PollerStatus::UnknownValue(state)) if ["Accepted", "Creating", "Updating", "Deleting", "NotStarted", "Running"].into_iter().any(|pending| state.eq_ignore_ascii_case(pending)) =>
             Ok(false),
         Some(_) => Err(refuse(owner, "the provider reported an unhealthy provisioning state")),
         None => Err(missing(owner)),

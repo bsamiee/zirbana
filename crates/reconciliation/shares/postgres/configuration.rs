@@ -182,7 +182,10 @@ pub(super) async fn configured(connection: &mut PgConnection, database: &str, se
     for (name, value) in desired.into_iter().filter(|(name, value)| current.get(name) != Some(value)) {
         let statement = match scopes.get(&name) {
             Some((_, Scope::Session))
-                if !matches!(name.as_str(), "default_transaction_read_only" | "statement_timeout" | "lock_timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout") =>
+                if !matches!(
+                    name.as_str(),
+                    "default_transaction_read_only" | "statement_timeout" | "lock_timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout"
+                ) =>
                 sqlx::query_scalar(APPLY).bind(database).bind(name).bind(value),
             _ => sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text)").bind(database).bind(name).bind(value),
         };

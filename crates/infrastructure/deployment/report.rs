@@ -4,11 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana_docker::guest::Guest;
-use zirbana_docker::rollout::{ProjectObservation, Steps};
-use zirbana::catalog::postgres::{EngineRole, Extension, POOLER, Setting, Structure, engine_role};
-use zirbana::application::{App, Once, app_secret};
 use zirbana::application::source::Source;
+use zirbana::application::{App, Once, app_secret};
+use zirbana::catalog::postgres::{EngineRole, Extension, POOLER, Setting, Structure, engine_role};
 use zirbana::catalog::{Member, Routing, interface, major, ports};
 use zirbana::category::Category;
 use zirbana::definition::Document;
@@ -20,22 +18,22 @@ use zirbana::process::{Attempts, Keep, Ready, Restart, Start, Stop};
 use zirbana::provider::Form;
 use zirbana::storage::{BackupPolicy, Bucket};
 use zirbana_build::acquisition::Image;
+use zirbana_docker::guest::Guest;
+use zirbana_docker::rollout::{ProjectObservation, Steps};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement, Routed};
-use zirbana_placement::services::{Home, Share, ShareKind, Work};
-use zirbana_placement::services::{Hosting, Instance};
-use zirbana_placement::resources::Resources;
-use zirbana_placement::resources::Run;
-use crate::shares::worked;
+use zirbana_placement::resources::{Resources, Run};
+use zirbana_placement::services::{Home, Hosting, Instance, Share, ShareKind, Work};
+use zirbana_service_manager::housekeeping::Install;
 use zirbana_shares::postgres::roles;
 use zirbana_state::environment::StateBasis;
-use zirbana_service_manager::housekeeping::Install;
-use crate::services::SchemaInputs;
-use crate::application::image::BuildInput;
 
 use self::local::{Effects, effects, observed};
-use crate::inventory::Inventory;
+use crate::application::image::BuildInput;
 use crate::application::process::{ProcessSettings, settings};
+use crate::inventory::Inventory;
+use crate::services::SchemaInputs;
+use crate::shares::worked;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -265,15 +263,13 @@ impl Plan {
     }
 
     #[must_use]
-    pub fn assets(&self) -> &[(zirbana::machine::assets::AssetKey, Option<zirbana_vendors::compute::assets::Resource>)] {
-        self.inventory().map_or(&[], |inventory| &inventory.assets)
-    }
+    pub fn assets(&self) -> &[(zirbana::machine::assets::AssetKey, Option<zirbana_vendors::compute::assets::Resource>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
 
     #[must_use]
     pub fn partial(&self) -> bool {
         (match &self.scope {
             Scope::Local { apply, .. } => apply.daemons.iter().chain(&apply.engine).any(|effect| effect.change == local::Action::Blocked),
-            Scope::Named { inventory, .. } => inventory.partial()
+            Scope::Named { inventory, .. } => inventory.partial(),
         }) || self.applications.values().any(|app| app.needs.values().any(|need| need.unresolved.is_some()) || app.processes.values().any(|process| process.unavailable.is_some()))
     }
 
@@ -281,9 +277,7 @@ impl Plan {
         if let Scope::Named { basis, source_tree, schemas, .. } = &mut self.scope {
             *basis = state;
             *source_tree = input.map(|source| source.identity().0);
-            *schemas = definitions.digests().map(|(instance, owner, digest)| Schema {
-                instance: instance.clone(), owner: owner.clone(), digest: digest.to_owned()
-            }).collect();
+            *schemas = definitions.digests().map(|(instance, owner, digest)| Schema { instance: instance.clone(), owner: owner.clone(), digest: digest.to_owned() }).collect();
         }
     }
 
@@ -324,7 +318,8 @@ impl Plan {
             .apps
             .iter()
             .map(|app| {
-                let processes = app.processes()
+                let processes = app
+                    .processes()
                     .map(|(name, process)| {
                         let (ProcessSettings { port, published, ready, entry }, unavailable) = match settings(app, (name, process)) {
                             Ok(settings) => (settings, None),
@@ -383,7 +378,13 @@ impl Plan {
         Self::project(document, environment, placement, images, inventory, |on| Some(on.name().clone()), |on| on.iter().map(|(machine, &count)| (machine.name().clone(), count)).collect())
     }
 
-    pub(crate) fn unplaced<'image>(document: &Document, environment: &Environment, placement: &Placement<Candidates, Candidates>, images: impl IntoIterator<Item = &'image Image>, inventory: Inventory) -> Self {
+    pub(crate) fn unplaced<'image>(
+        document: &Document,
+        environment: &Environment,
+        placement: &Placement<Candidates, Candidates>,
+        images: impl IntoIterator<Item = &'image Image>,
+        inventory: Inventory,
+    ) -> Self {
         Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
     }
 
@@ -459,10 +460,14 @@ impl Plan {
             .collect();
         let scope = Scope::Named {
             scheduling: environment.scheduling,
-            routes, images, inventory: Box::new(inventory),
+            routes,
+            images,
+            inventory: Box::new(inventory),
             ingress: environment.ingress.clone().map(Box::new),
             private_paths: placement.paths().clone(),
-            basis: None, source_tree: None, schemas: Vec::new(),
+            basis: None,
+            source_tree: None,
+            schemas: Vec::new(),
             backup: environment.backup.clone().map(Box::new),
             backup_policy: environment.backup_policy,
         };
@@ -487,7 +492,8 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
         Source::Base(base) => format!("build at {}", base.folder().display()),
         Source::Image(image) => image.reference().whole(),
     };
-    let needs = bindings.resolve(app)
+    let needs = bindings
+        .resolve(app)
         .map(|(key, need, binding)| {
             let (instance, owner, process, unresolved) = match binding {
                 Ok(Binding::Service(binding)) => (Some(binding.instance.name().clone()), Some(binding.share.owner.to_string()), None, None),

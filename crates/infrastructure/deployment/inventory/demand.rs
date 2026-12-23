@@ -149,13 +149,21 @@ impl Inventory {
             .collect::<BTreeMap<_, _>>();
         let live = self.machines.iter().filter_map(|(name, machine)| Some((name.clone(), machine.host.as_ref()?.addresses()?))).collect::<BTreeMap<_, _>>();
         let overlay_addresses = overlay_addresses(&live, &self.peers);
-        let addresses = self.machines.iter().filter_map(|(name, machine)| {
-            let native = &machine.server.as_ref()?.private;
-            (!native.is_empty()).then(|| (name.clone(), native.iter().copied().collect()))
-        }).chain(live).collect();
-        let pending_network = self.machines.iter().filter(|(_, machine)| {
-            machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize))
-        }).map(|(name, _)| name.clone()).collect();
+        let addresses = self
+            .machines
+            .iter()
+            .filter_map(|(name, machine)| {
+                let native = &machine.server.as_ref()?.private;
+                (!native.is_empty()).then(|| (name.clone(), native.iter().copied().collect()))
+            })
+            .chain(live)
+            .collect();
+        let pending_network = self
+            .machines
+            .iter()
+            .filter(|(_, machine)| machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize)))
+            .map(|(name, _)| name.clone())
+            .collect();
         let running = requested
             .processes
             .iter()
@@ -174,7 +182,8 @@ impl Inventory {
             })
             .collect();
         let pending_disk = self.machines.iter().filter(|(_, machine)| machine.host.as_ref().is_some_and(|host| host.bootstrap)).map(|(name, _)| name.clone()).collect();
-        let evidence = Evidence { machines, addresses, overlay_addresses, pending_network, running, pending_disk, quotas, allocating, retained: retained.cloned().unwrap_or_default(), ..Evidence::default() };
+        let evidence =
+            Evidence { machines, addresses, overlay_addresses, pending_network, running, pending_disk, quotas, allocating, retained: retained.cloned().unwrap_or_default(), ..Evidence::default() };
         let plan = async {
             let schedule = requested.schedule(document, environment, evidence).map_err(|error| error.to_string())?;
             tokio::task::spawn_blocking(move || {
@@ -182,9 +191,9 @@ impl Inventory {
                 options.time_limit = deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now().into_std()));
                 schedule.solve(options)
             })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
         }
         .await;
         let accepted = match plan {
@@ -204,17 +213,17 @@ impl Inventory {
 
     fn quotas(&self, allocating: &BTreeSet<Name>) -> (Vec<Quota>, Vec<String>) {
         let offerings = allocating.iter().map(|name| (name, self.machines.get(name).and_then(|machine| machine.observed.as_ref())));
-        let reported = offerings.clone().filter_map(|(name, offering)| Some((name, offering?))).flat_map(|(machine, offering)| {
-            offering.quotas.iter().map(move |reading| ((offering.provider, &reading.scope, &reading.name), [(machine, reading)]))
-        });
+        let reported = offerings
+            .clone()
+            .filter_map(|(name, offering)| Some((name, offering?)))
+            .flat_map(|(machine, offering)| offering.quotas.iter().map(move |reading| ((offering.provider, &reading.scope, &reading.name), [(machine, reading)])));
         let observed = grouped::<_, _, Vec<_>>(reported);
         let limits = observed.iter().map(|((provider, scope, name), readings)| {
             let remaining = readings.iter().map(|(_, reading)| reading.limit.saturating_sub(reading.used)).min().unwrap_or_default();
             let by_machine = grouped::<_, _, BTreeSet<_>>(readings.iter().map(|(machine, reading)| ((*machine).clone(), [reading.required])));
             let amounts = by_machine.iter().map(|(machine, required)| (machine.clone(), required.last().copied().unwrap_or_default())).collect();
             let scope = format!("{provider} {scope}");
-            let disagreeing = readings.iter().map(|(_, reading)| (reading.limit, reading.used)).unique().nth(1).is_some()
-                || by_machine.values().any(|required| required.len() > 1);
+            let disagreeing = readings.iter().map(|(_, reading)| (reading.limit, reading.used)).unique().nth(1).is_some() || by_machine.values().any(|required| required.len() > 1);
             (
                 Quota { scope: scope.clone(), name: (*name).clone(), remaining, by_machine: amounts },
                 disagreeing.then(|| format!("{name} in {scope} had varying readings, using {remaining} remaining and the largest observed requirement per machine")),
@@ -227,14 +236,20 @@ impl Inventory {
 }
 
 pub(crate) fn demands(placement: &Placement) -> BTreeMap<&Name, Demand> {
-    placement.allocations().map(|allocation| {
-        let mut demand = Demand::requested(allocation.copies, allocation.compute);
-        match allocation.workload {
-            Workload::Process(_) => demand.replicas = allocation.copies as u128,
-            Workload::Container(_) => demand.containers = 1,
-            Workload::Daemon(_) => demand.daemons = 1,
-            Workload::Instance(_) => demand.services = 1,
-        }
-        (allocation.machine.name(), demand)
-    }).into_grouping_map().sum().into_iter().collect()
+    placement
+        .allocations()
+        .map(|allocation| {
+            let mut demand = Demand::requested(allocation.copies, allocation.compute);
+            match allocation.workload {
+                Workload::Process(_) => demand.replicas = allocation.copies as u128,
+                Workload::Container(_) => demand.containers = 1,
+                Workload::Daemon(_) => demand.daemons = 1,
+                Workload::Instance(_) => demand.services = 1,
+            }
+            (allocation.machine.name(), demand)
+        })
+        .into_grouping_map()
+        .sum()
+        .into_iter()
+        .collect()
 }

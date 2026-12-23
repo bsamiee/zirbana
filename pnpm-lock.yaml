@@ -198,7 +198,7 @@ snapshots:
 			},
 		},
 
-		"packages/javascript/zirbana": {
+		"sdks/typescript/zirbana": {
 			"name": "zirbana",
 			"devDependencies": {
 				"@types/node": "26.6.12",

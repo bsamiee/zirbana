@@ -11,17 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_deployment::delivery::workflow::Workflow;
-use zirbana_deployment::delivery::{self, ActivePreview, GitHub, Pull, apply_preview, github_origin, retire_preview};
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::plan::Target;
-use zirbana_deployment::report::Plan;
-use zirbana_deployment::rollout::{Applied, Promotion};
 use zirbana::delivery::Cron5;
 use zirbana::measure::Duration;
 use zirbana::names::Name;
 use zirbana::wire::read;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::delivery::workflow::Workflow;
+use zirbana_deployment::delivery::{self, ActivePreview, GitHub, Pull, apply_preview, github_origin, retire_preview};
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::plan::Target;
+use zirbana_deployment::report::Plan;
+use zirbana_deployment::rollout::{Applied, Promotion};
 use zirbana_state::journal::ReleaseSource;
 use zirbana_terminal::process::Group;
 
@@ -141,7 +141,9 @@ pub(crate) async fn reconcile(
     let loaded = if no_declaration {
         run.bound(within);
         None
-    } else { Some(load(run, host, within).await) };
+    } else {
+        Some(load(run, host, within).await)
+    };
     match loaded {
         Some(Ok(written)) => match written.project.into_document().delivery {
             Some(zirbana::delivery::Delivery::GitHub(config)) => {
@@ -369,7 +371,9 @@ impl Checkout<'_> {
                             let present = fs_err::tokio::try_exists(root.join(file)).await.map_err(|source| Operation::DeclarationDependencies.failure(source))?;
                             Ok::<_, CliError>(present.then_some((file, program, arguments)))
                         }))
-                        .await.into_iter().partition_result();
+                        .await
+                        .into_iter()
+                        .partition_result();
                         CliError::multiple(failures)?;
                         let candidates = present.into_iter().flatten().collect::<Vec<_>>();
                         match candidates.as_slice() {

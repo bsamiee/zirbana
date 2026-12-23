@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
+
 use jiff::Timestamp;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana_machine::network::{forwarding_key, reconcile_sysctl, sysctl_matches};
 use zirbana_ssh::connection::Connection;
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::network::Attachment;
 
 use super::{latest, ownership, refuse};
@@ -38,17 +39,12 @@ pub(super) async fn reconcile(
             let target = OperationTarget::GuestForwarding(id.clone());
             let (prior, persisted) = match latest(claim.state(), &target) {
                 Some((attempt, held)) if held.outcome().is_none() => {
-                    (attempt.action == OperationAction::Attach)
-                        .ok_or_else(|| refuse(name, "the gateway has a different unsettled forwarding operation"))?;
-                    receipt_state(held)?
-                        .is_none_or(|(native, _, _)| native == identity)
-                        .ok_or_else(|| refuse(name, "the gateway no longer matches its recorded native identity"))?;
+                    (attempt.action == OperationAction::Attach).ok_or_else(|| refuse(name, "the gateway has a different unsettled forwarding operation"))?;
+                    receipt_state(held)?.is_none_or(|(native, _, _)| native == identity).ok_or_else(|| refuse(name, "the gateway no longer matches its recorded native identity"))?;
                     (Some(attempt.clone()), false)
                 }
-                Some((_, held)) if held.outcome() == Some(&OperationOutcome::Applied) => (
-                    None,
-                    receipt_state(held)?.is_some_and(|(native, families, applied)| applied && native == identity && same_keys(&keys, &families)),
-                ),
+                Some((_, held)) if held.outcome() == Some(&OperationOutcome::Applied) =>
+                    (None, receipt_state(held)?.is_some_and(|(native, families, applied)| applied && native == identity && same_keys(&keys, &families))),
                 _ => (None, false),
             };
             if prior.is_some() || !enabled || !persisted {
@@ -62,13 +58,7 @@ pub(super) async fn reconcile(
     Ok(())
 }
 
-pub(super) async fn repair(
-    backend: &Name,
-    environment: &Environment,
-    ssh: &Connection,
-    operation: &OperationId,
-    claim: &mut Claim<'_>,
-) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(backend: &Name, environment: &Environment, ssh: &Connection, operation: &OperationId, claim: &mut Claim<'_>) -> Result<bool, DeploymentError> {
     let OperationTarget::GuestForwarding(machine) = &operation.target else { return Ok(false) };
     if operation.action != OperationAction::Attach {
         return Ok(false);
@@ -77,14 +67,10 @@ pub(super) async fn repair(
     let Some((native, families, _)) = receipt_state(recorded)? else { return Ok(false) };
     let name = machine.name();
     let identity = identity(claim.state(), name)?;
-    let request = environment
-        .networks
-        .iter()
-        .filter(|network| network.provider.is_some() && network.subnets.iter().any(|subnet| subnet.machines.contains(machine)))
-        .find_map(|network| {
-            let keys = network.subnets.iter().flat_map(|subnet| &subnet.routes).filter(|route| route.via == *machine).map(|route| forwarding_key(route.to)).collect::<BTreeSet<_>>();
-            (!keys.is_empty() && same_keys(&keys, &families)).then_some((network, keys))
-        });
+    let request = environment.networks.iter().filter(|network| network.provider.is_some() && network.subnets.iter().any(|subnet| subnet.machines.contains(machine))).find_map(|network| {
+        let keys = network.subnets.iter().flat_map(|subnet| &subnet.routes).filter(|route| route.via == *machine).map(|route| forwarding_key(route.to)).collect::<BTreeSet<_>>();
+        (!keys.is_empty() && same_keys(&keys, &families)).then_some((network, keys))
+    });
     let Some((network, keys)) = request.filter(|_| native == identity) else { return Ok(false) };
     let owner = ownership(backend, environment, network);
     reconcile_sysctl(ssh, &owner, &settings(&keys)).await.map_err(DriverError::from)?;
@@ -93,10 +79,7 @@ pub(super) async fn repair(
 }
 
 fn identity(state: &Snapshot, name: &Name) -> Result<String, DeploymentError> {
-    state.servers.get(name)
-        .and_then(|allocation| allocation.immutable_id.as_ref().or(allocation.id.as_ref()))
-        .cloned()
-        .ok_or_else(|| refuse(name, "the gateway has no recorded native identity"))
+    state.servers.get(name).and_then(|allocation| allocation.immutable_id.as_ref().or(allocation.id.as_ref())).cloned().ok_or_else(|| refuse(name, "the gateway has no recorded native identity"))
 }
 
 fn receipt(identity: String, keys: &BTreeSet<&str>, enabled: bool) -> Result<NativeReceipt, DeploymentError> {
@@ -113,8 +96,6 @@ fn receipt_state(held: &Operation) -> Result<Option<(&str, BTreeSet<String>, boo
     }
 }
 
-fn same_keys(keys: &BTreeSet<&str>, families: &BTreeSet<String>) -> bool {
-    keys.iter().copied().eq(families.iter().map(String::as_str))
-}
+fn same_keys(keys: &BTreeSet<&str>, families: &BTreeSet<String>) -> bool { keys.iter().copied().eq(families.iter().map(String::as_str)) }
 
 fn settings<'key>(keys: &BTreeSet<&'key str>) -> BTreeMap<&'key str, String> { keys.iter().map(|&key| (key, "1".to_owned())).collect() }

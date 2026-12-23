@@ -137,8 +137,12 @@ async fn delegation(resolver: &TokioResolver, apex: &Name, deadline: Instant) ->
                         _ => None,
                     })
                     .collect::<BTreeSet<_>>();
-                if !names.is_empty() { break names }
-                if parent.is_root() { return Err("no authoritative parent nameservers were reported".to_owned()) }
+                if !names.is_empty() {
+                    break names;
+                }
+                if parent.is_root() {
+                    return Err("no authoritative parent nameservers were reported".to_owned());
+                }
             }
             Err(NetError::Dns(DnsError::NoRecordsFound(_))) if !parent.is_root() => {}
             Err(error) => return Err(error.to_string()),
@@ -242,9 +246,7 @@ fn evidence(apex: &Name, records: &RecordSet, published: bool, synthesized: bool
                 .into_iter()
                 .flat_map(|response| {
                     let kind = response.queries.first().map(Query::query_type);
-                    response.into_message().answers.into_iter().filter(move |answer| {
-                        answer.name == key.name && (Some(answer.record_type()) == kind || answer.record_type() == RecordType::CNAME)
-                    })
+                    response.into_message().answers.into_iter().filter(move |answer| answer.name == key.name && (Some(answer.record_type()) == kind || answer.record_type() == RecordType::CNAME))
                 })
                 .collect::<Vec<_>>();
             let ttl = answer.iter().map(|answer| answer.ttl).min().unwrap_or_default();

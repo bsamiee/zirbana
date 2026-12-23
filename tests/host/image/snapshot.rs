@@ -19,10 +19,10 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use zirbana_docker::At;
-use zirbana_build::{ImageError, SnapshotRefusal};
 use zirbana_build::repository::{Server, serve};
 use zirbana_build::snapshot::{ChangedPath, WorkingTree, snapshot};
+use zirbana_build::{ImageError, SnapshotRefusal};
+use zirbana_docker::At;
 
 use crate::image::bases::Trial;
 use crate::image::{commit, git, git_command, git_tree};

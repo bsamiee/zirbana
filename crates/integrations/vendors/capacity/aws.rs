@@ -261,7 +261,16 @@ async fn inventory_usage(client: &Client, quota: &str, account: &str) -> Result<
     }
     let names = counts.keys().map(|name| InstanceType::from(name.as_str())).collect::<Vec<_>>();
     let offerings = future::join_all(names.chunks(100).map(async |batch| {
-        client.describe_instance_types().set_instance_types(Some(batch.to_vec())).include_unsupported_in_region(true).into_paginator().items().send().try_collect().await.map_err(aws_error("read instance types for quota usage"))
+        client
+            .describe_instance_types()
+            .set_instance_types(Some(batch.to_vec()))
+            .include_unsupported_in_region(true)
+            .into_paginator()
+            .items()
+            .send()
+            .try_collect()
+            .await
+            .map_err(aws_error("read instance types for quota usage"))
     }))
     .await
     .into_iter()
@@ -389,11 +398,8 @@ pub(super) async fn observe(instance: &Ec2, config: SdkConfig, at: Timestamp) ->
         Place { location: location.clone(), id: id.to_owned(), availability }
     };
     let places = match (selected, found, offered.as_ref().ok()) {
-        (Some(name), None, _) => BTreeSet::from([Place {
-            location: location.clone(),
-            id: name.to_owned(),
-            availability: if unsupported || zones.is_ok() { Availability::Unavailable } else { Availability::Unconfirmed },
-        }]),
+        (Some(name), None, _) =>
+            BTreeSet::from([Place { location: location.clone(), id: name.to_owned(), availability: if unsupported || zones.is_ok() { Availability::Unavailable } else { Availability::Unconfirmed } }]),
         (Some(name), Some(zone), _) => BTreeSet::from([place(zone.zone_id().unwrap_or(name))]),
         (None, _, _) if unsupported => BTreeSet::from([Place { location: Location::Region, id: instance.region.clone(), availability: Availability::Unavailable }]),
         (None, _, Some(ids)) if ids.is_empty() && !incomplete => BTreeSet::from([Place { location: Location::Region, id: instance.region.clone(), availability: Availability::Unavailable }]),

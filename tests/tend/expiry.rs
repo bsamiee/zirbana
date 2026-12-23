@@ -9,11 +9,11 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::time::timeout;
+use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana_docker::DockerError;
 use zirbana_docker::deadline::Record;
 use zirbana_docker::endpoint::reached;
-use zirbana_docker::DockerError;
 use zirbana_docker::sweep::{Observation, cleared, swept};
-use zirbana::host::paths::{Directory, EngineHome, Location};
 
 use super::{NOW, container, set};
 
@@ -34,7 +34,8 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
 
     let observed = Observation {
         containers: [(replaced, &original), (renewed, &original), (removed, &confirmed)]
-            .map(|(id, generation)| container(id, &[("zirbana.lifetime", "expiring"), ("zirbana.deadline", expired), ("zirbana.expiry", generation)])).into(),
+            .map(|(id, generation)| container(id, &[("zirbana.lifetime", "expiring"), ("zirbana.deadline", expired), ("zirbana.expiry", generation)]))
+            .into(),
         deadlines: [replaced, renewed, removed, orphan].map(|id| (id.to_owned(), initial.clone())).into(),
         ..Observation::default()
     };
@@ -46,14 +47,9 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
     let initial = serde_json::to_vec(&initial)?;
     let later = serde_json::to_vec(&later)?;
     let record = |id| home.path(Location::Deadline { id });
-    [(replaced, &initial), (renewed, &later), (removed, &initial), (orphan, &initial)]
-        .into_iter().try_for_each(|(id, bytes)| fs_err::write(record(id), bytes))?;
+    [(replaced, &initial), (renewed, &later), (removed, &initial), (orphan, &initial)].into_iter().try_for_each(|(id, bytes)| fs_err::write(record(id), bytes))?;
 
-    let expected = BTreeMap::from([
-        (replaced, vec![("GET", "/json")]),
-        (renewed, vec![("GET", "/json")]),
-        (removed, vec![("GET", "/json"), ("POST", "/stop"), ("DELETE", ""), ("GET", "/json")]),
-    ]);
+    let expected = BTreeMap::from([(replaced, vec![("GET", "/json")]), (renewed, vec![("GET", "/json")]), (removed, vec![("GET", "/json"), ("POST", "/stop"), ("DELETE", ""), ("GET", "/json")])]);
     let inspections = async {
         let mut received = BTreeMap::<_, Vec<_>>::new();
         let generations = BTreeMap::from([(replaced, &changed), (renewed, &original), (removed, &confirmed)]);
@@ -64,10 +60,8 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
             stream.read_line(&mut request).await?;
             let mut parts = request.split_ascii_whitespace();
             let method = parts.next().unwrap_or_default();
-            let route = parts.next().and_then(|path| path.rsplit_once("/containers/"))
-                .map(|(_, resource)| resource.split_once('?').map_or(resource, |(path, _)| path));
-            let (id, action) = route.map(|route| route.split_at(route.find('/').unwrap_or(route.len())))
-                .ok_or_else(|| io::Error::other(format!("unexpected Docker request {request:?}")))?;
+            let route = parts.next().and_then(|path| path.rsplit_once("/containers/")).map(|(_, resource)| resource.split_once('?').map_or(resource, |(path, _)| path));
+            let (id, action) = route.map(|route| route.split_at(route.find('/').unwrap_or(route.len()))).ok_or_else(|| io::Error::other(format!("unexpected Docker request {request:?}")))?;
             let (&id, generation) = generations.get_key_value(id).ok_or_else(|| io::Error::other(format!("unexpected Docker request {request:?}")))?;
             let requests = received.entry(id).or_default();
             let &(verb, path) = expected.get(id).and_then(|steps| steps.get(requests.len())).ok_or_else(|| io::Error::other(format!("unexpected extra Docker request {request:?}")))?;
@@ -75,9 +69,13 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
             let mut headers = (&mut stream).lines();
             while headers.next_line().await?.is_some_and(|line| !line.is_empty()) {}
             let (status, reply) = match (verb, requests.as_slice()) {
-                ("GET", []) => ("200 OK", json!({"Id":id, "Config":{"Labels":{
-                    "zirbana.lifetime":"expiring", "zirbana.deadline":expired, "zirbana.expiry":generation
-                }}}).to_string()),
+                ("GET", []) => (
+                    "200 OK",
+                    json!({"Id":id, "Config":{"Labels":{
+                        "zirbana.lifetime":"expiring", "zirbana.deadline":expired, "zirbana.expiry":generation
+                    }}})
+                    .to_string(),
+                ),
                 ("GET", _) => ("404 Not Found", json!({"message":format!("No such container: {id}")}).to_string()),
                 _ => ("204 No Content", String::new()),
             };
@@ -88,16 +86,17 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
         }
         Ok::<_, io::Error>(received)
     };
-    let (result, inspected) = timeout(Duration::from_secs(5), async {
-        tokio::join!(cleared(&docker, home, sweep, NOW, NonZero::<usize>::MIN), inspections)
-    }).await?;
+    let (result, inspected) = timeout(Duration::from_secs(5), async { tokio::join!(cleared(&docker, home, sweep, NOW, NonZero::<usize>::MIN), inspections) }).await?;
     let inspected = inspected?;
     let failures = result.err().ok_or_else(|| io::Error::other("both changed removal candidates should have been refused"))?;
-    let mut refused = Vec::from(failures).into_iter().map(|failure| match failure {
-        DockerError::DeadlineMoved { subject, deadline } => Ok((subject, Some(deadline))),
-        DockerError::Unanswered { subject } => Ok((subject, None)),
-        other => Err(other),
-    }).collect::<Result<Vec<_>, _>>()?;
+    let mut refused = Vec::from(failures)
+        .into_iter()
+        .map(|failure| match failure {
+            DockerError::DeadlineMoved { subject, deadline } => Ok((subject, Some(deadline))),
+            DockerError::Unanswered { subject } => Ok((subject, None)),
+            other => Err(other),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     refused.sort_unstable();
     assert_eq!(refused, [(renewed.to_owned(), Some(extended)), (replaced.to_owned(), None)], "the generation change and renewal belong to different Docker IDs");
     assert_eq!(inspected, expected, "only the unchanged container is stopped, deleted, and checked for absence");

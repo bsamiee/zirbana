@@ -13,16 +13,16 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::machine::{Capacity, Machine, Server};
 use zirbana::machine::assets::{AddressSource, Asset, AssetKey, DiskPlacement, DiskSlot, DiskSource, SnapshotSource};
+use zirbana::machine::{Capacity, Machine, Server};
 use zirbana::names::Name;
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
+use zirbana_vendors::compute::Instance;
 use zirbana_vendors::compute::assets::{Assets, Change, Details, Identity, Lookup, Object, Receipt, Resource};
 use zirbana_vendors::compute::lifecycle::{Completion, OwnedInstance};
-use zirbana_vendors::compute::Instance;
 
 use crate::DeploymentError;
 
@@ -70,7 +70,6 @@ impl<'definition> AssetWork<'definition> {
     }
 
     fn target(&self) -> OperationTarget { target(self.asset.key()) }
-
 
     fn fingerprint(&self, action: OperationAction) -> Result<serde_json::Value, DeploymentError> {
         let identity = (self.api.scope(), self.asset.scope(), self.asset.dependency(), self.native_id());
@@ -184,7 +183,9 @@ impl<'definition> AssetWork<'definition> {
                 let machine = OwnedInstance { id, immutable_id, allocation: *allocation };
                 if prior.is_none() {
                     let observed = accounts.locate(&self.scope.capacity, machine.id).await?;
-                    (self.api.same_id(&observed.id, machine.immutable_id) && observed.stopped()).then_some(()).ok_or_else(|| self.refuse("capture requires the recorded source machine to be stopped"))?;
+                    (self.api.same_id(&observed.id, machine.immutable_id) && observed.stopped())
+                        .then_some(())
+                        .ok_or_else(|| self.refuse("capture requires the recorded source machine to be stopped"))?;
                 }
                 (OperationAction::Capture, Some(Change::CaptureImage { machine }))
             }
@@ -222,14 +223,7 @@ impl<'definition> AssetWork<'definition> {
         state.journal().unsettled_for(&target, action).map(|(id, _)| id.clone()).unwrap_or(OperationId { revision, target, action })
     }
 
-    async fn detach(
-        &self,
-        found: Resource,
-        owner: Option<Uuid>,
-        accounts: &Accounts,
-        revision: Revision,
-        claim: &mut Claim<'_>,
-    ) -> Result<Resource, DeploymentError> {
+    async fn detach(&self, found: Resource, owner: Option<Uuid>, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_>) -> Result<Resource, DeploymentError> {
         let Some(writers) = found.details.attachments() else { return Ok(found) };
         let operation = self.operation(claim.state(), revision, OperationAction::Detach);
         let detached = |resource: &Resource, _| resource.ready && resource.details.attachments().is_some_and(<[_]>::is_empty);
@@ -253,10 +247,7 @@ impl<'definition> AssetWork<'definition> {
             _ => OperationAction::Assign,
         };
         let target = self.target();
-        let prior = claim.state()
-            .journal()
-            .latest_where(&target, |id, entry| id.action == original && entry.outcome() == Some(&OperationOutcome::Applied))
-            .and_then(|(_, entry)| entry.machine());
+        let prior = claim.state().journal().latest_where(&target, |id, entry| id.action == original && entry.outcome() == Some(&OperationOutcome::Applied)).and_then(|(_, entry)| entry.machine());
         let previous = prior.and_then(|id| self.environment.machines.iter().find(|machine| machine.id == *id));
         let Some(previous) = previous else {
             return match self.asset.attachment() {
@@ -326,7 +317,8 @@ impl<'definition> AssetWork<'definition> {
         };
         let current = match self.deadline {
             Some(deadline) => timeout_at(deadline, settle.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(|error| matches!(error, WaitError::Pending)))
-                .await.map_err(|_| self.refuse("the provider has not confirmed the requested effect before the operation deadline"))?,
+                .await
+                .map_err(|_| self.refuse("the provider has not confirmed the requested effect before the operation deadline"))?,
             None => settle().await,
         }
         .map_err(|error| match error {
@@ -390,9 +382,12 @@ pub(crate) async fn prepare(
             let snapshot = observed.remove(&key).transpose()?;
             (snapshot.as_ref() == planned.get(&key).copied()).ok_or_else(|| refused(environment.id.name(), format!("{key} changed after planning")))?;
             AssetWork::open(asset, environment, accounts, Some(deadline))?.ensure(revision, claim, accounts).await
-        }.await;
+        }
+        .await;
         match outcome {
-            Ok(()) => { ready.insert(key); }
+            Ok(()) => {
+                ready.insert(key);
+            }
             Err(error @ DeploymentError::Store(_)) => return Err(error),
             Err(error) => failures.push((key, error)),
         }
@@ -413,7 +408,9 @@ pub(crate) async fn reconcile_machine(
         let work = AssetWork::open(asset, environment, accounts, Some(deadline))?;
         work.api.accepts(&machine.capacity, asset, None).then_some(()).ok_or_else(|| work.refuse("the asset and its attachment target have incompatible provider locations"))?;
         let found = work.read(claim.state()).await?.ok_or_else(|| work.refuse("the requested attachment has no observed asset"))?;
-        let recorded = managed(machine, claim.state()).filter(|target| work.api.same_id(target.immutable_id, &instance.id)).ok_or_else(|| work.refuse("the attachment target has no verified provider allocation"))?;
+        let recorded = managed(machine, claim.state())
+            .filter(|target| work.api.same_id(target.immutable_id, &instance.id))
+            .ok_or_else(|| work.refuse("the attachment target has no verified provider allocation"))?;
         let reference = (recorded.id.to_owned(), recorded.immutable_id.to_owned(), recorded.allocation);
         let target = OwnedInstance { id: &reference.0, immutable_id: &reference.1, allocation: reference.2 };
         let owner = work.birth(claim.state()).map(|(_, operation)| operation.request());
@@ -432,8 +429,11 @@ pub(crate) async fn reconcile_machine(
         let interface = interface(asset);
         let reached = |resource: &Resource| attached(&work.api, resource, target.id, interface.as_deref());
         let operation = work.operation(claim.state(), revision, action);
-        let attached =
-            claim.state().journal().iter().any(|(id, held)| id.target == operation.target && id.action == action && held.machine() == Some(&machine.id) && held.outcome() == Some(&OperationOutcome::Applied));
+        let attached = claim
+            .state()
+            .journal()
+            .iter()
+            .any(|(id, held)| id.target == operation.target && id.action == action && held.machine() == Some(&machine.id) && held.outcome() == Some(&OperationOutcome::Applied));
         if !reached(&found) || !attached || claim.state().journal().get(&operation).is_some_and(|operation| operation.outcome().is_none()) {
             let needed = !reached(&found);
             work.transition(&operation, Some(change), Some(found), |resource, _| reached(resource), claim).await?;
@@ -471,7 +471,9 @@ pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim
         let receipt = work.receipt(id.action, attempt, sent.cloned(), Some(found.identity))?;
         claim.complete(id, receipt, Timestamp::now()).await?;
         Ok(true)
-    } else { Ok(false) }
+    } else {
+        Ok(false)
+    }
 }
 
 fn interface(asset: &Asset) -> Option<Cow<'_, str>> {
@@ -497,8 +499,7 @@ fn attached(api: &Assets<'_>, resource: &Resource, machine: &str, interface: Opt
 
 fn birth<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
     state.journal().latest_where(target, |id, held| {
-        matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Capture)
-            && !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. }))
+        matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Capture) && !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. }))
     })
 }
 

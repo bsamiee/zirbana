@@ -48,12 +48,7 @@ async fn table_state(client: &Client, parent: &str, subnet: &str, owner: &str) -
         .zip(id.as_ref())
         .into_iter()
         .map(|(table, identity)| (table, identity.id.as_str(), true))
-        .chain(
-            explicit
-                .zip(attached.as_ref())
-                .filter(|(_, link)| id.as_ref().is_none_or(|identity| identity.id != link.table))
-                .map(|((table, _), link)| (table, link.table.as_str(), false)),
-        )
+        .chain(explicit.zip(attached.as_ref()).filter(|(_, link)| id.as_ref().is_none_or(|identity| identity.id != link.table)).map(|((table, _), link)| (table, link.table.as_str(), false)))
         .flat_map(|(table, table_id, is_managed)| table.routes().iter().filter_map(move |route| route_row(table_id, route, is_managed).transpose()))
         .collect::<Result<_, _>>()?;
     let managed_free = managed.is_some_and(|table| table.associations().is_empty());
@@ -126,15 +121,8 @@ pub(crate) async fn attach_table(accounts: &Accounts, region: &str, parent: &str
     (!before.main_prefix_lists).ok_or_else(|| refuse(owner, "associating the table would remove inherited prefix-list routes"))?;
     let routes = before.state.routes.iter().filter(|route| route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
     before.state.inherited.iter().all(|route| routes.contains(route)).ok_or_else(|| refuse(owner, "associating the table would remove inherited routes"))?;
-    let result = client
-        .associate_route_table()
-        .route_table_id(&target.id)
-        .subnet_id(subnet)
-        .customize()
-        .config_override(once())
-        .send()
-        .await
-        .map_err(aws_mutation("associate the subnet's route table"))?;
+    let result =
+        client.associate_route_table().route_table_id(&target.id).subnet_id(subnet).customize().config_override(once()).send().await.map_err(aws_mutation("associate the subnet's route table"))?;
     let identity = result.association_id().ok_or_else(|| missing(owner).unconfirmed())?.to_owned();
     let ready = result.association_state().and_then(|state| state.state()) == Some(&RouteTableAssociationStateCode::Associated);
     Ok(TableAttachment { table: target.id.clone(), identity, ready })
@@ -168,15 +156,7 @@ pub(crate) async fn retire_table(accounts: &Accounts, region: &str, parent: &str
         (None, _) => Ok(()),
         (Some(table), None) if table == *expected => {
             observed.managed_free.ok_or_else(|| refuse(owner, "the managed route table remains associated with another subnet or gateway"))?;
-            client
-                .delete_route_table()
-                .route_table_id(&table.id)
-                .customize()
-                .config_override(once())
-                .send()
-                .await
-                .map(|_| ())
-                .map_err(aws_mutation("retire the managed route table"))
+            client.delete_route_table().route_table_id(&table.id).customize().config_override(once()).send().await.map(|_| ()).map_err(aws_mutation("retire the managed route table"))
         }
         _ => Err(refuse(owner, "the managed route table changed or remains attached")),
     }
@@ -220,15 +200,8 @@ pub(crate) async fn source_destination_check(
         return Ok(before);
     }
     if enabled {
-        let visible = client
-            .describe_route_tables()
-            .filters(filter("vpc-id", parent))
-            .into_paginator()
-            .items()
-            .send()
-            .try_collect()
-            .await
-            .map_err(aws_error("inspect remaining routes to the gateway"))?;
+        let visible =
+            client.describe_route_tables().filters(filter("vpc-id", parent)).into_paginator().items().send().try_collect().await.map_err(aws_error("inspect remaining routes to the gateway"))?;
         visible
             .iter()
             .flat_map(aws_sdk_ec2::types::RouteTable::routes)

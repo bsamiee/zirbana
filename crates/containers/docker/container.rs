@@ -186,9 +186,7 @@ pub fn wanted(
             let expiry = Expiry::declared(project, &container.id, container.lifetime);
             let replaced = observed.iter().find(|held| {
                 let labels = crate::rollout::container_labels(held);
-                named(held) == Some(named_as.as_str())
-                    && crate::project::belongs(labels, project)
-                    && labelled(labels, Label::Expiry).is_none_or(|_| Expiry::observed(labels) == expiry)
+                named(held) == Some(named_as.as_str()) && crate::project::belongs(labels, project) && labelled(labels, Label::Expiry).is_none_or(|_| Expiry::observed(labels) == expiry)
             });
             let held = replaced.and_then(|held| crate::deadline::due(held.id.as_ref().and_then(|id| records.get(id)), crate::rollout::container_labels(held)));
             Some(held.map_or_else(|| now.checked_add(*time.as_ref()), Ok)?)
@@ -372,7 +370,11 @@ fn runtime_drift(wanted: &ContainerCreateBody, held: &ContainerInspectResponse, 
                         && health_field(normalize(declared.and_then(|config| config.timeout)), normalize(inherited.and_then(|config| config.timeout)), normalize(effective.timeout))
                         && health_field(normalize(declared.and_then(|config| config.retries)), normalize(inherited.and_then(|config| config.retries)), normalize(effective.retries))
                         && health_field(normalize(declared.and_then(|config| config.start_period)), normalize(inherited.and_then(|config| config.start_period)), normalize(effective.start_period))
-                        && health_field(normalize(declared.and_then(|config| config.start_interval)), normalize(inherited.and_then(|config| config.start_interval)), normalize(effective.start_interval)),
+                        && health_field(
+                            normalize(declared.and_then(|config| config.start_interval)),
+                            normalize(inherited.and_then(|config| config.start_interval)),
+                            normalize(effective.start_interval),
+                        ),
             }
         }
         (_, _, None) => false,
@@ -447,14 +449,8 @@ pub fn created<I>(
         Gateway::Native => None,
     };
     let overrides_host = host_entry.is_some();
-    let extra_hosts = base_host
-        .extra_hosts
-        .take()
-        .into_iter()
-        .flatten()
-        .filter(|entry| !overrides_host || entry.split_once(':').map(|(host, _)| host) != Some(HOST_ALIAS))
-        .chain(host_entry)
-        .collect::<Vec<_>>();
+    let extra_hosts =
+        base_host.extra_hosts.take().into_iter().flatten().filter(|entry| !overrides_host || entry.split_once(':').map(|(host, _)| host) != Some(HOST_ALIAS)).chain(host_entry).collect::<Vec<_>>();
     let policy = match restart {
         Restart::Never => RestartPolicyNameEnum::NO,
         Restart::OnFailure => RestartPolicyNameEnum::ON_FAILURE,

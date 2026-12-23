@@ -95,7 +95,9 @@ impl Pty {
             matches!(retry_on_intr(|| read(self, spare_capacity(&mut bytes))), Ok(1..)) && (matches!(paused, Ok(Some(_))) || bytes.len() < page_size())
         };
         while more() {}
-        paused.and_then(|peer| peer.map(|peer| retry_on_intr(|| tcflow(&peer, Action::OOn))).transpose()).map_or_else(|error| tracing::debug!(%error, "could not hold pseudoterminal output while draining it"), drop);
+        paused
+            .and_then(|peer| peer.map(|peer| retry_on_intr(|| tcflow(&peer, Action::OOn))).transpose())
+            .map_or_else(|error| tracing::debug!(%error, "could not hold pseudoterminal output while draining it"), drop);
         bytes
     }
 }

@@ -342,7 +342,6 @@ pub(super) async fn power(id: NonZero<u64>, running: bool, ownership: &str, api:
     }
 }
 
-
 pub(super) async fn remove(id: NonZero<u64>, ownership: &str, api: &Api) -> Result<(), VendorsError> {
     match read(api, id).await? {
         None => Ok(()),
@@ -367,7 +366,8 @@ pub(super) async fn launch(id: &str, action: NonZero<u64>, api: &Api) -> Result<
     let resource = id.parse::<NonZero<u64>>().map_err(sdk(PROVIDER, operation))?;
     match api.find::<DropletActionResponse>(["droplets", id, "actions", &action.to_string()]).await? {
         None => Ok(read(api, resource).await?.is_some_and(|droplet| matches!(droplet.status.as_str(), "active" | "off"))),
-        Some(found) if found.action.action.id == action && found.action.resource_id.is_none_or(|actual| actual == resource.get()) && found.action.kind.as_deref().is_none_or(|kind| kind == "create") =>
+        Some(found)
+            if found.action.action.id == action && found.action.resource_id.is_none_or(|actual| actual == resource.get()) && found.action.kind.as_deref().is_none_or(|kind| kind == "create") =>
             match found.action.action.state()? {
                 ActionState::Complete => Ok(true),
                 ActionState::Pending | ActionState::Expired => Ok(false),

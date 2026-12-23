@@ -446,9 +446,7 @@ pub(crate) fn modules(read: &Bindings<'_>, version: &str) -> Result<Vec<(PathBuf
     let versions = read
         .modules
         .iter()
-        .filter(|(_, builders)| {
-            builders.iter().any(|builder| declaration::placing(&builder.made).iter().any(|field| matches!(field.kind, ParameterKind::Kernel(zirbana::contract::Fill::Version))))
-        })
+        .filter(|(_, builders)| builders.iter().any(|builder| declaration::placing(&builder.made).iter().any(|field| matches!(field.kind, ParameterKind::Kernel(zirbana::contract::Fill::Version)))))
         .map(|(module, _)| module.package)
         .unique()
         .map(|package| {

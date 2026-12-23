@@ -45,11 +45,7 @@ fn path(dependency: &TomlDependency) -> Option<&str> {
 
 fn manifest_deps(root: &str, at: &str, manifest: &TomlManifest, workspace: &TomlWorkspace) -> Result<Vec<String>, ImageError> {
     let top = [manifest.dependencies.as_ref(), manifest.dev_dependencies(), manifest.build_dependencies()];
-    let target = manifest
-        .target
-        .iter()
-        .flat_map(BTreeMap::values)
-        .flat_map(|platform| [platform.dependencies.as_ref(), platform.dev_dependencies(), platform.build_dependencies()]);
+    let target = manifest.target.iter().flat_map(BTreeMap::values).flat_map(|platform| [platform.dependencies.as_ref(), platform.dev_dependencies(), platform.build_dependencies()]);
     let declared = top.into_iter().chain(target).flatten().flatten().filter_map(|(name, dep)| match dep {
         InheritableDependency::Value(value) => path(value).map(|relative| join_within(at, relative)),
         InheritableDependency::Inherit(_) => path(workspace.dependencies.as_ref()?.get(name)?).map(|relative| join_within(root, relative)),
@@ -60,7 +56,8 @@ fn manifest_deps(root: &str, at: &str, manifest: &TomlManifest, workspace: &Toml
         .flat_map(BTreeMap::values)
         .flat_map(BTreeMap::values)
         .chain(manifest.replace.iter().flat_map(BTreeMap::values))
-        .filter_map(path).map(|relative| join_within(at, relative));
+        .filter_map(path)
+        .map(|relative| join_within(at, relative));
     declared.chain(patched).collect()
 }
 
@@ -87,17 +84,20 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     let mut root_manifest = parse(root_file, root_data)?;
     let workspace = root_manifest.workspace.take().unwrap_or_default();
     let patterns = |paths: &Option<Vec<String>>| {
-        paths.iter().flatten().map(|pattern| {
-            let pattern = join_within(&Pattern::escape(&root), pattern)?;
-            Pattern::new(&pattern).map_err(|source| ImageError::WorkspacePattern { pattern, source })
-        }).collect::<Result<Vec<_>, _>>()
+        paths
+            .iter()
+            .flatten()
+            .map(|pattern| {
+                let pattern = join_within(&Pattern::escape(&root), pattern)?;
+                Pattern::new(&pattern).map_err(|source| ImageError::WorkspacePattern { pattern, source })
+            })
+            .collect::<Result<Vec<_>, _>>()
     };
     let members = patterns(&workspace.members)?;
     let excluded = patterns(&workspace.exclude)?;
     let options = MatchOptions { require_literal_separator: true, ..MatchOptions::new() };
     let includes = |at: &str| {
-        members.iter().any(|pattern| pattern.matches_with(at, options))
-            && !excluded.iter().any(|pattern| Path::new(at).ancestors().any(|parent| pattern.matches_path_with(parent, options)))
+        members.iter().any(|pattern| pattern.matches_with(at, options)) && !excluded.iter().any(|pattern| Path::new(at).ancestors().any(|parent| pattern.matches_path_with(parent, options)))
     };
     let mut pending = all.keys().copied().filter(|&at| includes(at)).collect::<BTreeSet<_>>();
     let dependencies = |at: &str, manifest: &TomlManifest| {
@@ -108,7 +108,8 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     let mut parsed = BTreeMap::from([(base, root_manifest)]);
     while let Some(at) = pending.pop_first() {
         if let std::collections::btree_map::Entry::Vacant(entry) = parsed.entry(at)
-            && let Some(&(file, data)) = all.get(at) {
+            && let Some(&(file, data)) = all.get(at)
+        {
             let manifest = parse(file, data)?;
             pending.extend(dependencies(at, &manifest)?);
             entry.insert(manifest);
@@ -129,9 +130,7 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     let crates = crates.collect::<Vec<_>>();
     let app = crates.iter().find(|(at, _, _)| *at == folder).map(|(_, name, _)| name);
     let selected = app.ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(folder), root: PathBuf::from(&root) })?;
-    let linked = reach(*selected, |key| {
-        Ok::<_, ImageError>(packages.get(key).into_iter().flat_map(|package| package.dependencies.iter().flatten()).filter_map(resolved))
-    })?;
+    let linked = reach(*selected, |key| Ok::<_, ImageError>(packages.get(key).into_iter().flat_map(|package| package.dependencies.iter().flatten()).filter_map(resolved)))?;
     let (sources, outside) = crates.into_iter().partition::<Vec<_>, _>(|(_, name, _)| linked.contains(name));
     let manifests = iter::chain(&sources, &outside).filter(|(at, _, _)| *at != root).filter_map(|(at, _, _)| all.get(at).map(|(path, _)| (*path).to_owned())).collect();
     let stubs = outside.into_iter().flat_map(|(at, _, manifest)| {

@@ -13,28 +13,26 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Digest;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::{DockerError, Held, Holder};
-use zirbana_docker::project::{Project, project};
-use zirbana_docker::rollout::{gone, inspect_container};
 use zirbana::definition::Document;
 use zirbana::identity::{Id, Kind, ProcessReference};
 use zirbana::names::Name;
 use zirbana::process::Ready;
-use zirbana_state::unit::Revision;
-use zirbana_state::environment::{DeploymentIdentity, Snapshot, StateBasis};
+use zirbana_docker::endpoint::{Docker, dialed};
+use zirbana_docker::project::{Project, project};
+use zirbana_docker::replacement::renamed;
+use zirbana_docker::rollout::{gone, inspect_container};
+use zirbana_docker::{DockerError, Held, Holder};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
 
-use zirbana_docker::replacement::renamed;
-use crate::application::replacement::{historical, interrupts, restage, retain};
-use crate::application::process::process_name;
-use crate::host::{Host, Run, processors};
-use crate::inventory::access_inputs;
-use zirbana_state::environment::ClaimStore;
-use crate::remote::{environment_store, server};
 use crate::DeploymentError;
-use crate::host::released;
+use crate::application::process::process_name;
+use crate::application::replacement::{historical, interrupts, restage, retain};
+use crate::host::{Host, Run, processors, released};
+use crate::inventory::access_inputs;
+use crate::remote::{environment_store, server};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -108,9 +106,17 @@ pub enum RestoreError {
     #[error("the saved rollback for {0} no longer agrees with the deployment")]
     Changed(Name),
     #[error("could not read rollback plan {}", path.display())]
-    Read { path: PathBuf, #[source] source: io::Error },
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("could not write rollback plan {}", path.display())]
-    Save { path: PathBuf, #[source] source: io::Error },
+    Save {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 impl From<RestoreError> for DeploymentError {
@@ -134,11 +140,22 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     let basis = state.basis()?;
     let backend = document.backend.clone();
     if let Some((from, to)) = history(&state, current).filter(|(_, to)| state.pending().is_none() && requested.is_none_or(|wanted| wanted == to.id || wanted == current.id)) {
-        return Ok((Rollback { backend, environment: environment.clone(), current: from, active: from, ingress: from, target: to, revision: current, basis, changes: Vec::new(), completed: true }, None));
+        return Ok((
+            Rollback { backend, environment: environment.clone(), current: from, active: from, ingress: from, target: to, revision: current, basis, changes: Vec::new(), completed: true },
+            None,
+        ));
     }
     let fresh = || proposed.unwrap_or_else(|| Revision::new(host.started));
-    let choose = || observed.revisions.iter().copied().skip_while(|candidate| *candidate != current).skip(1)
-        .find(|candidate| requested.is_none_or(|wanted| wanted == candidate.id)).ok_or_else(|| requested.map_or(RestoreError::NoHistory, RestoreError::UnknownRevision));
+    let choose = || {
+        observed
+            .revisions
+            .iter()
+            .copied()
+            .skip_while(|candidate| *candidate != current)
+            .skip(1)
+            .find(|candidate| requested.is_none_or(|wanted| wanted == candidate.id))
+            .ok_or_else(|| requested.map_or(RestoreError::NoHistory, RestoreError::UnknownRevision))
+    };
     let (active, target, revision) = match state.pending() {
         Some(pending) => match history(&state, pending.revision) {
             Some((from, to)) => requested.is_none_or(|wanted| wanted == to.id).then_some((from, to, pending.revision)).ok_or(RestoreError::InProgress(to))?,
@@ -166,9 +183,9 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     (guard == evidence(&prior, target)?).then_some(()).ok_or(RestoreError::Infrastructure(target))?;
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| {
         (crossed.contains(&id.revision) || active != current && id.revision == active)
-            && matches!(id.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }) && !entry.receipts().is_empty()
-    })
-    {
+            && matches!(id.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. })
+            && !entry.receipts().is_empty()
+    }) {
         return Err(RestoreError::Work(Box::new(id.clone())).into());
     }
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| match (&id.target, id.action, entry.outcome()) {
@@ -180,11 +197,7 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
             OperationTarget::Ingress(owner) => owner.name(),
             _ => environment,
         };
-        let reason = if id.revision == revision {
-            format!("{} was rejected and cannot complete rollback", id.target)
-        } else {
-            format!("{} requires repair before rollback", id.target)
-        };
+        let reason = if id.revision == revision { format!("{} was rejected and cannot complete rollback", id.target) } else { format!("{} requires repair before rollback", id.target) };
         return Err(DeploymentError::Unsupported { target: machine.clone(), reason });
     }
     let ingress = crate::ingress::rollback_source(environment, &state, current, active)?;
@@ -194,9 +207,7 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
         running.extend(workloads(&state, active));
     }
     let retained = workloads(&prior, target);
-    let unsettled = (active != current).then(|| state.journal().for_revision(active)).into_iter().flatten().filter_map(|(id, operation)| {
-        operation.outcome().is_none().then(|| slot(id)).flatten()
-    });
+    let unsettled = (active != current).then(|| state.journal().for_revision(active)).into_iter().flatten().filter_map(|(id, operation)| operation.outcome().is_none().then(|| slot(id)).flatten());
     let slots = running.keys().chain(retained.keys()).cloned().chain(unsettled).collect::<BTreeSet<_>>();
     let required = slots.iter().map(|slot| slot.machine.name()).chain(&ingress_hosts).collect::<BTreeSet<_>>();
     let project = project(&document.backend, environment);
@@ -232,9 +243,7 @@ fn history(state: &Snapshot, revision: Revision) -> Option<(Revision, Revision)>
 
 const fn transition(revision: Revision) -> OperationId { OperationId { revision, target: OperationTarget::Release, action: OperationAction::Rollback } }
 
-fn evidence(state: &Snapshot, revision: Revision) -> Result<&Digest, RestoreError> {
-    guard(state, revision, true).ok_or(RestoreError::Infrastructure(revision))
-}
+fn evidence(state: &Snapshot, revision: Revision) -> Result<&Digest, RestoreError> { guard(state, revision, true).ok_or(RestoreError::Infrastructure(revision)) }
 
 fn guard(state: &Snapshot, revision: Revision, applied_only: bool) -> Option<&Digest> {
     state
@@ -253,30 +262,25 @@ fn running(container: &bollard::models::ContainerInspectResponse) -> bool {
 }
 
 fn ingress_dispatched(state: &Snapshot, revision: Revision) -> bool {
-    state.journal().for_revision(revision).any(|(id, entry)| {
-        matches!(id.target, OperationTarget::Ingress(_)) && (!entry.receipts().is_empty() || entry.outcome().is_some())
-    })
+    state.journal().for_revision(revision).any(|(id, entry)| matches!(id.target, OperationTarget::Ingress(_)) && (!entry.receipts().is_empty() || entry.outcome().is_some()))
 }
 
 async fn undo_restaged(restaged: &[(&Name, &Docker, &str, Option<&str>)], bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    gathered(
-        restaged.iter().map(|&(machine, docker, prior, stopped)| (machine, (docker, prior, stopped))),
-        bound,
-        async |_, (docker, prior, stopped)| {
-            gone(docker.stop_container(prior, None).await).map_err(DeploymentError::from)?;
-            if let Some(id) = stopped {
-                docker.start_container(id, None).await.map_err(DockerError::from)?;
-            }
-            Ok(())
-        },
-    )
+    gathered(restaged.iter().map(|&(machine, docker, prior, stopped)| (machine, (docker, prior, stopped))), bound, async |_, (docker, prior, stopped)| {
+        gone(docker.stop_container(prior, None).await).map_err(DeploymentError::from)?;
+        if let Some(id) = stopped {
+            docker.start_container(id, None).await.map_err(DockerError::from)?;
+        }
+        Ok(())
+    })
     .await
     .map(drop)
 }
 
 fn slot(id: &OperationId) -> Option<Slot> {
     match &id.target {
-        OperationTarget::Process { machine, app, process, replica } => Some(Slot { machine: machine.clone(), process: ProcessReference { app: app.clone(), process: process.clone() }, replica: *replica }),
+        OperationTarget::Process { machine, app, process, replica } =>
+            Some(Slot { machine: machine.clone(), process: ProcessReference { app: app.clone(), process: process.clone() }, replica: *replica }),
         _ => None,
     }
 }
@@ -286,8 +290,7 @@ fn workloads(state: &Snapshot, revision: Revision) -> BTreeMap<Slot, String> {
         .journal()
         .for_revision(revision)
         .filter_map(|(id, operation)| match (&id.target, id.action, operation.receipts().last(), operation.outcome()) {
-            (_, OperationAction::Apply, Some(NativeReceipt::Process { id: physical, .. }), Some(OperationOutcome::Applied)) =>
-                slot(id).map(|slot| (slot, physical.clone())),
+            (_, OperationAction::Apply, Some(NativeReceipt::Process { id: physical, .. }), Some(OperationOutcome::Applied)) => slot(id).map(|slot| (slot, physical.clone())),
             _ => None,
         })
         .collect()
@@ -383,19 +386,19 @@ impl Rollback {
                 .await?;
                 let guard = evidence(claim.state(), self.current)?.clone();
                 let direction = NativeReceipt::Rollback { from: self.active, to: self.target };
-                let operation = claim.update(|draft| {
-                    let now = Timestamp::now();
-                    if self.active != self.current && draft.pending().is_some_and(|pending| pending.revision == self.active) {
-                        let previous = OperationId { revision: self.active, target: OperationTarget::Release, action: OperationAction::Apply };
-                        draft.journal_mut().finish(&previous, OperationOutcome::Rejected { reason: format!("restoring release {}", self.target) }, now)?;
-                        draft.abandon_release();
-                    }
-                    let release = draft.begin_release(prepared.identity.clone(), OperationAction::Rollback, Some(direction), now)?;
-                    self.changes.iter().try_for_each(|change| {
-                        draft.journal_mut().intend(&change.operation(self.revision), now, Some(change.slot.machine.clone())).map(drop)
-                    })?;
-                    Ok::<_, zirbana_state::errors::StateFailure>(release)
-                }).await?;
+                let operation = claim
+                    .update(|draft| {
+                        let now = Timestamp::now();
+                        if self.active != self.current && draft.pending().is_some_and(|pending| pending.revision == self.active) {
+                            let previous = OperationId { revision: self.active, target: OperationTarget::Release, action: OperationAction::Apply };
+                            draft.journal_mut().finish(&previous, OperationOutcome::Rejected { reason: format!("restoring release {}", self.target) }, now)?;
+                            draft.abandon_release();
+                        }
+                        let release = draft.begin_release(prepared.identity.clone(), OperationAction::Rollback, Some(direction), now)?;
+                        self.changes.iter().try_for_each(|change| draft.journal_mut().intend(&change.operation(self.revision), now, Some(change.slot.machine.clone())).map(drop))?;
+                        Ok::<_, zirbana_state::errors::StateFailure>(release)
+                    })
+                    .await?;
                 let restaged = stream::iter(&observed)
                     .map(async |(change, docker, name, current, retained)| {
                         let machine = change.slot.machine.name();

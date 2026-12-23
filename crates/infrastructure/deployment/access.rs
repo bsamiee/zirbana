@@ -11,39 +11,38 @@ use bollard::query_parameters::LogsOptions;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
+use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
-use nonempty_collections::NEVec;
-use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::project::{Label, Project, labelled, project};
 use zirbana::catalog::Member;
 use zirbana::definition::Document;
 use zirbana::host::SYSTEM;
+use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::identity::{Id, Kind, LOCAL, Owner, ProcessReference};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::secret::Generated;
 use zirbana::service::Request;
-use zirbana_placement::connection::{Binding, Bindings};
-use zirbana::host::paths::{EngineHome, Location, Directory};
+use zirbana_docker::endpoint::{Docker, dialed};
+use zirbana_docker::project::{Label, Project, labelled, project};
 use zirbana_placement::PlanError;
+use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, InstanceForm};
+use zirbana_shares::errors::ShareFailure;
 use zirbana_ssh::SshError;
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::Privilege;
-use zirbana_shares::errors::ShareFailure;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_state::record::Record;
+use zirbana_terminal::TerminalError;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{CapturedExit, Termination};
-use zirbana_terminal::TerminalError;
 
 use crate::application::process::process_name;
-use crate::{Cancel, DeploymentError, DriverError};
 use crate::host::{Host, Run, processors};
 use crate::plan::{Target, local_resources};
-use crate::{inventory, remote};
+use crate::{Cancel, DeploymentError, DriverError, inventory, remote};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -164,12 +163,7 @@ impl Subject {
         let mut matches = Vec::new();
         match self {
             Self::Request { app, key, .. } => {
-                let requested = document
-                    .apps
-                    .iter()
-                    .find(|declared| declared.id.name() == app)
-                    .map(|app| Bindings::new(instances).get(app, key))
-                    .transpose()?.flatten();
+                let requested = document.apps.iter().find(|declared| declared.id.name() == app).map(|app| Bindings::new(instances).get(app, key)).transpose()?.flatten();
                 matches.extend(requested.and_then(|binding| match binding {
                     Binding::Service(binding) => Some((binding.instance, Some(binding.share), format!("request:{app}.{key}"))),
                     Binding::Process(_) => None,
@@ -214,18 +208,18 @@ impl Container {
             }
             _ => snapshot,
         };
-        let account = account.map(|(instance, user)| {
-            let stored = record.instances.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
-            let password = stored.share_secret(user, Generated::Password).ok_or_else(|| ShareFailure::Keyless { instance: instance.clone(), share: user.clone(), word: Generated::Password })?;
-            Ok::<_, DeploymentError>((user.as_str(), password.expose_secret()))
-        }).transpose()?;
+        let account = account
+            .map(|(instance, user)| {
+                let stored = record.instances.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
+                let password = stored.share_secret(user, Generated::Password).ok_or_else(|| ShareFailure::Keyless { instance: instance.clone(), share: user.clone(), word: Generated::Password })?;
+                Ok::<_, DeploymentError>((user.as_str(), password.expose_secret()))
+            })
+            .transpose()?;
         let (command, environment) = match (&self.client, account) {
             (Client::Shell, _) => (vec!["sh".to_owned()], None),
             (Client::Postgres(_), None) => (["psql", "-X", "-U", "postgres", "-d", "postgres"].map(str::to_owned).into(), None),
-            (Client::Postgres(_), Some((database, password))) => (
-                ["psql", "-X", "--host=127.0.0.1", "-U", database, "-d", database].map(str::to_owned).into(),
-                Some(vec![format!("PGPASSWORD={password}")]),
-            ),
+            (Client::Postgres(_), Some((database, password))) =>
+                (["psql", "-X", "--host=127.0.0.1", "-U", database, "-d", database].map(str::to_owned).into(), Some(vec![format!("PGPASSWORD={password}")])),
             (Client::Redis { member, .. }, None) => (vec![format!("{member}-cli")], None),
             (Client::Redis { member, .. }, Some((user, password))) => {
                 let variable = zirbana::catalog::redis::client_auth(*member).ok_or(ShareFailure::Unshared { member: *member })?;
@@ -307,10 +301,9 @@ impl Address {
         };
         let services = match (&self.subject, environment) {
             (Subject::Name(_) | Subject::Instance(_) | Subject::Request { .. }, scope) if referenced.is_none() => match scope {
-                Some(named) =>
-                    zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) }).and_then(|placement| {
-                        self.subject.services(document, &placement.resources.instances)
-                    }),
+                Some(named) => zirbana_placement::placement::placed(document, named)
+                    .map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
+                    .and_then(|placement| self.subject.services(document, &placement.resources.instances)),
                 None => local_resources(document).and_then(|resources| self.subject.services(document, &resources.instances)),
             },
             _ => Ok(BTreeMap::new()),
@@ -367,12 +360,11 @@ impl Address {
                     OperationTarget::Seed { app, process, .. } => (app, process, None),
                     _ => return None,
                 };
-                let targeted = matches!(&self.subject, Subject::Process { process: Some(_), .. } | Subject::Request { process: Some(_), .. })
-                    && self.subject.matches_process(app.name(), process, replica);
+                let targeted =
+                    matches!(&self.subject, Subject::Process { process: Some(_), .. } | Subject::Request { process: Some(_), .. }) && self.subject.matches_process(app.name(), process, replica);
                 let aliased = referenced.is_some_and(|target| &target.app == app && &target.process == process);
                 match (id.action, entry.machine(), entry.receipts().last()) {
-                    (OperationAction::Run, Some(owner), Some(NativeReceipt::Task { container, .. }))
-                        if owner.name() == machine && (targeted || aliased) =>
+                    (OperationAction::Run, Some(owner), Some(NativeReceipt::Task { container, .. })) if owner.name() == machine && (targeted || aliased) =>
                         Some((entry.at(), id.revision, container.as_str(), replica)),
                     _ => None,
                 }
@@ -440,24 +432,32 @@ pub async fn connect(run: &mut Run, document: &Document, target: &Target, host: 
 }
 
 pub async fn connect_captured(
-    run: &mut Run, document: &Document, target: &Target, host: &Host, address: &Address, command: &[OsString],
+    run: &mut Run,
+    document: &Document,
+    target: &Target,
+    host: &Host,
+    address: &Address,
+    command: &[OsString],
     (input, stdout, stderr): (Option<&[u8]>, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
 ) -> Result<CapturedExit<Cancel>, DeploymentError> {
-    let result = run.bounded(async || {
-        let destination = opened(document, target, host, address, command).await?;
-        destination.attach(command, Console::new(input.unwrap_or_default(), stdout, stderr, None)).await
-    }).await;
+    let result = run
+        .bounded(async || {
+            let destination = opened(document, target, host, address, command).await?;
+            destination.attach(command, Console::new(input.unwrap_or_default(), stdout, stderr, None)).await
+        })
+        .await;
     let mut exit = CapturedExit::new(None, None);
     match result {
         Ok(Termination::Exited(code)) => exit.code = Some(code.into()),
         Ok(Termination::Signalled(signal)) => exit.signal = Some(signal.as_raw()),
         Err(DeploymentError::Ended { cancel, .. }) => exit.interruption = Some(cancel),
-        Err(DeploymentError::Terminal(TerminalError::SendInput(error) | TerminalError::ReadInput(error))
-            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::SendInput(error) | TerminalError::ReadInput(error), .. })) => exit.input_error = Some(error),
-        Err(DeploymentError::Terminal(TerminalError::WriteOutput(error))
-            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteOutput(error), .. })) => exit.stdout_error = Some(error),
-        Err(DeploymentError::Terminal(TerminalError::WriteError(error))
-            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteError(error), .. })) => exit.stderr_error = Some(error),
+        Err(
+            DeploymentError::Terminal(TerminalError::SendInput(error) | TerminalError::ReadInput(error))
+            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::SendInput(error) | TerminalError::ReadInput(error), .. }),
+        ) => exit.input_error = Some(error),
+        Err(DeploymentError::Terminal(TerminalError::WriteOutput(error)) | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteOutput(error), .. })) =>
+            exit.stdout_error = Some(error),
+        Err(DeploymentError::Terminal(TerminalError::WriteError(error)) | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteError(error), .. })) => exit.stderr_error = Some(error),
         Err(error) => return Err(error),
     }
     Ok(exit)
@@ -476,7 +476,8 @@ async fn opened(document: &Document, target: &Target, host: &Host, address: &Add
             let execution = match command {
                 [] => container.execution(document, target, host, record).await?,
                 [_, ..] => {
-                    let argv = command.iter().map(|arg| arg.to_str().map(str::to_owned).ok_or_else(|| unavailable(&address.written, "Docker commands require UTF-8 arguments"))).collect::<Result<_, _>>()?;
+                    let argv =
+                        command.iter().map(|arg| arg.to_str().map(str::to_owned).ok_or_else(|| unavailable(&address.written, "Docker commands require UTF-8 arguments"))).collect::<Result<_, _>>()?;
                     ExecConfig { cmd: Some(argv), ..ExecConfig::default() }
                 }
             };
@@ -508,15 +509,25 @@ pub struct LogOptions {
 }
 
 pub async fn logs(
-    run: &mut Run, document: &Document, target: &Target, host: &Host, address: &Address,
-    request: LogOptions, output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
+    run: &mut Run,
+    document: &Document,
+    target: &Target,
+    host: &Host,
+    address: &Address,
+    request: LogOptions,
+    output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
 ) -> Result<(), DeploymentError> {
     let seconds = |time: Option<Timestamp>| {
         time.map(|at| i32::try_from(at.as_second()).map_err(|_| unavailable(&address.written, format!("{at} is outside Docker's log timestamp range")))).transpose().map(Option::unwrap_or_default)
     };
     let LogOptions { follow, timestamps, tail, since, until } = request;
     let options = LogsOptions {
-        stdout: true, stderr: true, follow, timestamps, since: seconds(since)?, until: seconds(until)?,
+        stdout: true,
+        stderr: true,
+        follow,
+        timestamps,
+        since: seconds(since)?,
+        until: seconds(until)?,
         tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
     };
     let (destination, _) = run.bounded(async || address.resolve(document, target, host, Intent::Logs).await).await?;

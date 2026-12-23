@@ -143,7 +143,9 @@ fn one_session_connection_recovers_after_distinct_malformed_frames() -> io::Resu
         let reply = receive(&mut connection)?;
         let id = reply.get("id").ok_or(ErrorKind::InvalidData)?.to_string();
         Ok((id, reply))
-    }).take(frames.len()).collect::<io::Result<BTreeMap<_, _>>>()?;
+    })
+    .take(frames.len())
+    .collect::<io::Result<BTreeMap<_, _>>>()?;
     assert_eq!(replies.len(), frames.len(), "each malformed request has exactly one reply");
     frames.into_iter().for_each(|(frame, id, code)| {
         let reply = replies.get(&id.to_string());

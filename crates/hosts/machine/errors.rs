@@ -58,10 +58,7 @@ impl From<&MachineError> for ExitCode {
     fn from(value: &MachineError) -> Self {
         match value {
             MachineError::Reading { .. } => Self::Protocol,
-            MachineError::GpuInventory { .. }
-            | MachineError::GpuAssignments { .. }
-            | MachineError::GpuCapacity { .. }
-            | MachineError::Unavailable { .. } => Self::Unavailable,
+            MachineError::GpuInventory { .. } | MachineError::GpuAssignments { .. } | MachineError::GpuCapacity { .. } | MachineError::Unavailable { .. } => Self::Unavailable,
             MachineError::Timeout { .. } => Self::TempFail,
             MachineError::Preparation { source, .. } => source.as_ref().into(),
             MachineError::Ssh(source) => source.into(),

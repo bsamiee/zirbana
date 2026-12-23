@@ -8,9 +8,8 @@ use rstest::rstest;
 use zirbana::application::Once;
 use zirbana::catalog::Member;
 use zirbana::category::Category;
-use zirbana::definition::Document;
+use zirbana::definition::{Document, DocumentError};
 use zirbana::environment::{Route, Target};
-use zirbana::definition::DocumentError;
 use zirbana::errors::{Refusal, Row, Subject};
 use zirbana::identity::{Id, Kind, ZoneId};
 use zirbana::measure::Size;
@@ -123,10 +122,7 @@ fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
     let environments = iter::chain([environment("production", &format!("{ZONE}{}{SEARCH}{production}", machines(&["web"])))], stage).collect::<Vec<_>>();
     let apex = Subject::from(Row::Route { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: None, path: None });
     let same_environment = !resize.is_empty() && production.is_empty();
-    let holding = by
-        .iter()
-        .map(|name| if same_environment { process(name, "web").map(Subject::Process) } else { thing(Kind::Environment, name) })
-        .collect::<Result<_, _>>()?;
+    let holding = by.iter().map(|name| if same_environment { process(name, "web").map(Subject::Process) } else { thing(Kind::Environment, name) }).collect::<Result<_, _>>()?;
     let want = NEBTreeSet::try_from_set(holding).map(|owners| Refusal::Duplicate { subject: apex, by: owners });
     let definition = backend(&apps, &environments)?;
     match want {
@@ -167,11 +163,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
     let mut evidence = observed(environment);
     evidence.machines.values_mut().zip(capacity).for_each(|(limit, cpus)| limit.cpus = Some(cpus));
     let placement = solved(&document, environment, evidence)?;
-    let actual = placement
-        .processes
-        .iter()
-        .map(|run| (run.process.clone(), run.on.iter().map(|(host, count)| (host.name().to_string(), count.get())).collect::<BTreeMap<_, _>>()))
-        .collect::<Vec<_>>();
+    let actual = placement.processes.iter().map(|run| (run.process.clone(), run.on.iter().map(|(host, count)| (host.name().to_string(), count.get())).collect::<BTreeMap<_, _>>())).collect::<Vec<_>>();
     let expected = ["box", "edge", "web"].into_iter().zip(want).filter(|(_, count)| *count > 0).map(|(host, count)| (host.to_owned(), count)).collect::<BTreeMap<_, _>>();
     assert_eq!(actual, [(process("portfolio", "work")?, expected)]);
     Ok(())
@@ -268,8 +260,7 @@ fn storage_proxy_follows_the_bucket_home(#[case] needs: &str, #[case] placement:
     let environment = document.environments.first().ok_or(Failure::Environment)?;
     let mut evidence = observed(environment);
     let (web, box_host) = (machine("web")?, machine("box")?);
-    evidence.addresses =
-        BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (box_host.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
+    evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (box_host.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let plan = solved(&document, environment, evidence)?;
     let proxies = plan.resources.instances.iter().filter(|instance| instance.category == Category::ReverseProxy).map(|instance| &instance.placed.form).collect::<Vec<_>>();
     let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { member: Member::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, Refusal>>()?;

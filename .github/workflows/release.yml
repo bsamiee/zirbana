@@ -121,7 +121,7 @@ jobs:
                   unzip -p dist/*.whl '*.data/scripts/zirbana' >dist/zirbana
                   jq -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
                       'include "release"; platform_manifest($version; $os; $cpu)' \
-                      packages/javascript/zirbana/package.json >dist/package.json
+                      sdks/typescript/zirbana/package.json >dist/package.json
                   duration=$SECONDS
                   read -r bin_kib _ < <(du -sk dist/zirbana)
                   whl_kib=0
@@ -178,8 +178,8 @@ jobs:
                   mkdir npm-tarballs/platforms npm-tarballs/main
                   npm pack platform/*/ --pack-destination npm-tarballs/platforms
                   pnpm install --frozen-lockfile
-                  pnpm exec tsc --build packages/javascript/zirbana
-                  manifest=packages/javascript/zirbana/package.json
+                  pnpm exec tsc --build sdks/typescript/zirbana
+                  manifest=sdks/typescript/zirbana/package.json
                   jq -L .github --arg version "$VERSION" 'include "release"; launcher_manifest($version; inputs)' \
                       "$manifest" platform/*/package.json >"$RUNNER_TEMP/package.json"
                   mv "$RUNNER_TEMP/package.json" "$manifest"
@@ -187,9 +187,9 @@ jobs:
             - name: Pack NuGet package
               background: true
               run: |-
-                  jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "packages/dotnet/Zirbana/runtimes/\(.rid)/native/zirbana"' <<<"$ENGINE_MATRIX" \
+                  jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "sdks/dotnet/Zirbana/runtimes/\(.rid)/native/zirbana"' <<<"$ENGINE_MATRIX" \
                     | xargs -n 2 install -D
-                  dotnet pack packages/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" --output nuget-packages
+                  dotnet pack sdks/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" --output nuget-packages
             - wait-all: true
             - name: Upload engine release assets
               uses: actions/upload-artifact@v7.0.2

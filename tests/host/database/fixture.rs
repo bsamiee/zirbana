@@ -17,10 +17,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Label, SessionHome, labelled};
 use zirbana::catalog::postgres::{EngineRole, POOLER, engine_role};
 use zirbana::host::paths::{EngineHome, Location};
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Label, SessionHome, labelled};
 use zirbana_leases::Client;
 
 use super::server::sqlstate;
@@ -188,11 +188,10 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     let own = sqlx::query_as::<_, (i64, f64)>(insert).bind("private").fetch_one(&mut mine).await?;
     let sibling = sqlx::query_as::<_, (i64, f64)>(insert).bind("sibling").fetch_one(&mut other).await?;
     assert_eq!((own, sibling), ((1, 4.0), (1, 4.0)), "both copies have independent identity sequences and the extension operator");
-    let grantees = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT pg_get_userbyid(a.grantee)::text FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.oid = 'notes'::regclass ORDER BY 1",
-    )
-    .fetch_all(&mut mine)
-    .await?;
+    let grantees =
+        sqlx::query_scalar::<_, String>("SELECT DISTINCT pg_get_userbyid(a.grantee)::text FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.oid = 'notes'::regclass ORDER BY 1")
+            .fetch_all(&mut mine)
+            .await?;
     assert_eq!(grantees, [one_names.user.clone(), engine_role(&one_names.user, EngineRole::Reader)]);
     sqlx::query("ALTER TABLE notes ADD COLUMN archived boolean DEFAULT true").execute(&mut mine).await?;
     let column = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attname = 'archived')";
@@ -266,8 +265,8 @@ await lines.next();
     let scope = SessionHome::new(EngineHome::User(home.path()))?;
     let cleanup = Cleanup::labelled(&docker, Label::Home, scope.to_string(), None);
     let project = tempfile::tempdir()?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = root.join("packages/javascript/zirbana");
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    let source = root.join("sdks/typescript/zirbana");
     let package = project.path().join("node_modules/zirbana");
     let platform = project.path().join("node_modules/@zirbana").join(cfg_select! {
         all(target_os = "macos", target_arch = "aarch64") => "cli-darwin-arm64",

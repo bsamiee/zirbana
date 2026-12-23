@@ -9,13 +9,13 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Digest, Os, Platform};
+use zirbana::catalog::Pin;
+use zirbana::names::Name;
+use zirbana::registry::Registry;
 use zirbana_docker::container::ImageSelector;
 use zirbana_docker::endpoint::{Daemon, Docker};
 use zirbana_docker::readiness::{DIGEST, PIN};
 use zirbana_docker::rollout::{Change, Steps, gone};
-use zirbana::catalog::Pin;
-use zirbana::names::Name;
-use zirbana::registry::Registry;
 
 use crate::errors::{Call, ImageError};
 use crate::registry::{Credential, Digests};
@@ -239,8 +239,7 @@ pub fn matches_platform(available: &Platform, wanted: &Platform) -> bool {
 }
 
 pub(crate) fn runnable_platform(platform: &Platform) -> bool {
-    !matches!(platform.os(), Os::Other(os) if os.is_empty() || os == "unknown")
-        && !matches!(platform.architecture(), Arch::Other(arch) if arch.is_empty() || arch == "unknown")
+    !matches!(platform.os(), Os::Other(os) if os.is_empty() || os == "unknown") && !matches!(platform.architecture(), Arch::Other(arch) if arch.is_empty() || arch == "unknown")
 }
 
 fn nonempty(value: Option<&str>) -> Option<&str> { value.filter(|text| !text.is_empty()) }

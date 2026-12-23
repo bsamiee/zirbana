@@ -19,22 +19,22 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::DockerError;
-#[cfg(target_os = "macos")]
-use zirbana::definition::{Project, Schema};
 #[cfg(target_os = "macos")]
 use zirbana::definition::DocumentError;
+#[cfg(target_os = "macos")]
+use zirbana::definition::{Project, Schema};
 #[cfg(target_os = "macos")]
 use zirbana::host::{Os, Scope};
 #[cfg(target_os = "macos")]
 use zirbana::local::Daemon;
 #[cfg(target_os = "macos")]
 use zirbana::process::{Keep, Restart, Start};
-#[cfg(target_os = "macos")]
-use zirbana_placement::resources::resolved;
+use zirbana_docker::DockerError;
+use zirbana_docker::endpoint::Docker;
 use zirbana_leases::SessionError;
 use zirbana_leases::server::wait_ready;
+#[cfg(target_os = "macos")]
+use zirbana_placement::resources::resolved;
 #[cfg(target_os = "macos")]
 use zirbana_service_manager::endpoint::Endpoint;
 #[cfg(target_os = "macos")]

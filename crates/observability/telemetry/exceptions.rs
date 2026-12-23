@@ -73,16 +73,8 @@ impl Exceptions {
         let deployment = || non_empty(resource, DEPLOYMENT_ID).map(str::to_owned);
         let message = || read(EXCEPTION_MESSAGE).map(str::to_owned);
         let group = match self.0.entry(identity.clone()) {
-            Entry::Vacant(slot) => slot.insert(ExceptionGroup {
-                identity,
-                first: at,
-                last: at,
-                span_events: 0,
-                log_records: 0,
-                latest_trace: trace,
-                message: message(),
-                first_deployment: deployment(),
-            }),
+            Entry::Vacant(slot) =>
+                slot.insert(ExceptionGroup { identity, first: at, last: at, span_events: 0, log_records: 0, latest_trace: trace, message: message(), first_deployment: deployment() }),
             Entry::Occupied(slot) => {
                 let group = slot.into_mut();
                 match at.cmp(&group.first) {

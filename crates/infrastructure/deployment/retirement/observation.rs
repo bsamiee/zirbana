@@ -3,17 +3,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, MountType};
 use itertools::Itertools;
-use zirbana_docker::project::{Label, Project, belongs, labelled, name, network, unit};
-use zirbana_docker::rollout::ProjectObservation;
 use zirbana::catalog::postgres::POOLER;
 use zirbana::identity::{Id, Kind, ProcessReference};
 use zirbana::names::{Domain, Name};
+use zirbana_docker::project::{Label, Project, belongs, labelled, name, network, unit};
+use zirbana_docker::rollout::ProjectObservation;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
+use super::Selection;
 use super::discovery::Runtime;
 use super::report::{Asset, Kept, Reason, Removal, Stage};
-use super::Selection;
 
 // --- [MODELS] ---------------------------------------------------------------------------
 
@@ -29,9 +29,7 @@ pub(super) fn protected(state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, BT
     let mut retained = BTreeMap::<_, BTreeSet<_>>::new();
     for (_, operations) in state.journal().releases().filter(|(_, operations)| {
         operations.iter().any(|(id, operation)| {
-            id.target == OperationTarget::Release
-                && matches!(id.action, OperationAction::Apply | OperationAction::Rollback)
-                && operation.outcome() == Some(&OperationOutcome::Applied)
+            id.target == OperationTarget::Release && matches!(id.action, OperationAction::Apply | OperationAction::Rollback) && operation.outcome() == Some(&OperationOutcome::Applied)
         })
     }) {
         for (id, operation) in operations {
@@ -97,15 +95,19 @@ pub(super) fn observed(
             let obsolete = matches!(selection, Selection::Obsolete);
             let current = |name| obsolete && desired.instances.contains(name);
             let routed = || {
-                retained.is_some_and(|ids| ids.contains(&asset.id)) || container.network_settings.iter().any(|network| {
-                    let direct = network.networks.iter().flat_map(HashMap::values)
-                        .flat_map(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address))
-                        .filter_map(|address| address.parse::<IpAddr>().ok())
-                        .any(|ip| local.iter().any(|socket| socket.ip() == ip.to_canonical()));
-                    direct || zirbana_docker::network::bindings(network.ports.as_ref()).any(|(key, address, published)| {
-                        key.ends_with("/tcp") && address.zip(published).is_some_and(|(ip, port)| upstreams.contains(&SocketAddr::new(ip, port.get())))
+                retained.is_some_and(|ids| ids.contains(&asset.id))
+                    || container.network_settings.iter().any(|network| {
+                        let direct = network
+                            .networks
+                            .iter()
+                            .flat_map(HashMap::values)
+                            .flat_map(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address))
+                            .filter_map(|address| address.parse::<IpAddr>().ok())
+                            .any(|ip| local.iter().any(|socket| socket.ip() == ip.to_canonical()));
+                        direct
+                            || zirbana_docker::network::bindings(network.ports.as_ref())
+                                .any(|(key, address, published)| key.ends_with("/tcp") && address.zip(published).is_some_and(|(ip, port)| upstreams.contains(&SocketAddr::new(ip, port.get()))))
                     })
-                })
             };
             let classify = |held, replacement, stage| match (held, replacement) {
                 (true, false) => Err(Reason::Declared),
@@ -146,11 +148,7 @@ pub(super) fn observed(
             })
         })
         .partition_result();
-    let frontends = staged
-        .iter()
-        .filter(|(step, _)| step.stage == Stage::ServiceFrontend)
-        .filter_map(|(step, instance)| instance.map(|name| (name, step.asset.id.clone())))
-        .into_group_map();
+    let frontends = staged.iter().filter(|(step, _)| step.stage == Stage::ServiceFrontend).filter_map(|(step, instance)| instance.map(|name| (name, step.asset.id.clone()))).into_group_map();
     let mut remove = staged
         .into_iter()
         .map(|(mut step, instance)| {
@@ -196,9 +194,11 @@ pub(super) fn observed(
         .journal()
         .iter()
         .filter_map(|(id, operation)| match (&id.target, id.action, operation.outcome()) {
-            (OperationTarget::Container { machine: owner, engine: observed_engine, identity } | OperationTarget::Network { machine: owner, engine: observed_engine, identity }, OperationAction::Retire, None)
-                if owner == machine && observed_engine == engine && !present(view, identity) =>
-                Some(id.clone()),
+            (
+                OperationTarget::Container { machine: owner, engine: observed_engine, identity } | OperationTarget::Network { machine: owner, engine: observed_engine, identity },
+                OperationAction::Retire,
+                None,
+            ) if owner == machine && observed_engine == engine && !present(view, identity) => Some(id.clone()),
             _ => None,
         })
         .collect();

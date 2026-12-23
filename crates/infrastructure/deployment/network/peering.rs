@@ -57,9 +57,7 @@ pub(super) async fn observe(
     Ok(observed)
 }
 
-fn target(left: &VirtualNetwork, right: &VirtualNetwork) -> OperationTarget {
-    OperationTarget::Peering { network: left.name.clone(), peer: right.name.clone() }
-}
+fn target(left: &VirtualNetwork, right: &VirtualNetwork) -> OperationTarget { OperationTarget::Peering { network: left.name.clone(), peer: right.name.clone() } }
 
 fn ordered<'definition>(left: &'definition VirtualNetwork, right: &'definition VirtualNetwork) -> (&'definition VirtualNetwork, &'definition VirtualNetwork) {
     if left.name <= right.name { (left, right) } else { (right, left) }
@@ -79,9 +77,7 @@ fn scopes<'scope>(
 }
 
 fn allocated(state: &Snapshot, name: &Name) -> Result<Instance, DeploymentError> {
-    retained::<Instance>(state, &OperationTarget::VirtualNetwork(name.clone()))?
-        .filter(|instance| instance.ready)
-        .ok_or_else(|| refuse(name, "the peering endpoint has no ready network receipt"))
+    retained::<Instance>(state, &OperationTarget::VirtualNetwork(name.clone()))?.filter(|instance| instance.ready).ok_or_else(|| refuse(name, "the peering endpoint has no ready network receipt"))
 }
 
 pub(super) fn routes(environment: &Environment, local: &VirtualNetwork, state: &Snapshot) -> Result<BTreeMap<ipnet::IpNet, NextHop>, DeploymentError> {
@@ -104,17 +100,22 @@ fn recorded(state: &Snapshot, target: &OperationTarget, network: &Name, provider
     if matches!(state.journal().latest(target), Some((id, operation)) if id.action == OperationAction::Retire && operation.outcome() == Some(&OperationOutcome::Applied)) {
         return Ok(None);
     }
-    state.journal().latest_where(target, |id, _| id.action == OperationAction::Create)
+    state
+        .journal()
+        .latest_where(target, |id, _| id.action == OperationAction::Create)
         .and_then(|(_, operation)| operation.receipts().iter().rev().find(|receipt| matches!(receipt, NativeReceipt::ProviderAllocation { .. })))
         .map(|receipt| match receipt {
             NativeReceipt::ProviderAllocation { receipt, .. } if provider == Provider::Digitalocean && receipt.get("id").is_some() => {
                 let found: zirbana_vendors::network::digitalocean::Peering = serde_path_to_error::deserialize(receipt)?;
-                Ok(PeeringConnection { identities: vec![found.id.to_string()], state: match found.state {
-                    PeeringState::Active => PeeringStatus::Active,
-                    PeeringState::Provisioning => PeeringStatus::Provisioning,
-                    PeeringState::Deleting => PeeringStatus::Retiring,
-                    PeeringState::Unknown => PeeringStatus::Unknown,
-                } })
+                Ok(PeeringConnection {
+                    identities: vec![found.id.to_string()],
+                    state: match found.state {
+                        PeeringState::Active => PeeringStatus::Active,
+                        PeeringState::Provisioning => PeeringStatus::Provisioning,
+                        PeeringState::Deleting => PeeringStatus::Retiring,
+                        PeeringState::Unknown => PeeringStatus::Unknown,
+                    },
+                })
             }
             receipt => receipt.provider_data().map_err(DeploymentError::from)?.map(|(_, found)| found).ok_or_else(|| refuse(network, "the native peering receipt has no allocation")),
         })
@@ -123,7 +124,14 @@ fn recorded(state: &Snapshot, target: &OperationTarget, network: &Name, provider
 
 // --- [CONVERGENCE] ---------------------------------------------------------------------
 
-pub(super) async fn reconcile(backend: &Name, environment: &Environment, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
+pub(super) async fn reconcile(
+    backend: &Name,
+    environment: &Environment,
+    accounts: &Accounts,
+    revision: Revision,
+    claim: &mut Claim<'_>,
+    deadline: Instant,
+) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
     let mut failures = Vec::new();
     let mut active = BTreeSet::new();
     for local in &environment.networks {
@@ -131,15 +139,20 @@ pub(super) async fn reconcile(backend: &Name, environment: &Environment, account
             let result = async {
                 let (left, right) = ordered(local, declared(environment, remote)?);
                 let target = target(left, right);
-                let id = claim.state().journal().latest(&target).filter(|(id, _)| id.action == OperationAction::Create).map_or_else(
-                    || OperationId { revision, target: target.clone(), action: OperationAction::Create },
-                    |(id, _)| id.clone(),
-                );
+                let id = claim
+                    .state()
+                    .journal()
+                    .latest(&target)
+                    .filter(|(id, _)| id.action == OperationAction::Create)
+                    .map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Create }, |(id, _)| id.clone());
                 converge(backend, environment, accounts, claim, &id, deadline, true).await?.ok_or_else(|| refuse(&left.name, format!("{} is pending", id.target)))?;
                 Ok::<_, DeploymentError>((left.name.clone(), right.name.clone()))
-            }.await;
+            }
+            .await;
             match result {
-                Ok(pair) => { active.insert(pair); }
+                Ok(pair) => {
+                    active.insert(pair);
+                }
                 Err(error @ DeploymentError::Store(_)) => return Err(error),
                 Err(error) => failures.push((local.name.clone(), error)),
             }
@@ -156,11 +169,17 @@ pub(super) async fn repair(backend: &Name, environment: &Environment, accounts: 
 }
 
 pub(super) async fn retire_obsolete(backend: &Name, environment: &Environment, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<(), DeploymentError> {
-    let leave = environment.networks.iter().flat_map(|network| network.peers.iter().filter_map(|peer| {
-        let remote = environment.networks.iter().find(|remote| &remote.name == peer)?;
-        let (left, right) = ordered(network, remote);
-        Some((left.name.clone(), right.name.clone()))
-    })).collect::<BTreeSet<_>>();
+    let leave = environment
+        .networks
+        .iter()
+        .flat_map(|network| {
+            network.peers.iter().filter_map(|peer| {
+                let remote = environment.networks.iter().find(|remote| &remote.name == peer)?;
+                let (left, right) = ordered(network, remote);
+                Some((left.name.clone(), right.name.clone()))
+            })
+        })
+        .collect::<BTreeSet<_>>();
     let mut retiring = BTreeSet::new();
     for (id, _) in claim.state().journal().iter() {
         let OperationTarget::Peering { network, peer } = &id.target else { continue };
@@ -184,8 +203,7 @@ pub(super) async fn retire_obsolete(backend: &Name, environment: &Environment, a
             }
             _ => continue,
         };
-        let removed = converge(backend, environment, accounts, claim, &id, deadline, true).await
-            .and_then(|settled| settled.ok_or_else(|| refuse(&network, format!("{target} is still retiring"))));
+        let removed = converge(backend, environment, accounts, claim, &id, deadline, true).await.and_then(|settled| settled.ok_or_else(|| refuse(&network, format!("{target} is still retiring"))));
         match removed {
             Ok(()) => (),
             Err(error @ DeploymentError::Store(_)) => return Err(error),

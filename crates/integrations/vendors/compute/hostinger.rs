@@ -387,13 +387,7 @@ impl VpsClient {
             },
             Err(error) => return Err(error),
         };
-        Ok(Some(PurchaseReceipt {
-            server: Some(server.id),
-            pending_payment: prior.pending_payment && !configured(&ready, attempt),
-            attempt: Some(attempt),
-            setup_started: true,
-            ..prior.clone()
-        }))
+        Ok(Some(PurchaseReceipt { server: Some(server.id), pending_payment: prior.pending_payment && !configured(&ready, attempt), attempt: Some(attempt), setup_started: true, ..prior.clone() }))
     }
 
     async fn purchase_server(&self, attempt: Uuid, prior: Option<&PurchaseReceipt>, subscription: Option<&str>) -> Result<Option<VirtualMachine>, VendorsError> {

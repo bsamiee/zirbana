@@ -5,11 +5,11 @@ use clap::{Args, Subcommand};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
-use zirbana_deployment::continuity::{self, Archive, BackupError, Database};
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::{Host, Run};
 use zirbana::definition::Document;
 use zirbana::names::Name;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::continuity::{self, Archive, BackupError, Database};
+use zirbana_deployment::host::{Host, Run};
 
 use crate::errors::CliError;
 use crate::invocation::{EnvironmentReport, EnvironmentSelection, NamedReport, Outcome};
@@ -150,8 +150,7 @@ pub(crate) async fn verify(
 ) -> Result<continuity::Recovery, CliError> {
     let id = match archive {
         ArchiveId::Exact(id) => id,
-        ArchiveId::Latest =>
-            continuity::backups(run, document, environment, host, Some(database)).await?.first().map(|latest| latest.id).ok_or_else(|| CliError::ArchiveMissing(database.clone()))?,
+        ArchiveId::Latest => continuity::backups(run, document, environment, host, Some(database)).await?.first().map(|latest| latest.id).ok_or_else(|| CliError::ArchiveMissing(database.clone()))?,
     };
     Ok(continuity::restore(run, document, environment, host, database, id, machine).await?)
 }

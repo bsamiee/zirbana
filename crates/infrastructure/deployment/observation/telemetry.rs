@@ -61,11 +61,7 @@ impl Instrumentation<'_> {
             Source::Base(Base::Python(_)) => Some(("OTEL_PYTHON_LOG_CORRELATION", "true".to_owned())),
             Source::Base(Base::Rust(_) | Base::Dotnet(_)) | Source::Files(_) | Source::Image(_) => None,
         };
-        [("OTEL_SERVICE_NAME", self.service.to_owned()), (RESOURCE_ATTRIBUTES, attributes)]
-            .into_iter()
-            .chain(runtime)
-            .chain(exporters(self.settings).variables())
-            .collect()
+        [("OTEL_SERVICE_NAME", self.service.to_owned()), (RESOURCE_ATTRIBUTES, attributes)].into_iter().chain(runtime).chain(exporters(self.settings).variables()).collect()
     }
 }
 

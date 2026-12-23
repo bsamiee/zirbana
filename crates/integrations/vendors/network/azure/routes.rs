@@ -186,7 +186,9 @@ pub(crate) async fn next_hop(accounts: &Accounts, subscription: &str, parent: &s
         let held: Resource<NetworkInterface> = manager.get(endpoint).await?;
         held.properties.ok_or_else(|| missing(&id))
     }))
-    .await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
     let reachable = interfaces
         .into_iter()
         .filter(|interface| interface.enable_ip_forwarding == Some(true))
@@ -233,8 +235,7 @@ pub(crate) async fn reconcile(
     matches.ok_or_else(|| refuse(&name, "the route changed before the request"))?;
     let revision = previous.map(|route| route.version.as_deref().filter(|_| route.managed).ok_or_else(|| refuse(&name, "a recorded managed route and provider version are required"))).transpose()?;
     let body = match hop {
-        Some(expected @ NextHop::Address(_)) if current.as_ref().is_some_and(|route| route.managed && route.ready && route.next_hop.as_ref() == Some(expected)) =>
-            return Ok(Outcome::Ready(current)),
+        Some(expected @ NextHop::Address(_)) if current.as_ref().is_some_and(|route| route.managed && route.ready && route.next_hop.as_ref() == Some(expected)) => return Ok(Outcome::Ready(current)),
         Some(NextHop::Address(address)) => Some(json!({
             "properties": {
                 "addressPrefix": destination.to_string(),

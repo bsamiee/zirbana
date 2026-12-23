@@ -290,9 +290,8 @@ pub(in crate::compute) async fn applied(client: &Client, receipt: &Ec2AssetRecei
                 }),
                 Kind::Image => storage::find_image(client, id).await?.map(|native| {
                     let terminal = match native.state() {
-                        Some(state @ (ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Disabled | ImageState::Deregistered)) => {
-                            Some(format!("the machine image {id} is in state {}", state.as_str()))
-                        }
+                        Some(state @ (ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Disabled | ImageState::Deregistered)) =>
+                            Some(format!("the machine image {id} is in state {}", state.as_str())),
                         _ => None,
                     };
                     image(&native).map(|resource| (resource, terminal))
@@ -321,9 +320,8 @@ pub(in crate::compute) async fn applied(client: &Client, receipt: &Ec2AssetRecei
                 Err(error) if error.as_service_error().and_then(aws_sdk_ec2::error::ProvideErrorMetadata::code) == Some("InvalidVolumeModification.NotFound") => None,
                 result => Some(result.map_err(aws_error("observe the EBS volume modification"))?),
             };
-            let status = modifications
-                .as_ref()
-                .and_then(|output| output.volumes_modifications().iter().find(|modification| modification.volume_id() == Some(id) && modification.target_size() == Some(*size)));
+            let status =
+                modifications.as_ref().and_then(|output| output.volumes_modifications().iter().find(|modification| modification.volume_id() == Some(id) && modification.target_size() == Some(*size)));
             match status.and_then(|modification| modification.modification_state()) {
                 Some(VolumeModificationState::Failed) => Err(failed(format!("the EBS volume resize {id} failed: {}", status.and_then(|value| value.status_message()).unwrap_or_default()))),
                 Some(VolumeModificationState::Modifying) => Ok(false),
@@ -338,11 +336,8 @@ pub(in crate::compute) async fn applied(client: &Client, receipt: &Ec2AssetRecei
                 None => Ok(false),
             }
         }
-        Effect::Detach(instance) => Ok(live_volume(client, id)
-            .await?
-            .attachments()
-            .iter()
-            .all(|attachment| attachment.instance_id() != Some(instance) || attachment.state() == Some(&VolumeAttachmentState::Detached))),
+        Effect::Detach(instance) =>
+            Ok(live_volume(client, id).await?.attachments().iter().all(|attachment| attachment.instance_id() != Some(instance) || attachment.state() == Some(&VolumeAttachmentState::Detached))),
         Effect::Associate(interface) => match addresses::find(client, id).await? {
             None => Err(failed(format!("{id} is absent"))),
             Some(address) => match (address.network_interface_id(), address.association_id()) {

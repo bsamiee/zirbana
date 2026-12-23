@@ -1,7 +1,7 @@
 use core::assert_matches;
+use core::error::Error;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use core::error::Error;
 use std::io;
 use std::path::PathBuf;
 
@@ -27,7 +27,17 @@ const MIGRATOR: &str = "portfolio_db_owner";
 pub(super) fn owner(app: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::parse_name(app)?, key: "db".parse()? }) }
 
 pub(super) fn requested<'request>(owner: &'request Owner, spelling: &'request str) -> Desired<'request> {
-    Desired { owner, spelling, extensions: const { &BTreeSet::new() }, settings: const { &BTreeMap::new() }, folder: None, replicas: 1, work: &[], transfers: 0, sender_replicas: const { &BTreeMap::new() } }
+    Desired {
+        owner,
+        spelling,
+        extensions: const { &BTreeSet::new() },
+        settings: const { &BTreeMap::new() },
+        folder: None,
+        replicas: 1,
+        work: &[],
+        transfers: 0,
+        sender_replicas: const { &BTreeMap::new() },
+    }
 }
 
 pub(super) fn server(capacity: Capacity) -> Server { Server { free: Some(FREE), capacity, extension_changes: BTreeMap::new(), shares: BTreeMap::new() } }
@@ -76,9 +86,7 @@ fn approval_changes_affect_the_plan_but_only_sql_changes_the_content_receipt() -
     let declaration = |risks| Declaration { files: &sql, allow: risks };
     let empty = BTreeSet::new();
     let allowed = BTreeSet::from([SchemaRisk::DropType, SchemaRisk::DropColumn]);
-    let parsed = zirbana::wire::read::<zirbana::catalog::postgres::Structure>(
-        br#"{"folder":"sql","allow":["drop-column","drop-type","drop-column"]}"#,
-    )?;
+    let parsed = zirbana::wire::read::<zirbana::catalog::postgres::Structure>(br#"{"folder":"sql","allow":["drop-column","drop-type","drop-column"]}"#)?;
     assert_eq!(parsed.allow, allowed);
     assert_eq!(declaration(&empty).digest(), declaration(&allowed).digest());
     assert_ne!(declaration(&empty).input_digest(), declaration(&allowed).input_digest());
@@ -153,13 +161,18 @@ fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_rout
     let field = json!({"dependent":"api","prerequisite":"data","kind":"type","object":"data.status"});
     let method = json!({"dependent":"web","prerequisite":"data","kind":"routine","object":"data.f","signature":"(text)","view":"web.page"});
     let page = json!({"dependent":"web","prerequisite":"api","kind":"relation","object":"api.listing","view":"web.page"});
-    let live = catalog(json!([field,method,page]))?;
-    let desired = catalog(json!([method,page]))?;
+    let live = catalog(json!([field, method, page]))?;
+    let desired = catalog(json!([method, page]))?;
     let release = plan("api", json!([{"type":"view","operation":"alter","path":"api.listing","sql":"CREATE OR REPLACE VIEW listing AS SELECT 1"}]))?;
-    let drop = |parameter| plan("data", json!([
-        {"type":"function","operation":"alter","path":"data.f","sql":format!("DROP FUNCTION IF EXISTS f({parameter});")},
-        {"type":"domain","operation":"drop","path":"data.status","sql":"DROP DOMAIN status"}
-    ]));
+    let drop = |parameter| {
+        plan(
+            "data",
+            json!([
+                {"type":"function","operation":"alter","path":"data.f","sql":format!("DROP FUNCTION IF EXISTS f({parameter});")},
+                {"type":"domain","operation":"drop","path":"data.status","sql":"DROP DOMAIN status"}
+            ]),
+        )
+    };
     let apply = |data| live.order(&desired, PORTFOLIO, [("api", release.clone()), ("data", data)].into(), &BTreeSet::new());
     assert_eq!(apply(drop("integer")?)?.into_iter().map(|step| step.schema).collect::<Vec<_>>(), ["api", "data"]);
     assert_matches!(apply(drop("text")?), Err(ShareFailure::SchemaDependency { object, dependent, .. }) if object == "data.f" && dependent == "web");
@@ -300,7 +313,12 @@ fn database_changes_keep_native_prerequisites_in_order(
     let schema = files(&SAMPLE);
     let requested_extensions = wants_schema.then(|| Extension::from("vector")).into_iter().collect();
     let settings = settings.unwrap_or_default();
-    let wanted = Desired { folder: wants_schema.then_some(Declaration { files: &schema, allow: const { &BTreeSet::new() } }), extensions: &requested_extensions, settings: &settings, ..requested(&owner, PORTFOLIO) };
+    let wanted = Desired {
+        folder: wants_schema.then_some(Declaration { files: &schema, allow: const { &BTreeSet::new() } }),
+        extensions: &requested_extensions,
+        settings: &settings,
+        ..requested(&owner, PORTFOLIO)
+    };
     let proposals = upgrade.then(|| ExtensionChange { name: "vector".to_owned(), installed: None, version: "0.8.2".to_owned(), dependency: false });
     let observed = Server {
         free: Some(FREE * 2),
@@ -341,7 +359,10 @@ fn login_reconciliation_preserves_foreign_roles_and_precedes_database_work() -> 
         ("old_db", Login::Refused, None),
         ("old_db_owner", Login::Retired, None),
         ("foreign_db", Login::Occupied, None),
-    ].into_iter().map(|(role, login, connections)| (role.to_owned(), Role { login, connections })).collect();
+    ]
+    .into_iter()
+    .map(|(role, login, connections)| (role.to_owned(), Role { login, connections }))
+    .collect();
     let observed = Server {
         shares: BTreeMap::from([
             ("account".to_owned(), Observed { roles, database: None }),

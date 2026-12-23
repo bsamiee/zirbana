@@ -13,19 +13,19 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::{interval, timeout};
-use zirbana_docker::command::{Captured, ExecLimits, Temporary};
-use zirbana_docker::endpoint::{Docker, Store, observe_daemon};
-use zirbana_docker::{At, DockerError};
-use zirbana_docker::project::{Label, Project, labels};
-use zirbana_docker::readiness::{DIGEST, PIN};
 use zirbana::application::source::{Base, Crate, Dotnet, Package};
 use zirbana::names::Folder;
+use zirbana_build::ImageError;
 use zirbana_build::acquisition::{Image, spell_platform};
 use zirbana_build::closure::{self, Closure, Evaluation, Evaluator};
-use zirbana_build::ImageError;
 use zirbana_build::recipe::{Build, Dockerfile};
 use zirbana_build::snapshot::WorkingTree;
 use zirbana_build::solve::{App, build};
+use zirbana_docker::command::{Captured, ExecLimits, Temporary};
+use zirbana_docker::endpoint::{Docker, Store, observe_daemon};
+use zirbana_docker::project::{Label, Project, labels};
+use zirbana_docker::readiness::{DIGEST, PIN};
+use zirbana_docker::{At, DockerError};
 
 use crate::image::{commit, git_tree};
 use crate::support::cleanup::Cleanup;
@@ -84,7 +84,7 @@ const LONE: &[&str] = &["package.json", "pnpm-lock.yaml", "build.js"];
 const IMAGE: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
 async fn fixture(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host/fixtures/bases").join(case);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/host/fixtures/bases").join(case);
     stream::iter(files).then(async |&path| Ok((path.to_owned(), fs_err::tokio::read(root.join(path)).await?))).try_collect().await
 }
 
@@ -210,11 +210,26 @@ async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Resul
     write_fixture(&checkout, &snapshot).await?;
     let manager = snapshot.get("package.json").ok_or_else(|| io::Error::other("the pnpm fixture lacks its package manager declaration"))?;
     let manager = serde_json::from_slice::<PnpmManifest>(manager)?.package_manager;
-    let printed = ran(Command::new("npm").current_dir(&checkout).env("npm_config_cache", home.path().join("npm-cache"))
-        .args(["exec", "--yes", &format!("--package={manager}"), "--", "pnpm", "--filter", "{./apps/portfolio}...", "list", "--json", "--depth", "-1"])).await?;
+    let printed = ran(Command::new("npm").current_dir(&checkout).env("npm_config_cache", home.path().join("npm-cache")).args([
+        "exec",
+        "--yes",
+        &format!("--package={manager}"),
+        "--",
+        "pnpm",
+        "--filter",
+        "{./apps/portfolio}...",
+        "list",
+        "--json",
+        "--depth",
+        "-1",
+    ]))
+    .await?;
     let projects = serde_json::from_str::<Vec<PnpmProject>>(&printed)?;
     let checkout = fs_err::tokio::canonicalize(checkout).await?;
-    let listed = projects.into_iter().map(|PnpmProject { path }| Path::new(&path).strip_prefix(&checkout).map(|relative| relative.display().to_string()).map_err(io::Error::other)).collect::<io::Result<BTreeSet<_>>>()?;
+    let listed = projects
+        .into_iter()
+        .map(|PnpmProject { path }| Path::new(&path).strip_prefix(&checkout).map(|relative| relative.display().to_string()).map_err(io::Error::other))
+        .collect::<io::Result<BTreeSet<_>>>()?;
     assert_eq!(listed, ["apps/portfolio", "packages/ui"].map(str::to_owned).into(), "the native filter must distinguish the app's dependency from the unrelated workspace package");
     assert_eq!(read.sources, listed, "pnpm's `{{./apps/portfolio}}...` lists the closure's sources");
     Ok(())
@@ -238,11 +253,7 @@ async fn an_evaluation_reuses_identical_inputs_across_callers_and_cache_reopenin
     drop(evaluator);
     let reopened = Evaluator::new(home.path().to_owned());
     let repeated = run(&reopened, b"alpha\n", "/repo", "first").await?;
-    let (changed, moved, renamed) = tokio::try_join!(
-        run(&reopened, b"bravo\n", "/repo", "first"),
-        run(&reopened, b"alpha\n", "/", "first"),
-        run(&reopened, b"alpha\n", "/repo", "renamed"),
-    )?;
+    let (changed, moved, renamed) = tokio::try_join!(run(&reopened, b"bravo\n", "/repo", "first"), run(&reopened, b"alpha\n", "/", "first"), run(&reopened, b"alpha\n", "/repo", "renamed"),)?;
     let read_draw = |printed: &[u8], expected: &[u8]| {
         let tail = printed.strip_prefix(expected).ok_or_else(|| io::Error::other(format!("expected {} before the nonce, got {}", expected.escape_ascii(), printed.escape_ascii())))?;
         let draw = core::str::from_utf8(tail).map_err(io::Error::other)?.split_ascii_whitespace().collect::<String>();
@@ -375,26 +386,44 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
         let platform = observe_daemon(&engine).await?.platform;
         let requested = Some(spell_platform(&platform));
         let curl = Image::from_reference(PIN, DIGEST).acquire_for(&engine, &platform).await?;
-        let server = Temporary::create(&engine, ContainerCreateBody {
-            image: Some(tag.clone()),
-            env: Some(vec!["SERVER_ROOT=/public".to_owned()]),
-            labels: Some(labels(&project)),
-            ..ContainerCreateBody::default()
-        }, requested.clone()).await?;
+        let server = Temporary::create(
+            &engine,
+            ContainerCreateBody { image: Some(tag.clone()), env: Some(vec!["SERVER_ROOT=/public".to_owned()]), labels: Some(labels(&project)), ..ContainerCreateBody::default() },
+            requested.clone(),
+        )
+        .await?;
         engine.start_container(server.id(), None).await?;
         let command = [
-            "--silent", "--retry", "5", "--retry-connrefused", "--retry-max-time", "15", "--max-time", "5",
-            "--write-out", "%{http_code}\\n", "--output", "-", "http://127.0.0.1:80/",
-            "--output", "/dev/null", "http://127.0.0.1:80/notes.txt",
+            "--silent",
+            "--retry",
+            "5",
+            "--retry-connrefused",
+            "--retry-max-time",
+            "15",
+            "--max-time",
+            "5",
+            "--write-out",
+            "%{http_code}\\n",
+            "--output",
+            "-",
+            "http://127.0.0.1:80/",
+            "--output",
+            "/dev/null",
+            "http://127.0.0.1:80/notes.txt",
         ];
-        let probe = Temporary::create(&engine, ContainerCreateBody {
-            image: Some(curl.id.to_string()),
-            entrypoint: Some(vec!["curl".to_owned()]),
-            cmd: Some(command.map(str::to_owned).to_vec()),
-            labels: Some(labels(&project)),
-            host_config: Some(HostConfig { network_mode: Some(format!("container:{}", server.id())), ..HostConfig::default() }),
-            ..ContainerCreateBody::default()
-        }, requested).await?;
+        let probe = Temporary::create(
+            &engine,
+            ContainerCreateBody {
+                image: Some(curl.id.to_string()),
+                entrypoint: Some(vec!["curl".to_owned()]),
+                cmd: Some(command.map(str::to_owned).to_vec()),
+                labels: Some(labels(&project)),
+                host_config: Some(HostConfig { network_mode: Some(format!("container:{}", server.id())), ..HostConfig::default() }),
+                ..ContainerCreateBody::default()
+            },
+            requested,
+        )
+        .await?;
         let answered = probe.run(ExecLimits { .. }).await;
         let released_probe = probe.close().await;
         let released_server = server.close().await;

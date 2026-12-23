@@ -7,7 +7,7 @@
     lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       packages =
         let
-          inventory = builtins.fromTOML (builtins.readFile ../crates/definition/project/images.toml);
+          inventory = builtins.fromTOML (builtins.readFile ../../crates/definition/project/images.toml);
           pin = builtins.match "(.+):([0-9]+)@.+" inventory.postgres;
           major = builtins.elemAt pin 1;
           postgresql = pkgs."postgresql_${major}";
@@ -129,7 +129,7 @@
               };
               patches = [
                 ./pgschema-postgres-19.patch
-                ./pgschema-declaration.patch
+                ./pgschema.patch
               ];
               doCheck = false;
             }

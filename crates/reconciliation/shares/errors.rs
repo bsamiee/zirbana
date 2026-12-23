@@ -189,11 +189,7 @@ impl From<&ShareFailure> for ExitCode {
                 },
                 sqlx::Error::Configuration(_) => Self::Config,
                 sqlx::Error::InvalidArgument(_) => Self::DataErr,
-                sqlx::Error::Protocol(_)
-                | sqlx::Error::ColumnNotFound(_)
-                | sqlx::Error::ColumnIndexOutOfBounds { .. }
-                | sqlx::Error::ColumnDecode { .. }
-                | sqlx::Error::Decode(_) => Self::Protocol,
+                sqlx::Error::Protocol(_) | sqlx::Error::ColumnNotFound(_) | sqlx::Error::ColumnIndexOutOfBounds { .. } | sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => Self::Protocol,
                 _ => Self::Unavailable,
             },
             ShareFailure::Redis { source, .. } => match source.kind() {

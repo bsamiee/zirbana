@@ -9,25 +9,25 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::OnceCell;
-use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana::application::{App, Once, Setting, app_secret};
 use zirbana::application::source::Source;
+use zirbana::application::{App, Once, Setting, app_secret};
 use zirbana::definition::Document;
 use zirbana::environment::Environment;
 use zirbana::identity::{Id, Kind};
 use zirbana::names::Name;
-use zirbana_build::acquisition::Image;
 use zirbana_build::ImageError;
+use zirbana_build::acquisition::Image;
 use zirbana_build::transfer::Archive;
+use zirbana_docker::endpoint::{Daemon, Docker};
 use zirbana_placement::resources::Run;
 use zirbana_ssh::connection::Connection;
-use zirbana_state::unit::Revision;
-use zirbana_state::environment::{DeploymentIdentity, Claim, Snapshot};
+use zirbana_state::environment::{Claim, DeploymentIdentity, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
+use zirbana_state::unit::Revision;
 
+use crate::DeploymentError;
 use crate::application::image::{self, BuildInput, Runnable};
 use crate::application::{LaunchFailure, plain};
-use crate::DeploymentError;
 use crate::host::Host;
 
 // --- [RELEASE] --------------------------------------------------------------------------
@@ -67,8 +67,7 @@ impl<'definition> Release<'definition> {
         let resumed = state.pending().or_else(|| state.applied()).is_some_and(|current| current.revision == revision);
         let ambiguous = state.journal().unsettled().filter(|(id, _)| id.revision != revision).find(|(id, entry)| match (&id.target, id.action, entry.receipts().first()) {
             (OperationTarget::Seed { app, process, .. }, OperationAction::Run, Some(NativeReceipt::Task { .. })) => !reusable_seed(state, runs, resumed, (id, entry), (app, process)),
-            (OperationTarget::Task { .. }, OperationAction::Run, Some(NativeReceipt::Task { .. }))
-            | (OperationTarget::Ingress(_), OperationAction::Publish, Some(NativeReceipt::Route { .. })) => true,
+            (OperationTarget::Task { .. }, OperationAction::Run, Some(NativeReceipt::Task { .. })) | (OperationTarget::Ingress(_), OperationAction::Publish, Some(NativeReceipt::Route { .. })) => true,
             _ => false,
         });
         if let Some((id, entry)) = ambiguous {
@@ -145,29 +144,31 @@ impl<'definition> Release<'definition> {
                     claim.intend(operation, Timestamp::now(), Some((*machine).clone())).await?;
                 }
                 let archive = OnceCell::new();
-                let replicated = stream::iter(replicas).map(async |(machine, destination, daemon, operation, saved)| {
-                    let resident: Result<_, ImageError> = try {
-                        let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
-                        let runnable = match (known, &app.source) {
-                            (Some(held), _) => held,
-                            (None, _) if core::ptr::eq(source, destination) => image.clone(),
-                            (None, Source::Image(declared)) => {
-                                let reference = declared.reference();
-                                let pinned = images.get(reference).ok_or_else(|| ImageError::Unanswered { subject: reference.to_string() })?;
-                                image::selected(pinned.acquire_for(destination, platform).await?)
-                            }
-                            (None, _) => {
-                                let archive = archive.get_or_try_init(|| Archive::export(source, platform, digest)).await?;
-                                image::selected(archive.import(destination, daemon).await?)
-                            }
+                let replicated = stream::iter(replicas)
+                    .map(async |(machine, destination, daemon, operation, saved)| {
+                        let resident: Result<_, ImageError> = try {
+                            let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
+                            let runnable = match (known, &app.source) {
+                                (Some(held), _) => held,
+                                (None, _) if core::ptr::eq(source, destination) => image.clone(),
+                                (None, Source::Image(declared)) => {
+                                    let reference = declared.reference();
+                                    let pinned = images.get(reference).ok_or_else(|| ImageError::Unanswered { subject: reference.to_string() })?;
+                                    image::selected(pinned.acquire_for(destination, platform).await?)
+                                }
+                                (None, _) => {
+                                    let archive = archive.get_or_try_init(|| Archive::export(source, platform, digest)).await?;
+                                    image::selected(archive.import(destination, daemon).await?)
+                                }
+                            };
+                            match saved {
+                                Some(expected) if runnable.selector.digest != expected => Err(ImageError::Moved { image: app.id.to_string(), digest: expected }),
+                                _ => Ok(runnable),
+                            }?
                         };
-                        match saved {
-                            Some(expected) if runnable.selector.digest != expected => Err(ImageError::Moved { image: app.id.to_string(), digest: expected }),
-                            _ => Ok(runnable),
-                        }?
-                    };
-                    (machine, operation, resident)
-                }).buffer_unordered(bound.get());
+                        (machine, operation, resident)
+                    })
+                    .buffer_unordered(bound.get());
                 let mut replicated = std::pin::pin!(replicated);
                 let mut rejected = Vec::new();
                 while let Some((machine, operation, resident)) = replicated.next().await {
@@ -193,12 +194,9 @@ pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run]) -> R
 
 fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
     resumed
-        && runs.iter().any(|run| {
-            run.process.app == *app
-                && run.process.process == *process
-                && matches!(run.once, Once::Seed { .. })
-                && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine)
-        })
+        && runs
+            .iter()
+            .any(|run| run.process.app == *app && run.process.process == *process && matches!(run.once, Once::Seed { .. }) && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine))
         && state.journal().latest_where(&id.target, |other, _| other.action == OperationAction::Run).is_some_and(|(latest, _)| latest == id)
         && state.journal().for_revision(id.revision).try_fold(false, |seeded, (entry_id, _)| match entry_id.target {
             OperationTarget::DatabaseSeed { .. } => Some(true),
@@ -233,6 +231,4 @@ async fn resident<'docker, 'digest>(platform: &Platform, sources: impl IntoItera
     unobserved.map_or(Ok(None), Err)
 }
 
-pub(crate) fn app_failure(app: &App, source: DeploymentError) -> DeploymentError {
-    DeploymentError::Applications(NEVec::new(LaunchFailure { app: app.id.name().clone(), source: Box::new(source) }))
-}
+pub(crate) fn app_failure(app: &App, source: DeploymentError) -> DeploymentError { DeploymentError::Applications(NEVec::new(LaunchFailure { app: app.id.name().clone(), source: Box::new(source) })) }

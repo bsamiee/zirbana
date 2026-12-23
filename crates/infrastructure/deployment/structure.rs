@@ -11,17 +11,17 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time;
-use zirbana_docker::archive::written;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Project, labels, network};
-use zirbana_docker::command::{ExecLimits, Temporary};
-use zirbana::catalog::postgres::{EngineRole, PASSWORD, PORT, SchemaRisk, USER, engine_role};
 use zirbana::catalog::Upload;
+use zirbana::catalog::postgres::{EngineRole, PASSWORD, PORT, SchemaRisk, USER, engine_role};
 use zirbana::names::Name;
 use zirbana::secret::Generated;
-use zirbana_shares::postgres::structure::{Catalog, SchemaPlan};
+use zirbana_docker::DockerError;
+use zirbana_docker::archive::written;
+use zirbana_docker::command::{ExecLimits, Temporary};
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Project, labels, network};
 use zirbana_shares::postgres::MAINTENANCE;
+use zirbana_shares::postgres::structure::{Catalog, SchemaPlan};
 use zirbana_state::record::draw;
 
 use crate::DriverError;
@@ -52,13 +52,7 @@ pub(super) struct Client<'server> {
 }
 
 impl Client<'_> {
-    async fn execute<'arg>(
-        &self,
-        program: &'arg str,
-        arguments: impl IntoIterator<Item = &'arg str>,
-        stdin: Option<&[u8]>,
-        additional: Option<String>,
-    ) -> Result<Vec<u8>, DriverError> {
+    async fn execute<'arg>(&self, program: &'arg str, arguments: impl IntoIterator<Item = &'arg str>, stdin: Option<&[u8]>, additional: Option<String>) -> Result<Vec<u8>, DriverError> {
         let options = self.options.iter().format_with(" ", |(name, value), out| out(&format_args!("-c {name}={value}")));
         let environment = [
             format!("PGHOST={}", self.host),
@@ -75,9 +69,7 @@ impl Client<'_> {
         Ok(docker.capture(id, config, stdin, limits).await?.success(id, program.to_owned())?)
     }
 
-    pub(super) async fn run(&self, program: &str, arguments: &[&str]) -> Result<Vec<u8>, DriverError> {
-        self.execute(program, arguments.iter().copied(), None, None).await
-    }
+    pub(super) async fn run(&self, program: &str, arguments: &[&str]) -> Result<Vec<u8>, DriverError> { self.execute(program, arguments.iter().copied(), None, None).await }
 
     pub(super) async fn psql(&self, sql: &[u8], options: &[&str]) -> Result<Vec<u8>, DriverError> {
         let args = ["-XqAt", "-v", "ON_ERROR_STOP=1"].into_iter().chain(options.iter().copied());
@@ -148,20 +140,8 @@ pub(crate) async fn prepare(
         written(docker, helper.id, "/tmp/pgschema.toml", USER, CONFIG).await?;
         let mut prepared = BTreeMap::new();
         for name in prior.names.union(&desired.names) {
-            let options = [
-                "--plan-db-state",
-                "--plan-host",
-                shadow.host,
-                "--plan-db",
-                shadow.database,
-                "--plan-user",
-                shadow.user,
-                "--plan-sslmode",
-                "disable",
-                "--output-json",
-                "stdout",
-                "--no-color",
-            ];
+            let options =
+                ["--plan-db-state", "--plan-host", shadow.host, "--plan-db", shadow.database, "--plan-user", shadow.user, "--plan-sslmode", "disable", "--output-json", "stdout", "--no-color"];
             let native = target.pgschema("plan", name, &options, Some(shadow.password)).await?;
             if let Some(plan) = SchemaPlan::decode(name.clone(), native).map_err(io::Error::other)? {
                 prepared.insert(name.as_str(), plan);
@@ -186,7 +166,8 @@ pub(crate) async fn apply(docker: &Docker, project: &Project, instance: &Name, d
                 written(docker, helper.id, "/tmp/plan.json", USER, plan.native()).await?;
                 target.pgschema("apply", &plan.schema, &["--plan", "/tmp/plan.json", "--auto-approve"], None).await?;
                 Ok(())
-            }.await;
+            }
+            .await;
             applied.map_err(|source| DriverError::SchemaApply {
                 database: database.to_owned(),
                 schema: plan.schema.clone(),
@@ -245,7 +226,9 @@ pub(super) async fn with_helper<T>(
             let uploads = if command.contains(&postgres::argument()) {
                 let config = zirbana_docker::archive::read(docker, &container, postgres::CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing PostgreSQL configuration for {container}")))?;
                 vec![postgres::upload(config), postgres::access()]
-            } else { Vec::new() };
+            } else {
+                Vec::new()
+            };
             helper(docker, server(image, endpoint, password, database, lifespan, command), &uploads, true, until, run).await
         }
         HelperMode::Client => {
@@ -256,7 +239,13 @@ pub(super) async fn with_helper<T>(
     }
 }
 
-pub(super) async fn with_restoration<T>(docker: &Docker, image: &str, password: &SecretString, lifespan: Duration, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, DriverError>) -> Result<T, DriverError> {
+pub(super) async fn with_restoration<T>(
+    docker: &Docker,
+    image: &str,
+    password: &SecretString,
+    lifespan: Duration,
+    run: impl AsyncFnOnce(Helper<'_>) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
     let body = server(image.to_owned(), "none".to_owned(), password, "postgres", lifespan, vec!["postgres".to_owned()]);
     helper(docker, body, &[], true, time::Instant::now() + lifespan, run).await
 }

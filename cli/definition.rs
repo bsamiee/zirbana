@@ -7,10 +7,9 @@ use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use zirbana_deployment::DeploymentError;
-use zirbana::definition::Document;
-use zirbana::definition::DocumentError;
+use zirbana::definition::{Document, DocumentError};
 use zirbana::source::Sites;
+use zirbana_deployment::DeploymentError;
 use zirbana_terminal::process::Group;
 
 use crate::errors::{CliError, DefinitionError, Found, Operation};

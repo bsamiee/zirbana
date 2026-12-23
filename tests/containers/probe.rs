@@ -13,10 +13,10 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tiny_http::{Method, Response};
 use tokio::time::Instant;
+use zirbana::host::Os;
 use zirbana_docker::container::{Gate, helper};
 use zirbana_docker::project::Label;
 use zirbana_docker::readiness::tried;
-use zirbana::host::Os;
 use zirbana_telemetry::docker::{Container, Measurements, Observation, observe};
 use zirbana_telemetry::errors::ContainerFailure;
 
@@ -62,11 +62,7 @@ fn each_try_runs_its_probe_bounded_by_what_is_left_of_its_within(#[case] ready: 
 #[rstest]
 #[case::ipv4_refused_uses_ipv6(Duration::from_millis(5500), "13", &["-z", "-w", "3", "127.0.0.1", "7700", "-z", "-w", "3", "::1", "7700"])]
 #[case::ipv4_ready_completes_the_probe(Duration::new(59, 1), "0", &["-z", "-w", "30", "127.0.0.1", "7700"])]
-fn tcp_readiness_shares_its_budget_between_loopback_families(
-    #[case] budget: Duration,
-    #[case] ipv4_status: &str,
-    #[case] expected_arguments: &[&str],
-) -> Result<(), Failure> {
+fn tcp_readiness_shares_its_budget_between_loopback_families(#[case] budget: Duration, #[case] ipv4_status: &str, #[case] expected_arguments: &[&str]) -> Result<(), Failure> {
     let home = tempfile::tempdir()?;
     let netcat = home.path().join("nc");
     fs_err::write(&netcat, b"#!/bin/sh\nprintf '%s\\0' \"$@\"\ncase \"$4\" in 127.0.0.1) exit \"$IPV4_STATUS\";; ::1) exit 0;; *) exit 19;; esac\n")?;
@@ -137,33 +133,29 @@ fn sampled(container: Option<&Container>) -> Result<Measurements, Box<dyn core::
 }
 
 fn exported(observation: &Observation, name: &str) -> Result<Vec<Point>, Unexpected> {
-    observation
-        .metrics()
-        .filter(|metric| metric.name == name)
-        .filter_map(|metric| metric.data)
-        .try_fold(Vec::new(), |mut exported_points, data| {
-            let points = match data {
-                metric::Data::Sum(sum) => sum.data_points,
-                metric::Data::Gauge(gauge) => gauge.data_points,
-                other => return Err(Unexpected::Data(Box::new(other))),
-            };
-            let decoded = points
-                .into_iter()
-                .map(|point| {
-                    let attributes = point
-                        .attributes
-                        .into_iter()
-                        .map(|attribute| match attribute.value.and_then(|inner| inner.value) {
-                            Some(any_value::Value::StringValue(text)) => Ok((attribute.key, text)),
-                            other => Err(Unexpected::Attribute { key: attribute.key, value: other }),
-                        })
-                        .collect::<Result<BTreeMap<_, _>, _>>()?;
-                    Ok((attributes, point.value, point.start_time_unix_nano))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            exported_points.extend(decoded);
-            Ok(exported_points)
-        })
+    observation.metrics().filter(|metric| metric.name == name).filter_map(|metric| metric.data).try_fold(Vec::new(), |mut exported_points, data| {
+        let points = match data {
+            metric::Data::Sum(sum) => sum.data_points,
+            metric::Data::Gauge(gauge) => gauge.data_points,
+            other => return Err(Unexpected::Data(Box::new(other))),
+        };
+        let decoded = points
+            .into_iter()
+            .map(|point| {
+                let attributes = point
+                    .attributes
+                    .into_iter()
+                    .map(|attribute| match attribute.value.and_then(|inner| inner.value) {
+                        Some(any_value::Value::StringValue(text)) => Ok((attribute.key, text)),
+                        other => Err(Unexpected::Attribute { key: attribute.key, value: other }),
+                    })
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                Ok((attributes, point.value, point.start_time_unix_nano))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        exported_points.extend(decoded);
+        Ok(exported_points)
+    })
 }
 
 #[test]
@@ -177,12 +169,16 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
     let active = sampled(Some(&container))?;
     assert_eq!(active.time, "2026-12-19T11:08:00.123456789Z".parse::<jiff::Timestamp>()?);
     assert_eq!((active.cpu_total_ns, active.cpu_user_ns, active.cpu_system_ns, active.total_cores), (Some(3_500_000_123), Some(2_000_000_123), Some(1_500_000_000), Some(0.75)));
-    assert_eq!((active.working_set_bytes, active.rss_bytes, active.memory_limit_hits, active.minor_faults, active.major_faults, active.tasks), (Some(1792), Some(1023), Some(7), Some(87), Some(4), None));
+    assert_eq!(
+        (active.working_set_bytes, active.rss_bytes, active.memory_limit_hits, active.minor_faults, active.major_faults, active.tasks),
+        (Some(1792), Some(1023), Some(7), Some(87), Some(4), None)
+    );
     let interfaces = active.networks.as_ref().ok_or("two container-owned interfaces")?;
     assert_eq!((interfaces["eth0"].tx_errors, interfaces["eth1"].rx_dropped), (None, Some(3)));
     let observation = Observation { container: Ok(container), sample: Ok(Some(active)) };
     let (started, window) = (1_797_678_000_000_000_000, 1_797_678_478_123_456_789);
-    let count = |attributes: &[(&str, &str)], value, start| (attributes.iter().copied().map(|(key, label)| (key.to_owned(), label.to_owned())).collect(), Some(number_data_point::Value::AsInt(value)), start);
+    let count =
+        |attributes: &[(&str, &str)], value, start| (attributes.iter().copied().map(|(key, label)| (key.to_owned(), label.to_owned())).collect(), Some(number_data_point::Value::AsInt(value)), start);
     let mode = |mode: &str, value| (BTreeMap::from([("cpu.mode".to_owned(), mode.to_owned())]), Some(number_data_point::Value::AsDouble(value)), window);
     assert_eq!(exported(&observation, "container.cpu.usage"), Ok(vec![mode("user", 0.5), mode("system", 0.25)]));
     assert_eq!(exported(&observation, "container.memory.available"), Ok(vec![count(&[], 2304, started)]));
@@ -205,23 +201,27 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
 
 #[test]
 fn a_restart_invalidates_the_cpu_window_and_a_shared_namespace_owns_no_interfaces() -> Result<(), Box<dyn core::error::Error>> {
-    let restarted = inspected(
-        &json!({"Status": "running", "StartedAt": "2026-12-19T11:07:59Z"}),
-        &json!({"NetworkMode": "container:96fc588427be", "CpuQuota": 400_000, "CpusetCpus": "1,3-4"}),
-    )?;
+    let restarted = inspected(&json!({"Status": "running", "StartedAt": "2026-12-19T11:07:59Z"}), &json!({"NetworkMode": "container:96fc588427be", "CpuQuota": 400_000, "CpusetCpus": "1,3-4"}))?;
     assert_eq!(restarted.cpu_limit, Some(3.0));
     let reset = sampled(Some(&restarted))?;
     assert_eq!((reset.cpu_total_ns, reset.cores_since, reset.total_cores, reset.networks), (Some(3_500_000_123), None, None, None));
     let uninspected = sampled(None)?;
     assert_eq!((uninspected.cpu_total_ns, uninspected.total_cores, uninspected.networks), (Some(3_500_000_123), None, None));
 
-    let partial = Measurements::new(serde_path_to_error::deserialize(json!({
-        "read": "2026-12-19T11:08:00Z",
-        "cpu_stats": {"cpu_usage": {"total_usage": 0}, "throttling_data": {"periods": 0, "throttled_periods": 0, "throttled_time": 0}},
-        "memory_stats": {"usage": 1024, "stats": {"inactive_file": 512}},
-        "blkio_stats": {"io_service_bytes_recursive": []}
-    }))?, None)?.ok_or("Docker supplied a timestamped partial sample")?;
-    assert_eq!((partial.cpu_total_ns, partial.cpu_user_ns, partial.working_set_bytes, partial.throttling, partial.disk_bytes, partial.disk_operations), (Some(0), None, Some(512), None, Some(vec![]), None));
+    let partial = Measurements::new(
+        serde_path_to_error::deserialize(json!({
+            "read": "2026-12-19T11:08:00Z",
+            "cpu_stats": {"cpu_usage": {"total_usage": 0}, "throttling_data": {"periods": 0, "throttled_periods": 0, "throttled_time": 0}},
+            "memory_stats": {"usage": 1024, "stats": {"inactive_file": 512}},
+            "blkio_stats": {"io_service_bytes_recursive": []}
+        }))?,
+        None,
+    )?
+    .ok_or("Docker supplied a timestamped partial sample")?;
+    assert_eq!(
+        (partial.cpu_total_ns, partial.cpu_user_ns, partial.working_set_bytes, partial.throttling, partial.disk_bytes, partial.disk_operations),
+        (Some(0), None, Some(512), None, Some(vec![]), None)
+    );
     Ok(())
 }
 
@@ -236,12 +236,15 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
             (200, concat!(r#"{"read":"2026-12-19T11:08:00Z","cpu_stats":{"cpu_usage":{"total_usage":421}}}"#, "\n")),
             (404, r#"{"message":"container removed during observation"}"#),
         ];
-        replies.into_iter().map(|(status, body)| {
-            let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next sample operation"))?;
-            let observed = (request.method().clone(), request.url().to_owned());
-            request.respond(Response::from_string(body).with_status_code(status))?;
-            Ok(observed)
-        }).collect::<io::Result<Vec<_>>>()
+        replies
+            .into_iter()
+            .map(|(status, body)| {
+                let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next sample operation"))?;
+                let observed = (request.method().clone(), request.url().to_owned());
+                request.respond(Response::from_string(body).with_status_code(status))?;
+                Ok(observed)
+            })
+            .collect::<io::Result<Vec<_>>>()
     });
     let sampler_calls = async {
         let exited = observe(&docker, "collector-exited", Instant::now() + deadline).await;
@@ -250,11 +253,22 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
     };
     let ((exited, retired), observed) = tokio::join!(sampler_calls, sampler);
     let observed = observed??;
-    let endpoints = observed.iter().map(|(method, url)| {
-        let path = url.split('?').next().and_then(|path| path.split_once("/containers/")).map(|(_, container)| container);
-        (method, path)
-    }).collect::<Vec<_>>();
-    assert_eq!(endpoints, [(&Method::Get, Some("collector-exited/stats")), (&Method::Get, Some("collector-exited/json")), (&Method::Get, Some("collector-retired/stats")), (&Method::Get, Some("collector-retired/json"))]);
+    let endpoints = observed
+        .iter()
+        .map(|(method, url)| {
+            let path = url.split('?').next().and_then(|path| path.split_once("/containers/")).map(|(_, container)| container);
+            (method, path)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        endpoints,
+        [
+            (&Method::Get, Some("collector-exited/stats")),
+            (&Method::Get, Some("collector-exited/json")),
+            (&Method::Get, Some("collector-retired/stats")),
+            (&Method::Get, Some("collector-retired/json"))
+        ]
+    );
     assert_matches!(exited.sample, Err(ContainerFailure::Docker(Error::DockerResponseServerError { status_code: 500, message })) if message == "cgroup collector stalled");
     assert_eq!(exited.container?.exit_code, Some(27));
     assert_matches!(retired.container, Err(ContainerFailure::Docker(Error::DockerResponseServerError { status_code: 404, message })) if message == "container removed during observation");

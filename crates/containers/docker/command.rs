@@ -216,8 +216,7 @@ impl Temporary {
                 captured = &mut reading => { let captured = captured?; start.await?; captured }
             };
             match self.docker.wait_exit(id, None).await? {
-                Exit { status, message: Some(error) } =>
-                    Err(DockerError::WaitFailed { container: id.to_owned(), source: Error::DockerContainerWaitError { error, code: status } }),
+                Exit { status, message: Some(error) } => Err(DockerError::WaitFailed { container: id.to_owned(), source: Error::DockerContainerWaitError { error, code: status } }),
                 Exit { status, .. } => Ok(Captured { status, ..captured }),
             }
         })

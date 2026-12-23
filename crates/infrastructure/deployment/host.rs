@@ -17,9 +17,9 @@ use zirbana::measure::Duration;
 use zirbana::names::Name;
 use zirbana::process::{Ready, Signal};
 use zirbana::storage::Bucket;
-use zirbana_state::unit::Holder;
 use zirbana_state::bucket::Store;
 use zirbana_state::errors::StateFailure;
+use zirbana_state::unit::Holder;
 
 use crate::{Cancel, DeploymentError, Operation};
 
@@ -68,8 +68,6 @@ impl Signals {
             else => core::future::pending().await,
         }
     }
-
-
 }
 
 #[derive(Debug)]

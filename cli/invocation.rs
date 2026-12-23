@@ -8,11 +8,11 @@ use clap::Parser;
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
+use zirbana::identity::LOCAL;
+use zirbana::names::Name;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::ignore_broken_pipe;
 use zirbana_deployment::plan::Target;
-use zirbana::identity::LOCAL;
-use zirbana::names::Name;
 
 use crate::errors::{CliError, Operation};
 use crate::project::{Project, service};

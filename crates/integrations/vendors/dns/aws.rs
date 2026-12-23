@@ -16,9 +16,7 @@ use super::zones::{Located, route53_zone};
 use super::{Authority, ChangeId, ChangeStatus, Concurrency, Edit, Name, Observation, RecordKey, RecordType, Visibility, absolute, confirmed, failed, observed};
 use crate::errors::VendorsError;
 
-fn provider_name(raw: &str) -> Result<Name, VendorsError> {
-    absolute(raw).map(|name| name.to_lowercase()).map_err(|error| super::records::failed("decode a Route 53 DNS name", error))
-}
+fn provider_name(raw: &str) -> Result<Name, VendorsError> { absolute(raw).map(|name| name.to_lowercase()).map_err(|error| super::records::failed("decode a Route 53 DNS name", error)) }
 
 pub(super) struct Aws {
     client: Client,

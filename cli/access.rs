@@ -4,8 +4,8 @@ use std::process::{self, Termination};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
-use zirbana_deployment::access::{self, Address, LogOptions};
 use zirbana::names::Name;
+use zirbana_deployment::access::{self, Address, LogOptions};
 
 use crate::errors::CliError;
 use crate::invocation::EnvironmentSelection;

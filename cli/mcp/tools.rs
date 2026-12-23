@@ -19,14 +19,13 @@ use serde_json::{Value, json};
 use strum::VariantArray;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_deployment::access::{self, Address, LogOptions};
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::plan::Target;
-use zirbana_deployment::{bindings, continuity, inspection, metrics, observation, plan, retirement, rollback, rollout};
 use zirbana::definition::Document;
 use zirbana::delivery::Cron5;
 use zirbana::measure::Duration;
 use zirbana::names::Name;
+use zirbana_deployment::access::{self, Address, LogOptions};
+use zirbana_deployment::plan::Target;
+use zirbana_deployment::{DeploymentError, bindings, continuity, inspection, metrics, observation, plan, retirement, rollback, rollout};
 use zirbana_telemetry::report::{Filter, View};
 
 use super::process::{Capture, Execution, Output};

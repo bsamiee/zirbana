@@ -9,14 +9,14 @@ use bollard::models::{
 use bollard::query_parameters::ListContainersOptions;
 use futures::{StreamExt, stream};
 use nonempty_collections::{NEVec, nev};
+use zirbana::host::paths::RESOURCE_PREFIX;
 use zirbana_docker::container::Wanted;
 use zirbana_docker::endpoint::Docker;
-use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_docker::project::{Label, Project, belongs, labelled, labels};
 use zirbana_docker::readiness::ready_existing;
 use zirbana_docker::replacement::{can_overlap, can_stage, renamed};
 use zirbana_docker::rollout::{discarded, gone, inspect_container, retired};
-use zirbana::host::paths::RESOURCE_PREFIX;
+use zirbana_docker::{DockerError, Held, Holder};
 
 use crate::DeploymentError;
 
@@ -120,9 +120,7 @@ impl Replacement {
         if let Some(stale) = self.staged(docker, desired).await? {
             retired(docker, &stale).await?;
         }
-        if live
-            && let Some(stale) = self.owned(docker, &self.previous, desired).await?
-        {
+        if live && let Some(stale) = self.owned(docker, &self.previous, desired).await? {
             retired(docker, &identified(stale, &self.previous)?).await?;
         }
         let candidate = staged.create(docker, &self.incoming).await?;

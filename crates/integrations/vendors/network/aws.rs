@@ -93,9 +93,8 @@ pub(super) async fn subnet(accounts: &Accounts, region: &str, parent: &str, owne
         Ok(Some(network)) => match network.vpc_id() {
             None => Err(missing(owner)),
             Some(vpc_id) if vpc_id != parent => Err(VendorsError::Configuration { provider: Provider::Aws, resource: owner.to_owned(), reason: "the subnet belongs to another VPC" }),
-            Some(_) if zone.is_some_and(|expected| ![network.availability_zone(), network.availability_zone_id()].contains(&Some(expected))) => {
-                Err(VendorsError::Configuration { provider: Provider::Aws, resource: owner.to_owned(), reason: "the subnet belongs to another availability zone" })
-            }
+            Some(_) if zone.is_some_and(|expected| ![network.availability_zone(), network.availability_zone_id()].contains(&Some(expected))) =>
+                Err(VendorsError::Configuration { provider: Provider::Aws, resource: owner.to_owned(), reason: "the subnet belongs to another availability zone" }),
             Some(_) => segment(&network, owner).map(Some),
         },
         Err(_) => Err(VendorsError::Ambiguous { provider: Provider::Aws, resource: owner.to_owned() }),
@@ -150,25 +149,9 @@ pub(super) fn owned(tags: &[Tag], owner: &str) -> bool {
 pub(super) async fn retire(accounts: &Accounts, region: &str, id: &str, subnet: bool) -> Result<(), VendorsError> {
     let client = Client::new(&accounts.aws(region, id).await?);
     if subnet {
-        client
-            .delete_subnet()
-            .subnet_id(id)
-            .customize()
-            .config_override(once())
-            .send()
-            .await
-            .map(|_| ())
-            .or_else(|error| ignore_missing(error, "InvalidSubnetID.NotFound", "delete the owned subnet"))
+        client.delete_subnet().subnet_id(id).customize().config_override(once()).send().await.map(|_| ()).or_else(|error| ignore_missing(error, "InvalidSubnetID.NotFound", "delete the owned subnet"))
     } else {
-        client
-            .delete_vpc()
-            .vpc_id(id)
-            .customize()
-            .config_override(once())
-            .send()
-            .await
-            .map(|_| ())
-            .or_else(|error| ignore_missing(error, "InvalidVpcID.NotFound", "delete the owned VPC"))
+        client.delete_vpc().vpc_id(id).customize().config_override(once()).send().await.map(|_| ()).or_else(|error| ignore_missing(error, "InvalidVpcID.NotFound", "delete the owned VPC"))
     }
 }
 

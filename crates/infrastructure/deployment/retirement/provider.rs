@@ -6,13 +6,13 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::{Capacity, Retirement, StorageDisposition};
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::VendorsError;
+use zirbana_vendors::account::{Accounts, Provider};
 use zirbana_vendors::compute::PowerState;
 use zirbana_vendors::compute::lifecycle::{Change, Completion, OwnedInstance, Receipt};
-use zirbana_vendors::account::{Accounts, Provider};
 
 use super::RemovalError;
 use super::report::ProviderImpact;
@@ -29,7 +29,9 @@ pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &S
         return Err(RemovalError::Provider.into());
     }
     let volumes = state.volumes.iter().filter(|(_, machine)| *machine == request.machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
-    let power = if accounts.retired(&request.capacity, target).await? { None } else {
+    let power = if accounts.retired(&request.capacity, target).await? {
+        None
+    } else {
         (!serving(request, state, origin) && !crate::ingress::occupied(state, &request.machine)?).then_some(()).ok_or(RemovalError::Clients)?;
         match (&request.capacity, storage) {
             (Capacity::Digitalocean(_) | Capacity::Incus(_), StorageDisposition::Retain) => return Err(RemovalError::RootStorage.into()),
@@ -49,8 +51,7 @@ fn serving(request: &Retirement, state: &Snapshot, origin: Timestamp) -> bool {
     for (id, operation) in state.journal().iter().filter(|(_, operation)| operation.at() >= origin) {
         match (&id.target, id.action, operation.receipts().last()) {
             (OperationTarget::Process { machine, .. }, OperationAction::Apply, Some(NativeReceipt::Process { id: container, .. }))
-                if machine == &request.machine
-                    && (operation.outcome().is_none() || state.releases().any(|release| release.revision == id.revision)) =>
+                if machine == &request.machine && (operation.outcome().is_none() || state.releases().any(|release| release.revision == id.revision)) =>
             {
                 active.insert(container);
             }
@@ -75,18 +76,13 @@ pub(super) async fn remove(
     timeout_at(deadline, removing(request, accounts, planned, claim, revision)).await.map_err(|_| RemovalError::ProviderPending)?
 }
 
-async fn removing(
-    request: &Retirement,
-    accounts: &Accounts,
-    planned: &ProviderImpact,
-    claim: &mut Claim<'_>,
-    revision: Revision,
-) -> Result<OperationId, DeploymentError> {
+async fn removing(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, claim: &mut Claim<'_>, revision: Revision) -> Result<OperationId, DeploymentError> {
     let (owned, origin) = owned(request, claim.state())?;
     let same = owned.id == planned.id && owned.immutable_id == planned.immutable_id && request.storage == planned.storage;
     same.then_some(()).ok_or(RemovalError::Drift)?;
     let target = OperationTarget::Machine(request.machine.clone());
-    let (id, previous) = claim.state()
+    let (id, previous) = claim
+        .state()
         .journal()
         .latest_where(&target, |id, operation| id.action == OperationAction::Retire && belongs(operation, owned, origin))
         .map_or_else(|| (OperationId { revision, target: target.clone(), action: OperationAction::Retire }, None), |(id, operation)| (id.clone(), Some(operation)));
@@ -123,7 +119,9 @@ async fn removing(
             },
         };
         let observe = async || {
-            if accounts.retired(capacity, owned).await? { Ok(()) } else {
+            if accounts.retired(capacity, owned).await? {
+                Ok(())
+            } else {
                 if let Some(receipt) = receipt.as_ref() {
                     accounts.change_status(capacity, receipt).await?;
                 }
@@ -170,7 +168,7 @@ impl RetirementStages<'_> {
             claim.require_current().await?;
         }
         match action {
-            OperationAction::PowerOff => {
+            OperationAction::PowerOff =>
                 if !self.stopped().await? {
                     let submitted = self.accounts.change(&self.request.capacity, self.owner, Change::Power(false), attempt).await;
                     match submitted {
@@ -182,23 +180,20 @@ impl RetirementStages<'_> {
                         .retry(ExponentialBuilder::default().with_jitter().without_max_times())
                         .when(|error| matches!(error, DeploymentError::Retirement(error) if matches!(**error, RemovalError::ProviderPending)))
                         .await?;
-                }
-            }
-            OperationAction::Apply => {
-                loop {
-                    match self.accounts.change(&self.request.capacity, self.owner, Change::PrepareRetirement(self.request.storage), attempt).await {
-                        Ok(Some(receipt)) => self.remember(claim, &id, Some(receipt)).await?,
-                        Ok(None) => break,
-                        Err(error @ VendorsError::MissingInstance { .. }) => {
-                            if self.accounts.retired(&self.request.capacity, self.owner).await.unwrap_or(false) {
-                                break;
-                            }
-                            return Err(error.into());
+                },
+            OperationAction::Apply => loop {
+                match self.accounts.change(&self.request.capacity, self.owner, Change::PrepareRetirement(self.request.storage), attempt).await {
+                    Ok(Some(receipt)) => self.remember(claim, &id, Some(receipt)).await?,
+                    Ok(None) => break,
+                    Err(error @ VendorsError::MissingInstance { .. }) => {
+                        if self.accounts.retired(&self.request.capacity, self.owner).await.unwrap_or(false) {
+                            break;
                         }
-                        Err(error) => return Err(error.into()),
+                        return Err(error.into());
                     }
+                    Err(error) => return Err(error.into()),
                 }
-            }
+            },
             _ => return Err(RemovalError::Drift.into()),
         }
         Ok(claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?)
@@ -243,15 +238,9 @@ impl RetirementStages<'_> {
     }
 }
 
-pub(crate) async fn repair(
-    environment: &Environment,
-    accounts: &Accounts,
-    claim: &mut Claim<'_>,
-    id: &OperationId,
-) -> Result<bool, DeploymentError> {
-    let (
-        (OperationTarget::Machine(machine), OperationAction::Retire) | (OperationTarget::Retirement(machine), OperationAction::PowerOff | OperationAction::Apply)
-        ) = (&id.target, id.action) else { return Ok(false)
+pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
+    let ((OperationTarget::Machine(machine), OperationAction::Retire) | (OperationTarget::Retirement(machine), OperationAction::PowerOff | OperationAction::Apply)) = (&id.target, id.action) else {
+        return Ok(false);
     };
     let Some(request) = environment.retire_machines.iter().find(|request| &request.machine == machine) else { return Ok(false) };
     let (reference, identity, allocation, origin) = {
@@ -298,18 +287,16 @@ fn latest_receipt(operation: Option<&Operation>) -> Result<Option<Receipt>, serd
         .transpose()
 }
 
-async fn settled(claim: &mut Claim<'_>, id: &OperationId) -> Result<(), DeploymentError> {
-    Ok(claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?)
-}
+async fn settled(claim: &mut Claim<'_>, id: &OperationId) -> Result<(), DeploymentError> { Ok(claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?) }
 
 fn belongs(operation: &Operation, target: OwnedInstance<'_>, origin: Timestamp) -> bool {
-    !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. })) && match operation.receipts().first() {
-        Some(NativeReceipt::Retirement { identity, allocation, .. }) => {
-            identity == target.immutable_id && allocation.map_or_else(|| operation.at() >= origin, |allocation| Some(allocation) == target.allocation)
+    !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. }))
+        && match operation.receipts().first() {
+            Some(NativeReceipt::Retirement { identity, allocation, .. }) =>
+                identity == target.immutable_id && allocation.map_or_else(|| operation.at() >= origin, |allocation| Some(allocation) == target.allocation),
+            None => operation.outcome().is_none() && operation.at() >= origin,
+            Some(_) => false,
         }
-        None => operation.outcome().is_none() && operation.at() >= origin,
-        Some(_) => false,
-    }
 }
 
 fn owned<'state>(request: &Retirement, state: &'state Snapshot) -> Result<(OwnedInstance<'state>, Timestamp), DeploymentError> {

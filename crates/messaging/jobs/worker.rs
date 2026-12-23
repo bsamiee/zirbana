@@ -388,9 +388,8 @@ impl Worker {
         let mut cancellation = BTreeMap::<String, watch::Sender<Option<Reason>>>::new();
         let mut failure = None;
         let mut stopping = false;
-        let settlement_fault = |settled: Result<(), Fault>, shutting_down: bool| {
-            settled.err().filter(|error| error.code() != Some(Code::Lapsed) && !(shutting_down && matches!(error, Fault::Ended { source: None })))
-        };
+        let settlement_fault =
+            |settled: Result<(), Fault>, shutting_down: bool| settled.err().filter(|error| error.code() != Some(Code::Lapsed) && !(shutting_down && matches!(error, Fault::Ended { source: None })));
         let dispatched = |envelope: Envelope, cancelled: watch::Receiver<Option<Reason>>| {
             let handle = &handle;
             async move {

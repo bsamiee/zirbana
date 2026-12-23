@@ -6,8 +6,8 @@ on:
     push:
         branches: [main]
         paths:
-            - nix/postgres.nix
-            - nix/pgschema-*.patch
+            - images/postgres/image.nix
+            - images/postgres/pgschema*.patch
             - flake.nix
             - flake.lock
             - crates/definition/project/images.toml

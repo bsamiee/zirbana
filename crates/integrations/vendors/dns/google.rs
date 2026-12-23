@@ -36,12 +36,11 @@ fn google_observation(zone: &GoogleDnsZone, found: &ManagedZone) -> Result<(Obse
     let domain = found.dns_name.as_deref().ok_or_else(|| VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "DNS name" })?;
     confirmed(&zone.id, PROVIDER, domain)?;
     let id = found.id.map(|id| id.to_string());
-    let scope = found
-        .name
-        .clone()
-        .filter(|name| !name.is_empty())
-        .or_else(|| id.clone())
-        .ok_or_else(|| VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "managed zone name or ID" })?;
+    let scope = found.name.clone().filter(|name| !name.is_empty()).or_else(|| id.clone()).ok_or_else(|| VendorsError::Unreported {
+        provider: PROVIDER,
+        zone: zone.id.clone(),
+        field: "managed zone name or ID",
+    })?;
     (scope == zone.managed_zone || id.as_deref() == Some(zone.managed_zone.as_str())).then_some(()).ok_or_else(|| VendorsError::Locator {
         provider: PROVIDER,
         zone: zone.id.clone(),

@@ -25,15 +25,6 @@ use redis::{AsyncConnectionConfig, ConnectionAddr, ErrorKind, IntoConnectionInfo
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::timeout;
-use zirbana_deployment::DriverError;
-use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
-use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
-use zirbana_docker::container::published;
-use zirbana_docker::endpoint::{Docker, observe_daemon};
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Label, Project, name, project};
-use zirbana_docker::readiness::ready;
-use zirbana_docker::rollout::{changed, observe_project};
 use zirbana::catalog::redis::client_auth;
 use zirbana::catalog::seaweedfs::REGION;
 use zirbana::catalog::traefik::{FRONTS, USER};
@@ -44,6 +35,15 @@ use zirbana::names::Name;
 use zirbana::process::Ready;
 use zirbana::secret::Generated;
 use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
+use zirbana_deployment::DriverError;
+use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
+use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
+use zirbana_docker::DockerError;
+use zirbana_docker::container::published;
+use zirbana_docker::endpoint::{Docker, observe_daemon};
+use zirbana_docker::project::{Label, Project, name, project};
+use zirbana_docker::readiness::ready;
+use zirbana_docker::rollout::{changed, observe_project};
 use zirbana_shares::errors::{Call, ShareFailure};
 use zirbana_shares::redis::Server;
 use zirbana_shares::seaweedfs::BucketPolicy;
@@ -110,13 +110,7 @@ impl Case<'_> {
         let gated = machines.iter().flatten().find(|wanted| wanted.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;
         let steps = zirbana_docker::rollout::planned(project, &[], &machines, &seen)?;
         let acquisitions = select_acquisitions(&steps, &pinned);
-        let applying = steps.apply::<_, _, _, DriverError>(
-            async |pulled| acquire(docker, &pulled).await,
-            async |change| Box::pin(changed(docker, change)).await,
-            BOUND,
-            acquisitions,
-            Image::selector,
-        );
+        let applying = steps.apply::<_, _, _, DriverError>(async |pulled| acquire(docker, &pulled).await, async |change| Box::pin(changed(docker, change)).await, BOUND, acquisitions, Image::selector);
         Box::pin(applying).await.map_err(super::diagnostics)?;
         Ok((record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?, gated))
     }
@@ -209,14 +203,8 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         timeout(Ready::within().into(), subscribing).await??;
         let replication = redis::cmd("INFO").arg("replication").query_async::<String>(&mut user).await?;
         assert!(replication.lines().any(|line| line == "role:master"), "the share may read replication information");
-        let denied: [(&str, &[&str]); 6] = [
-            ("GET", &[&peer_key]),
-            ("SET", &[&peer_key, "changed"]),
-            ("PUBLISH", &[&peer_channel, "notice"]),
-            ("CONFIG", &["GET", "appendonly"]),
-            ("FLUSHALL", &[]),
-            ("SCRIPT", &["DEBUG", "SYNC"]),
-        ];
+        let denied: [(&str, &[&str]); 6] =
+            [("GET", &[&peer_key]), ("SET", &[&peer_key, "changed"]), ("PUBLISH", &[&peer_channel, "notice"]), ("CONFIG", &["GET", "appendonly"]), ("FLUSHALL", &[]), ("SCRIPT", &["DEBUG", "SYNC"])];
         stream::iter(denied)
             .for_each(async |(command, arguments)| {
                 let mut connection = user.clone();

@@ -297,7 +297,8 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
                 {"cidr": "fd00::/64", "machines": ["machine:web"]}
             ]
         }"#,
-    ).map_err(io::Error::other)?;
+    )
+    .map_err(io::Error::other)?;
     assert_eq!(plan.declared_networks, [network], "{verb} preserves the network and its nexthop");
     project.assert_unchanged()
 }
@@ -358,10 +359,7 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
     let bin = TempDir::new()?;
     let program = bin.path().join("zirbana-trial-sync");
     fs_err::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$ZIRBANA_TRIAL_DAEMON\"\n")?;
-    fs_err::set_permissions(
-        &program,
-        std::fs::Permissions::from_mode(if executable { 0o700 } else { 0o600 }),
-    )?;
+    fs_err::set_permissions(&program, std::fs::Permissions::from_mode(if executable { 0o700 } else { 0o600 }))?;
     let original = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(core::iter::once(bin.path().to_owned()).chain(env::split_paths(&original))).map_err(io::Error::other)?;
     let output = Process::captured(project.command(&[verb, "--json"]).env("PATH", path).env("ZIRBANA_TRIAL_DAEMON", project.home.path().join("daemon-ran")))?;
@@ -375,11 +373,13 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
             actions == Some(&effect("load")) || cfg!(target_os = "linux") && actions == Some(&effect("write")),
             "the only daemon action loads its job or writes the unit for an offline systemd manager: {actions:?}"
         );
-    } else { assert_eq!(
-        (ExitCode::try_from(output.status), stderr.as_ref(), output.stdout.as_slice()),
-        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses: `daemon:sync` names program `zirbana-trial-sync`, which `local` does not hold\n", b"".as_slice()),
-        "{verb} with a file that exists but lacks execute permission",
-    ) }
+    } else {
+        assert_eq!(
+            (ExitCode::try_from(output.status), stderr.as_ref(), output.stdout.as_slice()),
+            (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses: `daemon:sync` names program `zirbana-trial-sync`, which `local` does not hold\n", b"".as_slice()),
+            "{verb} with a file that exists but lacks execute permission",
+        )
+    }
     project.assert_unchanged()
 }
 

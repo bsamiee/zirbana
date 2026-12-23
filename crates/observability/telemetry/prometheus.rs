@@ -9,8 +9,8 @@ use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::metrics::v1::{
-    AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
-    Summary, SummaryDataPoint, exemplar, exponential_histogram_data_point, metric, number_data_point, summary_data_point,
+    AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary,
+    SummaryDataPoint, exemplar, exponential_histogram_data_point, metric, number_data_point, summary_data_point,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::transform::common::tonic::Attributes;
@@ -181,9 +181,7 @@ fn lower(family: MetricFamily<'_>, received: u64) -> Result<Vec<Metric>, ScrapeF
             MetricValue::HybridHistogram { classic, native } => {
                 let has_count = match &classic.counts {
                     BucketCount::Int { sample_count, buckets } => sample_count.is_some() || buckets.iter().any(|bucket| bucket.upper_bound.is_infinite() && bucket.upper_bound.is_sign_positive()),
-                    BucketCount::Float { sample_count, buckets } => {
-                        sample_count.is_some() || buckets.iter().any(|bucket| bucket.upper_bound.is_infinite() && bucket.upper_bound.is_sign_positive())
-                    }
+                    BucketCount::Float { sample_count, buckets } => sample_count.is_some() || buckets.iter().any(|bucket| bucket.upper_bound.is_infinite() && bucket.upper_bound.is_sign_positive()),
                 };
                 if has_count {
                     points.histogram.extend(histogram_point(classic, time, labels, &name)?);
@@ -227,15 +225,12 @@ fn lower(family: MetricFamily<'_>, received: u64) -> Result<Vec<Metric>, ScrapeF
         (!counter.is_empty()).then_some(metric::Data::Sum(Sum { data_points: counter, aggregation_temporality: cumulative, is_monotonic: true })),
         (!states.is_empty()).then_some(metric::Data::Sum(Sum { data_points: states, aggregation_temporality: cumulative, is_monotonic: false })),
         (!histogram.is_empty()).then_some(metric::Data::Histogram(Histogram { data_points: histogram, aggregation_temporality: cumulative })),
-        (!exponential_histogram.is_empty())
-            .then_some(metric::Data::ExponentialHistogram(ExponentialHistogram { data_points: exponential_histogram, aggregation_temporality: cumulative })),
+        (!exponential_histogram.is_empty()).then_some(metric::Data::ExponentialHistogram(ExponentialHistogram { data_points: exponential_histogram, aggregation_temporality: cumulative })),
         (!summary.is_empty()).then_some(metric::Data::Summary(Summary { data_points: summary })),
     ]
     .into_iter()
     .flatten();
-    Ok(series
-        .map(|data| Metric { name: name.clone(), description: description.clone(), unit: unit.clone(), data: Some(data), metadata: metadata.clone() })
-        .collect())
+    Ok(series.map(|data| Metric { name: name.clone(), description: description.clone(), unit: unit.clone(), data: Some(data), metadata: metadata.clone() }).collect())
 }
 
 const fn type_name(kind: MetricType) -> &'static str {

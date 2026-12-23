@@ -151,11 +151,8 @@ impl Measurements {
             let reset = spent.total_usage.zip(before.total_usage).is_some_and(|(now, old)| now < old);
             let window = previous.zip(started).and_then(|(since, started)| (!reset && started <= since && since < time).then_some(since));
             let cores = |current: Option<u64>, prior: Option<u64>| Some(Duration::from_nanos(current?.checked_sub(prior?)?).div_duration_f64(time.duration_since(window?).unsigned_abs()));
-            let (total_cores, user_cores, system_cores) = (
-                cores(spent.total_usage, before.total_usage),
-                cores(spent.usage_in_usermode, before.usage_in_usermode),
-                cores(spent.usage_in_kernelmode, before.usage_in_kernelmode),
-            );
+            let (total_cores, user_cores, system_cores) =
+                (cores(spent.total_usage, before.total_usage), cores(spent.usage_in_usermode, before.usage_in_usermode), cores(spent.usage_in_kernelmode, before.usage_in_kernelmode));
             let cores_since = window.filter(|_| total_cores.is_some() || user_cores.is_some() || system_cores.is_some());
             let memory = frame.memory_stats.unwrap_or_default();
             let stats = memory.stats.as_ref();

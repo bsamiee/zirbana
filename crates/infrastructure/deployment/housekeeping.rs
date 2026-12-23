@@ -12,15 +12,14 @@ use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
 use tokio::task;
-use zirbana_docker::deadline::renewed;
-use zirbana_docker::endpoint::{Docker, endpoint, local};
-use zirbana_docker::DockerError;
-use zirbana_docker::sweep::{cleared, observe_expiry, renewing, swept};
-use zirbana::host::{SYSTEM, Scope};
+use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana::host::{HOUSEKEEPING_MINUTES, SYSTEM, Scope};
 use zirbana_build::ImageError;
 use zirbana_build::snapshot::{Entry, read_snapshots, remove_snapshots};
-use zirbana::host::paths::{EngineHome, Location, Directory};
-use zirbana::host::HOUSEKEEPING_MINUTES;
+use zirbana_docker::DockerError;
+use zirbana_docker::deadline::renewed;
+use zirbana_docker::endpoint::{Docker, endpoint, local};
+use zirbana_docker::sweep::{cleared, observe_expiry, renewing, swept};
 use zirbana_service_manager::endpoint::Endpoint;
 use zirbana_service_manager::housekeeping::{Trim, apply_trim, housekeeping, observe, plan_trim};
 use zirbana_service_manager::schedule::status;
@@ -106,9 +105,7 @@ async fn sweep_roots(home: EngineHome<'_>, now: Timestamp, retention: SignedDura
                     .is_file()
                     .then(|| item.path())
                     .map(|path| {
-                        let standing = (!item.file_name().as_bytes().starts_with(b"."))
-                            .then(|| -> io::Result<bool> { fs_err::exists(OsStr::from_bytes(&fs_err::read(&path)?)) })
-                            .transpose()?;
+                        let standing = (!item.file_name().as_bytes().starts_with(b".")).then(|| -> io::Result<bool> { fs_err::exists(OsStr::from_bytes(&fs_err::read(&path)?)) }).transpose()?;
                         Ok(Entry::read(&path, standing)?.ended(now, retention).then_some(path))
                     })
                     .transpose()

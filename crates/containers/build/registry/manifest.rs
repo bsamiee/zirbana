@@ -188,11 +188,7 @@ pub(super) async fn inspect(
 ) -> Result<(Digest, Vec<Variant>), ImageError> {
     let pull_manifest = async |target: &Reference| {
         let _permit = requests.acquire().await.map_err(std::io::Error::other)?;
-        (|| client.pull_manifest(target, auth))
-            .retry(ExponentialBuilder::default().with_jitter())
-            .when(rate_limited)
-            .await
-            .map_err(|source| ImageError::manifest(target, source))
+        (|| client.pull_manifest(target, auth)).retry(ExponentialBuilder::default().with_jitter()).when(rate_limited).await.map_err(|source| ImageError::manifest(target, source))
     };
     let (first, reported) = pull_manifest(reference).await?;
     let call = Call::Manifest { reference: reference.whole() };

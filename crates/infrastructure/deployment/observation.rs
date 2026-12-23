@@ -45,31 +45,14 @@ impl Failure {
             Self::Environment => ExitCode::Usage,
             Self::Export(ExportFailure::Setting { .. }) => ExitCode::Config,
             Self::Probe(_)
-            | Self::History(
-                HistoryFailure::Times { .. }
-                | HistoryFailure::Trace(_)
-                | HistoryFailure::Cursor(_)
-                | HistoryFailure::TooLarge { .. }
-                | HistoryFailure::Time(_),
-            )
+            | Self::History(HistoryFailure::Times { .. } | HistoryFailure::Trace(_) | HistoryFailure::Cursor(_) | HistoryFailure::TooLarge { .. } | HistoryFailure::Time(_))
             | Self::Export(ExportFailure::Size { .. }) => ExitCode::DataErr,
             Self::History(HistoryFailure::ReadOnly) | Self::NotificationPayload(_) => ExitCode::Software,
             Self::History(HistoryFailure::Open { .. } | HistoryFailure::Database(_)) => ExitCode::IoErr,
-            Self::Export(
-                ExportFailure::ContentType { .. }
-                | ExportFailure::Response(_)
-                | ExportFailure::Json(_)
-                | ExportFailure::Count { .. },
-            ) => ExitCode::Protocol,
+            Self::Export(ExportFailure::ContentType { .. } | ExportFailure::Response(_) | ExportFailure::Json(_) | ExportFailure::Count { .. }) => ExitCode::Protocol,
             Self::Http(_)
             | Self::Webhook(_)
-            | Self::Export(
-                ExportFailure::Transport(_)
-                | ExportFailure::Status { .. }
-                | ExportFailure::Connect(_)
-                | ExportFailure::Grpc(_)
-                | ExportFailure::Deadline(_),
-            )
+            | Self::Export(ExportFailure::Transport(_) | ExportFailure::Status { .. } | ExportFailure::Connect(_) | ExportFailure::Grpc(_) | ExportFailure::Deadline(_))
             | Self::PartialRelease
             | Self::ProbeUnavailable => ExitCode::Unavailable,
         }
@@ -80,13 +63,13 @@ impl Failure {
 pub fn history_file(home: &Path) -> PathBuf { EngineHome::User(home).path(Location::Directory(Directory::Store)).join("observations.sqlite3") }
 
 pub async fn open(path: &Path, retention: Retention) -> Result<History, Failure> {
-    if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) { fs_err::tokio::create_dir_all(directory).await?; }
+    if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
+        fs_err::tokio::create_dir_all(directory).await?;
+    }
     Ok(History::open(path, retention).await?)
 }
 
 pub async fn open_read_only(path: &Path) -> Result<History, Failure> { Ok(History::open_read_only(path).await?) }
 
 #[must_use]
-pub const fn retention() -> Retention {
-    const { Retention { age: Duration::from_hours(168), batches: NonZero::new(20_000).unwrap(), bytes: NonZero::new(512 * 1024 * 1024).unwrap() } }
-}
+pub const fn retention() -> Retention { const { Retention { age: Duration::from_hours(168), batches: NonZero::new(20_000).unwrap(), bytes: NonZero::new(512 * 1024 * 1024).unwrap() } } }

@@ -16,8 +16,8 @@ use zirbana::errors::Refusal;
 use zirbana::local::UserName;
 use zirbana::machine::Ssh;
 use zirbana::names::Host;
-use zirbana_ssh::connection::{Auth, Connect, Connection, HostTrust};
 use zirbana_ssh::SshError;
+use zirbana_ssh::connection::{Auth, Connect, Connection, HostTrust};
 use zirbana_ssh::exec::{CommandOutput, OutputChunk, Privilege};
 use zirbana_ssh::file::WriteOptions;
 

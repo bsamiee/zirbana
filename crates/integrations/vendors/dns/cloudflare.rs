@@ -37,7 +37,10 @@ pub(crate) struct Pagination {
 
 impl Pagination {
     fn more(&self, page: u64, received: usize) -> bool {
-        self.total_pages.map_or_else(|| self.per_page.is_some_and(|size| size.get() <= received as u64 && self.total_count.is_none_or(|total| page < total.div_ceil(size.get()))), |last| received > 0 && page < last)
+        self.total_pages.map_or_else(
+            || self.per_page.is_some_and(|size| size.get() <= received as u64 && self.total_count.is_none_or(|total| page < total.div_ceil(size.get()))),
+            |last| received > 0 && page < last,
+        )
     }
 }
 

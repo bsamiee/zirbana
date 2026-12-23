@@ -146,9 +146,7 @@ impl Postgres {
     }
 
     #[must_use]
-    pub fn psql() -> String {
-        format!("SELECT :SERVER_VERSION_NUM >= {} AS modern \\gset\n\\if :modern\n{};\n\\else\n{};\n\\endif\n", Self::MODERN, Self::QUERY, Self::LEGACY)
-    }
+    pub fn psql() -> String { format!("SELECT :SERVER_VERSION_NUM >= {} AS modern \\gset\n\\if :modern\n{};\n\\else\n{};\n\\endif\n", Self::MODERN, Self::QUERY, Self::LEGACY) }
 
     pub async fn observe(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
         let current = match connection.server_version_num() {
@@ -307,7 +305,11 @@ impl Postgres {
                                 states.into_iter().map(move |(state, read)| {
                                     roles.point(
                                         number(read(role)),
-                                        [KeyValue::new(DB_NAMESPACE, role.database.clone()), KeyValue::new("postgresql.role", role.username.clone()), KeyValue::new("postgresql.connection.state", state)],
+                                        [
+                                            KeyValue::new(DB_NAMESPACE, role.database.clone()),
+                                            KeyValue::new("postgresql.role", role.username.clone()),
+                                            KeyValue::new("postgresql.connection.state", state),
+                                        ],
                                     )
                                 })
                             })

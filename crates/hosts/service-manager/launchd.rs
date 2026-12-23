@@ -369,11 +369,7 @@ pub(crate) async fn control(home: &Path, JobKey { name, scope }: &JobKey, action
                     let (file, bytes) = [&installed, &manual].into_iter().find_map(|file| held.get(file).map(|bytes| (file, bytes))).ok_or_else(|| crate::endpoint::failed(HERE, started))?;
                     resume(*scope, file).await?;
                     let runs_on_load = plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|dict| dict.get("RunAtLoad").and_then(Value::as_boolean) == Some(true));
-                    if runs_on_load {
-                        Ok(())
-                    } else {
-                        succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["kickstart", &target]), &[]).await?).map(drop)
-                    }
+                    if runs_on_load { Ok(()) } else { succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["kickstart", &target]), &[]).await?).map(drop) }
                 }
                 _ => succeeded(HERE, started).map(drop),
             }

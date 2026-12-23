@@ -12,7 +12,7 @@ From the repository root, enter the development shell and build the CLI and Type
 nix develop
 pnpm install --frozen-lockfile
 pnpm --dir examples/guestbook/api install --frozen-lockfile --ignore-workspace
-pnpm exec tsc --build packages/javascript/zirbana
+pnpm exec tsc --build sdks/typescript/zirbana
 cargo build --locked --bin zirbana
 export PATH="$PWD/target/debug:$PATH"
 cd examples/guestbook

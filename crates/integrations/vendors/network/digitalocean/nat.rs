@@ -89,9 +89,7 @@ impl NatGateway {
     pub fn attached(&self, desired: NatPlacement) -> bool { self.attachments.iter().map(|attachment| attachment.placement).eq([desired]) }
 
     #[must_use]
-    pub fn public_ip(&self) -> Option<Ipv4Addr> {
-        self.egresses.public_gateways.iter().flat_map(|gateway| gateway.ipv4.into_iter().chain(gateway.ip)).dedup().exactly_one().ok()
-    }
+    pub fn public_ip(&self) -> Option<Ipv4Addr> { self.egresses.public_gateways.iter().flat_map(|gateway| gateway.ipv4.into_iter().chain(gateway.ip)).dedup().exactly_one().ok() }
 
     #[must_use]
     pub fn ready(&self, desired: &NatRequest<'_>) -> bool {

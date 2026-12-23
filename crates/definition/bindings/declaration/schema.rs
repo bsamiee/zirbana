@@ -216,9 +216,8 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             (Some(reference), None, None, None, [], None) if !object && !nullable && min_items == 0 =>
                 reference.strip_prefix("#/$defs/").filter(|name| !name.is_empty() && !name.contains('/')).map(|name| Shape::Named { name, required }).ok_or(SchemaFault::Reference),
             (None, Some(word), None, None, [] | [Json::String], None) if !object && !only_null && min_items == 0 => Ok(Shape::Word(word)),
-            (None, None, Some(words), None, [] | [Json::String], None) if !words.is_empty() && !object && !only_null && min_items == 0 => {
-                Ok(Shape::Union(words.into_iter().map(Shape::Word).map(bare).collect()))
-            }
+            (None, None, Some(words), None, [] | [Json::String], None) if !words.is_empty() && !object && !only_null && min_items == 0 =>
+                Ok(Shape::Union(words.into_iter().map(Shape::Word).map(bare).collect())),
             (None, None, None, Some(variants), [], None) if !object && !nullable && min_items == 0 => joined(variants),
             (None, None, None, None, [], None) if nullable && !object && min_items == 0 => Ok(Shape::Null),
             (None, None, None, None, [Json::String], None) if !object && min_items == 0 => Ok(Shape::String),

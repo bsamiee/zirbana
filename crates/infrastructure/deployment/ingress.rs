@@ -10,34 +10,34 @@ use bollard::models::{
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use validated::Validated;
 use jiff::Timestamp;
 use nonempty_collections::NEBTreeSet;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, timeout_at};
-use zirbana_docker::archive::{read, written};
-use zirbana_docker::container::Wanted;
-use zirbana_docker::endpoint::{Daemon, Docker, Reach};
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Label, Project, belongs, config_hash, labelled, labels, network};
-use zirbana_docker::rollout::{Change, gone, inspect_container};
+use validated::Validated;
 use zirbana::catalog::Member;
 use zirbana::definition::Document;
 use zirbana::dns::Zone;
 use zirbana::environment::{Environment, Target, Visibility};
 use zirbana::errors::grouped;
+use zirbana::host::paths::RESOURCE_PREFIX;
 use zirbana::identity::{Id, Kind, ProcessReference};
 use zirbana::names::{Domain, Name};
 use zirbana::process::Ready;
 use zirbana_build::acquisition::Image;
-use zirbana::host::paths::RESOURCE_PREFIX;
+use zirbana_docker::DockerError;
+use zirbana_docker::archive::{read, written};
+use zirbana_docker::container::Wanted;
+use zirbana_docker::endpoint::{Daemon, Docker, Reach};
+use zirbana_docker::project::{Label, Project, belongs, config_hash, labelled, labels, network};
+use zirbana_docker::rollout::{Change, gone, inspect_container};
 use zirbana_placement::placement::Placement;
 use zirbana_shares::traefik::{Certificate, Listener, Observed, Route, Routes};
 use zirbana_ssh::connection::Connection;
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
 
 use crate::DeploymentError;
@@ -308,9 +308,8 @@ impl<'deployment> Gateway<'deployment> {
         match origin {
             Some(ip) => {
                 let target = format!("{port}/tcp");
-                zirbana_docker::network::bindings(network.ports.as_ref()).find_map(|(key, address, published)| {
-                    (key == target && address == Some(ip.to_canonical())).then_some(SocketAddr::new(ip, published?.get()))
-                })
+                zirbana_docker::network::bindings(network.ports.as_ref())
+                    .find_map(|(key, address, published)| (key == target && address == Some(ip.to_canonical())).then_some(SocketAddr::new(ip, published?.get())))
             }
             None => {
                 let attached = network.networks.as_ref()?.get(&self.bridge)?;
@@ -345,14 +344,22 @@ pub(crate) fn preflight(environment: &Environment, placement: &Placement) -> Res
 pub(crate) fn origins(paths: &Paths<'_>) -> Result<BTreeMap<Name, IpAddr>, DeploymentError> {
     let placement = paths.placement;
     let Some(gateway) = placement.ingress.as_ref() else { return Ok(BTreeMap::new()) };
-    let processes = placement.routes.iter().filter_map(|route| match &route.route.target {
-        Target::Process(process) => Some(process),
-        _ => None,
-    }).collect::<BTreeSet<_>>();
-    let units = placement.routes.iter().filter_map(|route| match &route.route.target {
-        Target::Container(container) => Some(container),
-        _ => None,
-    }).collect::<BTreeSet<_>>();
+    let processes = placement
+        .routes
+        .iter()
+        .filter_map(|route| match &route.route.target {
+            Target::Process(process) => Some(process),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let units = placement
+        .routes
+        .iter()
+        .filter_map(|route| match &route.route.target {
+            Target::Container(container) => Some(container),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
     placement
         .processes
         .iter()
@@ -376,7 +383,8 @@ pub(crate) async fn reconcile(
 ) -> Result<(), DeploymentError> {
     let (environment, placement) = (paths.environment, paths.placement);
     let (assigned, routes) = (placement.ingress.as_ref(), placement.routes.as_slice());
-    let prior = claim.state()
+    let prior = claim
+        .state()
         .journal()
         .iter()
         .filter_map(|(id, operation)| match &id.target {
@@ -493,19 +501,22 @@ pub(crate) async fn reconcile(
     claim.intend(&id, Timestamp::now(), Some(owner.clone())).await?;
     let published = async {
         let proxy = gateway.container(daemon, (&public_addresses, &private), certificate).await?;
-        gateway.switch(proxy, release, None, (claim, id.clone()), (within, bound), async |writer, deadline| {
-            for &(domain, zone) in &direct {
-                let target = dns::Destination::Direct { origins: &public_addresses, ttl: ingress.and_then(|entry| entry.ttl) };
-                dns::published((project, owner), (domain, zone), target, writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
-            }
-            let connectors = edge::prepare((project, owner), tunnels, (&gateway.name, Entry::Edge.port()), writer, revision, accounts).await?;
-            for connector in &connectors {
-                gateway.connector(daemon, connector).await?;
-                edge::published(connector, (project, owner), writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
-            }
-            Ok(())
-        }).await
-    }.await;
+        gateway
+            .switch(proxy, release, None, (claim, id.clone()), (within, bound), async |writer, deadline| {
+                for &(domain, zone) in &direct {
+                    let target = dns::Destination::Direct { origins: &public_addresses, ttl: ingress.and_then(|entry| entry.ttl) };
+                    dns::published((project, owner), (domain, zone), target, writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
+                }
+                let connectors = edge::prepare((project, owner), tunnels, (&gateway.name, Entry::Edge.port()), writer, revision, accounts).await?;
+                for connector in &connectors {
+                    gateway.connector(daemon, connector).await?;
+                    edge::published(connector, (project, owner), writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+    .await;
     match published {
         Ok(()) => Ok(zirbana_docker::replacement::complete_handover(docker, project, &gateway.name).await?),
         Err(error) if claim.state().journal().get(&id).is_some_and(|operation| operation.receipts().is_empty()) => {
@@ -516,10 +527,7 @@ pub(crate) async fn reconcile(
     }
 }
 
-fn backend_locations<'release>(
-    machine: &Name,
-    sources: impl Iterator<Item = &'release (SocketAddr, BackendLocation)>,
-) -> Result<BTreeMap<SocketAddr, BackendLocation>, DeploymentError> {
+fn backend_locations<'release>(machine: &Name, sources: impl Iterator<Item = &'release (SocketAddr, BackendLocation)>) -> Result<BTreeMap<SocketAddr, BackendLocation>, DeploymentError> {
     grouped::<_, _, Vec<_>>(sources.map(|(address, location)| (*address, [location])))
         .into_iter()
         .map(|(address, owners)| {
@@ -560,8 +568,8 @@ pub(crate) fn retained_backends(state: &Snapshot) -> Result<BTreeMap<Name, BTree
 
 pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
     for (owner, operation) in active_publications(state) {
-        let found = publication(operation)?
-            .is_some_and(|held| owner == machine && !held.release.backends.is_empty() || held.release.backends.values().any(|backend| &backend.machine == machine.name()));
+        let found =
+            publication(operation)?.is_some_and(|held| owner == machine && !held.release.backends.is_empty() || held.release.backends.values().any(|backend| &backend.machine == machine.name()));
         if found {
             return Ok(true);
         }
@@ -571,9 +579,11 @@ pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Res
 
 impl Gateway<'_> {
     async fn probe(&self, proxy: &str, endpoints: impl Iterator<Item = SocketAddr>, within: Duration, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        self.docker.reachable_from(proxy, &endpoints.collect(), bound, within).await.into_iter().try_for_each(|(endpoint, result)| {
-            result.map_err(|source| refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}")))
-        })
+        self.docker
+            .reachable_from(proxy, &endpoints.collect(), bound, within)
+            .await
+            .into_iter()
+            .try_for_each(|(endpoint, result)| result.map_err(|source| refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
     }
 
     async fn switch(
@@ -620,7 +630,8 @@ impl Gateway<'_> {
                 observe_until(deadline, async || Ok(ready.loaded(&observed(docker, &publication.proxy).await?).then_some(()))).await?;
                 Box::pin(publish(claim, deadline)).await?;
                 observe_until(deadline, async || publication.active(docker, &ready).await).await
-            }.await;
+            }
+            .await;
             match converged {
                 Ok(certificates) => finish(claim, &id, certificates).await?,
                 Err(error) => {
@@ -629,7 +640,8 @@ impl Gateway<'_> {
                         self.install(&publication.proxy, previous).await?;
                         let routes = Routes::read(previous.unwrap_or_default())?;
                         await_observation(within, async || Ok(routes.loaded(&observed(docker, &publication.proxy).await?).then_some(()))).await
-                    }.await;
+                    }
+                    .await;
                     return DeploymentError::cleaned(Err(error), restored);
                 }
             }
@@ -668,14 +680,7 @@ async fn finish(claim: &mut Claim<'_>, id: &OperationId, evidence: impl Serializ
     Ok(claim.complete(id, NativeReceipt::Route { state: serde_json::to_value(evidence)? }, Timestamp::now()).await?)
 }
 
-pub(crate) async fn detach(
-    project: &Project,
-    docker: &Docker,
-    owner: &Id<{ Kind::Machine }>,
-    claim: &mut Claim<'_>,
-    revision: Revision,
-    within: Duration,
-) -> Result<(), DeploymentError> {
+pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind::Machine }>, claim: &mut Claim<'_>, revision: Revision, within: Duration) -> Result<(), DeploymentError> {
     let gateway = Gateway::new(docker, project, owner);
     let Some(proxy) = gateway.identity().await? else { return Ok(()) };
     let release = Release { configuration: Routes::new([])?.configuration()?, backends: BTreeMap::new(), names: BTreeSet::new() };
@@ -746,12 +751,13 @@ async fn certificates_cover<'name>(docker: &Docker, proxy: &str, names: impl Ite
 
 async fn queried<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, query: &str) -> Result<T, DeploymentError> {
     let held = inspect_container(docker, proxy).await?.ok_or_else(|| DockerError::Unanswered { subject: proxy.to_owned() })?;
-    let binding = held.network_settings.as_ref().and_then(|network| network.ports.as_ref()?.get(&format!("{}/tcp", Entry::Traefik.port()))?.as_ref())
-        .and_then(|ports| ports.iter().find_map(|binding| {
+    let binding = held.network_settings.as_ref().and_then(|network| network.ports.as_ref()?.get(&format!("{}/tcp", Entry::Traefik.port()))?.as_ref()).and_then(|ports| {
+        ports.iter().find_map(|binding| {
             let ip = binding.host_ip.as_deref()?.parse::<Ipv4Addr>().ok()?;
             let port = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
             (ip == Ipv4Addr::LOCALHOST).then_some(port)
-        }));
+        })
+    });
     match binding {
         Some(port) => {
             static HTTP: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
@@ -770,7 +776,8 @@ async fn queried<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, q
                 };
                 let response = request.send().await.map_err(io::Error::other)?.error_for_status().map_err(io::Error::other)?.bytes().await.map_err(io::Error::other)?;
                 Ok(zirbana::wire::read(&response)?)
-            }.await;
+            }
+            .await;
             let closed = match tunnel {
                 Some(tunnel) => tunnel.close().await.map_err(DeploymentError::from),
                 None => Ok(()),
@@ -781,9 +788,7 @@ async fn queried<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, q
     }
 }
 
-async fn established(docker: &Docker, proxy: &str) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
-    Ok(docker.active_tcp_peers(proxy, None).await?)
-}
+async fn established(docker: &Docker, proxy: &str) -> Result<BTreeSet<SocketAddr>, DeploymentError> { Ok(docker.active_tcp_peers(proxy, None).await?) }
 
 pub(crate) async fn local_query<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, query: &str) -> Result<T, crate::DriverError> {
     let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, Entry::Traefik.port()));

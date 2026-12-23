@@ -8,9 +8,9 @@ use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveConta
 use futures::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_docker::project::Label;
 use zirbana_docker::rollout::Change;
+use zirbana_docker::{DockerError, Held, Holder};
 
 use super::fixture::{BASE, Plan, Trial, id, native, native_output, running, trial};
 use crate::support::cleanup::Cleanup;

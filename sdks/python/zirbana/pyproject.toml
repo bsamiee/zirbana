@@ -24,7 +24,7 @@ cache-keys = [
     { file = "../../../rust-toolchain.toml" },
     { file = "../../../.cargo/config.toml" },
     { file = "../../../crates/**/*" },
-    { file = "../../../cli/**/*.rs" },
+    { file = "../../../cli/**/*" },
 ]
 
 [tool.maturin]
@@ -32,7 +32,7 @@ bindings = "bin"
 profile = "dist"
 editable-profile = "dev"
 locked = true
-manifest-path = "../../../Cargo.toml"
+manifest-path = "../../../cli/Cargo.toml"
 python-source = "python"
 
 [tool.pytest]

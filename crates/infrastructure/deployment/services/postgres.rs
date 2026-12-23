@@ -10,13 +10,13 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
+use zirbana::catalog::postgres::{USER, VOLUME};
+use zirbana::catalog::{Member, Service, Upload, major};
+use zirbana::process::Ready;
 use zirbana_docker::archive::{read, written};
 use zirbana_docker::container::Wanted;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::rollout::{ProjectObservation, same_revision};
-use zirbana::catalog::postgres::{USER, VOLUME};
-use zirbana::catalog::{Member, Service, Upload, major};
-use zirbana::process::Ready;
 use zirbana_shares::postgres::MAINTENANCE;
 use zirbana_shares::postgres::configuration::{Changes, LOADED, OBSERVE, RELOAD, ServerSettings, render};
 use zirbana_shares::postgres::server::Address;
@@ -53,10 +53,11 @@ impl Reload {
         let Self { name, id, bytes, was_loaded, drain } = self;
         let reconnect = async || {
             OptionFuture::from(drain.as_ref().map(|(port, password)| {
-                crate::shares::with_pooler(docker, *port, password, async |local, credential| {
-                    Ok::<_, DriverError>(zirbana_shares::postgres::pooler::reconnect(local, credential, None).await?)
-                })
-            })).await.transpose().map(drop)
+                crate::shares::with_pooler(docker, *port, password, async |local, credential| Ok::<_, DriverError>(zirbana_shares::postgres::pooler::reconnect(local, credential, None).await?))
+            }))
+            .await
+            .transpose()
+            .map(drop)
         };
         let active = docker.inspect_container(&name, None).await?;
         let current = active.id.ok_or_else(|| io::Error::other(format!("missing PostgreSQL container identity for {name}")))?;
@@ -135,12 +136,7 @@ async fn reload(docker: &Docker, id: &str) -> Result<(), DriverError> {
     docker.output(id, command("postgres", RELOAD)).await?;
     let missing = || DriverError::from(io::Error::other(format!("PostgreSQL {id} did not load {CONFIG}")));
     tokio::time::timeout(Duration::from(Ready::within()), async {
-        let mut delays = ExponentialBuilder::default()
-            .with_min_delay(Duration::from_millis(10))
-            .with_max_delay(Duration::from_secs(1))
-            .with_jitter()
-            .without_max_times()
-            .build();
+        let mut delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times().build();
         loop {
             let answer = docker.output(id, command("postgres", LOADED)).await?;
             match answer.trim_ascii() {
@@ -149,7 +145,9 @@ async fn reload(docker: &Docker, id: &str) -> Result<(), DriverError> {
                 _ => return Err(missing()),
             }
         }
-    }).await.map_err(|_| missing())?
+    })
+    .await
+    .map_err(|_| missing())?
 }
 
 fn identity(unit: &str, expected: Option<u64>, actual: u64) -> Result<(), DriverError> {
@@ -180,7 +178,15 @@ pub(super) async fn configure(
         let bytes = file(&desired);
         row.uploads.push(upload(bytes.clone()));
         let held = existing.get(row.name.as_str()).filter(|held| expected.is_some() || same_revision(row, held))?;
-        Some((&row.name, held.id.as_ref()?, held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)), desired, expected, bytes, pooler))
+        Some((
+            &row.name,
+            held.id.as_ref()?,
+            held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)),
+            desired,
+            expected,
+            bytes,
+            pooler,
+        ))
     });
     let (observations, failures): (Vec<_>, Vec<_>) = stream::iter(managed)
         .map(async |(name, id, running, desired, expected, bytes, pooler)| {

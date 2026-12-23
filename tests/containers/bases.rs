@@ -15,9 +15,9 @@ use tempfile::TempDir;
 use zirbana::application::source::{Base, Crate, Dotnet, Package};
 use zirbana::errors::Refusal;
 use zirbana::names::{Folder, Key};
+use zirbana_build::ImageError;
 use zirbana_build::closure::dotnet::RollForward;
 use zirbana_build::closure::{self, Closure, Evaluation, Images, Input, PackageManagerField, Tool};
-use zirbana_build::ImageError;
 use zirbana_build::recipe::{Build, Dockerfile};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -669,14 +669,14 @@ importers:
         ("package.json", include_str!("../../package.json")),
         ("pnpm-lock.yaml", include_str!("../../pnpm-lock.yaml")),
         ("pnpm-workspace.yaml", include_str!("../../pnpm-workspace.yaml")),
-        ("packages/javascript/zirbana/package.json", include_str!("../../packages/javascript/zirbana/package.json")),
+        ("sdks/typescript/zirbana/package.json", include_str!("../../sdks/typescript/zirbana/package.json")),
     ]),
     ran,
     "",
     [
         set(&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
-        set(&["packages/javascript/zirbana/package.json"]),
-        set(&["", "packages/javascript/zirbana"]),
+        set(&["sdks/typescript/zirbana/package.json"]),
+        set(&["", "sdks/typescript/zirbana"]),
         set(&[]),
     ],
     None
@@ -796,10 +796,14 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     let loaded = metadata(&part, &["--locked"])?;
     let cargo_targets = |graph: &cargo_metadata::Metadata| {
         let rooted = |path: &cargo_metadata::camino::Utf8Path| path.strip_prefix(&graph.workspace_root).map(cargo_metadata::camino::Utf8Path::to_path_buf);
-        graph.workspace_packages().into_iter().map(|package| {
-            let targets = package.targets.iter().map(|target| Ok((target.name.clone(), target.kind.clone(), rooted(&target.src_path)?))).collect::<Result<BTreeSet<_>, Box<dyn Error>>>()?;
-            Ok((rooted(&package.manifest_path)?, targets))
-        }).collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()
+        graph
+            .workspace_packages()
+            .into_iter()
+            .map(|package| {
+                let targets = package.targets.iter().map(|target| Ok((target.name.clone(), target.kind.clone(), rooted(&target.src_path)?))).collect::<Result<BTreeSet<_>, Box<dyn Error>>>()?;
+                Ok((rooted(&package.manifest_path)?, targets))
+            })
+            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()
     };
     assert_eq!(cargo_targets(&loaded)?, cargo_targets(&resolved)?, "the reduced tree keeps every workspace member and its original target paths with the same lockfile");
     Ok(())

@@ -88,18 +88,14 @@ impl Host {
         let [host, operating_system, kernel, machine] = [native.nodename(), native.sysname(), native.release(), native.machine()].map(|name| name.to_string_lossy());
         let platform = platform([&operating_system, &kernel, &machine]);
         cfg_select! {
-            target_os = "linux" => {
-                Self::linux(
-                    &host,
-                    platform,
-                    SOURCES.map(|source| match fs_err::read_to_string(source) {
-                        Err(error) if source == RELEASE && error.kind() == std::io::ErrorKind::NotFound => {
-                            fs_err::read_to_string(VENDOR_RELEASE).map_err(unreadable(&host, VENDOR_RELEASE))
-                        }
-                        result => result.map_err(unreadable(&host, source)),
-                    }),
-                )
-            }
+            target_os = "linux" => Self::linux(
+                &host,
+                platform,
+                SOURCES.map(|source| match fs_err::read_to_string(source) {
+                    Err(error) if source == RELEASE && error.kind() == std::io::ErrorKind::NotFound => fs_err::read_to_string(VENDOR_RELEASE).map_err(unreadable(&host, VENDOR_RELEASE)),
+                    result => result.map_err(unreadable(&host, source)),
+                }),
+            ),
             target_os = "macos" => Self::macos(&host, platform),
         }
     }

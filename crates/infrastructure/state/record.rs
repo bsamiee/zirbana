@@ -56,7 +56,8 @@ impl Record {
             })
             .collect::<Vec<_>>();
         let conflicts = {
-            let owners = &grouped::<_, _, BTreeSet<_>>(self.instances.iter().flat_map(|(name, stored)| stored.ownership.iter().flat_map(|held| held.shares.values()).map(move |owner| (owner, [name]))));
+            let owners =
+                &grouped::<_, _, BTreeSet<_>>(self.instances.iter().flat_map(|(name, stored)| stored.ownership.iter().flat_map(|held| held.shares.values()).map(move |owner| (owner, [name]))));
             let legacy = &grouped::<_, _, BTreeSet<_>>(
                 self.instances.iter().filter(|(_, stored)| stored.ownership.is_none()).flat_map(|(name, stored)| stored.shares.keys().map(move |spelling| (spelling.as_str(), [name]))),
             );
@@ -81,10 +82,12 @@ impl Record {
             requests
                 .iter()
                 .flat_map(|(instance, identity, shares)| {
-                    let changed = members
-                        .get(instance)
-                        .filter(|&held| held != identity)
-                        .map(|&(category, member, declared)| OwnershipConflict::Member { instance: instance.clone(), category, member, declared });
+                    let changed = members.get(instance).filter(|&held| held != identity).map(|&(category, member, declared)| OwnershipConflict::Member {
+                        instance: instance.clone(),
+                        category,
+                        member,
+                        declared,
+                    });
                     let claimed = shares.iter().flat_map(move |(spelling, owner)| {
                         let taken = held_shares.get(&(instance, spelling.as_str())).filter(|&&held| held != owner).map(|&held| OwnershipConflict::Share {
                             instance: instance.clone(),
@@ -92,13 +95,14 @@ impl Record {
                             held: held.clone(),
                             requested: owner.clone(),
                         });
-                        let holders = owners
-                            .get(owner)
-                            .map_or_else(|| {
+                        let holders = owners.get(owner).map_or_else(
+                            || {
                                 let prior = legacy.get(spelling.as_str()).filter(|held| !held.contains(instance)).into_iter().flatten().copied();
                                 let batch = batch_owners.get(owner).into_iter().flatten().copied().filter(|&other| other != instance);
                                 prior.chain(batch).collect()
-                            }, |held| held.iter().copied().filter(|&other| other != instance).collect::<BTreeSet<_>>());
+                            },
+                            |held| held.iter().copied().filter(|&other| other != instance).collect::<BTreeSet<_>>(),
+                        );
                         let moved = holders.into_iter().map(move |held| OwnershipConflict::Moved { owner: owner.clone(), held: held.clone(), requested: instance.clone() });
                         taken.into_iter().chain(moved)
                     });
@@ -107,13 +111,12 @@ impl Record {
                 .collect::<Vec<_>>()
         };
         NEVec::try_from_vec(conflicts).map(StateFailure::Ownership).map_or(Ok(()), Err)?;
-        requests
-            .into_iter()
-            .filter(|(_, (category, member, _), _)| form(*category, *member).is_some_and(|service| service.volume().is_some()))
-            .for_each(|(instance, (category, member, declared), shares)| match &mut self.instances.entry(instance).or_default().ownership {
+        requests.into_iter().filter(|(_, (category, member, _), _)| form(*category, *member).is_some_and(|service| service.volume().is_some())).for_each(
+            |(instance, (category, member, declared), shares)| match &mut self.instances.entry(instance).or_default().ownership {
                 Some(recorded) => recorded.shares.extend(shares),
                 vacant => *vacant = Some(Box::new(Ownership { category, member, declared, shares: shares.into_iter().collect() })),
-            });
+            },
+        );
         Ok(self)
     }
 }

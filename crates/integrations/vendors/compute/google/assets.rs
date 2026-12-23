@@ -142,11 +142,7 @@ pub(in crate::compute) async fn change(credential: Arc<Session>, spec: &Compute,
             let device_name = requested
                 .or_else(|| {
                     let target = google::resource(spec, &source);
-                    current
-                        .disks
-                        .iter()
-                        .find(|attached| attached.source.as_deref().is_some_and(|path| google::resource(spec, path) == target))
-                        .and_then(|attached| attached.device_name.as_deref())
+                    current.disks.iter().find(|attached| attached.source.as_deref().is_some_and(|path| google::resource(spec, path) == target)).and_then(|attached| attached.device_name.as_deref())
                 })
                 .unwrap_or(&disk.id);
             let body = AttachedDisk::new().set_device_name(device_name).set_source(source).set_auto_delete(false);
@@ -195,9 +191,7 @@ pub(in crate::compute) async fn change(credential: Arc<Session>, spec: &Compute,
             let region = region(spec, credential.clone()).await?;
             let client = credential.addresses().await?;
             let found = client.get().set_project(&spec.project).set_region(&region).set_address(&address.id).send().await.map_err(sdk(Provider::Google, "read the regional public address"))?;
-            (found.id == Some(expected) && found.name.as_deref() == Some(address.id.as_str()))
-                .then_some(())
-                .ok_or_else(|| denied("the address no longer has the recorded identity"))?;
+            (found.id == Some(expected) && found.name.as_deref() == Some(address.id.as_str())).then_some(()).ok_or_else(|| denied("the address no longer has the recorded identity"))?;
             let subnet_client = google::client(credential).await?;
             let current = machine_observed(spec, machine, &subnet_client).await?;
             let native = match change {

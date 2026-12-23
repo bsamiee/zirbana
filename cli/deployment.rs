@@ -5,13 +5,12 @@ use std::path::PathBuf;
 use itertools::Itertools;
 use serde::Serialize;
 use uuid::Uuid;
-use zirbana_deployment::DeploymentError;
+use zirbana::definition::Document;
+use zirbana::names::Name;
 use zirbana_deployment::host::processors;
 use zirbana_deployment::local::Session;
 use zirbana_deployment::rollback::Rollback;
-use zirbana_deployment::{bindings, inspection, plan, retirement, rollback, rollout};
-use zirbana::definition::Document;
-use zirbana::names::Name;
+use zirbana_deployment::{DeploymentError, bindings, inspection, plan, retirement, rollback, rollout};
 use zirbana_state::unit::{Holder, Scope};
 
 use crate::errors::CliError;
@@ -171,9 +170,7 @@ pub(crate) fn report_apply<T>(outcome: Result<rollout::Applied, DeploymentError>
     }
 }
 
-pub(crate) const fn retirement_selection(workloads: bool) -> retirement::Selection {
-    if workloads { retirement::Selection::Workloads } else { retirement::Selection::Obsolete }
-}
+pub(crate) const fn retirement_selection(workloads: bool) -> retirement::Selection { if workloads { retirement::Selection::Workloads } else { retirement::Selection::Obsolete } }
 
 #[derive(Serialize)]
 pub(crate) struct RollbackApplied {

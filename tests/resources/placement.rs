@@ -5,12 +5,11 @@ use std::process::Command;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_bindings::Artifact;
-use zirbana_bindings::application::{Toolchain, Workspace};
-use zirbana_bindings::application::ProjectError;
-use zirbana_bindings::errors::ToolFailure;
 use zirbana::application::App;
 use zirbana::application::source::Source;
+use zirbana_bindings::Artifact;
+use zirbana_bindings::application::{ProjectError, Toolchain, Workspace};
+use zirbana_bindings::errors::ToolFailure;
 
 use super::{DOTNET_FRAMEWORK, Failure, PORTFOLIO, ROOT, dotnet, stated, write_csproj};
 
@@ -76,8 +75,7 @@ async fn generated(root: &Path, source: Value) -> Result<Artifact, Failure> {
 async fn typescript_selects_a_root_that_compiles_the_app_file(#[case] files: &[(&str, &str)], #[case] source_root: &str, #[case] project_file: Option<&str>) -> Result<(), Failure> {
     let (_temp, root) = project_tree(files)?;
     let folder = root.join(FOLDER);
-    let Artifact { path, source } = workspace(&root).generate(&stated(PORTFOLIO, "portfolio")?).await?
-        .ok_or_else(|| Failure::Unplaced { project: folder.clone() })?;
+    let Artifact { path, source } = workspace(&root).generate(&stated(PORTFOLIO, "portfolio")?).await?.ok_or_else(|| Failure::Unplaced { project: folder.clone() })?;
     let expected = Path::new(FOLDER).join(source_root).join("zirbana/resources.ts");
     assert_eq!(path, expected, "project files {files:?}");
     let path = root.join(path);
@@ -85,8 +83,7 @@ async fn typescript_selects_a_root_that_compiles_the_app_file(#[case] files: &[(
         fs_err::create_dir_all(path.with_file_name(""))?;
         fs_err::write(&path, &source)?;
         let compiler = Path::new(ROOT).join("node_modules/.bin/tsc");
-        let output = Command::new(&compiler).current_dir(&folder)
-            .args(["--noEmit", "--target", "esnext", "--module", "nodenext", "--listFiles", "--pretty", "false", "-p", config]).output()?;
+        let output = Command::new(&compiler).current_dir(&folder).args(["--noEmit", "--target", "esnext", "--module", "nodenext", "--listFiles", "--pretty", "false", "-p", config]).output()?;
         let printed = String::from_utf8(output.stdout)?;
         assert_eq!(output.status.code(), Some(0), "{config}: {printed}{}", String::from_utf8_lossy(&output.stderr));
         assert!(printed.lines().any(|file| Path::new(file) == path), "{config} omitted {} from its source files", path.display());
@@ -160,9 +157,7 @@ async fn typescript_refuses_a_root_that_excludes_the_selected_app_file(#[case] f
     &["src/support", "billing", "src/desk"], "", "billing"
 )]
 #[tokio::test]
-async fn python_places_resources_inside_the_backend_package(
-    #[case] pyproject: &str, #[case] packages: &[&str], #[case] import_root: &str, #[case] package: &str,
-) -> Result<(), Failure> {
+async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &str, #[case] packages: &[&str], #[case] import_root: &str, #[case] package: &str) -> Result<(), Failure> {
     let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
     let folder = root.join(API);
     packages.iter().try_for_each(|name| {
@@ -177,9 +172,11 @@ async fn python_places_resources_inside_the_backend_package(
     let path = root.join(path);
     fs_err::create_dir_all(path.with_file_name(""))?;
     fs_err::write(path, source)?;
-    let read = Command::new("python3").args(["-I", "-B", "-c"])
+    let read = Command::new("python3")
+        .args(["-I", "-B", "-c"])
         .arg(format!("import sys; sys.path.insert(0, sys.argv[1]); from {package}.zirbana import fixtures; print(fixtures.jobs.request)"))
-        .arg(root.join(imports)).output()?;
+        .arg(root.join(imports))
+        .output()?;
     assert_eq!((read.status.code(), read.stdout.as_slice()), (Some(0), b"\"queue\"\n".as_slice()), "{pyproject}: {}", String::from_utf8_lossy(&read.stderr));
     Ok(())
 }
@@ -225,9 +222,7 @@ async fn python_project_reports_each_declared_import_when_there_is_no_single_own
 #[case::leading_digit("3d.Api.csproj", "", "_3d.Api", "_3d.Api.Resources")]
 #[case::evaluated_reserved_segment("Api.csproj", "<PropertyGroup><RootNamespace>Studio.event</RootNamespace></PropertyGroup>", "Studio.@event", "Studio.event.Resources")]
 #[tokio::test]
-async fn csharp_namespaces_allow_an_app_to_reference_the_binding(
-    #[case] filename: &str, #[case] configuration: &str, #[case] qualified: &str, #[case] runtime: &str,
-) -> Result<(), Failure> {
+async fn csharp_namespaces_allow_an_app_to_reference_the_binding(#[case] filename: &str, #[case] configuration: &str, #[case] qualified: &str, #[case] runtime: &str) -> Result<(), Failure> {
     let temp = TempDir::new()?;
     let root = fs_err::canonicalize(temp.path())?;
     let project = root.join(filename);

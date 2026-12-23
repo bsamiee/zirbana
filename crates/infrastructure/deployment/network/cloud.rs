@@ -10,12 +10,12 @@ use zirbana::environment::Environment;
 use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::network::{StaticRoute, Subnet};
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::{Accounts, Provider};
 use zirbana_vendors::compute::lifecycle::Completion;
-use zirbana_vendors::network::{Attachment, CloudRoute, CloudRoutes, Instance, Scope, NextHop, Outcome, RouteTable, VirtualMachine};
+use zirbana_vendors::network::{Attachment, CloudRoute, CloudRoutes, Instance, NextHop, Outcome, RouteTable, Scope, VirtualMachine};
 
 use super::{Network, Resource, completed, latest, ownership, provider_operation, refuse, retained};
 use crate::DeploymentError;
@@ -51,7 +51,11 @@ pub(crate) async fn reconcile_cloud_routes(
         } else {
             BTreeMap::new()
         };
-        for subnet in network.subnets.iter().filter(|subnet| !subnet.routes.is_empty() || !subnet.machines.is_empty() && !peer_routes.is_empty() || report.cloud_routes.get(&subnet.cidr).is_some_and(|table| table.routes.iter().any(|route| route.managed))) {
+        for subnet in network.subnets.iter().filter(|subnet| {
+            !subnet.routes.is_empty()
+                || !subnet.machines.is_empty() && !peer_routes.is_empty()
+                || report.cloud_routes.get(&subnet.cidr).is_some_and(|table| table.routes.iter().any(|route| route.managed))
+        }) {
             let result = async {
                 let (parent, actual) = allocated(claim.state(), &network.name, subnet.cidr)?;
                 let segment = vpc.subnet(&parent, subnet);
@@ -82,7 +86,15 @@ pub(crate) async fn reconcile_cloud_routes(
     gateway::ec2(backend, environment, accounts, attachments, revision, false, claim).await
 }
 
-async fn reconcile(api: &CloudRoutes<'_>, environment: &Environment, subnet: &Subnet, subnet_identity: &str, snapshot: RouteTable, mut desired: BTreeMap<IpNet, NextHop>, journal: &mut Journal<'_, '_, '_>) -> Result<(), DeploymentError> {
+async fn reconcile(
+    api: &CloudRoutes<'_>,
+    environment: &Environment,
+    subnet: &Subnet,
+    subnet_identity: &str,
+    snapshot: RouteTable,
+    mut desired: BTreeMap<IpNet, NextHop>,
+    journal: &mut Journal<'_, '_, '_>,
+) -> Result<(), DeploymentError> {
     let RouteTable { managed, attached, routes, inherited } = snapshot;
     let network = journal.network;
     let prefix = subnet.cidr;
@@ -94,7 +106,9 @@ async fn reconcile(api: &CloudRoutes<'_>, environment: &Environment, subnet: &Su
     }
     let table_target = OperationTarget::SubnetRouteTable { network: network.clone(), subnet: prefix };
     let attachment_target = OperationTarget::SubnetRouteAttachment { network: network.clone(), subnet: prefix };
-    let table = if api.scoped_to_instances() { None } else {
+    let table = if api.scoped_to_instances() {
+        None
+    } else {
         let preserved = match &attached {
             Some(held) => managed.as_ref().is_some_and(|table| table.id.eq_ignore_ascii_case(&held.table)),
             None => inherited.iter().all(|route| desired.contains_key(route)),
@@ -131,12 +145,10 @@ async fn reconcile(api: &CloudRoutes<'_>, environment: &Environment, subnet: &Su
                 api.scoped_to_instances(),
                 current.clone(),
                 |route| (&route.identity, route.ready && route.next_hop.as_ref() == Some(&next_hop)),
-                async |attempt| {
-                    match api.reconcile(table.as_ref(), destination, Some(&next_hop), current.as_ref(), attempt).await? {
-                        Outcome::Ready(Some(route)) => Ok(Outcome::Ready(route)),
-                        Outcome::Ready(None) => Err(refuse(network, format!("route {destination} has no native observation"))),
-                        Outcome::Pending { resource, receipt } => Ok(Outcome::Pending { resource, receipt }),
-                    }
+                async |attempt| match api.reconcile(table.as_ref(), destination, Some(&next_hop), current.as_ref(), attempt).await? {
+                    Outcome::Ready(Some(route)) => Ok(Outcome::Ready(route)),
+                    Outcome::Ready(None) => Err(refuse(network, format!("route {destination} has no native observation"))),
+                    Outcome::Pending { resource, receipt } => Ok(Outcome::Pending { resource, receipt }),
                 },
             )
             .await?;
@@ -144,7 +156,9 @@ async fn reconcile(api: &CloudRoutes<'_>, environment: &Environment, subnet: &Su
     match table {
         Some(table) if applies || attached.is_some() => {
             let correct = |held: &zirbana_vendors::network::TableAttachment| held.ready && held.table.eq_ignore_ascii_case(&table.id);
-            journal.converge((api, attachment_target), OperationAction::Attach, false, attached, |held| (&held.identity, correct(held)), async |request| Ok(api.attach_table(&table, request).await?)).await?;
+            journal
+                .converge((api, attachment_target), OperationAction::Attach, false, attached, |held| (&held.identity, correct(held)), async |request| Ok(api.attach_table(&table, request).await?))
+                .await?;
         }
         None if applies => {
             let machines = subnet.machines.iter().map(|member| machine(environment, journal.claim.state(), member.name())).collect::<Result<Vec<_>, _>>()?;
@@ -174,13 +188,7 @@ async fn reconcile(api: &CloudRoutes<'_>, environment: &Environment, subnet: &Su
 
 // --- [RECOVERY] ------------------------------------------------------------------------
 
-pub(crate) async fn repair(
-    backend: &Name,
-    environment: &Environment,
-    accounts: &Accounts,
-    claim: &mut Claim<'_>,
-    operation: &OperationId,
-) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(backend: &Name, environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, operation: &OperationId) -> Result<bool, DeploymentError> {
     if let OperationTarget::Gateway(machine) = &operation.target {
         return gateway::repair(backend, environment, accounts, claim, operation, machine.name()).await;
     }
@@ -246,7 +254,9 @@ pub(crate) async fn repair(
     if owns(held, identity) {
         claim.complete(operation, receipt, Timestamp::now()).await?;
         Ok(true)
-    } else { Ok(false) }
+    } else {
+        Ok(false)
+    }
 }
 
 // --- [OWNERSHIP] -----------------------------------------------------------------------
@@ -261,8 +271,7 @@ impl Journal<'_, '_, '_> {
     fn operation(&self, target: &OperationTarget, observed: Option<&str>, desired: bool, initial: OperationAction, replay: bool) -> Result<Option<OperationId>, DeploymentError> {
         let operation = |action| Some(OperationId { revision: self.revision, target: target.clone(), action });
         match (latest(self.claim.state(), target), observed) {
-            (Some((id, held)), _) if id.action == OperationAction::Retire && held.outcome().is_none() =>
-                Err(refuse(self.network, format!("{target} has an unsettled retirement"))),
+            (Some((id, held)), _) if id.action == OperationAction::Retire && held.outcome().is_none() => Err(refuse(self.network, format!("{target} has an unsettled retirement"))),
             (None, None) => Ok(operation(initial)),
             (Some((id, held)), None) if id.action == OperationAction::Retire && held.outcome() == Some(&OperationOutcome::Applied) => Ok(operation(initial)),
             (Some((id, held)), None) if replay && id.revision == self.revision && held.outcome().is_none() && held.receipts().is_empty() => Ok(Some(id.clone())),
@@ -351,7 +360,8 @@ async fn scoped(api: &CloudRoutes<'_>, members: &[VirtualMachine<'_>]) -> Result
         match api.scope_instance(*member, None).await? {
             Outcome::Ready(true) => (),
             Outcome::Ready(false) => return Ok(false),
-            Outcome::Pending { resource, receipt } => return Err(DeploymentError::Vendors(zirbana_vendors::VendorsError::Incomplete { provider: Provider::Google, resource: format!("{resource} ({receipt})") })),
+            Outcome::Pending { resource, receipt } =>
+                return Err(DeploymentError::Vendors(zirbana_vendors::VendorsError::Incomplete { provider: Provider::Google, resource: format!("{resource} ({receipt})") })),
         }
     }
     Ok(true)

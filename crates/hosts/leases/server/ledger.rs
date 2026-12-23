@@ -268,7 +268,9 @@ impl Ledger {
     }
 
     fn refresh_idle(&mut self, now: Instant) {
-        self.idle_deadline = self.policy.idle
+        self.idle_deadline = self
+            .policy
+            .idle
             .filter(|_| self.connections.is_empty() && self.labels.values().all(|state| matches!(state, Occupancy::Failed { retry: None, .. })))
             .and_then(|idle| self.idle_deadline.or_else(|| now.checked_add(idle)));
     }

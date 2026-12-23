@@ -302,7 +302,9 @@ impl super::Driver for Azure {
                 let endpoint = self.address(&[kind.into(), &name])?;
                 self.manager.find::<Resource<RecordSet>>(&endpoint).await
             }))
-            .await.into_iter().collect::<Result<Vec<_>, _>>()?
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .flatten()
             .collect()
@@ -312,17 +314,12 @@ impl super::Driver for Azure {
                 let Some(kind) = row.kind.as_deref().and_then(|kind| kind.rsplit('/').next()) else {
                     return Some(Err(super::records::failed("decode an Azure DNS record set", "missing record type")));
                 };
-                let name = match row
-                    .properties
-                    .as_ref()
-                    .and_then(|properties| properties.fqdn.as_deref())
-                    .map(|fqdn| absolute(fqdn).map(|name| name.to_lowercase()))
-                    .or_else(|| {
-                        row.name.as_deref().map(|name| match name {
-                            "@" => Ok(self.apex.clone()),
-                            name => Name::parse(name, Some(&self.apex)).map(|name| name.to_lowercase()),
-                        })
-                    }) {
+                let name = match row.properties.as_ref().and_then(|properties| properties.fqdn.as_deref()).map(|fqdn| absolute(fqdn).map(|name| name.to_lowercase())).or_else(|| {
+                    row.name.as_deref().map(|name| match name {
+                        "@" => Ok(self.apex.clone()),
+                        name => Name::parse(name, Some(&self.apex)).map(|name| name.to_lowercase()),
+                    })
+                }) {
                     Some(Ok(name)) => name,
                     Some(Err(source)) => return Some(Err(super::records::failed("decode an Azure DNS record set name", source))),
                     None => return Some(Err(super::records::failed("decode an Azure DNS record set", "missing record name"))),

@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, HealthStatusEnum};
 use serde::Serialize;
+use zirbana::errors::grouped;
+use zirbana_build::acquisition::Image;
 use zirbana_docker::guest::Guest;
 use zirbana_docker::project::{Label, labelled};
 use zirbana_docker::rollout::{ProjectObservation, Steps};
-use zirbana::errors::grouped;
-use zirbana_build::acquisition::Image;
 use zirbana_service_manager::housekeeping::Install;
 
 use super::{Local, ObservedContainer};
@@ -35,13 +35,34 @@ pub struct Effect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
-pub enum Resource { Engine, Timer, Container, Service, Daemon, Network, Volume, Image }
+pub enum Resource {
+    Engine,
+    Timer,
+    Container,
+    Service,
+    Daemon,
+    Network,
+    Volume,
+    Image,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[display(rename_all = "lowercase")]
 pub enum Action {
-    Create, Recreate, Replace, Start, Restart, Update, Probe, Remove, Unchanged, Pull, Load, Reload, Write,
+    Create,
+    Recreate,
+    Replace,
+    Start,
+    Restart,
+    Update,
+    Probe,
+    Remove,
+    Unchanged,
+    Pull,
+    Load,
+    Reload,
+    Write,
     #[display("edit and start")]
     EditAndStart,
     #[display("blocked by supervisor overrides")]
@@ -77,9 +98,8 @@ pub(super) fn observed(seen: &ProjectObservation) -> BTreeMap<String, ObservedCo
             .collect();
         let status = state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY);
         let health = state.and_then(|state| state.health.as_ref()).and_then(|health| health.status).filter(|value| *value != HealthStatusEnum::EMPTY);
-        let exit_code = state
-            .filter(|state| matches!(state.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED)))
-            .and_then(|state| state.exit_code);
+        let exit_code =
+            state.filter(|state| matches!(state.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED))).and_then(|state| state.exit_code);
         ObservedContainer { status, health, exit_code, ports }
     };
     let named = seen.containers.iter().filter_map(|container| {
@@ -119,7 +139,10 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
     let engine = install
         .iter()
         .flat_map(|Install { version, differs, timer }| {
-            [row(Resource::Engine, format!("{version} {}", timer.job.scope), if *differs { Action::Write } else { Action::Unchanged }), row(Resource::Timer, timer.job.name.clone(), action(&timer.act))]
+            [
+                row(Resource::Engine, format!("{version} {}", timer.job.scope), if *differs { Action::Write } else { Action::Unchanged }),
+                row(Resource::Timer, timer.job.name.clone(), action(&timer.act)),
+            ]
         })
         .collect();
     let guest = guest.as_ref().map(|guest| match guest {
@@ -167,9 +190,7 @@ where for<'local> &'local C: Into<Option<&'local Steps>>
 }
 
 impl Effects {
-    pub(super) fn executing(&mut self, operations: &crate::services::Operations) {
-        self.containers = Some(actions(&operations.images, &operations.steps));
-    }
+    pub(super) fn executing(&mut self, operations: &crate::services::Operations) { self.containers = Some(actions(&operations.images, &operations.steps)); }
 }
 
 impl fmt::Display for Effects {

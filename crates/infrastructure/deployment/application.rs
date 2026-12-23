@@ -10,31 +10,31 @@ use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{OnceCell, Semaphore};
-use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Project, network, session_labels};
-use zirbana::application::{App, Process, Setting, app_secret};
 use zirbana::application::source::Source;
+use zirbana::application::{App, Process, Setting, app_secret};
 use zirbana::category::Category;
 use zirbana::definition::Document;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
+use zirbana::host::paths::EngineHome;
 use zirbana::identity::{Id, Kind, Owner, ProcessReference};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::secret::Secret;
+use zirbana_docker::DockerError;
+use zirbana_docker::endpoint::{Daemon, Docker};
+use zirbana_docker::project::{Project, network, session_labels};
 use zirbana_placement::connection::{Access, Bindings, Serving};
-use zirbana::host::paths::EngineHome;
-use zirbana_placement::services::Instance;
 use zirbana_placement::placement::Placement;
-use zirbana_state::unit::Revision;
+use zirbana_placement::services::Instance;
 use zirbana_state::record::Record;
+use zirbana_state::unit::Revision;
 
 use crate::DeploymentError;
 use crate::host::Host;
 
-pub(crate) mod replacement;
 pub(crate) mod image;
 pub mod process;
+pub(crate) mod replacement;
 pub(crate) mod seeds;
 
 use process::{Launch, process_name};
@@ -91,7 +91,8 @@ pub(crate) async fn launched(
             (!rows.is_empty()).then(|| {
                 let plain = plain(app, None);
                 let configuration = match app.source {
-                    Source::Files(_) => bindings.connect(document, app, &serving, Access::Loopback, &BTreeMap::new())
+                    Source::Files(_) => bindings
+                        .connect(document, app, &serving, Access::Loopback, &BTreeMap::new())
                         .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))
                         .and_then(|values| site(app, &plain, values))
                         .map(|site| (Vec::new(), Some(site))),
@@ -145,7 +146,8 @@ pub(crate) async fn deployed(
         .iter()
         .filter(|app| runtime.selected.contains(&app.id) && runtime.images.contains_key(&app.id) && !runtime.blocked.contains(&app.id))
         .filter_map(|app| {
-            let rows = app.processes()
+            let rows = app
+                .processes()
                 .filter(|(_, row)| !row.once.is_task())
                 .flat_map(|(name, row)| {
                     let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
@@ -174,9 +176,7 @@ pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: Option<&BTreeSet
     })
 }
 
-pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(), DeploymentError> {
-    Ok(docker.ensure_network(network(project)).await.map(drop)?)
-}
+pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(), DeploymentError> { Ok(docker.ensure_network(network(project)).await.map(drop)?) }
 
 async fn reconciled(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
@@ -227,9 +227,7 @@ async fn reconciled(
     Ok(join_all(app_results).await.into_iter().flatten().partition_result())
 }
 
-pub(crate) async fn promoted(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    retired(docker, project, None, launched, bound).await
-}
+pub(crate) async fn promoted(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> { retired(docker, project, None, launched, bound).await }
 
 async fn retired(docker: &Docker, project: &Project, labels: Option<&HashMap<String, String>>, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let containers = replacement::listed(docker, project, labels).await?;
@@ -315,7 +313,8 @@ fn runtime_values(document: &Document, app: &App, instances: &[Instance], servin
     let settings = settings(app)?.into_iter().map(|(name, value)| {
         value.into_string().map(|value| (name.clone(), value)).map_err(|_| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("Docker needs UTF-8 text for `{name}`") })
     });
-    let resources = Bindings::new(instances).connect(document, app, serving, Access::Bridge { proxy }, &BTreeMap::new())
+    let resources = Bindings::new(instances)
+        .connect(document, app, serving, Access::Bridge { proxy }, &BTreeMap::new())
         .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))?;
     let runtime = iter::chain(resources.into_iter().map(|(name, value)| Ok((name, value.expose_secret().to_owned()))), settings).collect::<Result<BTreeMap<_, _>, _>>()?;
     Ok(runtime.into_iter().map(|(name, value)| format!("{name}={value}")).collect())

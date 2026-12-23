@@ -73,9 +73,7 @@ pub(crate) fn desired<'row>(project: &Project, rows: impl IntoIterator<Item = &'
 fn accepts_labels(wanted: Option<&HashMap<String, String>>, observed: Option<&HashMap<String, String>>) -> bool {
     let scope = [Label::Session, Label::Home, Label::Engine];
     let shared = labelled(wanted, Label::Project).is_some() && scope.iter().all(|&key| labelled(observed, key).is_none());
-    wanted.into_iter().flatten().all(|(key, value)| {
-        (shared && scope.iter().any(|label| key == label.key())) || observed.and_then(|labels| labels.get(key)) == Some(value)
-    })
+    wanted.into_iter().flatten().all(|(key, value)| (shared && scope.iter().any(|label| key == label.key())) || observed.and_then(|labels| labels.get(key)) == Some(value))
 }
 
 fn canonical_ip(text: &str) -> Option<IpAddr> { text.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()) }

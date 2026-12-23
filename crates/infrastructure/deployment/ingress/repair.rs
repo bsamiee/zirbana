@@ -19,7 +19,9 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
     let Some(stored) = claim.state().journal().get(&publish) else { return Ok(false) };
     let gateway = Gateway::new(docker, project, owner);
     let Some(held) = publication(stored)? else {
-        if operation != &publish { return Ok(false) }
+        if operation != &publish {
+            return Ok(false);
+        }
         claim.require_current().await?;
         Box::pin(zirbana_docker::replacement::rollback_handover(docker, project, &gateway.name)).await?;
         let reason = "ingress stopped before recording a configuration change".to_owned();
@@ -44,8 +46,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
     let routes = held.release.configuration()?;
     let evidence = match operation.action {
         OperationAction::Publish => held.active(docker, &routes).await?.map(serde_json::to_value).transpose()?,
-        OperationAction::Drain if routes.loaded(&observed(docker, &held.proxy).await?) =>
-            held.drained(docker).await?.map(|()| serde_json::to_value(&held.retired)).transpose()?,
+        OperationAction::Drain if routes.loaded(&observed(docker, &held.proxy).await?) => held.drained(docker).await?.map(|()| serde_json::to_value(&held.retired)).transpose()?,
         _ => None,
     };
     let Some(receipt) = evidence else { return Ok(false) };

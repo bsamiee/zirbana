@@ -1,9 +1,9 @@
 use core::assert_matches;
+use core::error::Error;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use core::error::Error;
 use std::io;
 
 use jiff::Timestamp;

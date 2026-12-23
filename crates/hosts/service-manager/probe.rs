@@ -37,10 +37,8 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
                 let connected = match TcpStream::connect(v4).await {
                     Ok(stream) => Ok(stream),
                     Err(first) => TcpStream::connect(v6).await.map_err(|second| {
-                        let unavailable = matches!(
-                            second.kind(),
-                            io::ErrorKind::AddrNotAvailable | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable | io::ErrorKind::Unsupported
-                        ) || Errno::from_io_error(&second) == Some(Errno::AFNOSUPPORT);
+                        let unavailable = matches!(second.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable | io::ErrorKind::Unsupported)
+                            || Errno::from_io_error(&second) == Some(Errno::AFNOSUPPORT);
                         if first.kind() == io::ErrorKind::ConnectionRefused && unavailable { first } else { second }
                     }),
                 };

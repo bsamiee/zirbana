@@ -28,12 +28,7 @@ pub(super) async fn observe(machine: &Machine, client: &Client, observed: jiff::
     };
     let missing_project = (resources.is_err() && matches!(project, Ok(None))).then(|| format!("project {} state was not found", machine.project));
     let scope = QuotaScope { account: machine.project.clone(), region: None };
-    let quantities = [
-        ("instances", Some(1)),
-        ("virtual-machines", Some(1)),
-        ("cpu", machine.cpus.map(NonZero::<u64>::from).map(NonZero::get)),
-        ("memory", machine.memory_bytes.map(NonZero::get)),
-    ];
+    let quantities = [("instances", Some(1)), ("virtual-machines", Some(1)), ("cpu", machine.cpus.map(NonZero::<u64>::from).map(NonZero::get)), ("memory", machine.memory_bytes.map(NonZero::get))];
     let (quotas, pending_quotas): (Vec<_>, Vec<_>) = match project.as_ref().ok().and_then(Option::as_ref) {
         Some(limits) => quantities
             .into_iter()
@@ -48,15 +43,7 @@ pub(super) async fn observe(machine: &Machine, client: &Client, observed: jiff::
             .partition_result(),
         None => (Vec::new(), Vec::new()),
     };
-    let unresolved = resources
-        .as_ref()
-        .err()
-        .into_iter()
-        .chain(project.as_ref().err())
-        .map(ToString::to_string)
-        .chain(missing_project)
-        .chain(pending_quotas)
-        .collect();
+    let unresolved = resources.as_ref().err().into_iter().chain(project.as_ref().err()).map(ToString::to_string).chain(missing_project).chain(pending_quotas).collect();
     let host_resources = resources.ok().map(|host| HostResources {
         architecture: host.cpu.architecture,
         cpu_threads: host.cpu.total,

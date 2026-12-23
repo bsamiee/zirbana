@@ -129,7 +129,8 @@ impl Connection {
                             result.into_iter().for_each(report);
                         });
                     }
-                    Err(source) if matches!(source.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => tracing::debug!(%address, %source, "ignored aborted local forward connection"),
+                    Err(source) if matches!(source.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) =>
+                        tracing::debug!(%address, %source, "ignored aborted local forward connection"),
                     Err(source) => break Err(SshError::Listen { host: connection.host().to_owned(), address, source }),
                 }
             };

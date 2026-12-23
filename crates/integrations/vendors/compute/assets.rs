@@ -165,9 +165,7 @@ impl<'definition> Assets<'definition> {
 
     #[must_use]
     pub fn accepts(&self, capacity: &Capacity, asset: &Asset, credential: Option<&VariableName>) -> bool {
-        self.scope().0.zip(capacity.provider_scope()).is_some_and(|(source, target)| {
-            source.credential == credential.or(target.credential) && asset.compatible_with(source.location, target.location)
-        })
+        self.scope().0.zip(capacity.provider_scope()).is_some_and(|(source, target)| source.credential == credential.or(target.credential) && asset.compatible_with(source.location, target.location))
     }
 
     #[must_use]

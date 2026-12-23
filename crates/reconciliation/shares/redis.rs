@@ -137,10 +137,8 @@ impl Server {
             (1, Some(Value::ServerError(source))) => return Err(failed(ADMIN, "EXEC")(source.into())),
             _ => return Err(failed(ADMIN, "EXEC")((ErrorKind::UnexpectedReturnType, "EXEC did not return an array of replies").into())),
         };
-        let saved = replies
-            .pop()
-            .filter(|_| replies.len() == changes.len())
-            .ok_or_else(|| failed(ADMIN, "EXEC")((ErrorKind::UnexpectedReturnType, "EXEC did not return one reply per ACL command").into()))?;
+        let saved =
+            replies.pop().filter(|_| replies.len() == changes.len()).ok_or_else(|| failed(ADMIN, "EXEC")((ErrorKind::UnexpectedReturnType, "EXEC did not return one reply per ACL command").into()))?;
         let saved = settled(ADMIN, "ACL SAVE", saved, |reply| matches!(reply, Value::Okay));
         let users = iter::zip(changes, replies)
             .map(|(change, reply)| match change {

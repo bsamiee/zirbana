@@ -9,20 +9,19 @@ use zirbana::environment::{Scheduling, Visibility};
 use zirbana::errors::Refusal;
 use zirbana::names::Name;
 use zirbana_placement::services::Hosting;
-use zirbana_state::unit::Revision;
-use zirbana_state::environment::{Snapshot, StateBasis};
+use zirbana_state::environment::{ClaimStore, Snapshot, StateBasis};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
 
 use super::{Preview, preview_namespace};
 use crate::DeploymentError;
-use crate::rollout::Promotion;
 use crate::host::{Host, Run, processors};
 use crate::inventory::access_inputs;
-use zirbana_state::environment::ClaimStore;
 use crate::remote::environment_store;
 use crate::retirement::{self, Applied, Selection};
+use crate::rollout::Promotion;
 
 // --- [RECORDS] --------------------------------------------------------------------------
 
@@ -181,7 +180,9 @@ pub async fn apply_preview(
             .unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
         let applied = crate::plan::Proposal::prepare(run, &document, &target, host, None).await?.apply(run, Some(Promotion { source: preview.source, expected: None })).await?;
-        if applied.failures.is_empty() { claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await? }
+        if applied.failures.is_empty() {
+            claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?
+        }
         Ok(applied)
     }
     .await;
@@ -193,7 +194,9 @@ pub async fn retire_preview(run: &mut Run, document: &Document, declaration: &Va
     let storage = run.bounded(async || storage(document, environment, host).await).await?;
     let holder = host.claimant(format_args!("retire preview {environment}")).map_err(StateFailure::from)?;
     let mut claim = storage.open(&index, &holder).await?;
-    let current = preview_index(claim.state(), active.preview.source.repository).remove(&active.preview.pull).and_then(|entry| entry.active)
+    let current = preview_index(claim.state(), active.preview.source.repository)
+        .remove(&active.preview.pull)
+        .and_then(|entry| entry.active)
         .filter(|(current, _)| current == active)
         .map(|(_, original)| serde_path_to_error::deserialize::<_, Box<Document>>(original.unwrap_or(declaration)));
     let result = match current {
@@ -202,7 +205,8 @@ pub async fn retire_preview(run: &mut Run, document: &Document, declaration: &Va
                 let mut preview_document = original?;
                 let now = Timestamp::now();
                 let (target, operation) = scope(&mut preview_document, environment, &active.template, active.preview, OperationAction::Retire, now)?;
-                let operation = claim.state()
+                let operation = claim
+                    .state()
                     .journal()
                     .iter()
                     .filter(|(id, prior)| id.target == operation.target && id.action == operation.action && prior.outcome().is_none() && prior.at() >= active.revision.at)
@@ -284,6 +288,4 @@ async fn detach(run: &mut Run, document: &Document, environment: &Name, host: &H
     claim.release_after(result.map_err(PreviewError::from), preview_release).await
 }
 
-fn preview_release(source: PreviewError, release: StateFailure) -> PreviewError {
-    PreviewError::Claim { source: Box::new(source), release: Box::new(release) }
-}
+fn preview_release(source: PreviewError, release: StateFailure) -> PreviewError { PreviewError::Claim { source: Box::new(source), release: Box::new(release) } }

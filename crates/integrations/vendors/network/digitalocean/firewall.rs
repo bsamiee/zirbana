@@ -95,11 +95,7 @@ impl<'rules> FirewallPolicy<'rules> {
 
     fn matches(&self, firewall: &Firewall) -> bool {
         let Self { name, droplet_ids, tags, inbound_rules, outbound_rules } = *self;
-        name == firewall.name.as_str()
-            && droplet_ids == &firewall.droplet_ids
-            && tags == &firewall.tags
-            && inbound_rules == &firewall.inbound_rules
-            && outbound_rules == &firewall.outbound_rules
+        name == firewall.name.as_str() && droplet_ids == &firewall.droplet_ids && tags == &firewall.tags && inbound_rules == &firewall.inbound_rules && outbound_rules == &firewall.outbound_rules
     }
 }
 

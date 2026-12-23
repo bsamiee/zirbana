@@ -51,9 +51,9 @@ impl Host {
             let average = average.metric(
                 entries()
                     .flat_map(|(resource, scope, stall)| {
-                        [(10_i64, stall.avg10), (60, stall.avg60), (300, stall.avg300)].into_iter()
-                            .filter(|(_, percent)| percent.is_finite() && *percent >= 0.0)
-                            .map(move |(window, percent)| average.point(Value::AsDouble(percent / 100.0), labels(resource, scope).into_iter().chain([KeyValue::new("system.linux.pressure.window", window)])))
+                        [(10_i64, stall.avg10), (60, stall.avg60), (300, stall.avg300)].into_iter().filter(|(_, percent)| percent.is_finite() && *percent >= 0.0).map(move |(window, percent)| {
+                            average.point(Value::AsDouble(percent / 100.0), labels(resource, scope).into_iter().chain([KeyValue::new("system.linux.pressure.window", window)]))
+                        })
                     })
                     .collect(),
                 None,

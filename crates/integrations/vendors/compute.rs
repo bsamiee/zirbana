@@ -218,7 +218,8 @@ impl Accounts {
             }
             (Capacity::Incus(spec), Server::Incus(launch)) => {
                 let id = incus_name(identity);
-                let image = launch.remote.as_ref().map_or_else(|| incus::ImageSource::Local(&launch.image), |server| incus::ImageSource::SimpleStreams { server: server.as_ref(), alias: &launch.image });
+                let image =
+                    launch.remote.as_ref().map_or_else(|| incus::ImageSource::Local(&launch.image), |server| incus::ImageSource::SimpleStreams { server: server.as_ref(), alias: &launch.image });
                 let acquired = account
                     .incus(spec)?
                     .create(&incus::InstanceCreate {
@@ -359,7 +360,8 @@ impl Accounts {
         match receipt.id().filter(|_| ready) {
             Some(id) => match self.instance(capacity, &id).await {
                 Err(VendorsError::MissingInstance { provider, id: missing }) if Some(provider) == Provider::for_capacity(capacity) && same_id(id.as_ref(), &missing) => Ok(None),
-                Ok(observed) if receipt.immutable_id().is_some_and(|held| !same_id(held.as_ref(), &observed.id)) => Err(mismatch(capacity, "the immutable instance ID differs from the allocation receipt")),
+                Ok(observed) if receipt.immutable_id().is_some_and(|held| !same_id(held.as_ref(), &observed.id)) =>
+                    Err(mismatch(capacity, "the immutable instance ID differs from the allocation receipt")),
                 observed => observed.map(Some),
             },
             None => Ok(None),

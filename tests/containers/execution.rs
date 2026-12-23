@@ -1,7 +1,7 @@
+use core::cell::RefCell;
 use core::iter;
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::nonpoison::Mutex;
@@ -14,11 +14,11 @@ use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use serde_json::json;
 use tokio::runtime::Builder;
+use zirbana::host::Os;
+use zirbana_build::acquisition::{Image, select_acquisitions};
 use zirbana_docker::container::wanted;
 use zirbana_docker::endpoint::Gateway;
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
-use zirbana::host::Os;
-use zirbana_build::acquisition::{Image, select_acquisitions};
 
 use super::{BRIDGE, DIGEST, Failure, IMAGE, NOW, PROJECT, SEARCH, owned, row, search, tools};
 
@@ -196,46 +196,40 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
     let (departing, free) = ("search-retired-bridge", "unused-bridge");
     let observed = ProjectObservation {
         containers: held,
-        networks: [departing, free]
-            .into_iter()
-            .map(|name| Network { name: Some(name.to_owned()), id: Some(format!("id-{name}")), ..owned() })
-            .chain([owned()])
-            .collect(),
-        network_members: BTreeMap::from([
-            (format!("id-{departing}"), BTreeSet::from([old_id.to_owned()])),
-            (format!("id-{free}"), BTreeSet::from([datagrams_id.to_owned()])),
-        ]),
+        networks: [departing, free].into_iter().map(|name| Network { name: Some(name.to_owned()), id: Some(format!("id-{name}")), ..owned() }).chain([owned()]).collect(),
+        network_members: BTreeMap::from([(format!("id-{departing}"), BTreeSet::from([old_id.to_owned()])), (format!("id-{free}"), BTreeSet::from([datagrams_id.to_owned()]))]),
         ..ProjectObservation::default()
     };
     let steps = planned(&project, &[target, worker], &[], &observed)?;
     let acquisitions = select_acquisitions(&steps, [&image, &provision]);
     let pulls = RefCell::new(Vec::new());
     let changes = RefCell::new(Vec::new());
-    let outcome: Result<(), NEVec<FixtureFailure<&str>>> = steps.apply(
-        async |pulled: Image| {
-            pulls.borrow_mut().push((pulled.name.clone(), pulled.digest.to_string()));
-            pull_failure.filter(|_| pulled.name == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
-        },
-        async |change: Change| {
-            let (operation, name, subject) = match change {
-                Change::Remove { name, id } => ("remove", name, id),
-                Change::Create(wanted) => ("create", wanted.name, wanted.image.name),
-                Change::RemoveNetwork { name, id } => ("remove bridge", name, id),
-                unexpected => return Err(NEVec::new(FixtureFailure::Unexpected(Box::new(unexpected)))),
-            };
-            let failure = match (operation, name.as_str(), subject.as_str()) {
-                ("remove", _, id) if id == old_id => release_failure,
-                ("create", name, _) if name == sibling => worker_failure,
-                _ => None,
-            };
-            changes.borrow_mut().push((pulls.borrow().len(), operation, name, subject));
-            failure.map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
-        },
-        NonZero::<usize>::MIN,
-        acquisitions,
-        Image::selector,
-    )
-    .await;
+    let outcome: Result<(), NEVec<FixtureFailure<&str>>> = steps
+        .apply(
+            async |pulled: Image| {
+                pulls.borrow_mut().push((pulled.name.clone(), pulled.digest.to_string()));
+                pull_failure.filter(|_| pulled.name == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
+            },
+            async |change: Change| {
+                let (operation, name, subject) = match change {
+                    Change::Remove { name, id } => ("remove", name, id),
+                    Change::Create(wanted) => ("create", wanted.name, wanted.image.name),
+                    Change::RemoveNetwork { name, id } => ("remove bridge", name, id),
+                    unexpected => return Err(NEVec::new(FixtureFailure::Unexpected(Box::new(unexpected)))),
+                };
+                let failure = match (operation, name.as_str(), subject.as_str()) {
+                    ("remove", _, id) if id == old_id => release_failure,
+                    ("create", name, _) if name == sibling => worker_failure,
+                    _ => None,
+                };
+                changes.borrow_mut().push((pulls.borrow().len(), operation, name, subject));
+                failure.map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
+            },
+            NonZero::<usize>::MIN,
+            acquisitions,
+            Image::selector,
+        )
+        .await;
     let retire = pull_failure.is_none().then_some(("remove", old, old_id));
     let promoted = (pull_failure.is_none() && release_failure.is_none()).then_some((("create", SEARCH, IMAGE), ("remove bridge", departing, "id-search-retired-bridge")));
     let expected = iter::once(("remove", datagrams, datagrams_id))

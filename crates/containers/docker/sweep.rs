@@ -97,21 +97,16 @@ pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZer
                 .chain([scope()])
                 .map(|filter| docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(filters("label", vec![filter])), ..ListContainersOptions::default() }))),
         );
-        listings
-            .await
-            .into_iter()
-            .map(|listing| listing.map_err(DockerError::from))
-            .collect::<Validated<Vec<_>, _>>()
-            .map(|groups| {
-                groups
-                    .into_iter()
-                    .flatten()
-                    .filter(|container| labelled(container.labels.as_ref(), Label::Session).is_none() || ours(container.labels.as_ref()))
-                    .map(|container| (container.id.clone(), container))
-                    .collect::<BTreeMap<_, _>>()
-                    .into_values()
-                    .collect::<Vec<_>>()
-            })
+        listings.await.into_iter().map(|listing| listing.map_err(DockerError::from)).collect::<Validated<Vec<_>, _>>().map(|groups| {
+            groups
+                .into_iter()
+                .flatten()
+                .filter(|container| labelled(container.labels.as_ref(), Label::Session).is_none() || ours(container.labels.as_ref()))
+                .map(|container| (container.id.clone(), container))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .collect::<Vec<_>>()
+        })
     };
     let networks = docker.list_networks(Some(ListNetworksOptions { filters: Some(filters("label", vec![scope()])) }));
     let volumes = listed_volumes(docker, filters("label", vec![scope()]));

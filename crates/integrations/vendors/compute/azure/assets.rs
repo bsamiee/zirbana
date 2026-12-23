@@ -78,8 +78,7 @@ pub(in crate::compute) async fn find(manager: &ResourceManager, spec: &VirtualMa
             let owner = held.tag(ALLOCATION_LABEL).and_then(|tag| tag.parse().ok());
             let immutable = properties.resource_guid.as_deref().ok_or_else(|| missing("public address resource GUID"))?;
             let ip = properties.ip_address.as_deref().map(str::parse).transpose().map_err(sdk(Provider::Azure, "decode the public address"))?;
-            let ip_config =
-                properties.ip_configuration.as_ref().map(|configuration| configuration.id.as_deref().ok_or_else(|| missing("public address IP configuration ID"))).transpose()?;
+            let ip_config = properties.ip_configuration.as_ref().map(|configuration| configuration.id.as_deref().ok_or_else(|| missing("public address IP configuration ID"))).transpose()?;
             let mut assigned = match ip_config {
                 Some(target) => {
                     let attached = target
@@ -152,12 +151,8 @@ pub(in crate::compute) async fn change(manager: &ResourceManager, spec: &Virtual
             let nic = match (interface, profiles.network_interfaces.as_slice()) {
                 (Some(declared), list) => list.iter().filter_map(id_of).filter(|candidate| candidate.eq_ignore_ascii_case(declared)).exactly_one().map_err(|_| ambiguous())?,
                 (None, [single]) => id_of(single).ok_or_else(ambiguous)?,
-                (None, list) if attach => list
-                    .iter()
-                    .filter(|candidate| candidate.properties.as_ref().is_some_and(|settings| settings.primary == Some(true)))
-                    .filter_map(id_of)
-                    .exactly_one()
-                    .map_err(|_| ambiguous())?,
+                (None, list) if attach =>
+                    list.iter().filter(|candidate| candidate.properties.as_ref().is_some_and(|settings| settings.primary == Some(true))).filter_map(id_of).exactly_one().map_err(|_| ambiguous())?,
                 (None, _) => return Err(ambiguous()),
             };
             addresses::assignment(manager, &spec.subscription, nic, configuration, address, attempt, attach).await.map(|native| changed(&address.id, native))
@@ -208,9 +203,7 @@ fn require_location(location: Option<&str>, region: &str) -> Result<(), VendorsE
 
 fn disk_lun(lun: u32) -> Result<i32, VendorsError> { i32::try_from(lun).map_err(sdk(Provider::Azure, "represent the logical unit number")) }
 
-fn matches_disk(disk: &compute::DataDisk, id: &str) -> bool {
-    disk.managed_disk.as_ref().and_then(|managed| managed.id.as_deref()).is_some_and(|native| native.eq_ignore_ascii_case(id))
-}
+fn matches_disk(disk: &compute::DataDisk, id: &str) -> bool { disk.managed_disk.as_ref().and_then(|managed| managed.id.as_deref()).is_some_and(|native| native.eq_ignore_ascii_case(id)) }
 
 fn missing(field: &str) -> VendorsError { sdk(Provider::Azure, "observe the Azure asset")(format!("the response omitted {field}")) }
 

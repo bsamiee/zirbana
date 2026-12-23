@@ -41,8 +41,8 @@ use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::task;
 
-use crate::errors::{ImageError, SnapshotRefusal};
 use crate::closure;
+use crate::errors::{ImageError, SnapshotRefusal};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -728,11 +728,7 @@ pub async fn read_snapshots(cache: &Path) -> Result<BTreeMap<String, Entry>, Ima
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(None),
             read => read?,
         };
-        let file = gix::config::File::from_bytes_no_includes(
-            &bytes,
-            gix::config::file::Metadata::from(gix::config::Source::Local),
-            gix::config::file::init::Options::default(),
-        )?;
+        let file = gix::config::File::from_bytes_no_includes(&bytes, gix::config::file::Metadata::from(gix::config::Source::Local), gix::config::file::init::Options::default())?;
         match file.string(Core::WORKTREE) {
             Some(worktree) => Ok(Some(fs_err::exists(gix::path::from_bstring(worktree)?)?)),
             None => Ok(None),

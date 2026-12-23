@@ -72,9 +72,7 @@ impl StateKey {
     pub(super) fn reseal(&self, object: &str, sealed: &[u8]) -> Result<Option<Arc<[u8]>>, StateFailure> {
         let (primary, fallbacks) = self.0.split_first();
         match opened(slice::from_ref(primary), sealed) {
-            Ok(mut stream) => io::copy(&mut stream, &mut io::sink())
-                .map(|_| None)
-                .map_err(|source| StateFailure::Sealed { object: object.to_owned(), source: DecryptError::from(source) }),
+            Ok(mut stream) => io::copy(&mut stream, &mut io::sink()).map(|_| None).map_err(|source| StateFailure::Sealed { object: object.to_owned(), source: DecryptError::from(source) }),
             Err(DecryptError::NoMatchingKeys) if !fallbacks.is_empty() => self.seal(SecretSlice::from(read_all(fallbacks, object, sealed)?).expose_secret()).map(Some),
             Err(source) => Err(StateFailure::Sealed { object: object.to_owned(), source }),
         }

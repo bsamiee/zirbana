@@ -15,8 +15,7 @@ use zirbana::provider::aws::Ec2;
 use zirbana::secret::Secret;
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::billing::Scope;
-use zirbana_vendors::VendorsError;
-use zirbana_vendors::{capacity, dns};
+use zirbana_vendors::{VendorsError, capacity, dns};
 
 #[tokio::test]
 async fn a_cached_aws_identity_cannot_supply_another_accounts_capacity_billing_or_dns() -> Result<(), Box<dyn core::error::Error>> {
@@ -49,29 +48,18 @@ async fn a_cached_aws_identity_cannot_supply_another_accounts_capacity_billing_o
             Ok::<_, Box<dyn core::error::Error>>((config, identity))
         })
         .await??;
-        assert_eq!(
-            (identity.access_key_id(), identity.session_token(), config.region().map(AsRef::as_ref)),
-            (id, session, Some(region)),
-            "the native AWS SDK identity for {account:?} in {region}"
-        );
+        assert_eq!((identity.access_key_id(), identity.session_token(), config.region().map(AsRef::as_ref)), (id, session, Some(region)), "the native AWS SDK identity for {account:?} in {region}");
         assert!(identity.secret_access_key() == key, "the native AWS SDK key for {account:?} in {region}");
     }
 
     let machine = Capacity::Aws(Ec2 { instance_type: "c8g.large".into(), region: region.into(), zone: Some("us-east-1b".into()), credential: Some("CAPACITY".parse()?) });
     let scope = Scope::of(&machine).ok_or_else(|| io::Error::other("EC2 has no billing account"))?;
     assert_eq!(serde_json::to_value(scope)?, json!({"provider": "aws", "credential": "CAPACITY"}), "Cost Explorer uses the capacity credential as its billing scope");
-    let zone = Zone::Aws(Route53Zone {
-        id: "zone:reports.example.com".parse::<ZoneId>()?,
-        hosted_zone: "Z0987654321".into(),
-        region: Some(region.into()),
-        credential: Some("DNS".parse()?),
-    });
+    let zone = Zone::Aws(Route53Zone { id: "zone:reports.example.com".parse::<ZoneId>()?, hosted_zone: "Z0987654321".into(), region: Some(region.into()), credential: Some("DNS".parse()?) });
     let start = "2026-02-01".parse::<Date>()?;
     let end = "2026-02-02".parse::<Date>()?;
-    let (quote, bill, authority) = timeout(DEADLINE, async {
-        tokio::join!(capacity::observe(&machine, &accounts, Timestamp::UNIX_EPOCH), scope.read(&accounts, start..end), dns::observe(&zone, &accounts))
-    })
-    .await?;
+    let (quote, bill, authority) =
+        timeout(DEADLINE, async { tokio::join!(capacity::observe(&machine, &accounts, Timestamp::UNIX_EPOCH), scope.read(&accounts, start..end), dns::observe(&zone, &accounts)) }).await?;
     for (observed, target, variables) in [
         (quote.map(drop), "AWS EC2 c8g.large in us-east-1b", ["CAPACITY_AWS_ACCESS_KEY_ID", "CAPACITY_AWS_SECRET_ACCESS_KEY"]),
         (bill.map(drop), "AWS", ["CAPACITY_AWS_ACCESS_KEY_ID", "CAPACITY_AWS_SECRET_ACCESS_KEY"]),

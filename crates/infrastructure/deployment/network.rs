@@ -7,23 +7,23 @@ use futures::{StreamExt, stream};
 use hmac_sha256::Hash;
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use validated::Validated;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use uuid::Uuid;
+use validated::Validated;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::vpc::VirtualNetwork;
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
+use zirbana_vendors::VendorsError;
 use zirbana_vendors::account::{Accounts, Provider};
 use zirbana_vendors::compute::lifecycle::Completion;
-use zirbana_vendors::VendorsError;
-use zirbana_vendors::network::{Attachment, Instance, Scope, Outcome, Receipt, Route, RouteTable};
+use zirbana_vendors::network::{Attachment, Instance, Outcome, Receipt, Route, RouteTable, Scope};
 
 use crate::DeploymentError;
 
@@ -43,13 +43,7 @@ pub struct Network {
     pub policies: Policies,
 }
 
-pub(crate) async fn observe(
-    backend: &Name,
-    environment: &Environment,
-    accounts: &Accounts,
-    state: Option<&Snapshot>,
-    bound: NonZero<usize>,
-) -> BTreeMap<Name, Result<Network, DeploymentError>> {
+pub(crate) async fn observe(backend: &Name, environment: &Environment, accounts: &Accounts, state: Option<&Snapshot>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
     let tracked = state.into_iter().flat_map(routes::tracked).map(|(network, subnet, destination)| ((network, subnet), destination)).into_group_map();
     stream::iter(&environment.networks)
         .map(async |declared| {
@@ -60,26 +54,23 @@ pub(crate) async fn observe(
                     Some(vpc) => vpc.observe().await?,
                     None => None,
                 };
-                let (nat, peerings) = tokio::join!(
-                    digitalocean::observe(backend, environment, declared, accounts),
-                    Box::pin(peering::observe(backend, environment, accounts, declared, instance.as_ref(), state)),
-                );
+                let (nat, peerings) =
+                    tokio::join!(digitalocean::observe(backend, environment, declared, accounts), Box::pin(peering::observe(backend, environment, accounts, declared, instance.as_ref(), state)),);
                 let policies = Validated::from(nat).map2(peerings.into(), |nat, peerings| Policies { peerings, nat }).ok().map_err(DeploymentError::observations)?;
                 let mut subnets = BTreeMap::new();
                 let mut routes = BTreeMap::new();
                 let mut cloud_routes = BTreeMap::new();
                 let mut retirements = BTreeMap::new();
                 for subnet in &declared.subnets {
-                    let removed = vpc.as_ref().filter(|scope| scope.provider() == Provider::Digitalocean)
-                        .and_then(|_|
-                            tracked
-                                .get(&(&declared.name, subnet.cidr)))
-                                .into_iter()
-                                .flatten()
-                                .copied()
-                                .filter(|destination| !subnet.routes.iter().any(|route| route.to == *destination) && (*destination != IpNet::V4(Ipv4Net::default()) || subnet.nat.is_none()))
-                                .collect::<BTreeSet<_>>();
-
+                    let removed = vpc
+                        .as_ref()
+                        .filter(|scope| scope.provider() == Provider::Digitalocean)
+                        .and_then(|_| tracked.get(&(&declared.name, subnet.cidr)))
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|destination| !subnet.routes.iter().any(|route| route.to == *destination) && (*destination != IpNet::V4(Ipv4Net::default()) || subnet.nat.is_none()))
+                        .collect::<BTreeSet<_>>();
 
                     let observed = match (&vpc, &instance) {
                         (Some(vpc), Some(parent)) if parent.ready => {
@@ -136,7 +127,14 @@ pub(crate) async fn prepare(
             Ok((name, observed))
         })
         .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-    let gateways = environment.networks.iter().filter(|network| network.provider.is_some()).flat_map(|network| &network.subnets).flat_map(|subnet| &subnet.routes).map(|route| route.via.name()).collect::<BTreeSet<_>>();
+    let gateways = environment
+        .networks
+        .iter()
+        .filter(|network| network.provider.is_some())
+        .flat_map(|network| &network.subnets)
+        .flat_map(|subnet| &subnet.routes)
+        .map(|route| route.via.name())
+        .collect::<BTreeSet<_>>();
     let mut attachments = BTreeMap::new();
     let mut owners = BTreeMap::<_, _>::new();
     for network in environment.networks.iter().filter(|network| network.provider.is_some()) {
@@ -157,7 +155,14 @@ pub(crate) async fn prepare(
             let snapshot = observed.get(&declared.name).ok_or_else(|| refuse(&declared.name, "no provider observation was recorded"))?;
             let target = OperationTarget::VirtualNetwork(declared.name.clone());
             let instance = Resource { network: &declared.name, revision, target }
-                .instance((snapshot.instance.clone(), vpc.existing().is_some()), vpc.provider(), |instance| vpc.matches(instance), (async |attempt| vpc.create(attempt).await, async |receipt| vpc.status(receipt).await, async || vpc.observe().await), claim, deadline)
+                .instance(
+                    (snapshot.instance.clone(), vpc.existing().is_some()),
+                    vpc.provider(),
+                    |instance| vpc.matches(instance),
+                    (async |attempt| vpc.create(attempt).await, async |receipt| vpc.status(receipt).await, async || vpc.observe().await),
+                    claim,
+                    deadline,
+                )
                 .await?;
             let mut refusals = Vec::new();
             for subnet in &declared.subnets {
@@ -168,7 +173,14 @@ pub(crate) async fn prepare(
                     (current, _) => current,
                 };
                 let result = Resource { network: &declared.name, revision, target: child }
-                    .instance((current, requested.observed_only()), vpc.provider(), |found| requested.matches(found), (async |attempt| requested.create(attempt).await, async |receipt| requested.status(receipt).await, async || requested.observe().await), claim, deadline)
+                    .instance(
+                        (current, requested.observed_only()),
+                        vpc.provider(),
+                        |found| requested.matches(found),
+                        (async |attempt| requested.create(attempt).await, async |receipt| requested.status(receipt).await, async || requested.observe().await),
+                        claim,
+                        deadline,
+                    )
                     .await;
                 match result {
                     Ok(connected) => attachments.extend(subnet.machines.iter().map(|machine| {
@@ -216,12 +228,7 @@ impl Resource<'_> {
         deadline: Instant,
     ) -> Result<Instance, DeploymentError> {
         let successful = async {
-            let waited = match latest(claim.state(), &self.target)
-                .filter(|(_, operation)| operation.outcome().is_none())
-                .map(|(_, operation)| provider_operation(operation))
-                .transpose()?
-                .flatten()
-            {
+            let waited = match latest(claim.state(), &self.target).filter(|(_, operation)| operation.outcome().is_none()).map(|(_, operation)| provider_operation(operation)).transpose()?.flatten() {
                 Some((_, receipt)) => Some(self.wait(&status, &observe, Some(&receipt), None).await?),
                 None => None,
             };
@@ -241,7 +248,9 @@ impl Resource<'_> {
                 Outcome::Ready(instance) => instance,
                 Outcome::Pending { receipt, .. } => self.wait(&status, &observe, Some(&receipt), None).await?,
             };
-            let instance = if instance.ready { instance } else {
+            let instance = if instance.ready {
+                instance
+            } else {
                 receive(claim, &id, instance.identity.clone(), &instance).await?;
                 self.wait(&status, &observe, None, Some(&instance.identity)).await?
             };
@@ -283,9 +292,10 @@ impl Resource<'_> {
                             return Ok(instance);
                         }
                     }
-                    None => if let Some(receipt) = expired {
-                        return Err(self.refuse(&format!("could not be observed after provider operation {receipt} expired")));
-                    },
+                    None =>
+                        if let Some(receipt) = expired {
+                            return Err(self.refuse(&format!("could not be observed after provider operation {receipt} expired")));
+                        },
                 }
             }
             let delay = delays.next().ok_or_else(|| self.refuse("is pending at its provider"))?;
@@ -468,12 +478,12 @@ pub(crate) async fn repair(
         let evidence = NativeReceipt::ProviderAllocation { identity: observed.identity.clone(), receipt: serde_json::to_value(&observed)? };
         claim.complete(operation, evidence, Timestamp::now()).await?;
         Ok(true)
-    } else { Err(refuse(name, "the visible resource differs from the recorded provider receipt")) }
+    } else {
+        Err(refuse(name, "the visible resource differs from the recorded provider receipt"))
+    }
 }
 
-fn latest<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
-    state.journal().latest(target)
-}
+fn latest<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> { state.journal().latest(target) }
 
 fn retained<T: DeserializeOwned>(state: &Snapshot, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
     let recorded = latest(state, target).and_then(|(_, operation)| match operation.receipts().last() {
@@ -495,11 +505,7 @@ fn label(identity: fmt::Arguments<'_>) -> String {
     format!("n-{}", hex::encode(&digest[..12]))
 }
 
-fn request<'declaration>(
-    accounts: &Accounts,
-    declared: &'declaration VirtualNetwork,
-    owner: &'declaration str,
-) -> Result<Option<Scope<'declaration>>, DeploymentError> {
+fn request<'declaration>(accounts: &Accounts, declared: &'declaration VirtualNetwork, owner: &'declaration str) -> Result<Option<Scope<'declaration>>, DeploymentError> {
     let vpc = Scope::new(accounts, declared, owner);
     vpc.as_ref().is_none_or(Scope::supports_creation).ok_or_else(|| refuse(&declared.name, "the provider cannot create the requested address ranges"))?;
     let provider = vpc.as_ref().map(Scope::provider);

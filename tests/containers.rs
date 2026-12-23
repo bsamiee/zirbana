@@ -15,9 +15,8 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
 use std::path::{Path, PathBuf};
-use std::slice;
+use std::{io, slice};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
@@ -33,13 +32,6 @@ use oci_spec::image::{Digest, Platform, PlatformBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tiny_http::{Method, Response, Server};
-use zirbana_docker::container::{Drift, Wanted, wanted};
-use zirbana_docker::deadline::Record;
-use zirbana_docker::endpoint::{Daemon, Docker, Gateway, Store, allocated, endpoint, outdated, reached};
-use zirbana_docker::{DockerError, Held, Holder};
-use zirbana_docker::project::{Label, Project, project};
-use zirbana_docker::readiness::{PIN, tried};
-use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
 use zirbana::definition::DocumentError;
 use zirbana::errors::Refusal;
 use zirbana::host::Os;
@@ -48,9 +40,16 @@ use zirbana::local::Container;
 use zirbana::names::Name;
 use zirbana::process::{Keep, Restart, Start};
 use zirbana::registry::Registry;
-use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth, acquire, select_acquisitions};
 use zirbana_build::ImageError;
+use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth, acquire, select_acquisitions};
 use zirbana_build::registry::{AuthConfigError, Credential, Digests};
+use zirbana_docker::container::{Drift, Wanted, wanted};
+use zirbana_docker::deadline::Record;
+use zirbana_docker::endpoint::{Daemon, Docker, Gateway, Store, allocated, endpoint, outdated, reached};
+use zirbana_docker::project::{Label, Project, project};
+use zirbana_docker::readiness::{PIN, tried};
+use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
+use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_placement::resources::resolved;
 
 use crate::document::decode;
@@ -181,7 +180,13 @@ pub(crate) fn holding(wanted: &Wanted) -> ContainerInspectResponse {
 }
 
 pub(crate) fn owned() -> Network {
-    Network { name: Some("zirbana.tools.local".to_owned()), id: Some("project-bridge".to_owned()), driver: Some("bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default() }
+    Network {
+        name: Some("zirbana.tools.local".to_owned()),
+        id: Some("project-bridge".to_owned()),
+        driver: Some("bridge".to_owned()),
+        labels: Some(labels([("zirbana.project", PROJECT)])),
+        ..Network::default()
+    }
 }
 
 fn relabelled(held: ContainerInspectResponse, key: &str, value: &str) -> ContainerInspectResponse {
@@ -440,12 +445,12 @@ fn native_drift_distinguishes_image_identity_from_inherited_settings_and_assigne
     };
     let project = tools()?;
     let plan = |held, inspected| {
-        planned(&project, slice::from_ref(&requested), &[], &ProjectObservation {
-            containers: vec![held],
-            networks: vec![owned()],
-            images: BTreeMap::from([(IMAGE_ID.to_owned(), inspected)]),
-            ..ProjectObservation::default()
-        })
+        planned(
+            &project,
+            slice::from_ref(&requested),
+            &[],
+            &ProjectObservation { containers: vec![held], networks: vec![owned()], images: BTreeMap::from([(IMAGE_ID.to_owned(), inspected)]), ..ProjectObservation::default() },
+        )
     };
     let replace = |reasons| vec![vec![Change::Recreate { id: CONTAINER.to_owned(), wanted: Box::new(requested.clone()), reasons }]];
     assert_eq!(requested.drift(&observed, Some(&image)).next(), None);
@@ -695,10 +700,7 @@ fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_it
 #[case::basic(Credential::new("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
 #[case::bearer(Credential::bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
 #[tokio::test]
-async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_identity(
-    #[case] credential: Credential,
-    #[case] expected: [Option<&str>; 3],
-) -> Result<(), Box<dyn core::error::Error>> {
+async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_identity(#[case] credential: Credential, #[case] expected: [Option<&str>; 3]) -> Result<(), Box<dyn core::error::Error>> {
     let host = Registry::try_new("docker.io")?;
     let signer = RegistryAuth { credential, host };
     let container = row("search", "", Os::Linux)?;
@@ -720,13 +722,16 @@ async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_id
             (200, "{\"status\":\"Pull complete\"}\n".to_owned()),
             (200, json!({"Id": format!("sha256:{}", "1".repeat(64)), "RepoDigests": [IMAGE]}).to_string()),
         ];
-        replies.into_iter().map(|(status, reply)| {
-            let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next image operation"))?;
-            let auth = request.headers().iter().find(|header| header.field.equiv("X-Registry-Auth")).map(|header| header.value.as_str().to_owned());
-            let observed = (request.method().clone(), request.url().to_owned(), auth);
-            request.respond(Response::from_string(reply).with_status_code(status))?;
-            Ok(observed)
-        }).collect::<io::Result<Vec<_>>>()
+        replies
+            .into_iter()
+            .map(|(status, reply)| {
+                let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next image operation"))?;
+                let auth = request.headers().iter().find(|header| header.field.equiv("X-Registry-Auth")).map(|header| header.value.as_str().to_owned());
+                let observed = (request.method().clone(), request.url().to_owned(), auth);
+                request.respond(Response::from_string(reply).with_status_code(status))?;
+                Ok(observed)
+            })
+            .collect::<io::Result<Vec<_>>>()
     });
     let (attempted, observed) = tokio::join!(tokio::time::timeout(deadline, acquire(&docker, image)), server);
     attempted?.map_err(|failures| io::Error::other(failures.first().to_string()))?;

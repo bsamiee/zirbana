@@ -218,14 +218,7 @@ impl Store {
             let current = self.client.get_bucket_versioning().bucket(bucket).send().await.map_err(aws_error("read S3 bucket versioning"))?;
             let desired = if enabled { BucketVersioningStatus::Enabled } else { BucketVersioningStatus::Suspended };
             if current.status() != Some(&desired) && (enabled || current.status().is_some()) {
-                match self
-                    .client
-                    .put_bucket_versioning()
-                    .bucket(bucket)
-                    .versioning_configuration(VersioningConfiguration::builder().status(desired).build())
-                    .send()
-                    .await
-                {
+                match self.client.put_bucket_versioning().bucket(bucket).versioning_configuration(VersioningConfiguration::builder().status(desired).build()).send().await {
                     Ok(_) => {}
                     Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("InvalidBucketState") => {
                         return Err(aws_error("apply S3 bucket versioning")(error));

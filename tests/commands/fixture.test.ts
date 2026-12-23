@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { postgres } from '../../packages/javascript/zirbana/generated/zirbana.ts';
-import { FixtureError, fixture, type RelationalDatabase } from '../../packages/javascript/zirbana/test.ts';
+import { postgres } from '../../sdks/typescript/zirbana/generated/zirbana.ts';
+import { FixtureError, fixture, type RelationalDatabase } from '../../sdks/typescript/zirbana/test.ts';
 
 const peer = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';

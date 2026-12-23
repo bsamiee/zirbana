@@ -29,9 +29,9 @@ use tonic::body::Body;
 use tower_service::Service;
 use url::form_urlencoded::byte_serialize;
 use url::{Host, Url};
+use zirbana::application::source::SOURCE_DATE_EPOCH;
 use zirbana_docker::endpoint::{Docker, HOST_NAME, Reach, opened};
 use zirbana_docker::project::Label;
-use zirbana::application::source::SOURCE_DATE_EPOCH;
 use zirbana_ssh::SshError;
 
 use crate::acquisition::{observe_image, pull, spell_platform};
@@ -89,10 +89,8 @@ pub async fn build(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError>
                 } else {
                     hash(&[snapshot.tree.as_bytes(), b"\0".as_slice(), snapshot.prefix.as_os_str().as_encoded_bytes()].concat()).to_string()
                 };
-                let source = SourceOp {
-                    identifier: format!("local://{BUILD_INPUT}"),
-                    attrs: BTreeMap::from([("local.session".to_owned(), opened.clone()), ("local.sharedkeyhint".to_owned(), shared)]),
-                };
+                let source =
+                    SourceOp { identifier: format!("local://{BUILD_INPUT}"), attrs: BTreeMap::from([("local.session".to_owned(), opened.clone()), ("local.sharedkeyhint".to_owned(), shared)]) };
                 let attributes = iter::chain(attributes, [(format!("context:{BUILD_INPUT}"), format!("input:{BUILD_INPUT}"))]);
                 let options = Some((opened.as_str(), definition(op::Op::Source(source), &["source.local", "source.local.sessionid", "source.local.sharedkeyhint"])));
                 let solve = execute(docker, dockerfile, builder, platform, attributes, name, options);
@@ -231,14 +229,11 @@ pub async fn request(docker: &Docker, name: &str, mut request: SolveRequest) -> 
         let mut failures = Vec::new();
         let mut update = |StatusResponse { vertexes, logs: chunks, warnings, .. }: StatusResponse| {
             const LIMIT: usize = 64 * 1024;
-            vertexes
-                .into_iter()
-                .filter(|vertex| !vertex.error.is_empty() && !matches!(vertex.error.as_str(), "canceled" | "context canceled"))
-                .for_each(|vertex| {
-                    if !failures.contains(&vertex.digest) {
-                        failures.push(vertex.digest);
-                    }
-                });
+            vertexes.into_iter().filter(|vertex| !vertex.error.is_empty() && !matches!(vertex.error.as_str(), "canceled" | "context canceled")).for_each(|vertex| {
+                if !failures.contains(&vertex.digest) {
+                    failures.push(vertex.digest);
+                }
+            });
             warnings.iter().for_each(|warning| tracing::warn!(build = name, vertex = %warning.vertex, "{}", String::from_utf8_lossy(&warning.short)));
             chunks.into_iter().for_each(|log| {
                 let blank = log.msg.trim_ascii().is_empty();

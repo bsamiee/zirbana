@@ -33,7 +33,8 @@ pub(crate) async fn fetched(url: &'static str, sha256: [u8; 32]) -> Result<Vec<u
             drop(bytes.try_reserve_exact(size));
         }
         bytes
-    }).await
+    })
+    .await
 }
 
 async fn download<W: AsyncWrite + Unpin>(url: &'static str, sha256: [u8; 32], open: impl FnOnce(Option<u64>) -> W) -> Result<W, DockerError> {

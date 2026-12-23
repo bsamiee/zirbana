@@ -99,11 +99,8 @@ impl Replacement {
                 {
                     return Err(held(&wanted.name, Some(active.id.clone())).into());
                 }
-                let retained = canonical
-                    .as_ref()
-                    .and_then(|entry| labelled(container_labels(&entry.inspected), Label::Cutover))
-                    .and_then(|receipt| self.cutover(receipt, id))
-                    .is_some_and(|(kept, _)| kept);
+                let retained =
+                    canonical.as_ref().and_then(|entry| labelled(container_labels(&entry.inspected), Label::Cutover)).and_then(|receipt| self.cutover(receipt, id)).is_some_and(|(kept, _)| kept);
                 if let Some(candidate) = canonical.as_ref().filter(|entry| entry.revision) {
                     if let Some(staging) = incoming {
                         discarded(docker, &staging.id).await?;
@@ -588,9 +585,8 @@ async fn recover_single(docker: &Docker, listed: &BTreeMap<&str, &ContainerSumma
     let old = previous.map(|(held, was_running)| identified(held).map(|id| (held, id, was_running))).transpose()?;
     let candidate = match (old, listed.get(name).copied()) {
         (Some((predecessor, prior, _)), Some(active)) => {
-            let cutover = labelled(active.labels.as_ref(), Label::Cutover)
-                .filter(|_| same_owner(predecessor.labels.as_ref(), active.labels.as_ref()))
-                .and_then(|receipt| stage.cutover(receipt, prior));
+            let cutover =
+                labelled(active.labels.as_ref(), Label::Cutover).filter(|_| same_owner(predecessor.labels.as_ref(), active.labels.as_ref())).and_then(|receipt| stage.cutover(receipt, prior));
             let (retain, started) = cutover.ok_or_else(|| held(name, active.id.clone()))?;
             Some((active, retain, started))
         }

@@ -24,15 +24,14 @@ use zirbana_placement::placement::{Candidates, Placement, Replicas};
 use zirbana_placement::secrets::{Scope, input_variables, required, unheld};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, form};
 use zirbana_ssh::connection::Connection;
+use zirbana_vendors::account::Accounts;
 use zirbana_vendors::capacity::{Offering, observe};
 use zirbana_vendors::doppler::{Config, Secrets};
-use zirbana_vendors::{compute, dns, network, objects, postgres};
-use zirbana_vendors::account::Accounts;
-use zirbana_vendors::VendorsError;
+use zirbana_vendors::{VendorsError, compute, dns, network, objects, postgres};
 
-use crate::remote::server::Access;
 use crate::DeploymentError;
 use crate::host::Host;
+use crate::remote::server::Access;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -327,19 +326,7 @@ pub(crate) async fn inventory<Machines, Processes>(
             Vec::new()
         }
     };
-    Inventory {
-        machines,
-        databases,
-        buckets,
-        missing,
-        networks: named.networks.clone(),
-
-        zones,
-        overlay: overlay.map(ToString::to_string),
-        peers,
-        failures,
-        ..Inventory::default()
-    }
+    Inventory { machines, databases, buckets, missing, networks: named.networks.clone(), zones, overlay: overlay.map(ToString::to_string), peers, failures, ..Inventory::default() }
 }
 
 impl Inventory {
@@ -358,13 +345,16 @@ impl Inventory {
                     let evidence = match &connection {
                         Ok(Some(connection)) => {
                             let useful = requested.processes.iter().filter(|run| run.on.machines.iter().any(|machine| machine.name() == &name));
-                            let workloads = ssh::GpuWorkloads::from_runs(project, useful.map(|run| {
-                                let copies = match run.on.replicas {
-                                    Replicas::Every => NonZero::<usize>::MIN,
-                                    Replicas::Count(count) => NonZero::<usize>::from(count),
-                                };
-                                (run, copies)
-                            }));
+                            let workloads = ssh::GpuWorkloads::from_runs(
+                                project,
+                                useful.map(|run| {
+                                    let copies = match run.on.replicas {
+                                        Replicas::Every => NonZero::<usize>::MIN,
+                                        Replicas::Count(count) => NonZero::<usize>::from(count),
+                                    };
+                                    (run, copies)
+                                }),
+                            );
                             Some(ssh::observe(connection, project, &workloads, bound).await)
                         }
                         Ok(None) | Err(_) => None,

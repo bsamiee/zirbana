@@ -6,8 +6,7 @@ use nonempty_collections::{nebts, nev};
 use rstest::rstest;
 use zirbana::catalog::{Member, MemberOverride};
 use zirbana::category::Category;
-use zirbana::definition::Document;
-use zirbana::definition::DocumentError;
+use zirbana::definition::{Document, DocumentError};
 use zirbana::errors::{Refusal, Subject};
 use zirbana::host::{Os, Scope};
 use zirbana::local::Binary;
@@ -34,11 +33,8 @@ fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
 fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let document = decode(include_str!("../fixtures/definitions/local-bare/document.json"))?;
     let resources = resolved(&document, system).map_err(Failure::Declaration)?;
-    let actual_containers = resources
-        .containers
-        .iter()
-        .map(|search| (search.id.name().as_ref(), search.image.to_string(), &search.lifetime, search.keep.start, search.keep.restart))
-        .collect::<Vec<_>>();
+    let actual_containers =
+        resources.containers.iter().map(|search| (search.id.name().as_ref(), search.image.to_string(), &search.lifetime, search.keep.start, search.keep.restart)).collect::<Vec<_>>();
     assert_eq!(actual_containers, [("search", "docker.io/library/busybox:1.37.0".to_owned(), &Lifetime::Stable, Start::Boot, Restart::Always)]);
     let actual_daemons = resources
         .daemons

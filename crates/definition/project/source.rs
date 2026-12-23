@@ -110,9 +110,8 @@ pub(crate) struct Index {
 impl Index {
     pub(crate) fn new(document: &Document) -> Self {
         let definitions = grouped(records(document).map(|(subject, path)| (subject, [path])));
-        let delivery = grouped(document.delivery.iter().flat_map(Delivery::targets).map(|(target, keys)| {
-            (Subject::from(target), [keys.iter().fold(Path::default().key("delivery"), |path, key| path.key(key))])
-        }));
+        let delivery =
+            grouped(document.delivery.iter().flat_map(Delivery::targets).map(|(target, keys)| (Subject::from(target), [keys.iter().fold(Path::default().key("delivery"), |path, key| path.key(key))])));
         let retirements = grouped(
             document
                 .environments
@@ -153,10 +152,8 @@ impl Index {
                 Refusal::Duplicate { subject: Subject::Thing { kind: Kind::Machine, .. }, by }
                     if by.len() == NonZero::<usize>::MIN && by.iter().any(|owner| matches!(owner, Subject::Thing { kind: Kind::Environment, .. }))
             );
-        let is_build_env = matches!(
-            (&refusal, &subject),
-            (Refusal::Unhonored { field: Field::Env(_), .. } | Refusal::Unresolved { .. }, Subject::Variable { .. })
-        ) || matches!(&refusal, Refusal::Duplicate { subject: Subject::Variable { .. }, by } if by.iter().any(|cause| *cause == Subject::Backend));
+        let is_build_env = matches!((&refusal, &subject), (Refusal::Unhonored { field: Field::Env(_), .. } | Refusal::Unresolved { .. }, Subject::Variable { .. }))
+            || matches!(&refusal, Refusal::Duplicate { subject: Subject::Variable { .. }, by } if by.iter().any(|cause| *cause == Subject::Backend));
         let sites = match &refusal {
             Refusal::Unresolved { subject: Subject::Backend, names, .. } => self.delivery.get(names).map(Vec::as_slice),
             _ if is_retirement => self.retirements.get(&subject).map(Vec::as_slice),

@@ -5,8 +5,6 @@ use std::io;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use sysexits::ExitCode;
-use zirbana_docker::access::GROUP;
-use zirbana_docker::DockerError;
 use zirbana::catalog::Member;
 use zirbana::category::Category;
 use zirbana::errors::Refusal;
@@ -16,11 +14,13 @@ use zirbana::names::Name;
 use zirbana::process::Signal;
 use zirbana::secret::Generated;
 use zirbana_build::ImageError;
+use zirbana_docker::DockerError;
+use zirbana_docker::access::GROUP;
 use zirbana_placement::PlanError;
+use zirbana_service_manager::SupervisorError;
 use zirbana_shares::errors::ShareFailure;
 use zirbana_state::errors::StateFailure;
 use zirbana_state::unit::Scope;
-use zirbana_service_manager::SupervisorError;
 
 use crate::application::LaunchFailure;
 use crate::metrics::CollectionError;
@@ -72,9 +72,19 @@ pub enum DriverError {
         [] => String::new(),
         names => format!(" after applying {}", names.iter().format(", ")),
     })]
-    SchemaApply { database: String, schema: String, completed: Vec<String>, #[source] source: Box<Self> },
+    SchemaApply {
+        database: String,
+        schema: String,
+        completed: Vec<String>,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("the PostgreSQL helper also failed to close: {}", Report::new(cleanup.as_ref()))]
-    HelperCleanup { #[source] source: Box<Self>, cleanup: Box<DockerError> },
+    HelperCleanup {
+        #[source]
+        source: Box<Self>,
+        cleanup: Box<DockerError>,
+    },
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
@@ -251,9 +261,7 @@ impl DeploymentError {
         }
     }
 
-    pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self {
-        Self::Cleanup { source: Box::new(self), cleanup: Box::new(cleanup.into()) }
-    }
+    pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { Self::Cleanup { source: Box::new(self), cleanup: Box::new(cleanup.into()) } }
 
     pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
         match (result, cleanup) {
@@ -317,8 +325,7 @@ impl From<&DriverError> for ExitCode {
 impl From<DeploymentError> for ExitCode {
     fn from(value: DeploymentError) -> Self {
         match value {
-            DeploymentError::Io { operation: Operation::Signal | Operation::Run, source }
-            | DeploymentError::File(source) => source.into(),
+            DeploymentError::Io { operation: Operation::Signal | Operation::Run, source } | DeploymentError::File(source) => source.into(),
             DeploymentError::Regroup(_)
             | DeploymentError::NoDocker { .. }
             | DeploymentError::Metrics(_)
@@ -336,8 +343,12 @@ impl From<DeploymentError> for ExitCode {
             DeploymentError::Encode(_) | DeploymentError::Undrawn { .. } => Self::Software,
             DeploymentError::Destination { .. } | DeploymentError::Absent { .. } | DeploymentError::Stranger { .. } | DeploymentError::FileState { .. } => Self::Usage,
             DeploymentError::Unset(_) => Self::Config,
-            DeploymentError::Decode(_) | DeploymentError::Rollback(_) | DeploymentError::AppOption { .. } | DeploymentError::Unsupported { .. } | DeploymentError::Refused { .. } | DeploymentError::Unexposed { .. } =>
-                Self::DataErr,
+            DeploymentError::Decode(_)
+            | DeploymentError::Rollback(_)
+            | DeploymentError::AppOption { .. }
+            | DeploymentError::Unsupported { .. }
+            | DeploymentError::Refused { .. }
+            | DeploymentError::Unexposed { .. } => Self::DataErr,
             DeploymentError::Session { .. } => Self::Protocol,
             DeploymentError::Driver(errors) => errors.first().into(),
             DeploymentError::Observations(errors) => Self::from(errors.into_nonempty_iter().next().0),

@@ -17,9 +17,9 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 use sysexits::ExitCode;
 use url::ParseError;
-use zirbana_docker::{At, DockerError};
 use zirbana::errors::Refusal;
 use zirbana::registry::Registry;
+use zirbana_docker::{At, DockerError};
 
 use crate::closure::dotnet::RollForward;
 use crate::closure::{Input, PackageManagerField, Tool};

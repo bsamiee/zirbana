@@ -83,9 +83,7 @@ impl<'description> Bindings<'description> {
 
         fn unnarrowed<'description>(scope: Scope<'_, 'description>, narrowed: &BTreeMap<&'description str, BTreeSet<BTreeSet<&'description str>>>) -> impl Iterator<Item = DeclarationError> {
             let held = |name: &str, sets: &BTreeSet<BTreeSet<&str>>| {
-                scope.shapes.get(name).is_none_or(|node| {
-                    node.shape.record().is_some_and(|fields| sets.iter().flatten().all(|field| matches!(fields.get(field), Some(Field { required: false, .. }))))
-                })
+                scope.shapes.get(name).is_none_or(|node| node.shape.record().is_some_and(|fields| sets.iter().flatten().all(|field| matches!(fields.get(field), Some(Field { required: false, .. })))))
             };
             let unheld = narrowed.iter().filter(|(name, sets)| !held(name, sets));
             let refused = unheld.map(|(&name, _)| DeclarationError::Name { name: name.to_owned(), fault: NameFault::Narrowed });

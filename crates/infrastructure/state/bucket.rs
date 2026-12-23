@@ -298,9 +298,7 @@ impl Store {
             Err(failure) if status(&failure) == Some(StatusCode::NOT_IMPLEMENTED) => return Err(StateFailure::Unconditional { bucket: self.bucket.clone() }),
             Err(failure) => {
                 let raced = matches!(status(&failure), Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED))
-                    || tag.is_some()
-                        && status(&failure) == Some(StatusCode::NOT_FOUND)
-                        && matches!(failure.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchKey" | "NotFound"));
+                    || tag.is_some() && status(&failure) == Some(StatusCode::NOT_FOUND) && matches!(failure.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchKey" | "NotFound"));
                 let failed = self.failure(Method::PUT, key, failure);
                 if !raced && !failed.write_uncertain() {
                     return Err(failed);
@@ -403,9 +401,7 @@ impl Lock<'_> {
 
     pub(crate) fn state(&self, root: &StateKey) -> Result<Option<Vec<u8>>, StateFailure> { self.store.inline(&self.unit, &self.stored.record, ObjectKind::State, root) }
 
-    fn ensure_held(&self) -> Result<(), StateFailure> {
-        (self.stored.record.owner == Some(self.owner) && self.stored.record.claim.is_some()).ok_or_else(|| self.store.changed(&self.unit))
-    }
+    fn ensure_held(&self) -> Result<(), StateFailure> { (self.stored.record.owner == Some(self.owner) && self.stored.record.claim.is_some()).ok_or_else(|| self.store.changed(&self.unit)) }
 
     pub(crate) async fn current(&mut self) -> Result<(), StateFailure> {
         self.refresh().await?;
@@ -473,12 +469,7 @@ impl Lock<'_> {
             match self.commit(Unit { claim: None, owner: None, ..record }).await {
                 Ok(()) => return Ok(()),
                 Err(StateFailure::Changed { .. }) => match self.store.current(&self.unit).await? {
-                    Some(current)
-                        if current.record.owner == Some(self.owner)
-                            && current.record.claim.is_some()
-                            && current.record.version != self.stored.record.version
-                            && current.tag != attempted =>
-                    {
+                    Some(current) if current.record.owner == Some(self.owner) && current.record.claim.is_some() && current.record.version != self.stored.record.version && current.tag != attempted => {
                         attempted.clone_from(&current.tag);
                         self.stored = current;
                     }
@@ -529,7 +520,6 @@ pub fn object(backend: &Name, unit: &Scope) -> String { format!("{backend}/{unit
 fn status<E>(failure: &SdkError<E, HttpResponse>) -> Option<StatusCode> { failure.raw_response().map(|raw| raw.status().into()) }
 
 fn linked(metadata: Option<HashMap<String, String>>) -> Option<String> { metadata?.remove(HISTORY_LINK) }
-
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 

@@ -94,8 +94,7 @@ impl<'network> Peering<'network> {
     #[must_use]
     pub fn matches_recorded(&self, observed: &PeeringConnection) -> bool {
         let provider = Side::Left.get(self.sides).0.provider();
-        self.recorded.len() == observed.identities.len()
-            && self.recorded.iter().zip(&observed.identities).all(|(expected, actual)| same_identity(provider, expected, actual))
+        self.recorded.len() == observed.identities.len() && self.recorded.iter().zip(&observed.identities).all(|(expected, actual)| same_identity(provider, expected, actual))
     }
 
     pub async fn observe(&self) -> Result<Option<PeeringConnection>, VendorsError> {
@@ -136,7 +135,9 @@ impl<'network> Peering<'network> {
                 let (left_result, right_result) = futures::join!(self.azure_side(Side::Left), self.azure_side(Side::Right));
                 let [left_side, right_side] = [left_result?, right_result?];
                 let missing = [left_side.is_none(), right_side.is_none()];
-                if let Some(existing) = combine(left_side, right_side).filter(|existing| matches!(existing.state, PeeringStatus::Active | PeeringStatus::Retiring | PeeringStatus::Unknown) || missing == [false, false]) {
+                if let Some(existing) =
+                    combine(left_side, right_side).filter(|existing| matches!(existing.state, PeeringStatus::Active | PeeringStatus::Retiring | PeeringStatus::Unknown) || missing == [false, false])
+                {
                     return Ok(Outcome::Ready(existing));
                 }
                 for side in Side::BOTH {
@@ -152,7 +153,9 @@ impl<'network> Peering<'network> {
                 let (left_result, right_result) = futures::join!(self.google_side(Side::Left), self.google_side(Side::Right));
                 let [left_side, right_side] = [left_result?, right_result?];
                 let missing = [left_side.is_none(), right_side.is_none()];
-                if let Some(existing) = combine(left_side, right_side).filter(|existing| matches!(existing.state, PeeringStatus::Active | PeeringStatus::Retiring | PeeringStatus::Unknown) || missing == [false, false]) {
+                if let Some(existing) =
+                    combine(left_side, right_side).filter(|existing| matches!(existing.state, PeeringStatus::Active | PeeringStatus::Retiring | PeeringStatus::Unknown) || missing == [false, false])
+                {
                     return Ok(Outcome::Ready(existing));
                 }
                 for side in Side::BOTH {
@@ -309,9 +312,7 @@ impl<'network> Peering<'network> {
                                     | VpcPeeringConnectionStateReasonCode::Failed
                             )
                         );
-                        let region_matches = |info: Option<&aws_sdk_ec2::types::VpcPeeringConnectionVpcInfo>, expected: &str| {
-                            info.and_then(|vpc| vpc.region()).is_none_or(|actual| actual == expected)
-                        };
+                        let region_matches = |info: Option<&aws_sdk_ec2::types::VpcPeeringConnectionVpcInfo>, expected: &str| info.and_then(|vpc| vpc.region()).is_none_or(|actual| actual == expected);
                         active && region_matches(peer.requester_vpc_info(), source_region) && region_matches(peer.accepter_vpc_info(), target_region)
                     })
                     .map(move |peer| (peer, side)),
@@ -399,8 +400,7 @@ impl<'network> Peering<'network> {
                 let state = match (status.peering_state.as_deref(), status.provisioning_state.as_ref()) {
                     (_, Some(PollerStatus::UnknownValue(state))) if state.eq_ignore_ascii_case("Deleting") => PeeringStatus::Retiring,
                     (Some("Connected"), Some(PollerStatus::Succeeded)) => PeeringStatus::Active,
-                    (_, Some(PollerStatus::UnknownValue(state)))
-                        if ["accepted", "creating", "updating", "running"].iter().any(|pending| state.eq_ignore_ascii_case(pending)) =>
+                    (_, Some(PollerStatus::UnknownValue(state))) if ["accepted", "creating", "updating", "running"].iter().any(|pending| state.eq_ignore_ascii_case(pending)) =>
                         PeeringStatus::Provisioning,
                     (_, Some(PollerStatus::InProgress)) | (Some("Initiated"), Some(PollerStatus::Succeeded)) => PeeringStatus::Provisioning,
                     _ => PeeringStatus::Unknown,
@@ -518,7 +518,6 @@ struct AzurePeer {
     peering_state: Option<String>,
     provisioning_state: Option<PollerStatus>,
 }
-
 
 fn target_for<'network>(sides: [(&'network Scope<'network>, &'network Instance); 2], side: Side) -> &'network str { &side.other().get(sides).1.id }
 

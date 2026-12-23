@@ -4,24 +4,24 @@ use std::path::{Path, PathBuf};
 
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
-use zirbana_docker::container::ImageSelector;
-use zirbana_docker::endpoint::{Daemon, Docker, Reach};
-use zirbana_docker::project::{Label, labelled};
 use zirbana::application::App;
 use zirbana::application::source::{Base, Files, Source};
+use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::names::{Key, Name};
+use zirbana_build::ImageError;
 use zirbana_build::acquisition::{Image, Observation, observe_image};
 use zirbana_build::closure::{self, Evaluator};
-use zirbana_build::ImageError;
 use zirbana_build::recipe::{Build, Dockerfile};
 use zirbana_build::snapshot::WorkingTree;
 use zirbana_build::solve::build;
-use zirbana::host::paths::{EngineHome, Location, Directory};
+use zirbana_docker::container::ImageSelector;
+use zirbana_docker::endpoint::{Daemon, Docker, Reach};
+use zirbana_docker::project::{Label, labelled};
 
-use crate::{DeploymentError, DriverError};
 use crate::bindings::workspace;
 use crate::host::Host;
 use crate::plan::pulls;
+use crate::{DeploymentError, DriverError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -110,10 +110,13 @@ pub(crate) async fn image(
         None => None,
     };
     let generated = workspace(folder, host).generate(app).await.map_err(|error| DeploymentError::Resources(nonempty_collections::NEVec::new((app.id.name().clone(), error))))?;
-    let file = generated.as_ref().map(|artifact| {
-        let path = artifact.path.to_str().ok_or_else(|| ImageError::NonUtf8Path { path: artifact.path.clone() })?;
-        Ok::<_, ImageError>((path, artifact.source.as_str()))
-    }).transpose()?;
+    let file = generated
+        .as_ref()
+        .map(|artifact| {
+            let path = artifact.path.to_str().ok_or_else(|| ImageError::NonUtf8Path { path: artifact.path.clone() })?;
+            Ok::<_, ImageError>((path, artifact.source.as_str()))
+        })
+        .transpose()?;
     let recipe = match (base.zip(closure.as_ref()), served) {
         (Some((base, closure)), served) => Build::Base { base, closure, file, served },
         (None, Some(directory)) => Build::Files { folder: directory, file },

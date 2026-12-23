@@ -127,7 +127,8 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     let owned = networks.iter().filter(|held| !foreign_network(held.labels.as_ref())).filter_map(|held| Some((held.name.as_deref()?, held))).collect::<BTreeMap<_, _>>();
     let foreign_members = |network: &Network| network.id.as_ref().and_then(|id| network_members.get(id)).into_iter().flatten().filter(|id| !owned_ids.contains(id.as_str()));
     let short = |id: Option<&String>| id.map(|held| held.get(..12).unwrap_or(held).to_owned());
-    let all_mounts = staged.iter().flat_map(|(_, row)| volume_names(&row.body).map(move |mount| (mount, row.body.labels.as_ref()))).filter(|(_, owner)| labelled(*owner, Label::Name).is_some()).collect::<Vec<_>>();
+    let all_mounts =
+        staged.iter().flat_map(|(_, row)| volume_names(&row.body).map(move |mount| (mount, row.body.labels.as_ref()))).filter(|(_, owner)| labelled(*owner, Label::Name).is_some()).collect::<Vec<_>>();
     let mounted = all_mounts.iter().copied().collect::<BTreeMap<_, _>>();
     let holders = listed.iter().flat_map(|held| held.names.iter().flatten().map(move |name| (name.trim_start_matches('/'), held))).collect::<HashMap<_, _>>();
     let inspected = observed.iter().filter_map(|held| Some((named(held)?, held))).collect::<HashMap<_, _>>();
@@ -239,7 +240,8 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     };
     let sessioned = members.filter(|held| separately_owned(held)).collect::<Vec<_>>();
     let sessioned_ids = sessioned.iter().filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
-    let attached = sessioned.into_iter().flat_map(|held| held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::keys))).map(String::as_str).collect::<BTreeSet<_>>();
+    let attached =
+        sessioned.into_iter().flat_map(|held| held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::keys))).map(String::as_str).collect::<BTreeSet<_>>();
     let unjoined = owned.iter().filter(|&(name, network)| {
         !*retaining
             && !requests.contains_key(*name)
@@ -307,7 +309,9 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
             });
             let occupying = sockets
                 .iter()
-                .filter(|(live, requested, owner)| *owner != &name && bindings.clone().any(|claim| network::conflicting_ports(Some(claim), *live) || network::conflicting_ports(Some(claim), *requested)))
+                .filter(|(live, requested, owner)| {
+                    *owner != &name && bindings.clone().any(|claim| network::conflicting_ports(Some(claim), *live) || network::conflicting_ports(Some(claim), *requested))
+                })
                 .map(|(_, _, name)| (*name).clone())
                 .collect::<BTreeSet<_>>();
             (!occupying.is_empty()).then_some((name, occupying))

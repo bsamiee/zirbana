@@ -98,8 +98,7 @@ pub(super) async fn grow(client: &Client, volume: &Volume, size: NonZero<u32>) -
 pub(super) async fn attach(client: &Client, instance: &str, current: &Instance, found: &Volume, device: &str) -> Result<Option<AttachVolumeOutput>, VendorsError> {
     let provider = Provider::Aws;
     let volume = found.volume_id().ok_or_else(|| sdk(provider, "attach the EBS volume")("the provider omitted the volume ID"))?;
-    match current.block_device_mappings().iter().find(|mapping| mapping.device_name() == Some(device) && mapping.ebs().and_then(EbsInstanceBlockDevice::status) != Some(&AttachmentStatus::Detached))
-    {
+    match current.block_device_mappings().iter().find(|mapping| mapping.device_name() == Some(device) && mapping.ebs().and_then(EbsInstanceBlockDevice::status) != Some(&AttachmentStatus::Detached)) {
         Some(mapping) if mapping.ebs().and_then(EbsInstanceBlockDevice::volume_id) == Some(volume) => match mapping.ebs().and_then(EbsInstanceBlockDevice::status) {
             Some(AttachmentStatus::Detaching) => Err(sdk(provider, "attach the EBS volume")(format!("{volume} is detaching from {instance} at {device}"))),
             _ => Ok(None),
@@ -167,8 +166,7 @@ pub(super) async fn disposition(client: &Client, instance: &Instance, owner: Uui
 
 pub(super) fn settled(instance: &Instance, disposition: StorageDisposition) -> bool {
     let delete = disposition == StorageDisposition::Delete;
-    !instance.block_device_mappings().is_empty()
-        && instance.block_device_mappings().iter().all(|mapping| mapping.ebs().and_then(EbsInstanceBlockDevice::delete_on_termination) == Some(delete))
+    !instance.block_device_mappings().is_empty() && instance.block_device_mappings().iter().all(|mapping| mapping.ebs().and_then(EbsInstanceBlockDevice::delete_on_termination) == Some(delete))
 }
 
 pub(super) async fn prepared(client: &Client, instance: &Instance, owner: Uuid, disposition: StorageDisposition) -> Result<(), VendorsError> {
@@ -190,10 +188,9 @@ async fn validate_disposition(client: &Client, instance: &Instance, id: &str, ow
         let owner = owner.to_string();
         futures::future::join_all(volumes.into_iter().map(async |volume| {
             let held = find_volume(client, volume).await?;
-            let exclusive = held.as_ref().is_some_and(|disk| {
-                volume_owner(disk) == Some(owner.as_str())
-                    && active_attachments(disk).at_most_one().ok().flatten().is_some_and(|attachment| attachment.instance_id() == Some(id))
-            });
+            let exclusive = held
+                .as_ref()
+                .is_some_and(|disk| volume_owner(disk) == Some(owner.as_str()) && active_attachments(disk).at_most_one().ok().flatten().is_some_and(|attachment| attachment.instance_id() == Some(id)));
             exclusive.then_some(()).ok_or_else(|| error(format!("{volume} is missing, shared, or belongs to a different allocation")))
         }))
         .await
@@ -258,7 +255,17 @@ pub(super) async fn image(client: &Client, id: &str, current: &Instance, identit
 }
 
 pub(super) async fn recover_image(client: &Client, identity: Uuid) -> Result<Option<Image>, VendorsError> {
-    let found = client.describe_images().owners("self").include_disabled(true).filters(filter(identity)).into_paginator().items().send().try_collect().await.map_err(aws_error("recover the EC2 machine image"))?;
+    let found = client
+        .describe_images()
+        .owners("self")
+        .include_disabled(true)
+        .filters(filter(identity))
+        .into_paginator()
+        .items()
+        .send()
+        .try_collect()
+        .await
+        .map_err(aws_error("recover the EC2 machine image"))?;
     unique(found, &identity.to_string(), "recover the EC2 machine image")
 }
 
@@ -268,9 +275,7 @@ pub(super) async fn find_image(client: &Client, id: &str) -> Result<Option<Image
     unique(found.into_iter().filter(|item: &Image| item.image_id() == Some(id)), id, lookup)
 }
 
-fn active_attachments(volume: &Volume) -> impl Iterator<Item = &VolumeAttachment> {
-    volume.attachments().iter().filter(|attachment| attachment.state() != Some(&VolumeAttachmentState::Detached))
-}
+fn active_attachments(volume: &Volume) -> impl Iterator<Item = &VolumeAttachment> { volume.attachments().iter().filter(|attachment| attachment.state() != Some(&VolumeAttachmentState::Detached)) }
 
 fn terminal_volume(volume: &Volume) -> Option<&VolumeState> {
     match volume.state() {

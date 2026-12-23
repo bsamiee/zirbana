@@ -130,10 +130,13 @@ impl Accounts {
     }
 
     pub(crate) fn tailscale(&self, target: impl core::fmt::Display) -> Result<Arc<crate::network::overlay::OAuth>, VendorsError> {
-        self.selected.tailscale.get_or_try_init(|| {
-            let [id, secret] = self.keys(tailscale::CREDENTIAL, target)?;
-            Ok(Arc::new(crate::network::overlay::OAuth::new(id, secret)))
-        }).cloned()
+        self.selected
+            .tailscale
+            .get_or_try_init(|| {
+                let [id, secret] = self.keys(tailscale::CREDENTIAL, target)?;
+                Ok(Arc::new(crate::network::overlay::OAuth::new(id, secret)))
+            })
+            .cloned()
     }
 
     pub async fn aws(&self, region: &str, target: impl core::fmt::Display) -> Result<SdkConfig, VendorsError> { self.aws_in(Some(region), target).await }
@@ -221,10 +224,14 @@ impl Accounts {
     }
 
     pub(crate) async fn backblaze(&self, target: impl core::fmt::Display) -> Result<crate::objects::Store, VendorsError> {
-        self.selected.backblaze.get_or_try_init(async || {
-            let [id, secret] = self.keys(backblaze::CREDENTIAL, target)?;
-            crate::objects::backblaze(id, secret).await
-        }).await.cloned()
+        self.selected
+            .backblaze
+            .get_or_try_init(async || {
+                let [id, secret] = self.keys(backblaze::CREDENTIAL, target)?;
+                crate::objects::backblaze(id, secret).await
+            })
+            .await
+            .cloned()
     }
 
     const fn native(&self) -> bool { self.native && self.prefix.is_none() }

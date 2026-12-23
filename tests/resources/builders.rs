@@ -21,9 +21,8 @@ queue('invoices', { database: ledger });
 ";
 
 fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Failure> {
-    let output = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"))
-        .args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--pretty", "false"])
-        .arg(file).output()?;
+    let output =
+        Command::new(Path::new(ROOT).join("node_modules/.bin/tsc")).args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--pretty", "false"]).arg(file).output()?;
     let printed = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let expected = [
         ("route({ port: 3000 });", "TS2345"),
@@ -36,14 +35,17 @@ fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Failure> {
     ];
     let lines = source.lines().collect::<Vec<_>>();
     let errors = printed.lines().filter(|line| line.contains("error TS")).collect::<Vec<_>>();
-    let diagnostics = errors.iter().filter_map(|entry| {
-        let (location, message) = entry.split_once(": error ")?;
-        let (path, position) = location.rsplit_once('(')?;
-        let (row, _) = position.split_once(',')?;
-        let (code, _) = message.split_once(':')?;
-        let index = row.parse::<usize>().ok()?.checked_sub(1)?;
-        Some((Path::new(path).file_name(), lines.get(index).copied(), code))
-    }).collect::<Vec<_>>();
+    let diagnostics = errors
+        .iter()
+        .filter_map(|entry| {
+            let (location, message) = entry.split_once(": error ")?;
+            let (path, position) = location.rsplit_once('(')?;
+            let (row, _) = position.split_once(',')?;
+            let (code, _) = message.split_once(':')?;
+            let index = row.parse::<usize>().ok()?.checked_sub(1)?;
+            Some((Path::new(path).file_name(), lines.get(index).copied(), code))
+        })
+        .collect::<Vec<_>>();
     assert!(!output.status.success(), "{printed}");
     assert_eq!(errors.len(), diagnostics.len(), "{printed}");
     assert_eq!(diagnostics, expected.map(|(line, code)| (file.file_name(), Some(line), code)), "{printed}");
@@ -68,7 +70,7 @@ queue("invoices", database=ledger)  # ty: ignore[no-matching-overload]
 
 #[rstest]
 #[case::typescript(include_str!("../fixtures/definitions/queue-homes/backend.ts"), "backend.ts", TYPESCRIPT, typescript_diagnostics)]
-#[case::python(include_str!("../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, |file: &Path, _: &str| typed(&Path::new(ROOT).join("packages/python/zirbana/python"), &[file]))]
+#[case::python(include_str!("../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, |file: &Path, _: &str| typed(&Path::new(ROOT).join("sdks/python/zirbana/python"), &[file]))]
 fn sdk_consumers_distinguish_attached_processes_and_queue_forms(
     #[case] definition: &str,
     #[case] filename: &str,

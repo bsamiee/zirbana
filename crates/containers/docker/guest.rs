@@ -2,11 +2,10 @@ use core::iter;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::{env, io};
 
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
@@ -191,7 +190,10 @@ pub fn agent(home: &Path) -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, S
         id,
         command: CommandLine { program: LOCKF, arguments: iter::chain(["-k".to_owned(), lock, limactl], START.map(str::to_owned)).collect() },
         scope: Scope::User,
-        env: BTreeMap::from([(literal!(VariableName, "LIMA_HOME"), lima), (literal!(VariableName, "PATH"), search_path(PathBuf::from(bin), OsStr::new(Os::Macos.default_path()))?.into_string().map_err(|path| DockerError::NonUtf8Path { path: path.into() })?)]),
+        env: BTreeMap::from([
+            (literal!(VariableName, "LIMA_HOME"), lima),
+            (literal!(VariableName, "PATH"), search_path(PathBuf::from(bin), OsStr::new(Os::Macos.default_path()))?.into_string().map_err(|path| DockerError::NonUtf8Path { path: path.into() })?),
+        ]),
         keep: Keep { start: Start::Login, restart: Restart::Always, .. },
         on: (),
         ..

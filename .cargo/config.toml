@@ -5,6 +5,7 @@ xtask = "run --locked --package xtask --"
 fingerprint = "content"
 
 [env]
+CLIPPY_CONF_DIR                      = { value = ".config", relative = true }
 PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
 
 [resolver]

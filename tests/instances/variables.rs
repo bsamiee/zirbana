@@ -7,15 +7,15 @@ use itertools::Itertools;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
-use zirbana_deployment::observation::telemetry::Instrumentation;
 use zirbana::catalog::{InstancePort, Member, Property};
 use zirbana::category::Category;
 use zirbana::errors::Refusal;
 use zirbana::host::Os;
 use zirbana::identity::{Id, Owner};
 use zirbana::names::Name;
-use zirbana_placement::connection::{Access, Bindings, Connection, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls, outputs};
+use zirbana_deployment::observation::telemetry::Instrumentation;
 use zirbana_placement::PlanError;
+use zirbana_placement::connection::{Access, Bindings, Connection, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls, outputs};
 use zirbana_placement::resources::resolved;
 
 use super::{Failure, observed, process, solved};
@@ -137,7 +137,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
     let bucket = Name::try_new("object-storage-app-shop-assets")?;
     let ports = loopback(&[(5432, 40_001), (6432, 40_002)]);
     let billing_ports = loopback(&[(5432, 41_001), (6432, 41_002)]);
-    let private_hosts = BTreeMap::from([(instance.clone(), Ipv6Addr::new(0xfd00, 0x30, 0, 0, 0, 0, 0, 8).into())]);
+    let private_hosts = BTreeMap::from([(instance.clone(), Ipv6Addr::new(0xFD00, 0x30, 0, 0, 0, 0, 0, 8).into())]);
     let hosted = HostedEndpoint {
         host: url::Host::Domain("write.postgres.example".to_owned()),
         port: const { NonZero::new(15432).unwrap() },
@@ -240,7 +240,7 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
     let resources = resolved(&document, Os::Linux).map_err(Failure::Declaration)?;
     let bindings = Bindings::new(&resources.instances);
     let access = Access::Bridge { proxy: None };
-    let observed_host = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
+    let observed_host = Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 7);
     for (processes, host, port, url) in [
         (BTreeMap::new(), "catalog.api", "8080", "http://catalog.api:8080/"),
         (BTreeMap::from([(target.clone(), (observed_host, 37_001).into())]), "2001:db8::7", "37001", "http://[2001:db8::7]:37001/"),
@@ -319,13 +319,8 @@ fn telemetry_preserves_runtime_configuration_and_release_identity(#[case] source
     assert_eq!(local, expected);
 
     let revision = "a6497525-b98e-4637-9ef6-b6b5c6882ddd";
-    let deployment = Instrumentation {
-        environment: "review, blue=25%",
-        revision: Some(Uuid::parse_str(revision)?),
-        process: Some("portfolio.web"),
-        settings: document.telemetry.as_ref(),
-        ..instrumentation
-    };
+    let deployment =
+        Instrumentation { environment: "review, blue=25%", revision: Some(Uuid::parse_str(revision)?), process: Some("portfolio.web"), settings: document.telemetry.as_ref(), ..instrumentation };
     let given = deployment.variables(&app.source);
     let (attributes, variables): (Vec<_>, Vec<_>) = given.iter().partition(|(name, _)| *name == "OTEL_RESOURCE_ATTRIBUTES");
     let expected_variables = [

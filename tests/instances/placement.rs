@@ -11,8 +11,8 @@ use zirbana::host::Supervisor;
 use zirbana::identity::{Id, Kind, Owner};
 use zirbana::names::{Key, Name};
 use zirbana::provider::{Form, digitalocean, google};
-use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::PlanError;
+use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
 use zirbana_placement::scheduling::Workload;
 use zirbana_placement::services::Hosting;
@@ -67,8 +67,7 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
     let (web, storage) = ("machine:web".parse::<Id<{ Kind::Machine }>>()?, "machine:box".parse::<Id<{ Kind::Machine }>>()?);
     let mut evidence = observed(environment);
-    evidence.addresses =
-        BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (storage.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
+    evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (storage.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let placement = solved(&definition, environment, evidence)?;
     let got = placement.allocations().map(|allocation| (allocation.workload, allocation.machine.clone(), allocation.copies)).sorted_unstable().collect::<Vec<_>>();
     let want = [
@@ -94,8 +93,9 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
         .collect::<Vec<_>>();
     assert_eq!(hosted, [(Category::ObjectStorage, &Form::CloudflareR2)]);
     for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
-        let paths =
-            placement.paths_between(source, destination).map(|path| (path.network.as_ref().map(Name::as_ref), path.source.to_string(), path.destination.to_string(), path.kind.as_ref(), path.observed));
+        let paths = placement
+            .paths_between(source, destination)
+            .map(|path| (path.network.as_ref().map(Name::as_ref), path.source.to_string(), path.destination.to_string(), path.kind.as_ref(), path.observed));
         let subnet = "10.30.1.0/24".to_owned();
         assert_eq!(paths.collect::<Vec<_>>(), [(Some("office"), subnet.clone(), subnet, None, Some(address.into()))], "{source} -> {destination}");
     }

@@ -37,16 +37,28 @@ impl fmt::Display for Plan {
         self.daemons.iter().try_for_each(|unit| write!(f, "daemon {unit}"))?;
         if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_policy } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
-            if let Some(basis) = basis { writeln!(f, "State revision {basis}")?; }
-            if let Some(tree) = source_tree { writeln!(f, "Source tree {tree}")?; }
-            for schema in schemas { writeln!(f, "Schema {} on {} at {}", schema.owner, schema.instance, schema.digest)?; }
+            if let Some(basis) = basis {
+                writeln!(f, "State revision {basis}")?;
+            }
+            if let Some(tree) = source_tree {
+                writeln!(f, "Source tree {tree}")?;
+            }
+            for schema in schemas {
+                writeln!(f, "Schema {} on {} at {}", schema.owner, schema.instance, schema.digest)?;
+            }
             if let Some(gateway) = ingress {
                 write!(f, "Ingress on {}", gateway.machine)?;
-                if !gateway.addresses.is_empty() { write!(f, " at {}", gateway.addresses.iter().format(", "))?; }
-                if let Some(ttl) = gateway.ttl { write!(f, " with DNS TTL {ttl}s")?; }
+                if !gateway.addresses.is_empty() {
+                    write!(f, " at {}", gateway.addresses.iter().format(", "))?;
+                }
+                if let Some(ttl) = gateway.ttl {
+                    write!(f, " with DNS TTL {ttl}s")?;
+                }
                 if let Some(acme) = &gateway.certificates {
                     write!(f, " with ACME for {}", acme.email)?;
-                    if let Some(directory) = &acme.directory { write!(f, " via {directory}")?; }
+                    if let Some(directory) = &acme.directory {
+                        write!(f, " via {directory}")?;
+                    }
                 }
                 writeln!(f)?;
             }
@@ -63,7 +75,9 @@ impl fmt::Display for Plan {
                     (None, None) => {}
                 }
                 write!(f, " from {from} ({}) to {to} ({})", path.source, path.destination)?;
-                if let Some(observed) = path.observed { write!(f, " at {observed}")?; }
+                if let Some(observed) = path.observed {
+                    write!(f, " at {observed}")?;
+                }
                 writeln!(f)?;
             }
             match (backup, backup_policy) {
@@ -76,7 +90,9 @@ impl fmt::Display for Plan {
                 write!(f, "{visibility} route {name} to {to}")?;
                 if let Some(zirbana::provider::cloudflare::Edge::Tunnel(tunnel)) = edge {
                     f.write_str(" via Cloudflare Tunnel")?;
-                    if tunnel.cache { f.write_str(" with caching")?; }
+                    if tunnel.cache {
+                        f.write_str(" with caching")?;
+                    }
                 }
                 if let Some(limit) = timeout {
                     write!(f, " with a timeout of {limit}")?;

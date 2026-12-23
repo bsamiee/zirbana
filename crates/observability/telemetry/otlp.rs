@@ -35,7 +35,7 @@ const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 macro_rules! metrics_data {
     ($data:expr, $metric:ident => $common:expr) => {
-        metrics_data!($data, $metric => $common, $common)
+metrics_data!($data, $metric => $common, $common)
     };
     ($data:expr, $metric:ident => $common:expr, $summary:expr) => {
         match $data {
@@ -367,7 +367,8 @@ impl Route {
                 let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(ExportFailure::Size { direction: "response", limit: RESPONSE_LIMIT }, |error| error.without_url().into()));
                 let media = headers.get(CONTENT_TYPE).and_then(|media| Encoding::from_content_type(media.to_str().ok()?));
                 match (status.is_success(), reply, media) {
-                    (false, reply, media) => Err(ExportFailure::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(interval), message: reply.ok().and_then(|reply| explanation(&reply, media)) }),
+                    (false, reply, media) =>
+                        Err(ExportFailure::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(interval), message: reply.ok().and_then(|reply| explanation(&reply, media)) }),
                     (true, Err(error), _) => Err(error),
                     (true, Ok(reply), _) if reply.is_empty() => Ok(Receipt::default()),
                     (true, Ok(reply), Some(Encoding::Protobuf)) => Ok(batch.signal().receipt(&reply)?),

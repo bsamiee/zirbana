@@ -169,10 +169,8 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
                     (Some(left @ NetworkProvider::Digitalocean { .. }), Some(right @ NetworkProvider::Digitalocean { .. })) => left.credential_scope() == right.credential_scope(),
                     _ => false,
                 };
-                let overlap = network
-                    .blocks
-                    .iter()
-                    .flat_map(|local| remote.blocks.iter().filter(move |other| local.contains(*other) || other.contains(local)).map(|other| refused(By::Overlap(*other))));
+                let overlap =
+                    network.blocks.iter().flat_map(|local| remote.blocks.iter().filter(move |other| local.contains(*other) || other.contains(local)).map(|other| refused(By::Overlap(*other))));
                 (!compatible).then(|| refused(By::PeeringProvider)).into_iter().chain(overlap).collect::<Vec<_>>()
             })
             .collect::<Vec<_>>()

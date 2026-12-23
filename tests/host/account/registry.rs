@@ -9,8 +9,8 @@ use secrecy::SecretString;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::registry::Registry;
-use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth, acquire};
 use zirbana_build::ImageError;
+use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth, acquire};
 
 use super::{GHCR_PRIVATE, GHCR_REFUSED, configured, credential};
 use crate::support::endpoint::local_docker;

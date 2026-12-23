@@ -1,7 +1,7 @@
 use core::fmt;
+use core::net::SocketAddr;
 use core::num::NonZero;
 use std::io::{self, Write};
-use core::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};
@@ -15,14 +15,14 @@ use serde::Deserialize;
 use strum::VariantArray;
 use tokio::net::TcpListener;
 use url::Url;
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::metrics::{CollectionError, Collection};
-use zirbana_deployment::observation::{self, Failure, availability};
-use zirbana_deployment::plan::Target;
 use zirbana::definition::Document;
 use zirbana::measure::{Duration, Size};
 use zirbana::names::Name;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::metrics::{Collection, CollectionError};
+use zirbana_deployment::observation::{self, Failure, availability};
+use zirbana_deployment::plan::Target;
 use zirbana_telemetry::availability::{Alert, Objective, Probe};
 use zirbana_telemetry::history::{History, Recorded, Retention};
 use zirbana_telemetry::otlp::{Batch, Delivery};
@@ -257,7 +257,11 @@ impl Observe {
                 let history = history.open(project).await?;
                 let listener = TcpListener::bind(bind).await.map_err(|source| Operation::ObserveBind.failure(source))?;
                 let address = listener.local_addr().map_err(|source| Operation::ObserveBind.failure(source))?;
-                if json { crate::report::json(&serde_json::json!({ "http": address }), false)? } else { writeln!(io::stderr(), "Observation dashboard at http://{address}").map_err(|source| Operation::ObserveStatus.failure(source))? }
+                if json {
+                    crate::report::json(&serde_json::json!({ "http": address }), false)?
+                } else {
+                    writeln!(io::stderr(), "Observation dashboard at http://{address}").map_err(|source| Operation::ObserveStatus.failure(source))?
+                }
                 let limits = Limits { body_bytes: request_bytes, requests: in_flight, body_timeout: request_timeout.into() };
                 serve(listener, history, limits, shutdown).await.map_err(|source| Operation::ObserveServe.failure(source))
             }),
@@ -514,14 +518,7 @@ impl Metrics {
     }
 }
 
-pub(crate) async fn publish(
-    run: &mut Run,
-    report: &Collection,
-    document: &Document,
-    target: &Target,
-    retention: Result<Option<(PathBuf, Retention)>, CliError>,
-    otlp: bool,
-) -> Result<(), CliError> {
+pub(crate) async fn publish(run: &mut Run, report: &Collection, document: &Document, target: &Target, retention: Result<Option<(PathBuf, Retention)>, CliError>, otlp: bool) -> Result<(), CliError> {
     use futures::future::OptionFuture;
 
     match (retention, otlp) {

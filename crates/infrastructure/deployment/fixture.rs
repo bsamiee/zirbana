@@ -12,28 +12,27 @@ use rand::rngs::SysRng;
 use secrecy::SecretString;
 use tokio::runtime::Handle;
 use validated::Validated;
-use zirbana_docker::container::published;
-use crate::services::assembly::{Formed, PartLifetime, parts};
-use zirbana_docker::endpoint::{Docker, observe_daemon};
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Project, SessionHome, name};
-use zirbana_docker::rollout::observe_project;
-use zirbana_docker::sweep::clear_fixture;
 use zirbana::catalog::postgres::installation::Installation;
 use zirbana::catalog::postgres::{EngineRole, PASSWORD, POOLER, engine_role};
 use zirbana::catalog::{MachineForm, Member, Property, ServiceMode, form, instance, ports};
 use zirbana::category::Category;
+use zirbana::host::paths::{EngineHome, Location};
 use zirbana::identity::Owner;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::secret::Generated;
 use zirbana::service::Request;
-use zirbana_leases::fixture::Isolation;
-use zirbana_leases::Label;
 use zirbana_build::acquisition::{Image, select_acquisitions};
-use zirbana_placement::connection::{Connection, outputs};
+use zirbana_docker::DockerError;
+use zirbana_docker::container::published;
+use zirbana_docker::endpoint::{Docker, observe_daemon};
+use zirbana_docker::project::{Project, SessionHome, name};
+use zirbana_docker::rollout::observe_project;
+use zirbana_docker::sweep::clear_fixture;
+use zirbana_leases::Label;
+use zirbana_leases::fixture::Isolation;
 use zirbana_placement::PlanError;
-use zirbana::host::paths::{EngineHome, Location};
+use zirbana_placement::connection::{Connection, outputs};
 use zirbana_shares::postgres::Desired;
 use zirbana_shares::postgres::fixture::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, template, templated};
 use zirbana_shares::postgres::structure::{Declaration, read};
@@ -41,6 +40,7 @@ use zirbana_state::record::{CredentialKind, Instance, Record, ShareCredentials, 
 
 use crate::DeploymentError;
 use crate::host::locked;
+use crate::services::assembly::{Formed, PartLifetime, parts};
 use crate::services::{Operations, apply_with_ports};
 use crate::shares::{postgres_address, reconcile_databases, review_databases};
 
@@ -63,7 +63,14 @@ enum Allocation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Lease {
-    pub async fn acquire(docker: &Docker, home: &Path, label: &Label, root: &Path, asked: zirbana_leases::fixture::Acquisition<Request>, bound: NonZero<usize>) -> Result<(Self, Vec<(Property, SecretString)>), DeploymentError> {
+    pub async fn acquire(
+        docker: &Docker,
+        home: &Path,
+        label: &Label,
+        root: &Path,
+        asked: zirbana_leases::fixture::Acquisition<Request>,
+        bound: NonZero<usize>,
+    ) -> Result<(Self, Vec<(Property, SecretString)>), DeploymentError> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let postgres = match &asked.request {
             Request::Postgres(postgres) => Ok(postgres),

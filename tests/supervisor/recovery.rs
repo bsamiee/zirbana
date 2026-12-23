@@ -10,8 +10,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zirbana::host::Scope;
-use zirbana_service_manager::endpoint::Endpoint;
 use zirbana_service_manager::SupervisorError;
+use zirbana_service_manager::endpoint::Endpoint;
 use zirbana_service_manager::jobs::recover;
 
 use super::ssh::with_host;
@@ -30,9 +30,7 @@ enum Effect {
 #[case::legacy_staging(None, "''")]
 #[case::receipt_owned_staging(Some(true), "system")]
 #[tokio::test]
-async fn recovery_stops_both_scopes_before_restoring_and_resumes_only_the_previous_owner(
-    #[case] scoped_staging: Option<bool>, #[case] owner: &'static str,
-) -> Result<(), Box<dyn Error>> {
+async fn recovery_stops_both_scopes_before_restoring_and_resumes_only_the_previous_owner(#[case] scoped_staging: Option<bool>, #[case] owner: &'static str) -> Result<(), Box<dyn Error>> {
     const USER_DIRECTORY: &str = "/home/dev/.zirbana/daemons";
     const SYSTEM_DIRECTORY: &str = "/var/lib/zirbana/daemons";
     const USER_UNIT: &str = "/home/dev/.config/systemd/user/zirbana.tools.local.sync.service";
@@ -68,10 +66,8 @@ async fn recovery_stops_both_scopes_before_restoring_and_resumes_only_the_previo
             let scope = if command.contains("systemctl --user") { Scope::User } else { Scope::System };
             let effect = match command {
                 command if command.ends_with(" stop -- zirbana.tools.local.sync.service") => Some(Effect::Stop(scope)),
-                command if command.contains(r#"mv -- "$staged/previous""#) && command.ends_with(&format!(" sh {owner} {USER_UNIT}")) =>
-                    Some(Effect::Restore(Scope::User, owner)),
-                command if command.contains(r#"mv -- "$staged/previous""#) && command.ends_with(&format!(" sh {owner} {SYSTEM_UNIT}")) =>
-                    Some(Effect::Restore(Scope::System, owner)),
+                command if command.contains(r#"mv -- "$staged/previous""#) && command.ends_with(&format!(" sh {owner} {USER_UNIT}")) => Some(Effect::Restore(Scope::User, owner)),
+                command if command.contains(r#"mv -- "$staged/previous""#) && command.ends_with(&format!(" sh {owner} {SYSTEM_UNIT}")) => Some(Effect::Restore(Scope::System, owner)),
                 command if command.ends_with(" daemon-reload") => Some(Effect::Reload(scope)),
                 command if command.ends_with(" reset-failed -- zirbana.tools.local.sync.service") => Some(Effect::Reset(scope)),
                 command if command.ends_with(" start -- zirbana.tools.local.sync.service") => Some(Effect::Start(scope)),

@@ -11,21 +11,20 @@ use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Project, name};
-use zirbana_docker::rollout::{Change, ProjectObservation, Steps, changed, stage_change};
 use zirbana::catalog::postgres::installation::{Installation, Retained};
-use zirbana::catalog::postgres::InstallationError;
-use zirbana::catalog::postgres::{EngineRole, Setting, engine_role};
+use zirbana::catalog::postgres::{EngineRole, InstallationError, Setting, engine_role};
 use zirbana::catalog::{MachineForm, Member, Routing, ServiceMode, Upload, form, interface, ports};
 use zirbana::identity::Owner;
 use zirbana::local::Container;
 use zirbana::names::Name;
 use zirbana::process::{Keep, Restart, Start};
 use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Serving};
+use zirbana_docker::DockerError;
+use zirbana_docker::endpoint::{Daemon, Docker};
+use zirbana_docker::project::{Project, name};
+use zirbana_docker::rollout::{Change, ProjectObservation, Steps, changed, stage_change};
 use zirbana_placement::PlanError;
+use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Serving};
 use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::structure::{Declaration, read};
@@ -34,11 +33,11 @@ use zirbana_state::errors::StateFailure;
 use zirbana_state::record::{CredentialKind, CredentialRequest, OwnershipConflict, Placement, Record, ShareCredentials, VolumeObservation, draw_credentials, draw_secrets};
 
 use self::assembly::{Formed, PartLifetime};
-use crate::{DeploymentError, DriverError};
 use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::plan::steps;
 use crate::shares::{self, ShareRequests, worked};
+use crate::{DeploymentError, DriverError};
 
 pub mod assembly;
 
@@ -257,7 +256,8 @@ impl<'definition> Services<'definition> {
         let displaced = self.entries.iter().filter(|part| part.volume.is_some()).find_map(|part| {
             let default = zirbana::catalog::instance(part.source.category);
             let volume = name(self.project, &default);
-            (default != *part.source.name() && !previous.instances.contains_key(&default) && claimed.contains(&volume)).then(|| StateFailure::Misplaced { volume, instance: part.source.name().clone() })
+            (default != *part.source.name() && !previous.instances.contains_key(&default) && claimed.contains(&volume))
+                .then(|| StateFailure::Misplaced { volume, instance: part.source.name().clone() })
         });
         displaced.map_or(Ok(()), Err)?;
         let volumes = observed.volumes.iter().map(|volume| (&volume.name, volume)).collect::<BTreeMap<_, _>>();
@@ -301,7 +301,11 @@ impl<'definition> Services<'definition> {
                 Some(requested) => {
                     let unit = name(self.project, &instance);
                     let unsupported = |source: InstallationError| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() };
-                    let installation = if observed.volumes.iter().any(|volume| volume.name == unit) { requested.clone().preserving(Retained::from(stored.postgres.as_deref())).map_err(unsupported)? } else { requested.clone() };
+                    let installation = if observed.volumes.iter().any(|volume| volume.name == unit) {
+                        requested.clone().preserving(Retained::from(stored.postgres.as_deref())).map_err(unsupported)?
+                    } else {
+                        requested.clone()
+                    };
                     let settings = installation.parameters(self.postgres).map_err(unsupported)?;
                     let image = Image::resolve(installation.image());
                     servers.insert(unit, (settings, stored.system_identifier, shares::postgres_address(&instance, stored)?));
@@ -335,7 +339,10 @@ impl<'definition> Services<'definition> {
     }
 
     pub(crate) async fn reconcile(
-        &self, docker: &Docker, record: &Record, before: impl AsyncFn(&Name, &shares::SharePlan) -> Result<(), DeploymentError>,
+        &self,
+        docker: &Docker,
+        record: &Record,
+        before: impl AsyncFn(&Name, &shares::SharePlan) -> Result<(), DeploymentError>,
     ) -> Result<ServiceApplication, DeploymentError> {
         let before = &before;
         let results = stream::iter(&self.entries)
@@ -364,7 +371,8 @@ impl<'definition> Services<'definition> {
                 let (created, failures) = match outcome {
                     Ok((stored, plan, mut reviewed)) => {
                         before(instance, &plan).await?;
-                        let (created, applied) = shares::reconcile(docker, self.project, instance, stored, &plan, self.bound).await.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect()));
+                        let (created, applied) =
+                            shares::reconcile(docker, self.project, instance, stored, &plan, self.bound).await.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect()));
                         reviewed.extend(applied);
                         (created, reviewed)
                     }

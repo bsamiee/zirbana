@@ -7,34 +7,31 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
-use zirbana_docker::endpoint::{dialed, local};
-use zirbana_docker::project::project;
-use zirbana::literal;
 use zirbana::catalog::Member;
 use zirbana::definition::Document;
 use zirbana::environment::Environment;
 use zirbana::host::SYSTEM;
+use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::identity::{Id, Kind, LOCAL};
+use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::host::paths::{EngineHome, Location, Directory};
-use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_shares::postgres::recovery::Restored;
-use crate::plan::Target;
-use zirbana_placement::services::{Hosting, Instance, Placed};
+use zirbana_docker::endpoint::{dialed, local};
+use zirbana_docker::project::project;
 use zirbana_placement::PlanError;
-use zirbana_placement::services::ShareKind;
-use zirbana_state::unit::Revision;
+use zirbana_placement::connection::{Binding, Bindings};
+use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
+use zirbana_shares::postgres::recovery::Restored;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::doppler::Secrets;
 
-use crate::host::processors;
+use crate::host::{Host, Run, processors};
+use crate::plan::Target;
 use crate::remote::environment_store;
 use crate::structure::HELPER_LIMIT;
-use crate::{DeploymentError, DriverError};
-use crate::host::{Host, Run};
-use crate::{inventory, remote};
+use crate::{DeploymentError, DriverError, inventory, remote};
 
 mod objects;
 pub(super) mod postgres;
@@ -265,7 +262,10 @@ fn databases<P>(instances: &[Instance<Placed<P>>]) -> BTreeSet<Database> {
         .collect()
 }
 
-pub(super) fn placement(document: &Document, named: &Environment) -> Result<zirbana_placement::placement::Placement<zirbana_placement::placement::Candidates, zirbana_placement::placement::Candidates>, DeploymentError> {
+pub(super) fn placement(
+    document: &Document,
+    named: &Environment,
+) -> Result<zirbana_placement::placement::Placement<zirbana_placement::placement::Candidates, zirbana_placement::placement::Candidates>, DeploymentError> {
     zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
 }
 

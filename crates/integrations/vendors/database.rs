@@ -191,9 +191,7 @@ impl ClusterSpec<'_> {
         let Response { database } = api.get::<Response<Connections>>(["databases", &expected.id.to_string()], &[]).await?;
         self.verify(&database.native, expected.id, attempt)?;
         let NativeConnection { endpoint, user, password, database } =
-            if private { database.private_connection } else { database.connection }
-                .filter(|native| usable(&native.endpoint))
-                .ok_or_else(|| self.refuse("the selected connection is not available"))?;
+            if private { database.private_connection } else { database.connection }.filter(|native| usable(&native.endpoint)).ok_or_else(|| self.refuse("the selected connection is not available"))?;
         Ok(Connection { endpoint, user, password, database })
     }
 
@@ -298,10 +296,7 @@ impl ClusterSpec<'_> {
     }
 
     async fn find(&self, api: &Api, id: Uuid, attempt: Uuid) -> Result<Option<Native>, VendorsError> {
-        api.find::<Response<Native>>(["databases", &id.to_string()])
-            .await?
-            .map(|Response { database }| self.verify(&database, id, attempt).map(|()| database))
-            .transpose()
+        api.find::<Response<Native>>(["databases", &id.to_string()]).await?.map(|Response { database }| self.verify(&database, id, attempt).map(|()| database)).transpose()
     }
 
     fn refuse(&self, reason: &'static str) -> VendorsError { VendorsError::Configuration { provider: Provider::Digitalocean, resource: self.name.to_owned(), reason } }

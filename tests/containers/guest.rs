@@ -11,15 +11,15 @@ use nonempty_collections::nev;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zirbana_docker::access::RELEASE;
-use zirbana_docker::endpoint::endpoint;
-use zirbana_docker::DockerError;
-use zirbana_docker::guest::{Guest, agent, carried, file, guest, steps};
 use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::host::{Os, Scope};
 use zirbana::local::Docker;
 use zirbana::measure::Size;
 use zirbana::process::{Restart, Start};
+use zirbana_docker::DockerError;
+use zirbana_docker::access::RELEASE;
+use zirbana_docker::endpoint::endpoint;
+use zirbana_docker::guest::{Guest, agent, carried, file, guest, steps};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -75,15 +75,18 @@ fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), 
     let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana::wire::read(file(&Docker::default(), installer)?.as_bytes())?;
     assert_eq!(images.iter().map(|image| image.arch.as_str()).collect::<Vec<_>>(), ["x86_64", "aarch64"]);
     images.iter().zip(["amd64", "arm64"]).for_each(|(image, architecture)| {
-        assert!(image.location.starts_with("https://cloud.debian.org/images/cloud/trixie/") && image.location.contains(&format!("/debian-13-genericcloud-{architecture}-")) && image.location.strip_suffix(".qcow2").is_some(), "{}", image.location);
+        assert!(
+            image.location.starts_with("https://cloud.debian.org/images/cloud/trixie/")
+                && image.location.contains(&format!("/debian-13-genericcloud-{architecture}-"))
+                && image.location.strip_suffix(".qcow2").is_some(),
+            "{}",
+            image.location
+        );
         assert!(image.digest.strip_prefix("sha512:").is_some_and(|digest| digest.len() == 128 && digest.bytes().all(|digit| digit.is_ascii_hexdigit())), "{}", image.digest);
     });
     assert_eq!(
         (param, port_forwards.as_slice()),
-        (
-            BTreeMap::from([("release".into(), RELEASE.to_string())]),
-            &[Forward { guest: "/var/run/docker.sock".into(), host: "{{.Dir}}/sock/docker.sock".into() }][..],
-        )
+        (BTreeMap::from([("release".into(), RELEASE.to_string())]), &[Forward { guest: "/var/run/docker.sock".into(), host: "{{.Dir}}/sock/docker.sock".into() }][..],)
     );
     assert_eq!(
         port_forwards.iter().map(|forward| PathBuf::from(forward.host.replace("{{.Dir}}", "/Users/dev/.zirbana/lima/zirbana"))).collect::<Vec<_>>(),
@@ -104,11 +107,7 @@ fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), 
 #[case::only_processors(docker(Some(NonZero::<u16>::MIN), None), Some(1), None)]
 #[case::decimal_units_fall_to_a_whole_mebibyte(docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() })), Some(4), Some("5999951872"))]
 #[case::under_a_mebibyte_takes_one(docker(None, Some(const { NonZero::new(1_000).unwrap() })), None, Some("1048576"))]
-fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(
-    #[case] stated: Docker,
-    #[case] cpus: Option<u64>,
-    #[case] memory: Option<&str>,
-) -> Result<(), DockerError> {
+fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(#[case] stated: Docker, #[case] cpus: Option<u64>, #[case] memory: Option<&str>) -> Result<(), DockerError> {
     #[derive(Deserialize)]
     struct Sized {
         #[serde(default, with = "serde_with::rust::unwrap_or_skip")]

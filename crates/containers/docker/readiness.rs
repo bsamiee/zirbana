@@ -248,7 +248,8 @@ pub(crate) async fn wait_ready(docker: &Docker, name: &str, container: &str, gat
                     }
                     let passed = match gate {
                         None => {
-                            let healthy = health.as_ref().and_then(|report| report.status).is_none_or(|state| matches!(state, HealthStatusEnum::EMPTY | HealthStatusEnum::NONE | HealthStatusEnum::HEALTHY));
+                            let healthy =
+                                health.as_ref().and_then(|report| report.status).is_none_or(|state| matches!(state, HealthStatusEnum::EMPTY | HealthStatusEnum::NONE | HealthStatusEnum::HEALTHY));
                             if !healthy
                                 && let Some(last) = health.as_ref().and_then(|report| report.log.as_deref()).and_then(<[_]>::last)
                                 && let Some(code) = last.exit_code.filter(|&exit| exit != 0)

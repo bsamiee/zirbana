@@ -138,9 +138,8 @@ pub fn plan_trim(os: Os, home: EngineHome<'_>, Held { copies, jobs, logs }: &Hel
     let limits = grouped::<_, _, Vec<_>>(limits.chain([(SESSION_NAME, [Some(Logs::default())])]))
         .into_iter()
         .map(|(name, policies)| {
-            let policy = policies.into_iter().reduce(|kept, next| {
-                kept.zip(next).map(|(left, right)| Logs { max_size: left.max_size.max(right.max_size), max_files: left.max_files.max(right.max_files) })
-            });
+            let policy =
+                policies.into_iter().reduce(|kept, next| kept.zip(next).map(|(left, right)| Logs { max_size: left.max_size.max(right.max_size), max_files: left.max_files.max(right.max_files) }));
             (name, policy.flatten())
         })
         .collect::<BTreeMap<_, _>>();

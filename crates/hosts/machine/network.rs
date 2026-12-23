@@ -177,9 +177,7 @@ pub async fn sysctl_matches(connection: &Connection, settings: &BTreeMap<&str, S
     if settings.is_empty() {
         return Ok(true);
     }
-    settings
-        .keys()
-        .try_for_each(|key| valid_key(key).ok_or_else(|| MachineError::unavailable(connection, format!("read kernel setting `{key}`"))))?;
+    settings.keys().try_for_each(|key| valid_key(key).ok_or_else(|| MachineError::unavailable(connection, format!("read kernel setting `{key}`"))))?;
     let reply = connection.exec(["sh", "-c", READ, "sh"].into_iter().chain(settings.keys().copied()), &[], Privilege::Login).await?;
     match reply.as_slice() {
         [output @ .., 0] => {

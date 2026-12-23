@@ -19,13 +19,13 @@ use rmcp::{ErrorData, ServerHandler};
 use strum::VariantArray;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::plan::Target;
-use zirbana_deployment::{inspection, metrics, plan};
 use zirbana::definition::Document;
 use zirbana::identity::LOCAL;
 use zirbana::measure::Duration;
 use zirbana::process::Stop;
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::plan::Target;
+use zirbana_deployment::{inspection, metrics, plan};
 
 use crate::definition::Declaration;
 use crate::errors::{CliError, McpError, Operation};
@@ -88,16 +88,8 @@ impl Server {
         let written = load(&mut run, &host, within.into_iter().chain(self.0.project.within()).min()).await?;
         operation(&mut run, &written, written.document(), &host).await.map_err(|error| written.attach(error))
     }
-    async fn operation<W>(
-        &self,
-        context: RequestContext<RoleServer>,
-        background: bool,
-        within: Option<Duration>,
-        work: impl FnOnce(CancellationToken) -> W,
-    ) -> Result<CallToolResponse, ErrorData>
-    where
-        W: Future<Output = Outcome> + 'static,
-    {
+    async fn operation<W>(&self, context: RequestContext<RoleServer>, background: bool, within: Option<Duration>, work: impl FnOnce(CancellationToken) -> W) -> Result<CallToolResponse, ErrorData>
+    where W: Future<Output = Outcome> + 'static {
         let stop = self.0.stopped.child_token();
         let work = work(stop.clone());
         let within = within.into_iter().chain(self.0.project.within()).min();
@@ -120,9 +112,7 @@ impl Server {
             }
             _ => {
                 let cancelled = context.ct.clone();
-                let result = self.0.children.spawn_local(async move { invoke(work, stop, context, cancelled.cancelled()).await })
-                .await
-                .map_err(internal)?;
+                let result = self.0.children.spawn_local(async move { invoke(work, stop, context, cancelled.cancelled()).await }).await.map_err(internal)?;
                 Ok(result.result.into())
             }
         }
@@ -146,23 +136,31 @@ impl ServerHandler for Server {
         self.0.router.call(ToolCallContext::new(self, request, context)).await
     }
 
-    fn get_task(&self, request: GetTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<GetTaskResult, ErrorData>> { ready(self.0.tasks.get_task(&request.task_id).map(GetTaskResult::new)) }
+    fn get_task(&self, request: GetTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<GetTaskResult, ErrorData>> {
+        ready(self.0.tasks.get_task(&request.task_id).map(GetTaskResult::new))
+    }
 
-    fn update_task(&self, request: UpdateTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<(), ErrorData>> { ready(self.0.tasks.update_task(&request.task_id, request.input_responses)) }
+    fn update_task(&self, request: UpdateTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<(), ErrorData>> {
+        ready(self.0.tasks.update_task(&request.task_id, request.input_responses))
+    }
 
     fn cancel_task(&self, request: CancelTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<(), ErrorData>> { ready(self.0.tasks.cancel_task(&request.task_id)) }
 
     fn list_resources(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> {
-        ready(reject_cursor(request.as_ref()).map(|()| ListResourcesResult::with_all_items(vec![
-            Resource::new("zirbana://schema", "schema").with_mime_type("application/schema+json"),
-            Resource::new("zirbana://document", "document").with_mime_type("application/json"),
-        ])))
+        ready(reject_cursor(request.as_ref()).map(|()| {
+            ListResourcesResult::with_all_items(vec![
+                Resource::new("zirbana://schema", "schema").with_mime_type("application/schema+json"),
+                Resource::new("zirbana://document", "document").with_mime_type("application/json"),
+            ])
+        }))
     }
 
     fn list_resource_templates(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListResourceTemplatesResult, ErrorData>> {
-        ready(reject_cursor(request.as_ref()).map(|()| ListResourceTemplatesResult::with_all_items(
-            EnvironmentResource::VARIANTS.iter().map(|kind| ResourceTemplate::new(kind.template(), kind.to_string()).with_mime_type("application/json")).collect(),
-        )))
+        ready(reject_cursor(request.as_ref()).map(|()| {
+            ListResourceTemplatesResult::with_all_items(
+                EnvironmentResource::VARIANTS.iter().map(|kind| ResourceTemplate::new(kind.template(), kind.to_string()).with_mime_type("application/json")).collect(),
+            )
+        }))
     }
 
     async fn complete(&self, request: CompleteRequestParams, context: RequestContext<RoleServer>) -> Result<CompleteResult, ErrorData> {
@@ -208,7 +206,9 @@ impl ServerHandler for Server {
             }
             address if let Some((kind, selector)) = EnvironmentResource::match_uri(address) => {
                 let target = selector.parse::<Target>().map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-                if matches!(target, Target::Local) && !kind.local() { return Err(ErrorData::invalid_params("a named environment is required", None)) }
+                if matches!(target, Target::Local) && !kind.local() {
+                    return Err(ErrorData::invalid_params("a named environment is required", None));
+                }
                 let encoded = self
                     .project("read environment", None, None, context.ct, async |run, _, declaration, host| {
                         let value = match (kind, &target) {
@@ -300,7 +300,9 @@ async fn invoke(work: impl Future<Output = Outcome>, stop: CancellationToken, co
             operation.await
         }
     };
-    if !result.cancelled { progress_note(&context.peer, progress, 1.0, "Finished").await }
+    if !result.cancelled {
+        progress_note(&context.peer, progress, 1.0, "Finished").await
+    }
     result
 }
 

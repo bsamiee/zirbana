@@ -174,13 +174,7 @@ fn obstructed(changes: &[Change]) -> bool { changes.iter().any(|change| change.o
 
 const fn active(shown: &Shown) -> bool { matches!(shown.activity, Some(Activity::Active | Activity::Activating | Activity::Reloading)) }
 
-async fn reconcile_transition(
-    on: Endpoint<'_>,
-    home: &Path,
-    failed: &BTreeSet<String>,
-    unavailable: bool,
-    transition: &Transition,
-) -> Result<(), (String, NEVec<SupervisorError>)> {
+async fn reconcile_transition(on: Endpoint<'_>, home: &Path, failed: &BTreeSet<String>, unavailable: bool, transition: &Transition) -> Result<(), (String, NEVec<SupervisorError>)> {
     let Transition { name, changes, after, before, persistence } = transition;
     let affected = after.iter().filter(|dependency| failed.contains(*dependency)).cloned().collect();
     let blocked = obstructed(changes);
@@ -207,7 +201,9 @@ async fn reconcile_transition(
 impl Change {
     fn promoted(&self, job: &JobKey) -> Self {
         let mut change = self.clone();
-        if change.job == *job && let Act::Load(files) = change.act {
+        if change.job == *job
+            && let Act::Load(files) = change.act
+        {
             change.act = Act::Reload(files);
         }
         change
@@ -556,9 +552,7 @@ pub fn plan(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep<Start, Rest
         });
         let start = daemon.keep.start;
         let pending_upload = uploaded(prefix, daemon, home);
-        let outdated = drifted || pending_upload.as_ref().is_some_and(|(copy, source)| {
-            cleared || !matches!((digests.get(source), digests.get(copy)), (Some(stated), Some(found)) if stated == found)
-        });
+        let outdated = drifted || pending_upload.as_ref().is_some_and(|(copy, source)| cleared || !matches!((digests.get(source), digests.get(copy)), (Some(stated), Some(found)) if stated == found));
         let content_changed = outdated || files.iter().any(|(path, file)| held.get(path) != Some(&file.bytes));
         let persistence = match (persistent_user, offline.contains(&Scope::User)) {
             (false, _) => Persistence::None,
@@ -672,10 +666,7 @@ pub async fn logs(on: Endpoint<'_>, home: &Path, JobKey { name, scope }: &JobKey
         Os::Linux => {
             let unit = format!("{name}.service");
             let mut called = command(on, *scope, "journalctl");
-            called.args(["--no-pager", "--output=json", "--lines", &lines])
-                .args((*scope == Scope::User).then_some("--user"))
-                .args(["--unit", &unit])
-                .args(follow.then_some("--follow"));
+            called.args(["--no-pager", "--output=json", "--lines", &lines]).args((*scope == Scope::User).then_some("--user")).args(["--unit", &unit]).args(follow.then_some("--follow"));
             called
         }
     };

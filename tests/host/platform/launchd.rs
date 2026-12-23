@@ -63,24 +63,16 @@ impl<'home> Job<'home> {
         Ok(plan)
     }
 
-    async fn bootstrap(&self, file: &Path) -> io::Result<()> {
-        succeeded(launchctl([OsStr::new("bootstrap"), OsStr::new(&self.domain), file.as_os_str()]).await?).map(drop)
-    }
+    async fn bootstrap(&self, file: &Path) -> io::Result<()> { succeeded(launchctl([OsStr::new("bootstrap"), OsStr::new(&self.domain), file.as_os_str()]).await?).map(drop) }
 
-    async fn status(&self) -> io::Result<Status> {
-        Ok(jobs::status(ON, Scope::User, &self.label).await.map_err(io::Error::other)?.status)
-    }
+    async fn status(&self) -> io::Result<Status> { Ok(jobs::status(ON, Scope::User, &self.label).await.map_err(io::Error::other)?.status) }
 
-    async fn settled(&self, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-        settled(Os::Macos, Scope::User, &self.label, holds).await
-    }
+    async fn settled(&self, holds: impl Fn(&Status) -> bool) -> io::Result<Status> { settled(Os::Macos, Scope::User, &self.label, holds).await }
 
     async fn overridden(&self) -> io::Result<Option<String>> {
         let output = succeeded(launchctl(["print-disabled", &self.domain]).await?)?;
         let key = format!("\"{}\"", self.label);
-        Ok(String::from_utf8_lossy(&output).lines()
-            .filter_map(|line| line.trim().split_once(" => "))
-            .find_map(|(label, setting)| (label == key).then(|| setting.to_owned())))
+        Ok(String::from_utf8_lossy(&output).lines().filter_map(|line| line.trim().split_once(" => ")).find_map(|(label, setting)| (label == key).then(|| setting.to_owned())))
     }
 }
 
@@ -88,13 +80,18 @@ impl Drop for Job<'_> {
     fn drop(&mut self) {
         let target = self.target();
         let outcome = Command::new("launchctl").args(["bootout", &target]).output().and_then(|output| match output.status.code() {
-            Some(0 | 3 | 36 | 112 | 113) => awaited(10, || {
-                let printed = Command::new("launchctl").args(["print", &target]).output()?;
-                match printed.status.code() {
-                    Some(3 | 112 | 113) => Ok(true),
-                    _ => succeeded(printed).map(|_| false),
-                }
-            }, |unloaded| *unloaded).map(drop),
+            Some(0 | 3 | 36 | 112 | 113) => awaited(
+                10,
+                || {
+                    let printed = Command::new("launchctl").args(["print", &target]).output()?;
+                    match printed.status.code() {
+                        Some(3 | 112 | 113) => Ok(true),
+                        _ => succeeded(printed).map(|_| false),
+                    }
+                },
+                |unloaded| *unloaded,
+            )
+            .map(drop),
             _ => succeeded(output).map(drop),
         });
         assert!(outcome.is_ok() || std::thread::panicking(), "cleaning up {target}: {outcome:?}");
@@ -113,13 +110,9 @@ fn succeeded(output: Output) -> io::Result<Vec<u8>> {
     }
 }
 
-fn plist(path: &Path) -> io::Result<Dictionary> {
-    plist::from_file(path).map_err(io::Error::other)
-}
+fn plist(path: &Path) -> io::Result<Dictionary> { plist::from_file(path).map_err(io::Error::other) }
 
-fn arguments(list: &Dictionary) -> Option<Vec<&str>> {
-    list.get("ProgramArguments")?.as_array()?.iter().map(Value::as_string).collect()
-}
+fn arguments(list: &Dictionary) -> Option<Vec<&str>> { list.get("ProgramArguments")?.as_array()?.iter().map(Value::as_string).collect() }
 
 // --- [CASES] -----------------------------------------------------------------------------
 
@@ -141,7 +134,9 @@ async fn a_login_daemon_reloads_after_a_plist_edit_and_leaves_no_override() -> i
                     result => break result,
                 }
             }
-        }).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("{} did not write its startup marker", job.label)))?
+        })
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("{} did not write its startup marker", job.label)))?
     };
     let rows = json!([{ "id": "daemon:sample", "command": command }]);
 

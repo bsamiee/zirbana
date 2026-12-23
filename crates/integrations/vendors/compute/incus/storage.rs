@@ -201,7 +201,12 @@ impl Client {
             .config
             .get("size")
             .filter(|value| !value.is_empty())
-            .map(|value| value.parse::<ByteSize>().map(|capacity| capacity.as_u64()).map_err(|reason| sdk(Provider::Incus, "resize a volume")(format!("could not parse size `{value}` for {pool}/{name}: {reason}"))))
+            .map(|value| {
+                value
+                    .parse::<ByteSize>()
+                    .map(|capacity| capacity.as_u64())
+                    .map_err(|reason| sdk(Provider::Incus, "resize a volume")(format!("could not parse size `{value}` for {pool}/{name}: {reason}")))
+            })
             .transpose()?;
         match observed {
             Some(old) if old == size.get() => Ok(None),

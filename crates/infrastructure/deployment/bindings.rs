@@ -1,11 +1,11 @@
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use zirbana_bindings::Artifact;
-use zirbana_bindings::application::{Toolchain, Workspace};
 use zirbana::application::App;
 use zirbana::host::paths::{EngineHome, Location};
 use zirbana::names::Name;
+use zirbana_bindings::Artifact;
+use zirbana_bindings::application::{Toolchain, Workspace};
 
 use crate::DeploymentError;
 use crate::host::Host;
@@ -18,9 +18,7 @@ pub(crate) const IGNORE_TEXT: &[u8] = b"*\n";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn workspace<'root>(root: &'root Path, host: &'root Host) -> Workspace<'root> {
-    Workspace::new(root).with_toolchain(Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) })
-}
+pub(crate) fn workspace<'root>(root: &'root Path, host: &'root Host) -> Workspace<'root> { Workspace::new(root).with_toolchain(Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }) }
 
 pub async fn generate<'app>(apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> {
     let root = fs_err::tokio::canonicalize(&host.root).await?;
@@ -49,11 +47,7 @@ fn write_all(root: &Path, home: &Path, rendered: Vec<(Name, Artifact)>) -> io::R
                 },
                 Err(error) => return Err(error),
             };
-            if owned {
-                Ok((file, source, ignored))
-            } else {
-                Err(io::Error::new(ErrorKind::AlreadyExists, format!("app `{app}` needs its own directory at {}", ignored.display())))
-            }
+            if owned { Ok((file, source, ignored)) } else { Err(io::Error::new(ErrorKind::AlreadyExists, format!("app `{app}` needs its own directory at {}", ignored.display()))) }
         })
         .collect::<io::Result<Vec<_>>>()?;
     let files = targets

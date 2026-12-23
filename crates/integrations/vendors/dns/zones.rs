@@ -69,9 +69,8 @@ impl ZonePlan {
         match (&self.intent, self.basis.as_ref(), found) {
             (ZoneIntent::Create { operation }, None, None) => match self.request.create(accounts, *operation).await {
                 Err(error) if self.request.tracks_operation() && (!error.rejected() || matches!(error, VendorsError::OccupiedZone(_))) => match self.request.locate(accounts).await {
-                    Ok(Some(Located { zone, observation, operation: recorded })) if recorded == Some(*operation) => {
-                        Ok(ZoneReceipt { zone, action: ZoneAction::Recover, change: None, observation: Ok(observation) })
-                    }
+                    Ok(Some(Located { zone, observation, operation: recorded })) if recorded == Some(*operation) =>
+                        Ok(ZoneReceipt { zone, action: ZoneAction::Recover, change: None, observation: Ok(observation) }),
                     _ => Err(error),
                 },
                 result => result,

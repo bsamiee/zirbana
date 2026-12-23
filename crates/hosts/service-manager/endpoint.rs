@@ -318,9 +318,8 @@ pub(crate) async fn named(on: Endpoint<'_>, scope: Scope, place: &Path, prefix: 
                             matched
                                 .then(|| match existing(entry.file_type())? {
                                     Some(kind) if kind.is_file() => Ok(Some((path, true))),
-                                    Some(kind) if kind.is_symlink() && platform == Os::Linux && matches!(Kind::of(&path), Some(Kind::Service | Kind::Timer)) => {
-                                        Ok(existing(fs_err::read_link(&path))?.filter(|target| target.as_path() == Path::new("/dev/null")).map(|_| (path, false)))
-                                    }
+                                    Some(kind) if kind.is_symlink() && platform == Os::Linux && matches!(Kind::of(&path), Some(Kind::Service | Kind::Timer)) =>
+                                        Ok(existing(fs_err::read_link(&path))?.filter(|target| target.as_path() == Path::new("/dev/null")).map(|_| (path, false))),
                                     Some(_) | None => Ok(None),
                                 })
                                 .transpose()

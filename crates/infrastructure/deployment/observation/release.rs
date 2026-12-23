@@ -24,12 +24,12 @@ use serde_with::{SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana::definition::Document;
 use zirbana::names::Name;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_telemetry::errors::{ExportFailure, HistoryFailure};
 use zirbana_telemetry::history::{History, Retained};
 use zirbana_telemetry::otlp::{Batch, Collector, Delivery, Signal, unix_nanos};
 use zirbana_telemetry::records::scope;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
 
 use super::Failure;
 use crate::DeploymentError;

@@ -11,11 +11,6 @@ use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::SecretString;
 use tokio::time::Instant;
-use zirbana_docker::access::{GROUP, RELEASE, installer_script};
-use zirbana_docker::container::published;
-use zirbana_docker::endpoint::{Daemon, Docker, dialed, observe_daemon};
-use zirbana_docker::project::Project;
-use zirbana_docker::rollout::observe_project;
 use zirbana::definition::Document;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
@@ -24,11 +19,16 @@ use zirbana::local::Container;
 use zirbana::names::{Name, VariableName};
 use zirbana::process::{Keep, Lifetime, Restart, Start};
 use zirbana_build::acquisition::Image;
-use zirbana_machine::access::{DockerState, prepare_docker};
+use zirbana_docker::access::{GROUP, RELEASE, installer_script};
+use zirbana_docker::container::published;
+use zirbana_docker::endpoint::{Daemon, Docker, dialed, observe_daemon};
+use zirbana_docker::project::Project;
+use zirbana_docker::rollout::observe_project;
 use zirbana_machine::MachineError;
+use zirbana_machine::access::{DockerState, prepare_docker};
 use zirbana_machine::network::Interface;
-use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::PlanError;
+use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::network::Routes;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Run;
@@ -42,11 +42,11 @@ use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::network::Overlay;
 
-use crate::{DeploymentError, DriverError};
 use crate::host::Host;
 use crate::inventory::{demand, overlay_addresses, ssh};
 use crate::services::assembly::PartLifetime;
 use crate::services::{Services, apply_with_ports};
+use crate::{DeploymentError, DriverError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -73,11 +73,7 @@ pub(super) struct Admission {
 
 impl Work<'_> {
     pub(super) async fn admit(&self, placement: &Placement, endpoints: &BTreeMap<Name, (Connection, Docker, Daemon)>) -> Admission {
-        let requested = placement
-            .processes
-            .iter()
-            .filter(|run| run.gpus.is_some())
-            .flat_map(|run| run.on.iter().map(move |(machine, &copies)| (machine.name(), [(run, copies)])));
+        let requested = placement.processes.iter().filter(|run| run.gpus.is_some()).flat_map(|run| run.on.iter().map(move |(machine, &copies)| (machine.name(), [(run, copies)])));
         let requested = grouped::<_, _, Vec<_>>(requested);
         let hosts = stream::iter(endpoints)
             .map(async |(name, (connection, engine, _))| {
@@ -127,23 +123,25 @@ impl Work<'_> {
             Err(error) => endpoints.keys().for_each(|machine| diagnostics.entry(machine.clone()).or_default().push(error.to_string())),
         }
         let (admitted, failures): (Vec<_>, Vec<_>) = observed.into_iter().partition_map(|(name, (workloads, reached))| {
-            reached.and_then(|host| {
-                let mut faults = diagnostics.remove(name).unwrap_or_default();
-                faults.extend(match host.docker {
-                    ssh::Docker::Unavailable { error } => Some(error),
-                    ssh::Docker::Available { .. } => None,
-                });
-                faults.extend(match &host.accelerators {
-                    Some(ssh::Accelerators::Unavailable { error }) => Some(error.clone()),
-                    Some(ssh::Accelerators::Available { .. }) | None => None,
-                });
-                faults.is_empty().then_some(()).ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: faults.join(", ") })?;
-                let devices = match host.accelerators {
-                    Some(ssh::Accelerators::Available { inventory, .. }) => workloads.claim(name, &inventory)?,
-                    Some(ssh::Accelerators::Unavailable { .. }) | None => BTreeMap::new(),
-                };
-                Ok(((name.clone(), devices), (name.clone(), host.connectivity)))
-            }).map_or_else(|error| itertools::Either::Right((name.clone(), error)), itertools::Either::Left)
+            reached
+                .and_then(|host| {
+                    let mut faults = diagnostics.remove(name).unwrap_or_default();
+                    faults.extend(match host.docker {
+                        ssh::Docker::Unavailable { error } => Some(error),
+                        ssh::Docker::Available { .. } => None,
+                    });
+                    faults.extend(match &host.accelerators {
+                        Some(ssh::Accelerators::Unavailable { error }) => Some(error.clone()),
+                        Some(ssh::Accelerators::Available { .. }) | None => None,
+                    });
+                    faults.is_empty().then_some(()).ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: faults.join(", ") })?;
+                    let devices = match host.accelerators {
+                        Some(ssh::Accelerators::Available { inventory, .. }) => workloads.claim(name, &inventory)?,
+                        Some(ssh::Accelerators::Unavailable { .. }) | None => BTreeMap::new(),
+                    };
+                    Ok(((name.clone(), devices), (name.clone(), host.connectivity)))
+                })
+                .map_or_else(|error| itertools::Either::Right((name.clone(), error)), itertools::Either::Left)
         });
         let (devices, interfaces) = admitted.into_iter().unzip();
         Admission { devices, interfaces, routes, failures }
@@ -219,11 +217,13 @@ impl Target {
                         instance.ports.insert(port, allocated);
                     }
                 }
-                claim.update(|state| {
-                    state.volumes.extend(services.volumes().map(|volume| (volume.clone(), id.name().clone())));
-                    state.record.clone_from(&record);
-                    Ok::<_, DeploymentError>(())
-                }).await?;
+                claim
+                    .update(|state| {
+                        state.volumes.extend(services.volumes().map(|volume| (volume.clone(), id.name().clone())));
+                        state.record.clone_from(&record);
+                        Ok::<_, DeploymentError>(())
+                    })
+                    .await?;
                 let changes = services.changes(&record, (host, engine, machine), (containers, Some(ingress), private), observed, PartLifetime::Durable, Some(images)).await?;
                 Ok((record, changes))
             }
@@ -231,10 +231,12 @@ impl Target {
             after_close(prepared, reservations, bound).await
         };
         let applied = apply_with_ports(&docker, &daemon, &parts, bound, services.reserved_ports(), preserved, drawing).await?;
-        claim.update(|state| {
-            state.record = applied.record;
-            Ok::<_, DeploymentError>(())
-        }).await?;
+        claim
+            .update(|state| {
+                state.record = applied.record;
+                Ok::<_, DeploymentError>(())
+            })
+            .await?;
         applied.effects?;
         let mut tunnels = Vec::new();
         let reconciled = async {
@@ -249,10 +251,14 @@ impl Target {
                 managed.instances.insert(name.clone(), stored);
             }
             let held = tokio::sync::Mutex::new(&mut *claim);
-            let effects = services.reconcile(&docker, &managed, async |instance, plan| {
-                crate::application::seeds::intend(work.document, &self.instances, instance, plan, revision, Some((&hosted, id)), *held.lock().await).await
-            }).await?;
-            let acknowledged = crate::application::seeds::acknowledge((&docker, project), work.document, &self.instances, (&effects.created, effects.failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
+            let effects = services
+                .reconcile(&docker, &managed, async |instance, plan| {
+                    crate::application::seeds::intend(work.document, &self.instances, instance, plan, revision, Some((&hosted, id)), *held.lock().await).await
+                })
+                .await?;
+            let acknowledged =
+                crate::application::seeds::acknowledge((&docker, project), work.document, &self.instances, (&effects.created, effects.failures.is_none()), Some((&hosted, id)), held.into_inner())
+                    .await;
             Ok::<_, DeploymentError>((effects, acknowledged))
         }
         .await;
@@ -274,7 +280,9 @@ pub(super) async fn engine(mut connection: Connection) -> Result<(Connection, Do
         Ok(daemon) => Ok((connection, docker, daemon)),
         Err(error) => {
             let changes = DockerState::observe(&connection, GROUP).await.map_err(DriverError::from)?.changes(&RELEASE);
-            if changes.is_empty() { Err(error.into()) } else {
+            if changes.is_empty() {
+                Err(error.into())
+            } else {
                 prepare_docker(&mut connection, &changes, &RELEASE, GROUP, installer_script).await.map_err(DriverError::from)?;
                 let prepared = dialed(&connection)?;
                 let daemon = observe_daemon(&prepared).await?;

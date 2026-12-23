@@ -4,11 +4,11 @@ use std::{env, io};
 
 use jiff::Timestamp;
 use tokio::signal::unix::SignalKind;
-use zirbana_deployment::host::Run;
-use zirbana_deployment::{session, worker};
 use zirbana::host::paths::EngineHome;
 use zirbana::host::{SYSTEM, Scope};
 use zirbana::process::Ready;
+use zirbana_deployment::host::Run;
+use zirbana_deployment::{session, worker};
 use zirbana_leases::endpoint::{detach, stdio_pipes};
 use zirbana_leases::server::Readiness;
 use zirbana_service_manager::endpoint::Endpoint;
@@ -69,7 +69,11 @@ impl Maintenance {
                     let stopping = signals(SignalKind::terminate(), SignalKind::hangup()).map_err(|source| Operation::Signal.failure(source)).inspect_err(report_start)?;
                     Ok(session::serve(&home, due, idle, io::stdout(), stopping).await?)
                 })
-                .inspect_err(|error| if let CliError::Io { operation: Operation::Runtime, .. } = error { report_start(error); })
+                .inspect_err(|error| {
+                    if let CliError::Io { operation: Operation::Runtime, .. } = error {
+                        report_start(error);
+                    }
+                })
             }
             Self::Session(Session::Attach) => blocked(async {
                 let engine = env::current_exe().map_err(|source| Operation::Engine.failure(source))?;

@@ -13,12 +13,12 @@ use tempfile::TempDir;
 use tiny_http::{Method, Response, Server};
 use tokio::net::TcpStream;
 use tokio::time;
-use zirbana_docker::endpoint::{self, Reach};
-use zirbana_docker::guest::{carried, file, guest, listing, prepared};
 use zirbana::host::Os;
 use zirbana::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana::local::Docker;
 use zirbana::measure::Size;
+use zirbana_docker::endpoint::{self, Reach};
+use zirbana_docker::guest::{carried, file, guest, listing, prepared};
 
 use crate::support::{home, unique};
 
@@ -36,9 +36,7 @@ impl GuestHome {
 
     fn command(&self) -> Command {
         let mut command = Command::new(self.runner());
-        command.env("LIMA_HOME", EngineHome::User(self.path()).path(Location::Directory(Directory::Lima)))
-            .env("PATH", Os::Macos.default_path())
-            .stdin(Stdio::null());
+        command.env("LIMA_HOME", EngineHome::User(self.path()).path(Location::Directory(Directory::Lima))).env("PATH", Os::Macos.default_path()).stdin(Stdio::null());
         command
     }
 
@@ -48,31 +46,22 @@ impl GuestHome {
         time::timeout(Duration::from_secs(60), command.output()).await?
     }
 
-    async fn text<'args>(&self, args: impl IntoIterator<Item = &'args str>) -> io::Result<String> {
-        text(self.output(args).await?)
-    }
+    async fn text<'args>(&self, args: impl IntoIterator<Item = &'args str>) -> io::Result<String> { text(self.output(args).await?) }
 
-    async fn shell(&self, args: &[&str]) -> io::Result<String> {
-        self.text(iter::chain(["shell", "--workdir", "/", LIMA_INSTANCE], args.iter().copied())).await
-    }
+    async fn shell(&self, args: &[&str]) -> io::Result<String> { self.text(iter::chain(["shell", "--workdir", "/", LIMA_INSTANCE], args.iter().copied())).await }
 
     async fn run(&self, options: &[&str], args: &[&str]) -> io::Result<Output> {
-        self.output(iter::chain(["shell", "--workdir", "/", LIMA_INSTANCE, "docker", "--host", DOCKER_SOCKET, "run", "--rm"], options.iter().copied())
-            .chain([IMAGE]).chain(args.iter().copied())).await
+        self.output(iter::chain(["shell", "--workdir", "/", LIMA_INSTANCE, "docker", "--host", DOCKER_SOCKET, "run", "--rm"], options.iter().copied()).chain([IMAGE]).chain(args.iter().copied())).await
     }
 
     async fn apply(&self, wanted: &Docker, script: &str) -> io::Result<()> {
         let path = OsStr::new(Os::Macos.default_path());
         let observed = time::timeout(Duration::from_secs(30), listing(self.path(), path)).await?.map_err(io::Error::other)?;
-        let plan = guest(wanted, &fs_err::canonicalize(self.path())?, observed.as_deref(), true)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("a requested guest has no action"))?;
+        let plan = guest(wanted, &fs_err::canonicalize(self.path())?, observed.as_deref(), true).map_err(io::Error::other)?.ok_or_else(|| io::Error::other("a requested guest has no action"))?;
         time::timeout(Duration::from_secs(120), carried(&plan, &file(wanted, script).map_err(io::Error::other)?, self.path(), path)).await?.map_err(io::Error::other)
     }
 
-    async fn size(&self) -> io::Result<String> {
-        self.text(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", LIMA_INSTANCE]).await
-    }
+    async fn size(&self) -> io::Result<String> { self.text(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", LIMA_INSTANCE]).await }
 }
 
 impl Drop for GuestHome {
@@ -94,13 +83,9 @@ fn completed(output: Output) -> io::Result<Vec<u8>> {
     }
 }
 
-fn text(output: Output) -> io::Result<String> {
-    String::from_utf8(completed(output)?).map_err(io::Error::other).map(|text| text.trim_end().to_owned())
-}
+fn text(output: Output) -> io::Result<String> { String::from_utf8(completed(output)?).map_err(io::Error::other).map(|text| text.trim_end().to_owned()) }
 
-async fn prepare(home: &GuestHome) -> io::Result<String> {
-    time::timeout(Duration::from_secs(120), prepared(home.path())).await?.map_err(|errors| io::Error::other(format!("{errors:?}")))
-}
+async fn prepare(home: &GuestHome) -> io::Result<String> { time::timeout(Duration::from_secs(120), prepared(home.path())).await?.map_err(|errors| io::Error::other(format!("{errors:?}"))) }
 
 // --- [CASES] -----------------------------------------------------------------------------
 

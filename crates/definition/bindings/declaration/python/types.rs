@@ -91,11 +91,7 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
                 && let Some(Role::Attach(reference)) = node.role =>
             quote!($(python::import("collections.abc", "Mapping"))[str, $(row(reference))]),
         (Shape::Map(item), passed) => {
-            let extra = role
-                .then(|| declaration::keyed_builder(read, node))
-                .flatten()
-                .map(|builder| returned(read, module, builder))
-                .or_else(|| passed.map(|value| inner(value, false, "Value")));
+            let extra = role.then(|| declaration::keyed_builder(read, node)).flatten().map(|builder| returned(read, module, builder)).or_else(|| passed.map(|value| inner(value, false, "Value")));
             let values = iter::chain((extra.is_none() || !referred).then(|| inner(item, false, "Value")), extra);
             let projected = referred.then(|| declaration::projected_map(read, node)).into_iter().flatten().map(row);
             quote!($(python::import("collections.abc", "Mapping"))[str, $(for value in values join ($[' ']|$[' ']) => $value)$(for arm in projected => $[' ']| $arm)])
@@ -117,9 +113,7 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
                 .iter()
                 .map(|member| match &member.shape {
                     Shape::Word(word)
-                        if (!referred || declaration::uncalled(read, member).is_none())
-                            && declaration::valued(read, member).is_none()
-                            && declaration::keyed_builder(read, member).is_none() =>
+                        if (!referred || declaration::uncalled(read, member).is_none()) && declaration::valued(read, member).is_none() && declaration::keyed_builder(read, member).is_none() =>
                         Some(*word),
                     Shape::Null
                     | Shape::String

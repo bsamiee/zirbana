@@ -113,11 +113,7 @@ async fn relative(root: &Path, placement: Option<Placement>) -> Result<Option<(P
     let Some(Placement { path, target }) = placement else { return Ok(None) };
     let canonical = canonical_target(&path).await?;
     let inside = canonical.strip_prefix(root).map_err(|_| ProjectError::Escapes { workspace: root.to_owned(), target: path.clone() })?;
-    let relative = path
-        .strip_prefix(root)
-        .ok()
-        .filter(|candidate| candidate.components().all(|component| matches!(component, Component::Normal(_))))
-        .unwrap_or(inside);
+    let relative = path.strip_prefix(root).ok().filter(|candidate| candidate.components().all(|component| matches!(component, Component::Normal(_)))).unwrap_or(inside);
     Ok(Some((Placement { path: relative.into(), target }, canonical)))
 }
 
@@ -251,10 +247,7 @@ async fn typescript(requests: &[NodeProject], root: &Path, toolchain: Toolchain<
     let Some(first) = requests.first() else { return Ok(Vec::new()) };
     let compiler = toolchain.compiler_root.unwrap_or(root);
     let mut command = Command::new("node");
-    command
-        .current_dir(root)
-        .args(["--input-type=module-typescript", "-e", include_str!("project/typescript.mts"), "--"])
-        .arg(std::path::absolute(compiler).map_err(on(compiler))?);
+    command.current_dir(root).args(["--input-type=module-typescript", "-e", include_str!("project/typescript.mts"), "--"]).arg(std::path::absolute(compiler).map_err(on(compiler))?);
     let input = serde_json::to_vec(requests).map_err(|source| tool(&first.folder, "TypeScript")(ToolFailure::Input(source)))?;
     let output = run(command, &first.folder, "Node.js", toolchain, Some(&input)).await?;
     let replies = zirbana::wire::read::<Vec<Reply>>(&output.stdout).map_err(|source| tool(&first.folder, "TypeScript")(ToolFailure::Output(source)))?;

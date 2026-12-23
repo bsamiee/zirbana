@@ -14,11 +14,6 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 use uuid::Uuid;
-use zirbana_docker::container::{Gate, Wanted};
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Project, labels};
-use zirbana_docker::rollout::{Change, changed, upload};
 use zirbana::catalog::postgres::{PORT, USER};
 use zirbana::catalog::{Member, ServiceMode, Upload, form};
 use zirbana::category::Category;
@@ -27,9 +22,14 @@ use zirbana::names::Name;
 use zirbana::process::Ready;
 use zirbana::secret::Generated;
 use zirbana_build::acquisition::{Image, acquire};
+use zirbana_docker::DockerError;
+use zirbana_docker::container::{Gate, Wanted};
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Project, labels};
+use zirbana_docker::rollout::{Change, changed, upload};
 use zirbana_jobs::errors::{Code, Fault};
 use zirbana_jobs::postgres::maintenance::{Disposition, Swept, append, lift, reopen, retire, sweep, transfer, trim};
-use zirbana_jobs::postgres::schema::{Home, install, current};
+use zirbana_jobs::postgres::schema::{Home, current, install};
 use zirbana_jobs::postgres::{self, Postgres};
 use zirbana_jobs::protocol::{Answer, Channel, DeadCause, DeadLetter, InitialPosition, Outcome, Poll, PositiveDuration, Reason, Replay, Send, Stop, StreamCommit};
 use zirbana_jobs::worker::{Config, Worker};
@@ -774,8 +774,7 @@ async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refuse
         let key = sqlx::query_scalar::<_, String>("SELECT zirbana.key($1::uuid, 'post')::text").bind(&run).fetch_one(pool).await?;
         let core = match postgres::journal(pool, &decoded(&format!(r#"{{"key":{{"id":"{run}","name":"post"}}}}"#))?).await? {
             zirbana_jobs::protocol::Reply::Key(text) => Some(text),
-            zirbana_jobs::protocol::Reply::Step { result: _ } | zirbana_jobs::protocol::Reply::Sleep(_) | zirbana_jobs::protocol::Reply::Wait(_) | zirbana_jobs::protocol::Reply::Emit(_) =>
-                None,
+            zirbana_jobs::protocol::Reply::Step { result: _ } | zirbana_jobs::protocol::Reply::Sleep(_) | zirbana_jobs::protocol::Reply::Wait(_) | zirbana_jobs::protocol::Reply::Emit(_) => None,
         };
         Ok((short, unbounded, Some(key) == core))
     })

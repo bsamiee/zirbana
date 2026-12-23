@@ -11,8 +11,8 @@ use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::time;
-use zirbana_docker::{At, DockerError};
 use zirbana_docker::guest::{Guest, carried, listing};
+use zirbana_docker::{At, DockerError};
 
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 

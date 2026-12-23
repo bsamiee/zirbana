@@ -287,13 +287,7 @@ impl fmt::Display for Offering {
         self.host_resources.iter().try_for_each(|host| {
             write!(f, ", responding host {} has {} CPU threads", host.architecture, host.cpu_threads)?;
             host.gpus.iter().try_for_each(|gpus| write!(f, ", {gpus} GPUs"))?;
-            write!(
-                f,
-                " and {} of {} memory in use at {}",
-                ByteSize::b(host.used_memory_bytes).display().iec(),
-                ByteSize::b(host.memory_bytes).display().iec(),
-                host.observed
-            )
+            write!(f, " and {} of {} memory in use at {}", ByteSize::b(host.used_memory_bytes).display().iec(), ByteSize::b(host.memory_bytes).display().iec(), host.observed)
         })?;
         self.unresolved.iter().try_for_each(|reason| write!(f, ", unknown: {reason}"))?;
         match self.storage {

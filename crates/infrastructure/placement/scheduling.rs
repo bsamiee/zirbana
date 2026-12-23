@@ -801,8 +801,7 @@ impl<'model> Model<'model> {
                 let backwards = targets.clone().filter_map(move |(&target, _)| {
                     (single_target
                         && sources.clone().any(|(&source, (bounds, _))| {
-                            (*bounds.start() > 0 || source_total.is_some_and(|total| total - *bounds.end() < source_copies))
-                                && !self.reachable(source, target, edge.connectivity)
+                            (*bounds.start() > 0 || source_total.is_some_and(|total| total - *bounds.end() < source_copies)) && !self.reachable(source, target, edge.connectivity)
                         }))
                     .then_some(((&edge.target, target), [&edge.workload]))
                 });

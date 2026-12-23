@@ -20,17 +20,13 @@ fn valid_port(host: &str) -> bool { host.split_once(':').is_none_or(|(_, port)| 
 
 pub(crate) fn referenced(text: &str) -> Result<(Reference, Option<Digest>), Refusal> {
     let invalid = || Refusal::Value { rule: Rule::Image, found: text.to_owned() };
-    let reference = text.parse::<Reference>().ok()
-        .filter(|reference| valid_port(reference.registry()) && !reference.repository().bytes().any(|byte| byte.is_ascii_uppercase()))
-        .ok_or_else(invalid)?;
+    let reference = text.parse::<Reference>().ok().filter(|reference| valid_port(reference.registry()) && !reference.repository().bytes().any(|byte| byte.is_ascii_uppercase())).ok_or_else(invalid)?;
     let digest = reference.digest().map(str::parse).transpose().map_err(|_| invalid())?;
     Ok((reference, digest))
 }
 
 fn registered(host: &str) -> Result<(), Refusal> {
-    let valid = valid_port(host)
-        && !host.bytes().any(|byte| byte.is_ascii_uppercase())
-        && format!("{host}/a").parse::<Reference>().is_ok_and(|reference| reference.registry() == host);
+    let valid = valid_port(host) && !host.bytes().any(|byte| byte.is_ascii_uppercase()) && format!("{host}/a").parse::<Reference>().is_ok_and(|reference| reference.registry() == host);
     valid.ok_or_else(|| Refusal::Value { rule: Rule::Registry, found: host.to_owned() })
 }
 

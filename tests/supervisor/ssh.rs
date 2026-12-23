@@ -1,26 +1,25 @@
-use core::assert_matches;
 use core::error::Error;
-use core::future;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
+use core::{assert_matches, future};
 use std::ffi::OsString;
 use std::io::{self, Cursor, ErrorKind};
 use std::sync::Arc;
 
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
+use rstest::rstest;
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Config, Handle, Handler, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelMsg, Sig};
-use rstest::rstest;
 use rustix::process::Signal;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
-use zirbana_ssh::connection::{Connect, Connection, HostTrust};
 use zirbana_ssh::SshError;
+use zirbana_ssh::connection::{Connect, Connection, HostTrust};
 use zirbana_ssh::exec::Privilege;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::Termination;
@@ -55,9 +54,7 @@ impl Handler for Peer {
         }
     }
 
-    async fn channel_open_direct_tcpip(
-        &mut self, channel: Channel<Msg>, host: &str, port: u32, origin: &str, origin_port: u32, reply: ChannelOpenHandle, _: &mut Session,
-    ) -> Result<(), Self::Error> {
+    async fn channel_open_direct_tcpip(&mut self, channel: Channel<Msg>, host: &str, port: u32, origin: &str, origin_port: u32, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), Self::Error> {
         match &self.requests {
             Requests::Answer(_) => Ok(()),
             Requests::Observe(seen) => {
@@ -67,9 +64,7 @@ impl Handler for Peer {
         }
     }
 
-    fn exec_request(&mut self, channel: ChannelId, wire: &[u8], session: &mut Session) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        future::ready(self.reply(channel, wire, session))
-    }
+    fn exec_request(&mut self, channel: ChannelId, wire: &[u8], session: &mut Session) -> impl Future<Output = Result<(), Self::Error>> + Send { future::ready(self.reply(channel, wire, session)) }
 }
 
 impl Peer {
@@ -176,7 +171,8 @@ async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked:
         served?;
         received?;
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -225,7 +221,8 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
         sent?;
         assert_eq!(receipt?, b"receipt 83\n");
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[rstest]
@@ -233,9 +230,7 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
 #[case::unix_signal(Err(Sig::Custom("USR2".to_owned())), Ok(Termination::Signalled(Signal::USR2)))]
 #[case::numeric_status_outside_local_range(Ok(256), Err(256))]
 #[tokio::test]
-async fn attached_command_retains_remote_termination_after_draining_both_outputs(
-    #[case] sent: Result<u32, Sig>, #[case] want: Result<Termination, u32>,
-) -> Result<(), Box<dyn Error>> {
+async fn attached_command_retains_remote_termination_after_draining_both_outputs(#[case] sent: Result<u32, Sig>, #[case] want: Result<Termination, u32>) -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
     with_peer(Requests::Observe(report), async |host| {
         let peer = async {
@@ -264,7 +259,8 @@ async fn attached_command_retains_remote_termination_after_draining_both_outputs
         assert_eq!(ended, want);
         assert_eq!((stdout.as_slice(), stderr.as_slice()), (b"preview\0\n".as_slice(), b"renderer diagnostic\n".as_slice()));
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -298,5 +294,6 @@ async fn closing_a_forward_releases_its_listener_and_an_active_relay() -> Result
         sibling.read_exact(&mut bytes).await?;
         assert_eq!(&bytes, b"still live");
         Ok(())
-    }).await
+    })
+    .await
 }

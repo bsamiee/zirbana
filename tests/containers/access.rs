@@ -6,9 +6,9 @@ use std::path::Path;
 use std::process::Command;
 
 use rstest::rstest;
-use zirbana_docker::access::{Account, RELEASE, installing, login, regrouped};
-use zirbana_docker::GroupRefusal;
 use zirbana::errors::Refusal;
+use zirbana_docker::GroupRefusal;
+use zirbana_docker::access::{Account, RELEASE, installing, login, regrouped};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

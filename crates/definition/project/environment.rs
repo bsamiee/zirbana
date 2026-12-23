@@ -640,12 +640,8 @@ pub(crate) fn broken<'document>(document: &'document Document, declared: &'docum
                 Ok(Some(false)) => Some(unhonored(at.clone(), Field::Target, By::Port, &within)),
                 Err(refused) => Some(refused),
             });
-            let directories = addressed
-                .iter()
-                .filter(|(route, _)| matches!(route.target, Target::Identity))
-                .rev()
-                .map(|routed| ((routed.0.visibility, &routed.1.fqdn), routed))
-                .collect::<BTreeMap<_, _>>();
+            let directories =
+                addressed.iter().filter(|(route, _)| matches!(route.target, Target::Identity)).rev().map(|routed| ((routed.0.visibility, &routed.1.fqdn), routed)).collect::<BTreeMap<_, _>>();
             let hosts = repeated(addressed.iter().map(|routed| ((routed.0.visibility, &routed.1.fqdn), address(routed))));
             let claimed = hosts.into_iter().filter_map(|(host, by)| directories.get(&host).map(|routed| Refusal::Duplicate { subject: address(routed), by }));
             let paths = routes.iter().filter(|(route, _)| route.path.as_ref().is_some_and(HttpPath::has_query)).map(|(_, at)| unhonored(at.clone(), Field::RoutePath, By::RouteQuery, &within));

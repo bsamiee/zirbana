@@ -8,8 +8,8 @@ use std::sync::Arc;
 use rstest::rstest;
 use semver::Version;
 use serde_json::{Value, json};
-use zirbana_machine::access::{DockerChange, DockerMembership, DockerState, prepare_docker};
 use zirbana_machine::MachineError;
+use zirbana_machine::access::{DockerChange, DockerMembership, DockerState, prepare_docker};
 use zirbana_machine::host::{Host, PressureResource};
 use zirbana_machine::network::Interface;
 use zirbana_machine::storage::Filesystem;
@@ -86,9 +86,13 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
         assert_eq!(
             ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&Value::Null)),
             [
-                &json!("arm64"), &json!("linux"), &json!("6.19.12-edge"), &json!(3),
+                &json!("arm64"),
+                &json!("linux"),
+                &json!("6.19.12-edge"),
+                &json!(3),
                 &json!({"totalBytes":8_389_632,"availableBytes":0}),
-                &json!({"id":"edge","version":"39.2","name":"Edge Linux"}), &json!([0.87,1.42,0.33]),
+                &json!({"id":"edge","version":"39.2","name":"Edge Linux"}),
+                &json!([0.87, 1.42, 0.33]),
             ],
         );
         assert_eq!(report.pointer("/pressure/cpu").ok_or("missing cpu pressure")?, &json!({"some":{"avg10":4.2,"avg60":7.5,"avg300":1.2,"totalMicroseconds":360_009}}));
@@ -153,18 +157,21 @@ fn linux(command: &str) -> (u32, Vec<u8>) {
             ["sh", "-c", _, "sh", stat, find, "/srv/data"] if stat.starts_with("exec stat -f ") && find.starts_with("exec findmnt ") =>
                 return (0, format!("{ok}\0{capacity}\0\0{ok}\0{mount}\n\0\0", ok = 0).into_bytes()),
             ["sh", "-c", _, "sh", commands @ ..] => {
-                let reads = commands.iter().map(|probe| match *probe {
-                    "uname -srm" => Some("0\0Linux 6.19.12-edge aarch64\n\0\0"),
-                    "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release" => Some("0\0ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n\0\0"),
-                    "cat /proc/sys/kernel/random/boot_id" => Some("0\0unknown-boot\n\0\0"),
-                    "cat /proc/stat" => Some("0\0cpu 180 1 2\ncpu0 30 2 5\ncpu3 50 1 1\ncpu19 100 7 4\nintr 8290\n\0\0"),
-                    "cat /proc/meminfo" => Some("0\0MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\n\0\0"),
-                    "cat /proc/loadavg" => Some(concat!("0\0", "0.87 1.42 0.33 1/83 3969\n\0\0")),
-                    "cat /proc/pressure/cpu" => Some("0\0some avg10=4.20 avg60=7.50 avg300=1.20 total=360009\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\0\0"),
-                    "cat /proc/pressure/memory" => Some("0\0some avg10=2.70 avg60=1.64 avg300=6.10 total=2242\nfull avg10=0.20 avg60=0.03 avg300=0.41 total=1997\n\0\0"),
-                    "cat /proc/pressure/io" => Some("4\0\0pressure accounting unavailable\n\0"),
-                    _ => None,
-                }).collect::<Option<String>>();
+                let reads = commands
+                    .iter()
+                    .map(|probe| match *probe {
+                        "uname -srm" => Some("0\0Linux 6.19.12-edge aarch64\n\0\0"),
+                        "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release" => Some("0\0ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n\0\0"),
+                        "cat /proc/sys/kernel/random/boot_id" => Some("0\0unknown-boot\n\0\0"),
+                        "cat /proc/stat" => Some("0\0cpu 180 1 2\ncpu0 30 2 5\ncpu3 50 1 1\ncpu19 100 7 4\nintr 8290\n\0\0"),
+                        "cat /proc/meminfo" => Some("0\0MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\n\0\0"),
+                        "cat /proc/loadavg" => Some(concat!("0\0", "0.87 1.42 0.33 1/83 3969\n\0\0")),
+                        "cat /proc/pressure/cpu" => Some("0\0some avg10=4.20 avg60=7.50 avg300=1.20 total=360009\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\0\0"),
+                        "cat /proc/pressure/memory" => Some("0\0some avg10=2.70 avg60=1.64 avg300=6.10 total=2242\nfull avg10=0.20 avg60=0.03 avg300=0.41 total=1997\n\0\0"),
+                        "cat /proc/pressure/io" => Some("4\0\0pressure accounting unavailable\n\0"),
+                        _ => None,
+                    })
+                    .collect::<Option<String>>();
                 return reads.map_or_else(|| (127, command.as_bytes().to_vec()), |reads| (0, reads.into_bytes()));
             }
             _ => (127, command),

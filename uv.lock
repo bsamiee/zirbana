@@ -102,7 +102,7 @@ wheels = [
 
 [[package]]
 name = "zirbana"
-source = { editable = "packages/python/zirbana" }
+source = { editable = "sdks/python/zirbana" }
 
 [package.dev-dependencies]
 dev = [

@@ -7,9 +7,7 @@ use zirbana_deployment::host::ignore_broken_pipe;
 
 use crate::errors::{CliError, Operation};
 
-pub(crate) fn show(value: &(impl Serialize + Display), structured: bool) -> Result<(), CliError> {
-    if structured { json(value, false) } else { output(value) }
-}
+pub(crate) fn show(value: &(impl Serialize + Display), structured: bool) -> Result<(), CliError> { if structured { json(value, false) } else { output(value) } }
 
 pub(crate) fn show_partial(value: &(impl Serialize + Display), structured: bool, partial: bool, subject: &'static str) -> Result<(), CliError> {
     CliError::multiple(show(value, structured).err().into_iter().chain(partial.then_some(CliError::Partial(subject))))

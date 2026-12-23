@@ -126,10 +126,8 @@ fn active(container: &ContainerInspectResponse) -> bool {
     let policy = container.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()?.name);
     match state.and_then(|state| state.status) {
         Some(ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED) => false,
-        Some(ContainerStateStatusEnum::EXITED) => {
-            policy == Some(RestartPolicyNameEnum::ALWAYS)
-                || policy == Some(RestartPolicyNameEnum::ON_FAILURE) && state.and_then(|state| state.exit_code) != Some(0)
-        }
+        Some(ContainerStateStatusEnum::EXITED) =>
+            policy == Some(RestartPolicyNameEnum::ALWAYS) || policy == Some(RestartPolicyNameEnum::ON_FAILURE) && state.and_then(|state| state.exit_code) != Some(0),
         _ => true,
     }
 }

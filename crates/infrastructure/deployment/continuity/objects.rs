@@ -158,7 +158,9 @@ impl<'destination> Storage<'destination> {
     pub(super) async fn get(&self, database: &Database, id: Uuid, file: &NamedTempFile) -> Result<Metadata, DeploymentError> {
         let key = self.key(database, id);
         let failed = self.failed(&key, "download the archive");
-        let download = self.transfer(&key).await?
+        let download = self
+            .transfer(&key)
+            .await?
             .download()
             .bucket(self.bucket)
             .key(&key)
@@ -194,20 +196,22 @@ impl<'destination> Storage<'destination> {
                 .map(async |chunk| self.remove(&prefix, chunk).await)
                 .buffered(bound.get())
                 .filter_map(async |result| result.err())
-                .flat_map(|error| stream::iter(match error {
-                    BackupError::Retention(errors) => errors,
-                    single => vec![single],
-                }))
+                .flat_map(|error| {
+                    stream::iter(match error {
+                        BackupError::Retention(errors) => errors,
+                        single => vec![single],
+                    })
+                })
                 .collect::<Vec<_>>()
                 .await
-        } else { stream::iter(expired)
-        .map(async |(key, version)| {
-            self.client.delete_object().bucket(self.bucket).key(&key).set_version_id(version).send().await.map_err(self.failed(&key, "remove the expired archive"))
-        })
-        .buffered(bound.get())
-        .filter_map(async |result| result.err())
-        .collect()
-        .await };
+        } else {
+            stream::iter(expired)
+                .map(async |(key, version)| self.client.delete_object().bucket(self.bucket).key(&key).set_version_id(version).send().await.map_err(self.failed(&key, "remove the expired archive")))
+                .buffered(bound.get())
+                .filter_map(async |result| result.err())
+                .collect()
+                .await
+        };
         match failures.as_slice() {
             [] => Ok(()),
             _ => Err(BackupError::Retention(failures).into()),
@@ -224,24 +228,32 @@ impl<'destination> Storage<'destination> {
         let result = self.client.delete_objects().bucket(self.bucket).delete(delete).send().await.map_err(remove)?;
         match result.errors() {
             [] => Ok(()),
-            errors => Err(BackupError::Retention(errors.iter().map(|error| BackupError::Deletion {
-                bucket: self.bucket.to_owned(),
-                key: error.key().map(str::to_owned),
-                code: error.code().map(str::to_owned),
-                message: error.message().map(str::to_owned),
-            }).collect())),
+            errors => Err(BackupError::Retention(
+                errors
+                    .iter()
+                    .map(|error| BackupError::Deletion {
+                        bucket: self.bucket.to_owned(),
+                        key: error.key().map(str::to_owned),
+                        code: error.code().map(str::to_owned),
+                        message: error.message().map(str::to_owned),
+                    })
+                    .collect(),
+            )),
         }
     }
 
     async fn transfer(&self, key: &str) -> Result<&aws_s3_transfer::Client, BackupError> {
-        self.transfer.get_or_try_init(async || {
-            let runtime = match Handle::current().runtime_flavor() {
-                RuntimeFlavor::MultiThread => RuntimeConfig::multi_thread_tokio(),
-                _ => RuntimeConfig::default(),
-            };
-            let configuration = aws_s3_transfer::Config::builder().s3_config(self.client.config().to_builder()).runtime_config(runtime).build().map_err(self.failed(key, "configure the transfer"))?;
-            Ok(aws_s3_transfer::Client::new(configuration))
-        }).await
+        self.transfer
+            .get_or_try_init(async || {
+                let runtime = match Handle::current().runtime_flavor() {
+                    RuntimeFlavor::MultiThread => RuntimeConfig::multi_thread_tokio(),
+                    _ => RuntimeConfig::default(),
+                };
+                let configuration =
+                    aws_s3_transfer::Config::builder().s3_config(self.client.config().to_builder()).runtime_config(runtime).build().map_err(self.failed(key, "configure the transfer"))?;
+                Ok(aws_s3_transfer::Client::new(configuration))
+            })
+            .await
     }
 
     fn failed<'scope, E>(&'scope self, key: &'scope str, operation: &'static str) -> impl Fn(E) -> BackupError + 'scope
@@ -251,8 +263,7 @@ impl<'destination> Storage<'destination> {
 }
 
 fn snapshot(content: Option<&str>, metadata: Option<&HashMap<String, String>>) -> Result<Option<Metadata>, DeploymentError> {
-    metadata.filter(|_| content == Some(CONTENT)).and_then(|fields| fields.get(SNAPSHOT))
-        .map(|value| zirbana::wire::read(value.as_bytes()).map_err(DeploymentError::from)).transpose()
+    metadata.filter(|_| content == Some(CONTENT)).and_then(|fields| fields.get(SNAPSHOT)).map(|value| zirbana::wire::read(value.as_bytes()).map_err(DeploymentError::from)).transpose()
 }
 
 fn identity(key: &str) -> Option<(Database, Uuid)> {

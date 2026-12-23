@@ -36,15 +36,24 @@ struct Pylock<'input> {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Locked<'input> {
-    Directory { #[serde(borrow)] directory: Located<'input> },
-    Archive { #[serde(borrow)] archive: Located<'input> },
+    Directory {
+        #[serde(borrow)]
+        directory: Located<'input>,
+    },
+    Archive {
+        #[serde(borrow)]
+        archive: Located<'input>,
+    },
     Sdist {
         #[serde(borrow)]
         sdist: Located<'input>,
         #[serde(default, borrow)]
         wheels: Vec<Located<'input>>,
     },
-    Wheels { #[serde(borrow)] wheels: NEVec<Located<'input>> },
+    Wheels {
+        #[serde(borrow)]
+        wheels: NEVec<Located<'input>>,
+    },
 }
 
 impl<'input> Locked<'input> {
@@ -78,9 +87,10 @@ where E: From<ImageError> {
     let (root, folder, _) = find_root(folder, LOCK, snapshot)?;
     let unlisted = || ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
     let pyproject = join(&folder, MANIFEST);
-    let stated = snapshot.get(&pyproject).ok_or_else(unlisted).and_then(|bytes| {
-        toml::from_slice::<Pyproject>(bytes).map_err(|source| ImageError::Toml { input: Input::File(pyproject.into()), source: Box::new(source) })
-    });
+    let stated = snapshot
+        .get(&pyproject)
+        .ok_or_else(unlisted)
+        .and_then(|bytes| toml::from_slice::<Pyproject>(bytes).map_err(|source| ImageError::Toml { input: Input::File(pyproject.into()), source: Box::new(source) }));
     let version = Path::new(&folder)
         .ancestors()
         .take_while(|above| above.starts_with(&root))
@@ -88,9 +98,12 @@ where E: From<ImageError> {
         .find_map(|path| path.to_str().filter(|&path| snapshot.contains_key(path)).map(str::to_owned));
     let files = iter::chain(find_present(&root, &FILES, snapshot), version).collect::<BTreeSet<_>>();
     let prefix = join(&root, "");
-    let read = snapshot.range(prefix.clone()..).take_while(|(path, _)| path.starts_with(&prefix))
+    let read = snapshot
+        .range(prefix.clone()..)
+        .take_while(|(path, _)| path.starts_with(&prefix))
         .filter(|(path, _)| files.contains(*path) || Path::new(path).ends_with(MANIFEST))
-        .map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect::<BTreeMap<_, _>>();
     let evaluate = |inputs, command: &[&str]| Evaluation { image: PIN.build, files: inputs, workdir: in_repo(&root), command: command.iter().copied().map(str::to_owned).collect() };
     let (listed, exported) = match stated {
         Ok(Pyproject { project: Project { name } }) => {

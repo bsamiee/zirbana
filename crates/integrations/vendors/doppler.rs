@@ -52,17 +52,10 @@ impl Config {
                 let mismatch = [("DOPPLER_PROJECT", project.as_ref()), ("DOPPLER_CONFIG", config.as_ref())]
                     .into_iter()
                     .filter_map(|(key, expected)| {
-                        names
-                            .get(key)
-                            .map(ExposeSecret::expose_secret)
-                            .filter(|&actual| actual != expected)
-                            .map(|actual| format!("{key} was `{actual}`, expected `{expected}`"))
+                        names.get(key).map(ExposeSecret::expose_secret).filter(|&actual| actual != expected).map(|actual| format!("{key} was `{actual}`, expected `{expected}`"))
                     })
                     .collect::<Vec<_>>();
-                mismatch
-                    .is_empty()
-                    .then(|| Secrets { docker_auth_config: names.remove(DOCKER_AUTH_CONFIG), names })
-                    .ok_or_else(|| VendorsError::Answered { call, status, body: mismatch.join("; ") })
+                mismatch.is_empty().then(|| Secrets { docker_auth_config: names.remove(DOCKER_AUTH_CONFIG), names }).ok_or_else(|| VendorsError::Answered { call, status, body: mismatch.join("; ") })
             }
             (status, body) => {
                 let said = read::<Reasons<'_>>(&body)

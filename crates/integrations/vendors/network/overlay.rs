@@ -126,7 +126,8 @@ impl OAuth {
                 let fields = [("grant_type", "client_credentials"), ("client_id", self.client_id.as_str()), ("client_secret", self.secret.expose_secret())];
                 let granted = requested::<Response>(Provider::Tailscale, client.post(endpoint).form(&fields)).await?;
                 let lifetime = granted.expires_in.get();
-                let refresh_at = now.checked_add(Duration::from_secs(lifetime - (lifetime / 10).max(1))).ok_or_else(|| sdk(Provider::Tailscale, "read the OAuth token lifetime")(lifetime.to_string()))?;
+                let refresh_at =
+                    now.checked_add(Duration::from_secs(lifetime - (lifetime / 10).max(1))).ok_or_else(|| sdk(Provider::Tailscale, "read the OAuth token lifetime")(lifetime.to_string()))?;
                 let authorization = header(Provider::Tailscale, &format!("Bearer {}", granted.access_token.expose_secret()))?;
                 *active = Some(Grant { refresh_at, authorization: authorization.clone() });
                 Ok(authorization)
@@ -167,8 +168,10 @@ impl Overlay {
 
     pub async fn peers(&self) -> Result<Vec<Peer>, VendorsError> {
         let mut peers = match &self.network {
-            Scope::Tailscale { tailnet } => self.fetch::<Devices>(tailscale_url(["tailnet", tailnet, "devices"])?).await?.devices.into_iter().map(|device| device.peer(self.network.clone())).collect::<Vec<_>>(),
-            Scope::Netbird { endpoint } => self.fetch::<Vec<NetbirdPeer>>(appended(Provider::Netbird, endpoint.clone(), ["peers"])?).await?.into_iter().map(|peer| peer.peer(self.network.clone())).collect(),
+            Scope::Tailscale { tailnet } =>
+                self.fetch::<Devices>(tailscale_url(["tailnet", tailnet, "devices"])?).await?.devices.into_iter().map(|device| device.peer(self.network.clone())).collect::<Vec<_>>(),
+            Scope::Netbird { endpoint } =>
+                self.fetch::<Vec<NetbirdPeer>>(appended(Provider::Netbird, endpoint.clone(), ["peers"])?).await?.into_iter().map(|peer| peer.peer(self.network.clone())).collect(),
         };
         peers.sort_unstable_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
         Ok(peers)

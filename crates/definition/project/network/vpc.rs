@@ -93,7 +93,8 @@ impl NetworkProvider {
             self.credential_scope() == credential
                 && match (self, location) {
                     (Self::Aws { region, .. }, ProviderLocation::Aws { region: machine, .. }) => region == machine,
-                    (Self::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: owner, region: machine, .. }) => subscription.eq_ignore_ascii_case(owner) && region.eq_ignore_ascii_case(machine),
+                    (Self::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: owner, region: machine, .. }) =>
+                        subscription.eq_ignore_ascii_case(owner) && region.eq_ignore_ascii_case(machine),
                     (Self::Digitalocean { region, .. }, ProviderLocation::Digitalocean { region: machine }) => machine == Some(region.as_str()),
                     (Self::Google { project, .. }, ProviderLocation::Google { project: owner, .. }) => project == owner,
                     _ => false,

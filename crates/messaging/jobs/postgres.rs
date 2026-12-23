@@ -418,8 +418,7 @@ async fn journal_query<'executor>(executor: impl PgExecutor<'executor>, call: Bo
 }
 
 async fn step_raw<'executor>(executor: impl PgExecutor<'executor>, id: uuid::Uuid, delivery: uuid::Uuid, name: &str, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, sqlx::Error> {
-    let recorded =
-        sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>("SELECT zirbana.step($1, $2, $3, $4)").bind(id).bind(delivery).bind(name).bind(result.map(Json)).fetch_one(executor).await?;
+    let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>("SELECT zirbana.step($1, $2, $3, $4)").bind(id).bind(delivery).bind(name).bind(result.map(Json)).fetch_one(executor).await?;
     Ok(recorded.map(|Json(value)| value))
 }
 

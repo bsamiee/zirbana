@@ -94,9 +94,7 @@ impl FromStr for Cron5 {
                 && field.split(|character: char| !character.is_ascii_alphabetic()).filter(|word| !word.is_empty()).all(|word| word.len() == 3)
         };
         let list_ok = |field: &str| !field.contains(',') || field.split(',').all(|entry| entry != "*");
-        let weekday_ok = !weekday.split(',').any(|entry| {
-            entry.split_once('/').map_or(entry, |(base, _)| base).split('-').any(|bound| bound.parse::<u16>().is_ok_and(|value| value > 6))
-        });
+        let weekday_ok = !weekday.split(',').any(|entry| entry.split_once('/').map_or(entry, |(base, _)| base).split('-').any(|bound| bound.parse::<u16>().is_ok_and(|value| value > 6)));
         let supported = fields.next().is_none()
             && [minute, hour, day].into_iter().all(|field| field.bytes().all(ordinary))
             && [month, weekday].into_iter().all(named)
@@ -123,9 +121,7 @@ impl FromStr for Cron5 {
 }
 
 #[must_use]
-pub fn valid_branch(branch: &str) -> bool {
-    !branch.starts_with('-') && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok()
-}
+pub fn valid_branch(branch: &str) -> bool { !branch.starts_with('-') && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok() }
 
 struct Branch;
 

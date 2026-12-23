@@ -9,8 +9,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana::host::{Os, Scope};
 use zirbana::local::CommandLine;
-use zirbana_service_manager::endpoint::Endpoint;
 use zirbana_service_manager::SupervisorError;
+use zirbana_service_manager::endpoint::Endpoint;
 use zirbana_service_manager::jobs::{File, JobKey, Kind, Status};
 use zirbana_service_manager::schedule::{Schedule, ScheduledJob, TimerStatus, status};
 
@@ -38,10 +38,17 @@ fn macos(written: &BTreeMap<PathBuf, File>, path: &str) -> Result<Value, Box<dyn
 #[test]
 fn daily_schedules_enroll_each_distinct_wall_clock_time_and_keep_supported_precision() -> Result<(), Box<dyn core::error::Error>> {
     let patterns = nev!["49 22 * * *".parse()?, "13 7 * * *".parse()?, "49 22 * * *".parse()?];
-    let job = ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::System), schedule: Schedule::Calendar { patterns: &patterns, zone: None }, command: &command()?, env: &BTreeMap::new(), cwd: Some(Path::new("/srv/export")) };
+    let job = ScheduledJob {
+        job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::System),
+        schedule: Schedule::Calendar { patterns: &patterns, zone: None },
+        command: &command()?,
+        env: &BTreeMap::new(),
+        cwd: Some(Path::new("/srv/export")),
+    };
     let list = macos(&job.files(Os::Macos, home(Os::Macos))?, "/Library/LaunchDaemons/zirbana.tools.local.export.plist")?;
     assert_eq!(
-        ["Label", "LimitLoadToSessionType", "RunAtLoad", "KeepAlive", "StartCalendarInterval", "StartInterval", "ProgramArguments", "WorkingDirectory"].map(|key| list.get(key).unwrap_or(&Value::Null)),
+        ["Label", "LimitLoadToSessionType", "RunAtLoad", "KeepAlive", "StartCalendarInterval", "StartInterval", "ProgramArguments", "WorkingDirectory"]
+            .map(|key| list.get(key).unwrap_or(&Value::Null)),
         [
             &json!("zirbana.tools.local.export"),
             &json!(["System"]),
@@ -66,7 +73,8 @@ fn daily_schedules_enroll_each_distinct_wall_clock_time_and_keep_supported_preci
 
 #[test]
 fn a_recurring_interval_preserves_native_timer_precision_and_user_scope() -> Result<(), Box<dyn core::error::Error>> {
-    let job = ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::User), schedule: Schedule::Interval("23s".parse()?), command: &command()?, env: &BTreeMap::new(), cwd: None };
+    let job =
+        ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::User), schedule: Schedule::Interval("23s".parse()?), command: &command()?, env: &BTreeMap::new(), cwd: None };
     let list = macos(&job.files(Os::Macos, home(Os::Macos))?, "/Users/dev/Library/LaunchAgents/zirbana.tools.local.export.plist")?;
     assert_eq!(
         ["LimitLoadToSessionType", "StartInterval", "StartCalendarInterval", "RunAtLoad", "WorkingDirectory"].map(|key| list.get(key).unwrap_or(&Value::Null)),
@@ -83,8 +91,13 @@ fn a_recurring_interval_preserves_native_timer_precision_and_user_scope() -> Res
 #[test]
 fn weekday_calendar_preserves_distinct_days_and_applies_an_explicit_zone_only_where_supported() -> Result<(), Box<dyn core::error::Error>> {
     let patterns = nev!["35 9 * * WED".parse()?, "35 9 * * SUN".parse()?, "35 9 * * WED".parse()?, "24 18 * * *".parse()?];
-    let job =
-        ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::System), schedule: Schedule::Calendar { patterns: &patterns, zone: None }, command: &command()?, env: &BTreeMap::new(), cwd: None };
+    let job = ScheduledJob {
+        job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::System),
+        schedule: Schedule::Calendar { patterns: &patterns, zone: None },
+        command: &command()?,
+        env: &BTreeMap::new(),
+        cwd: None,
+    };
     let list = macos(&job.files(Os::Macos, home(Os::Macos))?, "/Library/LaunchDaemons/zirbana.tools.local.export.plist")?;
     let mut calendar = list.get("StartCalendarInterval").and_then(Value::as_array).ok_or("weekday calendar is missing")?.clone();
     calendar.sort_by_key(|entry| entry.get("Weekday").and_then(Value::as_i64));
@@ -126,7 +139,7 @@ async fn timer_status_keeps_activity_and_enablement_separate_from_the_failed_run
                 (0, json!([{"unit":format!("{NAME}.timer"), "activates":format!("{NAME}.service"), "next":next, "last":1_797_742_108_123_456_u64}]).to_string().into_bytes()),
             ["sh", "-c", systemctl, "sh", "show", properties, "--", "zirbana.tools.local.export.service"]
                 if systemctl.contains("systemctl --user") && properties.contains("ExecMainCode,ExecMainStatus") =>
-                    (0, b"LoadState=loaded\nActiveState=failed\nMainPID=0\nExecMainCode=1\nExecMainStatus=23\n".to_vec()),
+                (0, b"LoadState=loaded\nActiveState=failed\nMainPID=0\nExecMainCode=1\nExecMainStatus=23\n".to_vec()),
             _ => (127, command.as_bytes().to_vec()),
         }
     };

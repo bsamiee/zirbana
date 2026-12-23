@@ -1,7 +1,7 @@
 use core::assert_matches;
+use core::error::Error;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use core::error::Error;
 use std::io;
 
 use jiff::SignedDuration;

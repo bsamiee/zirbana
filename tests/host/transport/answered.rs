@@ -18,8 +18,8 @@ use tokio::time::{self, Instant};
 use zirbana::host::{SYSTEM, Scope};
 use zirbana::process::{Http, HttpPath, Probe, Ready};
 use zirbana_service_manager::endpoint::Endpoint;
-use zirbana_service_manager::{Call, SupervisorError};
 use zirbana_service_manager::probe::wait;
+use zirbana_service_manager::{Call, SupervisorError};
 
 use super::{headers, request_head};
 

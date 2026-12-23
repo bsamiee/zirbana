@@ -58,7 +58,10 @@ pub(super) async fn ec2(
                             return Err(refuse(name, format!("the gateway has an unsettled {} operation", existing.action)));
                         }
                         managed.ok_or_else(|| refuse(name, "the engine cannot change forwarding on a borrowed EC2 interface"))?;
-                        previous.as_ref().is_none_or(|previous| previous.interface == current.interface).ok_or_else(|| refuse(name, "the gateway interface differs from its native forwarding receipt"))?;
+                        previous
+                            .as_ref()
+                            .is_none_or(|previous| previous.interface == current.interface)
+                            .ok_or_else(|| refuse(name, "the gateway interface differs from its native forwarding receipt"))?;
                         let (operation, last) = match pending {
                             Some(pending) => pending,
                             None => {
@@ -74,7 +77,10 @@ pub(super) async fn ec2(
                             if last.as_ref() != Some(&before) {
                                 claim.receive(&operation, before).await?;
                             }
-                            let updated = driver.source_destination_check(machine(environment, claim.state(), name)?, Some((&current, desired))).await?.ok_or_else(|| refuse(name, "the EC2 interface became unavailable"))?;
+                            let updated = driver
+                                .source_destination_check(machine(environment, claim.state(), name)?, Some((&current, desired)))
+                                .await?
+                                .ok_or_else(|| refuse(name, "the EC2 interface became unavailable"))?;
                             (updated.interface == current.interface).ok_or_else(|| refuse(name, "the gateway interface changed during reconciliation"))?;
                             updated
                         };
@@ -95,14 +101,7 @@ pub(super) async fn ec2(
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Networks(failures)))
 }
 
-pub(super) async fn repair(
-    backend: &Name,
-    environment: &Environment,
-    accounts: &Accounts,
-    claim: &mut Claim<'_>,
-    operation: &OperationId,
-    name: &Name,
-) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(backend: &Name, environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, operation: &OperationId, name: &Name) -> Result<bool, DeploymentError> {
     let desired = match operation.action {
         OperationAction::Attach => false,
         OperationAction::Detach => true,

@@ -198,8 +198,8 @@ sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp
     projects.contains(&project).then_some(()).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(root) })?;
     let sources = projects.iter().map(|member| folder(member).to_owned()).collect::<BTreeSet<_>>();
     let ancestors = sources.iter().flat_map(|path| Path::new(path).ancestors()).collect::<BTreeSet<_>>();
-    let (hosted, candidates): (BTreeSet<_>, BTreeSet<_>) = evaluated.keys().copied().filter(|path| !projects.contains(*path))
-        .partition(|path| is_host(path) && ancestors.contains(Path::new(folder(path))));
+    let (hosted, candidates): (BTreeSet<_>, BTreeSet<_>) =
+        evaluated.keys().copied().filter(|path| !projects.contains(*path)).partition(|path| is_host(path) && ancestors.contains(Path::new(folder(path))));
     let locks = projects
         .iter()
         .flat_map(|member| {

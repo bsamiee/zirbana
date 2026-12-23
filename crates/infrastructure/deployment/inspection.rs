@@ -165,14 +165,10 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
             let config = named.map_or(environment, Environment::secret_configuration);
             let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());
             match (managed, named.is_some(), host.doppler_token.as_ref(), root) {
-                (true, _, Some(token), _) | (false, false, Some(token), None) => {
-                    Config { project: document.backend.clone(), name: config.clone() }.download(token).await.map_err(Into::into)
-                }
-                (true, _, None, _) => Err(VendorsError::MissingCredential {
-                    target: format!("Doppler project {}, config {config}", document.backend),
-                    credential: Secret::Named(literal!(VariableName, doppler::TOKEN)),
-                }
-                .into()),
+                (true, _, Some(token), _) | (false, false, Some(token), None) => Config { project: document.backend.clone(), name: config.clone() }.download(token).await.map_err(Into::into),
+                (true, _, None, _) =>
+                    Err(VendorsError::MissingCredential { target: format!("Doppler project {}, config {config}", document.backend), credential: Secret::Named(literal!(VariableName, doppler::TOKEN)) }
+                        .into()),
                 (false, _, _, Some(root)) => Ok(Secrets { names: BTreeMap::from([(ROOT_KEY.to_owned(), root.into())]), docker_auth_config: None }),
                 (false, _, _, None) => Ok(empty()),
             }
@@ -188,5 +184,6 @@ pub async fn unlock(run: &mut Run, document: &Document, host: &Host, unit: &Scop
             Scope::Account | Scope::App(_) | Scope::Machine(_) => BTreeMap::new(),
         };
         Ok(store(&document.backend, state, &names).await?.unlock(unit.clone()).await?)
-    }).await
+    })
+    .await
 }

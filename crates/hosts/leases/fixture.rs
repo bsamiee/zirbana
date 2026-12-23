@@ -131,10 +131,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
             match response {
                 Ok((id, reply)) => match awaiting.remove(&id).and_then(|index| ordered.get_mut(index)) {
                     Some(slot) => *slot = Some(reply),
-                    None => break Some(match (id, reply) {
-                        (Id::Null, Err(error)) => error,
-                        _ => SessionError::Unexpected,
-                    }),
+                    None =>
+                        break Some(match (id, reply) {
+                            (Id::Null, Err(error)) => error,
+                            _ => SessionError::Unexpected,
+                        }),
                 },
                 Err(error) => break Some(error),
             }

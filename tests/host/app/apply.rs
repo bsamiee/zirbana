@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::errors::Error::DockerResponseServerError;
 use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
 use serde_json::json;
-use zirbana_deployment::DriverError;
-use zirbana_docker::{DockerError, Unready};
-use zirbana_docker::rollout::Change;
-use zirbana_build::acquisition::{Image, ImageSource, acquire};
 use zirbana_build::ImageError;
+use zirbana_build::acquisition::{Image, ImageSource, acquire};
+use zirbana_deployment::DriverError;
+use zirbana_docker::rollout::Change;
+use zirbana_docker::{DockerError, Unready};
 
 use super::fixture::{BASE, id, native, running, trial};
 use crate::support::removed;

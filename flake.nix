@@ -1,5 +1,5 @@
 {
-  description = "Declare whole backends: machines, networking, parts, apps, daemons, workers";
+  description = "Declare whole backends: machines, networks, databases, apps, daemons and background work";
 
   # --- [INPUTS] -------------------------------------------------------------------------
 
@@ -31,7 +31,7 @@
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
       imports = [
         inputs.platform.flakeModules.default
-        ./nix/postgres.nix
+        ./images/postgres/image.nix
       ];
       devEnvs.repository = "zirbana";
 

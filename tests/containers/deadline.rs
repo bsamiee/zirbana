@@ -4,10 +4,10 @@ use bollard::models::ContainerSummary;
 use jiff::{SignedDuration, Span, Timestamp};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
-use zirbana_docker::deadline::{Record, renewal};
-use zirbana_docker::DockerError;
-use zirbana_docker::project::Label;
 use zirbana::errors::{Refusal, Rule};
+use zirbana_docker::DockerError;
+use zirbana_docker::deadline::{Record, renewal};
+use zirbana_docker::project::Label;
 
 use super::Failure;
 

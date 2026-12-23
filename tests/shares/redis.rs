@@ -1,9 +1,9 @@
 use core::assert_matches;
+use core::error::Error;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use core::error::Error;
 
 use futures::StreamExt;
 use redis::{ErrorKind, ToRedisArgs, ValueCodec, from_redis_value};
@@ -131,7 +131,8 @@ async fn each_acl_command_and_durability_have_independent_outcomes() -> Result<(
         let mut peer = login(&listener).await?;
         peer.get_mut().write_all(b"+OK\r\n+OK\r\n+OK\r\n").await?;
         let entries = b"*2\r\n$24\r\nuser old_cache off -@all\r\n$22\r\nuser foreign\xff on -@all\r\n";
-        let mut observation = BTreeMap::from([(["ACL", "LIST"].map(str::to_owned).to_vec(), entries.as_slice()), (["COMMAND", "LIST", "FILTERBY", "PATTERN", "ts.*"].map(str::to_owned).to_vec(), b"*0\r\n".as_slice())]);
+        let mut observation =
+            BTreeMap::from([(["ACL", "LIST"].map(str::to_owned).to_vec(), entries.as_slice()), (["COMMAND", "LIST", "FILTERBY", "PATTERN", "ts.*"].map(str::to_owned).to_vec(), b"*0\r\n".as_slice())]);
         for _ in 0..observation.len() {
             let requested = request(&mut peer).await?;
             let answer = observation.remove(&requested).ok_or_else(|| format!("unexpected Redis observation request {requested:?}"))?;

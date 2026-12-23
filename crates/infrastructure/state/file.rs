@@ -148,8 +148,6 @@ fn read_holder(lock: &mut fs_err::File) -> io::Result<Option<Holder>> {
     Ok(wire::read(&bytes).ok())
 }
 
-fn write_record(file: &Path, bytes: &SecretSlice<u8>) -> io::Result<()> {
-    zirbana_filesystem::replace(file, 0o600, bytes.expose_secret()).map_err(|source| named(file, &source))
-}
+fn write_record(file: &Path, bytes: &SecretSlice<u8>) -> io::Result<()> { zirbana_filesystem::replace(file, 0o600, bytes.expose_secret()).map_err(|source| named(file, &source)) }
 
 fn named(at: &Path, source: &io::Error) -> io::Error { io::Error::new(source.kind(), format!("`{}`: {source}", at.display())) }

@@ -14,8 +14,7 @@ use std::path::{Path, PathBuf};
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana::definition::Document;
-use zirbana::definition::DocumentError;
+use zirbana::definition::{Document, DocumentError};
 use zirbana::errors::{By, Field, Refusal, Rule, Subject};
 use zirbana::host::paths::EngineHome;
 use zirbana::host::{Os, Scope, Supervisor};
@@ -378,8 +377,14 @@ fn retirement_groups_owned_native_files_and_preserves_scheduled_jobs(
     #[case] want: Vec<Change>,
 ) -> Result<(), Failure> {
     let mut installed = held(paths);
-    installed.extend(interval_plist.map(|path| (PathBuf::from(path), br#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>Label</key><string>zirbana.tools.local.export</string><key>StartInterval</key><integer>91</integer></dict></plist>"#.to_vec())));
+    installed.extend(interval_plist.map(|path| {
+        (
+            PathBuf::from(path),
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>zirbana.tools.local.export</string><key>StartInterval</key><integer>91</integer></dict></plist>"#
+                .to_vec(),
+        )
+    }));
     let planned = staged(os, &[], installed, loaded)?;
     let mut changes = planned.stages().flatten().collect::<Vec<_>>();
     let mut expected = want.iter().collect::<Vec<_>>();

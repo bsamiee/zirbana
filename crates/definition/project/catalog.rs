@@ -167,9 +167,7 @@ impl core::str::FromStr for Pin {
     fn from_str(image: &str) -> Result<Self, Self::Err> {
         use crate::errors::{Refusal, Rule};
         let (reference, digest) = crate::registry::referenced(image)?;
-        let digest = digest
-            .filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256)
-            .ok_or_else(|| Refusal::Value { rule: Rule::Reference, found: image.to_owned() })?;
+        let digest = digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256).ok_or_else(|| Refusal::Value { rule: Rule::Reference, found: image.to_owned() })?;
         Ok(Self { reference, digest })
     }
 }

@@ -90,8 +90,7 @@ impl PrivatePath {
     fn pairs_with(&self, reverse: &Self) -> bool {
         let same_domain = match (&self.network, &self.kind, &reverse.network, &reverse.kind) {
             (origin, Some(PathKind::Overlay), remote, Some(PathKind::Overlay)) => origin == remote,
-            (Some(origin), Some(PathKind::Peering { destination_network }), Some(remote), Some(PathKind::Peering { destination_network: back })) =>
-                origin == back && remote == destination_network,
+            (Some(origin), Some(PathKind::Peering { destination_network }), Some(remote), Some(PathKind::Peering { destination_network: back })) => origin == back && remote == destination_network,
             (Some(origin), None | Some(PathKind::Gateway { .. }), Some(remote), None | Some(PathKind::Gateway { .. })) => origin == remote,
             _ => false,
         };
@@ -130,9 +129,9 @@ impl Routes {
                     .machines
                     .iter()
                     .flat_map(|machine| evidence.overlay_addresses.get(machine.id.name()).into_iter().flatten().copied().filter(|&ip| overlay_address(ip)).map(|ip| (&machine.id, ip)));
-                peers.clone().cartesian_product(peers).filter(|((source, from), (target, to))| source != target && from != to && from.is_ipv4() == to.is_ipv4()).map(|((source, from), (target, to))| {
-                    (source, target, PrivatePath { network: None, source: from.into(), destination: to.into(), kind: Some(PathKind::Overlay), observed: Some(to) })
-                })
+                peers.clone().cartesian_product(peers).filter(|((source, from), (target, to))| source != target && from != to && from.is_ipv4() == to.is_ipv4()).map(
+                    |((source, from), (target, to))| (source, target, PrivatePath { network: None, source: from.into(), destination: to.into(), kind: Some(PathKind::Overlay), observed: Some(to) }),
+                )
             });
         let paths = environment.networks.iter().flat_map(|network| {
             let peers = network.peers.iter().filter_map(|name| networks.get(name).copied());

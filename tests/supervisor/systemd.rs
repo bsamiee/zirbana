@@ -106,16 +106,15 @@ fn systemd_reads_unit_dependencies_process_settings_and_install_target_in_their_
 }
 
 pub(super) fn sections(unit: &str) -> Result<BTreeMap<&str, Vec<&str>>, super::Failure> {
-    Ok(unit.trim_start_matches('[')
+    Ok(unit
+        .trim_start_matches('[')
         .split("\n[")
         .map(|section| section.split_once("]\n").ok_or(super::Failure::Unit))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .into_group_map()
         .into_iter()
-        .map(|(name, directives)| {
-            (name, directives.into_iter().flat_map(str::lines).filter(|line| !line.is_empty()).sorted_unstable().collect())
-        })
+        .map(|(name, directives)| (name, directives.into_iter().flat_map(str::lines).filter(|line| !line.is_empty()).sorted_unstable().collect()))
         .collect())
 }
 
@@ -197,10 +196,13 @@ fn systemd_timer_persists_and_runs_the_installed_engine(#[case] scope: Scope, #[
     assert_eq!(written.len(), 2);
     assert_eq!((timer_path.parent(), service_path.parent(), timer_path.file_stem()), (Some(Path::new(units)), Some(Path::new(units)), service_path.file_stem()));
     let timer = sections(timer)?;
-    let calendar = timer.get("Timer").and_then(|directives| match directives.as_slice() {
-        [calendar, "Persistent=true"] => Some(*calendar),
-        _ => None,
-    }).ok_or(Failure::Unstated)?;
+    let calendar = timer
+        .get("Timer")
+        .and_then(|directives| match directives.as_slice() {
+            [calendar, "Persistent=true"] => Some(*calendar),
+            _ => None,
+        })
+        .ok_or(Failure::Unstated)?;
     let minutes = calendar.strip_prefix("OnCalendar=*-*-* *:").and_then(|calendar| calendar.strip_suffix(":00 UTC")).ok_or(Failure::Unstated)?;
     let phase = minutes.split(',').next().and_then(|minute| minute.parse::<u8>().ok()).filter(|&minute| minute < 15).ok_or(Failure::Unstated)?;
     assert_eq!(minutes, format!("{phase:02},{:02},{:02},{:02}", phase + 15, phase + 30, phase + 45));

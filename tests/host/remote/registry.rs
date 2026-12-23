@@ -17,15 +17,15 @@ use oci_spec::image::ImageConfiguration;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
-use zirbana_docker::endpoint::{Store, dialed, observe_daemon};
-use zirbana_docker::project::{Project, network};
-use zirbana_docker::readiness::PIN;
 use zirbana::names::Name;
 use zirbana_build::acquisition::Image;
 use zirbana_build::recipe::Dockerfile;
 use zirbana_build::registry::{push, serve, wanted};
 use zirbana_build::snapshot::WorkingTree;
 use zirbana_build::solve::{App, build};
+use zirbana_docker::endpoint::{Store, dialed, observe_daemon};
+use zirbana_docker::project::{Project, network};
+use zirbana_docker::readiness::PIN;
 
 use crate::image::bases::{Trial, ran};
 use crate::remote::ssh::machine;

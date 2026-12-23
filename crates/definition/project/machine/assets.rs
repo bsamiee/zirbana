@@ -132,8 +132,7 @@ impl Inventory {
         let receipts = duplicates(self.assets().map(|asset| Subject::MachineAsset(asset.key())), within.clone());
         let scopes = assets.iter().flat_map(|(key, rows)| rows.iter().map(move |&asset| (key, asset))).flat_map(|(key, asset)| {
             let owner = asset.scope().and_then(|scope| match machines.get(scope) {
-                Lookup::Found(machine) if !supports(asset, &machine.capacity) =>
-                    Some(reject(key, if matches!(asset, Asset::Image(_)) { Field::Machine } else { Field::Scope }, By::AssetProvider)),
+                Lookup::Found(machine) if !supports(asset, &machine.capacity) => Some(reject(key, if matches!(asset, Asset::Image(_)) { Field::Machine } else { Field::Scope }, By::AssetProvider)),
                 Lookup::Found(_) | Lookup::Ambiguous => None,
                 Lookup::Missing => Some(unresolved(key, Subject::from(scope))),
             });
@@ -141,9 +140,7 @@ impl Inventory {
             let attachment = asset.attachment().and_then(|id| match (machines.get(id), origin.as_ref()) {
                 (Lookup::Missing, _) => Some(unresolved(key, Subject::from(id))),
                 (Lookup::Found(machine), Some((_, credential, location)))
-                    if machine.capacity.provider_scope().is_none_or(|target| {
-                        credential.as_ref() != target.credential || !asset.compatible_with(*location, target.location)
-                    }) =>
+                    if machine.capacity.provider_scope().is_none_or(|target| credential.as_ref() != target.credential || !asset.compatible_with(*location, target.location)) =>
                     Some(reject(key, Field::Attachment, By::AssetLocality)),
                 _ => None,
             });
@@ -164,8 +161,11 @@ impl Inventory {
                 let attachment_option = match (asset, *capacity) {
                     (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Lun(_)), .. }), .. }), Capacity::Aws(_) | Capacity::Google(_) | Capacity::Incus(_))
                     | (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Device(_)), .. }), .. }), Capacity::Azure(_))
-                    | (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(_), .. }), .. })
-                    | Asset::Address(ReservedAddress { attachment: Some(AddressAttachment { interface: Some(_), .. }), .. }), Capacity::Digitalocean(_)) => Some(Field::Attachment),
+                    | (
+                        Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(_), .. }), .. })
+                        | Asset::Address(ReservedAddress { attachment: Some(AddressAttachment { interface: Some(_), .. }), .. }),
+                        Capacity::Digitalocean(_),
+                    ) => Some(Field::Attachment),
                     _ => None,
                 };
                 let address_family = match (asset, *capacity) {
@@ -197,7 +197,6 @@ impl Inventory {
 const fn supports(asset: &Asset, capacity: &Capacity) -> bool {
     !matches!(capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) && !matches!((asset, capacity), (Asset::Address(_), Capacity::Incus(_)))
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

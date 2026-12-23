@@ -1,7 +1,7 @@
+use core::assert_matches;
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
-use core::assert_matches;
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 
@@ -10,7 +10,7 @@ use tokio::io::{BufReader, duplex};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use zirbana_leases::fixture::{Binding, Client, Isolation, Relay, Acquisition};
+use zirbana_leases::fixture::{Acquisition, Binding, Client, Isolation, Relay};
 use zirbana_leases::{Label, SessionError};
 
 use super::{DEADLINE, Failure, TICK, response, send};
@@ -26,40 +26,49 @@ async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its
     let (release, mut released) = mpsc::unbounded_channel();
     let expiry = NonZero::<u64>::MIN.saturating_add(24);
     let relay = Relay { concurrency: NonZero::<usize>::MIN.saturating_add(1), .. };
-    let drive = relay.run(server, &label, pending(), async |request: Acquisition<String>| {
-        let Acquisition { request, instance, .. } = request;
-        match request.as_str() {
-            "slow" => {
-                fast_finished.notified().await;
-                finished.send((request.clone(), instance)).map_err(io::Error::other)?;
+    let drive = relay.run(
+        server,
+        &label,
+        pending(),
+        async |request: Acquisition<String>| {
+            let Acquisition { request, instance, .. } = request;
+            match request.as_str() {
+                "slow" => {
+                    fast_finished.notified().await;
+                    finished.send((request.clone(), instance)).map_err(io::Error::other)?;
+                }
+                "fast" => {
+                    finished.send((request.clone(), instance)).map_err(io::Error::other)?;
+                    fast_finished.notify_one();
+                }
+                "unavailable" => return Err(io::Error::new(ErrorKind::ResourceBusy, "catalog is restoring")),
+                _ => (),
             }
-            "fast" => {
-                finished.send((request.clone(), instance)).map_err(io::Error::other)?;
-                fast_finished.notify_one();
-            }
-            "unavailable" => return Err(io::Error::new(ErrorKind::ResourceBusy, "catalog is restoring")),
-            _ => (),
-        }
-        Ok((request.clone(), format!("{request}.example")))
-    }, async move |resource: &mut String| release.send(resource.clone()).map_err(io::Error::other));
+            Ok((request.clone(), format!("{request}.example")))
+        },
+        async move |resource: &mut String| release.send(resource.clone()).map_err(io::Error::other),
+    );
 
     let consume = async {
         let mut client = Client::attach(transport).await?;
         assert_eq!(client.label(), &label);
-        let results = client.acquire_all::<_, String>([
-            Acquisition { ttl_ms: Some(expiry), ..Acquisition::own("slow") },
-            Acquisition::shared("unavailable"),
-            Acquisition::shared("fast"),
-            Acquisition::shared("retained"),
-        ]).await;
+        let results = client
+            .acquire_all::<_, String>([
+                Acquisition { ttl_ms: Some(expiry), ..Acquisition::own("slow") },
+                Acquisition::shared("unavailable"),
+                Acquisition::shared("fast"),
+                Acquisition::shared("retained"),
+            ])
+            .await;
         let [Ok(slow), Err(SessionError::Refused(unavailable)), Ok(fast), Ok(retained)] = results.as_slice() else {
             return Err(io::Error::other(format!("fixture results are out of order: {results:?}")).into());
         };
-        assert_eq!((slow.values.as_str(), unavailable.code, unavailable.message.as_str(), fast.values.as_str(), retained.values.as_str()),
-            ("slow.example", -32603, "catalog is restoring", "fast.example", "retained.example"));
+        assert_eq!(
+            (slow.values.as_str(), unavailable.code, unavailable.message.as_str(), fast.values.as_str(), retained.values.as_str()),
+            ("slow.example", -32603, "catalog is restoring", "fast.example", "retained.example")
+        );
         assert_eq!(BTreeSet::from([slow.handle, fast.handle, retained.handle]).len(), 3);
-        assert_eq!([acquired.recv().await, acquired.recv().await],
-            [Some(("fast".to_owned(), Isolation::Shared)), Some(("slow".to_owned(), Isolation::Own))]);
+        assert_eq!([acquired.recv().await, acquired.recv().await], [Some(("fast".to_owned(), Isolation::Shared)), Some(("slow".to_owned(), Isolation::Own))]);
 
         client.release(fast.handle).await?;
         assert_eq!(released.recv().await.as_deref(), Some("fast"));
@@ -90,22 +99,29 @@ async fn cancellation_recovers_a_late_allocation_and_returns_the_failed_final_re
     let (lost, owner) = oneshot::channel();
     let mut peer = BufReader::new(transport);
     let relay = Relay { concurrency: NonZero::<usize>::MIN, .. };
-    let drive = relay.run_cancellable(server, &label, async {
-        drop(owner.await);
-        SessionError::Closed
-    }, |bytes| zirbana::wire::read::<Acquisition<String>>(bytes).map_err(|error| error.to_string()), async move |request, token: CancellationToken| {
-        if request.request.as_str() == "ledger" {
-            started.send(()).map_err(io::Error::other)?;
-            token.cancelled().await;
-        }
-        Ok((request.request.clone(), format!("{}.example", request.request)))
-    }, async move |resource: &mut String| {
-        release.send(resource.clone()).map_err(io::Error::other)?;
-        match resource.as_str() {
-            "ledger" => Err(io::Error::new(ErrorKind::ResourceBusy, "ledger database is still busy")),
-            _ => Ok(()),
-        }
-    });
+    let drive = relay.run_cancellable(
+        server,
+        &label,
+        async {
+            drop(owner.await);
+            SessionError::Closed
+        },
+        |bytes| zirbana::wire::read::<Acquisition<String>>(bytes).map_err(|error| error.to_string()),
+        async move |request, token: CancellationToken| {
+            if request.request.as_str() == "ledger" {
+                started.send(()).map_err(io::Error::other)?;
+                token.cancelled().await;
+            }
+            Ok((request.request.clone(), format!("{}.example", request.request)))
+        },
+        async move |resource: &mut String| {
+            release.send(resource.clone()).map_err(io::Error::other)?;
+            match resource.as_str() {
+                "ledger" => Err(io::Error::new(ErrorKind::ResourceBusy, "ledger database is still busy")),
+                _ => Ok(()),
+            }
+        },
+    );
 
     let consume = async {
         assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":0, "result":"catalog"}));
@@ -134,7 +150,6 @@ async fn cancellation_recovers_a_late_allocation_and_returns_the_failed_final_re
         return Err(io::Error::other(format!("one allocation requires final recovery: {:?}", outcome.unreleased)).into());
     };
     assert_ne!(*handle, dashboard);
-    assert_eq!((resource.as_str(), reason.kind(), reason.to_string()),
-        ("ledger", ErrorKind::ResourceBusy, "ledger database is still busy".to_owned()));
+    assert_eq!((resource.as_str(), reason.kind(), reason.to_string()), ("ledger", ErrorKind::ResourceBusy, "ledger database is still busy".to_owned()));
     Ok(())
 }

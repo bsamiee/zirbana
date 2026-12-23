@@ -11,10 +11,10 @@ use tokio::io::AsyncWrite;
 use tokio::process::Command;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use zirbana_deployment::Cancel;
-use zirbana_deployment::host::{Host, STARTED};
 use zirbana::process::Stop;
 use zirbana::wire::read;
+use zirbana_deployment::Cancel;
+use zirbana_deployment::host::{Host, STARTED};
 use zirbana_terminal::process::{CapturedExit, Group};
 
 #[derive(Debug, Serialize, JsonSchema)]

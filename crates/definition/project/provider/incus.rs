@@ -67,9 +67,7 @@ pub struct Launch {
 
 fn unix_socket<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
     let path = PathBuf::deserialize(deserializer)?;
-    (path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0))
-        .then_some(path)
-        .ok_or_else(|| de::Error::custom("Incus Unix socket path must be absolute and contain no NUL character"))
+    (path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0)).then_some(path).ok_or_else(|| de::Error::custom("Incus Unix socket path must be absolute and contain no NUL character"))
 }
 
 fn https_endpoint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Url, D::Error> {

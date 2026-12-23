@@ -10,9 +10,9 @@ use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::vpc::{NetworkProvider, VirtualNetwork};
 use zirbana::network::{Nat, Subnet};
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::{Accounts, Provider};
 use zirbana_vendors::network::digitalocean::{Account, NatGateway, NatPlacement, NatRequest, NatTimeouts};
 use zirbana_vendors::network::{Instance, Outcome, RouteTarget, SubnetRoutes};
@@ -87,14 +87,7 @@ struct Gateway<'desired> {
 }
 
 impl Gateway<'_> {
-    async fn reconcile(
-        &self,
-        api: &Account,
-        operation: Resource<'_>,
-        parent: &Instance,
-        current: Option<NatGateway>,
-        claim: &mut Claim<'_>,
-    ) -> Result<NatGateway, DeploymentError> {
+    async fn reconcile(&self, api: &Account, operation: Resource<'_>, parent: &Instance, current: Option<NatGateway>, claim: &mut Claim<'_>) -> Result<NatGateway, DeploymentError> {
         let existing = self.desired.existing.is_some();
         let created = current.is_none();
         let name = current.as_ref().filter(|_| existing).map_or(self.name.as_ref(), |current| current.name.as_str()).to_owned();
@@ -107,24 +100,23 @@ impl Gateway<'_> {
             None if existing => None,
             None => Some(self.desired(claim.state(), parent, &name, None)?),
         };
-        let (acquisition, gateway) = operation.acquire(
-            current,
-            existing,
-            Provider::Digitalocean,
-            |gateway| gateway.id.to_string(),
-            (
-                async |_| match desired.as_ref() {
-                    Some(desired) => api.create_nat(desired).await.map(Outcome::Ready),
-                    None => Err(zirbana_vendors::VendorsError::Configuration {
-                        provider: Provider::Digitalocean,
-                        resource: self.network.to_string(),
-                        reason: "a new NAT gateway requires capacity",
-                    }),
-                },
-                async |_| Ok(zirbana_vendors::compute::lifecycle::Completion::Pending),
-            ),
-            claim,
-        ).await?;
+        let (acquisition, gateway) = operation
+            .acquire(
+                current,
+                existing,
+                Provider::Digitalocean,
+                |gateway| gateway.id.to_string(),
+                (
+                    async |_| match desired.as_ref() {
+                        Some(desired) => api.create_nat(desired).await.map(Outcome::Ready),
+                        None =>
+                            Err(zirbana_vendors::VendorsError::Configuration { provider: Provider::Digitalocean, resource: self.network.to_string(), reason: "a new NAT gateway requires capacity" }),
+                    },
+                    async |_| Ok(zirbana_vendors::compute::lifecycle::Completion::Pending),
+                ),
+                claim,
+            )
+            .await?;
         let desired = match desired {
             Some(desired) => desired,
             None => self.desired(claim.state(), parent, &name, Some(&gateway))?,
@@ -154,7 +146,9 @@ impl Gateway<'_> {
                 }
             };
             (id, api.resize_nat(&gateway, desired.size, desired.timeouts).await?)
-        } else { (acquisition, gateway) };
+        } else {
+            (acquisition, gateway)
+        };
         operation.settle(&id, gateway.id.to_string(), &gateway, gateway.ready(&desired), claim).await?;
         Ok(gateway)
     }
@@ -186,15 +180,7 @@ impl Gateway<'_> {
         })
     }
 
-    async fn route(
-        &self,
-        accounts: &Accounts,
-        revision: Revision,
-        parent: &Instance,
-        planned: &Network,
-        gateway: &NatGateway,
-        claim: &mut Claim<'_>,
-    ) -> Result<(), DeploymentError> {
+    async fn route(&self, accounts: &Accounts, revision: Revision, parent: &Instance, planned: &Network, gateway: &NatGateway, claim: &mut Claim<'_>) -> Result<(), DeploymentError> {
         let native = segment(claim.state(), self.network, self.subnet.cidr)?;
         let api = SubnetRoutes::digitalocean(accounts, &parent.id, &native.id)?;
         let current = api.observe().await?;
@@ -210,13 +196,7 @@ impl Gateway<'_> {
     }
 }
 
-pub(super) async fn repair(
-    backend: &Name,
-    environment: &Environment,
-    accounts: &Accounts,
-    claim: &mut Claim<'_>,
-    id: &OperationId,
-) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(backend: &Name, environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
     if !matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Resize) {
         return Ok(false);
     }
@@ -272,11 +252,7 @@ fn segment(state: &Snapshot, network: &Name, subnet: IpNet) -> Result<Instance, 
 }
 
 fn matching<'nat>(gateways: &'nat [NatGateway], network: &Name, cidr: IpNet, name: &Name) -> Result<Option<&'nat NatGateway>, DeploymentError> {
-    gateways
-        .iter()
-        .filter(|gateway| gateway.name == name.as_ref())
-        .at_most_one()
-        .map_err(|_| refuse(network, format!("{cidr} matches multiple native NAT gateways")))
+    gateways.iter().filter(|gateway| gateway.name == name.as_ref()).at_most_one().map_err(|_| refuse(network, format!("{cidr} matches multiple native NAT gateways")))
 }
 
 fn allocation(id: Uuid, evidence: &NatGateway) -> Result<NativeReceipt, DeploymentError> {

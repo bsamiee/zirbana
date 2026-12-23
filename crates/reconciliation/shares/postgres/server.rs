@@ -421,10 +421,7 @@ pub async fn apply<'step, 'credentials>(
                 issued(connection, grant).await.map_err(on)?;
                 let connect_options = options(address.server, role, password, database)?.options(MAINTENANCE.iter().copied());
                 let mover = opened(&connect_options, role, database).await?;
-                return finish(mover, role, database, async |session| {
-                    schema::install(session, []).await.map_err(|source| ShareFailure::Work { database: database.to_owned(), source })
-                })
-                .await;
+                return finish(mover, role, database, async |session| schema::install(session, []).await.map_err(|source| ShareFailure::Work { database: database.to_owned(), source })).await;
             }
         };
         issued(connection, statement).await.map_err(on)
@@ -618,7 +615,11 @@ impl Hosted {
                 }
             }
             let database_owner: Option<(String, bool)> =
-                sqlx::query_as("SELECT pg_get_userbyid(datdba)::text, pg_has_role($1, 'SET') AND pg_has_role($1, 'USAGE') FROM pg_database WHERE datname = $1").bind(database).fetch_optional(&mut *admin).await.map_err(&maintenance)?;
+                sqlx::query_as("SELECT pg_get_userbyid(datdba)::text, pg_has_role($1, 'SET') AND pg_has_role($1, 'USAGE') FROM pg_database WHERE datname = $1")
+                    .bind(database)
+                    .fetch_optional(&mut *admin)
+                    .await
+                    .map_err(&maintenance)?;
             match database_owner {
                 Some((owner, true)) if owner == database => (),
                 Some((owner, false)) if owner == database => {
@@ -701,9 +702,7 @@ async fn finish<T>(mut connection: PgConnection, role: &str, database: &str, run
     Validated::from(outcome).map2(Validated::from(closed), |value, ()| value).ok().map_err(ShareFailure::independent)
 }
 
-fn login_error(source: &sqlx::Error) -> Option<(&str, Option<&str>)> {
-    source.as_database_error()?.try_downcast_ref::<PgDatabaseError>().map(|error| (error.code(), error.routine()))
-}
+fn login_error(source: &sqlx::Error) -> Option<(&str, Option<&str>)> { source.as_database_error()?.try_downcast_ref::<PgDatabaseError>().map(|error| (error.code(), error.routine())) }
 
 pub(super) async fn issued(connection: &mut PgConnection, statement: QueryScalar<'_, Postgres, String, PgArguments>) -> Result<(), sqlx::Error> {
     let written = statement.fetch_one(&mut *connection).await?;

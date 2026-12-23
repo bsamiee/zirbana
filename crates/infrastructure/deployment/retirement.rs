@@ -1,25 +1,25 @@
+use core::error::Error;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use core::error::Error;
 use std::error::Report;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
-use tokio::time::Instant;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use zirbana::definition::Document;
+use zirbana::identity::{Id, Kind};
+use zirbana::names::Name;
 use zirbana_docker::DockerError;
 use zirbana_docker::network::retire;
 use zirbana_docker::project::{Project, project};
 use zirbana_docker::rollout::{gone, inspect_container, retire_container};
-use zirbana::definition::Document;
-use zirbana::identity::{Id, Kind};
-use zirbana::names::Name;
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, StateBasis};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
-use zirbana_vendors::account::Accounts;
+use zirbana_state::unit::Revision;
 use zirbana_vendors::VendorsError;
+use zirbana_vendors::account::Accounts;
 
 use self::discovery::{Discovery, Inputs, operation};
 use self::observation::present;
@@ -160,16 +160,15 @@ impl Retirement {
         let excluded = inputs.named.retire_machines.iter().map(|request| request.machine.name()).collect::<BTreeSet<_>>();
         outcomes.extend(machines.iter().filter_map(|(machine, live)| match self.engines.get(machine) {
             Some(expected) if expected == &live.engine => None,
-            Some(expected) => Some(unavailable(
-                Location::Machine(machine.name().clone()),
-                RemovalError::DifferentEngine { expected: expected.clone(), actual: live.engine.clone() },
-            )),
+            Some(expected) => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::DifferentEngine { expected: expected.clone(), actual: live.engine.clone() })),
             None => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::Drift)),
         }));
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);
-            if let (false, Effect::Docker(_) | Effect::Dns { .. } | Effect::Machine(_)) = (included, observed) { outcomes.push(unavailable(Location::Native(target.clone()), RemovalError::Drift)); }
+            if let (false, Effect::Docker(_) | Effect::Dns { .. } | Effect::Machine(_)) = (included, observed) {
+                outcomes.push(unavailable(Location::Native(target.clone()), RemovalError::Drift));
+            }
         }
         let mut clients = outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
         let mut selected = self.actions.iter().collect::<Vec<_>>();
@@ -212,7 +211,11 @@ impl Retirement {
                         };
                         let (id, recovered) = match (recovering, effect) {
                             (Some(pending), _) => {
-                                let absent = if network { gone(docker.inspect_network(identity, None).await).map(|held| held.is_none()) } else { inspect_container(docker, identity).await.map(|held| held.is_none()) }
+                                let absent = if network {
+                                    gone(docker.inspect_network(identity, None).await).map(|held| held.is_none())
+                                } else {
+                                    inspect_container(docker, identity).await.map(|held| held.is_none())
+                                }
                                 .map_err(RemovalError::from)?;
                                 absent.then_some(()).ok_or(RemovalError::Drift)?;
                                 (pending.clone(), true)
@@ -224,8 +227,7 @@ impl Retirement {
                                 (!clients || matches!(step.stage, Stage::Workload | Stage::Network)).then_some(()).ok_or(RemovalError::Clients)?;
                                 let id = operation(claim.state(), target, self.revision);
                                 claim.intend(&id, Timestamp::now(), Some(machine.clone())).await?;
-                                if network { retire(docker, project, identity).await } else { retire_container(docker, project, identity).await }
-                                .map_err(RemovalError::from)?;
+                                if network { retire(docker, project, identity).await } else { retire_container(docker, project, identity).await }.map_err(RemovalError::from)?;
                                 (id, false)
                             }
                             _ => return Err(RemovalError::Drift.into()),
@@ -261,10 +263,12 @@ impl Retirement {
         }
         let applied = Applied { outcomes };
         if matches!(self.selection, Selection::Workloads) && !applied.partial() && claim.state().pending().is_some() {
-            claim.update(|state| {
-                state.abandon_release();
-                Ok::<_, DeploymentError>(())
-            }).await?;
+            claim
+                .update(|state| {
+                    state.abandon_release();
+                    Ok::<_, DeploymentError>(())
+                })
+                .await?;
         }
         Ok(applied)
     }

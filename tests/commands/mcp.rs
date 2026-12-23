@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use zirbana_deployment::{Cancel, DeploymentError};
 use zirbana_deployment::host::Run;
+use zirbana_deployment::{Cancel, DeploymentError};
 
 use super::{Process, Project, bounded, receive, until};
 

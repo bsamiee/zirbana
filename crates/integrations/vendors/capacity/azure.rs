@@ -160,12 +160,7 @@ fn places(sku: &ResourceSku, machine: &VirtualMachine) -> BTreeSet<Place> {
     };
     let zone_rules = restrictions.iter().copied().filter(|(_, rule)| rule.kind.as_deref() == Some("Zone"));
     let missing_zone = zone_rules.clone().any(|(applies, rule)| !applies || rule.scope.as_ref().is_none_or(|info| !info.zones.iter().any(|id| !id.is_empty())));
-    let excluded = zone_rules
-        .filter(|(applies, _)| *applies)
-        .filter_map(|(_, rule)| rule.scope.as_ref())
-        .flat_map(|info| &info.zones)
-        .filter(|id| !id.is_empty())
-        .collect::<BTreeSet<_>>();
+    let excluded = zone_rules.filter(|(applies, _)| *applies).filter_map(|(_, rule)| rule.scope.as_ref()).flat_map(|info| &info.zones).filter(|id| !id.is_empty()).collect::<BTreeSet<_>>();
     let zone = |id: &String| Place {
         location: Location::Zone { region: Some(machine.region.clone()) },
         id: id.clone(),
@@ -187,7 +182,9 @@ fn places(sku: &ResourceSku, machine: &VirtualMachine) -> BTreeSet<Place> {
 
 pub(crate) async fn sku(manager: &ResourceManager, subscription: &str, region: &str, size: &str) -> Result<ResourceSku, VendorsError> {
     let catalog = manager.skus(subscription, region).await?;
-    let matching = catalog.iter().filter(|sku| sku.resource_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("virtualMachines")) && sku.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(size)));
+    let matching = catalog
+        .iter()
+        .filter(|sku| sku.resource_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("virtualMachines")) && sku.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(size)));
     let current = matching.clone().find(|sku| regions(sku).any(|name| name.eq_ignore_ascii_case(region)));
     current.or_else(|| matching.clone().find(|sku| regions(sku).all(str::is_empty))).cloned().ok_or_else(|| VendorsError::MissingOffering {
         provider: Provider::Azure,

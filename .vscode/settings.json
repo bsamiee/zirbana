@@ -1,42 +1,107 @@
 {
+    // --- [DOTNET] ----------------------------------------------------------------------
+
+    "dotnet.defaultSolution": "disable",
+
+    // --- [EXPLORER] --------------------------------------------------------------------
+
+    "explorer.fileNesting.patterns": {
+        "*.rs": "${capture}.sql",
+        ".gitignore": ".gitattributes",
+        "Cargo.toml": ".rustfmt.toml, Cargo.lock, rust-toolchain.toml",
+        "CLAUDE.md": "AGENTS.md",
+        "clippy.toml": "nextest.toml",
+        "flake.nix": "flake.lock, global.json",
+        "package.json": "pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json",
+        "pyproject.toml": "uv.lock",
+        "README.md": "LICENSE"
+    },
+
     // --- [FILES] -----------------------------------------------------------------------
+
+    // --- [ASSOCIATIONS]
+
+    "files.associations": {
+        "actions.lock": "yaml"
+    },
 
     // --- [EXCLUSIONS]
 
     "files.exclude": {
-        ".cache": true,
+        "**/*.tsbuildinfo": true,
+        "**/.cache": true,
         "**/.pytest_cache": true,
         "**/.ruff_cache": true,
         "**/.venv": true,
         "**/__pycache__": true,
-        "**/*.tsbuildinfo": true,
         "**/dist": true,
         "**/node_modules": true,
-        "tests/host/fixtures/**/bin": true,
-        "tests/host/fixtures/**/obj": true,
-        "target": true
+        "sdks/dotnet/**/{bin,obj,runtimes}": true,
+        "target": true,
+        "tests/**/dotnet/**/{bin,obj}": true
     },
     "files.watcherExclude": {
-        ".cache/**": true,
+        "**/.cache/**": true,
         "**/.pytest_cache/**": true,
         "**/.ruff_cache/**": true,
         "**/.venv/**": true,
         "**/__pycache__/**": true,
         "**/dist/**": true,
         "**/node_modules/**": true,
-        "tests/host/fixtures/**/bin/**": true,
-        "tests/host/fixtures/**/obj/**": true,
-        "target/**": true
+        "sdks/dotnet/**/{bin,obj,runtimes}/**": true,
+        "target/**": true,
+        "tests/**/dotnet/**/{bin,obj}/**": true
     },
 
-    // --- [SEARCH]
+    // --- [FORMATTING] ------------------------------------------------------------------
+
+    "[csharp]": { "editor.defaultFormatter": "ms-dotnettools.csharp" },
+    "[javascript][json][jsonc][typescript]": { "editor.defaultFormatter": "oxc.oxc-vscode" },
+    "[nix]": { "editor.defaultFormatter": "jnoortheen.nix-ide" },
+    "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
+    "[rust]": { "editor.defaultFormatter": "rust-lang.rust-analyzer" },
+    "[toml]": { "editor.defaultFormatter": "tombi-toml.tombi" },
+
+    // --- [JSON] ------------------------------------------------------------------------
+
+    "json.schemas": [{ "fileMatch": ["/global.json"], "url": "https://json.schemastore.org/global.json" }],
+
+    // --- [MATERIAL_ICON_THEME] ---------------------------------------------------------
+
+    "material-icon-theme.files.associations": {
+        "*.props": "visualstudio",
+        "actions.lock": "lock"
+    },
+
+    // --- [OXC] -------------------------------------------------------------------------
+
+    "oxc.configPath": ".config/oxlint.json",
+
+    // --- [SEARCH] ----------------------------------------------------------------------
 
     "search.exclude": {
-        "Cargo.lock": true,
-        "packages/javascript/zirbana/generated": true,
-        "packages/python/zirbana/python/zirbana/_generated": true,
-        "pnpm-lock.yaml": true,
-        "uv.lock": true,
-        "zirbana.schema.json": true
-    }
+        "**/Cargo.lock": true,
+        "**/pnpm-lock.yaml": true,
+        "**/uv.lock": true,
+        "flake.lock": true,
+        "sdks/**/{_generated,generated}": true
+    },
+
+    // --- [TY] --------------------------------------------------------------------------
+
+    "ty.path": ["${workspaceFolder}/.cache/editor-tools/bin/ty"],
+
+    // --- [TYPESCRIPT] ------------------------------------------------------------------
+
+    "js/ts.experimental.useTsgo": true,
+    "js/ts.tsdk.path": "./node_modules/typescript",
+    "js/ts.tsserver.automaticTypeAcquisition.enabled": false,
+
+    // --- [YAML] ------------------------------------------------------------------------
+
+    "yaml.schemas": {
+        "https://json.schemastore.org/github-workflow.json": ".github/workflows/*.yml",
+        "https://json.schemastore.org/pnpm-workspace.json": "pnpm-workspace.yaml"
+    },
+    "yaml.schemaStore.enable": false
 }

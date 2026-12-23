@@ -96,8 +96,11 @@ impl Mover {
             lanes.push(Box::pin(Self::advance(leader.as_mut(), shutdown.clone())));
             lanes.push(Box::pin(Self::trim(partitions, shutdown.clone())));
             lanes.extend(targets.iter().map(|target| Self::deliver(source, target, shutdown.clone()).boxed()));
-            lanes.filter_map(|done| core::future::ready(done.err())).inspect(|_| shutdown.cancel())
-                .fold(None::<Fault>, |prior, error| core::future::ready(prior.filter(|failure| !failure.transient() || error.transient()).or(Some(error)))).await
+            lanes
+                .filter_map(|done| core::future::ready(done.err()))
+                .inspect(|_| shutdown.cancel())
+                .fold(None::<Fault>, |prior, error| core::future::ready(prior.filter(|failure| !failure.transient() || error.transient()).or(Some(error))))
+                .await
         };
         match failed {
             Some(error) => Err(error),

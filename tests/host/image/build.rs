@@ -11,12 +11,12 @@ use bollard::query_parameters::{ContainerArchiveInfoOptions, InspectImageOptions
 use oci_spec::image::{ANNOTATION_REVISION, Digest, Sha256Digest};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_docker::command::Temporary;
-use zirbana_docker::endpoint::{Store, observe_daemon};
 use zirbana_build::ImageError;
 use zirbana_build::recipe::{Build, Dockerfile};
 use zirbana_build::snapshot::{Snapshot, WorkingTree};
 use zirbana_build::solve::{App, build, solve};
+use zirbana_docker::command::Temporary;
+use zirbana_docker::endpoint::{Store, observe_daemon};
 
 use crate::image::bases::Trial;
 use crate::image::{commit, git, git_tree};
@@ -63,7 +63,11 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
         let app = App { dockerfile: &dockerfile, builder: platform, platform, snapshot: taken, env: &BTreeMap::new(), name };
         let exported = build(&docker, &app).await?;
         let inspected = docker.inspect_image(name, None::<InspectImageOptions>).await?;
-        assert_eq!((inspected.os, inspected.architecture), (Some(platform.os().to_string()), Some(platform.architecture().to_string())), "the tagged image for {name} runs on the requested Engine platform");
+        assert_eq!(
+            (inspected.os, inspected.architecture),
+            (Some(platform.os().to_string()), Some(platform.architecture().to_string())),
+            "the tagged image for {name} runs on the requested Engine platform"
+        );
         let manifest = inspected.descriptor.and_then(|descriptor| descriptor.digest);
         let expected = matches!(daemon.store, Store::Containerd).then(|| exported.to_string());
         assert_eq!(manifest, expected, "{name} has the exported descriptor in Docker's containerd store");

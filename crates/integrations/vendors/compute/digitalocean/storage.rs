@@ -491,11 +491,7 @@ pub(in crate::compute) async fn retire(api: &Api, _spec: &Server, kind: Kind, id
 }
 
 fn ensure_address_region(spec: &Server, native: &Address) -> Result<(), VendorsError> {
-    spec.region
-        .as_deref()
-        .is_none_or(|region| native.region() == Some(region))
-        .then_some(())
-        .ok_or_else(|| sdk(PROVIDER, "locate the reserved IP")("the observed address is in another region"))
+    spec.region.as_deref().is_none_or(|region| native.region() == Some(region)).then_some(()).ok_or_else(|| sdk(PROVIDER, "locate the reserved IP")("the observed address is in another region"))
 }
 
 fn owner_tag(tags: Option<&[String]>) -> Result<Option<Uuid>, ()> {

@@ -258,7 +258,10 @@ fn constraint_nodes<'read>(read: &'read Bindings<'_>, builder: &'read Builder<'_
 }
 
 pub(crate) fn exclusive<'read>(read: &'read Bindings<'_>, builder: &'read Builder<'_>, argument: &str) -> Option<&'read str> {
-    constraint_nodes(read, builder).flat_map(|node| &node.exclusive).filter(|fields| fields.len() == 2 && fields.contains(argument)).find_map(|fields| fields.iter().copied().find(|field| *field != argument))
+    constraint_nodes(read, builder)
+        .flat_map(|node| &node.exclusive)
+        .filter(|fields| fields.len() == 2 && fields.contains(argument))
+        .find_map(|fields| fields.iter().copied().find(|field| *field != argument))
 }
 
 pub(crate) fn requires_argument(read: &Bindings<'_>, builder: &Builder<'_>, field: &str, argument: &str) -> bool {
@@ -329,11 +332,10 @@ fn step<'description>(read: &Bindings<'description>, node: &Node<'description>) 
                 }
             }
             Shape::Word(word) => out.push_word(word),
-            Shape::Record(fields) => {
+            Shape::Record(fields) =>
                 if let Some(tag) = fields.keys().next().filter(|_| fields.len() == 1) {
                     out.push_tag(tag);
-                }
-            }
+                },
             Shape::Null | Shape::String | Shape::Integer | Shape::Number | Shape::Boolean | Shape::Map(_) | Shape::Named { name: _, required: _ } => {}
         }
     }
@@ -351,7 +353,10 @@ pub(crate) fn words<'description>(read: &Bindings<'description>, node: &Node<'de
         match &node.shape {
             Shape::Word(word) => words.push(word),
             Shape::Union(members) => members.iter().for_each(|member| collect(read, member, seen, words)),
-            Shape::Named { name, .. } if seen.insert(name) && let Some((_, named)) = read.shapes.get(name) => collect(read, named, seen, words),
+            Shape::Named { name, .. }
+                if seen.insert(name)
+                    && let Some((_, named)) = read.shapes.get(name) =>
+                collect(read, named, seen, words),
             _ => {}
         }
     }

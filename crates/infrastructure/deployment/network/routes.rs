@@ -9,9 +9,9 @@ use nonempty_collections::NEVec;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::vpc::NetworkProvider;
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::network::digitalocean::NatGateway;
 use zirbana_vendors::network::{Attachment, Instance, Route, RouteTarget, SubnetRoutes};
@@ -61,8 +61,7 @@ pub(crate) async fn reconcile_routes(
                         .filter(|instance| instance.ready)
                         .ok_or_else(|| refuse(&network.name, format!("{} has no ready native subnet identity", subnet.cidr)))?;
                     let planned_subnet = report.subnets.get(&subnet.cidr);
-                    (!matches!(planned_subnet, Some(Some(prior)) if prior.id != native.id))
-                        .ok_or_else(|| refuse(&network.name, format!("subnet {} changed after planning", subnet.cidr)))?;
+                    (!matches!(planned_subnet, Some(Some(prior)) if prior.id != native.id)).ok_or_else(|| refuse(&network.name, format!("subnet {} changed after planning", subnet.cidr)))?;
                     let api = SubnetRoutes::digitalocean(&account, &vpc.id, &native.id)?;
                     let observed = api.observe().await?;
                     let proposed = report.routes.get(&subnet.cidr);
@@ -196,10 +195,8 @@ async fn retire(
         (_, Some(OperationOutcome::Applied)) => OperationId { revision, target, action: OperationAction::Retire },
         _ => return Err(refuse(network, format!("{target} has an earlier unsettled or rejected operation"))),
     };
-    let basis = basis_route(claim.state(), &id.target, prior.action, held, network)?
-        .ok_or_else(|| refuse(network, format!("{} has no recorded native route", id.target)))?;
-    (IpNet::V4(basis.destination_cidr) == destination)
-        .ok_or_else(|| refuse(network, format!("{} recorded a receipt for {}", id.target, basis.destination_cidr)))?;
+    let basis = basis_route(claim.state(), &id.target, prior.action, held, network)?.ok_or_else(|| refuse(network, format!("{} has no recorded native route", id.target)))?;
+    (IpNet::V4(basis.destination_cidr) == destination).ok_or_else(|| refuse(network, format!("{} recorded a receipt for {}", id.target, basis.destination_cidr)))?;
     let found = observed.iter().find(|route| route.id == basis.id);
     let before = planned.iter().find(|route| route.id == basis.id);
     (found == before && found.is_none_or(|route| route.modifiable == Some(true) && route.destination_cidr == basis.destination_cidr && route.target_urns == basis.target_urns))
@@ -237,9 +234,7 @@ fn owned_route(held: &Operation, network: &Name) -> Result<Option<Route>, Deploy
     (route.id.to_string() == *identity).then_some(Some(route)).ok_or_else(|| refuse(network, "the route receipt does not name the recorded native identity"))
 }
 
-fn allocation(route: &Route) -> Result<NativeReceipt, DeploymentError> {
-    Ok(NativeReceipt::ProviderAllocation { identity: route.id.to_string(), receipt: serde_json::to_value(route)? })
-}
+fn allocation(route: &Route) -> Result<NativeReceipt, DeploymentError> { Ok(NativeReceipt::ProviderAllocation { identity: route.id.to_string(), receipt: serde_json::to_value(route)? }) }
 
 fn push_failure(failures: &mut Vec<(Name, DeploymentError)>, network: &Name, result: Result<(), DeploymentError>) -> Result<(), DeploymentError> {
     match result {
@@ -291,7 +286,9 @@ pub(super) async fn repair(
     if saved.id == route.id && route.target_urns == BTreeSet::from([target]) {
         claim.complete(operation, allocation(route)?, Timestamp::now()).await?;
         Ok(true)
-    } else { Ok(false) }
+    } else {
+        Ok(false)
+    }
 }
 
 fn droplet(state: &Snapshot, machine: &Name) -> Option<NonZero<u64>> { state.servers.get(machine)?.id.as_deref()?.parse().ok() }

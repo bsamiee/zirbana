@@ -20,7 +20,7 @@ use super::{Process, accepted};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools" };"#;
-const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/packages/python/zirbana/python");
+const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python");
 const PYTHON: &str = "from zirbana import backend\n\ntools = backend(\"tools\")\n";
 const FAILED: &str = "definition `backend.ts` failed: ";
 const FAILED_PYTHON: &str = "definition `backend.py` failed: ";
@@ -259,7 +259,7 @@ fn definition_prints_the_backend_its_module_evaluates_to(#[case] definition: (&s
 
 #[test]
 fn runner_the_launcher_names_runs_a_definition_with_no_package_above_it() -> Result<(), Failure> {
-    let runner = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/packages/javascript/zirbana/dist/definition.js"))?;
+    let runner = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana/dist/definition.js"))?;
     let root = TempDir::new()?;
     fs_err::write(root.path().join("backend.ts"), DOCUMENT.replace("<version>", VERSION))?;
     let runner = url::Url::from_file_path(runner).map_err(|()| io::Error::other("the launcher runner needs an absolute file URL"))?;

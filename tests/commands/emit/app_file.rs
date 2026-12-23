@@ -11,12 +11,12 @@ use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use zirbana_deployment::application::public_configuration;
-use zirbana_deployment::DeploymentError;
 use zirbana::application::Setting;
 use zirbana::definition::Project;
 use zirbana::errors::Refusal;
 use zirbana::names::Key;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::application::public_configuration;
 
 use super::{Failure, assert_failed, document, engine, folder, listed};
 
@@ -66,7 +66,7 @@ fn typescript_binding_is_imported_under_an_inherited_build_root_and_ignored_by_g
     let project = root.path().join("apps/shop");
     let emitted = engine(root.path(), &["emit"]).output()?;
     let _document = document(&emitted)?;
-    let compiled = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/node_modules/.bin/tsc")).args(["--project", "tsconfig.json"]).current_dir(&project).output()?;
+    let compiled = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/tsc")).args(["--project", "tsconfig.json"]).current_dir(&project).output()?;
     stdout(&compiled);
     let read = Command::new("node").arg("lib/read.ts").current_dir(&project).output()?;
     assert_eq!(stdout(&read), b"quiet\n");

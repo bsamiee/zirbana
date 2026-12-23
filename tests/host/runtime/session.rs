@@ -16,10 +16,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
+use zirbana::host::paths::{EngineHome, Location};
 use zirbana_deployment::session::VERSION;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::session_labels;
-use zirbana::host::paths::{EngineHome, Location};
 use zirbana_leases::{Client, Label, LeaseState};
 
 use crate::support::cleanup::Cleanup;
@@ -110,9 +110,7 @@ async fn release(docker: &Docker, name: &str, anonymous: &str) -> Result<(), Box
     Ok(())
 }
 
-async fn lease_state(
-    observer: &mut Client<UnixStream>, label: &Label, expected: impl Fn(Option<&LeaseState>) -> bool,
-) -> Result<(), Box<dyn core::error::Error>> {
+async fn lease_state(observer: &mut Client<UnixStream>, label: &Label, expected: impl Fn(Option<&LeaseState>) -> bool) -> Result<(), Box<dyn core::error::Error>> {
     let mut interval = time::interval(Duration::from_millis(20));
     let mut last = None;
     time::timeout(WAIT, async {

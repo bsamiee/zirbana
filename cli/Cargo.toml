@@ -1,0 +1,113 @@
+[package]
+name = "zirbana-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plan and operate a backend from one declaration"
+keywords = ["deployment", "cloud", "containers"]
+categories = ["command-line-utilities", "development-tools"]
+autotests = false
+
+[[bin]]
+name = "zirbana"
+path = "main.rs"
+test = false
+bench = false
+
+[[test]]
+name = "portable"
+path = "../tests/main.rs"
+
+[[test]]
+name = "host"
+path = "../tests/host/main.rs"
+test = false
+
+[dependencies]
+zirbana-deployment.workspace = true
+zirbana.workspace = true
+zirbana-telemetry = { workspace = true, features = ["receiver"] }
+zirbana-state.workspace = true
+zirbana-terminal.workspace = true
+zirbana-service-manager.workspace = true
+clap = { workspace = true, features = ["env", "suggestions"] }
+clap-verbosity-flag.workspace = true
+http.workspace = true
+derive_more.workspace = true
+fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["std"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+octocrab.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+strum.workspace = true
+sysexits.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "std"] }
+zirbana-leases.workspace = true
+
+[dev-dependencies]
+age.workspace = true
+aws-sdk-iam.workspace = true
+aws-sdk-s3.workspace = true
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
+aws-types.workspace = true
+base64.workspace = true
+bollard.workspace = true
+bollard-stubs.workspace = true
+cargo_metadata.workspace = true
+hex.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+hyper.workspace = true
+jsonrpsee-types.workspace = true
+microlp.workspace = true
+nodejs-semver.workspace = true
+oci-client.workspace = true
+oci-spec.workspace = true
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"] }
+plist.workspace = true
+proptest.workspace = true
+prost.workspace = true
+rand = { workspace = true, features = ["std_rng", "sys_rng"] }
+rcgen.workspace = true
+redis.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"] }
+rstest.workspace = true
+russh.workspace = true
+rustix.workspace = true
+semver.workspace = true
+serde_with.workspace = true
+shlex.workspace = true
+sqlx.workspace = true
+sysinfo.workspace = true
+tiny_http.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
+toml.workspace = true
+tonic-types.workspace = true
+zirbana-bindings = { workspace = true, features = ["application", "declaration"] }
+zirbana-docker.workspace = true
+zirbana-build.workspace = true
+zirbana-machine.workspace = true
+zirbana-telemetry = { workspace = true, features = ["prometheus"] }
+zirbana-placement.workspace = true
+zirbana-shares.workspace = true
+zirbana-ssh.workspace = true
+zirbana-vendors.workspace = true
+zirbana-jobs = { workspace = true, features = ["postgres"] }
+zirbana-jobs-tests.workspace = true
+
+[lints]
+workspace = true

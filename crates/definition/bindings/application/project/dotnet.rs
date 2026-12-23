@@ -120,11 +120,7 @@ async fn inspect(Evaluation { properties, items }: Evaluation, folder: &Path, pr
             let Some(source) = glob.to_str() else { return false };
             GlobBuilder::new(source).literal_separator(true).case_insensitive(true).build().is_ok_and(|compiled| {
                 let matcher = compiled.compile_matcher();
-                if glob.is_absolute() {
-                    matcher.is_match(path) || actual.is_some_and(|actual| matcher.is_match(actual))
-                } else {
-                    matcher.is_match(relative)
-                }
+                if glob.is_absolute() { matcher.is_match(path) || actual.is_some_and(|actual| matcher.is_match(actual)) } else { matcher.is_match(relative) }
             })
         })
     };

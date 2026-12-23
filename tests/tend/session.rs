@@ -46,9 +46,7 @@ struct Cleanup {
 }
 
 impl Cleanup {
-    fn settle(self, result: io::Result<()>) -> io::Result<()> {
-        self.finish.send(result).map_err(|_| io::Error::other("server abandoned started cleanup"))
-    }
+    fn settle(self, result: io::Result<()>) -> io::Result<()> { self.finish.send(result).map_err(|_| io::Error::other("server abandoned started cleanup")) }
 }
 
 async fn with_server(
@@ -59,16 +57,21 @@ async fn with_server(
     let (clean, mut cleaning) = mpsc::unbounded_channel();
     let (stop, requested) = oneshot::channel();
     let incoming = stream::poll_fn(move |context| listener.poll_recv(context)).map(Ok);
-    let server = serve(incoming, policy, async move |label| {
-        let (finish, result) = oneshot::channel();
-        clean.send(Cleanup { label: label.clone(), finish }).map_err(|_| io::Error::other("the cleanup listener closed"))?;
-        result.await.map_err(io::Error::other)?
-    }, async {
-        match requested.await {
-            Ok(()) => (),
-            Err(_) => pending().await,
-        }
-    });
+    let server = serve(
+        incoming,
+        policy,
+        async move |label| {
+            let (finish, result) = oneshot::channel();
+            clean.send(Cleanup { label: label.clone(), finish }).map_err(|_| io::Error::other("the cleanup listener closed"))?;
+            result.await.map_err(io::Error::other)?
+        },
+        async {
+            match requested.await {
+                Ok(()) => (),
+                Err(_) => pending().await,
+            }
+        },
+    );
     let exercise = async {
         caller(&connect, &mut cleaning, stop).await?;
         Ok::<_, Failure>(cleaning)
@@ -92,9 +95,7 @@ async fn response(peer: &mut BufReader<DuplexStream>) -> Result<Value, Failure> 
     Ok(read(line.as_bytes())?)
 }
 
-async fn send(peer: &mut BufReader<DuplexStream>, request: &Value) -> io::Result<()> {
-    peer.get_mut().write_all(format!("{request}\n").as_bytes()).await
-}
+async fn send(peer: &mut BufReader<DuplexStream>, request: &Value) -> io::Result<()> { peer.get_mut().write_all(format!("{request}\n").as_bytes()).await }
 
 async fn waiting_for_hold(listener: &mpsc::Sender<DuplexStream>, id: &str, label: &Label) -> Result<BufReader<DuplexStream>, Failure> {
     let mut peer = BufReader::new(connect(listener).await?);
@@ -109,9 +110,7 @@ async fn disconnect(client: &mut BufReader<DuplexStream>) -> io::Result<usize> {
     client.read_line(&mut String::new()).await
 }
 
-async fn next_cleanup(cleaning: &mut mpsc::UnboundedReceiver<Cleanup>) -> io::Result<Cleanup> {
-    cleaning.recv().await.ok_or_else(|| io::Error::other("session stopped before cleanup began"))
-}
+async fn next_cleanup(cleaning: &mut mpsc::UnboundedReceiver<Cleanup>) -> io::Result<Cleanup> { cleaning.recv().await.ok_or_else(|| io::Error::other("session stopped before cleanup began")) }
 
 // --- [PROTOCOL] ------------------------------------------------------------------------
 
@@ -127,9 +126,7 @@ fn caller_label_matches_persisted_docker_labels(#[case] pid_namespace: Option<u6
 #[case::unsolicited(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"billing\"}\n", |error| assert_matches!(error, SessionError::Unexpected))]
 #[case::partial(b"{\"jsonrpc\":\"2.0\"", |error| assert_matches!(error, SessionError::Unterminated))]
 #[tokio::test(start_paused = true)]
-async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(
-    #[case] trailing: &[u8], #[case] ended: fn(SessionError),
-) -> Result<(), Failure> {
+async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[case] trailing: &[u8], #[case] ended: fn(SessionError)) -> Result<(), Failure> {
     let requested = Label::try_new("catalog")?;
     let (connection, peer) = duplex(4096);
     let mut client = Client::new(connection);
@@ -168,9 +165,7 @@ async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(
     assert_matches!(result, Err(SessionError::Refused(error)) if error.code == -32603 && error.message == "directory busy" && error.data.as_deref() == Some(r#"{"label":"catalog"}"#));
 })]
 #[tokio::test(start_paused = true)]
-async fn client_keeps_the_peer_failure(
-    #[case] reply: Value, #[case] refused: fn(Result<(), SessionError>),
-) -> Result<(), Failure> {
+async fn client_keeps_the_peer_failure(#[case] reply: Value, #[case] refused: fn(Result<(), SessionError>)) -> Result<(), Failure> {
     let requested = Label::try_new("catalog")?;
     let (client, peer) = duplex(4096);
     let mut client = Client::new(client);
@@ -210,7 +205,8 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
         assert_eq!(cleanup.label, label);
         cleanup.settle(Ok(()))?;
         Ok(())
-    }).await?;
+    })
+    .await?;
     assert_eq!((outcome.stop?, outcome.failed_cleanups.len(), outcome.remaining.len()), (Stop::Idle, 0, 0));
     Ok(())
 }
@@ -244,10 +240,10 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
         first.hold(&shared).await?;
         first.hold(&separate).await?;
         last.hold(&shared).await?;
-        assert_eq!(last.status().await?.leases, BTreeMap::from([
-            (shared.clone(), LeaseState::Held { holders: 2, expires_in_ms: None }),
-            (separate.clone(), LeaseState::Held { holders: 1, expires_in_ms: None }),
-        ]));
+        assert_eq!(
+            last.status().await?.leases,
+            BTreeMap::from([(shared.clone(), LeaseState::Held { holders: 2, expires_in_ms: None }), (separate.clone(), LeaseState::Held { holders: 1, expires_in_ms: None }),])
+        );
         first.release_now(&shared).await?;
         drop(first);
 
@@ -272,7 +268,8 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
         assert_matches!(timeout(IDLE + TICK, cleaning.recv()).await, Err(_), "idle waits for the last cleanup to complete");
         cleanup.settle(Ok(()))?;
         Ok(())
-    }).await?;
+    })
+    .await?;
     assert_eq!((outcome.stop?, outcome.failed_cleanups.len(), outcome.remaining.len()), (Stop::Idle, 0, 0));
     Ok(())
 }
@@ -297,15 +294,17 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
             let mut waiting = waiting_for_hold(listener, "waiting", &fixture).await?;
             assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 1 }));
             cleanup.settle(Err(io::Error::new(ErrorKind::ResourceBusy, cause)))?;
-            assert_eq!(response(&mut waiting).await?, json!({
-                "jsonrpc":"2.0", "id":"waiting", "error":{"code":-32603, "message":format!("could not clean session `fixture`: {cause}")}
-            }));
+            assert_eq!(
+                response(&mut waiting).await?,
+                json!({
+                    "jsonrpc":"2.0", "id":"waiting", "error":{"code":-32603, "message":format!("could not clean session `fixture`: {cause}")}
+                })
+            );
             Ok::<_, Failure>(())
         };
         let ((), failed) = tokio::join!(release, fail_cleanup);
         failed?;
-        assert_eq!(independent.status().await?.leases.get(&fixture),
-            Some(&LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: cause.to_owned() }));
+        assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: cause.to_owned() }));
 
         let mut retry = waiting_for_hold(listener, "retry", &fixture).await?;
         let retry_cleanup = next_cleanup(cleaning).await?;
@@ -328,7 +327,8 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
         assert_eq!(independent_cleanup.label, unrelated);
         independent_cleanup.settle(Ok(()))?;
         Ok(())
-    }).await?;
+    })
+    .await?;
     let failures = outcome.failed_cleanups.into_iter().map(|(label, error)| (label, error.kind(), error.to_string())).collect::<Vec<_>>();
     assert_eq!((outcome.stop?, failures, outcome.remaining.len()), (Stop::Idle, vec![(fixture, ErrorKind::ResourceBusy, cause.to_owned())], 0));
     Ok(())
@@ -369,7 +369,8 @@ async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> 
         finished?;
         assert!(observer.status().await?.leases.is_empty());
         Ok(())
-    }).await?;
+    })
+    .await?;
     assert_eq!((outcome.stop?, outcome.failed_cleanups.len(), outcome.remaining.len()), (Stop::Idle, 0, 0));
     Ok(())
 }
@@ -387,8 +388,7 @@ async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owner
         earlier.hold(&alpha).await?;
         earlier.hold(&beta).await?;
         drop(earlier);
-        let mut started = [next_cleanup(cleaning).await?, next_cleanup(cleaning).await?]
-            .into_iter().map(|cleanup| (cleanup.label.clone(), cleanup)).collect::<BTreeMap<_, _>>();
+        let mut started = [next_cleanup(cleaning).await?, next_cleanup(cleaning).await?].into_iter().map(|cleanup| (cleanup.label.clone(), cleanup)).collect::<BTreeMap<_, _>>();
         assert_eq!(started.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from([alpha.clone(), beta.clone()]));
         drop(retiring);
         assert_matches!(timeout(GRACE + TICK, cleaning.recv()).await, Err(_), "two started cleanups exhaust capacity");
@@ -400,23 +400,23 @@ async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owner
         let cleanup = next_cleanup(cleaning).await?;
         assert_eq!(cleanup.label, queued);
         cleanup.settle(Err(io::Error::new(ErrorKind::DirectoryNotEmpty, "queued data remains")))?;
-        started.remove(&alpha).ok_or_else(|| io::Error::other("alpha cleanup did not start"))?
-            .settle(Err(io::Error::new(ErrorKind::ResourceBusy, "alpha still busy")))?;
+        started.remove(&alpha).ok_or_else(|| io::Error::other("alpha cleanup did not start"))?.settle(Err(io::Error::new(ErrorKind::ResourceBusy, "alpha still busy")))?;
         Ok(())
-    }).await?;
+    })
+    .await?;
     let failures = outcome.failed_cleanups.into_iter().map(|(label, error)| (label, (error.kind(), error.to_string()))).collect::<BTreeMap<_, _>>();
-    assert_eq!((outcome.stop?, failures, outcome.remaining), (
-        Stop::Shutdown,
-        BTreeMap::from([
-            (alpha.clone(), (ErrorKind::ResourceBusy, "alpha still busy".to_owned())),
-            (queued.clone(), (ErrorKind::DirectoryNotEmpty, "queued data remains".to_owned())),
-        ]),
-        BTreeMap::from([
-            (alpha, LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: "alpha still busy".to_owned() }),
-            (queued, LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: "queued data remains".to_owned() }),
-            (live, LeaseState::Held { holders: 1, expires_in_ms: None }),
-        ]),
-    ));
+    assert_eq!(
+        (outcome.stop?, failures, outcome.remaining),
+        (
+            Stop::Shutdown,
+            BTreeMap::from([(alpha.clone(), (ErrorKind::ResourceBusy, "alpha still busy".to_owned())), (queued.clone(), (ErrorKind::DirectoryNotEmpty, "queued data remains".to_owned())),]),
+            BTreeMap::from([
+                (alpha, LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: "alpha still busy".to_owned() }),
+                (queued, LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: "queued data remains".to_owned() }),
+                (live, LeaseState::Held { holders: 1, expires_in_ms: None }),
+            ]),
+        )
+    );
     Ok(())
 }
 
@@ -424,13 +424,7 @@ async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owner
 async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -> Result<(), Failure> {
     let wait = GRACE * 2;
     let label = Label::try_new("slow-cleanup")?;
-    let policy = Policy {
-        max_connections: Some(NonZero::<usize>::MIN),
-        connection_timeout: Some(wait),
-        shutdown_drain: Some(wait),
-        clean_on_shutdown: true,
-        ..POLICY
-    };
+    let policy = Policy { max_connections: Some(NonZero::<usize>::MIN), connection_timeout: Some(wait), shutdown_drain: Some(wait), clean_on_shutdown: true, ..POLICY };
     let outcome = with_server(policy, async |listener, cleaning, stop| {
         let connected = Instant::now();
         let mut stalled = Client::new(connect(listener).await?);
@@ -459,7 +453,8 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
         cleanup.finish.closed().await;
         assert_eq!(Instant::now().duration_since(draining), wait, "the drain owns the cleanup until the deadline");
         Ok(())
-    }).await?;
+    })
+    .await?;
     assert_matches!(outcome.stop, Err(SessionError::DrainTimeout { timeout }) if timeout == wait);
     assert!(outcome.failed_cleanups.is_empty(), "a dropped callback has no driver failure");
     assert_eq!(outcome.remaining, BTreeMap::from([(label, LeaseState::Cleaning { waiters: 0 })]));

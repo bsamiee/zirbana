@@ -17,12 +17,12 @@ use zirbana::identity::{Id, Kind};
 use zirbana::local::Daemon;
 use zirbana::names::Name;
 use zirbana::process::{Keep, Ready, Restart, Start};
-use zirbana_ssh::connection::Connection;
-use zirbana_ssh::exec::Privilege;
 use zirbana_service_manager::SupervisorError;
 use zirbana_service_manager::endpoint::{Endpoint, discover_programs, install_executable};
 use zirbana_service_manager::housekeeping::{Install, housekeeping};
 use zirbana_service_manager::jobs::{prefixed, resolve_programs};
+use zirbana_ssh::connection::Connection;
+use zirbana_ssh::exec::Privilege;
 
 use crate::DeploymentError;
 use crate::session::VERSION;

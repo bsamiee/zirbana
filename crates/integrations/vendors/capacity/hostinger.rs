@@ -121,14 +121,15 @@ pub(super) async fn observe(vps: &Vps, client: &VpsClient) -> Result<Offering, V
     };
     let vcpus = spec("cpus").and_then(|cpus| cpus.try_into().ok());
     let memory_bytes = spec("memory").and_then(|mib| mib.checked_mul(MIB));
-    let architectures = vec![plan
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("architecture"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|arch| !arch.is_empty())
-        .map_or(Arch::Amd64, super::architecture)];
+    let architectures = vec![
+        plan.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("architecture"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|arch| !arch.is_empty())
+            .map_or(Arch::Amd64, super::architecture),
+    ];
     let storage = spec("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included);
     let unresolved = centers.err().map(|error| error.to_string()).into_iter().collect();
     pricing_unresolved.extend((prices.is_empty() && pricing_unresolved.is_empty()).then(|| "The Hostinger billing catalog did not report a price for this plan".to_owned()));

@@ -296,10 +296,7 @@ pub enum OutputChunk {
 
 impl Process {
     fn opened(read: SessionReader, channel: ChannelGuard, command: String) -> Self {
-        let input = ProcessInput::Open {
-            write: Box::pin(channel.write.make_writer()),
-            ended: Box::pin(channel.connection.ended().clone().cancelled_owned()),
-        };
+        let input = ProcessInput::Open { write: Box::pin(channel.write.make_writer()), ended: Box::pin(channel.connection.ended().clone().cancelled_owned()) };
         Self {
             channel,
             input,

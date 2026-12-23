@@ -104,7 +104,15 @@ fn launchd_timer_runs_the_installed_engine_each_quarter_hour(
     let phase = minutes.first().and_then(|slot| slot.get("Minute")?.as_u64()).filter(|&minute| minute < 15).ok_or("first run is in the first quarter-hour")?;
     assert_eq!(
         ["LimitLoadToSessionType", "RunAtLoad", "StartCalendarInterval", "StartInterval", "KeepAlive", "StandardOutPath", "StandardErrorPath"].map(|key| list.get(key).unwrap_or(&Value::Null)),
-        [&session, &json!(true), &json!([phase, phase+15, phase+30, phase+45].map(|minute| json!({"Minute":minute}))), &Value::Null, &Value::Null, &json!(format!("{data}/logs/{label}.log")), &json!(format!("{data}/logs/{label}.log"))],
+        [
+            &session,
+            &json!(true),
+            &json!([phase, phase + 15, phase + 30, phase + 45].map(|minute| json!({"Minute":minute}))),
+            &Value::Null,
+            &Value::Null,
+            &json!(format!("{data}/logs/{label}.log")),
+            &json!(format!("{data}/logs/{label}.log"))
+        ],
         "timer for {scope:?}"
     );
     Ok(())

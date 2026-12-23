@@ -5,8 +5,8 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nebts};
 use rstest::rstest;
 use zirbana::category::Part;
-use zirbana::environment::{Environment, Scheduling, Target, Visibility, Weekday};
 use zirbana::definition::DocumentError;
+use zirbana::environment::{Environment, Scheduling, Target, Visibility, Weekday};
 use zirbana::errors::{By, Field, Refusal, Row, Subject};
 use zirbana::identity::{Kind, Owner, ProcessReference, Thing, ZoneId};
 use zirbana::machine::{Capacity, Machine};
@@ -110,9 +110,17 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
 #[case::window_past_the_last_hour(r#""window":{"weekdays":["mon"],"start":23,"end":24}"#, "environments[0].window", "`23 to 24` is not a window")]
 #[case::window_without_a_weekday(r#""window":{"weekdays":[],"start":23,"end":4}"#, "environments[0].window", "`[]` is not a window")]
 #[case::window_weekday_repeated(r#""window":{"weekdays":["sat","sat"],"start":2,"end":4}"#, "environments[0].window.weekdays", "invalid entry: found duplicate value")]
-#[case::repeated_machine(r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:far"]}]"#, "environments[0].place[0].on", "invalid entry: found duplicate value")]
+#[case::repeated_machine(
+    r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:far"]}]"#,
+    "environments[0].place[0].on",
+    "invalid entry: found duplicate value"
+)]
 #[case::repeated_app(r#""apps":["app:shop","app:portfolio","app:shop"]"#, "environments[0].apps", "invalid entry: found duplicate value")]
-#[case::repeated_queue(r#""instances":[{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}},{"queue":{"name":"thumbs"}}]}]"#, "environments[0].instances[0].serves", "invalid entry: found duplicate value")]
+#[case::repeated_queue(
+    r#""instances":[{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}},{"queue":{"name":"thumbs"}}]}]"#,
+    "environments[0].instances[0].serves",
+    "invalid entry: found duplicate value"
+)]
 fn invalid_environment_field_reports_what_it_rejected(#[case] fields: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(&production(fields), path, reason); }
 
 #[test]

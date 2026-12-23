@@ -17,7 +17,7 @@ use zirbana::errors::Refusal;
 use zirbana::identity::{Id, Kind};
 use zirbana::names::Name;
 use zirbana::wire::read;
-use zirbana_state::environment::{DeploymentIdentity, ClaimStore};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
 use zirbana_state::errors::{JournalConflict, StateFailure, StateLocation};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::{Holder, Revision};

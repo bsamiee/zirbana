@@ -97,7 +97,10 @@ fn price(item: PricingInfo) -> Result<Price, VendorsError> {
         .map(|tier| {
             let price = tier.unit_price.ok_or_else(|| missing("a tier amount"))?;
             let valid_nanos = (-999_999_999..=999_999_999).contains(&price.nanos) && (price.units == 0 || price.nanos == 0 || (price.units > 0) == (price.nanos > 0));
-            let unit_price = valid_nanos.then(|| Decimal::from(price.units).checked_add(Decimal::new(i64::from(price.nanos), 9))).flatten().ok_or_else(|| sdk(Provider::Google, "decode the Cloud Billing price")("the provider returned an invalid tier amount"))?;
+            let unit_price = valid_nanos
+                .then(|| Decimal::from(price.units).checked_add(Decimal::new(i64::from(price.nanos), 9)))
+                .flatten()
+                .ok_or_else(|| sdk(Provider::Google, "decode the Cloud Billing price")("the provider returned an invalid tier amount"))?;
             let usage_at = Decimal::from_f64(tier.start_usage_amount).ok_or_else(|| sdk(Provider::Google, "decode the Cloud Billing price")("the provider returned a non-finite tier boundary"))?;
             Ok(Tier { usage_at, unit_price, currency: price.currency_code })
         })
@@ -118,6 +121,7 @@ pub(super) async fn observe(session: &Session, project: &str, dates: Range<Date>
     let info = session.cloud_billing().await?.get_project_billing_info().set_name(name).send().await.map_err(sdk(Provider::Google, "read the project's billing relationship"))?;
     let account = (!info.billing_account_name.is_empty()).then_some(info.billing_account_name);
     let enabled = info.billing_enabled;
-    let usage = Usage::new(dates, (Vec::new(), (enabled || account.is_some()).then(|| "Google Cloud charge rows require the project's configured BigQuery billing export".to_owned()).into_iter().collect()));
+    let usage =
+        Usage::new(dates, (Vec::new(), (enabled || account.is_some()).then(|| "Google Cloud charge rows require the project's configured BigQuery billing export".to_owned()).into_iter().collect()));
     Ok(Bill::Google { project: info.project_id, account, enabled, usage })
 }

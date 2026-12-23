@@ -10,20 +10,20 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use zirbana::catalog::postgres::{EngineRole, PORT, engine_role};
 use zirbana::host::Scope;
+use zirbana::host::paths::{EngineHome, Location};
 use zirbana::identity::{Id, Kind};
 use zirbana::local::{CommandLine, Daemon};
 use zirbana::names::Name;
 use zirbana::process::{Attempts, Keep, Restart, Start};
 use zirbana::secret::Generated;
-use zirbana::host::paths::{EngineHome, Location};
-use zirbana_placement::services::{Home, Instance};
 use zirbana_placement::PlanError;
+use zirbana_placement::services::{Home, Instance};
 use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::server::mover;
 use zirbana_state::record::Record;
 
-use crate::{DeploymentError, DriverError};
 use crate::host::Run;
+use crate::{DeploymentError, DriverError};
 
 pub const VARIABLE: &str = "ZIRBANA_POSTGRES_WORK";
 const COMMAND: &str = "work";
@@ -81,10 +81,7 @@ impl Routes {
             .map(|((instance, database), targets)| {
                 let (held, port) = endpoint(record, instance)?;
                 let role = engine_role(database, EngineRole::Mover);
-                let password = held
-                    .share_secret(&role, Generated::Password)
-                    .cloned()
-                    .ok_or_else(|| ShareFailure::Keyless { instance: instance.clone(), share: role, word: Generated::Password })?;
+                let password = held.share_secret(&role, Generated::Password).cloned().ok_or_else(|| ShareFailure::Keyless { instance: instance.clone(), share: role, word: Generated::Password })?;
                 let homes = targets.iter().map(|(home, spelling)| Ok((endpoint(record, home)?.1, spelling.clone()))).collect::<Result<_, DeploymentError>>()?;
                 Ok(Binding { port, database: database.clone(), password, homes })
             })
@@ -123,10 +120,8 @@ pub(crate) struct Maintenance {
 
 impl Maintenance {
     fn start(bindings: &[Binding]) -> Result<Self, DeploymentError> {
-        let opened = bindings
-            .iter()
-            .map(|bound| Ok(((bound.port, bound.database.as_str()), mover(bound.port, &bound.database, &bound.password)?)))
-            .collect::<Result<BTreeMap<_, _>, ShareFailure>>()?;
+        let opened =
+            bindings.iter().map(|bound| Ok(((bound.port, bound.database.as_str()), mover(bound.port, &bound.database, &bound.password)?))).collect::<Result<BTreeMap<_, _>, ShareFailure>>()?;
         let stop = CancellationToken::new();
         let tasks = bindings
             .iter()

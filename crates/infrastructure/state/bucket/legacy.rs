@@ -122,10 +122,7 @@ impl Store {
             })
             .collect::<Result<Vec<_>, StateFailure>>()?;
         revisions.sort_unstable();
-        revisions
-            .array_windows()
-            .find(|[(first, _), (second, _)]| first.id == second.id)
-            .map_or(Ok(()), |[_, (_, duplicate)]| Err(self.occupied(duplicate.clone())))?;
+        revisions.array_windows().find(|[(first, _), (second, _)]| first.id == second.id).map_or(Ok(()), |[_, (_, duplicate)]| Err(self.occupied(duplicate.clone())))?;
         Ok(revisions)
     }
 

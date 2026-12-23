@@ -162,9 +162,9 @@ fn options_shape(site: Site<'_, '_>, built: &Builder<'_>, options: &[&RecordFiel
         let alternatives = fields.iter().map(|&field| quote!({ readonly $(key(field))?: never }));
         quote!($[' ']& ($(for alternative in alternatives join ($[' ']|$[' ']) => $alternative)))
     });
-    let required = dependencies.into_iter().map(|(field, required)| {
-        quote!($[' ']& ({ readonly $(key(field))?: never } | Required<Pick<$(&ty), $(for dependency in required join ($[' ']|$[' ']) => $(quoted(dependency)))>>))
-    });
+    let required = dependencies
+        .into_iter()
+        .map(|(field, required)| quote!($[' ']& ({ readonly $(key(field))?: never } | Required<Pick<$(&ty), $(for dependency in required join ($[' ']|$[' ']) => $(quoted(dependency)))>>)));
     let constraints = forbidden.chain(required).collect::<Vec<_>>();
     Some((quote!($ty$(for constraint in constraints => $constraint)), all_optional))
 }

@@ -7,8 +7,8 @@ use std::io::{self, Write};
 use bollard::errors::Error;
 use bollard::query_parameters::{ListContainersOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions, RemoveImageOptions, RemoveVolumeOptions};
 use tokio::time::timeout;
-use zirbana_docker::endpoint::{Docker, Reach};
 use zirbana_docker::DockerError;
+use zirbana_docker::endpoint::{Docker, Reach};
 use zirbana_docker::project::{Label, labelled};
 use zirbana_docker::rollout::{discarded, gone, warned};
 

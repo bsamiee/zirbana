@@ -99,9 +99,12 @@ impl Bucket {
                 (Self::Backblaze(_), Self::Backblaze(_)) | (Self::Aws(_), Self::Aws(_)) => true,
                 (Self::Cloudflare(left), Self::Cloudflare(right)) => left.credential == right.credential,
                 (Self::Compatible(left), Self::Compatible(right)) => {
-                    let (first,second) = (left.endpoint.as_ref(), right.endpoint.as_ref());
-                    first.scheme() == second.scheme() && first.host() == second.host() && first.port_or_known_default() == second.port_or_known_default()
-                        && first.path().trim_end_matches('/') == second.path().trim_end_matches('/') && first.query() == second.query()
+                    let (first, second) = (left.endpoint.as_ref(), right.endpoint.as_ref());
+                    first.scheme() == second.scheme()
+                        && first.host() == second.host()
+                        && first.port_or_known_default() == second.port_or_known_default()
+                        && first.path().trim_end_matches('/') == second.path().trim_end_matches('/')
+                        && first.query() == second.query()
                 }
                 _ => false,
             }

@@ -23,7 +23,8 @@ use zirbana_state::journal::ReleaseSource;
 pub fn github_origin(root: &Path) -> Result<String, GitHubError> {
     let checkout = gix::discover(root)?;
     let origin = checkout.find_remote("origin")?;
-    let url = origin.url(Direction::Fetch)
+    let url = origin
+        .url(Direction::Fetch)
         .filter(|url| match url.host() {
             Some(host) if host.eq_ignore_ascii_case("github.com") => matches!(url.scheme, Scheme::Https | Scheme::Ssh | Scheme::Git),
             Some(host) if host.eq_ignore_ascii_case("ssh.github.com") => url.scheme == Scheme::Ssh,
@@ -185,10 +186,7 @@ mod checkout;
 mod preview;
 pub mod workflow;
 
-fn valid_repository_segment(segment: &str) -> bool {
-    !matches!(segment, "" | "." | "..") && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-}
-
+fn valid_repository_segment(segment: &str) -> bool { !matches!(segment, "" | "." | "..") && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')) }
 
 fn preview_namespace(repository: NonZero<u64>, production: &Name) -> String {
     let mut scope = Hash::new();
@@ -197,4 +195,4 @@ fn preview_namespace(repository: NonZero<u64>, production: &Name) -> String {
     hex::encode(&scope.finalize()[..16])
 }
 
-pub use preview::{ActivePreview, State, PreviewError, apply_preview, state, retire_preview};
+pub use preview::{ActivePreview, PreviewError, State, apply_preview, retire_preview, state};

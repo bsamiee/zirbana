@@ -71,16 +71,9 @@ pub(in crate::compute) async fn change(client: &Client, pool: Option<&str>, chan
                         .collect_tuple()
                         .filter(|(source_pool, volume, label)| !source_pool.is_empty() && !volume.is_empty() && !label.is_empty())
                         .ok_or_else(|| refused("restore the volume snapshot", "the source snapshot needs a pool, volume and snapshot name"))?;
-                    (snapshot.id == format!("{volume}/{label}"))
-                        .then_some(())
-                        .ok_or_else(|| refused("restore the volume snapshot", "the source snapshot differs from its recorded identity"))?;
-                    let source = client
-                        .volume_snapshot(source_pool, volume, label)
-                        .await?
-                        .ok_or_else(|| refused("restore the volume snapshot", "the source snapshot does not exist"))?;
-                    (source.content_type == "block")
-                        .then_some(())
-                        .ok_or_else(|| refused("restore the volume snapshot", "the source snapshot is not a block volume snapshot"))?;
+                    (snapshot.id == format!("{volume}/{label}")).then_some(()).ok_or_else(|| refused("restore the volume snapshot", "the source snapshot differs from its recorded identity"))?;
+                    let source = client.volume_snapshot(source_pool, volume, label).await?.ok_or_else(|| refused("restore the volume snapshot", "the source snapshot does not exist"))?;
+                    (source.content_type == "block").then_some(()).ok_or_else(|| refused("restore the volume snapshot", "the source snapshot is not a block volume snapshot"))?;
                     client.create_volume_from_snapshot((pool, &named), VolumeContent::Block, Some(size.0), attempt, VolumeSnapshotSource { pool: source_pool, volume, snapshot: label }).await?
                 }
             };
@@ -123,10 +116,7 @@ pub(in crate::compute) async fn change(client: &Client, pool: Option<&str>, chan
             let (observed, volume) = futures::join!(client.observe(machine.id), owned_volume(client, pool, &disk.id, disk_owner, operation));
             volume?;
             (observed?.id == machine.immutable_id).then_some(()).ok_or_else(|| refused(operation, "the instance identity changed"))?;
-            client
-                .change(machine.id, machine_owner, InstanceChange::DetachVolume { label: interface.unwrap_or(&disk.id), pool, volume: &disk.id })
-                .await
-                .map(|job| receipt(&disk.id, job))
+            client.change(machine.id, machine_owner, InstanceChange::DetachVolume { label: interface.unwrap_or(&disk.id), pool, volume: &disk.id }).await.map(|job| receipt(&disk.id, job))
         }
         Change::CaptureSnapshot { disk, owner: allocation } => {
             let pool = storage_pool(pool)?;
@@ -159,11 +149,7 @@ async fn owned_volume(client: &Client, pool: &str, name: &str, expected: Uuid, o
 }
 
 fn snapshot_parts(locator: &str) -> Result<(&str, &str), VendorsError> {
-    locator
-        .split('/')
-        .collect_tuple()
-        .filter(|(volume, label)| !volume.is_empty() && !label.is_empty())
-        .ok_or_else(|| refused("read the volume snapshot", "use the volume name and snapshot name"))
+    locator.split('/').collect_tuple().filter(|(volume, label)| !volume.is_empty() && !label.is_empty()).ok_or_else(|| refused("read the volume snapshot", "use the volume name and snapshot name"))
 }
 
 fn refused(operation: &'static str, reason: impl Into<String>) -> VendorsError { sdk(Provider::Incus, operation)(reason.into()) }

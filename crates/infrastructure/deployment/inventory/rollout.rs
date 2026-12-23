@@ -9,16 +9,15 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
+use zirbana::catalog::postgres::installation::Installation;
+use zirbana::catalog::postgres::{InstallationError, LIMITS, POOLER, POOLER_PORT, PORT, Setting};
+use zirbana::catalog::{Member, form};
+use zirbana::names::Name;
+use zirbana_build::acquisition::Image;
 use zirbana_docker::archive::read;
 use zirbana_docker::endpoint::{Docker, dialed};
 use zirbana_docker::project::{Project, name};
 use zirbana_docker::rollout::{ProjectObservation, observe_project};
-use zirbana::catalog::postgres::{LIMITS, POOLER, POOLER_PORT, PORT, Setting};
-use zirbana::catalog::postgres::installation::Installation;
-use zirbana::catalog::postgres::InstallationError;
-use zirbana::catalog::{Member, form};
-use zirbana::names::Name;
-use zirbana_build::acquisition::Image;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
 use zirbana_shares::postgres::configuration::Changes;
@@ -179,7 +178,12 @@ impl Machine<'_> {
         Ok(Some(loaded.is_some()))
     }
 
-    async fn extensions(&self, instance: &Name, stored: &zirbana_state::record::Instance, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
+    async fn extensions(
+        &self,
+        instance: &Name,
+        stored: &zirbana_state::record::Instance,
+        databases: &BTreeMap<&str, ExtensionRequest<'_>>,
+    ) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
         if databases.values().all(|requested| requested.extensions.is_empty()) {
             return Ok(BTreeMap::new());
         }

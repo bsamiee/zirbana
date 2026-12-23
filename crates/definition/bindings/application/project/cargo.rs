@@ -44,10 +44,7 @@ impl Projects {
         let taken = |name: &str| name.replace('-', "_") == MODULE;
         let conflict = |holder| ProjectError::CargoModule { manifest: manifest.clone(), holder };
         let dependency = package.dependencies.iter().find(|dependency| dependency.kind == DependencyKind::Normal && taken(dependency.rename.as_deref().unwrap_or(&dependency.name)));
-        let holder = library
-            .filter(|library| taken(&library.name))
-            .map(|_| RustModuleHolder::Library)
-            .or_else(|| dependency.map(|dependency| RustModuleHolder::Dependency(dependency.name.clone())));
+        let holder = library.filter(|library| taken(&library.name)).map(|_| RustModuleHolder::Library).or_else(|| dependency.map(|dependency| RustModuleHolder::Dependency(dependency.name.clone())));
         holder.map_or(Ok(()), |holder| Err(conflict(holder)))?;
 
         let mut binaries = package.targets.iter().filter(|target| target.is_bin());

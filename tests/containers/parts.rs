@@ -8,13 +8,6 @@ use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
-use zirbana_docker::container::{Gate, Wanted, published};
-use zirbana_docker::endpoint::{Daemon, Gateway, Store};
-use zirbana_docker::{DockerError, Held, Holder};
-use zirbana_docker::project::{Project, SessionHome};
-use zirbana_docker::readiness;
-use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
 use zirbana::catalog::traefik::{FRONTS, USER};
 use zirbana::catalog::{InstancePort, Member, Service, Upload};
 use zirbana::category::Category;
@@ -29,6 +22,12 @@ use zirbana::process::{Http, HttpPath, Keep, Probe, Ready, Restart, Signal, Star
 use zirbana::secret::Generated;
 use zirbana::wire::read;
 use zirbana_build::acquisition::{Image, select_acquisitions};
+use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
+use zirbana_docker::container::{Gate, Wanted, published};
+use zirbana_docker::endpoint::{Daemon, Gateway, Store};
+use zirbana_docker::project::{Project, SessionHome};
+use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
+use zirbana_docker::{DockerError, Held, Holder, readiness};
 use zirbana_leases::Label;
 use zirbana_shares::traefik::fronted;
 
@@ -302,10 +301,7 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
             ("zirbana.engine", env!("CARGO_PKG_VERSION")),
             ("zirbana.home", fingerprint.as_str()),
         ]);
-        Change::CreateVolume {
-            name: format!("zirbana.tools.local.{instance}"),
-            body: Box::new(VolumeCreateRequest { labels: Some(owner), ..VolumeCreateRequest::default() }),
-        }
+        Change::CreateVolume { name: format!("zirbana.tools.local.{instance}"), body: Box::new(VolumeCreateRequest { labels: Some(owner), ..VolumeCreateRequest::default() }) }
     };
     let first = Image::from_reference(IMAGE, "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081");
     let helper = Image::from_reference(PIN, readiness::DIGEST);
@@ -331,7 +327,10 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
     let home = TempDir::new()?;
     let cache = parted(&home, "cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let fingerprint = SessionHome::new(EngineHome::User(home.path()))?.to_string();
-    let network = Network { labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.session", PROJECT), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())])), ..owned() };
+    let network = Network {
+        labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.session", PROJECT), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())])),
+        ..owned()
+    };
     let held = |pairs: HashMap<String, String>| Volume { name: "zirbana.tools.local.cache".to_owned(), labels: pairs, ..Volume::default() };
     let own = held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:cache")]));
     let valkey = Image::resolve(Member::Valkey);
@@ -383,8 +382,7 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
     let sessioned = labels([("zirbana.project", PROJECT), ("zirbana.session", PROJECT), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())]);
     let want = BTreeMap::from([("zirbana.tools.local".to_owned(), Some(sessioned.clone())), ("zirbana.tools.local.object-storage".to_owned(), Some(sessioned))]);
     assert_eq!(created.collect::<BTreeMap<_, _>>(), want, "the project's network and object storage's own");
-    let fronted =
-        Network { name: Some("zirbana.tools.local.object-storage".to_owned()), id: Some("storage-bridge".to_owned()), ..owned() };
+    let fronted = Network { name: Some("zirbana.tools.local.object-storage".to_owned()), id: Some("storage-bridge".to_owned()), ..owned() };
     let storage = made.first().map(|machine| holding(machine.first())).ok_or(Failure::Containers(0))?;
     let held = planned(&tools()?, &[], &[], &ProjectObservation { containers: vec![storage], networks: vec![owned(), fronted.clone()], ..ProjectObservation::default() })?;
     assert_eq!(

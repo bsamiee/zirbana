@@ -3,12 +3,12 @@ use std::error::Report;
 
 use bollard::models::ContainerStateStatusEnum;
 use jiff::Timestamp;
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::DockerError;
-use zirbana_docker::project::{Label, Project, belongs, labelled};
-use zirbana_docker::rollout::{gone, inspect_container};
 use zirbana::identity::{Id, Kind, ProcessReference};
 use zirbana::names::Name;
+use zirbana_docker::DockerError;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Label, Project, belongs, labelled};
+use zirbana_docker::rollout::{gone, inspect_container};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
@@ -23,23 +23,19 @@ enum Evidence {
 
 // --- [SETTLEMENT] ----------------------------------------------------------------------
 
-pub(super) async fn settle(
-    project: &Project,
-    claim: &mut Claim<'_>,
-    docker: Option<&Docker>,
-    id: &OperationId,
-    entry: &Operation,
-) -> Result<Result<OperationOutcome, String>, DeploymentError> {
+pub(super) async fn settle(project: &Project, claim: &mut Claim<'_>, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
     let (receipt, outcome) = match evidence(project, claim.state(), docker, id, entry).await {
         Err(error) => return Ok(Err(Report::new(error).to_string())),
         Ok(Evidence::Pending(reason)) => return Ok(Err(reason.to_owned())),
         Ok(Evidence::Removed) => (NativeReceipt::Removed, OperationOutcome::Applied),
         Ok(Evidence::Exited { container, code, message }) => (NativeReceipt::Task { container, exit: Some(code) }, exit_outcome(code, message.as_deref())),
     };
-    claim.update(|state| {
-        state.journal_mut().receive(id, receipt)?;
-        state.journal_mut().finish(id, outcome.clone(), Timestamp::now())
-    }).await?;
+    claim
+        .update(|state| {
+            state.journal_mut().receive(id, receipt)?;
+            state.journal_mut().finish(id, outcome.clone(), Timestamp::now())
+        })
+        .await?;
     Ok(Ok(outcome))
 }
 
@@ -123,17 +119,11 @@ async fn task(
             None => entries.iter().filter(|(key, _)| matches!(&key.target, OperationTarget::Artifact { app: owner, .. } if owner == app)).any(|(_, image)| matches_image(image)),
         }
     };
-    let artifact = state
-        .journal()
-        .releases()
-        .filter(|(revision, _)| *revision == id.revision || (is_seed && revision.at >= id.revision.at))
-        .any(|(_, entries)| matches_revision(entries));
+    let artifact = state.journal().releases().filter(|(revision, _)| *revision == id.revision || (is_seed && revision.at >= id.revision.at)).any(|(_, entries)| matches_revision(entries));
     match (matches_owner, expected, container.id, artifact, container.state) {
         (true, expected, Some(container), artifact, Some(status)) if expected.map_or(artifact, |expected| expected == container) => match (status.status, status.exit_code) {
             (Some(ContainerStateStatusEnum::EXITED), Some(code)) => {
-                let message = (status.oom_killed == Some(true))
-                    .then(|| "Docker killed the process after it ran out of memory".to_owned())
-                    .or_else(|| status.error.filter(|error| !error.is_empty()));
+                let message = (status.oom_killed == Some(true)).then(|| "Docker killed the process after it ran out of memory".to_owned()).or_else(|| status.error.filter(|error| !error.is_empty()));
                 Ok(Evidence::Exited { container, code, message })
             }
             _ => Ok(Evidence::Pending("the native task has no final exit status")),

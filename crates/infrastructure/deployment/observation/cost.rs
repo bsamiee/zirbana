@@ -15,10 +15,10 @@ use serde_with::{SerializeAs, serde_as};
 use zirbana::definition::Document;
 use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::Name;
+use zirbana_vendors::VendorsError;
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::billing::{Bill, Scope};
 use zirbana_vendors::capacity::{Offering, observe};
-use zirbana_vendors::VendorsError;
 
 use super::Failure;
 use crate::DeploymentError;
@@ -110,17 +110,16 @@ fn write_bill(out: &mut fmt::Formatter<'_>, bill: &Bill) -> fmt::Result {
             write!(out, "DigitalOcean")?;
             team.iter().try_for_each(|team| write!(out, " team {team}"))?;
             writeln!(out)?;
-            balance
-                .iter()
-                .filter(|balance| balance.account.is_some() || balance.month_to_date.is_some() || balance.month_to_date_usage.is_some() || balance.generated_at.is_some())
-                .try_for_each(|balance| {
+            balance.iter().filter(|balance| balance.account.is_some() || balance.month_to_date.is_some() || balance.month_to_date_usage.is_some() || balance.generated_at.is_some()).try_for_each(
+                |balance| {
                     write!(out, "    balance")?;
                     balance.account.iter().try_for_each(|account| write!(out, " · account {account}"))?;
                     balance.month_to_date.iter().try_for_each(|amount| write!(out, " · month-to-date {amount}"))?;
                     balance.month_to_date_usage.iter().try_for_each(|amount| write!(out, " · usage {amount}"))?;
                     balance.generated_at.iter().try_for_each(|at| write!(out, " · {at}"))?;
                     writeln!(out)
-                })?;
+                },
+            )?;
             usage
         }
         Bill::Google { project, account, enabled, usage } => {
@@ -140,11 +139,7 @@ fn write_bill(out: &mut fmt::Formatter<'_>, bill: &Bill) -> fmt::Result {
             writeln!(out, "Hostinger · {} subscriptions", subscriptions.len())?;
             return subscriptions.iter().try_for_each(|subscription| {
                 write!(out, "    {}", subscription.id)?;
-                [subscription.name.as_deref(), subscription.status.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .filter(|part| !part.is_empty())
-                    .try_for_each(|part| write!(out, " · {part}"))?;
+                [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
                 subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next billing {at}"))?;
                 subscription.expires_at.iter().try_for_each(|at| write!(out, " · expires {at}"))?;
                 subscription.is_auto_renewed.iter().try_for_each(|renew| {

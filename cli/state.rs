@@ -3,11 +3,10 @@ use core::num::NonZero;
 
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::inspection;
 use zirbana::definition::Document;
 use zirbana::names::Name;
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::{DeploymentError, inspection};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::unit::Revision;
 

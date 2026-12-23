@@ -20,19 +20,19 @@ use zirbana::application::app_secret_input;
 use zirbana::definition::Document;
 use zirbana::identity::LOCAL;
 use zirbana::names::Name;
-use crate::observation::telemetry::Instrumentation;
-use zirbana_placement::connection::{Access, Bindings};
 use zirbana::process::Stop;
-use zirbana_terminal::process::{CapturedExit, Group};
+use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
+use zirbana_terminal::process::{CapturedExit, Group};
 use zirbana_terminal::pty::Pty;
 use zirbana_terminal::streams::Writer;
 use zirbana_terminal::tty::forward_signal;
 
 use crate::host::{Host, Run, processors};
 use crate::housekeeping::tended;
-use crate::plan::local_resources;
 use crate::local::{Session, started};
+use crate::observation::telemetry::Instrumentation;
+use crate::plan::local_resources;
 use crate::{Cancel, DeploymentError, Operation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -54,7 +54,9 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
     let holding = if parts.is_empty() {
         tended(&host.home, bound).await;
         Ok(None)
-    } else { Box::pin(started(document, host, &containers, &parts, None, bound)).await.map(Some) }?;
+    } else {
+        Box::pin(started(document, host, &containers, &parts, None, bound)).await.map(Some)
+    }?;
     let serving = holding.as_ref().map_or_else(Default::default, |held| crate::services::serving(&held.record));
     let shares = match bindings.connect(document, app, &serving, Access::Loopback, &BTreeMap::new()) {
         Ok(shares) => shares,
@@ -104,7 +106,11 @@ async fn session_failure(holding: Option<&mut Session>) -> DeploymentError {
 }
 
 pub async fn execute_captured(
-    run: &mut Run, document: &Document, app: &Name, command: &[OsString], host: &Host,
+    run: &mut Run,
+    document: &Document,
+    app: &Name,
+    command: &[OsString],
+    host: &Host,
     (input, stdout, stderr): (Option<&[u8]>, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
 ) -> Result<CapturedExit<Cancel>, DeploymentError> {
     let (mut command, mut holding) = run.bounded(async || prepare(document, app, command, host).await).await?;

@@ -14,20 +14,20 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
-use zirbana_docker::endpoint::local;
-use zirbana_docker::project::SessionHome;
-use zirbana_docker::sweep::removed;
 use zirbana::host::SYSTEM;
 use zirbana::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use zirbana::process::Ready;
 use zirbana::service::Request;
+use zirbana_docker::endpoint::local;
+use zirbana_docker::project::SessionHome;
+use zirbana_docker::sweep::removed;
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::server::{Policy, Readiness};
 use zirbana_leases::{Client, Label, fixture};
 
-use crate::{DeploymentError, Exchange};
 use crate::fixture::{Lease, source_root};
 use crate::host::processors;
+use crate::{DeploymentError, Exchange};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -66,11 +66,7 @@ pub async fn attach(home: &Path, engine: &Path, stream: impl AsyncRead + AsyncWr
     (system.process(caller).and_then(Process::parent) == Some(runner)).ok_or_else(|| unlisted(caller, None))?;
     let start = system.process(runner).map(Process::start_time).filter(|&start| start > 0).ok_or_else(|| unlisted(runner, None))?;
     let namespace = cfg_select! {
-        target_os = "linux" => Some(
-            fs_err::metadata(format!("/proc/{runner}/ns/pid"))
-                .map(|held| std::os::unix::fs::MetadataExt::ino(&held))
-                .map_err(Failure::Namespace)?,
-        ),
+        target_os = "linux" => Some(fs_err::metadata(format!("/proc/{runner}/ns/pid")).map(|held| std::os::unix::fs::MetadataExt::ino(&held)).map_err(Failure::Namespace)?),
         _ => None,
     };
     let label = Label::from(zirbana_leases::Process { pid: runner.as_u32(), started_at: start, group: rustix::process::getpgrp().as_raw_pid().cast_unsigned(), pid_namespace: namespace });

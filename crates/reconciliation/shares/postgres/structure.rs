@@ -61,12 +61,14 @@ pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, ShareFail
             .into_iter()
             .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
             .filter_map(|entry| match entry {
-                Ok(entry) if entry.depth() == 0 && !entry.file_type().is_dir() =>
-                    Some(Err(io::Error::new(io::ErrorKind::NotADirectory, root.display().to_string()).into())),
+                Ok(entry) if entry.depth() == 0 && !entry.file_type().is_dir() => Some(Err(io::Error::new(io::ErrorKind::NotADirectory, root.display().to_string()).into())),
                 Ok(entry) if entry.file_type().is_file() && sql(entry.path()) => Some(Ok(entry)),
                 Ok(_) => None,
-                Err(error) if error.depth() > 0 && error.io_error().is_some_and(|source| source.kind() == io::ErrorKind::NotFound)
-                    && error.path().is_some_and(|path| !sql(path) && fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())) => None,
+                Err(error)
+                    if error.depth() > 0
+                        && error.io_error().is_some_and(|source| source.kind() == io::ErrorKind::NotFound)
+                        && error.path().is_some_and(|path| !sql(path) && fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())) =>
+                    None,
                 Err(source) => Some(Err(ShareFailure::Folder { folder: root.clone(), source })),
             })
             .map(|entry| {
@@ -196,9 +198,10 @@ impl SchemaPlan {
             Object::Schema => edge.prerequisite == path,
             Object::Column => edge.column.as_deref() == Some(path),
             Object::Relation | Object::Type => edge.kind == kind && edge.object == path,
-            Object::Routine => edge.kind == kind && edge.object == path && edge.signature.as_deref().is_none_or(|signature| {
-                sql.is_none_or(|statement| statement.is_empty() || statement.trim_end().trim_end_matches(';').ends_with(signature))
-            }),
+            Object::Routine =>
+                edge.kind == kind
+                    && edge.object == path
+                    && edge.signature.as_deref().is_none_or(|signature| sql.is_none_or(|statement| statement.is_empty() || statement.trim_end().trim_end_matches(';').ends_with(signature))),
         });
         removed.map(|(_, path, _)| path).or_else(|| {
             let column = edge.column.as_deref()?;
@@ -234,12 +237,16 @@ struct Dependency {
 
 impl Dependency {
     fn retained(&self, path: &str, wanted: &Self) -> bool {
-        self.dependent == wanted.dependent && match &self.through {
-            Some(through) => wanted.through.is_none() && self.prerequisite == wanted.prerequisite && self.view == wanted.view && through == &wanted.object,
-            None => self.prerequisite == wanted.prerequisite
-                && self.kind == wanted.kind && self.object == wanted.object && self.signature == wanted.signature
-                && (self.column.as_deref() != Some(path) || self.column == wanted.column),
-        }
+        self.dependent == wanted.dependent
+            && match &self.through {
+                Some(through) => wanted.through.is_none() && self.prerequisite == wanted.prerequisite && self.view == wanted.view && through == &wanted.object,
+                None =>
+                    self.prerequisite == wanted.prerequisite
+                        && self.kind == wanted.kind
+                        && self.object == wanted.object
+                        && self.signature == wanted.signature
+                        && (self.column.as_deref() != Some(path) || self.column == wanted.column),
+            }
     }
 }
 
@@ -252,23 +259,20 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn order<'schema>(
-        &'schema self,
-        desired: &'schema Self,
-        database: &str,
-        mut plans: BTreeMap<&'schema str, SchemaPlan>,
-        allow: &BTreeSet<SchemaRisk>,
-    ) -> Result<Vec<SchemaPlan>, ShareFailure> {
+    pub fn order<'schema>(&'schema self, desired: &'schema Self, database: &str, mut plans: BTreeMap<&'schema str, SchemaPlan>, allow: &BTreeSet<SchemaRisk>) -> Result<Vec<SchemaPlan>, ShareFailure> {
         let denied = plans.values().flat_map(SchemaPlan::hazards).filter(|risk| !allow.contains(&risk.kind)).cloned().collect();
         if let Some(hazards) = NEVec::try_from_vec(denied) {
             return Err(ShareFailure::SchemaHazards { database: database.to_owned(), hazards });
         }
         plans.retain(|_, plan| plan.executable());
         let mut graph = DiGraphMap::<_, ()>::new();
-        plans.keys().rev().for_each(|&schema| { graph.add_node(schema); });
+        plans.keys().rev().for_each(|&schema| {
+            graph.add_node(schema);
+        });
         let changes = desired.edges.iter().filter(|edge| {
-            edge.through.is_none() && plans.contains_key(edge.dependent.as_str()) && plans.get(edge.prerequisite.as_str())
-                .is_some_and(|plan| !self.edges.contains(edge) || plan.affected(edge).is_some())
+            edge.through.is_none()
+                && plans.contains_key(edge.dependent.as_str())
+                && plans.get(edge.prerequisite.as_str()).is_some_and(|plan| !self.edges.contains(edge) || plan.affected(edge).is_some())
         });
         graph.extend(changes.map(|edge| (edge.prerequisite.as_str(), edge.dependent.as_str())));
         let releases = self.edges.iter().filter_map(|edge| {
@@ -284,9 +288,7 @@ impl Catalog {
                 graph.add_edge(edge.dependent.as_str(), edge.prerequisite.as_str(), ());
             }
         }
-        let refusals = blocked.into_iter().map(|(object, dependent)| ShareFailure::SchemaDependency {
-            database: database.to_owned(), object: object.to_owned(), dependent: dependent.to_owned(),
-        });
+        let refusals = blocked.into_iter().map(|(object, dependent)| ShareFailure::SchemaDependency { database: database.to_owned(), object: object.to_owned(), dependent: dependent.to_owned() });
         if let Some(failures) = NEVec::try_from_vec(refusals.collect()) {
             return Err(ShareFailure::independent(failures));
         }

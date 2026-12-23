@@ -118,8 +118,7 @@ async fn inspect_disk(manager: &ResourceManager, url: &Url, disk: &Identity, own
     let () = match (ownership, found.tag(ALLOCATION_LABEL)) {
         (Ownership::Expected(Some(owner)), actual) if actual != Some(owner.to_string().as_str()) =>
             Err(sdk(Provider::Azure, "observe Azure managed disk ownership")(format!("{} does not belong to {owner}", disk.id))),
-        (Ownership::Expected(None), Some(actual)) =>
-            Err(sdk(Provider::Azure, "observe Azure managed disk ownership")(format!("{} already belongs to {actual}", disk.id))),
+        (Ownership::Expected(None), Some(actual)) => Err(sdk(Provider::Azure, "observe Azure managed disk ownership")(format!("{} already belongs to {actual}", disk.id))),
         _ => Ok(()),
     }?;
     let etag = found.etag.clone().or_else(|| response.headers().get_optional_str(&ETAG).map(str::to_owned));
@@ -171,7 +170,11 @@ pub(in crate::compute) async fn attachment(
             if same_id(managed(current), Some(&disk.id)) && lun.is_none_or(|lun| lun == current.lun) && !same_id(current.delete_option.as_deref(), Some("Delete")) =>
             return Ok(None),
         (AttachmentChange::Attach { .. }, Some(current)) => {
-            let reason = if same_id(managed(current), Some(&disk.id)) { format!("{} already attaches {} at LUN {} with delete option {}", machine.id, disk.id, current.lun, current.delete_option.as_deref().unwrap_or("unspecified")) } else { format!("{} already has another attachment at LUN {}", machine.id, current.lun) };
+            let reason = if same_id(managed(current), Some(&disk.id)) {
+                format!("{} already attaches {} at LUN {} with delete option {}", machine.id, disk.id, current.lun, current.delete_option.as_deref().unwrap_or("unspecified"))
+            } else {
+                format!("{} already has another attachment at LUN {}", machine.id, current.lun)
+            };
             return Err(sdk(Provider::Azure, "attach the managed data disk")(reason));
         }
         (AttachmentChange::Attach { lun }, None) => {

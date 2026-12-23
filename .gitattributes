@@ -1,7 +1,6 @@
-zirbana.schema.json linguist-generated
-packages/javascript/zirbana/generated/** linguist-generated
-packages/python/zirbana/python/zirbana/_generated/** linguist-generated
+sdks/typescript/zirbana/generated/** linguist-generated
+sdks/python/zirbana/python/zirbana/_generated/** linguist-generated
 Cargo.lock linguist-generated
 pnpm-lock.yaml linguist-generated
 uv.lock linguist-generated
-nix/pgschema-*.patch whitespace=-space-before-tab,-blank-at-eol
+images/postgres/pgschema*.patch whitespace=-space-before-tab,-blank-at-eol

@@ -7,24 +7,24 @@ use std::collections::BTreeMap;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use tokio::net::UnixStream;
-use zirbana_docker::project::project;
-use zirbana::literal;
 use zirbana::definition::Document;
 use zirbana::host::SYSTEM;
+use zirbana::host::paths::EngineHome;
 use zirbana::identity::LOCAL;
+use zirbana::literal;
 use zirbana::local::Container;
 use zirbana::names::Name;
 use zirbana::process::{Keep, Restart, Start};
-use zirbana::host::paths::EngineHome;
-use zirbana_placement::services::Instance;
+use zirbana_docker::project::project;
 use zirbana_leases::{Client, Label};
-use zirbana_state::record::Record;
+use zirbana_placement::services::Instance;
 use zirbana_service_manager::endpoint::Endpoint;
+use zirbana_state::record::Record;
 
 use crate::application::process::Launch;
-use crate::rollout::{LocalApply, applied_services, start_guest, holding_project, install_engine};
 use crate::host::Host;
 use crate::plan::{Mode, agent, docker, local_daemons, local_resources, prepare_guest};
+use crate::rollout::{LocalApply, applied_services, holding_project, install_engine, start_guest};
 use crate::services::Services;
 use crate::session::held;
 use crate::worker::{Maintenance, routes};
@@ -144,7 +144,10 @@ pub(crate) async fn started(
     OptionFuture::from(daemons.map(|planned| planned.apply(Endpoint::Here(SYSTEM), &host.home, bound))).await.transpose()?;
     let work = work.start(&record)?;
     let launched = OptionFuture::from(
-        runtime.as_ref().zip(applications).map(|((docker, daemon, _holding), definition)| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, instances, &record, bound))),
+        runtime
+            .as_ref()
+            .zip(applications)
+            .map(|((docker, daemon, _holding), definition)| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, instances, &record, bound))),
     )
     .await
     .transpose();

@@ -15,11 +15,11 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
-use tokio::time::Instant;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 use tempfile::TempDir;
+use tokio::time::Instant;
 
 // --- [PROCESSES] -----------------------------------------------------------------------
 

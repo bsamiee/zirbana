@@ -7,9 +7,9 @@ use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, 
 use bollard::query_parameters::{CreateContainerOptions, LogsOptions};
 use futures::TryStreamExt;
 use tokio::time::timeout;
+use zirbana_docker::DockerError;
 use zirbana_docker::command::Exit;
 use zirbana_docker::endpoint::Docker;
-use zirbana_docker::DockerError;
 use zirbana_docker::project::{Label, Project, labels};
 use zirbana_docker::rollout::warned;
 

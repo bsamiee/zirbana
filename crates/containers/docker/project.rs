@@ -81,8 +81,7 @@ impl Project {
         }
         let Some(logical) = labelled(labels, Label::Name) else { return false };
         let mut names = held.names.iter().flatten().map(|name| name.strip_prefix('/').unwrap_or(name));
-        let canonical_replica =
-            |suffix: &str| matches!(suffix.as_bytes(), [b'1'..=b'9', digits @ ..] if digits.iter().all(u8::is_ascii_digit)) && suffix.parse::<NonZero<usize>>().is_ok();
+        let canonical_replica = |suffix: &str| matches!(suffix.as_bytes(), [b'1'..=b'9', digits @ ..] if digits.iter().all(u8::is_ascii_digit)) && suffix.parse::<NonZero<usize>>().is_ok();
         match labelled(labels, Label::Application) {
             Some(process) if labelled(labels, Label::Session).is_some() && !logical.starts_with(RESOURCE_PREFIX) => {
                 let prefix = format!("{RESOURCE_PREFIX}{self}.app.{process}");

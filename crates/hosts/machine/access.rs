@@ -266,12 +266,7 @@ async fn cloud_init(connection: &Connection) -> Result<CloudInit, SshError> {
         0 => Ok(CloudInit::Complete),
         2 => Ok(CloudInit::Degraded { detail: combined(response.stdout, &response.stderr) }),
         127 if response.stderr.is_empty() && response.stdout.is_empty() => Ok(CloudInit::Absent),
-        status => Err(SshError::Exited {
-            host: connection.host().to_owned(),
-            command: "cloud-init status --wait --long".to_owned(),
-            status,
-            said: combined(response.stdout, &response.stderr),
-        }),
+        status => Err(SshError::Exited { host: connection.host().to_owned(), command: "cloud-init status --wait --long".to_owned(), status, said: combined(response.stdout, &response.stderr) }),
     }
 }
 

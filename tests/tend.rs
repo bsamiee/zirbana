@@ -12,10 +12,6 @@ use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, Network, Volu
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_docker::deadline::Record;
-use zirbana_docker::DockerError;
-use zirbana_docker::project::SessionHome;
-use zirbana_docker::sweep::{SessionObjects, Sweep, Observation, renewing, swept};
 use zirbana::definition::DocumentError;
 use zirbana::errors::Refusal;
 use zirbana::host::Os;
@@ -23,6 +19,10 @@ use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
 use zirbana_build::ImageError;
 use zirbana_build::snapshot::{Entry, read_snapshots, remove_snapshots};
+use zirbana_docker::DockerError;
+use zirbana_docker::deadline::Record;
+use zirbana_docker::project::SessionHome;
+use zirbana_docker::sweep::{Observation, SessionObjects, Sweep, renewing, swept};
 use zirbana_placement::resources::resolved;
 use zirbana_service_manager::SupervisorError;
 use zirbana_service_manager::housekeeping::{Held, Trim, housekeeping, plan_trim, timer};
@@ -90,10 +90,7 @@ fn expiration_uses_the_record_in_force_and_preserves_the_evidence_for_removal() 
             expiring("at-now", "2026-11-24T12:00:00Z", &original),
             expiring("file-ahead", "2026-11-24T11:00:00Z", &original),
             expiring("file-past", "2026-11-25T12:00:00Z", &revised),
-            ContainerSummary {
-                names: Some(vec!["/zirbana.tools.local.filed-by-name".to_owned()]),
-                ..expiring("filed-by-name", "2026-11-24T11:00:00Z", &original)
-            },
+            ContainerSummary { names: Some(vec!["/zirbana.tools.local.filed-by-name".to_owned()]), ..expiring("filed-by-name", "2026-11-24T11:00:00Z", &original) },
             expiring("file-unreadable", "2026-11-24T11:00:00Z", &original),
             expiring("unreadable-label", "soon", &revised),
             ContainerSummary { id: None, ..expiring("missing-id", "2026-11-24T11:00:00Z", &original) },
@@ -155,10 +152,7 @@ fn session_sweep_groups_abandoned_objects_by_home_and_engine() -> Result<(), Doc
     };
     let objects = SessionObjects { containers: set(&["abandoned-container"]), networks: set(&["abandoned-network"]), volumes: set(&["abandoned-volume"]) };
     let prerelease = SessionObjects { containers: set(&["other-abandoned-container"]), networks: set(&["other-abandoned-network"]), volumes: set(&["other-abandoned-volume"]) };
-    let expected = Sweep {
-        sessions: BTreeMap::from([("1.4.2".to_owned(), objects), ("1.5.1-rc.1".to_owned(), prerelease), ("1.6.0".to_owned(), SessionObjects::default())]),
-        ..Sweep::default()
-    };
+    let expected = Sweep { sessions: BTreeMap::from([("1.4.2".to_owned(), objects), ("1.5.1-rc.1".to_owned(), prerelease), ("1.6.0".to_owned(), SessionObjects::default())]), ..Sweep::default() };
     assert_eq!(swept(&observed, NOW), expected, "a lock without a socket keeps its engine, and a stale socket without objects remains removable");
     Ok(())
 }
@@ -258,12 +252,15 @@ fn declared_log_policy_survives_rendering_for_launchd() -> Result<(), Failure> {
     let jobs = itertools::process_results(daemons.iter().map(|daemon| files(os, &prefix, daemon, home.as_ref())), |rendered| {
         rendered.flatten().map(|(path, file)| (path, file.bytes)).collect::<BTreeMap<_, _>>()
     })?;
-    let rendered = jobs.values().map(|bytes| {
-        let plist: plist::Value = plist::from_bytes(bytes)?;
-        let size = plist.as_dictionary().and_then(|fields| fields.get("ZirbanaLogsMaxSize")).and_then(plist::Value::as_unsigned_integer);
-        let count = plist.as_dictionary().and_then(|fields| fields.get("ZirbanaLogsMaxFiles")).and_then(plist::Value::as_unsigned_integer);
-        Ok::<_, plist::Error>((size, count))
-    }).collect::<Result<Vec<_>, _>>()?;
+    let rendered = jobs
+        .values()
+        .map(|bytes| {
+            let plist: plist::Value = plist::from_bytes(bytes)?;
+            let size = plist.as_dictionary().and_then(|fields| fields.get("ZirbanaLogsMaxSize")).and_then(plist::Value::as_unsigned_integer);
+            let count = plist.as_dictionary().and_then(|fields| fields.get("ZirbanaLogsMaxFiles")).and_then(plist::Value::as_unsigned_integer);
+            Ok::<_, plist::Error>((size, count))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rendered, [(Some(1_048_576), Some(3))], "launchd receives the declared byte and file limits as plist integers");
     let held = Held {
         jobs,
@@ -287,10 +284,7 @@ fn orphan_logs_are_removed_only_with_complete_job_evidence() {
         jobs: BTreeMap::from([
             (PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.sync.plist"), plist("zirbana.tools.local.sync", LIMIT)),
             (PathBuf::from("/Users/dev/.zirbana/daemons/zirbana.tools.local.manual.plist"), plist("zirbana.tools.local.manual", "")),
-            (
-                PathBuf::from("/Users/other/Library/LaunchAgents/zirbana.tools.local.foreign.plist"),
-                plist("zirbana.tools.local.foreign", LIMIT),
-            ),
+            (PathBuf::from("/Users/other/Library/LaunchAgents/zirbana.tools.local.foreign.plist"), plist("zirbana.tools.local.foreign", LIMIT)),
         ]),
         logs: sized(&[
             ("zirbana.tools.local.sync.log", 1_048_577),
@@ -343,8 +337,7 @@ fn journal_units_keep_their_engine_but_only_the_session_writes_a_file_on_linux()
     let held = Held {
         copies: BTreeMap::from([("1.4.2".to_owned(), program), ("1.4.1".to_owned(), unused.clone())]),
         jobs: BTreeMap::from([
-            (home.join(".config/systemd/user/zirbana.tools.local.sync.service"),
-                format!("[Service]\nExecStart=/opt/sync\nExecStartPost=+:\"{exec}\" probe\nStandardOutput=journal\n").into_bytes()),
+            (home.join(".config/systemd/user/zirbana.tools.local.sync.service"), format!("[Service]\nExecStart=/opt/sync\nExecStartPost=+:\"{exec}\" probe\nStandardOutput=journal\n").into_bytes()),
             (home.join(".zirbana/daemons/zirbana.tools.local.sync.env"), format!("TOOL=\"{}\"\n", unused.display()).into_bytes()),
         ]),
         logs: sized(&[("zirbana.tools.local.sync.log", 50_000_001), ("zirbana.tools.local.sync.log.1", 1), ("zirbana.tools.local.gone.log", 1), ("session.log", 50_000_001), ("session.log.1", 1)]),
@@ -363,7 +356,12 @@ fn own_copy_the_timer_runs_stays_and_every_other_goes(#[case] os: Os, #[case] ho
     let prefix = format!("{engine}-old");
     let copies = [prefix.as_str(), engine, "1.4.2"].map(|version| (version.to_owned(), home.join(format!(".zirbana/engine/{version}/zirbana"))));
     let held = Held { copies: copies.into(), jobs: timer(os, EngineHome::User(home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(), ..Held::default() };
-    assert_eq!(plan_trim(os, EngineHome::User(home), &held), Trim { copies: set(&["1.4.2", &prefix]), ..Trim::default() }, "retain only the executable named by the native timer on {os:?} under {}", home.display());
+    assert_eq!(
+        plan_trim(os, EngineHome::User(home), &held),
+        Trim { copies: set(&["1.4.2", &prefix]), ..Trim::default() },
+        "retain only the executable named by the native timer on {os:?} under {}",
+        home.display()
+    );
     Ok(())
 }
 
@@ -380,10 +378,11 @@ fn own_timer_log_past_the_default_limit_is_rotated_and_kept_while_its_list_names
     held.logs.insert(format!("{name}.log"), 50_000_001);
     let exceeded = plan_trim(Os::Macos, EngineHome::User(home), &held);
     let removed = set(&[format!("{name}.log.1").as_str()]);
-    assert_eq!((boundary, exceeded), (
-        Trim { removed: removed.clone(), ..Trim::default() },
-        Trim { rotated: truncated(&[&name]), removed, ..Trim::default() },
-    ), "the timer retains one log and truncates only after the 50 MB limit");
+    assert_eq!(
+        (boundary, exceeded),
+        (Trim { removed: removed.clone(), ..Trim::default() }, Trim { rotated: truncated(&[&name]), removed, ..Trim::default() },),
+        "the timer retains one log and truncates only after the 50 MB limit"
+    );
     Ok(())
 }
 
@@ -411,9 +410,7 @@ async fn snapshot_cleanup_preserves_published_worktrees_and_the_full_staging_win
         fs_err::File::open(path)?.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
     })?;
     fs_err::write(cache.join(".ordinary-file"), b"unrelated")?;
-    let expired = |seen: BTreeMap<_, Entry>, now| {
-        seen.into_iter().filter_map(move |(key, entry)| entry.ended(now, retention).then_some(key)).collect::<BTreeSet<_>>()
-    };
+    let expired = |seen: BTreeMap<_, Entry>, now| seen.into_iter().filter_map(move |(key, entry)| entry.ended(now, retention).then_some(key)).collect::<BTreeSet<_>>();
     let before = expired(read_snapshots(&cache).await?, NOW);
     let after = expired(read_snapshots(&cache).await?, NOW + SignedDuration::from_nanos(1));
     assert_eq!((before.clone(), after), (set(&["deleted", "old"]), set(&["boundary", "deleted", "old"])), "published roots use reachability, staging expires strictly after its write window");

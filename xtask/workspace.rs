@@ -17,9 +17,9 @@ use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 use semver::{Version, VersionReq};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 use validated::Validated;
+use zirbana::definition::Document;
 use zirbana_bindings::Artifact;
 use zirbana_bindings::declaration::{Bindings, Language, RenderOptions};
-use zirbana::definition::Document;
 
 use crate::artifacts::{self, Edit};
 use crate::errors::Failure;
@@ -66,8 +66,8 @@ pub(crate) fn write(workspace: &Metadata, version: Option<&Version>, preview: bo
 
 fn package_folder(root: &Path, language: Language) -> PathBuf {
     root.join(match language {
-        Language::TypeScript => "packages/javascript/zirbana",
-        Language::Python => "packages/python/zirbana",
+        Language::TypeScript => "sdks/typescript/zirbana",
+        Language::Python => "sdks/python/zirbana",
     })
 }
 
@@ -75,11 +75,8 @@ fn declarations(root: &Path, version: &str) -> Result<Vec<Edit>, Failure> {
     let languages = [Language::TypeScript, Language::Python];
     let schema = Document::schema();
     let rendered = Bindings::compile(&schema).and_then(|bindings| bindings.render_all(languages, &RenderOptions { version: Some(version) })).map_err(Failure::Codegen)?;
-    let written = rendered
-        .into_iter()
-        .flat_map(|(language, files)| files.into_iter().map(move |Artifact { path, source }| (package_folder(root, language).join(path), source)))
-        .chain([(root.join("zirbana.schema.json"), format!("{}\n", serde_json::to_string_pretty(&schema)?))])
-        .collect::<BTreeMap<_, _>>();
+    let written =
+        rendered.into_iter().flat_map(|(language, files)| files.into_iter().map(move |Artifact { path, source }| (package_folder(root, language).join(path), source))).collect::<BTreeMap<_, _>>();
     let generated = languages.map(|language| BString::from(format!(":(literal,attr:linguist-generated){}", package_folder(root, language).display())));
     let obsolete = match gix::discover(root) {
         Ok(repository) => stale(root, &repository, &generated, &written, |bytes| languages.iter().any(|language| bytes.starts_with(language.header().as_bytes())))?,

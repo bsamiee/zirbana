@@ -139,7 +139,9 @@ fn inventory(answer: &[u8], inventory: &'static str) -> Result<Inventory, ShareF
         }
         .map_err(decode)?;
         match counts.entry((schema, relation)) {
-            Entry::Vacant(row) => { row.insert(count); }
+            Entry::Vacant(row) => {
+                row.insert(count);
+            }
             Entry::Occupied(row) => {
                 let (namespace, name) = row.key().clone();
                 return Err(ShareFailure::RecoveryDuplicate { inventory, schema: namespace, relation: name });

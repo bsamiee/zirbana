@@ -12,10 +12,6 @@ use itertools::{Either, Itertools};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
 use strum::VariantArray;
-use zirbana_docker::archive::{read, written};
-use zirbana_docker::endpoint::{Docker, Reach};
-use zirbana_docker::DockerError;
-use zirbana_docker::project::Project;
 use zirbana::catalog::postgres::{EngineRole, LIMITS, POOLER, POOLER_PORT, PORT, engine_role};
 use zirbana::catalog::traefik::BUCKETS;
 use zirbana::catalog::{Member, ports};
@@ -25,6 +21,10 @@ use zirbana::identity::Kind;
 use zirbana::names::Name;
 use zirbana::process::Ready;
 use zirbana::secret::Generated;
+use zirbana_docker::DockerError;
+use zirbana_docker::archive::{read, written};
+use zirbana_docker::endpoint::{Docker, Reach};
+use zirbana_docker::project::Project;
 use zirbana_placement::services::spelled;
 use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::server::Address;
@@ -36,8 +36,7 @@ use zirbana_shares::traefik::Routes;
 use zirbana_ssh::forward::Forward;
 use zirbana_state::record::ShareCredentials;
 
-use crate::DriverError;
-use crate::structure;
+use crate::{DriverError, structure};
 
 #[derive(Debug)]
 pub enum ShareRequests<'request> {
@@ -57,9 +56,7 @@ impl<'record> StoredService<'_, 'record> {
         self.record.ports.get(&container).copied().ok_or_else(|| ShareFailure::Unported { instance: self.name.clone(), port: container })
     }
 
-    async fn redis(&self) -> Result<redis::Server, ShareFailure> {
-        redis::Server::connect(self.port(zirbana::catalog::redis::PORT)?, self.secret(Generated::Password)?, Ready::within().into()).await
-    }
+    async fn redis(&self) -> Result<redis::Server, ShareFailure> { redis::Server::connect(self.port(zirbana::catalog::redis::PORT)?, self.secret(Generated::Password)?, Ready::within().into()).await }
 
     fn secret(&self, word: Generated) -> Result<&'record SecretString, ShareFailure> { self.record.secrets.get(&word).ok_or_else(|| ShareFailure::Unkept { instance: self.name.clone(), word }) }
 
@@ -173,10 +170,7 @@ exit 1"#;
         docker.output(&pooler, ExecConfig { cmd: Some(["sh", "-c", command].map(str::to_owned).into()), ..ExecConfig::default() }),
         postgres_space(docker, &target),
     );
-    let (limits, nofile) = match (
-        limits.map_err(DriverError::from),
-        process.map_err(DriverError::from).and_then(|bytes| zirbana_shares::postgres::pooler_nofile(&bytes).map_err(DriverError::from)),
-    ) {
+    let (limits, nofile) = match (limits.map_err(DriverError::from), process.map_err(DriverError::from).and_then(|bytes| zirbana_shares::postgres::pooler_nofile(&bytes).map_err(DriverError::from))) {
         (Ok(limits), Ok(nofile)) => (limits, nofile),
         (Err(first), Err(second)) => {
             let mut errors = NEVec::new(first);
@@ -204,7 +198,8 @@ exit 1"#;
         .steps
         .iter()
         .filter_map(|step| match step {
-            Change::Grant { database, .. } | Change::Own { database, .. } | Change::Extensions { database, .. } | Change::ExtensionPath { database, .. } | Change::Configure { database, .. } => Some(database.clone()),
+            Change::Grant { database, .. } | Change::Own { database, .. } | Change::Extensions { database, .. } | Change::ExtensionPath { database, .. } | Change::Configure { database, .. } =>
+                Some(database.clone()),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
@@ -288,9 +283,8 @@ pub(crate) async fn reconcile(
             let deadline = tokio::time::Instant::now() + core::time::Duration::from(Ready::within());
             let mut pauses = ConstantBuilder::default().without_max_times().build();
             let mut last = None;
-            let expired = |error: Option<DriverError>| {
-                NEVec::new(error.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")).into()))
-            };
+            let expired =
+                |error: Option<DriverError>| NEVec::new(error.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")).into()));
             loop {
                 match tokio::time::timeout_at(deadline, crate::ingress::local_query(docker, &proxy, "/api/rawdata")).await {
                     Ok(Ok(observed)) if wanted.buckets_loaded(&observed) => break,
@@ -308,7 +302,6 @@ pub(crate) async fn reconcile(
         }
     }
 }
-
 
 pub(crate) async fn reconcile_databases(
     docker: &Docker,

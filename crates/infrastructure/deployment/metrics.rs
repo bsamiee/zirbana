@@ -25,8 +25,8 @@ use zirbana::host::SYSTEM;
 use zirbana::identity::LOCAL;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::process::Ready;
 use zirbana::network::Endpoint;
+use zirbana::process::Ready;
 use zirbana_telemetry::errors::ScrapeFailure;
 use zirbana_telemetry::otlp::Batch;
 use zirbana_telemetry::prometheus::scrape;
@@ -38,10 +38,9 @@ mod snapshot;
 use snapshot::Snapshot;
 use zirbana::host::paths::{Directory, EngineHome, Location};
 
-use crate::DeploymentError;
 use crate::host::{Host, Run, processors};
 use crate::plan::Target;
-use crate::{inventory, remote};
+use crate::{DeploymentError, inventory, remote};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -287,8 +286,7 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
                 let home = EngineHome::User(&host.home);
                 let store = home.path(Location::Directory(Directory::Store));
                 let deadline = sampling.deadline();
-                let (docker, stored) =
-                    tokio::join!(timeout_at(deadline, zirbana_docker::endpoint::local(SYSTEM, home)), timeout_at(deadline, zirbana_state::file::read(&store, &document.backend)),);
+                let (docker, stored) = tokio::join!(timeout_at(deadline, zirbana_docker::endpoint::local(SYSTEM, home)), timeout_at(deadline, zirbana_state::file::read(&store, &document.backend)),);
                 let docker =
                     docker.map_err(|source| CollectionError::Deadline { operation: "reach local Docker", source })??.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
                 let stored = stored

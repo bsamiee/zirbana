@@ -26,11 +26,7 @@ pub(super) async fn recover(client: &Client, identity: Uuid) -> Result<Option<Ad
     let operation = "recover the EC2 Elastic IP";
     let token = identity.to_string();
     let response = client.describe_addresses().filters(filter(identity)).send().await.map_err(aws_error(operation))?;
-    unique(
-        response.addresses.into_iter().flatten().filter(|item| item.tags().iter().find(|tag| tag.key() == Some(ALLOCATION_LABEL)).and_then(Tag::value) == Some(token.as_str())),
-        &token,
-        operation,
-    )
+    unique(response.addresses.into_iter().flatten().filter(|item| item.tags().iter().find(|tag| tag.key() == Some(ALLOCATION_LABEL)).and_then(Tag::value) == Some(token.as_str())), &token, operation)
 }
 
 pub(super) async fn find(client: &Client, allocation: &str) -> Result<Option<Address>, VendorsError> {

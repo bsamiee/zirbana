@@ -1,6 +1,6 @@
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::io;
-use core::net::{Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
 use bollard::query_parameters::InspectImageOptions;
@@ -12,12 +12,12 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
+use zirbana::catalog::postgres::PORT;
+use zirbana::secret::Generated;
+use zirbana_build::ImageError;
+use zirbana_build::acquisition::observe_image;
 use zirbana_docker::endpoint::{Docker, observe_daemon};
 use zirbana_docker::project::Project;
-use zirbana::secret::Generated;
-use zirbana::catalog::postgres::PORT;
-use zirbana_build::acquisition::observe_image;
-use zirbana_build::ImageError;
 use zirbana_placement::PlanError;
 use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::recovery::{INVENTORY, Restored, Snapshot};
@@ -26,10 +26,10 @@ use zirbana_ssh::forward::Forward;
 use zirbana_state::record::{Instance, draw};
 
 use super::{BackupError, Database, remaining};
+use crate::continuity::Recovery;
 use crate::shares::{container, postgres_admin, postgres_port};
 use crate::structure::{HelperMode, with_helper, with_restoration};
 use crate::{DeploymentError, DriverError};
-use crate::continuity::Recovery;
 
 const DIRECTORY: &str = "/tmp/zirbana-postgres-snapshot";
 const DUMP: &str = "/tmp/zirbana-postgres-snapshot/database.dump";
@@ -67,7 +67,10 @@ pub(crate) async fn capture(
     let image = docker.inspect_image(&docker_image, None::<InspectImageOptions>).await.map_err(DriverError::from)?;
     let image = image.repo_digests.into_iter().flatten().find(|value| portable_reference(value).is_ok()).unwrap_or(docker_image);
     let file = NamedTempFile::new()?;
-    let forward = futures::future::OptionFuture::from(remote.map(|connection| connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, remote_port.get())).into()))).await.transpose()?;
+    let forward =
+        futures::future::OptionFuture::from(remote.map(|connection| connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, remote_port.get())).into())))
+            .await
+            .transpose()?;
     let port = forward.as_ref().map_or(remote_port, Forward::port);
     let captured = with_helper(docker, project, &database.instance, HelperMode::Client, remaining(deadline), async |helper| {
         let name = database.name.as_str();
@@ -114,10 +117,7 @@ pub(crate) async fn restore(
         Some(found) => found,
         None => {
             let reference = portable_reference(image)?;
-            let resolved = crate::plan::pulls([&reference], auth, NonZero::<usize>::MIN)
-                .await?
-                .remove(&reference)
-                .ok_or_else(|| ImageError::Unanswered { subject: image.clone() })?;
+            let resolved = crate::plan::pulls([&reference], auth, NonZero::<usize>::MIN).await?.remove(&reference).ok_or_else(|| ImageError::Unanswered { subject: image.clone() })?;
             resolved.acquire_for(docker, &platform).await?
         }
     };
@@ -135,13 +135,7 @@ pub(crate) async fn restore(
         match Restored::compare(&evidence, &catalog) {
             Ok(restored) => {
                 client.run("pg_amcheck", &["--install-missing", "--heapallindexed", "--checkunique"]).await?;
-                Ok(Ok(Recovery {
-                    instance: database.instance.clone(),
-                    database: database.name.clone(),
-                    captured: metadata.captured,
-                    source_system: metadata.source_system,
-                    restored,
-                }))
+                Ok(Ok(Recovery { instance: database.instance.clone(), database: database.name.clone(), captured: metadata.captured, source_system: metadata.source_system, restored }))
             }
             Err(failures) => Ok(Err(failures)),
         }

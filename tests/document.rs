@@ -13,8 +13,7 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rstest::rstest;
 use serde_json::{Value, json};
 use serde_path_to_error::Error;
-use zirbana::definition::{Document, Project, Schema};
-use zirbana::definition::DocumentError;
+use zirbana::definition::{Document, DocumentError, Project, Schema};
 use zirbana::errors::{Refusal, Rule, Subject};
 use zirbana::identity::Kind;
 use zirbana::names::Name;
@@ -71,16 +70,20 @@ fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> R
         "delivery":{"github.delivery":{"production":"environment:missing","preview":{"environment":"environment:missing","lifetime":"PT24H"}}}
     }"#;
     let Err(DocumentError::Rules { diagnostics, .. }) = project(text) else { return Err("expected delivery and storage refusals".into()) };
-    let sites = Sites::read(br#"[
+    let sites = Sites::read(
+        br#"[
         [[],"backend.ts",1],
         [["state"],"backend.ts",2],
         [["environments",0,"backup"],"backend.ts",3],
         [["delivery","github.delivery","production"],"backend.ts",4],
         [["delivery","github.delivery","preview","environment"],"backend.ts",5]
-    ]"#)?;
-    let found = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).map(|located| {
-        (located.site.map(|site| site.1.get()), located.related.iter().map(|site| site.1.get()).collect::<Vec<_>>())
-    }).collect::<Vec<_>>();
+    ]"#,
+    )?;
+    let found = diagnostics
+        .into_nonempty_iter()
+        .map(|diagnostic| sites.locate(diagnostic))
+        .map(|located| (located.site.map(|site| site.1.get()), located.related.iter().map(|site| site.1.get()).collect::<Vec<_>>()))
+        .collect::<Vec<_>>();
     assert_eq!(found, [(Some(3), vec![2]), (Some(4), vec![5])]);
     Ok(())
 }

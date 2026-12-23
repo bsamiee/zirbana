@@ -19,9 +19,9 @@ use zirbana::names::VariableName;
 use zirbana::registry::{DOCKER_AUTH_CONFIG, Registry};
 use zirbana::secret::Secret;
 use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth};
-use zirbana_build::{Call, ImageError};
 use zirbana_build::registry::manifest::Variant;
 use zirbana_build::registry::{self, AuthConfigError};
+use zirbana_build::{Call, ImageError};
 
 use super::{GHCR_PRIVATE, GHCR_REFUSED, HUB_PRIVATE, configured, credential};
 
@@ -31,13 +31,7 @@ const GHCR_PUBLIC: &str = "ghcr.io/containerd/busybox:1.36";
 const HUB_ABSENT: &str = "docker.io/bsamiee/zirbana-trial-absent:1";
 const DEADLINE: Duration = Duration::from_secs(30);
 
-async fn published(
-    client: &Client,
-    reference: &Reference,
-    auth: &secrets::RegistryAuth,
-    digest: &str,
-    manifest: OciManifest,
-) -> Result<Vec<Variant>, Box<dyn core::error::Error>> {
+async fn published(client: &Client, reference: &Reference, auth: &secrets::RegistryAuth, digest: &str, manifest: OciManifest) -> Result<Vec<Variant>, Box<dyn core::error::Error>> {
     match manifest {
         OciManifest::Image(image) => {
             let mut bytes = Vec::new();
@@ -55,17 +49,12 @@ async fn published(
         OciManifest::ImageIndex(index) => {
             let linux = index.manifests.into_iter().filter_map(|entry| {
                 let platform = entry.platform?;
-                (platform.os == Os::Linux && entry.artifact_type.is_none() && matches!(entry.media_type.as_str(), OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE))
-                    .then_some((entry.digest, platform))
+                (platform.os == Os::Linux && entry.artifact_type.is_none() && matches!(entry.media_type.as_str(), OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE)).then_some((entry.digest, platform))
             });
             try_join_all(linux.map(async |(digest, platform)| {
                 let pinned = reference.clone_with_digest(digest.clone());
                 let (child, _) = client.pull_image_manifest(&pinned, auth).await?;
-                Ok::<_, Box<dyn core::error::Error>>(Variant {
-                    platform: serde_json::from_value(serde_json::to_value(platform)?)?,
-                    manifest: digest.parse()?,
-                    config: child.config.digest.parse()?,
-                })
+                Ok::<_, Box<dyn core::error::Error>>(Variant { platform: serde_json::from_value(serde_json::to_value(platform)?)?, manifest: digest.parse()?, config: child.config.digest.parse()? })
             }))
             .await
         }
