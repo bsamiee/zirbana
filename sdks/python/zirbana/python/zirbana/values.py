@@ -1,3 +1,5 @@
+"""Values the generated builders return, and the document they serialize into."""
+
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 import copy
@@ -34,19 +36,25 @@ class _Written(dict[str, object]):
 
 
 class Declared(_Written):
+    """Record a `backend(...)` call returned."""
+
     __slots__ = ()
 
 
 class Row[R](_Written):
+    """Record of a map field and the reference other builders print for it."""
+
     __slots__ = ("reference",)
     reference: R
 
     def __init__(self, row: Mapping[str, object], reference: R, /) -> None:
+        """Copy `row` and hold its reference."""
         super().__init__(row)
         self.reference = reference
 
     @staticmethod
     def of[S](row: Mapping[str, object], reference: S, builder: str, field: str, /) -> Row[S]:
+        """Attach a reference to a stated row, refusing any other value."""
         match row:
             case Mapping():
                 return Row(row, reference)
@@ -60,6 +68,8 @@ class _Word(str):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Accepted:
+    """Values a builder argument takes as a reference."""
+
     kinds: tuple[str, ...] = ()
     rows: bool = False
     builders: tuple[tuple[_Builder, str], ...] = ()
@@ -69,6 +79,7 @@ class Accepted:
 
     @property
     def wanted(self) -> str:
+        """Text a refusal names the accepted values by."""
         return _listed((
             *((f"{_listed(self.kinds)} as a builder returned it",) if self.kinds else ()),
             *(("a row as a builder returned it",) if self.rows else ()),
@@ -95,6 +106,7 @@ def _listed(items: Sequence[str], /) -> str:
 
 
 def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
+    """Hold the line that wrote a record or a word."""
     match value:
         case dict():
             return cast("V", kind(value))
@@ -105,12 +117,14 @@ def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
 
 
 def named(word: str, name: object, builder: str, part: str, /) -> str:
+    """Join a kind and a name into an identity."""
     if not isinstance(name, str):
         raise _refused(builder, part, "text", name)
     return f"{word}:{name}"
 
 
 def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, Row[R]]:
+    """Attach to each row the reference its key gives it."""
     match rows:
         case Mapping():
             return frozendict((key, Row.of(row, of(key), builder, f"{field}.{key}")) for key, row in rows.items())
@@ -119,6 +133,8 @@ def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], 
 
 
 def project[Wire](values: Mapping[str, Wire | Row[Wire]], /) -> Mapping[str, Wire]:
+    """Replace each attached row by its reference."""
+
     def attached(value: Wire | Row[Wire]) -> TypeIs[Row[Wire]]:
         return isinstance(value, Row)
 
@@ -126,6 +142,7 @@ def project[Wire](values: Mapping[str, Wire | Row[Wire]], /) -> Mapping[str, Wir
 
 
 def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> object:
+    """Return the reference a value prints, refusing one the argument does not accept."""
     match value:
         case [*items] if accepted.each is not None:
             return tuple(refer(item, accepted.each, builder, field) for item in items)
@@ -144,6 +161,7 @@ def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> obj
 
 
 def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str | None]], /) -> V:
+    """Replace a value held under one key by that key at each path."""
     owned = tuple((id(kept), key) for key, kept in (keys or {}).items() if isinstance(kept, _Written | _Word))
     counted = Counter(holder for holder, _ in owned)
     key_of = {holder: key for holder, key in owned if counted[holder] == 1}
@@ -167,13 +185,14 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
 
 
 def serialize(value: object, root: Path, /) -> tuple[object, list[_Position]]:
+    """Return the JSON document of a value and the written line of each record in it."""
     active: set[int] = set()
     sites: list[_Position] = []
 
     def walk(node: object, path: tuple[object, ...]) -> object:
-        match node:
-            case _Written(site=(file, line)):
-                sites.append((path, os.path.relpath(file, root), line))
+        if isinstance(node, _Written) and node.site is not None:
+            file, line = node.site
+            sites.append((path, os.path.relpath(file, root), line))
         match node:
             case Mapping() | [*_]:
                 identity = id(node)

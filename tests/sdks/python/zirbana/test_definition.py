@@ -8,6 +8,7 @@ import sys
 from textwrap import dedent
 import tomllib
 import pytest
+import zirbana
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
@@ -15,8 +16,9 @@ RELEASE = tomllib.loads((Path(__file__).resolve().parents[4] / "Cargo.toml").rea
 
 
 @pytest.fixture
-def project(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
-    """Write the requested files into an isolated project."""
+def project(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Write the requested files into an isolated project whose programs import this SDK."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(zirbana.__file__).parents[1]))
     folder = tmp_path / "project"
     for name, source in request.param.items():
         file = folder / name
@@ -43,6 +45,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
 
 
 # --- [DOCUMENT] -------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     ("project", "document", "sites", "stdout"),
@@ -175,6 +178,7 @@ def test_definition_writes_document_and_customer_source_locations(
 
 
 # --- [REFUSALS] -------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     ("project", "arguments", "diagnostic"),

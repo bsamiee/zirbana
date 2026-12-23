@@ -6,8 +6,9 @@ from pathlib import Path
 import subprocess
 import sys
 from textwrap import dedent
+import zirbana
 
-# --- [PUBLIC TYPES] ---------------------------------------------------------------------
+# --- [PUBLIC_TYPES] ---------------------------------------------------------------------
 
 
 def test_python_consumer_can_reference_declared_processes_and_rejects_incompatible_inputs(tmp_path: Path) -> None:
@@ -45,7 +46,7 @@ def test_python_consumer_can_reference_declared_processes_and_rejects_incompatib
     result = subprocess.run(
         (sys.executable, "-m", "pyright", "--outputjson", str(definition)),
         cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[4] / "sdks/python/zirbana/python")},
+        env={**os.environ, "PYTHONPATH": str(Path(zirbana.__file__).parents[1])},
         capture_output=True,
         encoding="utf-8",
         timeout=30,

@@ -40,17 +40,29 @@ def plan_emit($publish; $epoch):
 
 # --- [MANIFESTS]
 
-def platform_manifest($version; $os; $cpu):
+def platform_manifest($version; $engine):
     {
-      name: "@\(.name)/cli-\($os)-\($cpu)",
+      name: "@\(.name)/cli-\($engine.os)-\($engine.cpu)",
       $version,
-      description: "The \(.name) engine for \($os) on \($cpu)",
+      description: "The \(.name) engine for \($engine.os) on \($engine.cpu)",
       license,
       repository,
-      os: [$os],
-      cpu: [$cpu],
+      os: [$engine.os],
+      cpu: [$engine.cpu],
       files: [.name]
     };
 
-def launcher_manifest($version; platforms):
-    . + {$version, optionalDependencies: (reduce platforms as {$name, $version} ({}; .[$name] = $version))};
+def launcher_manifest($version; $platforms):
+    .exports[] |= sub("^\\./(?<entry>.+)\\.ts$"; "./dist/\(.entry).js")
+    | . + {
+        $version,
+        bin: {(.name): "dist/launcher.js"},
+        files: ["dist/**/*.js", "dist/**/*.d.ts"],
+        optionalDependencies: ($platforms | map({(.name): .version}) | add)
+      };
+
+def package_manifests($version; $engines):
+    . as $source
+    | [$engines[] | . as $engine | $source | platform_manifest($version; $engine)] as $platforms
+    | (launcher_manifest($version; $platforms) | tojson),
+      ([$engines, $platforms] | transpose[] | .[0].rid, "\(.[0].os)-\(.[0].cpu)", (.[1] | tojson));

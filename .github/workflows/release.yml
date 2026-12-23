@@ -29,6 +29,7 @@ defaults:
 # --- [JOBS] -----------------------------------------------------------------------------
 
 jobs:
+
     # --- [VERSION]
 
     version:
@@ -94,10 +95,7 @@ jobs:
         permissions:
             contents: read
         env:
-            VERSION: ${{ needs.version.outputs.version }}
             SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
-            OS: ${{ matrix.os }}
-            CPU: ${{ matrix.cpu }}
             MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
         steps:
             - &checkout
@@ -111,29 +109,23 @@ jobs:
               timeout-minutes: 15
               with:
                   dev-shell: ci-engine
-            - name: Build the engine wheel and stage its npm platform package
+            - name: Build the engine wheel
               env:
                   TARGET: ${{ matrix.target }}
                   RID: ${{ matrix.rid }}
               run: |-
                   SECONDS=0
-                  uv build --wheel --package zirbana --out-dir dist
-                  unzip -p dist/*.whl '*.data/scripts/zirbana' >dist/zirbana
-                  jq -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
-                      'include "release"; platform_manifest($version; $os; $cpu)' \
-                      sdks/typescript/zirbana/package.json >dist/package.json
+                  uv build --wheel sdks/python/zirbana --out-dir dist
                   duration=$SECONDS
-                  read -r bin_kib _ < <(du -sk dist/zirbana)
-                  whl_kib=0
-                  while read -r kib _; do whl_kib=$kib; done < <(du -skc dist/*.whl)
-                  printf '### Engine build (\140%s\140)\n\n| Metric | Value |\n| --- | --- |\n| Target | \140%s\140 |\n| Duration | \140%ss\140 |\n| Binary size | \140%s KiB\140 |\n| Wheel size | \140%s KiB\140 |\n' \
-                    "$RID" "$TARGET" "$duration" "$bin_kib" "$whl_kib" >>"$GITHUB_STEP_SUMMARY"
-            - name: Upload platform wheel and package
+                  read -r wheel_kib _ < <(du -sk dist/*.whl)
+                  printf '### Engine build (\140%s\140)\n\n| Metric | Value |\n| --- | --- |\n| Target | \140%s\140 |\n| Duration | \140%ss\140 |\n| Wheel size | \140%s KiB\140 |\n' \
+                    "$RID" "$TARGET" "$duration" "$wheel_kib" >>"$GITHUB_STEP_SUMMARY"
+            - name: Upload engine wheel
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
-                  name: platform-${{ matrix.rid }}
-                  path: dist/
+                  name: wheel-${{ matrix.rid }}
+                  path: dist/*.whl
                   compression-level: 0
                   if-no-files-found: error
                   overwrite: true
@@ -159,37 +151,42 @@ jobs:
                     timeout-minutes: 15
                     with:
                         dev-shell: ci-pack
-                  - name: Download platform artifacts
+                  - name: Download engine wheels
                     uses: actions/download-artifact@v8.0.2
                     timeout-minutes: *net
                     with:
-                        pattern: platform-*
-                        path: platform
-            - name: Stage engines and record checksums
+                        pattern: wheel-*
+                        path: wheels
+            - name: Stage engines from their wheels and record checksums
               run: |-
-                  chmod +x platform/*/zirbana
-                  mkdir engines npm-tarballs
-                  jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "engines/zirbana-\(.os)-\(.cpu)"' <<<"$ENGINE_MATRIX" | xargs -n 2 ln
+                  mkdir engines "$RUNNER_TEMP/npm-launcher"
+                  mapfile -d '' -t staged < <(jq --raw-output0 -L .github --arg version "$VERSION" --argjson matrix "$ENGINE_MATRIX" \
+                      'include "release"; package_manifests($version; $matrix.include)' sdks/typescript/zirbana/package.json)
+                  wait "$!"
+                  printf '%s\n' "${staged[0]}" >"$RUNNER_TEMP/npm-launcher/package.json"
+                  for ((at = 1; at < ${#staged[@]}; at += 3)); do
+                    rid="${staged[at]}" platform="${staged[at + 1]}"
+                    package="$RUNNER_TEMP/npm-platforms/$platform" runtime="$RUNNER_TEMP/dotnet-runtimes/$rid/native"
+                    mkdir -p "$package" "$runtime"
+                    unzip -jq "wheels/wheel-$rid/*.whl" '*.data/scripts/zirbana' -d "$package"
+                    printf '%s\n' "${staged[at + 2]}" >"$package/package.json"
+                    ln "$package/zirbana" "$runtime/zirbana"
+                    ln "$package/zirbana" "engines/zirbana-$platform"
+                  done
                   (cd engines && sha256sum -- * >SHA256SUMS)
-                  printf '### Staged engine checksums\n\n\140\140\140\n%s\n\140\140\140\n' "$(<engines/SHA256SUMS)" >>"$GITHUB_STEP_SUMMARY"
+                  printf '### Staged engines\n\n\140\140\140\n%s\n\n%s\n\140\140\140\n' "$(<engines/SHA256SUMS)" "$(cd engines && wc -c zirbana-*)" >>"$GITHUB_STEP_SUMMARY"
             - name: Build TypeScript package and pack npm tarballs
               background: true
               run: |-
-                  mkdir npm-tarballs/platforms npm-tarballs/main
-                  npm pack platform/*/ --pack-destination npm-tarballs/platforms
+                  mkdir -p npm-tarballs/platforms npm-tarballs/main
+                  npm pack "$RUNNER_TEMP"/npm-platforms/*/ --pack-destination npm-tarballs/platforms
                   pnpm install --frozen-lockfile
-                  pnpm exec tsc --build sdks/typescript/zirbana
-                  manifest=sdks/typescript/zirbana/package.json
-                  jq -L .github --arg version "$VERSION" 'include "release"; launcher_manifest($version; inputs)' \
-                      "$manifest" platform/*/package.json >"$RUNNER_TEMP/package.json"
-                  mv "$RUNNER_TEMP/package.json" "$manifest"
-                  npm pack "./${manifest%/*}" --pack-destination npm-tarballs/main
+                  pnpm exec tsc --project sdks/typescript/zirbana --noEmit false --outDir "$RUNNER_TEMP/npm-launcher/dist"
+                  cp LICENSE sdks/typescript/zirbana/README.md "$RUNNER_TEMP/npm-launcher"
+                  npm pack "$RUNNER_TEMP/npm-launcher" --pack-destination npm-tarballs/main
             - name: Pack NuGet package
               background: true
-              run: |-
-                  jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "sdks/dotnet/Zirbana/runtimes/\(.rid)/native/zirbana"' <<<"$ENGINE_MATRIX" \
-                    | xargs -n 2 install -D
-                  dotnet pack sdks/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" --output nuget-packages
+              run: dotnet pack sdks/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/dotnet-runtimes" --output nuget-packages
             - wait-all: true
             - name: Upload engine release assets
               uses: actions/upload-artifact@v7.0.2
@@ -246,7 +243,7 @@ jobs:
                     uses: actions/download-artifact@v8.0.2
                     timeout-minutes: *net
                     with:
-                        pattern: '{platform-*,npm-tarballs,nuget-packages}'
+                        pattern: '{wheel-*,npm-tarballs,nuget-packages}'
                         path: release
             - id: login
               name: Exchange OIDC token for NuGet API key
@@ -271,14 +268,14 @@ jobs:
             - name: Publish wheels with PyPI attestations
               background: true
               timeout-minutes: *net
-              run: uv --preview-features pypi-attestations publish --trusted-publishing always --check-url https://pypi.org/simple 'release/platform-*/*.whl'
+              run: uv --preview-features pypi-attestations publish --trusted-publishing always --check-url https://pypi.org/simple 'release/wheel-*/*.whl'
             - wait-all: true
             - name: Summarize published packages
               run: |-
                   shopt -s nullglob
                   npm_files=(release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz)
                   nuget_files=(release/nuget-packages/*.nupkg)
-                  wheel_files=(release/platform-*/*.whl)
+                  wheel_files=(release/wheel-*/*.whl)
                   printf '### Package publication\n\n| Registry | Artifacts | Channel |\n| --- | --- | --- |\n| npm | \140%s\140 | \140%s\140 |\n| NuGet | \140%s\140 | \140api.nuget.org\140 |\n| PyPI | \140%s\140 | \140trusted-publishing\140 |\n' \
                     "${#npm_files[@]}" "$TAG" "${#nuget_files[@]}" "${#wheel_files[@]}" >>"$GITHUB_STEP_SUMMARY"
 

@@ -14,19 +14,12 @@
   "engines": {
     "node": ">=26"
   },
-  "bin": {
-    "zirbana": "dist/launcher.js"
-  },
-  "files": [
-    "dist/**/*.js",
-    "dist/**/*.d.ts"
-  ],
   "exports": {
-    ".": "./dist/definition.js",
-    "./engine": "./dist/engine.js",
-    "./evaluation": "./dist/evaluation.js",
-    "./testing": "./dist/testing.js",
-    "./*": "./dist/providers/*.js"
+    ".": "./definition.ts",
+    "./engine": "./engine.ts",
+    "./evaluation": "./evaluation.ts",
+    "./testing": "./testing.ts",
+    "./*": "./providers/*.ts"
   },
   "devDependencies": {
     "@types/node": "26.6.12"

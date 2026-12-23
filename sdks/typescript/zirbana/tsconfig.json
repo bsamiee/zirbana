@@ -3,7 +3,7 @@
   "compilerOptions": {
     "composite": true,
     "isolatedDeclarations": true,
-    "outDir": "dist",
+    "noEmit": true,
     "tsBuildInfoFile": "../../../.cache/.build/typescript/zirbana.tsbuildinfo",
     "module": "nodenext",
     "types": ["node"],

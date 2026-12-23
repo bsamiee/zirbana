@@ -36,7 +36,7 @@
         "**/__pycache__": true,
         "**/dist": true,
         "**/node_modules": true,
-        "sdks/dotnet/**/{bin,obj,runtimes}": true,
+        "sdks/dotnet/**/{bin,obj}": true,
         "target": true,
         "tests/**/dotnet/**/{bin,obj}": true
     },
@@ -48,7 +48,7 @@
         "**/__pycache__/**": true,
         "**/dist/**": true,
         "**/node_modules/**": true,
-        "sdks/dotnet/**/{bin,obj,runtimes}/**": true,
+        "sdks/dotnet/**/{bin,obj}/**": true,
         "target/**": true,
         "tests/**/dotnet/**/{bin,obj}/**": true
     },
@@ -87,8 +87,7 @@
         "**/Cargo.lock": true,
         "**/pnpm-lock.yaml": true,
         "**/uv.lock": true,
-        "flake.lock": true,
-        "sdks/**/{_generated,generated}": true
+        "flake.lock": true
     },
 
     // --- [TY] --------------------------------------------------------------------------

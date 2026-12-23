@@ -32,7 +32,6 @@ const { db } = resources();
 nix develop
 pnpm install --frozen-lockfile
 pnpm --dir examples/guestbook/api install --frozen-lockfile --ignore-workspace
-pnpm exec tsc --build sdks/typescript/zirbana
 cargo build --locked --bin zirbana
 export PATH="$PWD/target/debug:$PATH"
 cd examples/guestbook
@@ -47,6 +46,8 @@ curl 'http://127.0.0.1:8080/?q=guestbook'
 ```
 
 `zirbana up` serves until interrupted, then deletes its containers and database.
+
+`zirbana generate` writes the typed file and starts nothing. `pnpm exec tsc --project examples/guestbook` then checks the definition and the API together.
 
 ## [03]-[DEPLOY]
 

@@ -17,8 +17,11 @@ Repository = "https://github.com/bsamiee/zirbana"
 dev = ["pyright>=1.1.414", "pytest>=9.2.0"]
 
 [tool.uv]
+package = false
 cache-keys = [
     { file = "pyproject.toml" },
+    { file = "README.md" },
+    { file = "python/**/*.py" },
     { file = "../../../Cargo.toml" },
     { file = "../../../Cargo.lock" },
     { file = "../../../rust-toolchain.toml" },
@@ -34,17 +37,3 @@ editable-profile = "dev"
 locked = true
 manifest-path = "../../../cli/Cargo.toml"
 python-source = "python"
-
-[tool.pytest]
-strict = true # An unknown marker, an unregistered configuration key, and an `xfail` that passes each fail the run
-
-[tool.ruff]
-extend         = "../../../.cache/lint/ruff/ruff.toml" # Forge lint baseline of the locked revision, linked by the shell entry
-extend-exclude = ["python/zirbana/{__init__,definition,aws,azure,backblaze,cloudflare,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py"] # genco writes these builders
-
-[tool.ruff.lint.isort]
-no-lines-before = ["third-party", "first-party"] # Imports form one block, as genco writes the generated builders' imports
-
-[tool.ruff.lint.extend-per-file-ignores]
-"python/zirbana/values.py" = ["subclass-builtin"] # Records and words a builder returns stay `dict` and `str`, which `json.dumps` writes and a user's own code reads as such
-"python/zirbana/evaluation.py" = ["catch-exception-or-base-exception", "exec"] # The evaluator runs the definition's source and reports any throw of it as `python backend.py` reports it
