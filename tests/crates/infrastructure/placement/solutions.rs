@@ -13,5 +13,5 @@ pub(crate) fn observed(environment: &Environment) -> Evidence {
 
 pub(crate) fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, PlanError> {
     let intent = placed(document, environment).map_err(PlanError::Refused)?;
-    intent.schedule(document, environment, evidence)?.solve(microlp::SolveOptions::default()).map_err(PlanError::from)
+    intent.schedule(document, environment, evidence)?.solve(microlp::SolveOptions::default())
 }
