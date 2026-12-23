@@ -83,7 +83,7 @@ pub enum Peerings {
     #[cfg(feature = "aws")]
     Aws(Pair<crate::networks::aws::Networks>),
     #[cfg(feature = "azure")]
-    Azure(Pair<crate::networks::azure::Networks>),
+    Azure(Box<Pair<crate::networks::azure::Networks>>),
     #[cfg(feature = "digitalocean")]
     Digitalocean(Pair<crate::networks::digitalocean::Networks>),
     #[cfg(feature = "google")]
@@ -102,7 +102,7 @@ impl Peerings {
                     _ => None,
                 }
                 .filter(|_| !is_same(provider, &first.id, &second.id))
-                .map(|sides| Self::$variant(Pair::new(provider, sides)))
+                .map(|sides| Self::$variant(Pair::new(provider, sides).into()))
             };
         }
         match source {

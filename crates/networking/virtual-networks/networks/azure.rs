@@ -1,5 +1,5 @@
 use azure_core::http::poller::PollerStatus;
-use azure_core::http::{Method, Url};
+use azure_core::http::{Method, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -12,6 +12,8 @@ use crate::operations::{Operation, Outcome, foreign};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Azure;
+
+const TAGS_API: &str = "2021-04-01";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -77,9 +79,12 @@ impl Networks {
     pub async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
         let subject = lookup.subject();
         let url = self.url(&spec.parent.id, Some(subject))?;
-        self.client
-            .find::<Resource<Subnet>>(&url)
-            .await?
+        let found = self.client.find::<Resource<Subnet>>(&url).await?;
+        if let (Some(_), Lookup::Owner(owner)) = (&found, lookup) {
+            let network = self.client.get::<Resource<VirtualNetwork>>(self.url(&spec.parent.id, None)?).await?;
+            network.tag(owner).ok_or_else(|| refused(owner, "the matching subnet name belongs to a different owner"))?;
+        }
+        found
             .map(|subnet| {
                 let id = subnet.id.filter(|id| id.eq_ignore_ascii_case(url.path())).ok_or_else(|| missing(subject))?;
                 let properties = subnet.properties.ok_or_else(|| missing(subject))?;
@@ -97,6 +102,7 @@ impl Networks {
     }
 
     pub async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
+        self.tag_subnet(&spec.parent.id, owner, "Merge").await?;
         let body = json!({ "properties": { "addressPrefix": spec.prefix } });
         match submit(&self.client, &self.url(&spec.parent.id, Some(owner))?, Some(&body), Revision::New, request).await? {
             Some(operation) => Ok(Outcome::pending(owner, operation)),
@@ -107,6 +113,21 @@ impl Networks {
     pub(super) async fn delete_subnet(&self, spec: &SubnetSpec<'_>, network: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let etag = network.revision.as_deref().ok_or_else(|| missing(&network.id))?;
         submit(&self.client, &self.url(&spec.parent.id, Some(&network.id))?, None, Revision::Match(etag), request).await
+    }
+
+    pub(super) async fn untag_subnet(&self, network: &str, owner: &str) -> Result<(), ProviderError> {
+        match self.tag_subnet(network, owner, "Delete").await {
+            Err(error) if error.status().is_some_and(|status| status.as_u16() == u16::from(StatusCode::NotFound)) => Ok(()),
+            outcome => outcome,
+        }
+    }
+
+    async fn tag_subnet(&self, network: &str, owner: &str, operation: &'static str) -> Result<(), ProviderError> {
+        let mut url = self.url(network, None)?;
+        url.path_segments_mut().map_err(|()| missing(network))?.extend(["providers", "Microsoft.Resources", "tags", "default"]);
+        url.query_pairs_mut().clear().append_pair("api-version", TAGS_API);
+        let body = json!({ "operation": operation, "properties": { "tags": { owner: "subnet" } } });
+        self.client.mutate("tag the network of a subnet", Method::Patch, &url, None, None, Some(&body)).await.map(drop)
     }
 
     pub(crate) fn url(&self, network: &str, subnet: Option<&str>) -> Result<Url, ProviderError> {

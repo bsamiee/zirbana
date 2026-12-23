@@ -3,6 +3,7 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod firewalls;
+pub mod internet_access;
 pub mod nat_gateways;
 pub mod networks;
 mod operations;

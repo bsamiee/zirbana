@@ -1,6 +1,6 @@
 # Virtual networks
 
-`zirbana-virtual-networks` manages private networks at cloud providers: networks and subnets, route tables and routes, peerings, NAT gateways and firewalls. Every resource it creates carries its owner, so a lost reply is answered by reading the resource back, and a change or deletion refuses a resource that another owner holds or that changed since it was read.
+`zirbana-virtual-networks` manages private networks at cloud providers: networks and subnets, route tables and routes, peerings, NAT gateways and firewalls. Every resource it creates carries its owner (a subnet at Azure through a tag on its network), so a lost reply is answered by reading the resource back, and a change or deletion refuses a resource that another owner holds or that changed since it was read.
 
 Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default.
 
@@ -11,6 +11,7 @@ Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feat
 | Route table    |  ●  |   ●   |              |              |
 | Route          |  ●  |   ●   |      ●       |      ●       |
 | Peering        |  ●  |   ●   |      ●       |      ●       |
+| Ingress        |  ●  |       |              |      ●       |
 | NAT gateway    |     |       |      ●       |              |
 | Cloud firewall |     |       |      ●       |              |
 
@@ -42,6 +43,29 @@ pub async fn network(token: &str, request: Uuid) -> Result<Option<Network>, Prov
     }
 }
 ```
+
+## Internet access
+
+New networks at AWS and Google Cloud refuse traffic from outside, and AWS gives them no gateway. Call `Networks::enable_internet_access` after creating the subnets, and again until it returns no operation:
+
+```rust
+use std::collections::BTreeSet;
+
+use uuid::Uuid;
+use zirbana_accounts::ProviderError;
+use zirbana_virtual_networks::Operation;
+use zirbana_virtual_networks::internet_access::Ingress;
+use zirbana_virtual_networks::networks::{Network, NetworkSpec, Networks};
+
+pub async fn open(networks: &Networks, network: &Network, spec: &NetworkSpec) -> Result<Option<Operation>, ProviderError> {
+    let ingress = Ingress { sources: BTreeSet::from([ipnet::Ipv4Net::default()]), tcp_ports: [22, 80, 443].into(), udp_ports: [443].into() };
+    networks.enable_internet_access(network, spec, &ingress, "shop", Uuid::new_v4()).await
+}
+```
+
+- AWS attaches an internet gateway with a `0.0.0.0/0` route, admits the ingress in the default security group and gives every subnet public addresses
+- Google Cloud admits the ingress and traffic between machines of the network through firewall rules
+- Each call compares before it writes, so changed ingress replaces the rules of the earlier call. `Networks::delete` removes what it made
 
 ## Changes
 
