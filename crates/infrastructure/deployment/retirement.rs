@@ -264,6 +264,13 @@ impl Retirement {
             }
         }
         let applied = Applied { outcomes };
+        if matches!(self.selection, Selection::Workloads) && !applied.partial() {
+            for (machine, runtime) in &machines {
+                if let zirbana_docker::Host::Ssh(connection) = runtime.docker.host() {
+                    crate::continuity::schedule::unschedule((connection, machine.name()), project).await?;
+                }
+            }
+        }
         if matches!(self.selection, Selection::Workloads) && !applied.partial() && claim.state().pending().is_some() {
             claim
                 .update(|state| {

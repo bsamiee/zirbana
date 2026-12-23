@@ -1,3 +1,4 @@
+mod backup;
 mod comparison;
 mod fixture;
 mod grants;

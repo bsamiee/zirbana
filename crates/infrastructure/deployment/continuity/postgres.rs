@@ -65,7 +65,7 @@ pub(crate) async fn capture(
     let port = forward.as_ref().map_or(remote_port, Forward::port);
     let captured = with_helper(docker, project, &database.instance, HelperMode::Client(remaining(deadline)), async |helper| {
         let name = database.name.as_str();
-        let session = helper.administrator(database.instance.as_ref(), name, administrator);
+        let session = helper.administrator("127.0.0.1", name, administrator);
         let captured = Snapshot::hold(Endpoints { server: port, password: administrator, .. }, name, async |snapshot| {
             let mismatch = || SettingsError::ClusterMismatch { server: database.instance.to_string(), expected, found: snapshot.system };
             (snapshot.system == expected).then_some(()).ok_or_else(|| PostgresError::from(mismatch()))?;

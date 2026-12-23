@@ -11,8 +11,9 @@ use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::SecretString;
 use tokio::time::Instant;
-use zirbana::app::process::{Restart, Start, Supervision};
+use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
+use zirbana::daemon::Scope;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::{Name, VariableName};
@@ -175,6 +176,17 @@ pub(crate) struct Allocation<'release> {
 }
 
 impl Target {
+    pub(crate) fn engine_scopes(
+        &self,
+        machine: &Id<{ Kind::Machine }>,
+        daemons: &[zirbana::daemon::Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
+        supervised: bool,
+    ) -> BTreeSet<Scope> {
+        let expiring = self.containers.iter().filter(|unit| matches!(unit.lifetime, Lifetime::Expiring { .. })).map(|_| Scope::System);
+        let probed = daemons.iter().filter(|daemon| daemon.on == *machine && matches!(daemon.keep.ready, Some(Ready::Probe { .. }))).map(|daemon| daemon.scope);
+        expiring.chain(probed).chain(supervised.then_some(Scope::System)).collect()
+    }
+
     pub(crate) async fn prepare(
         &self,
         (id, (reached, docker, daemon)): (&Id<{ Kind::Machine }>, (zirbana_ssh::Client, Docker, Daemon)),
@@ -188,9 +200,6 @@ impl Target {
         let parts = services.names().cloned().collect::<Vec<_>>();
         work.unsettled.insert(id.name().clone(), docker.clone());
         docker.recover_replacements(project).await?;
-        if containers.iter().any(|unit| matches!(unit.lifetime, Lifetime::Expiring { .. })) {
-            bootstrap::install_remote(&reached.clone().into(), id.name(), &host.engine, zirbana::daemon::Scope::System).await?;
-        }
         let preserved = claim.state().record.clone();
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {
             let mut reservations = Vec::new();

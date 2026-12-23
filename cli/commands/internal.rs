@@ -5,6 +5,7 @@ use futures::FutureExt;
 use jiff::Timestamp;
 use tokio::signal::unix::SignalKind;
 use zirbana::host::paths::EngineHome;
+use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::development::{cleanup, sessions};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::machines::daemons::wait_ready;
@@ -17,6 +18,7 @@ use zirbana_terminal::standard_streams::{Reader, Writer};
 use super::{blocked, engine};
 use crate::arguments::{Internal, Project};
 use crate::errors::CliError;
+use crate::output::show;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -49,6 +51,10 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<(), CliErro
             let mut run = Run::new("outbox-relay", Timestamp::now()).with_signals()?;
             run.bound(project.within);
             Ok(worker::run(&mut run, &encoded).await?)
+        }),
+        Internal::Backup { encoded } => blocked(async {
+            let mut run = Run::new("backup", Timestamp::now()).with_signals()?;
+            Ok(show(&schedule::run(&mut run, &encoded).await?, false)?)
         }),
     }
 }

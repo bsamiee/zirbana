@@ -19,9 +19,8 @@ use zirbana_machine::Machine;
 use zirbana_service_manager::readiness::{Check, Readiness};
 use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
-use super::bootstrap::{destination, engine_path, install_remote};
+use super::bootstrap::{destination, engine_path};
 use crate::DeploymentError;
-use crate::host::Engine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -204,7 +203,6 @@ pub(crate) async fn reconcile(
     machine: &Id<{ Kind::Machine }>,
     daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
     bound: NonZero<usize>,
-    engine: &Engine,
 ) -> Result<(), DeploymentError> {
     let prefix = service_prefix(project);
     let subject = Subject::from(machine);
@@ -219,8 +217,5 @@ pub(crate) async fn reconcile(
     manager.recover(&prefix, bound).await?;
     let observation = manager.observe(&prefix, &services, bound).await?;
     let plan = manager.plan(&prefix, &services, &observation).map_err(|failures| refusals(failures, &prefix, &subject).map_or_else(DeploymentError::from, refused))?;
-    let probed = wanted.iter().filter(|daemon| matches!(daemon.keep.ready, Some(Ready::Probe { .. }))).map(|daemon| daemon.scope).collect::<BTreeSet<_>>();
-    let failures = stream::iter(probed).filter_map(async |scope| install_remote(&host, machine.name(), engine, scope).await.err()).collect::<Vec<_>>().await;
-    NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors)))?;
     Ok(manager.apply(&plan, bound).await?)
 }

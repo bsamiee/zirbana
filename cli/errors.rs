@@ -86,7 +86,6 @@ impl program::Failure for CliError {
         let Self::Deployment(error) = self else { return None };
         let arguments = match error.recovery()? {
             Recovery::Unlock(unit) => format!("state unlock {unit}"),
-            Recovery::Reapply(environment) => format!("apply {environment}"),
             Recovery::Replan => "plan <environment>".to_owned(),
             Recovery::ResumeRetirement => "destroy <environment>".to_owned(),
             Recovery::VerifyBackup => "backup list <environment>".to_owned(),

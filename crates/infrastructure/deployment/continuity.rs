@@ -7,17 +7,18 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
-use zirbana::environment::Environment;
+use zirbana::environment::{BackupPolicy, Environment};
 use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::provider::ExistingBucket;
 use zirbana::reference::{Id, Kind};
+use zirbana::service::ServiceKind;
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
+use zirbana_placement::services::{Hosting, Instance, ShareKind};
 use zirbana_postgres::backup::VerifiedRestore;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
@@ -34,10 +35,7 @@ use crate::services::postgres::tools::HELPER_LIMIT;
 use crate::{DeploymentError, DriverError, inventory, remote};
 
 pub(super) mod postgres;
-mod schedule;
-
-pub(crate) use schedule::schedule;
-pub use schedule::scheduled_basis;
+pub mod schedule;
 
 use self::postgres::Metadata;
 
@@ -102,8 +100,6 @@ impl fmt::Display for Backups {
 pub enum BackupError {
     #[error("no retained archive for {0}")]
     NoArchive(Database),
-    #[error("the backup policy for environment `{0}` changed after its timer was installed")]
-    ScheduleChanged(Name),
     #[error("environment `{0}` has no backup destination")]
     NoBucket(Name),
     #[error("environment `{0}` has no host-managed PostgreSQL database to archive")]
@@ -166,7 +162,8 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
     let named = crate::plan::environment(document, environment)?;
     let (requested, held, native, store, storage) = run
         .bounded(async || {
-            let mut requested = databases(&placement(document, named)?.resources.instances);
+            let instances = placement(document, named)?.resources.instances;
+            let mut requested = databases(instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Machine { .. })));
             match selected {
                 Some(database) if requested.contains(database) => requested = BTreeSet::from([database.clone()]),
                 Some(database) => return Err(BackupError::Database(database.clone()).into()),
@@ -181,34 +178,42 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
         })
         .await?;
     let holder = host.claimant(format_args!("backup create {environment}"))?;
-    let bound = processors()?;
     let mut claim = store.open(environment, &holder).await?;
     let result = run
         .bounded(async || {
             let accounts = Accounts::new(&held.names, native);
             let project = project(&document.backend, environment);
-            let mut report = Backups { archives: Vec::with_capacity(requested.len()), failures: Vec::new() };
             let archive = ArchiveSource { project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage, deadline };
-            for database in requested {
-                let result = archive.save(&database, &mut claim).await;
-                let failure = match result {
-                    Ok(saved) => {
-                        let expired = futures::future::OptionFuture::from(named.backup_policy.as_ref().map(|policy| storage.retain(&saved, policy.keep, bound))).await.transpose();
-                        report.archives.extend(Archive::new(saved));
-                        expired.err().map(DeploymentError::from)
-                    }
-                    Err(error @ DeploymentError::Store(_)) => return Err(error),
-                    Err(source) => Some(source),
-                };
-                report.failures.extend(failure.map(|source| Failure { database, reason: std::error::Report::new(source).to_string() }));
-            }
-            match report.failures.as_slice() {
-                [] => Ok(report),
-                _ => Err(BackupError::Independent(report).into()),
-            }
+            Box::pin(saved(requested, &storage, named.backup_policy, async |database| archive.save(database, &mut claim).await)).await
         })
         .await;
     crate::host::released(claim, result).await
+}
+
+async fn saved(
+    requested: BTreeSet<Database>,
+    storage: &Repository<Metadata>,
+    policy: Option<BackupPolicy>,
+    mut save: impl AsyncFnMut(&Database) -> Result<zirbana_backup::Archive, DeploymentError>,
+) -> Result<Backups, DeploymentError> {
+    let bound = processors()?;
+    let mut report = Backups { archives: Vec::with_capacity(requested.len()), failures: Vec::new() };
+    for database in requested {
+        let failure = match save(&database).await {
+            Ok(saved) => {
+                let expired = futures::future::OptionFuture::from(policy.map(|policy| storage.retain(&saved, policy.keep, bound))).await.transpose();
+                report.archives.extend(Archive::new(saved));
+                expired.err().map(DeploymentError::from)
+            }
+            Err(error @ DeploymentError::Store(_)) => return Err(error),
+            Err(source) => Some(source),
+        };
+        report.failures.extend(failure.map(|source| Failure { database, reason: std::error::Report::new(source).to_string() }));
+    }
+    match report.failures.as_slice() {
+        [] => Ok(report),
+        _ => Err(BackupError::Independent(report).into()),
+    }
 }
 
 pub async fn backups(run: &mut Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Archives, DeploymentError> {
@@ -303,10 +308,10 @@ impl ArchiveSource<'_> {
     }
 }
 
-fn databases<P>(instances: &[Instance<Placed<P>>]) -> BTreeSet<Database> {
+fn databases<'declared, P: 'declared>(instances: impl IntoIterator<Item = &'declared Instance<P>>) -> BTreeSet<Database> {
     instances
-        .iter()
-        .filter(|instance| matches!(instance.placed.form, Hosting::Machine { member: Member::Postgres, .. }))
+        .into_iter()
+        .filter(|instance| instance.category == ServiceKind::RelationalDatabase)
         .flat_map(|instance| {
             instance.shares.iter().filter_map(move |share| match share.kind {
                 ShareKind::Database { .. } => Some(Database { instance: instance.name().clone(), name: share.spelling.clone() }),
@@ -331,8 +336,11 @@ async fn inputs(document: &Document, named: &Environment, host: &Host) -> (Secre
 
 async fn storage(document: &Document, named: &Environment, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
     let bucket = named.backup.as_ref().ok_or_else(|| BackupError::NoBucket(named.id.name().clone()))?;
-    let prefix = format!("{}/{}/backups/", document.backend, named.id.name());
-    Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), prefix, FORMAT))
+    repository((&document.backend, named.id.name()), bucket, accounts).await
+}
+
+async fn repository((backend, environment): (&Name, &Name), bucket: &ExistingBucket, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
+    Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), format!("{backend}/{environment}/backups/"), FORMAT))
 }
 
 fn remaining(deadline: Option<Instant>) -> core::time::Duration {

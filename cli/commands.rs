@@ -197,13 +197,11 @@ fn state(project: Project, command: State) -> Result<(), CliError> {
 
 fn backup(project: Project, command: Backup) -> Result<(), CliError> {
     match command {
-        Backup::Create { report: NamedReport { environment, json }, database, scheduled_basis } => project.run("backup create", async |run, document, host| {
-            scheduled_basis.as_deref().map(|expected| continuity::scheduled_basis(document, &environment, expected)).transpose()?;
-            match Box::pin(continuity::backup(run, document, &environment, host, database.database().as_ref())).await {
+        Backup::Create { report: NamedReport { environment, json }, database } =>
+            project.run("backup create", async |run, document, host| match Box::pin(continuity::backup(run, document, &environment, host, database.database().as_ref())).await {
                 Err(DeploymentError::Backup(BackupError::Independent(backups))) => report(&backups, json, Some(DeploymentError::Unresolved("database backups"))),
                 backups => show(&backups?, json),
-            }
-        }),
+            }),
         Backup::List { report: NamedReport { environment, json }, database } =>
             project.run("backup list", async |run, document, host| show(&continuity::backups(run, document, &environment, host, database.database().as_ref()).await?, json)),
         Backup::Test { environment, instance, database, archive, live, machine, json } => project.run("backup test", async |run, document, host| {

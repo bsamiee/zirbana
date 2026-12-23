@@ -630,6 +630,5 @@ fn next(recovery: Recovery<'_>) -> String {
         Recovery::VerifyBackup => "backup-list".to_owned(),
         Recovery::InspectState => "state-inspect".to_owned(),
         Recovery::RepairState => "state-repair".to_owned(),
-        Recovery::Reapply(environment) => format!("apply {environment}"),
     }
 }

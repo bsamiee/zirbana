@@ -253,7 +253,6 @@ pub enum Recovery<'error> {
     VerifyBackup,
     InspectState,
     RepairState,
-    Reapply(&'error Name),
 }
 
 impl DeploymentError {
@@ -294,7 +293,6 @@ impl DeploymentError {
                 retirement::RemovalError::Deploying(_) => Some(Recovery::InspectState),
                 _ => None,
             },
-            Self::Backup(continuity::BackupError::ScheduleChanged(environment)) => Some(Recovery::Reapply(environment)),
             Self::Backup(continuity::BackupError::Repository(RepositoryError::Missing { .. }) | continuity::BackupError::NoArchive(_) | continuity::BackupError::Independent(_)) =>
                 Some(Recovery::VerifyBackup),
             Self::Applications(errors) => errors.iter().find_map(|error| error.source.recovery()),

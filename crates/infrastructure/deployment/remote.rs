@@ -233,6 +233,10 @@ async fn deploy(
                 hosted: placement.runs_on(id).map(|(run, _)| run.process.app.clone()).collect(),
             };
             let has_apps = !allocation.hosted.is_empty();
+            let archived = crate::continuity::schedule::required(named, &destination.instances);
+            for scope in destination.engine_scopes(id, daemons, !workers.is_empty() || archived.is_some()) {
+                machines::bootstrap::install_remote(&engine.0.clone().into(), id.name(), &work.host.engine, scope).await?;
+            }
             let outcome = Box::pin(destination.prepare((id, engine.clone()), requirements, work, allocation, claim)).await?;
             if !outcome.failures.is_empty() {
                 outcome.failures.into_iter().try_for_each(|error| failed(id.name(), error, &mut failures))?;
@@ -243,11 +247,9 @@ async fn deploy(
                 crate::application::ready_bridge(&outcome.docker, project).await?;
             }
             let mover = workers.daemon(id, &claim.state().record, &work.host.engine.version)?;
-            if mover.is_some() {
-                machines::bootstrap::install_remote(&outcome.connection.clone().into(), id.name(), &work.host.engine, zirbana::daemon::Scope::System).await?;
-            }
             let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
-            Box::pin(machines::daemons::reconcile(&outcome.connection, project, target, id, &desired, bound, &work.host.engine)).await?;
+            Box::pin(machines::daemons::reconcile(&outcome.connection, project, target, id, &desired, bound)).await?;
+            crate::continuity::schedule::schedule((&outcome.connection, id.name()), (&document.backend, target), archived, &claim.state().record, work.secrets).await?;
             let services = destination
                 .instances
                 .iter()
@@ -461,7 +463,6 @@ async fn deploy(
         }
     }
     if failures.is_empty() {
-        crate::continuity::schedule(document, named, work.host).await?;
         claim.update(|state| state.commit_release(&operation, guard, Timestamp::now())).await?;
     }
     failures.sort_by(|(left, _), (right, _)| left.cmp(right));

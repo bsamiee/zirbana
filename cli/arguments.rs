@@ -17,6 +17,7 @@ use zirbana::names::Name;
 use zirbana::quantities::{Duration, Size};
 use zirbana::reference::LOCAL;
 use zirbana_deployment::access::Address;
+use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::host::STARTED;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::{AlertArgument, ArchiveId, HeaderArgument, Moment, ProbeArguments};
@@ -263,8 +264,6 @@ pub(crate) enum Backup {
         report: NamedReport,
         #[command(flatten)]
         database: DatabaseSelection,
-        #[arg(long, hide = true)]
-        scheduled_basis: Option<String>,
     },
     #[command(about = "List archives for the environment, including databases removed from the definition")]
     List {
@@ -451,6 +450,11 @@ pub(crate) enum Internal {
     #[command(about = "Move committed outbox rows of each PostgreSQL database to their home queue")]
     OutboxRelay {
         #[arg(long, env = worker::VARIABLE)]
+        encoded: String,
+    },
+    #[command(about = "Archive the PostgreSQL databases of this machine")]
+    Backup {
+        #[arg(long, env = schedule::VARIABLE)]
         encoded: String,
     },
 }

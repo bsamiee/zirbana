@@ -1,61 +1,128 @@
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
 
-use zirbana::environment::Environment;
+use hmac_sha256::Hash;
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use uuid::Builder;
+use zirbana::environment::{BackupPolicy, Environment};
+use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
-use zirbana::project::Document;
+use zirbana::provider::ExistingBucket;
+use zirbana_docker::Project;
 use zirbana_machine::Machine;
+use zirbana_placement::services::Instance;
 use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
+use zirbana_state::record::Record;
 
-use super::BackupError;
+use super::{Backups, Database, databases, postgres, repository, saved, unrecorded};
 use crate::DeploymentError;
-use crate::host::Host;
+use crate::accounts::Accounts;
+use crate::accounts::credentials::Secret;
+use crate::development::guest;
+use crate::host::Run;
+use crate::machines::bootstrap::{destination, engine_path};
 use crate::machines::daemons::{manager, service_name};
+use crate::ownership::project;
 
-pub(crate) async fn schedule(document: &Document, named: &Environment, host: &Host) -> Result<(), DeploymentError> {
-    let identity = format!("{}/{}", document.backend, named.id.name());
-    let name = service_name(&format!("backup-{}", hex::encode(&hmac_sha256::Hash::hash(identity.as_bytes())[..12])));
-    let services = manager(Machine::Local, &host.home);
-    let id = ServiceId::new(name, Scope::User);
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const VARIABLE: &str = "ZIRBANA_BACKUP";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Serialize)]
+struct Scheduled {
+    backend: Name,
+    environment: Name,
+    bucket: ExistingBucket,
+    policy: BackupPolicy,
+    databases: BTreeSet<Database>,
+    record: Record,
+    credentials: BTreeMap<String, String>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn required<'declared, P>(named: &'declared Environment, instances: &[Instance<P>]) -> Option<(&'declared ExistingBucket, BackupPolicy, BTreeSet<Database>)> {
+    let databases = Some(databases(instances)).filter(|databases| !databases.is_empty())?;
+    Some((named.backup.as_ref()?, named.backup_policy?, databases))
+}
+
+pub(crate) async fn schedule(
+    machine: (&zirbana_ssh::Client, &Name),
+    (backend, environment): (&Name, &Name),
+    wanted: Option<(&ExistingBucket, BackupPolicy, BTreeSet<Database>)>,
+    record: &Record,
+    held: &BTreeMap<String, SecretString>,
+) -> Result<(), DeploymentError> {
+    let scheduled = wanted.map(|(bucket, policy, databases)| {
+        let secret = Secret::from(bucket);
+        let variables = secret.variables().chain(secret.ancillary_variables());
+        let instances = databases.iter().filter_map(|database| record.instances.get_key_value(&database.instance));
+        let stored = Record { instances: instances.map(|(name, stored)| (name.clone(), stored.clone())).collect() };
+        Scheduled {
+            backend: backend.clone(),
+            environment: environment.clone(),
+            bucket: bucket.clone(),
+            policy,
+            databases,
+            record: stored,
+            credentials: variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect(),
+        }
+    });
+    arrange(machine, &project(backend, environment), scheduled.as_ref()).await
+}
+
+pub(crate) async fn unschedule(machine: (&zirbana_ssh::Client, &Name), project: &Project) -> Result<(), DeploymentError> { arrange(machine, project, None).await }
+
+async fn arrange((connection, machine): (&zirbana_ssh::Client, &Name), project: &Project, wanted: Option<&Scheduled>) -> Result<(), DeploymentError> {
+    let host = Machine::from(connection.clone());
+    let (home, _) = destination(&host, machine).await?;
+    let services = manager(host, &home);
+    let id = ServiceId::new(service_name(&format!("backup-{project}")), Scope::System);
     services.recover(&id.name, NonZero::<usize>::MIN).await?;
-    let change = match (&named.backup, &named.backup_policy) {
-        (Some(_), Some(policy)) => {
-            let basis = basis(document, named)?;
-            let arguments = vec![
-                "backup".to_owned(),
-                "create".to_owned(),
-                named.id.name().to_string(),
-                format!("--directory={}", text(&host.root)?),
-                format!("--home={}", text(&host.home)?),
-                format!("--path={}", text(Path::new(&host.path))?),
-                format!("--scheduled-basis={basis}"),
-            ];
-            let scheduled = ScheduledService {
+    let change = match wanted {
+        Some(scheduled) => {
+            let service = ScheduledService {
                 id,
-                schedule: Schedule::Interval(policy.every.into()),
-                program: text(&host.engine.path)?.to_owned(),
-                arguments,
-                environment: BTreeMap::new(),
-                working_directory: Some(host.root.clone()),
+                schedule: Schedule::Interval(scheduled.policy.every.into()),
+                program: engine_path(EngineHome::System).display().to_string(),
+                arguments: ["internal", "backup"].map(str::to_owned).into(),
+                environment: [(VARIABLE.to_owned(), serde_json::to_string(scheduled)?)].into(),
+                working_directory: None,
                 background: false,
             };
-            services.plan_schedule(&scheduled).await?
+            services.plan_schedule(&service).await?
         }
-        _ => services.plan_schedule_removal(id).await?,
+        None => services.plan_schedule_removal(id).await?,
     };
     Ok(services.apply_change(&change).await?)
 }
 
-pub fn scheduled_basis(document: &Document, environment: &Name, expected: &str) -> Result<(), DeploymentError> {
-    let named = crate::plan::environment(document, environment)?;
-    (basis(document, named)? == expected).then_some(()).ok_or_else(|| BackupError::ScheduleChanged(environment.clone()).into())
+pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, DeploymentError> {
+    let Scheduled { backend, environment, bucket, policy, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
+    let deadline = Instant::now().checked_add(policy.every.into()).map(Instant::into_std);
+    lifetime
+        .bounded(async || {
+            let docker = guest::connect(EngineHome::System).await?.ok_or_else(|| guest::stopped(EngineHome::System))?;
+            let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
+            let storage = repository((&backend, &environment), &bucket, &accounts).await?;
+            let project = project(&backend, &environment);
+            let archived = saved(databases, &storage, Some(policy), async |database| {
+                let stored = record.instances.get(&database.instance).ok_or_else(|| unrecorded(database))?;
+                let subject = database.subject();
+                let newest = storage.list(Some(&subject)).await?.first().map(|archive| archive.id);
+                let next = Hash::hash(&serde_json::to_vec(&(&subject, newest))?);
+                let id = Builder::from_custom_bytes(*next.first_chunk().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?).into_uuid();
+                let (captured, file) = Box::pin(postgres::capture(&docker, &project, database, stored, None, deadline)).await?;
+                captured.portable()?;
+                storage.discard_unfinished(&subject, id).await?;
+                Ok(storage.save(&subject, id, &captured, file.path(), file.as_file().metadata()?.len()).await?)
+            });
+            Box::pin(archived).await
+        })
+        .await
 }
-
-fn basis(document: &Document, named: &Environment) -> Result<String, DeploymentError> {
-    let contract = serde_jcs::to_vec(&(&document.backend, &named.id, &document.state, &named.backup, named.backup_policy))?;
-    Ok(hex::encode(hmac_sha256::Hash::hash(&contract)))
-}
-
-fn text(path: &Path) -> Result<&str, io::Error> { path.to_str().ok_or_else(|| io::Error::other(format!("cannot encode path `{}` for the supervisor", path.display()))) }

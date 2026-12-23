@@ -30,7 +30,11 @@ environment('production', {
 |  [06]   | Volume of a container  | Freeze, reflink clone, thaw, upload                                | Each copy, as after a crash |
 |  [07]   | Cache, search index    | None                                                               | Rebuilt                     |
 
-Machine agents run copies on the machine holding the data and write straight to the destination. Controllers run them for hosted suppliers.
+Timers on the machine holding the data run copies and write straight to the destination, with the computer that applied switched off. Controllers run them for hosted suppliers.
+
+- `apply` writes the timer and the destination's key, in a file `root` alone reads. Without a stated key a machine uses its cloud identity
+- Copies have until the next one is due. An interrupted copy is discarded by the next, and changes to the environment never wait for one
+- Timers leave with their policy, their last database or `destroy --workloads`
 
 ### [02.1]-[POSTGRESQL_ARCHIVE]
 

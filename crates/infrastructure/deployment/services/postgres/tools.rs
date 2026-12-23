@@ -98,7 +98,7 @@ pub(crate) async fn with_helper<T>(
         }
         HelperMode::Client(lifespan) => {
             let cmd = Some(vec!["sleep".to_owned(), lifespan.as_secs_f64().to_string()]);
-            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, endpoint) }, &[], false, Some(time::Instant::now() + lifespan), run).await
+            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, format!("container:{container}")) }, &[], false, Some(time::Instant::now() + lifespan), run).await
         }
         HelperMode::SchemaApply => {
             let cmd = Some(["sh", "-c", UNTIL_APPLIED, "sh", &(HELPER_LIMIT / 2).as_secs().to_string()].map(str::to_owned).into());

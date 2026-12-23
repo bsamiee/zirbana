@@ -75,6 +75,8 @@ pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, De
 }
 
 impl Routes {
+    pub(crate) const fn is_empty(&self) -> bool { self.0.is_empty() }
+
     fn bound(&self, record: &Record) -> Result<Vec<Binding>, DeploymentError> {
         self.0
             .iter()
