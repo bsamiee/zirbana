@@ -1,14 +1,15 @@
 use core::ops::Range;
 
+use async_trait::async_trait;
 use aws_sdk_costexplorer::Client;
 use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, GroupDefinition, GroupDefinitionType};
 use aws_types::SdkConfig;
 use jiff::civil::Date;
 use zirbana_accounts::aws::{account_id, read_error};
-use zirbana_accounts::http::collect_pages;
+use zirbana_accounts::http::{gather, pages};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Charge, Statement};
+use super::{BillingProvider, Charge, Statement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,8 +18,11 @@ pub struct BillingAccount {
     pub config: SdkConfig,
 }
 
-impl BillingAccount {
-    pub async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
+#[async_trait(?Send)]
+impl BillingProvider for BillingAccount {
+    fn provider(&self) -> Provider { Provider::Aws }
+
+    async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
         let provider = Provider::Aws;
         let account = account_id(&self.config).await?;
         let interval = DateInterval::builder().start(period.start.to_string()).end(period.end.to_string()).build().map_err(ProviderError::sdk(provider, "form the Cost Explorer date range"))?;
@@ -33,9 +37,9 @@ impl BillingAccount {
             .group_by(group(Dimension::Service))
             .group_by(group(Dimension::Region))
             .metrics(metric);
-        let pages = collect_pages(provider, None, async |token| {
+        let rows = pages(provider, None::<String>, async |token| {
             let response = request.clone().set_next_page_token(token).send().await.map_err(read_error("read Cost Explorer daily usage"))?;
-            let rows = response.results_by_time().iter().flat_map(|time| {
+            let charges = response.results_by_time().iter().flat_map(|time| {
                 time.groups().iter().map(move |dimension| {
                     let missing = || format!("AWS returned an incomplete Cost Explorer charge for {:?}", dimension.keys());
                     let period_start = time.time_period().ok_or_else(missing)?.start().parse::<Date>().map_err(|error| error.to_string())?;
@@ -55,13 +59,8 @@ impl BillingAccount {
                     })
                 })
             });
-            let next = response
-                .next_page_token()
-                .map(|cursor| (!cursor.is_empty()).then(|| Some(cursor.to_owned())).ok_or_else(|| "AWS returned an empty Cost Explorer continuation token".to_owned()))
-                .transpose();
-            Ok((rows.collect(), next))
-        })
-        .await;
-        Ok(Statement::new(provider, Some(account), period, pages))
+            Ok((charges.collect::<Vec<Result<_, String>>>(), response.next_page_token().filter(|next| !next.is_empty()).map(|next| Some(next.to_owned()))))
+        });
+        Ok(Statement::new(provider, Some(account), period, gather(rows).await))
     }
 }

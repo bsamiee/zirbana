@@ -24,7 +24,7 @@ pub(crate) async fn usage(client: &Client) -> Result<Option<BTreeMap<String, Pro
     struct State {
         resources: BTreeMap<String, ProjectResource>,
     }
-    client.find::<State>(&["projects", client.project(), "state"]).await.map(|found| found.map(|(state, _)| state.resources))
+    client.find::<State>(&["projects", client.project(), "state"]).await.map(|found| found.map(|state| state.value.resources))
 }
 
 pub(crate) fn read(project: &str, usage: &BTreeMap<String, ProjectResource>, limits: Limits) -> (Vec<Quota>, Vec<String>) {

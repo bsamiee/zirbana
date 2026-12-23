@@ -1,46 +1,20 @@
 use std::collections::BTreeMap;
 
+use futures::TryStreamExt;
 use itertools::Itertools;
 use serde::Deserialize;
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::azure::{COMPUTE_API, Page, resource_url};
+use zirbana_accounts::http::gather;
 
 use super::{Quota, QuotaScope};
-use crate::machines::azure::{Location, Machines};
-use crate::offers::azure::{Capability, rows};
+use crate::machines::azure::{Location, ResourceGroup};
+use crate::offers::azure::Capability;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct Usage {
-    metrics: Vec<Metric>,
-    failure: Option<ProviderError>,
-}
-
-impl Usage {
-    pub(crate) fn quotas(self, location: &Location, family: Option<&str>, cores: Option<u32>) -> (Vec<Quota>, Vec<String>) {
-        let by_name = self.metrics.iter().filter_map(|metric| Some((metric.name.as_ref()?.value.as_ref()?.to_ascii_lowercase(), metric))).collect::<BTreeMap<_, _>>();
-        let scope = QuotaScope { account: location.subscription.to_ascii_lowercase(), region: Some(location.region.to_ascii_lowercase()) };
-        let family = family.filter(|family| !family.is_empty());
-        let required = [Some(("virtualMachines", Some(1))), Some(("cores", cores)), family.map(|family| (family, cores))].into_iter().flatten().filter_map(|(name, required)| {
-            let name = name.to_ascii_lowercase();
-            let missing = || format!("Azure did not report usable {name} capacity");
-            match by_name.get(&name) {
-                Some(metric) => Some(match (metric.current_value, metric.limit, required) {
-                    (Some(used), Some(limit), Some(count)) => Ok(Quota { scope: scope.clone(), name: name.clone(), used, limit, required: u64::from(count) }),
-                    _ => Err(missing()),
-                }),
-                None => self.failure.is_none().then(|| Err(missing())),
-            }
-        });
-        let (quotas, missing): (Vec<_>, Vec<_>) = required.partition_result();
-        let warnings = missing.into_iter().chain(family.is_none().then(|| "Azure did not report the VM family".to_owned())).chain(self.failure.as_ref().map(ToString::to_string)).collect();
-        (quotas, warnings)
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Metric {
+pub(crate) struct Metric {
     name: Option<Capability>,
     current_value: Option<u64>,
     limit: Option<u64>,
@@ -48,13 +22,27 @@ struct Metric {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(machines: &Machines) -> Usage {
-    let region = machines.location.region.to_ascii_lowercase();
-    match resource_url(&machines.location.subscription, &["providers", "Microsoft.Compute", "locations", &region, "usages"], COMPUTE_API) {
+pub(crate) async fn read(group: &ResourceGroup) -> (BTreeMap<String, Metric>, Vec<String>) {
+    let region = group.location.region.to_ascii_lowercase();
+    match resource_url(&group.location.subscription, &["providers", "Microsoft.Compute", "locations", &region, "usages"], COMPUTE_API) {
         Ok(url) => {
-            let (metrics, failure) = rows(machines.client.list(url, |page: &mut Page<Metric>| page.next_link.take()), |page| page.value).await;
-            Usage { metrics, failure }
+            let pages = group.client.list(url, |page: &mut Page<Metric>| page.next_link.take()).map_ok(|page| page.value.into_iter().map(Ok));
+            let (metrics, failures) = gather(pages).await;
+            (metrics.into_iter().filter_map(|metric| Some((metric.name.as_ref()?.value.as_ref()?.to_ascii_lowercase(), metric))).collect(), failures)
         }
-        Err(error) => Usage { metrics: Vec::new(), failure: Some(error) },
+        Err(error) => (BTreeMap::new(), vec![error.to_string()]),
     }
+}
+
+pub(crate) fn quotas((metrics, failures): (BTreeMap<String, Metric>, Vec<String>), location: &Location, family: Option<&str>, cores: Option<u32>) -> (Vec<Quota>, Vec<String>) {
+    let scope = QuotaScope { account: location.subscription.to_ascii_lowercase(), region: Some(location.region.to_ascii_lowercase()) };
+    let family = family.filter(|family| !family.is_empty()).map(str::to_ascii_lowercase);
+    let required = [Some(("virtualmachines", Some(1))), Some(("cores", cores)), family.as_deref().map(|family| (family, cores))].into_iter().flatten().map(|(name, required)| {
+        let metric = metrics.get(name).and_then(|metric| metric.current_value.zip(metric.limit)).zip(required);
+        let quota = metric.map(|((used, limit), count)| Quota { scope: scope.clone(), name: name.to_owned(), used, limit, required: count.into() });
+        quota.ok_or_else(|| format!("Azure did not report usable {name} capacity"))
+    });
+    let (quotas, missing): (Vec<_>, Vec<_>) = required.partition_result();
+    let unknown = family.is_none().then(|| "Azure did not report the VM family".to_owned());
+    (quotas, missing.into_iter().chain(unknown).chain(failures).collect())
 }

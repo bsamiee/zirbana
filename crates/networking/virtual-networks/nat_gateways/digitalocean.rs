@@ -1,16 +1,16 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
-use uuid::Uuid;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::digitalocean::Client;
+use zirbana_accounts::{Provider, ProviderError};
 
-use super::{NatGateway, NatSpec, NatState, Placement, TimeoutSeconds};
+use super::{NatGateway, NatGatewayProvider, NatSpec, NatState, Placement, TimeoutSeconds};
 use crate::networks::Lookup;
-use crate::networks::digitalocean::{identified, missing, parse_id, refused, unique};
+use crate::networks::digitalocean::{Networks, PROVIDER, refused, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,23 +18,17 @@ const PATH: &str = "vpc_nat_gateways";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct NatGateways {
-    pub client: Client,
-    pub region: String,
-}
+#[async_trait(?Send)]
+impl NatGatewayProvider for Networks {
+    fn provider(&self) -> Provider { PROVIDER }
 
-impl NatGateways {
-    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<NatGateway>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<NatGateway>, ProviderError> {
         #[derive(Deserialize)]
         struct Listing {
             vpc_nat_gateways: Vec<Native>,
         }
         let found = match lookup {
-            Lookup::Id(id) => {
-                let id = parse_id(id)?;
-                identified(id, self.client.find::<Single>([PATH, &id.to_string()]).await?.map(|answer| answer.vpc_nat_gateway), |gateway| gateway.id)?
-            }
+            Lookup::Id(id) => self.client.find::<Single>([PATH, id]).await?.map(|answer| answer.vpc_nat_gateway),
             Lookup::Owner(owner) => {
                 let listed = self.client.list([PATH], [], |page: Listing| page.vpc_nat_gateways).await?;
                 unique(owner, listed.into_iter().filter(|gateway| gateway.name == owner))?
@@ -44,64 +38,31 @@ impl NatGateways {
         Ok(found.map(NatGateway::from))
     }
 
-    pub async fn create(&self, spec: &NatSpec) -> Result<NatGateway, ProviderError> {
-        #[derive(Serialize)]
-        struct Create<'spec> {
-            name: &'spec str,
-            region: &'spec str,
-            size: NonZero<u64>,
-            #[serde(flatten)]
-            timeouts: WireTimeouts,
-            #[serde(rename = "type")]
-            kind: &'static str,
-            vpcs: [Attachment; 1],
-            #[serde(skip_serializing_if = "Option::is_none")]
-            egresses: Option<Egresses>,
-        }
-
-        let body = Create {
-            name: &spec.name,
-            region: &self.region,
-            size: spec.size,
-            timeouts: spec.timeouts.into(),
-            kind: "PUBLIC",
-            vpcs: [Attachment::try_from(&spec.placement)?],
-            egresses: spec.public_ip.map(|ip| Egresses { public_gateways: vec![PublicGateway { ip: Some(ip), ipv4: None }] }),
-        };
+    async fn create(&self, spec: &NatSpec) -> Result<NatGateway, ProviderError> {
+        let egresses = spec.public_ip.map_or_else(|| json!({}), |ip| json!({ "public_gateways": [{ "ip": ip }] }));
+        let vpcs = [Attachment::from(&spec.placement)];
+        let body = Request { settings: json!({ "region": self.region, "type": "PUBLIC", "egresses": egresses }), name: &spec.name, size: spec.size, vpcs: &vpcs, timeouts: spec.timeouts.into() };
         self.client.write::<Single>(Method::POST, [PATH], &body).await.map(|created| created.vpc_nat_gateway.into())
     }
 
-    pub async fn update(&self, known: &NatGateway, size: NonZero<u64>, timeouts: TimeoutSeconds) -> Result<NatGateway, ProviderError> {
-        #[derive(Serialize)]
-        struct Update<'spec> {
-            name: &'spec str,
-            size: NonZero<u64>,
-            vpcs: Vec<Attachment>,
-            #[serde(flatten)]
-            timeouts: WireTimeouts,
-        }
-
-        let current = self.read(Lookup::Id(&known.id)).await?.ok_or_else(|| refused(&known.id, "the NAT gateway no longer exists"))?;
-        (current == *known).ok_or_else(|| refused(&known.name, "the NAT gateway changed after it was observed"))?;
-        let desired = timeouts.or(current.timeouts);
-        if current.size == size && current.timeouts == desired {
-            return Ok(current);
-        }
-        current.is_active().ok_or_else(|| refused(&current.name, "the NAT gateway is not active"))?;
-        let vpcs = current.placements.iter().map(Attachment::try_from).collect::<Result<_, _>>()?;
-        let body = Update { name: &current.name, size, vpcs, timeouts: desired.into() };
-        let updated = NatGateway::from(self.client.write::<Single>(Method::PUT, [PATH, &current.id], &body).await?.vpc_nat_gateway);
-        if updated.id == current.id { Ok(updated) } else { Err(missing(current.id).unconfirmed()) }
+    async fn update(&self, current: &NatGateway, size: NonZero<u64>, timeouts: TimeoutSeconds) -> Result<NatGateway, ProviderError> {
+        let vpcs = current.placements.iter().map(Attachment::from).collect::<Vec<_>>();
+        let body = Request { settings: json!({}), name: &current.name, size, vpcs: &vpcs, timeouts: timeouts.into() };
+        self.client.write::<Single>(Method::PUT, [PATH, &current.id], &body).await.map(|updated| updated.vpc_nat_gateway.into())
     }
 
-    pub async fn delete(&self, known: &NatGateway) -> Result<(), ProviderError> {
-        match self.read(Lookup::Id(&known.id)).await? {
-            None => Ok(()),
-            Some(current) if current.state == NatState::Deleting => Ok(()),
-            Some(current) if current == *known => self.client.delete([PATH, &current.id]).await,
-            Some(_) => Err(refused(&known.name, "the NAT gateway changed after it was observed")),
-        }
-    }
+    async fn delete(&self, current: &NatGateway) -> Result<(), ProviderError> { self.client.delete([PATH, &current.id]).await }
+}
+
+#[derive(Serialize)]
+struct Request<'spec> {
+    #[serde(flatten)]
+    settings: serde_json::Value,
+    name: &'spec str,
+    size: NonZero<u64>,
+    vpcs: &'spec [Attachment],
+    #[serde(flatten)]
+    timeouts: WireTimeouts,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +73,7 @@ struct Single {
 #[serde_as]
 #[derive(Deserialize)]
 struct Native {
-    id: Uuid,
+    id: String,
     name: String,
     region: String,
     state: State,
@@ -128,7 +89,7 @@ struct Native {
 impl From<Native> for NatGateway {
     fn from(native: Native) -> Self {
         Self {
-            id: native.id.to_string(),
+            id: native.id,
             name: native.name,
             state: match native.state {
                 State::New | State::Provisioning => NatState::Provisioning,
@@ -161,23 +122,19 @@ enum State {
 #[derive(Serialize, Deserialize)]
 struct Attachment {
     #[serde(rename = "vpc_uuid")]
-    network: Uuid,
+    network: String,
     #[serde(rename = "subnet_uuid", skip_serializing_if = "Option::is_none")]
-    subnet: Option<Uuid>,
+    subnet: Option<String>,
     #[serde(default)]
     default_gateway: bool,
 }
 
 impl From<Attachment> for Placement {
-    fn from(native: Attachment) -> Self { Self { network: native.network.to_string(), subnet: native.subnet.map(|id| id.to_string()), default_gateway: native.default_gateway } }
+    fn from(native: Attachment) -> Self { Self { network: native.network, subnet: native.subnet, default_gateway: native.default_gateway } }
 }
 
-impl TryFrom<&Placement> for Attachment {
-    type Error = ProviderError;
-
-    fn try_from(placement: &Placement) -> Result<Self, Self::Error> {
-        Ok(Self { network: parse_id(&placement.network)?, subnet: placement.subnet.as_deref().map(parse_id).transpose()?, default_gateway: placement.default_gateway })
-    }
+impl From<&Placement> for Attachment {
+    fn from(placement: &Placement) -> Self { Self { network: placement.network.clone(), subnet: placement.subnet.clone(), default_gateway: placement.default_gateway } }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -199,17 +156,15 @@ impl From<TimeoutSeconds> for WireTimeouts {
 }
 
 #[serde_as]
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 struct Egresses {
     #[serde(default)]
-    #[serde_as(deserialize_as = "DefaultOnNull")]
+    #[serde_as(as = "DefaultOnNull")]
     public_gateways: Vec<PublicGateway>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct PublicGateway {
-    #[serde(skip_serializing_if = "Option::is_none")]
     ip: Option<Ipv4Addr>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     ipv4: Option<Ipv4Addr>,
 }

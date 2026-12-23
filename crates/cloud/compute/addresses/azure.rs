@@ -1,31 +1,19 @@
-use azure_core::http::headers::ETAG;
+use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
-use azure_core::http::{Method, Request, Url};
-use itertools::Itertools;
+use azure_core::http::{Method, Url};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{NetworkInterface, Reference, Resource, Revision};
-use zirbana_accounts::http::parse;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Address, AddressFamily};
+use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
-use crate::machines::MachineIdentity;
-use crate::machines::azure::{
-    InterfaceReference, OWNER_TAG, ResourceGroup, ResourceType, create_resource, delete_resource, omitted, owned, owns, recovered, require_region, same_id, submitted, tagged_owner,
-};
-use crate::resource::{Found, Identity, Lookup, Submitted};
+use crate::machines::Instance;
+use crate::machines::azure::{PROVIDER, ResourceGroup, ResourceType, refused, tagged_owner};
+use crate::resource::{Found, Lookup, Submitted, is_same};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-struct InterfaceChange {
-    url: Url,
-    body: Value,
-    etag: String,
-    interface: Resource<NetworkInterface>,
-    address: Resource<PublicIp>,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,179 +23,84 @@ pub(crate) struct PublicIp {
     pub ip_address: Option<String>,
     ip_configuration: Option<Reference>,
     nat_gateway: Option<Reference>,
-    #[serde(rename = "publicIPAddressVersion")]
-    version: Option<String>,
-    #[serde(rename = "publicIPAllocationMethod")]
-    method: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl ResourceGroup {
-    pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
-        let found = match lookup {
-            Lookup::Id(id) => self.client.find(&self.url(ResourceType::PUBLIC_ADDRESSES, id)?).await,
-            Lookup::Owner(owner) => self.recover(ResourceType::PUBLIC_ADDRESSES, owner, |_: &PublicIp| true).await,
-        }?;
-        let Some(held) = found else { return Ok(None) };
-        require_region(held.location.as_deref(), &self.location.region)?;
-        let id = held.id.as_deref().ok_or_else(|| omitted("public address ARM ID"))?;
-        let properties = held.properties.as_ref().ok_or_else(|| omitted("public address properties"))?;
-        let immutable = properties.resource_guid.as_deref().ok_or_else(|| omitted("public address resource GUID"))?;
-        let ip = properties.ip_address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(Provider::Azure, "decode the public address"))?;
-        let gateway = properties.nat_gateway.as_ref().map(|gateway| gateway.id.clone().ok_or_else(|| omitted("public address NAT gateway ID"))).transpose()?;
-        let interface = match &properties.ip_configuration {
-            Some(configuration) => Some(self.attachment(configuration.id.as_deref().ok_or_else(|| omitted("public address IP configuration ID"))?).await?),
+#[async_trait(?Send)]
+impl AddressProvider for ResourceGroup {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
+        let Some((id, native)) = self.find::<PublicIp>(ResourceType::PUBLIC_ADDRESSES, lookup).await? else { return Ok(None) };
+        let owner = tagged_owner(&native);
+        let missing = || ProviderError::incomplete(PROVIDER, &id);
+        let properties = native.properties.ok_or_else(missing)?;
+        let ip = properties.ip_address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the public address"))?;
+        let interface = match properties.ip_configuration.and_then(|configuration| configuration.id) {
+            Some(configuration) => Some(self.attachment(configuration).await?),
             None => None,
         };
-        let assigned = interface.into_iter().chain(gateway.map(|machine| Attachment { machine, interface: None })).collect();
-        Ok(Some(Found::new(id, immutable, tagged_owner(&held), properties.provisioning_state == Some(PollerStatus::Succeeded), Address { ip, assigned })))
+        let gateway = properties.nat_gateway.and_then(|gateway| gateway.id).map(|machine| Attachment { machine, interface: None });
+        let address = Address { ip, assigned: interface.into_iter().chain(gateway).collect() };
+        let immutable = properties.resource_guid.ok_or_else(missing)?;
+        Ok(Some(Found { revision: native.etag, ..Found::new(&id, immutable, owner, properties.provisioning_state == Some(PollerStatus::Succeeded), address) }))
     }
 
-    pub(crate) async fn create_address(&self, family: AddressFamily, _machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.owned_url(ResourceType::PUBLIC_ADDRESSES, owner)?;
+    async fn create(&self, family: AddressFamily, _: Option<&Found<Instance>>, owner: Uuid) -> Result<Submitted, ProviderError> {
         let version = match family {
             AddressFamily::Ipv4 => "IPv4",
             AddressFamily::Ipv6 => "IPv6",
         };
-        match self.recover(ResourceType::PUBLIC_ADDRESSES, owner, |_: &PublicIp| true).await? {
-            Some(current)
-                if same_id(current.location.as_deref(), Some(&self.location.region))
-                    && current.sku.as_ref().is_some_and(|sku| same_id(sku.name.as_deref(), Some("Standard")) && same_id(sku.tier.as_deref(), Some("Regional")))
-                    && current.properties.as_ref().is_some_and(|properties| same_id(properties.version.as_deref(), Some(version)) && same_id(properties.method.as_deref(), Some("Static"))) =>
-                Ok(recovered(&url)),
-            Some(_) =>
-                Err(ProviderError::sdk(Provider::Azure, "reserve the Azure public address")(format!("{} already has a different location, address family, SKU or allocation method", url.path()))),
-            None => {
-                let settings = json!({
-                    "location": self.location.region,
-                    "tags": { (OWNER_TAG): owner },
-                    "sku": { "name": "Standard", "tier": "Regional" },
-                    "properties": { "publicIPAllocationMethod": "Static", "publicIPAddressVersion": version, "deleteOption": "Detach" }
-                });
-                create_resource(&self.client, &url, &settings, owner).await
-            }
-        }
+        let properties = json!({ "publicIPAllocationMethod": "Static", "publicIPAddressVersion": version, "deleteOption": "Detach" });
+        self.create_resource(ResourceType::PUBLIC_ADDRESSES, owner, &json!({ "sku": { "name": "Standard", "tier": "Regional" }, "properties": properties })).await
     }
 
-    pub(crate) async fn assign_address(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let error = ProviderError::sdk(Provider::Azure, "assign the Azure public address");
-        let id = self.interface(machine, interface, true).await?;
-        let change = self.interface_change(&id, address).await?;
-        let configurations = change.interface.properties.as_ref().map_or(&[][..], |properties| properties.ip_configurations.as_slice());
-        let (index, selected) =
-            configurations.iter().enumerate().exactly_one().map_err(|_| ProviderError::configuration(Provider::Azure, &id, "the network interface needs a single IP configuration"))?;
-        let settings = selected.properties.as_ref().ok_or_else(|| error(format!("{id} omitted its IP configuration")))?;
-        match settings.public_ip_address.as_ref().and_then(|current| current.id.as_deref()) {
-            Some(current) if current.eq_ignore_ascii_case(&address.id) => Ok(Submitted::unchanged(&address.id)),
-            Some(current) => Err(error(format!("{id} already uses {current}"))),
-            None => {
-                let reserved = change.address.properties.as_ref().filter(|properties| properties.ip_configuration.is_none() && properties.nat_gateway.is_none());
-                let version = reserved.and_then(|properties| properties.version.as_deref());
-                (version.is_some()
-                    && same_id(version, settings.private_ip_address_version.as_deref())
-                    && change.address.location.is_some()
-                    && same_id(change.address.location.as_deref(), change.interface.location.as_deref()))
-                .ok_or_else(|| error(format!("{} must match the interface's region and address family and be unassigned", address.id)))?;
-                self.replace(address, &change, index, Some(json!({ "id": address.id })), request).await
-            }
-        }
+    async fn assign(&self, address: &Found<Address>, machine: &Found<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = interface.ok_or_else(|| refused(&machine.identity.id, "it has no network interface"))?;
+        self.reassign(id, request, |settings| {
+            let previous = settings.insert("publicIPAddress".to_owned(), json!({ "id": address.identity.id }));
+            previous.is_none().then_some(true).ok_or_else(|| refused(id, "the network interface has another public address"))
+        })
+        .await
     }
 
-    pub(crate) async fn unassign_address(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let id = self.interface(machine, interface, false).await?;
-        let change = self.interface_change(&id, address).await?;
-        let configurations = change.interface.properties.as_ref().map_or(&[][..], |properties| properties.ip_configurations.as_slice());
-        let selected = configurations.iter().position(|configuration| {
-            configuration.properties.as_ref().and_then(|settings| settings.public_ip_address.as_ref()?.id.as_deref()).is_some_and(|held| held.eq_ignore_ascii_case(&address.id))
-        });
-        match selected {
-            Some(index) => self.replace(address, &change, index, None, request).await,
-            None => change
-                .address
-                .properties
-                .as_ref()
-                .is_some_and(|properties| properties.ip_configuration.is_none() && properties.nat_gateway.is_none())
-                .then(|| Submitted::unchanged(&address.id))
-                .ok_or_else(|| ProviderError::sdk(Provider::Azure, "unassign the Azure public address")(format!("{id} does not have a configuration for {}", address.id))),
-        }
+    async fn unassign(&self, address: &Found<Address>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = held.interface.as_deref().ok_or_else(|| refused(&held.machine, "a NAT gateway holds the address"))?;
+        self.reassign(id, request, |settings| {
+            let is_held = settings.get("publicIPAddress").and_then(|used| used.get("id")?.as_str()).is_some_and(|current| is_same(PROVIDER, current, &address.identity.id));
+            Ok(is_held && settings.remove("publicIPAddress").is_some())
+        })
+        .await
     }
 
-    pub(crate) async fn delete_address(&self, address: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.url(ResourceType::PUBLIC_ADDRESSES, &address.id)?;
-        match self.client.find::<Resource<PublicIp>>(&url).await? {
-            None => Ok(Submitted::unchanged(&address.id)),
-            Some(held) if owns(&url, owner, &held) && held.properties.as_ref().is_some_and(|properties| same_id(properties.resource_guid.as_deref(), Some(&address.immutable))) =>
-                delete_resource(&self.client, &address.id, &url, held.etag.as_deref(), request).await,
-            Some(_) => Err(ProviderError::configuration(Provider::Azure, &address.id, "the public address has another identity or owner")),
-        }
+    async fn delete(&self, address: &Found<Address>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.change(ResourceType::PUBLIC_ADDRESSES, Method::Delete, address, request, None).await
     }
+}
 
-    async fn attachment(&self, configuration: &str) -> Result<Attachment, ProviderError> {
-        let interface = configuration
-            .rsplit_once('/')
-            .and_then(|(parent, _)| parent.rsplit_once('/'))
-            .filter(|(_, hierarchy)| hierarchy.eq_ignore_ascii_case("ipConfigurations"))
-            .and_then(|(interface, _)| self.url(ResourceType::NETWORK_INTERFACES, interface).ok().map(|url| (interface, url)));
-        match interface {
+impl ResourceGroup {
+    async fn attachment(&self, configuration: String) -> Result<Attachment, ProviderError> {
+        let interface =
+            configuration.rsplit_once('/').and_then(|(parent, _)| parent.rsplit_once('/')).filter(|(_, kind)| kind.eq_ignore_ascii_case("ipConfigurations")).map(|(interface, _)| interface);
+        let url: Option<Url> = interface.and_then(|id| self.url(ResourceType::NETWORK_INTERFACES, Lookup::Id(id)).ok());
+        match interface.zip(url) {
             Some((interface, url)) => {
                 let held: Resource<NetworkInterface> = self.client.get(url).await?;
-                let machine = held.properties.and_then(|properties| properties.virtual_machine).and_then(|machine| machine.id).unwrap_or_else(|| interface.to_owned());
+                let machine = held.properties.and_then(|properties| properties.virtual_machine?.id).unwrap_or_else(|| interface.to_owned());
                 Ok(Attachment { machine, interface: Some(interface.to_owned()) })
             }
-            None => Ok(Attachment { machine: configuration.to_owned(), interface: None }),
+            None => Ok(Attachment { machine: configuration, interface: None }),
         }
     }
 
-    async fn interface(&self, machine: MachineIdentity<'_>, requested: Option<&str>, prefers_primary: bool) -> Result<String, ProviderError> {
-        let found = owned(&self.client, &self.location, machine).await?;
-        let profile = found
-            .properties
-            .and_then(|properties| properties.network_profile)
-            .ok_or_else(|| ProviderError::configuration(Provider::Azure, machine.id, "the virtual machine has no network profile"))?;
-        let interfaces = profile.network_interfaces.iter().filter_map(|interface| interface.id.as_deref().map(|id| (interface, id)));
-        let is_primary = |interface: &InterfaceReference| interface.properties.as_ref().is_some_and(|settings| settings.primary == Some(true));
-        let is_single = profile.network_interfaces.len() == 1;
-        interfaces
-            .filter(|(interface, id)| match requested {
-                Some(requested) => id.eq_ignore_ascii_case(requested),
-                None => is_single || (prefers_primary && is_primary(interface)),
-            })
-            .exactly_one()
-            .map(|(_, id)| id.to_owned())
-            .map_err(|_| ProviderError::configuration(Provider::Azure, machine.id, "select the virtual machine network interface by ARM ID"))
-    }
-
-    async fn interface_change(&self, interface: &str, address: &Identity) -> Result<InterfaceChange, ProviderError> {
-        let url = self.url(ResourceType::NETWORK_INTERFACES, interface)?;
-        let (response, reserved) =
-            futures::join!(self.client.send(Request::new(url.clone(), Method::Get)), self.client.get::<Resource<PublicIp>>(self.url(ResourceType::PUBLIC_ADDRESSES, &address.id)?));
-        let response = response.map_err(ProviderError::sdk(Provider::Azure, "observe the Azure network interface"))?;
-        let reserved = reserved?;
-        let body: Value = parse(response.body().as_ref()).map_err(ProviderError::sdk(Provider::Azure, "read the Azure network interface"))?;
-        let held = Resource::<NetworkInterface>::deserialize(&body).map_err(ProviderError::sdk(Provider::Azure, "decode the Azure network interface"))?;
-        same_id(held.id.as_deref(), Some(interface)).ok_or_else(|| ProviderError::sdk(Provider::Azure, "identify the Azure network interface")(interface.to_owned()))?;
-        (same_id(reserved.id.as_deref(), Some(&address.id)) && same_id(reserved.properties.as_ref().and_then(|properties| properties.resource_guid.as_deref()), Some(&address.immutable)))
-            .ok_or_else(|| ProviderError::sdk(Provider::Azure, "identify the Azure public address")(format!("{} differs from its recorded identity", address.id)))?;
-        let etag = held
-            .etag
-            .clone()
-            .or_else(|| response.headers().get_optional_str(&ETAG).map(str::to_owned))
-            .ok_or_else(|| ProviderError::sdk(Provider::Azure, "compare the Azure network interface")(format!("{interface} has no ETag")))?;
-        Ok(InterfaceChange { url, body, etag, interface: held, address: reserved })
-    }
-
-    async fn replace(&self, address: &Identity, change: &InterfaceChange, index: usize, reference: Option<Value>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let mut body = change.body.clone();
-        let fields = body
-            .pointer_mut(&format!("/properties/ipConfigurations/{index}/properties"))
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| ProviderError::sdk(Provider::Azure, "read the Azure IP configuration")(format!("{} omitted its properties", change.url.path())))?;
-        match reference {
-            Some(reference) => fields.insert("publicIPAddress".to_owned(), reference),
-            None => fields.remove("publicIPAddress"),
-        };
-        let response = self.client.mutate("change the Azure public address assignment", Method::Put, &change.url, Some(Revision::Match(&change.etag)), Some(request), Some(&body)).await?;
-        submitted(&address.id, &change.url, &change.url, &response, true)
+    async fn reassign(&self, interface: &str, request: Uuid, mut change: impl FnMut(&mut Map<String, Value>) -> Result<bool, ProviderError>) -> Result<Option<Operation>, ProviderError> {
+        let url = self.url(ResourceType::NETWORK_INTERFACES, Lookup::Id(interface))?;
+        let mut body: Value = self.client.get(url.clone()).await?;
+        let etag = body.get("etag").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| ProviderError::incomplete(PROVIDER, interface))?;
+        let configurations = body.pointer_mut("/properties/ipConfigurations").and_then(Value::as_array_mut).into_iter().flatten();
+        let changed = configurations.filter_map(|held| held.get_mut("properties")?.as_object_mut()).map(&mut change).find(|changed| !matches!(changed, Ok(false))).transpose()?;
+        match changed {
+            Some(true) => self.client.change("change the public address of the network interface", Method::Put, &url, Some(Revision::Match(&etag)), request, Some(&body)).await,
+            _ => Ok(None),
+        }
     }
 }

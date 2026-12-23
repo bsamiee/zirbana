@@ -8,8 +8,8 @@ use zirbana_accounts::ProviderError;
 use zirbana_accounts::aws::{read_error, write_error};
 
 use super::{IngressRule, InternetAccess};
+use crate::networks::Network;
 use crate::networks::aws::{Networks, filter, missing, once, owner_tags};
-use crate::networks::{Network, NetworkSpec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,14 +35,14 @@ struct Admission {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Networks {
-    pub(super) async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
+    pub(crate) async fn read_internet_access(&self, network: &Network, owner: &str) -> Result<InternetAccess, ProviderError> {
         let Observation { gateway, route, rules, unassigned, .. } = self.observe(network, owner).await?;
         let admitted = |managed| rules.iter().filter(|held| held.managed == managed).filter_map(|held| held.rule).collect();
         let ready = gateway.is_some() && route.as_ref().is_some_and(|state| *state != RouteState::Blackhole) && unassigned.is_empty() && rules.iter().all(|held| !held.managed || held.rule.is_some());
         Ok(InternetAccess { ready, ingress: admitted(true), unmanaged: admitted(false) })
     }
 
-    pub(super) async fn enable_internet_access(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<(), ProviderError> {
+    pub(crate) async fn admit(&self, network: &Network, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<(), ProviderError> {
         let Observation { gateway, table, route, group, rules, unassigned } = self.observe(network, owner).await?;
         let gateway = match gateway {
             Some(attached) => attached,
@@ -74,7 +74,7 @@ impl Networks {
         Ok(())
     }
 
-    pub(super) async fn disable_internet_access(&self, network: &Network, owner: &str, _: Uuid) -> Result<(), ProviderError> {
+    pub(crate) async fn remove_internet_gateways(&self, network: &Network, owner: &str) -> Result<(), ProviderError> {
         for gateway in self.internet_gateways("tag:owner", owner).await? {
             if gateway.attachments().iter().any(|attachment| attachment.vpc_id() == Some(&network.id)) {
                 let detached = self.client.detach_internet_gateway().set_internet_gateway_id(gateway.internet_gateway_id.clone()).vpc_id(&network.id).send().await;

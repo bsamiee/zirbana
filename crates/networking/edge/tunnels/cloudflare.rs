@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use secrecy::SecretString;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
@@ -17,6 +18,8 @@ use super::{Status, Tunnel};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Cloudflare;
+
+const MANAGED: &str = "cloudflare";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,7 +40,7 @@ impl Tunnels {
             name: String,
         }
 
-        let accounts = client.list::<Account>(|page| Ok(client.request(Method::GET, ["accounts"])?.query(&[("page", page)]))).await?;
+        let accounts = client.list::<Account>(|| client.request(Method::GET, ["accounts"])).await?;
         match accounts.as_slice() {
             [account] => Ok(Self::new(client, account.id)),
             [] => Err(refused("the token", "it reaches no account")),
@@ -50,9 +53,9 @@ impl Tunnels {
     pub const fn account(&self) -> Uuid { self.account }
 
     pub async fn read(&self, id: Uuid) -> Result<Option<Tunnel>, ProviderError> {
-        match self.client.read::<RemoteTunnel>(self.request(Method::GET, id, &[])?).await {
-            Ok(found) if found.id == id && found.deleted_at.is_some() => Ok(None),
-            Ok(found) => self.tunnel(&found, |found| found.id == id).map(Some),
+        match self.client.read::<Native>(self.request(Method::GET, id, &[])?).await {
+            Ok(found) if found.deleted_at.is_some() => Ok(None),
+            Ok(found) => self.tunnel(found).map(Some),
             Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
             Err(error) => Err(error),
         }
@@ -60,24 +63,18 @@ impl Tunnels {
 
     pub async fn find(&self, name: &str) -> Result<Option<Tunnel>, ProviderError> {
         let account = self.account.simple().to_string();
-        let found = self
-            .client
-            .list::<RemoteTunnel>(|page| Ok(self.client.request(Method::GET, ["accounts", &account, "cfd_tunnel"])?.query(&[("name", name), ("is_deleted", "false")]).query(&[("page", page)])))
-            .await?;
-        let mut exact = found.into_iter().filter(|tunnel| tunnel.name == name && tunnel.deleted_at.is_none());
-        match (exact.next(), exact.next()) {
-            (None, _) => Ok(None),
-            (Some(tunnel), None) => self.tunnel(&tunnel, |_| true).map(Some),
-            (Some(_), Some(_)) => Err(ProviderError::ambiguous(PROVIDER, format_args!("tunnel {name} in account {}", self.account))),
-        }
+        let request = || Ok(self.client.request(Method::GET, ["accounts", &account, "cfd_tunnel"])?.query(&[("name", name), ("is_deleted", "false")]));
+        let found = self.client.list::<Native>(request).await?.into_iter().filter(|tunnel| tunnel.name == name && tunnel.deleted_at.is_none());
+        let tunnel = found.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, format_args!("tunnel {name} in account {}", self.account)))?;
+        tunnel.map(|tunnel| self.tunnel(tunnel)).transpose()
     }
 
     pub async fn create(&self, name: &str) -> Result<Tunnel, ProviderError> {
         self.find(name).await?.is_none().ok_or_else(|| refused(name, "a tunnel of the account already uses the name"))?;
         let account = self.account.simple().to_string();
-        let request = self.client.request(Method::POST, ["accounts", &account, "cfd_tunnel"])?.json(&Creation { name, config_src: Source::Cloudflare });
-        let created = self.client.write::<RemoteTunnel>(request).await?;
-        self.tunnel(&created, |tunnel| tunnel.name == name).map_err(ProviderError::unconfirmed)
+        let request = self.client.request(Method::POST, ["accounts", &account, "cfd_tunnel"])?.json(&json!({ "name": name, "config_src": MANAGED }));
+        let created = self.client.write::<Native>(request).await?;
+        self.tunnel(created).map_err(ProviderError::unconfirmed)
     }
 
     pub async fn update(&self, id: Uuid, origins: &BTreeMap<String, Url>) -> Result<u64, ProviderError> {
@@ -87,19 +84,14 @@ impl Tunnels {
         if current == desired {
             return Ok(version);
         }
-        let request = self.request(Method::PUT, id, &["configurations"])?.json(&serde_json::json!({ "config": desired }));
-        let reply = self.client.write::<ConfigurationVersion>(request).await?;
-        (reply.config == Some(desired))
-            .then_some(reply.version)
-            .ok_or_else(|| ProviderError::sdk(PROVIDER, "observe the Cloudflare Tunnel ingress")(format!("{id} did not report the applied ingress settings")).unconfirmed())
+        let request = self.request(Method::PUT, id, &["configurations"])?.json(&json!({ "config": desired }));
+        self.client.write::<ConfigurationVersion>(request).await.map(|applied| applied.version)
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<(), ProviderError> {
-        match self.client.write::<RemoteTunnel>(self.request(Method::DELETE, id, &[])?).await {
-            Ok(found) if found.id == id && found.deleted_at.is_some() => Ok(()),
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(()),
-            Ok(_) => Err(ProviderError::sdk(PROVIDER, "delete the tunnel")(format!("the answer did not confirm the removal of {id}")).unconfirmed()),
-            Err(error) => Err(error),
+        match self.client.write::<IgnoredAny>(self.request(Method::DELETE, id, &[])?).await {
+            Err(error) if error.status() != Some(StatusCode::NOT_FOUND) => Err(error),
+            _ => Ok(()),
         }
     }
 
@@ -110,40 +102,22 @@ impl Tunnels {
         self.client.request(method, ["accounts", account.as_str(), "cfd_tunnel", tunnel.as_str()].into_iter().chain(operation.iter().copied()))
     }
 
-    fn tunnel(&self, found: &RemoteTunnel, identifies: impl FnOnce(&RemoteTunnel) -> bool) -> Result<Tunnel, ProviderError> {
-        let usable = identifies(found) && found.is_active();
-        usable
-            .then(|| Tunnel { id: found.id, name: found.name.clone(), status: found.status, hostname: format!("{}.cfargotunnel.com", found.id) })
-            .ok_or_else(|| refused(format_args!("tunnel {} in account {}", found.name, self.account), "it is deleted, configured locally or another tunnel"))
+    fn tunnel(&self, Native { id, name, config_src, remote_config, status, .. }: Native) -> Result<Tunnel, ProviderError> {
+        let is_managed = config_src.map_or(remote_config == Some(true), |source| source == MANAGED);
+        is_managed.ok_or_else(|| refused(format_args!("tunnel {name} in account {}", self.account), "it is configured where its connector runs"))?;
+        Ok(Tunnel { id, name, status, hostname: format!("{id}.cfargotunnel.com") })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Source {
-    Cloudflare,
-    Local,
-}
-
 #[derive(Deserialize)]
-struct RemoteTunnel {
+struct Native {
     id: Uuid,
     name: String,
-    config_src: Option<Source>,
+    config_src: Option<String>,
     remote_config: Option<bool>,
     #[serde(default)]
     status: Status,
     deleted_at: Option<String>,
-}
-
-impl RemoteTunnel {
-    fn is_active(&self) -> bool { self.deleted_at.is_none() && self.config_src.map_or(self.remote_config == Some(true), |source| source == Source::Cloudflare) }
-}
-
-#[derive(Serialize)]
-struct Creation<'name> {
-    name: &'name str,
-    config_src: Source,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]

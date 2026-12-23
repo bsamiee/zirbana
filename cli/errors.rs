@@ -26,7 +26,6 @@ use zirbana_postgres::configuration::SettingsError;
 use zirbana_postgres::{PostgresError, schema};
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
-use zirbana_secret_stores::SecretStoreError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
 use zirbana_state::errors::StateFailure;
@@ -216,19 +215,18 @@ fn account(error: &AccountError) -> ExitCode {
     match error {
         _ if matches!(error.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => ExitCode::NoPerm,
         AccountError::MissingCredential { .. } | AccountError::Unavailable { .. } => ExitCode::Config,
-        AccountError::Provider(source) | AccountError::Secrets(SecretStoreError::Provider(source)) | AccountError::Dns(DnsError::Provider(source)) => provider(source),
-        AccountError::Dns(DnsError::Incomplete(_)) => ExitCode::Protocol,
+        AccountError::Provider(source) | AccountError::Dns(DnsError::Provider(source)) => provider(source),
         AccountError::Dns(DnsError::Protocol { .. } | DnsError::Partial { .. }) => ExitCode::Unavailable,
-        AccountError::Dns(_) | AccountError::Secrets(_) => ExitCode::DataErr,
+        AccountError::Dns(_) => ExitCode::DataErr,
     }
 }
 
 fn provider(error: &ProviderError) -> ExitCode {
     match error {
         ProviderError::Client(_) => ExitCode::Software,
-        ProviderError::Request { .. } | ProviderError::Configuration { .. } => ExitCode::Config,
+        ProviderError::Configuration { .. } => ExitCode::Config,
         ProviderError::Unconfirmed(source) => provider(source),
-        ProviderError::Incomplete { .. } | ProviderError::Undecoded { .. } | ProviderError::Pagination { .. } => ExitCode::Protocol,
+        ProviderError::Incomplete { .. } | ProviderError::Undecoded { .. } => ExitCode::Protocol,
         ProviderError::Ambiguous { .. } => ExitCode::DataErr,
         ProviderError::Sdk { .. } | ProviderError::Exchange { .. } | ProviderError::Answered { .. } => ExitCode::Unavailable,
     }

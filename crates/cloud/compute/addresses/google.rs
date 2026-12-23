@@ -1,160 +1,72 @@
-use core::net::Ipv4Addr;
-
-use google_cloud_compute_v1::model::{AccessConfig, Instance, access_config, address};
-use google_cloud_compute_v1::{client, model};
+use async_trait::async_trait;
+use google_cloud_compute_v1::client;
+use google_cloud_compute_v1::model::{self, AccessConfig, access_config, address};
 use google_cloud_gax::options::RequestOptionsBuilder;
-use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::{Client, Location, optional};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::google::{Location, optional};
+use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Address, AddressFamily};
-use crate::disks::google::{attachments, found_as, recovered, resource_name};
-use crate::machines::MachineIdentity;
-use crate::machines::google::{OWNER_LABEL, Zone, instances, labelled_owner, numeric, owned, region, submit, submitted, submitted_in};
-use crate::resource::{Found, Identity, Lookup, Submitted};
+use super::{Address, AddressFamily, AddressProvider};
+use crate::disks::Attachment;
+use crate::machines::Instance;
+use crate::machines::google::{PROVIDER, Zone, found_as, labels, name_of, owned, refused, submit};
+use crate::resource::{Found, Lookup, Submitted};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Zone {
-    pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
-        let region = region(self).await?;
-        let client = addresses(&self.client).await?;
-        let get = async |name: &str| optional(client.get().set_project(&self.project).set_region(&region).set_address(name).send().await, "observe the Compute Engine address");
-        let found = match lookup {
-            Lookup::Id(name) => get(name).await?,
-            Lookup::Owner(owner) => {
-                let name = resource_name(owner);
-                recovered(get(&name).await?, &name, owner, |address| (address.name.as_deref(), labelled_owner(&address.labels)))?
-            }
+#[async_trait(?Send)]
+impl AddressProvider for Zone {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
+        let Some(held) = self.native_address(lookup).await? else { return Ok(None) };
+        let ip = held.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the reserved address"))?;
+        let holds = |instance: &model::Instance| {
+            let mut interfaces = instance.network_interfaces.iter();
+            interfaces.find(|interface| interface.access_configs.iter().any(|config| config.nat_ip == held.address)).and_then(|interface| interface.name.clone())
         };
-        let Some(held) = found else { return Ok(None) };
-        let ip = held.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(Provider::Google, "decode the public address"))?;
-        let assigned = attachments(self, &held.users, |instance| interface_of(instance, held.address.as_deref()?)).await?;
+        let assigned = self.attachments(&held.users, holds).await?;
         let ready = matches!(held.status, Some(address::Status::Reserved | address::Status::InUse));
-        found_as(held.name, held.id, labelled_owner(&held.labels), ready, Address { ip, assigned }).map(Some)
+        found_as(held.name.clone(), held.id, &held.labels, ready, Address { ip, assigned }).map(Some)
     }
 
-    pub(crate) async fn create_address(&self, family: AddressFamily, _machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        (family == AddressFamily::Ipv4)
-            .ok_or_else(|| ProviderError::configuration(Provider::Google, "an external address", "a Compute Engine external IPv6 range needs a subnet and an endpoint type"))?;
-        let region = region(self).await?;
-        let name = resource_name(owner);
-        let body = model::Address::new().set_name(&name).set_address_type(address::AddressType::External).set_ip_version(address::IpVersion::Ipv4).set_labels([(OWNER_LABEL, owner.to_string())]);
-        let answer = submit!(addresses(&self.client).await?.insert().set_project(&self.project).set_region(&region).set_body(body), owner, "reserve the Compute Engine address")?;
-        submitted(&self.project, Location::Region(region), &name, None, owner, answer)
+    async fn create(&self, family: AddressFamily, _: Option<&Found<Instance>>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        (family == AddressFamily::Ipv4).ok_or_else(|| refused("an external address", "an external IPv6 range needs a subnet and an endpoint type"))?;
+        let region = self.region().await?;
+        let name = name_of("resource", Lookup::Owner(owner));
+        let body = model::Address::new().set_name(&name).set_address_type(address::AddressType::External).set_ip_version(address::IpVersion::Ipv4).set_labels(labels(owner));
+        let call = self.addresses().await?.insert().set_region(&region).set_body(body);
+        let operation = submit!(self, Location::Region(region), call, owner, "reserve the Compute Engine address")?;
+        Ok(Submitted::new(name, operation))
     }
 
-    pub(crate) async fn assign_address(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let error = ProviderError::sdk(Provider::Google, "assign the Compute Engine address");
-        let held = self.identified_address(address).await?;
-        let ip = ipv4(&held)?;
-        matches!(held.address_type, None | Some(address::AddressType::External)).ok_or_else(|| error(format!("{ip} is not an external address")))?;
-        let client = instances(&self.client).await?;
-        let current = owned(&client, self, machine).await?;
-        let interface = match (interface, current.network_interfaces.as_slice()) {
-            (Some(requested), interfaces) => interfaces.iter().find(|candidate| candidate.name.as_deref() == Some(requested)),
-            (None, [single]) => Some(single),
-            (None, _) => None,
-        }
-        .ok_or_else(|| ProviderError::configuration(Provider::Google, machine.id, "select the destination network interface"))?;
-        match interface.access_configs.as_slice() {
-            [config] if config.nat_ip.as_deref() == Some(ip.as_str()) => Ok(Submitted::unchanged(&address.id)),
-            [] if held.users.is_empty() && matches!(held.status, None | Some(address::Status::Reserved)) => {
-                let config = AccessConfig::new()
-                    .set_type(access_config::Type::OneToOneNat)
-                    .set_nat_ip(ip)
-                    .set_or_clear_network_tier(held.network_tier.as_ref().and_then(address::NetworkTier::name).map(access_config::NetworkTier::from));
-                let answer = submit!(
-                    client
-                        .add_access_config()
-                        .set_project(&self.project)
-                        .set_zone(&self.name)
-                        .set_instance(machine.id)
-                        .set_network_interface(interface.name.as_deref().unwrap_or_default())
-                        .set_body(config),
-                    request,
-                    "assign the Compute Engine address"
-                )?;
-                submitted_in(self, &address.id, current.id, request, answer)
-            }
-            _ => Err(error(format!("{} or {ip} already has a different association or is not reserved", machine.id))),
-        }
+    async fn assign(&self, address: &Found<Address>, machine: &Found<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (ip, interface) = address.observed.ip.zip(interface).ok_or_else(|| ProviderError::incomplete(PROVIDER, &address.identity.id))?;
+        let tier = self.native_address(Lookup::Id(&address.identity.id)).await?.and_then(|held| held.network_tier).as_ref().and_then(address::NetworkTier::name).map(access_config::NetworkTier::from);
+        let config = AccessConfig::new().set_type(access_config::Type::OneToOneNat).set_nat_ip(ip.to_string()).set_or_clear_network_tier(tier);
+        let call = self.instances().await?.add_access_config().set_zone(&self.name).set_instance(&machine.identity.id).set_network_interface(interface).set_body(config);
+        submit!(self, self.location(), call, request, "assign the Compute Engine address").map(Some)
     }
 
-    pub(crate) async fn unassign_address(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let error = ProviderError::sdk(Provider::Google, "unassign the Compute Engine address");
-        let held = self.identified_address(address).await?;
-        let ip = ipv4(&held)?;
-        let client = instances(&self.client).await?;
-        let current = owned(&client, self, machine).await?;
-        let selected = current
-            .network_interfaces
-            .iter()
-            .flat_map(|candidate| candidate.access_configs.iter().filter(|config| config.nat_ip.as_deref() == Some(ip.as_str())).map(move |config| (candidate, config)))
-            .at_most_one()
-            .map_err(|_| error(format!("{ip} appears at multiple interfaces of {}", machine.id)))?;
-        let Some((assigned, config)) = selected else {
-            return held
-                .users
-                .iter()
-                .all(|user| current.self_link.as_deref().is_some_and(|link| self.path(user) == self.path(link)))
-                .then(|| Submitted::unchanged(&address.id))
-                .ok_or_else(|| error(format!("{ip} is still associated with another resource")));
-        };
-        let (network_interface, access_config) = assigned
-            .name
-            .as_deref()
-            .filter(|&name| interface.is_none_or(|expected| expected == name))
-            .zip(config.name.as_deref())
-            .ok_or_else(|| error(format!("{} has {ip} on a different interface or omitted its access configuration name", machine.id)))?;
-        let answer = submit!(
-            client.delete_access_config().set_project(&self.project).set_zone(&self.name).set_instance(machine.id).set_network_interface(network_interface).set_access_config(access_config),
-            request,
-            "unassign the Compute Engine address"
-        )?;
-        submitted_in(self, &address.id, current.id, request, answer)
+    async fn unassign(&self, address: &Found<Address>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let ip = address.observed.ip.map(|ip| ip.to_string());
+        let native = self.native(Lookup::Id(&held.machine)).await?;
+        let configs = native.iter().flat_map(|native| &native.network_interfaces).filter(|interface| interface.name == held.interface).flat_map(|interface| &interface.access_configs);
+        let config = configs.filter(|config| config.nat_ip == ip).find_map(|config| config.name.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &held.machine))?;
+        let call = self.instances().await?.delete_access_config().set_zone(&self.name).set_instance(&held.machine).set_access_config(config);
+        submit!(self, self.location(), call.set_network_interface(held.interface.as_deref().unwrap_or_default()), request, "unassign the Compute Engine address").map(Some)
     }
 
-    pub(crate) async fn delete_address(&self, address: &Identity, _owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let region = region(self).await?;
-        let answer = submit!(addresses(&self.client).await?.delete().set_project(&self.project).set_region(&region).set_address(&address.id), request, "release the Compute Engine address")?;
-        submitted(&self.project, Location::Region(region), &address.id, Some(numeric(&address.immutable)?), request, answer)
-    }
-
-    async fn identified_address(&self, address: &Identity) -> Result<model::Address, ProviderError> {
-        let region = region(self).await?;
-        let found = addresses(&self.client)
-            .await?
-            .get()
-            .set_project(&self.project)
-            .set_region(&region)
-            .set_address(&address.id)
-            .send()
-            .await
-            .map_err(ProviderError::sdk(Provider::Google, "read the regional public address"))?;
-        (found.id == Some(numeric(&address.immutable)?) && found.name.as_deref() == Some(address.id.as_str()))
-            .then_some(found)
-            .ok_or_else(|| ProviderError::configuration(Provider::Google, &address.id, "the address no longer has the recorded identity"))
+    async fn delete(&self, address: &Found<Address>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let region = self.region().await?;
+        let call = self.addresses().await?.delete().set_region(&region).set_address(&address.identity.id);
+        submit!(self, Location::Region(region), call, request, "release the Compute Engine address").map(Some)
     }
 }
 
-async fn addresses(client: &Client) -> Result<client::Addresses, ProviderError> { client.open(async |credentials| client::Addresses::builder().with_credentials(credentials).build().await).await }
+impl Zone {
+    async fn native_address(&self, lookup: Lookup<'_>) -> Result<Option<model::Address>, ProviderError> {
+        let answer = self.addresses().await?.get().set_project(&self.project).set_region(self.region().await?).set_address(name_of("resource", lookup)).send().await;
+        owned(optional(answer, "read the Compute Engine address")?, lookup, |found| &found.labels)
+    }
 
-fn interface_of<'instance>(instance: &'instance Instance, ip: &str) -> Option<&'instance str> {
-    instance
-        .network_interfaces
-        .iter()
-        .find(|interface| interface.access_configs.iter().chain(&interface.ipv_6_access_configs).any(|config| config.nat_ip.as_deref() == Some(ip) || config.external_ipv_6.as_deref() == Some(ip)))?
-        .name
-        .as_deref()
-}
-
-fn ipv4(address: &model::Address) -> Result<String, ProviderError> {
-    address
-        .address
-        .as_deref()
-        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
-        .map(|ip| ip.to_string())
-        .ok_or_else(|| ProviderError::sdk(Provider::Google, "read the reserved Compute Engine IPv4 address")(address.name.as_deref().unwrap_or("unnamed address").to_owned()))
+    async fn addresses(&self) -> Result<client::Addresses, ProviderError> { self.client.open(async |credentials| client::Addresses::builder().with_credentials(credentials).build().await).await }
 }

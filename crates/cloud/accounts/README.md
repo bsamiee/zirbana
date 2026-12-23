@@ -25,12 +25,15 @@ pub async fn team(token: &str) -> Result<Option<String>, ProviderError> {
 
 - `aws::connect` takes an access key and region, or uses the SDK's credential chain. It returns the configuration every AWS SDK client accepts
 - `azure::Client` takes an access token, a client secret or the environment's identity, and sends conditional Resource Manager requests
-- `AZURE_AUTHORITY_HOST` selects the Azure Government or China cloud
+- `azure::Client::connect` takes the authority host of the Azure Government or China cloud, and reads `AZURE_AUTHORITY_HOST` without one
 - `google::Client` takes a service account, an external account or application default credentials
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
 - `cloudflare::Client`, `digitalocean::Client` and `hostinger::Client` take an API token
 - `incus::Client` connects over a Unix socket or over HTTPS with a client certificate
+- `http::Client` sends JSON requests to any other API with the same retries and errors. `http::pages` follows its pages and refuses a repeated one
 
 ## Outcomes
 
-`ProviderError::rejected` is true when the provider refused a change or never received it. It is false when a change may have taken effect, and the resource should be read before the change is sent again. `Progress` reports an operation as pending, finished or expired.
+`ProviderError::rejected` is true when the provider refused a change or never received it. It is false when a change may have taken effect, and the resource should be read before the change is sent again.
+
+`Operation` holds the receipt of a change a provider finished later. Store it as JSON and pass it to the client that returned it. `Progress` reports it as pending, finished or expired.

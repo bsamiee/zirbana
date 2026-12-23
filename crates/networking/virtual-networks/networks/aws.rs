@@ -1,6 +1,9 @@
+use core::any::Any;
 use core::error;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::config::Builder;
 use aws_sdk_ec2::config::retry::RetryConfig;
@@ -11,14 +14,18 @@ use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{Lookup, Network, NetworkSpec, SubnetSpec};
-use crate::operations::{Operation, Outcome};
+use super::{Lookup, Network, NetworkProvider, NetworkSpec, SubnetSpec};
+use crate::internet_access::{IngressRule, InternetAccess};
+use crate::outcome::Outcome;
+use crate::peerings::{Pair, PeeringProvider};
+use crate::routes::RouteProvider;
+use crate::routes::aws::SubnetRoutes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Aws;
+pub(crate) const PROVIDER: Provider = Provider::Aws;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,24 +38,28 @@ pub struct Networks {
 impl Networks {
     #[must_use]
     pub fn new(config: SdkConfig) -> Self { Self { client: Client::new(&config), config: Arc::new(config) } }
+}
+
+#[async_trait(?Send)]
+impl NetworkProvider for Networks {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    fn routes_peerings(&self) -> bool { true }
+
+    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> { network_range(spec).map(drop) }
+
+    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
 
     // --- [NETWORKS]
 
-    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        let target = match lookup {
-            Lookup::Id(id) => filter("vpc-id", id),
-            Lookup::Owner(owner) => filter("tag:owner", owner),
-        };
-        let mut found = self.client.describe_vpcs().filters(target).into_paginator().items().send().try_collect().await.map_err(read_error("describe VPCs"))?;
-        found.retain(|network| match lookup {
-            Lookup::Id(id) => network.vpc_id().is_none_or(|actual| actual == id),
-            Lookup::Owner(owner) => is_owned(network.tags(), owner),
-        });
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
+        let mut found = self.client.describe_vpcs().filters(selection("vpc-id", lookup)).into_paginator().items().send().try_collect().await.map_err(read_error("describe VPCs"))?;
+        found.retain(|network| !matches!(lookup, Lookup::Owner(owner) if !is_owned(network.tags(), owner)));
         let found = found.into_iter().at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, lookup.subject()))?;
         found.as_ref().map(|network| vpc(network, lookup.subject())).transpose()
     }
 
-    pub async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
+    async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         let submitted = self
             .client
             .create_vpc()
@@ -62,7 +73,7 @@ impl Networks {
         vpc(submitted.vpc().ok_or_else(|| missing(owner).unconfirmed())?, owner).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
     }
 
-    pub(super) async fn delete(&self, network: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, network: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         match self.client.delete_vpc().vpc_id(&network.id).customize().config_override(once()).send().await {
             Ok(_) => Ok(None),
             Err(error) => absent(error, "InvalidVpcID.NotFound", "delete the VPC"),
@@ -71,26 +82,19 @@ impl Networks {
 
     // --- [SUBNETS]
 
-    pub async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        let request = match lookup {
-            Lookup::Id(id) => self.client.describe_subnets().filters(filter("subnet-id", id)),
-            Lookup::Owner(owner) => self.client.describe_subnets().filters(filter("tag:owner", owner)).filters(filter("vpc-id", &spec.parent.id)),
-        };
+    async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
+        let request = self.client.describe_subnets().filters(selection("subnet-id", lookup)).filters(filter("vpc-id", &spec.parent.id));
         let mut found = request.into_paginator().items().send().try_collect().await.map_err(read_error("describe subnets"))?;
-        found.retain(|subnet| match lookup {
-            Lookup::Id(id) => subnet.subnet_id().is_none_or(|actual| actual == id),
-            Lookup::Owner(owner) => is_owned(subnet.tags(), owner),
-        });
+        found.retain(|subnet| !matches!(lookup, Lookup::Owner(owner) if !is_owned(subnet.tags(), owner)));
         let subject = lookup.subject();
         let Some(found) = found.into_iter().at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, subject))? else { return Ok(None) };
-        (found.vpc_id().ok_or_else(|| missing(subject))? == spec.parent.id).ok_or_else(|| refused(subject, "the subnet belongs to another VPC"))?;
         spec.location
             .is_none_or(|zone| [found.availability_zone(), found.availability_zone_id()].contains(&Some(zone)))
             .ok_or_else(|| refused(subject, "the subnet belongs to another Availability Zone"))?;
         subnet(&found, subject).map(Some)
     }
 
-    pub async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
+    async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         let zone = spec.location.ok_or_else(|| refused(owner, "a subnet requires an Availability Zone"))?;
         let zones = self.client.describe_availability_zones().send().await.map_err(read_error("resolve the subnet's Availability Zone"))?;
         let zone = zones
@@ -114,11 +118,30 @@ impl Networks {
         subnet(submitted.subnet().ok_or_else(|| missing(owner).unconfirmed())?, owner).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
     }
 
-    pub(super) async fn delete_subnet(&self, _: &SubnetSpec<'_>, network: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete_subnet(&self, _: &SubnetSpec<'_>, network: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         match self.client.delete_subnet().subnet_id(&network.id).customize().config_override(once()).send().await {
             Ok(_) => Ok(None),
             Err(error) => absent(error, "InvalidSubnetID.NotFound", "delete the subnet"),
         }
+    }
+
+    // --- [CAPABILITIES]
+
+    async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<Option<InternetAccess>, ProviderError> { self.read_internet_access(network, owner).await.map(Some) }
+
+    async fn open(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.admit(network, ingress, owner, request).await.map(|()| None)
+    }
+
+    async fn close(&self, network: &Network, owner: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.remove_internet_gateways(network, owner).await.map(|()| None) }
+
+    fn routes(&self, network: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider> {
+        Arc::new(SubnetRoutes { networks: self.clone(), network: network.id.clone(), subnet: subnet.id.clone(), owner: owner.to_owned() })
+    }
+
+    fn peering(&self, name: &str, local: &Network, (remote, network): (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> {
+        let sides = [(self.clone(), local.clone()), (remote.downcast_ref::<Self>()?.clone(), network.clone())];
+        Some(Arc::new(Pair { sides, name: name.to_owned() }))
     }
 }
 
@@ -167,7 +190,7 @@ pub(crate) fn is_owned(tags: &[Tag], owner: &str) -> bool { tags.iter().any(|tag
 
 // --- [REQUESTS]
 
-pub(super) fn network_range(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError> {
+fn network_range(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError> {
     match spec.prefixes.as_slice() {
         [IpNet::V4(prefix)] => Ok(*prefix),
         _ => Err(ProviderError::configuration(PROVIDER, spec.prefixes.iter().format(", "), "creation requires one IPv4 range")),
@@ -175,6 +198,13 @@ pub(super) fn network_range(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError
 }
 
 pub(crate) fn once() -> Builder { Builder::new().retry_config(RetryConfig::disabled()) }
+
+fn selection(id_filter: &str, lookup: Lookup<'_>) -> Filter {
+    match lookup {
+        Lookup::Id(id) => filter(id_filter, id),
+        Lookup::Owner(owner) => filter("tag:owner", owner),
+    }
+}
 
 pub(crate) fn filter(name: &str, value: &str) -> Filter { Filter::builder().name(name).values(value).build() }
 

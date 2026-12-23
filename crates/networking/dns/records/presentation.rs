@@ -4,9 +4,20 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use hickory_resolver::proto::rr::rdata::{CNAME, TXT};
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecoder, Restrict};
+use serde::Deserialize;
 
-use super::{RecordKey, absolute, absolute_data, supported};
+use super::{RecordKey, RecordSet, Ttl, absolute, absolute_data, is_supported};
+use crate::changes::{ObservedRecord, RecordChange};
 use crate::errors::DnsError;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[cfg(any(feature = "aws", feature = "google"))]
+pub(crate) struct NativeSet {
+    pub key: RecordKey,
+    pub ttl: u32,
+    pub data: Vec<String>,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -16,11 +27,11 @@ pub(crate) fn parse_value(key: &RecordKey, value: &str, bare_txt: bool) -> Resul
     match key.kind {
         RecordType::A => value.parse::<Ipv4Addr>().map(RData::from).map_err(DnsError::protocol("decode an A record")),
         RecordType::AAAA => value.parse::<Ipv6Addr>().map(RData::from).map_err(DnsError::protocol("decode an AAAA record")),
-        RecordType::CNAME => absolute(value).map(|target| RData::CNAME(CNAME(target.to_lowercase()))).map_err(DnsError::protocol("decode a CNAME record")),
+        RecordType::CNAME => absolute(value).map(|target| RData::CNAME(CNAME(target))),
         RecordType::TXT if bare_txt && !value.starts_with('"') => TXT::try_from(value.to_owned()).map(RData::TXT).map_err(DnsError::protocol("decode a TXT record")),
         RecordType::TXT => txt(value).map(RData::TXT),
         RecordType::CAA => parse_caa(value),
-        kind if supported(kind) => RData::try_from_str(kind, value).map_err(DnsError::protocol("decode DNS record data")).and_then(absolute_data),
+        kind if is_supported(kind) => RData::try_from_str(kind, value).map_err(DnsError::protocol("decode DNS record data")).and_then(absolute_data),
         _ => Err(DnsError::unsupported(key)),
     }
 }
@@ -69,41 +80,44 @@ fn parse_caa(value: &str) -> Result<RData, DnsError> {
     let flags = flags.parse::<u8>().map_err(DnsError::protocol("decode CAA flags"))?;
     let text_record = txt(record.trim_start())?;
     let [chunk] = text_record.txt_data.as_ref() else { return Err(invalid()) };
-    caa_bytes(flags, tag, chunk)
+    caa(flags, tag, chunk)
 }
 
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-pub(crate) fn caa(flags: u8, tag: &str, value: &str) -> Result<RData, DnsError> { caa_bytes(flags, tag, value.as_bytes()) }
-
-fn caa_bytes(flags: u8, tag: &str, value: &[u8]) -> Result<RData, DnsError> {
+pub(crate) fn caa(flags: u8, tag: &str, value: &[u8]) -> Result<RData, DnsError> {
     let size = u8::try_from(tag.len()).map_err(DnsError::protocol("encode the CAA tag"))?;
     let data = [flags, size].into_iter().chain(tag.bytes()).chain(value.iter().copied()).collect::<Vec<_>>();
     let length = u16::try_from(data.len()).map_err(DnsError::protocol("represent the CAA record length"))?;
     RData::read(&mut BinDecoder::new(&data), RecordType::CAA, Restrict::new(length)).map_err(DnsError::protocol("decode the CAA record"))
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-pub(crate) fn read_set<'record>(key: &RecordKey, ttl: super::Ttl, values: impl IntoIterator<Item = &'record str>) -> Result<super::RecordSet, DnsError> {
+pub(crate) fn parse_set<'text>(key: &RecordKey, ttl: Ttl, values: impl IntoIterator<Item = &'text str>) -> Result<RecordSet, DnsError> {
     let values = values.into_iter().map(|value| parse_value(key, value, false)).collect::<Result<Vec<_>, _>>()?;
-    super::RecordSet::new(key.name.clone(), ttl, values)
+    RecordSet::new(key.name.clone(), ttl, values)
 }
 
 #[cfg(any(feature = "aws", feature = "google"))]
-pub(crate) fn exact_set<'record>(key: &RecordKey, simple: bool, ttl: Option<u32>, data: impl IntoIterator<Item = &'record str>) -> Result<Option<super::RecordSet>, DnsError> {
-    (simple && supported(key.kind))
-        .then(|| {
-            let ttl = ttl.ok_or_else(|| DnsError::Incomplete(key.clone()))?;
-            read_set(key, super::Ttl::Seconds(ttl), data)
-        })
-        .transpose()
+pub(crate) fn parse_native<'text>(key: &RecordKey, ttl: u32, values: impl IntoIterator<Item = &'text str>) -> Result<Option<RecordSet>, DnsError> {
+    is_supported(key.kind).then(|| parse_set(key, Ttl::Seconds(ttl), values)).transpose()
 }
 
 // --- [ENCODING]
 
+#[cfg(any(feature = "aws", feature = "google"))]
+pub(crate) fn native_sets(changes: &[RecordChange], held: &[ObservedRecord]) -> Result<(Vec<NativeSet>, Vec<NativeSet>), DnsError> {
+    let replaced = held.iter().filter(|row| changes.iter().any(|change| *change.key() == row.key)).filter_map(|row| Some((row, row.value.as_ref()?)));
+    let deleted = replaced.map(|(row, set)| {
+        let data = Vec::<String>::deserialize(&row.native).map_err(DnsError::protocol("read the held record data"))?;
+        Ok(NativeSet { key: row.key.clone(), ttl: set.ttl().seconds(&row.key)?, data })
+    });
+    let created = changes.iter().filter_map(RecordChange::desired).map(|set| {
+        let key = set.key();
+        Ok(NativeSet { key: key.clone(), ttl: set.ttl().seconds(key)?, data: set.values().iter().map(presentation).collect() })
+    });
+    Ok((deleted.collect::<Result<_, DnsError>>()?, created.collect::<Result<_, DnsError>>()?))
+}
+
 #[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 pub(crate) fn presentation(value: &RData) -> String {
-    use itertools::Itertools;
-
     let quoted = |bytes: &[u8]| {
         let text = bytes
             .iter()
@@ -116,14 +130,8 @@ pub(crate) fn presentation(value: &RData) -> String {
         format!("\"{text}\"")
     };
     match value {
-        RData::TXT(txt) => txt.txt_data.iter().map(|part| quoted(part)).join(" "),
+        RData::TXT(txt) => txt.txt_data.iter().map(|part| quoted(part)).collect::<Vec<_>>().join(" "),
         RData::CAA(value) => format!("{} {} {}", value.flags(), value.tag, quoted(&value.value)),
         _ => value.to_string(),
     }
-}
-
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-pub(crate) fn caa_text(value: &hickory_resolver::proto::rr::rdata::CAA) -> Result<(u8, &str, &str), DnsError> {
-    let flags = value.flags();
-    core::str::from_utf8(&value.value).map(|text| (flags, value.tag.as_str(), text)).map_err(DnsError::protocol("encode the CAA record value"))
 }

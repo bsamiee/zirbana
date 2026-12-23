@@ -20,7 +20,7 @@ use crate::accounts::compute::{provider, retention};
 use crate::record::Deployed;
 use crate::remote::server::{located, provider_scope};
 
-// --- [OBSERVATION] ----------------------------------------------------------------------
+// --- [OBSERVATION] ---------------------------------------------------------------------
 
 pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot<Deployed>) -> Result<ProviderImpact, DeploymentError> {
     let (target, origin) = owned(request, state)?;
@@ -30,7 +30,7 @@ pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &S
         return Err(RemovalError::Provider.into());
     }
     let volumes = state.contents.volumes.iter().filter(|(_, machine)| *machine == request.machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
-    let machines = accounts.machines(&request.capacity).await?;
+    let machines = accounts.machines(&request.capacity, None).await?;
     let power = if machines.is_deleted(target).await? {
         None
     } else {
@@ -66,7 +66,7 @@ fn serving(request: &Retirement, state: &Snapshot<Deployed>, origin: Timestamp) 
     !active.is_subset(&removed)
 }
 
-// --- [OPERATIONS] -----------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn remove(
     request: &Retirement,
@@ -90,7 +90,7 @@ async fn removing(request: &Retirement, accounts: &Accounts, planned: &ProviderI
         .map_or_else(|| (OperationId { revision, target: target.clone(), action: OperationAction::Retire }, None), |(id, operation)| (id.clone(), Some(operation)));
     let retirement = retirement_receipt(previous, &planned.immutable_id, planned.storage, owned.owner)?;
     let owned = MachineIdentity { id: &planned.id, immutable: &planned.immutable_id, owner: owned.owner };
-    let machines = accounts.machines(&request.capacity).await?;
+    let machines = accounts.machines(&request.capacity, None).await?;
     match (previous.and_then(Operation::outcome), planned.power) {
         (Some(OperationOutcome::Applied), None) => return Ok(id),
         (Some(OperationOutcome::Applied), Some(_)) => return Err(RemovalError::Drift.into()),
@@ -200,9 +200,9 @@ impl RetirementStages<'_> {
         match self.machines.read(self.owner.id).await? {
             Some(found) => {
                 (found.id == self.owner.immutable).ok_or(RemovalError::ProviderIdentity)?;
-                match self.machines.can_resize(&found) {
-                    false if found.power == PowerState::Unknown => Ok(self.machines.is_deleted(self.owner).await?),
-                    stopped => Ok(stopped),
+                match found.power {
+                    PowerState::Unknown | PowerState::Deleting => Ok(self.machines.is_deleted(self.owner).await?),
+                    power => Ok(power == PowerState::Stopped),
                 }
             }
             None => Ok(self.machines.is_deleted(self.owner).await?),
@@ -240,7 +240,7 @@ pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim
         (target.id.to_owned(), target.immutable.to_owned(), target.owner, origin)
     };
     let target = MachineIdentity { id: &reference, immutable: &identity, owner: allocation };
-    let machines = accounts.machines(&request.capacity).await?;
+    let machines = accounts.machines(&request.capacity, None).await?;
     let Some(entry) = claim.state().journal().get(id).filter(|operation| !operation.receipts().is_empty() && belongs(operation, target, origin)) else {
         return Ok(false);
     };

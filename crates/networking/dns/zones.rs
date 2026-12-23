@@ -1,15 +1,15 @@
-use core::fmt;
+use core::fmt::{self, Debug};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use hickory_resolver::proto::rr::Name;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-#[cfg(feature = "reconciliation")]
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-#[cfg(feature = "reconciliation")]
-use crate::changes::{Capabilities, ChangeId, Concurrency, ObservedRecord, RecordPlan, RecordProvider};
+use crate::changes::{ObservedRecord, RecordChange, RecordSupport};
 use crate::delegation::name_servers;
 use crate::errors::DnsError;
 use crate::records::{RecordKey, absolute};
@@ -29,29 +29,7 @@ pub mod route53;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MODEL]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(tag = "provider", rename_all = "kebab-case")]
-pub enum ZoneIdentity {
-    #[display("external DNS")]
-    External,
-    #[display("Azure DNS resource {resource}")]
-    AzureDns { resource: String },
-    #[display("Cloud DNS zone {zone} in project {project}")]
-    CloudDns {
-        project: String,
-        zone: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<u64>,
-    },
-    #[display("Cloudflare zone {zone} in account {account} ({status})")]
-    Cloudflare { account: String, zone: String, status: String },
-    #[display("DigitalOcean")]
-    Digitalocean,
-    #[display("Route 53 hosted zone {zone}")]
-    Route53 { zone: String },
-}
+// --- [ZONES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
@@ -62,22 +40,24 @@ pub enum Visibility {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Zone {
     pub domain: String,
-    #[serde(flatten)]
-    pub identity: ZoneIdentity,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    pub id: String,
+    pub account: Option<String>,
+    pub status: Option<String>,
     pub visibility: Option<Visibility>,
     pub name_servers: BTreeSet<String>,
 }
 
 impl Zone {
-    pub(crate) fn new(domain: &str, identity: ZoneIdentity, visibility: Option<Visibility>, name_servers: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    pub(crate) fn new(domain: &str, provider: Option<Provider>, id: String, name_servers: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         let name_servers = name_servers.into_iter().map(|name| name.as_ref().trim_end_matches('.').to_ascii_lowercase()).filter(|name| !name.is_empty()).collect();
-        Self { domain: domain.to_owned(), identity, visibility, name_servers }
+        Self { domain: domain.to_owned(), provider, id, account: None, status: None, visibility: Some(Visibility::Public), name_servers }
     }
 
-    pub(crate) fn apex(&self) -> Result<Name, DnsError> { absolute(&self.domain).map(|name| name.to_lowercase()).map_err(DnsError::protocol("read the zone name")) }
+    pub(crate) fn apex(&self) -> Result<Name, DnsError> { absolute(&self.domain) }
 
     pub(crate) fn holding(&self, key: &RecordKey) -> Result<Name, DnsError> {
         let apex = self.apex()?;
@@ -86,139 +66,72 @@ impl Zone {
 
     #[must_use]
     pub fn is_same(&self, other: &Self) -> bool {
-        self.domain.eq_ignore_ascii_case(&other.domain)
-            && self.visibility == other.visibility
-            && match (&self.identity, &other.identity) {
-                (ZoneIdentity::Cloudflare { account, zone, .. }, ZoneIdentity::Cloudflare { account: found_account, zone: found_zone, .. }) => (account, zone) == (found_account, found_zone),
-                (ZoneIdentity::AzureDns { resource }, ZoneIdentity::AzureDns { resource: found_resource }) => resource.eq_ignore_ascii_case(found_resource),
-                _ => self.identity == other.identity,
-            }
+        self.domain.eq_ignore_ascii_case(&other.domain) && (self.provider, &self.id, &self.account, self.visibility) == (other.provider, &other.id, &other.account, other.visibility)
     }
 }
 
 impl fmt::Display for Zone {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} through {}", self.domain, self.identity)?;
-        self.visibility.into_iter().try_for_each(|visibility| write!(formatter, ", {visibility}"))?;
+    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.provider {
+            None => write!(line, "{} through external DNS", self.domain),
+            Some(provider) => write!(line, "{} through {provider} zone {}", self.domain, self.id),
+        }?;
+        self.account.iter().try_for_each(|account| write!(line, " in account {account}"))?;
+        self.status.iter().try_for_each(|status| write!(line, " ({status})"))?;
+        self.visibility.iter().try_for_each(|visibility| write!(line, ", {visibility}"))?;
         match self.name_servers.first() {
-            None => formatter.write_str(", no nameservers returned"),
-            Some(_) => write!(formatter, ", nameservers {}", self.name_servers.iter().format(", ")),
+            None => line.write_str(", no nameservers returned"),
+            Some(_) => write!(line, ", nameservers {}", self.name_servers.iter().format(", ")),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FoundZone {
-    pub zone: Zone,
-    pub request: Option<Uuid>,
-}
-
-#[cfg(feature = "reconciliation")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreatedZone {
-    pub zone: Zone,
-    pub change: Option<ChangeId>,
-}
-
 // --- [PROVIDERS]
 
-#[cfg(feature = "reconciliation")]
-pub(crate) trait ZoneProvider {
-    type Records: RecordProvider;
-
-    async fn read(&self, domain: &str) -> Result<Option<FoundZone>, DnsError>;
-    async fn create(&self, domain: &str, request: Uuid) -> Result<CreatedZone, DnsError>;
-    async fn open(&self, domain: &str) -> Result<(Zone, Self::Records), DnsError>;
+#[async_trait(?Send)]
+pub trait ZoneProvider: Debug + Send + Sync {
+    fn support(&self) -> RecordSupport;
+    async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError>;
+    async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError>;
+    async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError>;
+    async fn change(&self, zone: &Zone, changes: &[RecordChange], held: &[ObservedRecord], owner: &str) -> Result<Vec<Operation>, DnsError>;
+    async fn status(&self, _: &Zone, _: &Operation) -> Result<Progress, DnsError> { Ok(Progress::Finished) }
 }
 
-macro_rules! providers {
-    ($($feature:literal $variant:ident $module:ident),+ $(,)?) => {
-        #[derive(Debug, Clone)]
-        #[non_exhaustive]
-        pub enum Zones {
-            External,
-            $(#[cfg(feature = $feature)] $variant($module::Zones),)+
-        }
+#[derive(Debug, Clone)]
+pub struct Zones(Arc<dyn ZoneProvider>);
 
-        impl Zones {
-            pub async fn read(&self, domain: &str) -> Result<Option<FoundZone>, DnsError> {
-                match self {
-                    Self::External => external(domain).await.map(|zone| Some(FoundZone { zone, request: None })),
-                    $(#[cfg(feature = $feature)] Self::$variant(zones) => zones.read(domain).await,)+
-                }
-            }
-
-            pub async fn open(&self, domain: &str) -> Result<ZoneClient, DnsError> {
-                match self {
-                    Self::External => external(domain).await.map(|zone| ZoneClient {
-                        zone,
-                        #[cfg(feature = "reconciliation")]
-                        records: Records::External(domain.to_owned()),
-                    }),
-                    $(#[cfg(feature = $feature)] Self::$variant(zones) => zones.open(domain).await.map(|(zone, records)| ZoneClient { zone, records: Records::$variant(records) }),)+
-                }
-            }
-
-            #[cfg(feature = "reconciliation")]
-            async fn submit(&self, domain: &str, request: Uuid) -> Result<CreatedZone, DnsError> {
-                match self {
-                    Self::External => Err(external_zone(domain)),
-                    $(#[cfg(feature = $feature)] Self::$variant(zones) => zones.create(domain, request).await,)+
-                }
-            }
-        }
-
-        #[cfg(feature = "reconciliation")]
-        pub(crate) enum Records {
-            External(String),
-            $(#[cfg(feature = $feature)] $variant($module::Records),)+
-        }
-
-        #[cfg(feature = "reconciliation")]
-        impl Records {
-            pub(crate) const fn capabilities(&self) -> Capabilities {
-                match self {
-                    Self::External(_) => Capabilities { concurrency: Concurrency::ReadBeforeRecord, proxies: false, marks_records: false, unsupported: &[] },
-                    $(#[cfg(feature = $feature)] Self::$variant(_) => <$module::Records as RecordProvider>::CAPABILITIES,)+
-                }
-            }
-
-            pub(crate) async fn observe(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
-                match self {
-                    Self::External(domain) => Err(external_zone(domain)),
-                    $(#[cfg(feature = $feature)] Self::$variant(records) => records.observe(keys).await,)+
-                }
-            }
-
-            pub(crate) async fn apply(&self, plan: &RecordPlan) -> Result<Vec<ChangeId>, DnsError> {
-                match self {
-                    Self::External(domain) => Err(external_zone(domain)),
-                    $(#[cfg(feature = $feature)] Self::$variant(records) => records.apply(plan).await,)+
-                }
-            }
-
-            pub(crate) async fn status(&self, change: &ChangeId) -> Result<Progress, DnsError> {
-                match self {
-                    Self::External(_) => Ok(Progress::Expired),
-                    $(#[cfg(feature = $feature)] Self::$variant(records) => records.status(change).await,)+
-                }
-            }
-        }
-    };
+impl<P: ZoneProvider + 'static> From<P> for Zones {
+    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
 }
 
-providers! {
-    "azure" AzureDns azure_dns,
-    "google" CloudDns cloud_dns,
-    "cloudflare" Cloudflare cloudflare,
-    "digitalocean" Digitalocean digitalocean,
-    "aws" Route53 route53,
+impl Zones {
+    pub async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> { self.0.read(domain).await }
+
+    pub async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
+        match self.read(domain).await? {
+            Some((zone, Some(made))) if made == request => Ok((zone, None)),
+            Some(_) => Err(DnsError::refused(domain, "the account already has its zone")),
+            None => match self.0.create(domain, request).await {
+                Err(error) => match self.read(domain).await {
+                    Ok(Some((zone, Some(made)))) if made == request => Ok((zone, None)),
+                    _ => Err(error),
+                },
+                created => created,
+            },
+        }
+    }
+
+    pub async fn open(&self, domain: &str) -> Result<ZoneClient, DnsError> {
+        let (zone, _) = self.read(domain).await?.ok_or_else(|| DnsError::refused(domain, "the selected account has no zone for it"))?;
+        Ok(ZoneClient { zone, provider: Arc::clone(&self.0) })
+    }
 }
 
+#[derive(Debug, Clone)]
 pub struct ZoneClient {
-    zone: Zone,
-    #[cfg(feature = "reconciliation")]
-    pub(crate) records: Records,
+    pub(crate) zone: Zone,
+    pub(crate) provider: Arc<dyn ZoneProvider>,
 }
 
 impl ZoneClient {
@@ -226,43 +139,32 @@ impl ZoneClient {
     pub const fn zone(&self) -> &Zone { &self.zone }
 }
 
-impl fmt::Debug for ZoneClient {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("ZoneClient").field("zone", &self.zone).finish_non_exhaustive() }
+// --- [EXTERNAL]
+
+#[derive(Debug, Clone, Copy)]
+pub struct External;
+
+#[async_trait(?Send)]
+impl ZoneProvider for External {
+    fn support(&self) -> RecordSupport { RecordSupport::default() }
+
+    async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
+        let zone = Zone::new(domain, None, domain.to_owned(), name_servers(&absolute(domain)?).await?);
+        Ok(Some((Zone { visibility: None, ..zone }, None)))
+    }
+
+    async fn create(&self, domain: &str, _: Uuid) -> Result<(Zone, Option<Operation>), DnsError> { Err(unmanaged(domain)) }
+
+    async fn records(&self, zone: &Zone, _: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> { Err(unmanaged(&zone.domain)) }
+
+    async fn change(&self, zone: &Zone, _: &[RecordChange], _: &[ObservedRecord], _: &str) -> Result<Vec<Operation>, DnsError> { Err(unmanaged(&zone.domain)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(feature = "reconciliation")]
-impl Zones {
-    pub async fn create(&self, domain: &str, request: Uuid) -> Result<CreatedZone, DnsError> {
-        match self.read(domain).await? {
-            Some(FoundZone { zone, request: Some(owner) }) if owner == request => Ok(CreatedZone { zone, change: None }),
-            Some(_) => Err(DnsError::OccupiedZone(domain.to_owned())),
-            None => match self.submit(domain, request).await {
-                Err(error) if !error.rejected() || matches!(error, DnsError::OccupiedZone(_)) => match self.read(domain).await {
-                    Ok(Some(FoundZone { zone, request: Some(owner) })) if owner == request => Ok(CreatedZone { zone, change: None }),
-                    _ => Err(error),
-                },
-                outcome => outcome,
-            },
-        }
-    }
-}
+fn unmanaged(domain: &str) -> DnsError { DnsError::refused(domain, "its records are managed outside the selected providers") }
 
-async fn external(domain: &str) -> Result<Zone, DnsError> {
-    let apex = absolute(domain).map_err(DnsError::protocol("read the DNS name"))?;
-    name_servers(&apex).await.map(|names| Zone::new(domain, ZoneIdentity::External, None, names))
+pub(crate) fn named(domain: &str, provider: Provider, actual: &str) -> Result<(), ProviderError> {
+    let matches = actual.trim_end_matches('.').eq_ignore_ascii_case(domain);
+    matches.ok_or_else(|| ProviderError::configuration(provider, format_args!("zone {actual} in place of {domain}"), "the account answered with another zone"))
 }
-
-#[cfg(feature = "reconciliation")]
-pub(crate) fn named(domain: &str, provider: Provider, actual: &str) -> Result<(), DnsError> {
-    actual.trim_end_matches('.').eq_ignore_ascii_case(domain).ok_or_else(|| other_zone(provider, domain, actual))
-}
-
-#[cfg(feature = "reconciliation")]
-pub(crate) fn other_zone(provider: Provider, expected: &str, actual: &str) -> DnsError {
-    ProviderError::configuration(provider, format_args!("zone {actual} in place of {expected}"), "the account answered with another zone").into()
-}
-
-#[cfg(feature = "reconciliation")]
-fn external_zone(domain: &str) -> DnsError { DnsError::refused(domain, "its records are managed outside the selected providers") }

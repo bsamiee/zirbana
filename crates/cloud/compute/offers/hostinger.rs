@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use bytesize::MIB;
 use futures::future;
 use itertools::Itertools;
-use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_with::{DefaultOnError, serde_as};
@@ -74,7 +73,7 @@ impl PlanPrice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read(machines: &Machines, _at: Timestamp) -> Result<Offer, ProviderError> {
+pub(crate) async fn read(machines: &Machines) -> Result<Offer, ProviderError> {
     let client = &machines.client;
     let (items, centers) = future::join(plans(client), client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
     let plan = find_plan(items?, &machines.plan)?;

@@ -2,7 +2,6 @@ use core::num::NonZero;
 
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
-use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -11,50 +10,50 @@ use crate::errors::ProviderError;
 use crate::http;
 use crate::provider::Provider;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ENDPOINT: &str = "https://api.cloudflare.com/client/v4/";
-
-const PROVIDER: Provider = Provider::Cloudflare;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct Client {
-    http: reqwest::Client,
-    authorization: HeaderValue,
-}
+pub struct Client(http::Client);
 
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { Ok(Self { http: http::client()?, authorization: http::bearer(PROVIDER, token)? }) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(Provider::Cloudflare, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self) }
 
-    pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
-        Ok(self.http.request(method, http::address(PROVIDER, ENDPOINT, path)?).header(AUTHORIZATION, self.authorization.clone()))
-    }
+    pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> { self.0.request(method, path) }
 
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        answered(request).await.map(|(value, _)| value)
+        self.answered(request).await.map(|(value, _)| value)
     }
 
     pub async fn write<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        answered(request).await.map(|(value, _)| value).map_err(ProviderError::mutation)
+        self.read(request).await.map_err(ProviderError::mutation)
     }
 
-    pub async fn list<T>(&self, request: impl Fn(u64) -> Result<RequestBuilder, ProviderError>) -> Result<Vec<T>, ProviderError>
+    pub async fn list<T>(&self, request: impl Fn() -> Result<RequestBuilder, ProviderError>) -> Result<Vec<T>, ProviderError>
     where T: DeserializeOwned {
-        stream::try_unfold(Some(1_u64), async |page| match page {
-            None => Ok::<_, ProviderError>(None),
-            Some(page) => {
-                let (rows, pagination) = answered::<Vec<T>>(request(page)?).await?;
-                let next = pagination.filter(|info| info.has_more(page, rows.len())).and_then(|_| page.checked_add(1));
-                Ok(Some((stream::iter(rows.into_iter().map(Ok)), next)))
-            }
+        http::pages(Provider::Cloudflare, 1_u64, async |page| {
+            let (rows, pagination) = self.answered::<Vec<T>>(request()?.query(&[("page", page)])).await?;
+            let next = pagination.is_some_and(|info| info.has_more(page, rows.len())).then_some(page + 1);
+            Ok((stream::iter(rows.into_iter().map(Ok)), next))
         })
         .try_flatten()
         .try_collect()
         .await
+    }
+
+    async fn answered<T>(&self, request: RequestBuilder) -> Result<(T, Option<Pagination>), ProviderError>
+    where T: DeserializeOwned {
+        let response = self.0.send(request).await?;
+        match (response.status.is_success(), http::parse::<Envelope<T>>(&response.body)) {
+            (true, Ok(Envelope { success: true, result: Some(value), result_info, .. })) => Ok((value, result_info)),
+            (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
+            (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
+                let body = problems.into_iter().map(|Problem { code, message }| code.map_or_else(|| message.clone(), |code| format!("{code}: {message}"))).join(", ");
+                Err(ProviderError::Answered { call: response.call, status: response.status, body })
+            }
+            _ => Err(response.refused()),
+        }
     }
 }
 
@@ -63,7 +62,6 @@ struct Envelope<T> {
     success: bool,
     result: Option<T>,
     result_info: Option<Pagination>,
-    #[serde(default)]
     errors: Option<Vec<Problem>>,
 }
 
@@ -87,26 +85,4 @@ impl Pagination {
 struct Problem {
     code: Option<u64>,
     message: String,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn answered<T>(request: RequestBuilder) -> Result<(T, Option<Pagination>), ProviderError>
-where T: DeserializeOwned {
-    let response = http::send(PROVIDER, request).await?;
-    match (response.status.is_success(), http::parse::<Envelope<T>>(&response.body)) {
-        (true, Ok(Envelope { success: true, result: Some(value), result_info, .. })) => Ok((value, result_info)),
-        (_, Ok(envelope)) => {
-            let problems = envelope.errors.into_iter().flatten().map(|problem| match problem.code {
-                Some(code) => format!("{code}: {}", problem.message),
-                None => problem.message,
-            });
-            match problems.collect_vec().as_slice() {
-                [] => Err(response.refused()),
-                problems => Err(ProviderError::Answered { call: response.call, status: response.status, body: problems.join(", ") }),
-            }
-        }
-        (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
-        (false, Err(_)) => Err(response.refused()),
-    }
 }

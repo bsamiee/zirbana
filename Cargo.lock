@@ -9706,6 +9706,7 @@ dependencies = [
 name = "zirbana-compute"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-ec2",
  "aws-sdk-servicequotas",
  "aws-types",
@@ -9760,6 +9761,7 @@ dependencies = [
 name = "zirbana-costs"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-costexplorer",
  "aws-types",
  "azure_core",
@@ -9772,7 +9774,6 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "tokio",
  "zirbana-accounts",
 ]
 
@@ -9869,6 +9870,7 @@ dependencies = [
 name = "zirbana-dns"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-route53",
  "aws-types",
  "azure_core",
@@ -9882,6 +9884,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_with",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -10164,7 +10167,9 @@ dependencies = [
 name = "zirbana-mesh-networks"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
+ "derive_more",
  "ipnet",
  "jiff 1.1.1",
  "reqwest",
@@ -10364,9 +10369,6 @@ version = "0.0.0"
 dependencies = [
  "reqwest",
  "secrecy",
- "serde",
- "serde_with",
- "thiserror 2.0.21",
  "zirbana-accounts",
 ]
 
@@ -10552,6 +10554,7 @@ dependencies = [
 name = "zirbana-virtual-networks"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-ec2",
  "aws-types",
  "azure_core",

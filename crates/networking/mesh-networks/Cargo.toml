@@ -16,16 +16,18 @@ bench = false
 
 [features]
 netbird = []
-tailscale = ["dep:base64", "dep:ipnet", "dep:serde_json", "dep:tokio"]
+tailscale = ["dep:base64", "dep:ipnet", "dep:tokio"]
 
 [dependencies]
+async-trait.workspace = true
 base64 = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["deref"] }
 ipnet = { workspace = true, features = ["serde"], optional = true }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, features = ["form", "json", "query"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 serde_with.workspace = true
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 zirbana-accounts.workspace = true

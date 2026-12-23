@@ -26,16 +26,12 @@ pub enum ProviderError {
     Incomplete { provider: Provider, resource: String },
     #[error("no HTTPS client starts on this host")]
     Client(#[source] reqwest::Error),
-    #[error("the request to {provider} could not be built: {source}")]
-    Request { provider: Provider, source: reqwest::Error },
     #[error("{call} got no whole answer: {source}")]
     Exchange { call: Call, source: reqwest::Error },
     #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
     Answered { call: Call, status: StatusCode, body: String },
     #[error("{call} answered unreadable JSON: {source}")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{provider} returned an invalid pagination link for {endpoint}")]
-    Pagination { provider: Provider, endpoint: Url },
     #[error("{provider} failed to {operation}: {}", causes(source.as_ref()))]
     Sdk { provider: Provider, operation: &'static str, status: Option<StatusCode>, code: Option<String>, source: Box<dyn error::Error + Send + Sync> },
 }
@@ -70,7 +66,8 @@ impl ProviderError {
     #[must_use]
     pub fn mutation(self) -> Self {
         let rejected = match &self {
-            Self::Unconfirmed(_) | Self::Client(_) | Self::Request { .. } | Self::Configuration { .. } => true,
+            Self::Unconfirmed(_) | Self::Client(_) | Self::Configuration { .. } => true,
+            Self::Exchange { source, .. } if source.is_connect() => true,
             Self::Sdk { source, .. } if answer(source.as_ref()).unsent => true,
             _ => self.status().is_some_and(|status| status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT)),
         };
@@ -99,6 +96,7 @@ pub(crate) struct Answer {
 
 fn answer(source: &(dyn error::Error + 'static)) -> Answer {
     let providers: [fn(&(dyn error::Error + 'static)) -> Option<Answer>; _] = [
+        |failure| Some(Answer { unsent: failure.downcast_ref::<reqwest::Error>()?.is_builder(), ..Answer::default() }),
         #[cfg(feature = "azure")]
         crate::azure::answer,
         #[cfg(feature = "google")]

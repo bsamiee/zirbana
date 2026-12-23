@@ -1,6 +1,7 @@
 use reqwest::{Method, StatusCode};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::{Provider, ProviderError};
 
@@ -37,22 +38,15 @@ impl CacheRules {
             None => self.client.request(Method::POST, path)?,
         };
         let applied = self.client.write::<Ruleset>(request.json(&desired)).await?;
-        let unconfirmed = |reason: &str| ProviderError::sdk(PROVIDER, "observe the cache rule change")(format!("the cache rule for {host} {reason}")).unconfirmed();
-        match applied.rules.into_iter().find(|rule| rule.belongs_with(&desired)) {
-            Some(Rule { id: Some(id), enabled, action, expression, .. }) if enabled == desired.enabled && action == desired.action && expression == desired.expression =>
-                Ok(CacheRule { id, revision: applied.version }),
-            Some(Rule { id: None, .. }) => Err(unconfirmed("returned no ID")),
-            _ => Err(unconfirmed("differs from its request")),
-        }
+        let id = applied.rules.into_iter().find(|rule| rule.belongs_with(&desired)).and_then(|rule| rule.id);
+        Ok(CacheRule { id: id.ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the cache rule for {host}")).unconfirmed())?, revision: applied.version })
     }
 
     pub async fn delete(&self, host: &str, owner: &str) -> Result<(), ProviderError> {
         let rule = Rule::respect_origin(host, owner);
         let Some(ruleset) = self.ruleset().await? else { return Ok(()) };
         let Some((id, _)) = rule.held(&ruleset)? else { return Ok(()) };
-        match self.client.write::<Ruleset>(self.client.request(Method::DELETE, ["zones", &self.zone, "rulesets", &ruleset.id, "rules", id])?).await {
-            Ok(applied) if applied.rules.iter().any(|remaining| remaining.belongs_with(&rule)) =>
-                Err(ProviderError::sdk(PROVIDER, "observe the cache rule removal")(format!("the cache rule for {host} remains")).unconfirmed()),
+        match self.client.write::<IgnoredAny>(self.client.request(Method::DELETE, ["zones", &self.zone, "rulesets", &ruleset.id, "rules", id])?).await {
             Err(error) if error.status() != Some(StatusCode::NOT_FOUND) => Err(error),
             _ => Ok(()),
         }
@@ -67,7 +61,7 @@ impl CacheRules {
     }
 
     async fn create_ruleset(&self) -> Result<Ruleset, ProviderError> {
-        let request = self.client.request(Method::POST, ["zones", &self.zone, "rulesets"])?.json(&serde_json::json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [] }));
+        let request = self.client.request(Method::POST, ["zones", &self.zone, "rulesets"])?.json(&json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [] }));
         match self.client.write::<Ruleset>(request).await {
             Err(source) if matches!(source.status(), Some(StatusCode::CONFLICT | StatusCode::BAD_REQUEST)) => self.ruleset().await?.ok_or(source),
             answer => answer,
@@ -108,7 +102,7 @@ impl Rule {
             description: Some(owner.to_owned()),
             expression: format!("http.host eq {quoted}"),
             action: "set_cache_settings".to_owned(),
-            action_parameters: serde_json::json!({
+            action_parameters: json!({
                 "cache": true,
                 "edge_ttl": { "mode": "bypass_by_default" },
                 "browser_ttl": { "mode": "respect_origin" },
@@ -124,7 +118,7 @@ impl Rule {
         let matches = |rule: &&Self| {
             rule.reference.as_deref().zip(self.reference.as_deref()).is_some_and(|(found, expected)| found.eq_ignore_ascii_case(expected)) || rule.expression.eq_ignore_ascii_case(&self.expression)
         };
-        let refused = |reason| ProviderError::Configuration { provider: PROVIDER, resource: format!("cache rule for {}", self.reference.as_deref().unwrap_or_default()), reason };
+        let refused = |reason| ProviderError::configuration(PROVIDER, format_args!("the cache rule for {}", self.reference.as_deref().unwrap_or_default()), reason);
         match ruleset.rules.iter().filter(matches).collect::<Vec<_>>().as_slice() {
             [] => Ok(None),
             [rule] if rule.belongs_with(self) => rule.id.as_deref().map(|id| Some((id, *rule))).ok_or_else(|| refused("the held rule has no ID")),

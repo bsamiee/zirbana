@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytesize::{GB, GIB, MIB};
 use futures::future;
-use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use zirbana_accounts::digitalocean::{Account, Client};
@@ -90,8 +89,8 @@ struct CatalogPrice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read(machines: &Machines, _at: Timestamp) -> Result<Offer, ProviderError> {
-    let client = &machines.client;
+pub(crate) async fn read(machines: &Machines) -> Result<Offer, ProviderError> {
+    let client = &machines.region.client;
     let provider = Provider::Digitalocean;
     let sizes = client.list(["sizes"], [], |page: Sizes| page.sizes);
     let regions = client.list(["regions"], [], |page: Regions| page.regions);
@@ -120,7 +119,7 @@ pub(super) async fn read(machines: &Machines, _at: Timestamp) -> Result<Offer, P
     let warnings = regions.as_ref().err().into_iter().chain(identity.as_ref().err()).map(ToString::to_string).chain(quota_warnings).collect();
     let regions = regions.as_ref().ok().map(|rows| rows.iter().map(|region| (&region.slug, (region.available, region.sizes.contains(&size.slug)))).collect::<BTreeMap<_, _>>());
     let available = size.regions.iter().collect::<BTreeSet<_>>();
-    let selected = machines.region.as_ref().map_or_else(
+    let selected = machines.region.slug.as_ref().map_or_else(
         || available.iter().copied().chain(regions.iter().flat_map(|regions| regions.iter().filter(|(_, (_, listed))| *listed).map(|(region, _)| *region))).collect(),
         |region| BTreeSet::from([region]),
     );
@@ -181,7 +180,7 @@ async fn prices(client: &Client, size: &Size, v5: Option<&str>) -> Result<(Vec<P
     };
     let filters = filters.iter().map(|filter| ("filter", filter.as_str())).collect::<Vec<_>>();
     let provider = Provider::Digitalocean;
-    Ok(http::collect_pages(provider, None, async |token: Option<String>| {
+    let pages = http::pages(provider, None, async |token: Option<String>| {
         let cursor = token.as_deref().map(|token| ("page_token", token));
         let query = filters.iter().copied().chain(cursor).collect::<Vec<_>>();
         let page = client.get::<CatalogPage>(path.iter().copied(), &query).await?;
@@ -202,8 +201,8 @@ async fn prices(client: &Client, size: &Size, v5: Option<&str>) -> Result<(Vec<P
                     core::iter::once(rate).chain(cap)
                 })
             })
-            .collect();
-        Ok((quotes, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
-    })
-    .await)
+            .collect::<Vec<_>>();
+        Ok((quotes, page.next_page_token.filter(|next| !next.is_empty()).map(Some)))
+    });
+    Ok(http::gather(pages).await)
 }

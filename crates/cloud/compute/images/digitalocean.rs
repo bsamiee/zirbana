@@ -1,42 +1,34 @@
-use itertools::Itertools;
+use async_trait::async_trait;
+use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Operation, ProviderError};
 
-use crate::disks::digitalocean::{SnapshotKind, Snapshots, find_snapshot};
-use crate::machines::MachineIdentity;
-use crate::machines::digitalocean::{Region, droplet_id, existing, owner_tag, owns, start_action};
-use crate::resource::{Found, Identity, Lookup, Operation, Submitted};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Digitalocean;
+use super::ImageProvider;
+use crate::disks::digitalocean::{Snapshot, Snapshots};
+use crate::machines::digitalocean::{Region, unique};
+use crate::machines::{Instance, MachineIdentity};
+use crate::resource::{Found, Lookup, Submitted};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Region {
-    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
-        let found = match lookup {
-            Lookup::Id(id) => find_snapshot(&self.client, id, SnapshotKind::Droplet).await?,
+#[async_trait(?Send)]
+impl ImageProvider for Region {
+    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
+        match lookup {
+            Lookup::Id(id) => self.find_snapshot(id, "droplet").await,
             Lookup::Owner(owner) => {
-                let name = image_name(owner);
                 let taken = self.client.list(["snapshots"], [("resource_type", "droplet")], |page: Snapshots| page.snapshots).await?;
-                taken.into_iter().filter(|image| image.name == name).at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, &name))?
+                unique(taken.into_iter().filter(|image| image.name == image_name(owner)), lookup).map(|image| image.map(Snapshot::describe))
             }
-        };
-        Ok(found.map(|image| Found::new(&image.id, &image.id, image.owner().or_else(|| image.name.strip_prefix("image-")?.parse().ok()), true, ())))
+        }
     }
 
-    pub(crate) async fn create_image(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let id = droplet_id(machine)?;
-        owns(&existing(&self.client, id).await?, &owner_tag(machine.owner(PROVIDER)?))?;
-        let body = serde_json::json!({ "type": "snapshot", "name": image_name(owner) });
-        let action = start_action(&self.client, &["droplets", machine.id, "actions"], &body).await?;
-        Ok(Submitted { id: None, operation: Some(Operation::Digitalocean(action)) })
+    async fn create(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        let operation = self.client.act(["droplets", &machine.identity.id, "actions"], &json!({ "type": "snapshot", "name": image_name(owner) })).await?;
+        Ok(Submitted { id: None, operation: Some(operation) })
     }
 
-    pub(crate) async fn delete_image(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        self.client.delete(["snapshots", &image.id]).await.map(|()| Submitted::unchanged(&image.id))
-    }
+    async fn delete(&self, image: &Found<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["snapshots", &image.identity.id]).await.map(|()| None) }
 }
 
 fn image_name(owner: Uuid) -> String { format!("image-{}", owner.simple()) }

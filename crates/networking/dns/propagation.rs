@@ -1,4 +1,5 @@
 use core::net::{IpAddr, SocketAddr};
+use core::slice;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -14,7 +15,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::delegation::{delegation, exchange, resolver};
 use crate::errors::DnsError;
 use crate::records::{RecordSet, absolute, absolute_data};
-use crate::zones::{Visibility, Zone, ZoneClient, ZoneIdentity};
+use crate::zones::{Visibility, Zone, ZoneClient};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -72,41 +73,36 @@ impl Propagation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn propagation(zone: &Zone, records: &RecordSet, limit: Duration) -> Result<Propagation, DnsError> { observe(zone, records, true, limit).await }
-
-pub async fn withdrawal(zone: &Zone, records: &RecordSet, limit: Duration) -> Result<Propagation, DnsError> { observe(zone, records, false, limit).await }
-
 impl ZoneClient {
     pub async fn private_resolution(&self, resolver: SocketAddr, records: &RecordSet, limit: Duration) -> Result<Answer, DnsError> {
         let zone = self.zone();
         let key = records.key();
         let apex = zone.holding(key)?;
         let unresolved = "resolve a private DNS record";
-        (zone.visibility == Some(Visibility::Private)).ok_or_else(|| DnsError::protocol(unresolved)("the zone is public"))?;
+        (zone.visibility == Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "a private resolver answers for a private zone"))?;
         let deadline = Instant::now() + limit;
         let query = Query::query(key.name.clone(), key.kind);
         let response = timeout_at(deadline, exchange(resolver, query, true, deadline)).await.map_err(DnsError::protocol(unresolved))?.map_err(DnsError::protocol(unresolved))?;
-        Ok(answer(&apex, records, true, false, false, vec![response]))
+        Ok(answer(&apex, records, false, false, vec![response]))
     }
 }
 
-async fn observe(zone: &Zone, records: &RecordSet, published: bool, limit: Duration) -> Result<Propagation, DnsError> {
-    let read_name = |name| absolute(name).map_err(DnsError::protocol("read an authoritative DNS name"));
+pub async fn propagation(zone: &Zone, records: &RecordSet, limit: Duration) -> Result<Propagation, DnsError> {
     let key = records.key();
     let apex = zone.holding(key)?;
-    (zone.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::protocol("observe public DNS propagation")("the zone is private"))?;
+    (zone.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "public name servers do not serve a private zone"))?;
     let resolver = resolver()?;
-    let names = zone.name_servers.iter().map(|name| read_name(name)).collect::<Result<BTreeSet<_>, _>>()?;
+    let names = zone.name_servers.iter().map(|name| absolute(name)).collect::<Result<BTreeSet<_>, _>>()?;
     let deadline = Instant::now() + limit;
     let (delegated, glue) = match delegation(resolver, &apex, deadline).await {
         Ok((delegated, glue)) => (Ok(delegated), glue),
         Err(reason) => (Err(reason), HashMap::new()),
     };
-    let synthesized = key.kind == RecordType::CNAME && (records.is_proxied() || key.name == apex && matches!(zone.identity, ZoneIdentity::Cloudflare { .. }));
+    let synthesized = key.kind == RecordType::CNAME && (records.is_proxied() || key.name == apex);
     let concurrent = resolver.options().num_concurrent_reqs.max(1);
     let name_servers = stream::iter(names.into_iter().map(|server| {
         let addresses = glue.get(&server);
-        sample(resolver, server, addresses, &apex, records, (published, synthesized), deadline)
+        sample(resolver, server, addresses, &apex, records, synthesized, deadline)
     }))
     .buffered(concurrent)
     .collect()
@@ -114,7 +110,7 @@ async fn observe(zone: &Zone, records: &RecordSet, published: bool, limit: Durat
     Ok(Propagation { delegated, name_servers })
 }
 
-async fn sample(resolver: &TokioResolver, server: Name, glue: Option<&BTreeSet<IpAddr>>, apex: &Name, records: &RecordSet, scope: (bool, bool), deadline: Instant) -> NameServerAnswers {
+async fn sample(resolver: &TokioResolver, server: Name, glue: Option<&BTreeSet<IpAddr>>, apex: &Name, records: &RecordSet, synthesized: bool, deadline: Instant) -> NameServerAnswers {
     let destinations = match glue {
         Some(addresses) => Ok(addresses.clone()),
         None => timeout_at(deadline, resolver.lookup_ip(server.clone()))
@@ -125,25 +121,21 @@ async fn sample(resolver: &TokioResolver, server: Name, glue: Option<&BTreeSet<I
     match destinations {
         Ok(addresses) => {
             let concurrent = resolver.options().num_concurrent_reqs.max(1);
-            let answers = stream::iter(addresses.into_iter().map(async |ip| (ip, query(ip, apex, records, scope, deadline).await))).buffered(concurrent).collect::<Vec<_>>().await;
+            let answers = stream::iter(addresses.into_iter().map(async |ip| (ip, query(ip, apex, records, synthesized, deadline).await))).buffered(concurrent).collect::<Vec<_>>().await;
             NameServerAnswers { server, answers: answers.into_iter().collect(), unavailable: None }
         }
         Err(source) => NameServerAnswers { server, answers: BTreeMap::new(), unavailable: Some(source) },
     }
 }
 
-async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, (published, synthesized): (bool, bool), deadline: Instant) -> Answer {
+async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, synthesized: bool, deadline: Instant) -> Answer {
     let key = records.key();
     let address = SocketAddr::new(ip, 53);
     let query = |kind| exchange(address, Query::query(key.name.clone(), kind), false, deadline);
     let result = timeout_at(deadline, async {
-        let kinds = match (synthesized, published) {
-            (true, true) => &[RecordType::A, RecordType::AAAA][..],
-            (true, false) => &[RecordType::A, RecordType::AAAA, RecordType::CNAME],
-            (false, _) => core::slice::from_ref(&key.kind),
-        };
+        let kinds = if synthesized { &[RecordType::A, RecordType::AAAA, RecordType::CNAME] } else { slice::from_ref(&key.kind) };
         let replies = join_all(kinds.iter().copied().map(query)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, NetError>(answer(apex, records, published, synthesized || records.is_proxied(), true, replies))
+        Ok::<_, NetError>(answer(apex, records, synthesized || records.is_proxied(), true, replies))
     })
     .await;
     match result {
@@ -153,7 +145,7 @@ async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, (published, synthes
     }
 }
 
-fn answer(apex: &Name, records: &RecordSet, published: bool, synthesized: bool, require_authority: bool, responses: Vec<DnsResponse>) -> Answer {
+fn answer(apex: &Name, records: &RecordSet, synthesized: bool, require_authority: bool, responses: Vec<DnsResponse>) -> Answer {
     let declined = responses.iter().find_map(|answer| {
         let code = answer.metadata.response_code;
         (require_authority && !answer.metadata.authoritative || !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain)).then_some(code)
@@ -177,12 +169,12 @@ fn answer(apex: &Name, records: &RecordSet, published: bool, synthesized: bool, 
                 Ok(values) => values,
                 Err(error) => return Answer::Unavailable(error.to_string()),
             };
-            let ips = (published && synthesized).then(|| values.iter().filter_map(RData::ip_addr).collect::<BTreeSet<_>>());
-            match (published, ips) {
-                (_, _) if values.is_empty() && negative => Answer::Absent { code, negative_ttl },
-                (_, _) if values.is_empty() => Answer::Lame,
-                (true, Some(ips)) if !ips.is_empty() && ips.len() == values.len() => Answer::Proxied(ips),
-                (true, None) if values == *records.values() => Answer::Exact { ttl, values },
+            let ips = synthesized.then(|| values.iter().filter_map(RData::ip_addr).collect::<BTreeSet<_>>());
+            match ips {
+                _ if values.is_empty() && negative => Answer::Absent { code, negative_ttl },
+                _ if values.is_empty() => Answer::Lame,
+                Some(ips) if ips.len() == values.len() => Answer::Proxied(ips),
+                None if values == *records.values() => Answer::Exact { ttl, values },
                 _ => Answer::Different(values),
             }
         }

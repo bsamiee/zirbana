@@ -18,7 +18,7 @@ use jiff::civil::date;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::digitalocean::Client;
 use zirbana_costs::charges::digitalocean::BillingAccount;
-use zirbana_costs::charges::Statement;
+use zirbana_costs::charges::{BillingProvider, Statement};
 
 pub async fn november(token: &str) -> Result<Statement, ProviderError> {
     let account = BillingAccount { client: Client::connect(token)? };
@@ -26,9 +26,9 @@ pub async fn november(token: &str) -> Result<Statement, ProviderError> {
 }
 ```
 
-A `Statement` holds the charges of the period, warnings for rows or pages the provider left incomplete, and details one provider alone reports: a DigitalOcean balance, the billing account linked to a Google Cloud project, Hostinger subscriptions. `charges::BillingAccount` holds any provider's account behind one type.
+A `Statement` holds the charges of the period, the account's balances and subscriptions where the provider reports them, and warnings for rows or pages it left incomplete. `charges::BillingAccount` holds any provider's account behind one type, and any other `BillingProvider`.
 
-Google Cloud publishes charge rows through a BigQuery export, so its statement names the linked billing account and holds no charge.
+Google Cloud publishes charge rows through a BigQuery export, so its statement names the linked billing account, holds no charge and warns when billing is off.
 
 ## Read prices
 

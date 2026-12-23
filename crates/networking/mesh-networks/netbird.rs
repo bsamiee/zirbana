@@ -1,15 +1,15 @@
 use core::iter;
 use core::net::IpAddr;
-use core::num::NonZero;
 use std::collections::BTreeSet;
 
-use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, RequestBuilder, Url};
-use serde::{Deserialize, Serialize};
+use async_trait::async_trait;
+use reqwest::{Method, Url};
+use serde::Deserialize;
+use serde_json::json;
 use serde_with::{DefaultOnNull, NoneAsEmptyString, serde_as};
 use zirbana_accounts::{Provider, ProviderError, http};
 
-use crate::peers::{EnrollmentKey, EnrollmentKeySpec, Peer};
+use crate::peers::{EnrollmentKey, EnrollmentKeySpec, MeshProvider, Peer};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,57 +18,33 @@ const PROVIDER: Provider = Provider::Netbird;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct Client {
-    http: reqwest::Client,
-    endpoint: Url,
-    authorization: HeaderValue,
-}
+pub struct Client(http::Client);
 
 impl Client {
-    pub fn connect(endpoint: Url, token: &str) -> Result<Self, ProviderError> {
-        (!endpoint.cannot_be_a_base()).ok_or_else(|| ProviderError::configuration(PROVIDER, &endpoint, "the management API needs a hierarchical URL"))?;
-        let mut authorization = HeaderValue::from_str(&format!("Token {token}")).map_err(ProviderError::sdk(PROVIDER, "encode API authentication"))?;
-        authorization.set_sensitive(true);
-        Ok(Self { http: http::client()?, endpoint, authorization })
-    }
+    pub fn connect(endpoint: Url, token: &str) -> Result<Self, ProviderError> { http::Client::new(PROVIDER, http::client()?, endpoint)?.authorized("Token", token).map(Self) }
+}
 
-    // --- [PEERS]
-
-    pub(crate) async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
-        let listed: Vec<NetbirdPeer> = http::read(PROVIDER, self.request(Method::GET, ["peers"])?).await?;
+#[async_trait(?Send)]
+impl MeshProvider for Client {
+    async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
+        let listed = self.0.get::<Vec<Native>>(["peers"], &[]).await?;
         Ok(listed.into_iter().map(|peer| Peer { name: peer.name, id: peer.id, addresses: iter::once(peer.ip).chain(peer.ipv6).collect(), connected: Some(peer.connected) }).collect())
     }
 
-    pub(crate) async fn delete_peer(&self, id: &str) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, ["peers", id])?).await }
+    async fn delete(&self, peer: &str) -> Result<(), ProviderError> { self.0.delete(["peers", peer]).await }
 
-    // --- [SETUP_KEYS]
-
-    pub(crate) async fn create_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
-        #[derive(Serialize)]
-        struct Body<'key> {
-            name: &'key str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-            expires_in: NonZero<u64>,
-            auto_groups: &'key BTreeSet<String>,
-            usage_limit: u32,
-            ephemeral: bool,
-        }
-
-        let body = Body { name: spec.description, kind: "one-off", expires_in: spec.seconds(PROVIDER)?, auto_groups: spec.groups, usage_limit: 1, ephemeral: spec.ephemeral };
-        http::write(PROVIDER, self.request(Method::POST, ["setup-keys"])?.json(&body)).await.map(|(_, key)| key)
+    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
+        let EnrollmentKeySpec { description, groups, ephemeral, .. } = spec;
+        let body = json!({ "name": description, "type": "one-off", "expires_in": spec.seconds(PROVIDER)?, "auto_groups": groups, "usage_limit": 1, "ephemeral": ephemeral });
+        self.0.write(Method::POST, ["setup-keys"], &body).await
     }
 
-    pub(crate) async fn delete_key(&self, id: &str) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, ["setup-keys", id])?).await }
-
-    fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
-        Ok(self.http.request(method, http::address(PROVIDER, self.endpoint.as_str(), path)?).header(AUTHORIZATION, self.authorization.clone()))
-    }
+    async fn delete_enrollment_key(&self, key: &str) -> Result<(), ProviderError> { self.0.delete(["setup-keys", key]).await }
 }
 
 #[serde_as]
 #[derive(Deserialize)]
-struct NetbirdPeer {
+struct Native {
     id: String,
     name: String,
     ip: IpAddr,

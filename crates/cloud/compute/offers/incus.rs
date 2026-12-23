@@ -1,7 +1,6 @@
 use core::num::NonZero;
 
 use jiff::Timestamp;
-use reqwest::Method;
 use serde::Deserialize;
 use zirbana_accounts::{Provider, ProviderError};
 
@@ -38,9 +37,9 @@ struct MemoryResources {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
-    let Machines { client, limits } = machines;
-    let (resources, project) = match futures::join!(client.read::<Resources>(client.request(Method::GET, &["resources"])?), quotas::incus::usage(client)) {
+pub(crate) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
+    let (client, limits) = (&machines.project.client, machines.limits);
+    let (resources, project) = match futures::join!(client.read::<Resources>(&["resources"], &[]), quotas::incus::usage(client)) {
         (Err(host_error), Err(project_error)) => {
             return Err(ProviderError::Sdk {
                 provider: Provider::Incus,
@@ -57,7 +56,7 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
         _ => Availability::Unknown,
     };
     let missing_project = (resources.is_err() && matches!(project, Ok(None))).then(|| format!("project {} state was not found", client.project()));
-    let (quotas, pending_quotas) = project.as_ref().ok().and_then(Option::as_ref).map_or_default(|usage| quotas::incus::read(client.project(), usage, *limits));
+    let (quotas, pending_quotas) = project.as_ref().ok().and_then(Option::as_ref).map_or_default(|usage| quotas::incus::read(client.project(), usage, limits));
     let warnings = resources.as_ref().err().into_iter().chain(project.as_ref().err()).map(ToString::to_string).chain(missing_project).chain(pending_quotas).collect();
     let host_resources = resources.ok().map(|host| HostResources {
         architecture: host.cpu.architecture,

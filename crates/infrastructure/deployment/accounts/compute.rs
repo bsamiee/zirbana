@@ -6,13 +6,13 @@ use uuid::Uuid;
 use zirbana::machine::{Capacity, DiskPlacement, DiskSlot, Server, StorageDisposition};
 use zirbana::names::VariableName;
 use zirbana::provider::azure::Image;
-use zirbana_accounts::{Progress, Provider};
+use zirbana_accounts::{Operation, Progress, Provider};
 use zirbana_compute::addresses::{Address, AddressFamily, Addresses};
-use zirbana_compute::disks::{Attachment, Disk, Disks, Slot};
+use zirbana_compute::disks::{Attachment, Disk, Disks};
 use zirbana_compute::images::Images;
-use zirbana_compute::machines::{DiskRetention, Launch, MachineIdentity, Machines, aws, azure, digitalocean, google, hostinger, incus};
+use zirbana_compute::machines::{DiskRetention, MachineIdentity, Machines, aws, azure, digitalocean, google, hostinger, incus};
 use zirbana_compute::offers::Offer;
-use zirbana_compute::{Found, Identity, Lookup, Operation, Submitted, is_same, offers};
+use zirbana_compute::{Found, Identity, Lookup, Submitted, is_same};
 
 use super::{AccountError, Accounts};
 
@@ -72,10 +72,10 @@ impl Assets<'_> {
 
     pub(crate) async fn read(&self, kind: AssetKind, lookup: Lookup<'_>, disk: Option<&Identity>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<AssetDetails>>, AccountError> {
         Ok(match kind {
-            AssetKind::Disk => self.disks().await?.read(lookup).await?.map(|found| described(found, AssetDetails::Disk)),
-            AssetKind::Snapshot => self.disks().await?.read_snapshot(disk, lookup).await?.map(|found| described(found, |()| AssetDetails::Snapshot)),
-            AssetKind::Address => self.addresses().await?.read(lookup).await?.map(|found| described(found, AssetDetails::Address)),
-            AssetKind::Image => self.images().await?.read(lookup, machine).await?.map(|found| described(found, |()| AssetDetails::Image)),
+            AssetKind::Disk => self.disks().await?.read(lookup).await?.map(|found| found.map(AssetDetails::Disk)),
+            AssetKind::Snapshot => self.disks().await?.read_snapshot(disk, lookup).await?.map(|found| found.map(|()| AssetDetails::Snapshot)),
+            AssetKind::Address => self.addresses().await?.read(lookup).await?.map(|found| found.map(AssetDetails::Address)),
+            AssetKind::Image => self.images().await?.read(lookup, machine).await?.map(|found| found.map(|()| AssetDetails::Image)),
         })
     }
 
@@ -85,11 +85,11 @@ impl Assets<'_> {
             AssetChange::AdoptDisk { disk } => self.disks().await?.adopt(disk, request).await,
             AssetChange::GrowDisk { disk, bytes, owner } => self.disks().await?.grow(disk, bytes, owner, request).await,
             AssetChange::AttachDisk { disk, machine, slot, owner } => {
-                let slot = slot.map(|slot| match slot {
-                    DiskSlot::Device(name) => Slot::Device(name.clone()),
-                    DiskSlot::Lun(index) => Slot::Lun(*index),
+                let interface = slot.map(|slot| match slot {
+                    DiskSlot::Device(name) => name.clone(),
+                    DiskSlot::Lun(index) => index.to_string(),
                 });
-                self.disks().await?.attach(disk, machine, slot.as_ref(), owner, request).await
+                self.disks().await?.attach(disk, machine, interface.as_deref(), owner, request).await
             }
             AssetChange::DetachDisk { disk, machine, interface, owner } => self.disks().await?.detach(disk, machine, interface, owner, request).await,
             AssetChange::CreateSnapshot { disk, owner } => self.disks().await?.create_snapshot(disk, owner, request).await,
@@ -110,16 +110,16 @@ impl Assets<'_> {
 
     async fn disks(&self) -> Result<Disks, AccountError> {
         Ok(match self.capacity {
-            Capacity::Aws(spec) => Disks::Aws(aws::Region::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
-            Capacity::Azure(spec) => Disks::Azure(self.resource_group(spec)?),
-            Capacity::Digitalocean(spec) => Disks::Digitalocean(digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }),
-            Capacity::Google(spec) => Disks::Google(google_zone(self.accounts.google(self.capacity)?, spec)),
+            Capacity::Aws(spec) => aws::Region::new(self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone()).into(),
+            Capacity::Azure(spec) => self.resource_group(spec)?.into(),
+            Capacity::Digitalocean(spec) => digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }.into(),
+            Capacity::Google(spec) => google_zone(self.accounts.google(self.capacity)?, spec).into(),
             Capacity::Incus(spec) => {
                 let pool = self.placement.as_ref().and_then(|placement| match placement {
                     DiskPlacement::StoragePool(pool) => Some(pool.clone()),
                     DiskPlacement::ResourceGroup(_) => None,
                 });
-                Disks::Incus(incus::Project { client: self.accounts.incus(spec)?, pool })
+                incus::Project { client: self.accounts.incus(spec)?, pool }.into()
             }
             Capacity::Hostinger(_) | Capacity::Ssh(_) => return Err(self.unavailable()),
         })
@@ -127,28 +127,28 @@ impl Assets<'_> {
 
     async fn images(&self) -> Result<Images, AccountError> {
         Ok(match self.capacity {
-            Capacity::Aws(spec) => Images::Aws(aws::Region::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
-            Capacity::Azure(spec) => Images::Azure(self.resource_group(spec)?),
-            Capacity::Digitalocean(spec) => Images::Digitalocean(digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }),
-            Capacity::Google(spec) => Images::Google(google_zone(self.accounts.google(self.capacity)?, spec)),
-            Capacity::Incus(spec) => Images::Incus(incus::Project { client: self.accounts.incus(spec)?, pool: None }),
+            Capacity::Aws(spec) => aws::Region::new(self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone()).into(),
+            Capacity::Azure(spec) => self.resource_group(spec)?.into(),
+            Capacity::Digitalocean(spec) => digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }.into(),
+            Capacity::Google(spec) => google_zone(self.accounts.google(self.capacity)?, spec).into(),
+            Capacity::Incus(spec) => incus::Project { client: self.accounts.incus(spec)?, pool: None }.into(),
             Capacity::Hostinger(_) | Capacity::Ssh(_) => return Err(self.unavailable()),
         })
     }
 
     async fn addresses(&self) -> Result<Addresses, AccountError> {
         Ok(match self.capacity {
-            Capacity::Aws(spec) => Addresses::Aws(aws::Region::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
-            Capacity::Azure(spec) => Addresses::Azure(self.resource_group(spec)?),
-            Capacity::Digitalocean(spec) => Addresses::Digitalocean(digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }),
-            Capacity::Google(spec) => Addresses::Google(google_zone(self.accounts.google(self.capacity)?, spec)),
+            Capacity::Aws(spec) => aws::Region::new(self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone()).into(),
+            Capacity::Azure(spec) => self.resource_group(spec)?.into(),
+            Capacity::Digitalocean(spec) => digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }.into(),
+            Capacity::Google(spec) => google_zone(self.accounts.google(self.capacity)?, spec).into(),
             Capacity::Hostinger(_) | Capacity::Incus(_) | Capacity::Ssh(_) => return Err(self.unavailable()),
         })
     }
 
     fn resource_group(&self, spec: &zirbana::provider::azure::VirtualMachine) -> Result<azure::ResourceGroup, AccountError> {
         match &self.placement {
-            Some(DiskPlacement::ResourceGroup(name)) => Ok(azure::ResourceGroup { client: self.accounts.azure(self.capacity)?, location: azure_location(spec), name: name.clone() }),
+            Some(DiskPlacement::ResourceGroup(name)) => Ok(azure::ResourceGroup { client: self.accounts.azure(self.capacity)?, location: azure_location(spec), name: Some(name.clone()) }),
             Some(DiskPlacement::StoragePool(_)) | None => Err(AccountError::Unavailable { target: self.capacity.to_string(), missing: "an Azure resource group" }),
         }
     }
@@ -159,23 +159,96 @@ impl Assets<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub async fn machines(&self, capacity: &Capacity) -> Result<Machines, AccountError> {
+    pub async fn machines(&self, capacity: &Capacity, server: Option<&Server>) -> Result<Machines, AccountError> {
         let account = self.scope(capacity.credential_scope());
         Ok(match capacity {
             Capacity::Ssh(_) => return Err(AccountError::Unavailable { target: capacity.to_string(), missing: "a provider account" }),
-            Capacity::Aws(spec) => Machines::Aws(Box::new(aws::Machines::new(account.aws(&spec.region, capacity).await?, spec.instance_type.clone(), spec.zone.clone()))),
-            Capacity::Azure(spec) => Machines::Azure(azure::Machines::new(account.azure(capacity)?, account.clients.azure_skus.clone(), azure_location(spec), spec.size.clone())),
-            Capacity::Digitalocean(spec) => Machines::Digitalocean(digitalocean::Machines::new(account.digitalocean(capacity)?, spec.region.clone(), spec.size.clone())),
-            Capacity::Google(spec) => Machines::Google(google::Machines::new(google_zone(account.google(capacity)?, spec), spec.machine_type.clone())),
-            Capacity::Hostinger(spec) => Machines::Hostinger(hostinger::Machines::new(account.hostinger(capacity)?, spec.plan.clone(), spec.data_center)),
-            Capacity::Incus(spec) => Machines::Incus(incus::Machines::new(account.incus(spec)?, incus::Limits { cpus: spec.cpus, memory_bytes: spec.memory_bytes })),
+            Capacity::Aws(spec) => {
+                let launch = server.and_then(|server| match server {
+                    Server::Ec2(settings) => Some(aws::Launch {
+                        image: settings.ami.clone(),
+                        subnet: settings.subnet.clone(),
+                        security_groups: settings.security_groups.clone(),
+                        ssh_key: settings.ssh_key.clone(),
+                        public_ip: settings.public_ip,
+                        user: settings.user.to_string(),
+                    }),
+                    _ => None,
+                });
+                aws::Machines { region: aws::Region::new(account.aws(&spec.region, capacity).await?, spec.zone.clone()), instance_type: spec.instance_type.clone(), launch }.into()
+            }
+            Capacity::Azure(spec) => {
+                let settings = server.and_then(|server| match server {
+                    Server::VirtualMachine(settings) => Some(settings),
+                    _ => None,
+                });
+                let launch = settings.map(|settings| azure::Launch {
+                    image: match &settings.image {
+                        Image::Id(id) => azure::Image::Id(id.clone()),
+                        Image::Marketplace { publisher, offer, sku, version } =>
+                            azure::Image::Marketplace { publisher: publisher.clone(), offer: offer.clone(), sku: sku.clone(), version: version.clone() },
+                    },
+                    network_interface: settings.network_interface.clone(),
+                    private: settings.private,
+                    user: settings.user.to_string(),
+                });
+                let group = azure::ResourceGroup { client: account.azure(capacity)?, location: azure_location(spec), name: settings.map(|settings| settings.resource_group.clone()) };
+                azure::Machines { group, size: spec.size.clone(), launch }.into()
+            }
+            Capacity::Digitalocean(spec) => {
+                let launch = server.and_then(|server| match server {
+                    Server::Droplet { image, vpc, subnet, ipv6 } => Some(digitalocean::Launch { image: image.clone(), vpc: vpc.clone(), subnet: subnet.clone(), ipv6: *ipv6 }),
+                    _ => None,
+                });
+                digitalocean::Machines { region: digitalocean::Region { client: account.digitalocean(capacity)?, slug: spec.region.clone() }, size: spec.size.clone(), launch }.into()
+            }
+            Capacity::Google(spec) => {
+                let launch = server.and_then(|server| match server {
+                    Server::Compute(settings) => Some(google::Launch {
+                        image: settings.image.clone(),
+                        network: settings.network.clone(),
+                        subnetwork: settings.subnetwork.clone(),
+                        external_ip: settings.external_ip,
+                        user: settings.user.to_string(),
+                    }),
+                    _ => None,
+                });
+                google::Machines { zone: google_zone(account.google(capacity)?, spec), machine_type: spec.machine_type.clone(), launch }.into()
+            }
+            Capacity::Hostinger(spec) => {
+                let launch = server.and_then(|server| match server {
+                    Server::Vps(settings) => Some(hostinger::Launch {
+                        price: settings.price.clone(),
+                        template: settings.template,
+                        payment_method: settings.payment_method,
+                        post_install_script: settings.post_install_script,
+                    }),
+                    _ => None,
+                });
+                hostinger::Machines::new(account.hostinger(capacity)?, spec.plan.clone(), spec.data_center, launch).into()
+            }
+            Capacity::Incus(spec) => {
+                let settings = server.and_then(|server| match server {
+                    Server::Incus(settings) => Some(settings),
+                    _ => None,
+                });
+                let launch = settings.map(|settings| incus::Launch {
+                    image: settings.image.clone(),
+                    remote: settings.remote.as_ref().map(|address| address.as_ref().clone()),
+                    network: settings.network.clone(),
+                    profiles: settings.profiles.clone(),
+                    user: settings.user.to_string(),
+                });
+                let project = incus::Project { client: account.incus(spec)?, pool: settings.and_then(|settings| settings.pool.clone()) };
+                incus::Machines { project, limits: incus::Limits { cpus: spec.cpus, memory_bytes: spec.memory_bytes }, launch }.into()
+            }
         })
     }
 
     pub async fn offer(&self, capacity: &Capacity, at: Timestamp) -> Result<Option<Offer>, AccountError> {
         match capacity {
             Capacity::Ssh(_) => Ok(None),
-            _ => Ok(Some(offers::read(&self.machines(capacity).await?, at).await?)),
+            _ => Ok(Some(self.machines(capacity, None).await?.offer(at).await?)),
         }
     }
 
@@ -201,53 +274,6 @@ pub(crate) const fn retention(storage: StorageDisposition) -> DiskRetention {
         StorageDisposition::Retain => DiskRetention::Retain,
         StorageDisposition::Delete => DiskRetention::Delete,
     }
-}
-
-pub(crate) fn launch(server: &Server) -> Option<Launch> {
-    match server {
-        Server::Existing { .. } => None,
-        Server::Droplet { image, vpc, subnet, ipv6 } => Some(Launch::Digitalocean(digitalocean::Launch { image: image.clone(), vpc: vpc.clone(), subnet: subnet.clone(), ipv6: *ipv6 })),
-        Server::Ec2(spec) => Some(Launch::Aws(aws::Launch {
-            image: spec.ami.clone(),
-            subnet: spec.subnet.clone(),
-            security_groups: spec.security_groups.clone(),
-            ssh_key: spec.ssh_key.clone(),
-            public_ip: spec.public_ip,
-            user: spec.user.to_string(),
-        })),
-        Server::VirtualMachine(spec) => Some(Launch::Azure(azure::Launch {
-            resource_group: spec.resource_group.clone(),
-            image: match &spec.image {
-                Image::Id(id) => azure::Image::Id(id.clone()),
-                Image::Marketplace { publisher, offer, sku, version } => azure::Image::Marketplace { publisher: publisher.clone(), offer: offer.clone(), sku: sku.clone(), version: version.clone() },
-            },
-            network_interface: spec.network_interface.clone(),
-            private: spec.private,
-            user: spec.user.to_string(),
-        })),
-        Server::Compute(spec) => Some(Launch::Google(google::Launch {
-            image: spec.image.clone(),
-            network: spec.network.clone(),
-            subnetwork: spec.subnetwork.clone(),
-            external_ip: spec.external_ip,
-            user: spec.user.to_string(),
-        })),
-        Server::Vps(spec) =>
-            Some(Launch::Hostinger(hostinger::Launch { price: spec.price.clone(), template: spec.template, payment_method: spec.payment_method, post_install_script: spec.post_install_script })),
-        Server::Incus(spec) => Some(Launch::Incus(incus::Launch {
-            image: spec.image.clone(),
-            remote: spec.remote.as_ref().map(|address| address.as_ref().clone()),
-            pool: spec.pool.clone(),
-            network: spec.network.clone(),
-            profiles: spec.profiles.clone(),
-            user: spec.user.to_string(),
-        })),
-    }
-}
-
-fn described<T>(found: Found<T>, describe: impl FnOnce(T) -> AssetDetails) -> Found<AssetDetails> {
-    let Found { identity, owner, ready, observed } = found;
-    Found { identity, owner, ready, observed: describe(observed) }
 }
 
 fn azure_location(spec: &zirbana::provider::azure::VirtualMachine) -> azure::Location {

@@ -1,18 +1,19 @@
-use core::future::ready;
-use core::iter::successors;
-use core::num::NonZero;
 use core::ops::Range;
 
-use futures::{StreamExt, stream};
+use async_trait::async_trait;
 use jiff::civil::Date;
 use jiff::{Timestamp, ToSpan};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use zirbana_accounts::digitalocean::Client;
-use zirbana_accounts::http::collect_pages;
+use zirbana_accounts::http::{gather, pages};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Charge, Details, Statement};
+use super::{Balance, BillingProvider, Charge, Statement};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,68 +22,45 @@ pub struct BillingAccount {
     pub client: Client,
 }
 
-impl BillingAccount {
-    pub async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
-        let (account, balance, (charges, mut warnings)) = tokio::join!(self.client.account(), self.client.get::<Balance>(["customers", "my", "balance"], &[]), self.charges(period.clone()));
+#[async_trait(?Send)]
+impl BillingProvider for BillingAccount {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
+        let insights = pages(PROVIDER, (period.start, 1_u64), async |(start, page)| {
+            let end = start.saturating_add(31.days()).min(period.end);
+            let last = end.yesterday().map_err(ProviderError::sdk(PROVIDER, "form the billing window"))?;
+            let path = ["billing", "my", "insights", &start.to_string(), &last.to_string()].map(str::to_owned);
+            let found = self.client.get::<Insights>(path.iter().map(String::as_str), &[("page", &page.to_string()), ("per_page", "200")]).await?;
+            let next = if page < found.total_pages { Some((start, page + 1)) } else { (end < period.end).then_some((end, 1)) };
+            Ok((found.data_points.into_iter().map(Insight::charge).collect::<Vec<_>>(), next))
+        });
+        let (account, balance, (charges, warnings)) = futures::join!(self.client.account(), self.client.get::<Balances>(["customers", "my", "balance"], &[]), gather(insights));
         let team = account.map(|account| account.team().map(str::to_owned));
-        warnings.extend(match &team {
+        let unknown = match &team {
             Ok(Some(_)) => None,
             Ok(None) => Some("DigitalOcean did not report the billing team".to_owned()),
             Err(error) => Some(error.to_string()),
+        };
+        let warnings = warnings.into_iter().chain(unknown).chain(balance.as_ref().err().map(ToString::to_string)).collect();
+        let balances = balance.map_or_default(|held| {
+            let amounts = [("account", held.account_balance), ("month to date", held.month_to_date_balance), ("usage", held.month_to_date_usage)];
+            amounts.into_iter().filter_map(|(name, amount)| Some(Balance { name, amount: amount?, reported: held.generated_at })).collect()
         });
-        warnings.extend(balance.as_ref().err().map(ToString::to_string));
-        let details = balance.ok().map(Details::Balance);
-        Ok(Statement { details, ..Statement::new(Provider::Digitalocean, team.ok().flatten(), period, (charges, warnings)) })
-    }
-
-    async fn charges(&self, period: Range<Date>) -> (Vec<Charge>, Vec<String>) {
-        let windows =
-            successors(Some(period.start), |date| date.checked_add(31.days()).ok()).take_while(|start| *start < period.end).map(|start| start..start.saturating_add(31.days()).min(period.end));
-        stream::iter(windows)
-            .then(|window| self.insights(window))
-            .fold((Vec::new(), Vec::new()), |(mut charges, mut warnings), (rows, gaps)| {
-                charges.extend(rows);
-                warnings.extend(gaps);
-                ready((charges, warnings))
-            })
-            .await
-    }
-
-    async fn insights(&self, period: Range<Date>) -> (Vec<Charge>, Vec<String>) {
-        let provider = Provider::Digitalocean;
-        let start = period.start.to_string();
-        let end = period.end.yesterday().unwrap_or(period.start).to_string();
-        collect_pages(provider, 1_u64, async |page| {
-            let cursor = page.to_string();
-            let response = self.client.get::<Insights>(["billing", "my", "insights", &start, &end], &[("page", &cursor), ("per_page", "200")]).await?;
-            let invalid = ProviderError::sdk(provider, "read the next billing insights page");
-            match response.current_page.get() {
-                actual if actual != page => Err(invalid(format!("page {actual} returned for page {page} over {start}–{end}"))),
-                actual if actual > response.total_pages && !(page == 1 && response.total_pages == 0 && response.data_points.is_empty()) =>
-                    Err(invalid(format!("page {actual} exceeds {} reported pages over {start}–{end}", response.total_pages))),
-                _ => {
-                    let charges = response.data_points.into_iter().map(Insight::charge).filter(|row| row.as_ref().map_or(true, |charge| period.contains(&charge.period_start)));
-                    Ok((charges.collect(), Ok(page.checked_add(1).filter(|following| *following <= response.total_pages))))
-                }
-            }
-        })
-        .await
+        Ok(Statement { balances, ..Statement::new(PROVIDER, team.ok().flatten(), period, (charges, warnings)) })
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Balance {
-    #[serde(rename = "account_balance")]
-    pub account: Option<Decimal>,
-    pub generated_at: Option<Timestamp>,
-    #[serde(rename = "month_to_date_balance")]
-    pub month_to_date: Option<Decimal>,
-    pub month_to_date_usage: Option<Decimal>,
+#[derive(Deserialize)]
+struct Balances {
+    account_balance: Option<Decimal>,
+    generated_at: Option<Timestamp>,
+    month_to_date_balance: Option<Decimal>,
+    month_to_date_usage: Option<Decimal>,
 }
 
 #[derive(Deserialize)]
 struct Insights {
-    current_page: NonZero<u64>,
     total_pages: u64,
     data_points: Vec<Insight>,
 }

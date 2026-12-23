@@ -42,13 +42,12 @@ impl<'account> BillingScope<'account> {
 impl Accounts {
     pub async fn statement(&self, scope: BillingScope<'_>, period: Range<Date>) -> Result<Statement, AccountError> {
         let account = match scope {
-            BillingScope::Aws { credential, region } => BillingAccount::Aws(Box::new(aws::BillingAccount { config: self.scope(credential).aws(region, Provider::Aws).await? })),
-            BillingScope::Azure { credential, subscription } =>
-                BillingAccount::Azure(azure::BillingAccount { client: self.scope(credential).azure(Provider::Azure)?, subscription: subscription.to_owned() }),
-            BillingScope::Digitalocean { credential } => BillingAccount::Digitalocean(digitalocean::BillingAccount { client: self.scope(credential).digitalocean(Provider::Digitalocean)? }),
-            BillingScope::Google { credential, project } => BillingAccount::Google(google::BillingAccount { client: self.scope(credential).google(Provider::Google)?, project: project.to_owned() }),
-            BillingScope::Hostinger { credential } => BillingAccount::Hostinger(hostinger::BillingAccount { client: self.scope(credential).hostinger(Provider::Hostinger)? }),
+            BillingScope::Aws { credential, region } => aws::BillingAccount { config: self.scope(credential).aws(region, Provider::Aws).await? }.into(),
+            BillingScope::Azure { credential, subscription } => azure::BillingAccount { client: self.scope(credential).azure(Provider::Azure)?, subscription: subscription.to_owned() }.into(),
+            BillingScope::Digitalocean { credential } => digitalocean::BillingAccount { client: self.scope(credential).digitalocean(Provider::Digitalocean)? }.into(),
+            BillingScope::Google { credential, project } => google::BillingAccount { client: self.scope(credential).google(Provider::Google)?, project: project.to_owned() }.into(),
+            BillingScope::Hostinger { credential } => hostinger::BillingAccount { client: self.scope(credential).hostinger(Provider::Hostinger)? }.into(),
         };
-        Ok(account.read(period).await?)
+        Ok(BillingAccount::read(&account, period).await?)
     }
 }

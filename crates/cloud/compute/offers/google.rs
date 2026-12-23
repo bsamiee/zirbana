@@ -33,7 +33,7 @@ struct Catalog(Arc<[Sku]>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
+pub(crate) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
     let client = &machines.zone.client;
     let provider = Provider::Google;
     let described = machine_type(&machines.zone, &machines.machine_type);
@@ -127,7 +127,7 @@ async fn price(client: &Client, machine: &MachineType, hardware: &Hardware, regi
     let unpriced = |reason| ProviderError::configuration(Provider::Google, name, reason);
     let bundles_disks = machine.bundled_local_ssds.as_ref().and_then(|disks| disks.partition_count).is_some_and(|count| count > 0);
     (!bundles_disks && !name.ends_with("-ext") && machine.is_shared_cpu != Some(true)).ok_or_else(|| unpriced("the billed share of its vCPUs, extended memory or local SSD is not reported"))?;
-    let Catalog(skus) = client.cached(async || Skus { client: client.clone() }.list(COMPUTE_ENGINE, None, CURRENCY).await.map(|skus| Catalog(skus.into()))).await?;
+    let Catalog(skus) = client.cached("", async || Skus { client: client.clone() }.list(COMPUTE_ENGINE, None, CURRENCY).await.map(|skus| Catalog(skus.into()))).await?;
     let offered = skus.iter().filter(|sku| sku.usage.as_deref() == Some("OnDemand") && sku.regions.iter().any(|id| id == region));
     let rate = |unit: &str, billed: &dyn Fn(&str) -> Option<usize>| {
         let (_, sku, subject) = offered

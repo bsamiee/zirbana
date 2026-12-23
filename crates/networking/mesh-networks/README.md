@@ -21,13 +21,13 @@ use zirbana_mesh_networks::peers::{EnrollmentKey, EnrollmentKeySpec, Peers};
 use zirbana_mesh_networks::tailscale::{Client, Credential};
 
 pub async fn enroll(token: &str) -> Result<EnrollmentKey, ProviderError> {
-    let peers = Peers::Tailscale(Client::connect(Credential::AccessToken(token))?.tailnet("example.com"));
+    let peers = Peers::from(Client::connect(Credential::AccessToken(token))?.tailnet("example.com"));
     let spec = EnrollmentKeySpec { description: "web-1", groups: &BTreeSet::from(["server".to_owned()]), lifetime: Duration::from_mins(10), ephemeral: false };
     peers.create_enrollment_key(&spec).await
 }
 ```
 
-- `peers::Peers` lists and deletes peers and issues enrollment keys on either control plane
+- `peers::Peers` lists and deletes peers and issues enrollment keys on either control plane, or on any other `MeshProvider`
 - An enrollment key enrolls one peer into its groups: tags at Tailscale, group IDs at NetBird
 - `tailscale::Client` takes an access token or an OAuth client, and renews the OAuth grant before it expires
 - `tailscale::Tailnet` reads and enables the routes a peer advertises

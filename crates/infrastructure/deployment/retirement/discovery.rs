@@ -10,7 +10,7 @@ use zirbana::names::{Domain, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::Visibility;
-use zirbana_dns::{RecordChange, RecordPlan};
+use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::Snapshot;

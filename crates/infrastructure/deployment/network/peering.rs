@@ -262,6 +262,6 @@ fn receipt(network: &Name, observed: &Peering) -> Result<NativeReceipt, Deployme
     evidence(observed.identities.first().ok_or_else(|| refuse(network, "the peering has no native identity"))?, observed)
 }
 
-async fn announce(claim: &mut Claim<'_, Deployed>, id: &OperationId, locator: String, operation: &zirbana_virtual_networks::Operation) -> Result<(), DeploymentError> {
+async fn announce(claim: &mut Claim<'_, Deployed>, id: &OperationId, locator: String, operation: &zirbana_accounts::Operation) -> Result<(), DeploymentError> {
     Ok(claim.receive(id, NativeReceipt::ProviderOperation { locator, operation: serde_json::to_value(operation)? }).await?)
 }

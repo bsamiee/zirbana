@@ -1,3 +1,4 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::errors::ProviderError;
@@ -27,6 +28,24 @@ pub enum Provider {
     Tailscale,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[display("{provider} operation {receipt}")]
+pub struct Operation {
+    provider: Provider,
+    receipt: serde_json::Value,
+}
+
+impl Operation {
+    #[must_use]
+    pub const fn new(provider: Provider, receipt: serde_json::Value) -> Self { Self { provider, receipt } }
+
+    pub fn receipt<T>(&self, provider: Provider) -> Result<T, ProviderError>
+    where T: DeserializeOwned {
+        (self.provider == provider).ok_or_else(|| ProviderError::configuration(provider, self, "the operation belongs to another provider"))?;
+        serde_path_to_error::deserialize(&self.receipt).map_err(ProviderError::sdk(provider, "read a recorded operation"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
     Pending,
@@ -35,7 +54,7 @@ pub enum Progress {
 }
 
 impl Progress {
-    pub fn from_operation(finished: Result<bool, ProviderError>) -> Result<Self, ProviderError> {
+    pub(crate) fn of(finished: Result<bool, ProviderError>) -> Result<Self, ProviderError> {
         match finished {
             Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(Self::Expired),
             finished => finished.map(Self::from),

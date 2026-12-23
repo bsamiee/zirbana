@@ -1,28 +1,34 @@
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use aws_sdk_route53::Client;
 use aws_sdk_route53::error::{BuildError, ProvideErrorMetadata};
 use aws_sdk_route53::operation::get_hosted_zone::GetHostedZoneError;
-use aws_sdk_route53::types::{Change, ChangeAction, ChangeBatch, ChangeInfo, ChangeStatus, DelegationSet, HostedZone, HostedZoneConfig, ResourceRecord, ResourceRecordSet, RrType};
+use aws_sdk_route53::types::{Change, ChangeAction, ChangeBatch, ChangeInfo, ChangeStatus, DelegationSet, HostedZoneConfig, ResourceRecord, ResourceRecordSet, RrType};
 use aws_types::SdkConfig;
 use backon::{ExponentialBuilder, Retryable};
 use futures::future::join_all;
 use futures::{TryStreamExt, stream};
 use hickory_resolver::proto::rr::{Name, RecordType};
 use itertools::Itertools;
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::http::pages;
+use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named, other_zone};
-use crate::changes::{Capabilities, ChangeId, Concurrency, ProviderRecord, RecordChange, RecordProvider, exact_rows, keep_native, sequence};
+use super::{Visibility, Zone, ZoneProvider, named};
+use crate::changes::{ObservedRecord, RecordChange, RecordSupport, batched, observations, sequence};
 use crate::errors::DnsError;
-use crate::records::presentation::{exact_set, presentation};
+use crate::records::presentation::{NativeSet, native_sets, parse_native};
 use crate::records::{RecordKey, absolute};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Aws;
+
+const BATCH_RECORDS: usize = 1_000;
+const BATCH_CHARACTERS: usize = 32_000;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,219 +41,122 @@ pub struct Zones {
 impl Zones {
     #[must_use]
     pub fn new(config: &SdkConfig, hosted_zone: Option<&str>) -> Self { Self { client: Client::new(config), hosted_zone: hosted_zone.map(|id| identifier(id).to_owned()) } }
+}
 
-    async fn describe(&self, domain: &str, id: &str) -> Result<Option<(HostedZone, Zone)>, DnsError> {
-        let answer = match self.client.get_hosted_zone().id(id).send().await {
+#[async_trait(?Send)]
+impl ZoneProvider for Zones {
+    fn support(&self) -> RecordSupport { RecordSupport { conditional: true, ..RecordSupport::default() } }
+
+    async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
+        let found = match &self.hosted_zone {
+            Some(id) => Some(id.clone()),
+            None => self.find(domain).await?,
+        };
+        let Some(id) = found else { return Ok(None) };
+        let answer = match self.client.get_hosted_zone().id(&id).send().await {
             Err(source) if source.as_service_error().is_some_and(GetHostedZoneError::is_no_such_hosted_zone) => return Ok(None),
             answer => answer.map_err(read_error("read the Route 53 hosted zone"))?,
         };
-        let found = answer.hosted_zone.ok_or_else(|| ProviderError::Incomplete { provider: PROVIDER, resource: format!("hosted zone {id}") })?;
-        named(domain, PROVIDER, found.name())?;
-        let actual = identifier(found.id());
-        (actual == id).ok_or_else(|| other_zone(PROVIDER, id, actual))?;
-        let visibility = match (found.config().map(HostedZoneConfig::private_zone), &answer.delegation_set, answer.vpcs.as_deref()) {
-            (Some(true), ..) | (None, None, Some([_, ..])) => Some(Visibility::Private),
+        let held = answer.hosted_zone().ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("hosted zone {id}")))?;
+        named(domain, PROVIDER, held.name())?;
+        let visibility = match (held.config().map(HostedZoneConfig::private_zone), answer.delegation_set(), answer.vpcs()) {
+            (Some(true), ..) | (None, None, [_, ..]) => Some(Visibility::Private),
             (Some(false), ..) | (None, Some(_), _) => Some(Visibility::Public),
-            (None, None, _) => None,
+            (None, None, []) => None,
         };
-        let zone = Zone::new(domain, ZoneIdentity::Route53 { zone: actual.to_owned() }, visibility, answer.delegation_set.iter().flat_map(DelegationSet::name_servers));
-        Ok(Some((found, zone)))
+        let zone = Zone::new(domain, Some(PROVIDER), id, answer.delegation_set().into_iter().flat_map(DelegationSet::name_servers));
+        Ok(Some((Zone { visibility, ..zone }, held.caller_reference().parse().ok())))
     }
 
-    async fn find(&self, domain: &str) -> Result<Option<String>, DnsError> {
-        let zones = stream::try_unfold(Some((domain.to_owned(), None::<String>)), async |cursor| match cursor {
-            None => Ok::<_, DnsError>(None),
-            Some((start, previous)) => {
-                let request = self.client.list_hosted_zones_by_name().dns_name(&start).set_hosted_zone_id(previous.clone());
-                let page = request.send().await.map_err(read_error("find a public Route 53 hosted zone"))?;
-                let unfollowed = ProviderError::sdk(PROVIDER, "continue the Route 53 hosted zone listing");
-                let next = match (page.is_truncated(), page.next_dns_name(), page.next_hosted_zone_id()) {
-                    (true, Some(name), Some(next)) if name.trim_end_matches('.').eq_ignore_ascii_case(domain) => {
-                        let following = (name.to_owned(), Some(next.to_owned()));
-                        (following != (start, previous)).then_some(Some(following)).ok_or_else(|| unfollowed("repeated cursor"))?
-                    }
-                    (true, None, _) | (true, _, None) => return Err(unfollowed("missing cursor").into()),
-                    _ => None,
-                };
-                let candidates =
-                    page.hosted_zones.into_iter().filter(|zone| zone.name().trim_end_matches('.').eq_ignore_ascii_case(domain) && zone.config().is_none_or(|settings| !settings.private_zone()));
-                Ok(Some((stream::iter(candidates.map(Ok::<_, DnsError>)), next)))
-            }
-        })
-        .try_flatten()
-        .try_collect::<Vec<_>>()
-        .await?;
-        match zones.as_slice() {
-            [] => Ok(None),
-            [found] => Ok(Some(identifier(found.id()).to_owned())),
-            _ => Err(ProviderError::ambiguous(PROVIDER, domain).into()),
-        }
-    }
-}
-
-impl ZoneProvider for Zones {
-    type Records = Records;
-
-    async fn read(&self, domain: &str) -> Result<Option<FoundZone>, DnsError> {
-        let id = match &self.hosted_zone {
-            Some(id) => Some(id.clone()),
-            None => self.find(domain).await?,
-        };
-        match id {
-            Some(id) => self.describe(domain, &id).await.map(|found| found.map(|(held, zone)| FoundZone { zone, request: held.caller_reference().parse().ok() })),
-            None => Ok(None),
-        }
-    }
-
-    async fn create(&self, domain: &str, request: Uuid) -> Result<CreatedZone, DnsError> {
+    async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
         let answer = self.client.create_hosted_zone().name(domain).caller_reference(request.to_string()).send().await.map_err(write_error("create a public Route 53 hosted zone"))?;
-        let unconfirmed = |source: DnsError| ProviderError::sdk(PROVIDER, "identify the new Route 53 hosted zone")(source).unconfirmed();
-        let found = answer.hosted_zone().ok_or_else(|| ProviderError::sdk(PROVIDER, "identify the new Route 53 hosted zone")("missing zone").unconfirmed())?;
-        named(domain, PROVIDER, found.name()).map_err(unconfirmed)?;
-        let identity = ZoneIdentity::Route53 { zone: identifier(found.id()).to_owned() };
-        let zone = Zone::new(domain, identity, Some(Visibility::Public), answer.delegation_set().into_iter().flat_map(DelegationSet::name_servers));
-        Ok(CreatedZone { zone, change: answer.change_info().map(|change| ChangeId::Route53(change.id().to_owned())) })
+        let made = answer.hosted_zone().ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;
+        named(domain, PROVIDER, made.name()).map_err(ProviderError::unconfirmed)?;
+        let zone = Zone::new(domain, Some(PROVIDER), identifier(made.id()).to_owned(), answer.delegation_set().into_iter().flat_map(DelegationSet::name_servers));
+        Ok((zone, answer.change_info().map(submitted)))
     }
 
-    async fn open(&self, domain: &str) -> Result<(Zone, Records), DnsError> {
-        let id = match &self.hosted_zone {
-            Some(id) => Some(id.clone()),
-            None => self.find(domain).await?,
-        }
-        .ok_or_else(|| DnsError::MissingZone(domain.to_owned()))?;
-        let (_, zone) = self.describe(domain, &id).await?.ok_or_else(|| DnsError::MissingZone(domain.to_owned()))?;
-        Ok((zone, Records { client: self.client.clone(), zone: id }))
-    }
-}
-
-pub(crate) struct Records {
-    client: Client,
-    zone: String,
-}
-
-impl Records {
-    async fn named(&self, name: &Name) -> Result<Vec<ResourceRecordSet>, ProviderError> {
-        let name_text = name.to_ascii();
-        let first = Some((name_text, None, None));
-        stream::try_unfold(first, async |cursor| match cursor {
-            None => Ok::<_, ProviderError>(None),
-            Some((start, kind, identifier)) => {
-                let page = self
-                    .client
-                    .list_resource_record_sets()
-                    .hosted_zone_id(&self.zone)
-                    .start_record_name(&start)
-                    .set_start_record_type(kind.clone())
-                    .set_start_record_identifier(identifier.clone())
-                    .send()
-                    .await
-                    .map_err(read_error("list Route 53 record sets"))?;
-                let next = match (page.is_truncated, page.next_record_name) {
-                    (true, Some(returned)) if provider_name(&returned).is_ok_and(|returned_name| returned_name == *name) => {
-                        let next = (returned, page.next_record_type, page.next_record_identifier);
-                        (next != (start, kind, identifier)).then_some(Some(next)).ok_or_else(|| ProviderError::sdk(PROVIDER, "continue the Route 53 record set listing")("repeated cursor"))?
-                    }
-                    (true, None) => return Err(ProviderError::sdk(PROVIDER, "continue the Route 53 record set listing")("missing cursor")),
-                    _ => None,
-                };
-                let rows = page.resource_record_sets.into_iter().filter(|row| provider_name(row.name()).is_ok_and(|row_name| row_name == *name));
-                Ok(Some((stream::iter(rows.map(Ok)), next)))
-            }
-        })
-        .try_flatten()
-        .try_collect()
-        .await
-    }
-}
-
-impl RecordProvider for Records {
-    type Native = ResourceRecordSet;
-    const CAPABILITIES: Capabilities = Capabilities { concurrency: Concurrency::ConditionalBatch, proxies: false, marks_records: false, unsupported: &[] };
-
-    async fn list(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<ProviderRecord<ResourceRecordSet>>, DnsError> {
-        let names: BTreeSet<_> = keys.iter().map(|key| &key.name).collect();
-        let rows = join_all(names.into_iter().map(|name| self.named(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        exact_rows(
+    async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
+        let names = keys.iter().map(|key| &key.name).collect::<BTreeSet<_>>();
+        let rows = join_all(names.into_iter().map(|name| self.rows(&zone.id, name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        observations(
             rows.into_iter().flatten(),
             keys,
-            |row| {
-                let name = provider_name(row.name())?;
-                let kind = row.r#type().as_str().parse().unwrap_or(RecordType::Unknown(0));
-                Ok(RecordKey { name, kind })
-            },
+            |row| Ok(RecordKey { name: absolute(row.name())?, kind: row.r#type().as_str().parse().unwrap_or(RecordType::Unknown(0)) }),
             |row, key| {
-                let simple = row.set_identifier().is_none() && row.alias_target().is_none() && row.traffic_policy_instance_id().is_none() && row.health_check_id().is_none();
-                let value = exact_set(key, simple, row.ttl().and_then(|ttl| u32::try_from(ttl).ok()), row.resource_records().iter().map(ResourceRecord::value))?;
-                Ok((value, None, row.set_identifier().map(str::to_owned)))
+                let is_simple = row.set_identifier().is_none() && row.alias_target().is_none() && row.traffic_policy_instance_id().is_none() && row.health_check_id().is_none();
+                let data = row.resource_records().iter().map(ResourceRecord::value).collect::<Vec<_>>();
+                let ttl = row.ttl().and_then(|ttl| ttl.try_into().ok()).ok_or_else(|| ProviderError::incomplete(PROVIDER, key));
+                let value = is_simple.then(|| parse_native(key, ttl?, data.iter().copied())).transpose()?.flatten();
+                Ok((value, None, json!(data)))
             },
         )
     }
 
-    async fn status(&self, change: &ChangeId) -> Result<Progress, DnsError> {
-        let ChangeId::Route53(id) = change else { return Ok(Progress::Expired) };
-        let answer = self.client.get_change().id(id).send().await.map_err(read_error("read the Route 53 DNS change"))?;
+    async fn change(&self, zone: &Zone, changes: &[RecordChange], held: &[ObservedRecord], owner: &str) -> Result<Vec<Operation>, DnsError> {
+        let (deleted, created) = native_sets(changes, held)?;
+        let native = |action: ChangeAction, NativeSet { key, ttl, data }: NativeSet| {
+            let records = data.iter().map(|value| ResourceRecord::builder().value(value).build()).collect::<Result<Vec<_>, _>>()?;
+            let set = ResourceRecordSet::builder().name(key.name.to_ascii()).r#type(RrType::from(<&str>::from(key.kind))).ttl(ttl.into()).set_resource_records(Some(records)).build()?;
+            Change::builder().action(action).resource_record_set(set).build().map(|change| (key.name, change))
+        };
+        let refused = |source: BuildError| ProviderError::sdk(PROVIDER, "build a Route 53 DNS change")(source);
+        let rows = deleted.into_iter().map(|set| native(ChangeAction::Delete, set)).chain(created.into_iter().map(|set| native(ChangeAction::Create, set)));
+        let rows = rows.collect::<Result<Vec<_>, _>>().map_err(refused)?;
+        let fits = |batch: &[Change], group: &[Change]| {
+            let records = || batch.iter().chain(group).filter_map(Change::resource_record_set).flat_map(ResourceRecordSet::resource_records);
+            records().count() <= BATCH_RECORDS && records().map(|record| record.value().chars().count()).sum::<usize>() <= BATCH_CHARACTERS
+        };
+        sequence(batched(rows, fits), async |batch| {
+            let batch = ChangeBatch::builder().comment(owner).set_changes(Some(batch)).build().map_err(refused)?;
+            let request = self.client.change_resource_record_sets().hosted_zone_id(&zone.id).change_batch(batch);
+            let answer = (async || request.clone().send().await)
+                .retry(ExponentialBuilder::default().with_jitter())
+                .when(|source| source.as_service_error().and_then(ProvideErrorMetadata::code) == Some("PriorRequestNotComplete"))
+                .await;
+            let answer = answer.map_err(write_error("change Route 53 record sets"))?;
+            answer.change_info().map(submitted).map(Some).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the DNS change").unconfirmed().into())
+        })
+        .await
+    }
+
+    async fn status(&self, _: &Zone, operation: &Operation) -> Result<Progress, DnsError> {
+        let id = operation.receipt::<String>(PROVIDER)?;
+        let answer = self.client.get_change().id(&id).send().await.map_err(read_error("read the Route 53 DNS change"))?;
         match answer.change_info().map(ChangeInfo::status) {
             Some(ChangeStatus::Insync) => Ok(Progress::Finished),
             Some(ChangeStatus::Pending) => Ok(Progress::Pending),
             status => Err(ProviderError::sdk(PROVIDER, "read the Route 53 DNS change")(format!("{id} reported {status:?}")).into()),
         }
     }
+}
 
-    async fn change(&self, changes: &[RecordChange], held: Vec<ProviderRecord<ResourceRecordSet>>, owner: &str) -> Result<Vec<ChangeId>, DnsError> {
-        let fail = |source: BuildError| ProviderError::sdk(PROVIDER, "build a Route 53 DNS change")(source);
-        let measure = |action, record: ResourceRecordSet| {
-            let count = record.resource_records().len();
-            let size = record.resource_records().iter().map(|rr| rr.value().chars().count()).sum::<usize>();
-            let name = provider_name(record.name())?.to_ascii();
-            let change = Change::builder().action(action).resource_record_set(record).build().map_err(fail)?;
-            Ok((name, (count, size, change)))
-        };
-        let deletes = keep_native(changes, held).map(|row| measure(ChangeAction::Delete, row));
-        let creates = changes.iter().filter_map(RecordChange::desired).map(|set| {
-            let ttl = set.ttl().seconds(set.key())?;
-            let records = set.values().iter().map(|data| ResourceRecord::builder().value(presentation(data)).build().map_err(fail)).collect::<Result<_, _>>()?;
-            let record = ResourceRecordSet::builder()
-                .name(set.key().name.to_ascii())
-                .r#type(RrType::from(<&str>::from(set.key().kind)))
-                .ttl(ttl.into())
-                .set_resource_records(Some(records))
-                .build()
-                .map_err(fail)?;
-            measure(ChangeAction::Create, record)
-        });
-        let grouped = deletes.chain(creates).collect::<Result<Vec<_>, DnsError>>()?.into_iter().into_group_map().into_iter().sorted_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        let mut batches = Vec::new();
-        let mut batch = Vec::new();
-        let (mut elements, mut characters) = (0, 0);
-        for (name, group) in grouped {
-            let count = group.iter().map(|(count, _, _)| count).sum::<usize>();
-            let size = group.iter().map(|(_, size, _)| size).sum::<usize>();
-            if count > 1_000 || size > 32_000 {
-                return Err(ProviderError::sdk(PROVIDER, "fit one Route 53 record name in a change batch")(format!("{name} needs {count} records and {size} characters")).into());
-            }
-            if count + elements > 1_000 || size + characters > 32_000 {
-                batches.push(core::mem::take(&mut batch));
-                (elements, characters) = (0, 0);
-            }
-            elements += count;
-            characters += size;
-            batch.extend(group.into_iter().map(|(_, _, change)| change));
-        }
-        if !batch.is_empty() {
-            batches.push(batch);
-        }
-        let requests = batches.into_iter().map(|batched| ChangeBatch::builder().comment(owner).set_changes(Some(batched)).build().map_err(fail)).collect::<Result<Vec<_>, _>>()?;
-        sequence(requests, async |batched| {
-            let request = self.client.change_resource_record_sets().hosted_zone_id(&self.zone).change_batch(batched);
-            let result = (async || request.clone().send().await)
-                .retry(ExponentialBuilder::default().with_jitter())
-                .when(|source| source.as_service_error().and_then(ProvideErrorMetadata::code) == Some("PriorRequestNotComplete"))
-                .await
-                .map_err(write_error("change Route 53 record sets"))?;
-            let change = result.change_info().ok_or_else(|| ProviderError::sdk(PROVIDER, "identify the Route 53 DNS change")("missing change receipt").unconfirmed())?;
-            Ok([ChangeId::Route53(change.id().to_owned())])
+impl Zones {
+    async fn find(&self, domain: &str) -> Result<Option<String>, ProviderError> {
+        let serves = |name: &str| name.trim_end_matches('.').eq_ignore_ascii_case(domain);
+        let zones = pages(PROVIDER, (domain.to_owned(), None::<String>), async |(name, id)| {
+            let page = self.client.list_hosted_zones_by_name().dns_name(name).set_hosted_zone_id(id).send().await.map_err(read_error("find a public Route 53 hosted zone"))?;
+            let next = page.next_dns_name.filter(|next| page.is_truncated && serves(next)).map(|next| (next, page.next_hosted_zone_id));
+            Ok((stream::iter(page.hosted_zones.into_iter().map(Ok)), next))
         })
-        .await
+        .try_flatten()
+        .try_collect::<Vec<_>>()
+        .await?;
+        let public = zones.into_iter().filter(|zone| serves(zone.name()) && zone.config().is_none_or(|config| !config.private_zone()));
+        public.at_most_one().map(|found| found.map(|zone| identifier(zone.id()).to_owned())).map_err(|_| ProviderError::ambiguous(PROVIDER, domain))
+    }
+
+    async fn rows(&self, zone: &str, name: &Name) -> Result<Vec<ResourceRecordSet>, ProviderError> {
+        let serves = |row: &str| absolute(row).is_ok_and(|found| found == *name);
+        let rows = pages(PROVIDER, (name.to_ascii(), None::<String>, None::<String>), async |(start, start_kind, start_identifier)| {
+            let request = self.client.list_resource_record_sets().hosted_zone_id(zone).start_record_name(start);
+            let request = request.set_start_record_type(start_kind.as_deref().map(RrType::from)).set_start_record_identifier(start_identifier);
+            let page = request.send().await.map_err(read_error("list Route 53 record sets"))?;
+            let next =
+                page.next_record_name.filter(|next| page.is_truncated && serves(next)).map(|next| (next, page.next_record_type.map(|kind| kind.as_str().to_owned()), page.next_record_identifier));
+            Ok((stream::iter(page.resource_record_sets.into_iter().map(Ok)), next))
+        });
+        rows.try_flatten().try_filter(|row| core::future::ready(serves(row.name()))).try_collect().await
     }
 }
 
@@ -255,4 +164,4 @@ impl RecordProvider for Records {
 
 fn identifier(id: &str) -> &str { id.strip_prefix("/hostedzone/").unwrap_or(id) }
 
-fn provider_name(raw: &str) -> Result<Name, DnsError> { absolute(raw).map(|name| name.to_lowercase()).map_err(DnsError::protocol("decode a Route 53 DNS name")) }
+fn submitted(change: &ChangeInfo) -> Operation { Operation::new(PROVIDER, change.id().into()) }

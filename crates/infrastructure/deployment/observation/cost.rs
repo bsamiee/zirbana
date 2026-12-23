@@ -16,7 +16,7 @@ use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana_compute::offers::Offer;
-use zirbana_costs::charges::{Details, Statement};
+use zirbana_costs::charges::Statement;
 
 use super::Failure;
 use crate::DeploymentError;
@@ -104,27 +104,20 @@ impl fmt::Display for Report<'_> {
 fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::Result {
     write!(out, "{}", statement.provider)?;
     statement.billing_account_id.iter().try_for_each(|account| write!(out, " account {account}"))?;
-    match &statement.details {
-        Some(Details::Balance(balance)) => {
-            writeln!(out)?;
-            let amounts = [("account", balance.account), ("month-to-date", balance.month_to_date), ("usage", balance.month_to_date_usage)];
-            amounts.into_iter().filter_map(|(name, amount)| Some((name, amount?))).try_for_each(|(name, amount)| writeln!(out, "    balance · {name} {amount}"))?;
-            balance.generated_at.iter().try_for_each(|at| writeln!(out, "    balance · reported {at}"))
-        }
-        Some(Details::ProjectBilling(billing)) => writeln!(out, " · project {} · billing {}", billing.project, if billing.enabled { "enabled" } else { "disabled" }),
-        Some(Details::Subscriptions(subscriptions)) => {
-            writeln!(out, " · {} subscriptions", subscriptions.len())?;
-            subscriptions.iter().try_for_each(|subscription| {
-                write!(out, "    {}", subscription.id)?;
-                [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
-                subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next billing {at}"))?;
-                subscription.expires_at.iter().try_for_each(|at| write!(out, " · expires {at}"))?;
-                subscription.is_auto_renewed.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
-                writeln!(out)
-            })
-        }
-        Some(_) | None => writeln!(out),
-    }?;
+    writeln!(out)?;
+    statement.balances.iter().try_for_each(|balance| {
+        write!(out, "    balance · {} {}", balance.name, balance.amount)?;
+        balance.reported.iter().try_for_each(|at| write!(out, " · reported {at}"))?;
+        writeln!(out)
+    })?;
+    statement.subscriptions.iter().try_for_each(|subscription| {
+        write!(out, "    subscription · {}", subscription.id)?;
+        [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
+        subscription.next_charge.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
+        subscription.ends.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
+        subscription.renews.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
+        writeln!(out)
+    })?;
     statement.charges.iter().try_for_each(|charge| {
         write!(out, "    {} · {} {}", charge.period_start, charge.billed_cost, charge.billing_currency)?;
         [charge.region_id.as_deref(), charge.service_name.as_deref(), charge.sku_id.as_deref(), charge.resource_id.as_deref(), charge.description.as_deref(), charge.estimated.then_some("estimated")]

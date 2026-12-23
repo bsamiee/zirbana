@@ -1,14 +1,14 @@
 use std::path::Path;
 
-use reqwest::header::{ETAG, HeaderValue};
-use reqwest::{Certificate, Identity, Method, RequestBuilder, StatusCode, Url};
+use reqwest::header::{ETAG, HeaderValue, IF_MATCH};
+use reqwest::{Certificate, Identity, Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::ProviderError;
 use crate::http;
-use crate::provider::{Progress, Provider};
+use crate::provider::{Operation, Progress, Provider};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,106 +18,83 @@ const PROVIDER: Provider = Provider::Incus;
 
 #[derive(Debug, Clone)]
 pub struct Client {
-    http: reqwest::Client,
-    endpoint: Url,
+    api: http::Client,
     project: String,
 }
 
 impl Client {
     pub fn unix(socket: &Path, project: &str) -> Result<Self, ProviderError> {
         let http = http::builder().unix_socket(socket).build().map_err(ProviderError::Client)?;
-        Self::new(http, Url::parse("http://localhost").map_err(ProviderError::sdk(PROVIDER, "bind the Unix socket URL"))?, project)
+        Self::new(http, Url::parse("http://localhost").map_err(ProviderError::sdk(PROVIDER, "address the Unix socket"))?, project)
     }
 
     pub fn https(endpoint: Url, identity: &[u8], authority: Option<&[u8]>, project: &str) -> Result<Self, ProviderError> {
-        let identity = Identity::from_pem(identity).map_err(ProviderError::sdk(PROVIDER, "decode the Incus client identity"))?;
-        let roots = authority.map(Certificate::from_pem_bundle).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the Incus server CA"))?;
+        let identity = Identity::from_pem(identity).map_err(ProviderError::sdk(PROVIDER, "decode the client identity"))?;
+        let roots = authority.map(Certificate::from_pem_bundle).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the server CA"))?;
         let http = http::builder().https_only(true).identity(identity).tls_certs_merge(roots.into_iter().flatten()).build().map_err(ProviderError::Client)?;
         Self::new(http, endpoint, project)
     }
 
     pub fn new(http: reqwest::Client, mut endpoint: Url, project: &str) -> Result<Self, ProviderError> {
-        (!endpoint.cannot_be_a_base() && endpoint.host().is_some()).ok_or_else(|| ProviderError::sdk(PROVIDER, "bind the API endpoint")("the endpoint must have a host and support path segments"))?;
         endpoint.set_path("/1.0");
         endpoint.set_fragment(None);
-        endpoint.set_query(None);
-        endpoint.query_pairs_mut().append_pair("project", project);
-        Ok(Self { http, endpoint, project: project.to_owned() })
+        endpoint.query_pairs_mut().clear().append_pair("project", project);
+        Ok(Self { api: http::Client::new(PROVIDER, http, endpoint)?, project: project.to_owned() })
     }
 
     #[must_use]
     pub const fn project(&self) -> &str { self.project.as_str() }
 
-    pub fn request(&self, method: Method, segments: &[&str]) -> Result<RequestBuilder, ProviderError> {
-        let mut endpoint = self.endpoint.clone();
-        match segments.iter().find(|&&segment| matches!(segment, "" | "." | "..")) {
-            Some(segment) => Err(ProviderError::sdk(PROVIDER, "encode a path segment")(format!("{segment:?} cannot identify an API resource"))),
-            None => {
-                endpoint.path_segments_mut().map_err(|()| ProviderError::sdk(PROVIDER, "encode the API path")("the endpoint does not allow path segments"))?.extend(segments);
-                Ok(self.http.request(method, endpoint))
-            }
-        }
+    pub async fn read<T>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<T, ProviderError>
+    where T: DeserializeOwned {
+        self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
     }
 
-    pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
+    pub async fn find<T>(&self, path: &[&str]) -> Result<Option<Versioned<T>>, ProviderError>
     where T: DeserializeOwned {
-        http::read::<Envelope<T>>(PROVIDER, request).await.map(|answer| answer.metadata)
-    }
-
-    pub async fn find<T>(&self, segments: &[&str]) -> Result<Option<(T, Option<HeaderValue>)>, ProviderError>
-    where T: DeserializeOwned {
-        let response = http::send(PROVIDER, self.request(Method::GET, segments)?).await?;
-        match response.status {
-            StatusCode::NOT_FOUND => Ok(None),
-            _ => {
+        match self.api.send(self.api.request(Method::GET, path.iter().copied())?).await? {
+            response if response.status == StatusCode::NOT_FOUND => Ok(None),
+            response => {
                 let etag = response.headers.get(ETAG).cloned();
-                response.decode::<Envelope<T>>().map(|answer| Some((answer.metadata, etag)))
+                response.decode::<Envelope<T>>().map(|answer| Some(Versioned { value: answer.metadata, etag }))
             }
         }
     }
 
-    pub async fn find_named<T>(&self, segments: &[&str], name: &str, identity: impl FnOnce(&T) -> &str) -> Result<Option<(T, Option<HeaderValue>)>, ProviderError>
-    where T: DeserializeOwned {
-        match self.find::<T>(segments).await? {
-            Some((resource, etag)) => match identity(&resource) {
-                actual if actual == name => Ok(Some((resource, etag))),
-                actual => Err(ProviderError::sdk(PROVIDER, "match the resource")(format!("requested {name}, received {actual}"))),
-            },
-            None => Ok(None),
-        }
+    pub async fn submit(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<&impl Serialize>) -> Result<Option<Operation>, ProviderError> {
+        let request = self.api.request(method, path.iter().copied())?;
+        let request = match etag {
+            Some(etag) => request.header(IF_MATCH, etag),
+            None => request,
+        };
+        let request = match body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        let started = async {
+            match self.api.send(request).await? {
+                response if response.status == StatusCode::OK => Ok(None),
+                response => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.to_string().into()))),
+            }
+        };
+        started.await.map_err(ProviderError::mutation)
     }
 
-    pub async fn submit(&self, request: RequestBuilder) -> Result<Option<OperationId>, ProviderError> {
-        let response = http::send(PROVIDER, request).await.map_err(ProviderError::mutation)?;
-        match response.status {
-            StatusCode::OK => Ok(None),
-            _ => response.decode::<Envelope<Operation>>().map(|answer| Some(OperationId { id: answer.metadata.id })).map_err(ProviderError::mutation),
-        }
-    }
-
-    pub async fn start(&self, request: RequestBuilder) -> Result<OperationId, ProviderError> {
-        self.submit(request).await?.ok_or_else(|| ProviderError::sdk(PROVIDER, "read the operation")("the response omitted an operation UUID").unconfirmed())
-    }
-
-    pub async fn operation(&self, operation: OperationId) -> Result<Progress, ProviderError> {
-        let id = operation.id;
-        let failed = ProviderError::sdk(PROVIDER, "complete the operation");
-        match self.find::<Operation>(&["operations", &id.to_string()]).await? {
+    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let id = operation.receipt::<Uuid>(PROVIDER)?;
+        match self.find::<Background>(&["operations", &id.to_string()]).await?.map(|found| found.value) {
             None => Ok(Progress::Expired),
-            Some((found, _)) if found.id != id => Err(ProviderError::sdk(PROVIDER, "match the operation ID")(format!("requested {id}, received {}", found.id))),
-            Some((found, _)) => match found.status_code {
-                100..=111 | 113..=199 => Ok(Progress::Pending),
-                200 => Ok(Progress::Finished),
-                401 => Err(failed(format!("{id} was cancelled"))),
-                status => Err(failed(format!("{id} returned {status}: {}", found.err))),
-            },
+            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending),
+            Some(Background { status_code: 200, .. }) => Ok(Progress::Finished),
+            Some(Background { status_code, err, .. }) => Err(ProviderError::sdk(PROVIDER, "complete the operation")(format!("{id} returned {status_code}: {err}"))),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperationId {
-    pub id: Uuid,
+#[derive(Debug, Clone)]
+pub struct Versioned<T> {
+    pub value: T,
+    pub etag: Option<HeaderValue>,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +103,7 @@ struct Envelope<T> {
 }
 
 #[derive(Deserialize)]
-struct Operation {
+struct Background {
     id: Uuid,
     status_code: u16,
     err: String,

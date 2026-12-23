@@ -14,7 +14,7 @@ use crate::machines::aws::Machines;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn read(machines: &Machines, vcpus: Option<u32>) -> Result<Quota, ProviderError> {
-    let quotas = aws_sdk_servicequotas::Client::new(&machines.config).list_service_quotas().service_code("ec2").into_paginator().items().send().try_collect().await;
+    let quotas = aws_sdk_servicequotas::Client::new(&machines.region.config).list_service_quotas().service_code("ec2").into_paginator().items().send().try_collect().await;
     let quotas: Vec<ServiceQuota> = quotas.map_err(read_error("list the EC2 quotas"))?;
     let quota = on_demand(&quotas, &machines.instance_type)?;
     let name = quota.quota_name().unwrap_or_default();
@@ -23,7 +23,7 @@ pub(crate) async fn read(machines: &Machines, vcpus: Option<u32>) -> Result<Quot
     let limit = quota.value().and_then(|limit| limit.to_u64()).ok_or_else(|| missing("an applied limit"))?;
     let required = vcpus.map(u64::from).ok_or_else(|| missing("the instance type's vCPU count"))?;
     let used = used(&machines.region.client, &quotas, quota, account).await?;
-    Ok(Quota { scope: QuotaScope { account: account.to_owned(), region: Some(machines.region.name.clone()) }, name: name.to_owned(), used, limit, required })
+    Ok(Quota { scope: QuotaScope { account: account.to_owned(), region: Some(machines.region.name().to_owned()) }, name: name.to_owned(), used, limit, required })
 }
 
 async fn used(client: &Client, quotas: &[ServiceQuota], quota: &ServiceQuota, account: &str) -> Result<u64, ProviderError> {

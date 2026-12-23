@@ -1,81 +1,45 @@
-use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::{DeviceType, Image, ImageState, InstanceStateName, ResourceType};
+use async_trait::async_trait;
+use aws_sdk_ec2::types::{ImageState, ResourceType};
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Operation, ProviderError};
 
-use crate::machines::MachineIdentity;
-use crate::machines::aws::{Effect, Operation, Region, is_ready, own_account, owner_tags, selection, tagged_owner, unique, without_retry};
-use crate::resource::{Found, Identity, Lookup, Submitted};
+use super::ImageProvider;
+use crate::machines::aws::{Effect, PROVIDER, Region, once, own_account, owner_tags, refused, selection, tagged_owner, unique};
+use crate::machines::{Instance, MachineIdentity, PowerState};
+use crate::resource::{Found, Lookup, Submitted};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait(?Send)]
+impl ImageProvider for Region {
+    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> { self.read_image(lookup, false).await }
+
+    async fn create(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        let id = &machine.identity.id;
+        (machine.observed.power == PowerState::Stopped).ok_or_else(|| refused(id, "an image is captured from a stopped instance"))?;
+        let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
+        let request = self.client.create_image().instance_id(id).name(format!("image-{}", owner.simple())).no_reboot(true).set_tag_specifications(Some(tags));
+        let created = request.customize().config_override(once()).send().await.map_err(write_error("capture the EC2 image"))?;
+        let image = created.image_id().ok_or_else(|| ProviderError::incomplete(PROVIDER, "the captured EC2 image").unconfirmed())?;
+        Ok(Submitted::new(image, Effect::Create.on(image)))
+    }
+
+    async fn delete(&self, image: &Found<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = &image.identity.id;
+        self.client.deregister_image().image_id(id).delete_associated_snapshots(false).send().await.map_err(write_error("deregister the EC2 image"))?;
+        Ok(Some(Effect::Delete.on(id)))
+    }
+}
+
 impl Region {
-    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
-        find(&self.client, lookup).await?.map(|image| describe(&image)).transpose()
+    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, refuses_failure: bool) -> Result<Option<Found<()>>, ProviderError> {
+        let request = self.client.describe_images().set_owners(own_account(lookup)).include_disabled(true).filters(selection("image-id", lookup));
+        let found = request.into_paginator().items().send().try_collect().await.map_err(read_error("read the EC2 image"))?;
+        let Some(found) = unique(found.into_iter().filter(|image| image.state() != Some(&ImageState::Deregistered)), lookup)? else { return Ok(None) };
+        let id = found.image_id().ok_or_else(|| ProviderError::incomplete(PROVIDER, lookup))?;
+        let is_failed = matches!(found.state(), Some(ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Disabled));
+        (!refuses_failure || !is_failed).ok_or_else(|| refused(id, "capturing the EC2 image failed"))?;
+        Ok(Some(Found::new(id, id, tagged_owner(found.tags()), found.state() == Some(&ImageState::Available), ())))
     }
-
-    pub(crate) async fn create_image(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let id = machine.id;
-        let current = self.instance(machine).await?;
-        (current.root_device_type() == Some(&DeviceType::Ebs) && current.state().and_then(|state| state.name()) == Some(&InstanceStateName::Stopped))
-            .ok_or_else(|| ProviderError::sdk(Provider::Aws, "capture an EC2 machine image")(format!("{id} must be stopped with an EBS root device")))?;
-        let created = self
-            .client
-            .create_image()
-            .instance_id(id)
-            .name(format!("image-{}", owner.simple()))
-            .no_reboot(true)
-            .tag_specifications(owner_tags(ResourceType::Image, owner))
-            .tag_specifications(owner_tags(ResourceType::Snapshot, owner))
-            .customize()
-            .config_override(without_retry())
-            .send()
-            .await
-            .map_err(write_error("capture the EC2 machine image"))?;
-        created
-            .image_id()
-            .map(|image| Operation::submitted(image, Effect::Create(owner)))
-            .ok_or_else(|| ProviderError::sdk(Provider::Aws, "read the EC2 image creation")("the provider omitted the image ID").unconfirmed())
-    }
-
-    pub(crate) async fn delete_image(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        self.client.deregister_image().image_id(&image.id).delete_associated_snapshots(false).send().await.map_err(write_error("deregister the EC2 image"))?;
-        Ok(Operation::submitted(&image.id, Effect::Delete))
-    }
-
-    pub(crate) async fn has_changed_image(&self, operation: &Operation) -> Result<bool, ProviderError> {
-        let id = operation.id.as_str();
-        let found = find(&self.client, Lookup::Id(id)).await?;
-        let state = found.as_ref().and_then(Image::state);
-        match (&operation.effect, &found, state) {
-            (Effect::Delete, _, None | Some(ImageState::Deregistered)) => Ok(true),
-            (Effect::Delete, ..) | (Effect::Create(_), None, _) => Ok(false),
-            (Effect::Create(_), Some(_), Some(state @ (ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Disabled | ImageState::Deregistered))) =>
-                Err(ProviderError::sdk(Provider::Aws, "observe the EC2 image creation")(format!("the machine image {id} is in state {}", state.as_str()))),
-            (Effect::Create(owner), Some(image), _) => is_ready(id, &describe(image)?, *owner),
-            _ => Err(operation.foreign()),
-        }
-    }
-}
-
-async fn find(client: &Client, lookup: Lookup<'_>) -> Result<Option<Image>, ProviderError> {
-    let operation = "observe the EC2 machine image";
-    let found = client
-        .describe_images()
-        .set_owners(own_account(lookup))
-        .include_disabled(true)
-        .filters(selection("image-id", lookup))
-        .into_paginator()
-        .items()
-        .send()
-        .try_collect()
-        .await
-        .map_err(read_error(operation))?;
-    unique(found, lookup, operation)
-}
-
-fn describe(native: &Image) -> Result<Found<()>, ProviderError> {
-    let id = native.image_id().ok_or_else(|| ProviderError::sdk(Provider::Aws, "observe EC2 image identity")("the provider omitted the image ID"))?;
-    Ok(Found::new(id, id, tagged_owner(native.tags()), native.state() == Some(&ImageState::Available), ()))
 }

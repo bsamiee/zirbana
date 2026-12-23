@@ -1,14 +1,11 @@
-use core::any::{Any, TypeId};
 use core::error;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
 
 use google_cloud_auth::credentials::{self, Credentials, external_account, service_account};
 use google_cloud_gax::client_builder;
 use google_cloud_gax::error::rpc::Code;
 use reqwest::StatusCode;
-use tokio::sync::OnceCell;
 
+use crate::cache::Cache;
 use crate::errors::{Answer, ProviderError};
 use crate::http::parse;
 use crate::provider::Provider;
@@ -19,7 +16,7 @@ use crate::provider::Provider;
 mod operations;
 
 #[cfg(feature = "google-compute")]
-pub use operations::{Location, Operation, resource_path};
+pub use operations::{Location, resource_path, submitted};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -37,7 +34,7 @@ pub enum Credential<'credential> {
 #[derive(Debug, Clone)]
 pub struct Client {
     credentials: Credentials,
-    values: Arc<Mutex<BTreeMap<TypeId, Arc<OnceCell<Box<dyn Any + Send + Sync>>>>>>,
+    cache: Cache,
 }
 
 impl Client {
@@ -48,20 +45,18 @@ impl Client {
             Credential::ExternalAccount(json) => external_account::Builder::new(decode(json)?).with_scopes([SCOPE]).build(),
             Credential::ApplicationDefault => credentials::Builder::default().with_scopes([SCOPE]).build(),
         }
-        .map(|credentials| Self { credentials, values: Arc::default() })
+        .map(|credentials| Self { credentials, cache: Cache::default() })
         .map_err(ProviderError::sdk(Provider::Google, "build credential"))
     }
 
     pub async fn open<T>(&self, build: impl AsyncFnOnce(Credentials) -> Result<T, client_builder::Error>) -> Result<T, ProviderError>
     where T: Clone + Send + Sync + 'static {
-        self.cached(async || build(self.credentials.clone()).await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
+        self.cached("", async || build(self.credentials.clone()).await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
     }
 
-    pub async fn cached<T>(&self, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
+    pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
     where T: Clone + Send + Sync + 'static {
-        let slot = Arc::clone(self.values.lock().unwrap_or_else(PoisonError::into_inner).entry(TypeId::of::<T>()).or_default());
-        let value = slot.get_or_try_init(async || load().await.map(|value| Box::new(value) as Box<dyn Any + Send + Sync>)).await?;
-        value.downcast_ref::<T>().cloned().ok_or_else(|| ProviderError::sdk(Provider::Google, "read a cached value")("the value has another type"))
+        self.cache.get(Provider::Google, key, load).await
     }
 }
 

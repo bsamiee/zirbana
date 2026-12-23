@@ -1,5 +1,9 @@
+use core::fmt::Debug;
 use core::ops::Range;
+use std::sync::Arc;
 
+use async_trait::async_trait;
+use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -20,52 +24,29 @@ pub mod hostinger;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[async_trait(?Send)]
+pub trait BillingProvider: Debug + Send + Sync {
+    fn provider(&self) -> Provider;
+
+    async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError>;
+}
+
 #[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum BillingAccount {
-    #[cfg(feature = "aws")]
-    Aws(Box<aws::BillingAccount>),
-    #[cfg(feature = "azure")]
-    Azure(azure::BillingAccount),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(digitalocean::BillingAccount),
-    #[cfg(feature = "google")]
-    Google(google::BillingAccount),
-    #[cfg(feature = "hostinger")]
-    Hostinger(hostinger::BillingAccount),
+pub struct BillingAccount(Arc<dyn BillingProvider>);
+
+impl<P> From<P> for BillingAccount
+where P: BillingProvider + 'static
+{
+    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
 }
 
 impl BillingAccount {
     #[must_use]
-    pub const fn provider(&self) -> Provider {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(_) => Provider::Aws,
-            #[cfg(feature = "azure")]
-            Self::Azure(_) => Provider::Azure,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Provider::Digitalocean,
-            #[cfg(feature = "google")]
-            Self::Google(_) => Provider::Google,
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(_) => Provider::Hostinger,
-        }
-    }
+    pub fn provider(&self) -> Provider { self.0.provider() }
 
     pub async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
-        (!period.is_empty()).ok_or_else(|| ProviderError::sdk(self.provider(), "select a billing period")(format!("{} must precede {}", period.start, period.end)))?;
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(account) => account.read(period).await,
-            #[cfg(feature = "azure")]
-            Self::Azure(account) => account.read(period).await,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(account) => account.read(period).await,
-            #[cfg(feature = "google")]
-            Self::Google(account) => account.read(period).await,
-            #[cfg(feature = "hostinger")]
-            Self::Hostinger(account) => account.read(period).await,
-        }
+        (!period.is_empty()).ok_or_else(|| ProviderError::configuration(self.provider(), format_args!("the billing period from {}", period.start), "it ends before it starts"))?;
+        self.0.read(period).await
     }
 }
 
@@ -76,15 +57,17 @@ pub struct Statement {
     pub billing_account_id: Option<String>,
     pub billing_period: Range<Date>,
     pub charges: Vec<Charge>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Details>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub balances: Vec<Balance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<Subscription>,
     pub warnings: Vec<String>,
 }
 
 impl Statement {
     fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, (charges, warnings): (Vec<Charge>, Vec<String>)) -> Self {
         let charges = charges.into_iter().filter(|charge| billing_period.contains(&charge.period_start)).collect();
-        Self { provider, billing_account_id, billing_period, charges, details: None, warnings }
+        Self { provider, billing_account_id, billing_period, charges, balances: Vec::new(), subscriptions: Vec::new(), warnings }
     }
 }
 
@@ -104,14 +87,19 @@ pub struct Charge {
     pub estimated: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub enum Details {
-    #[cfg(feature = "digitalocean")]
-    Balance(digitalocean::Balance),
-    #[cfg(feature = "google")]
-    ProjectBilling(google::ProjectBilling),
-    #[cfg(feature = "hostinger")]
-    Subscriptions(Vec<zirbana_accounts::hostinger::Subscription>),
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Balance {
+    pub name: &'static str,
+    pub amount: Decimal,
+    pub reported: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Subscription {
+    pub id: String,
+    pub name: Option<String>,
+    pub status: Option<String>,
+    pub renews: Option<bool>,
+    pub next_charge: Option<Timestamp>,
+    pub ends: Option<Timestamp>,
 }

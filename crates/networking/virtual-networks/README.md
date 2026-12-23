@@ -2,7 +2,7 @@
 
 `zirbana-virtual-networks` manages private networks at cloud providers: networks and subnets, route tables and routes, peerings, NAT gateways and firewalls. Every resource it creates carries its owner (a subnet at Azure through a tag on its network), so a lost reply is answered by reading the resource back, and a change or deletion refuses a resource that another owner holds or that changed since it was read.
 
-Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default.
+Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. `Networks` also holds any other `NetworkProvider`.
 
 | Resource       | AWS | Azure | DigitalOcean | Google Cloud |
 | :------------- | :-: | :---: | :----------: | :----------: |
@@ -32,7 +32,7 @@ use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::networks::{Lookup, Network, NetworkSpec, Networks, digitalocean};
 
 pub async fn network(token: &str, request: Uuid) -> Result<Option<Network>, ProviderError> {
-    let networks = Networks::Digitalocean(digitalocean::Networks { client: Client::connect(token)?, region: "fra1".to_owned() });
+    let networks = Networks::from(digitalocean::Networks { client: Client::connect(token)?, region: "fra1".to_owned() });
     let spec = NetworkSpec { prefixes: vec!["10.20.0.0/16".parse().map_err(ProviderError::sdk(networks.provider(), "read the range"))?], subnets: Vec::new() };
     match networks.read(Lookup::Owner("shop")).await? {
         Some(found) => Ok(Some(found)),
@@ -52,8 +52,7 @@ New networks at AWS, Azure and Google Cloud refuse traffic from outside, and AWS
 use std::collections::BTreeSet;
 
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
-use zirbana_virtual_networks::Operation;
+use zirbana_accounts::{Operation, ProviderError};
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::networks::{Network, NetworkSpec, Networks};
 

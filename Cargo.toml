@@ -247,6 +247,7 @@ plist = { version = "1.11.0", default-features = false, features = ["serde"] }
 
 # --- [ASYNC]
 
+async-trait = { version = "0.1.92", default-features = false }
 backon = { version = "1.7.1", default-features = false, features = ["std", "tokio-sleep"] }
 futures = { version = "0.3.34", default-features = false }
 tokio = { version = "1.55.0", default-features = false }

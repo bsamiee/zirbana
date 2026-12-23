@@ -2,9 +2,8 @@ use core::fmt;
 use core::net::IpAddr;
 use std::collections::BTreeSet;
 
-use hickory_resolver::proto::ProtoError;
 use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB};
-pub use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +11,8 @@ use crate::errors::DnsError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(feature = "reconciliation")]
+#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
+pub(crate) mod fields;
 pub(crate) mod presentation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -68,15 +68,19 @@ impl<'de> Deserialize<'de> for RecordSet {
 }
 
 impl RecordSet {
-    pub fn addresses(name: Name, ttl: Ttl, addresses: impl IntoIterator<Item = IpAddr>) -> Result<Vec<Self>, DnsError> {
+    pub fn addresses(name: &str, ttl: Ttl, addresses: impl IntoIterator<Item = IpAddr>) -> Result<Vec<Self>, DnsError> {
+        let host = absolute(name)?;
         let by_family = addresses.into_iter().map(RData::from).into_group_map_by(RData::record_type);
-        by_family.into_iter().sorted_unstable_by_key(|(kind, _)| *kind).map(move |(_, records)| Self::new(name.clone(), ttl, records)).collect()
+        by_family.into_iter().sorted_unstable_by_key(|(kind, _)| *kind).map(|(_, records)| Self::new(host.clone(), ttl, records)).collect()
     }
 
-    pub fn cname(name: Name, ttl: Ttl, target: Name) -> Result<Self, DnsError> { Self::new(name, ttl, [RData::CNAME(CNAME(target))]) }
+    pub fn parse<'text>(name: &str, kind: &str, ttl: Ttl, values: impl IntoIterator<Item = &'text str>) -> Result<Self, DnsError> {
+        let key = RecordKey { name: absolute(name)?, kind: kind.parse().map_err(DnsError::protocol("read the record type"))? };
+        presentation::parse_set(&key, ttl, values)
+    }
 
     pub fn new(name: Name, ttl: Ttl, values: impl IntoIterator<Item = RData>) -> Result<Self, DnsError> {
-        let name = name.append_domain(&Name::root()).map(|name| name.to_lowercase()).map_err(DnsError::protocol("make the record name absolute"))?;
+        let name = rooted(name)?;
         let values = values.into_iter().map(absolute_data).collect::<Result<BTreeSet<_>, _>>()?;
         let kind = values.first().ok_or_else(|| DnsError::refused(&name, "a record set needs a value"))?.record_type();
         let key = RecordKey { name, kind };
@@ -84,7 +88,7 @@ impl RecordSet {
         match kind {
             RecordType::CNAME if values.len() != 1 => Err(DnsError::refused(&key, "its values conflict")),
             RecordType::TXT if values.iter().any(|value| matches!(value, RData::TXT(chars) if chars.txt_data.is_empty())) => Err(DnsError::unsupported(&key)),
-            kind if supported(kind) => Ok(()),
+            kind if is_supported(kind) => Ok(()),
             _ => Err(DnsError::unsupported(&key)),
         }?;
         Ok(Self { key, ttl, proxied: false, values })
@@ -97,7 +101,9 @@ impl RecordSet {
         }
     }
 
-    #[cfg(feature = "reconciliation")]
+    #[must_use]
+    pub fn with_ttl(self, ttl: Ttl) -> Self { Self { ttl, ..self } }
+
     pub(crate) fn with_values(&self, values: BTreeSet<RData>) -> Self { Self { values, ..self.clone() } }
 
     #[must_use]
@@ -114,43 +120,36 @@ impl RecordSet {
 
 // --- [NAMES]
 
-pub(crate) fn absolute(name: &str) -> Result<Name, ProtoError> {
-    (!name.is_empty()).ok_or_else(|| ProtoError::from("empty DNS name"))?;
-    Name::from_ascii(name).map(|mut name| {
-        name.set_fqdn(true);
-        name
-    })
+pub(crate) fn absolute(name: &str) -> Result<Name, DnsError> {
+    (!name.is_empty()).ok_or_else(|| DnsError::refused("a DNS name", "it is empty"))?;
+    Name::from_ascii(name).map_err(DnsError::protocol("read a DNS name")).and_then(rooted)
 }
+
+fn rooted(name: Name) -> Result<Name, DnsError> { name.append_domain(&Name::root()).map(|name| name.to_lowercase()).map_err(DnsError::protocol("make a DNS name absolute")) }
 
 #[cfg(any(feature = "azure", feature = "digitalocean"))]
 pub(crate) fn relative(name: &Name, apex: &Name) -> Result<String, DnsError> {
-    let invalid = DnsError::protocol("form a record name relative to its zone");
-    apex.zone_of(name).ok_or_else(|| invalid(ProtoError::from(format!("{name} is outside zone {apex}"))))?;
-    match name.iter().len() - apex.iter().len() {
+    match name.iter().len().saturating_sub(apex.iter().len()) {
         0 => Ok("@".to_owned()),
-        prefix => Name::from_labels(name.iter().take(prefix)).map_err(invalid).map(|name| {
-            let text = name.to_ascii();
-            text.strip_suffix('.').unwrap_or(&text).to_owned()
-        }),
+        prefix => Name::from_labels(name.iter().take(prefix)).map(|label| label.to_ascii().trim_end_matches('.').to_owned()).map_err(DnsError::protocol("form a record name relative to its zone")),
     }
 }
 
 // --- [VALUES]
 
 pub(crate) fn absolute_data(value: RData) -> Result<RData, DnsError> {
-    let root = |name: Name| name.append_domain(&Name::root()).map(|name| name.to_lowercase()).map_err(DnsError::protocol("make the record target absolute"));
-    let svcb = |mut record: SVCB| {
-        record.target_name = root(record.target_name)?;
+    let service = |mut record: SVCB| {
+        record.target_name = rooted(record.target_name)?;
         Ok(record)
     };
     match value {
-        RData::CNAME(CNAME(target)) => root(target).map(|target| RData::CNAME(CNAME(target))),
-        RData::NS(NS(target)) => root(target).map(|target| RData::NS(NS(target))),
-        RData::PTR(PTR(target)) => root(target).map(|target| RData::PTR(PTR(target))),
-        RData::MX(value) => root(value.exchange).map(|exchange| RData::MX(MX::new(value.preference, exchange))),
-        RData::SRV(value) => root(value.target).map(|target| RData::SRV(SRV::new(value.priority, value.weight, value.port, target))),
-        RData::SVCB(value) => svcb(value).map(RData::SVCB),
-        RData::HTTPS(HTTPS(value)) => svcb(value).map(|value| RData::HTTPS(HTTPS(value))),
+        RData::CNAME(CNAME(target)) => rooted(target).map(|target| RData::CNAME(CNAME(target))),
+        RData::NS(NS(target)) => rooted(target).map(|target| RData::NS(NS(target))),
+        RData::PTR(PTR(target)) => rooted(target).map(|target| RData::PTR(PTR(target))),
+        RData::MX(value) => rooted(value.exchange).map(|exchange| RData::MX(MX::new(value.preference, exchange))),
+        RData::SRV(value) => rooted(value.target).map(|target| RData::SRV(SRV::new(value.priority, value.weight, value.port, target))),
+        RData::SVCB(value) => service(value).map(RData::SVCB),
+        RData::HTTPS(HTTPS(value)) => service(value).map(|value| RData::HTTPS(HTTPS(value))),
         RData::CAA(mut value) => {
             value.tag.make_ascii_lowercase();
             Ok(RData::CAA(value))
@@ -159,19 +158,7 @@ pub(crate) fn absolute_data(value: RData) -> Result<RData, DnsError> {
     }
 }
 
-pub(crate) const fn supported(kind: RecordType) -> bool {
-    matches!(
-        kind,
-        RecordType::A
-            | RecordType::AAAA
-            | RecordType::CAA
-            | RecordType::CNAME
-            | RecordType::HTTPS
-            | RecordType::MX
-            | RecordType::NS
-            | RecordType::PTR
-            | RecordType::SRV
-            | RecordType::SVCB
-            | RecordType::TXT
-    )
+pub(crate) const fn is_supported(kind: RecordType) -> bool {
+    use RecordType::{A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SRV, SVCB, TXT};
+    matches!(kind, A | AAAA | CAA | CNAME | HTTPS | MX | NS | PTR | SRV | SVCB | TXT)
 }

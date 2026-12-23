@@ -4,7 +4,7 @@
 
 ## Providers
 
-Each provider is a feature, and none is on by default.
+Each provider is a feature, and none is on by default. `Machines`, `Disks`, `Images` and `Addresses` each hold any implementation of their provider trait.
 
 | Feature | Machines | Disks and images | Addresses | Offers | Quotas |
 | :--- | :-: | :-: | :-: | :-: | :-: |
@@ -26,27 +26,32 @@ zirbana-compute = { version = "0.0.0", features = ["digitalocean"] }
 ```rust
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::digitalocean::Client;
-use zirbana_compute::machines::{Machine, Machines, digitalocean};
+use zirbana_compute::machines::digitalocean::{self, Region};
+use zirbana_compute::machines::{Machine, Machines};
 
 pub async fn droplet(token: &str, id: &str) -> Result<Option<Machine>, ProviderError> {
-    let droplets = digitalocean::Machines::new(Client::connect(token)?, Some("fra1".to_owned()), "s-1vcpu-1gb".to_owned());
-    Machines::Digitalocean(droplets).read(id).await
+    let region = Region { client: Client::connect(token)?, slug: Some("fra1".to_owned()) };
+    let droplets = Machines::from(digitalocean::Machines { region, size: "s-1vcpu-1gb".to_owned(), launch: None });
+    droplets.read(id).await
 }
 ```
 
 ## Operations
 
-- `create` takes an owner UUID. Keep it before the call, since `recover` finds the machine by it after a lost reply
+- `create` takes an owner UUID, and the provider's `launch` states what to create. Keep the UUID before the call, since `recover` finds the machine by it after a lost reply
+- `Receipt` holds what the provider answered. Pass it to `created` until the machine is ready. `awaiting` names a step a person takes first, after which `resume` continues
 - AWS and Google Cloud also use the owner UUID as their idempotency token
 - `Submitted` holds the resource ID and the operation `status` follows
 - `ProviderError::rejected` tells a refused change from one that may have taken effect
-- `delete` compares the recorded identity, owner and attachments with the provider before it sends a request
-- `offers::read` returns what the provider reports. `warnings` and `price_warnings` list each fact it could not read
+- Changes and deletions compare the recorded identity, owner and attachments with the provider before they send a request
+- `delete` takes a stopped machine whose disks are already kept or deleted as requested. `update` stops it and sets both
+- `Machines::offer` returns what the provider reports. `warnings` and `price_warnings` list each fact it could not read
 
 ## Scopes
 
 `Disks`, `Images` and `Addresses` take one scope of `machines`: `aws::Region`, `azure::ResourceGroup`, `digitalocean::Region`, `google::Zone` or `incus::Project`.
 
+- `azure::Machines` reads and changes machines in any resource group, and creates them in the one its group names
 - Azure machines take the ID of a network interface, or create one in the subnet of `CreateRequest::network`
 - Interfaces created with an Azure machine are deleted with it
 - DigitalOcean marks a reserved IPv4 address by a tag on the Droplet it was created for. Any other is owned by its recorded ID

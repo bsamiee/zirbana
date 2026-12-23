@@ -2,35 +2,44 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use bytesize::ByteSize;
 use itertools::Itertools;
-use reqwest::header::{HeaderValue, IF_MATCH};
+use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Client, OperationId};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::incus::{Client, Versioned};
+use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{Change, CreateRequest, DiskRetention, Machine, MachineIdentity, PowerState, Receipt};
+use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, PowerState, Receipt};
 use crate::cloud_init::user_data;
+use crate::disks::Disk;
 use crate::hardware::{Hardware, architecture};
-use crate::images::incus::{ImageSource, Source, launch_image};
-use crate::resource::{Operation, Submitted};
+use crate::images::incus::ImageSource;
+use crate::offers::{self, Offer};
+use crate::resource::{Found, Lookup, Scope};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub(crate) mod devices;
+mod devices;
+
+pub(crate) use devices::{Devices, is_volume, volume};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub(crate) const PROVIDER: Provider = Provider::Incus;
+
 pub(crate) const OWNER_KEY: &str = "user.owner";
 
-const PROVIDER: Provider = Provider::Incus;
 const CPU_LIMIT: &str = "limits.cpu";
 const MEMORY_LIMIT: &str = "limits.memory";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [PROJECTS]
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -39,223 +48,39 @@ pub struct Project {
 }
 
 impl Project {
-    pub(crate) async fn status(&self, operation: &OperationId) -> Result<Progress, ProviderError> { self.client.operation(*operation).await }
+    pub(crate) async fn native(&self, lookup: Lookup<'_>) -> Result<Option<Versioned<ObservedInstance>>, ProviderError> {
+        let name = name_of("vm", lookup);
+        let found = self.client.find::<ObservedInstance>(&["instances", &name]).await?;
+        let is_foreign = found.as_ref().is_some_and(|found| matches!(lookup, Lookup::Owner(owner) if found.value.owner() != Some(owner)));
+        (!is_foreign).then_some(found).ok_or_else(|| refused(name, "the instance with the derived name has another owner"))
+    }
+
+    pub(crate) async fn edit(&self, id: &str, change: impl FnOnce(&mut Settings)) -> Result<Option<Operation>, ProviderError> {
+        let Versioned { mut value, etag } = self.native(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
+        change(&mut value.settings);
+        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+        self.client.submit(Method::PUT, &["instances", id], Some(etag), Some(&value.settings)).await
+    }
 }
+
+#[async_trait(?Send)]
+impl Scope for Project {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError> { self.native(lookup).await?.map(|found| found.value.describe()).transpose() }
+
+    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { self.read_disk(lookup).await }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+}
+
+// --- [MACHINES]
 
 #[derive(Debug, Clone)]
 pub struct Machines {
-    pub(crate) client: Client,
-    pub(crate) limits: Limits,
-}
-
-impl Machines {
-    #[must_use]
-    pub const fn new(client: Client, limits: Limits) -> Self { Self { client, limits } }
-
-    pub(crate) fn matches_size(&self, machine: &Machine) -> bool {
-        self.limits.cpus.is_none_or(|limit| machine.hardware.vcpus == Some(limit.get())) && self.limits.memory_bytes.is_none_or(|limit| machine.hardware.memory_bytes == Some(limit.get()))
-    }
-
-    pub(crate) async fn read(&self, name: &str) -> Result<Option<Machine>, ProviderError> {
-        let Some((instance, _)) = find(&self.client, name).await? else { return Ok(None) };
-        let power = match instance.status_code {
-            102 => PowerState::Stopped,
-            103 | 113 => PowerState::Running,
-            110 => PowerState::Suspended,
-            100..=101 | 104..=109 | 111 => PowerState::Transitioning,
-            _ => PowerState::Unknown,
-        };
-        let state = match power {
-            PowerState::Running => self.client.find::<State>(&["instances", name, "state"]).await?.map(|(state, _)| state),
-            _ => None,
-        };
-        let memory = instance
-            .expanded_config
-            .get(MEMORY_LIMIT)
-            .and_then(|amount| amount.parse::<ByteSize>().ok())
-            .map(|size| size.as_u64())
-            .or_else(|| state.as_ref().and_then(|state| state.memory?.total).filter(|&bytes| bytes > 0));
-        let private = state
-            .and_then(|state| state.network)
-            .into_iter()
-            .flat_map(BTreeMap::into_values)
-            .flat_map(|interface| interface.addresses)
-            .filter_map(|entry| matches!(entry.scope, Scope::Global).then_some(entry.ip))
-            .unique()
-            .collect();
-        let arch = architecture(&instance.settings.architecture);
-        let id = instance
-            .settings
-            .config
-            .get("volatile.uuid")
-            .and_then(|identity| identity.parse::<Uuid>().ok())
-            .ok_or_else(|| ProviderError::sdk(PROVIDER, "read the instance UUID")(format!("{name} did not report a valid volatile.uuid")))?;
-        Ok(Some(Machine {
-            id: id.to_string(),
-            state: instance.status,
-            power,
-            region: instance.location,
-            zone: None,
-            size: instance.kind,
-            hardware: Hardware {
-                vcpus: instance.expanded_config.get(CPU_LIMIT).and_then(|count| count.parse::<NonZero<u32>>().ok()).map(NonZero::get),
-                memory_bytes: memory,
-                architectures: vec![arch],
-                ..Hardware::default()
-            },
-            public: Vec::new(),
-            private,
-        }))
-    }
-
-    pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
-        #[derive(Serialize)]
-        struct Create<'input> {
-            name: &'input str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-            source: Source<'input>,
-            config: BTreeMap<String, String>,
-            devices: BTreeMap<String, BTreeMap<String, String>>,
-            profiles: &'input [String],
-            start: bool,
-        }
-
-        let name = machine_name(request.owner);
-        let requested = launch.remote.as_ref().map_or_else(|| ImageSource::Local(&launch.image), |server| ImageSource::SimpleStreams { server, alias: &launch.image });
-        let local = launch_image(&self.client, requested).await?;
-        let source = local.as_ref().map_or(requested, |image| ImageSource::Fingerprint(&image.fingerprint));
-        let default = [String::from("default")];
-        let profiles = (!launch.profiles.is_empty()).then_some(launch.profiles.as_slice()).or_else(|| local.as_ref().and_then(|base| base.profiles.as_deref())).unwrap_or(&default);
-        let config = [(OWNER_KEY.to_owned(), request.owner.to_string()), ("cloud-init.user-data".to_owned(), user_data(&launch.user, public_key))].into_iter().chain(self.limits.config()).collect();
-        let devices = devices::launch_devices(&self.client, profiles, launch).await?;
-        let body = Create { name: &name, kind: "virtual-machine", source: source.into(), config, devices, profiles, start: true };
-        let operation = self.client.start(self.client.request(Method::POST, &["instances"])?.json(&body)).await?;
-        Ok(Receipt { id: name, owner: request.owner, immutable: None, operation: Some(Operation::Incus(operation)) })
-    }
-
-    pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
-        let name = machine_name(request.owner);
-        let found = match find(&self.client, &name).await? {
-            Some((instance, _)) => {
-                owns(&instance, request.owner)?;
-                Some(Receipt { id: name, owner: request.owner, immutable: instance.uuid().map(str::to_owned), operation: None })
-            }
-            None => None,
-        };
-        Ok(Receipt::recovered(held, found))
-    }
-
-    pub(crate) async fn is_created(&self, creation: &Receipt) -> Result<bool, ProviderError> {
-        let progress = match &creation.operation {
-            Some(operation) => self.status(operation.try_into()?).await?,
-            None => Progress::Expired,
-        };
-        match progress {
-            Progress::Pending => Ok(false),
-            Progress::Finished | Progress::Expired => find(&self.client, &creation.id).await?.map_or(Ok(false), |(instance, _)| owns(&instance, creation.owner).map(|()| true)),
-        }
-    }
-
-    pub(crate) async fn adopt(&self, machine: MachineIdentity<'_>, _request: Uuid) -> Result<Submitted, ProviderError> { self.change(machine, InstanceChange::Adopt).await }
-
-    pub(crate) async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
-        self.require_present(machine).await?;
-        let owner = machine.owner(PROVIDER)?;
-        match find(&self.client, machine.id).await? {
-            Some((instance, _)) if instance.settings.config.contains_key(OWNER_KEY) => owns(&instance, owner).map(|()| true),
-            _ => Ok(false),
-        }
-    }
-
-    pub(crate) async fn update(&self, machine: MachineIdentity<'_>, change: Change, _request: Uuid) -> Result<Submitted, ProviderError> {
-        match change {
-            Change::Power(running) => self.power(machine, running).await.map(|operation| Submitted::new(machine.id, operation.map(Operation::Incus))),
-            Change::Resize => self.change(machine, InstanceChange::Resize(self.limits)).await,
-            Change::DiskRetention(disks) => {
-                require_deleted_disk(machine, disks)?;
-                self.is_deleted(machine).await.map(|_| Submitted::unchanged(machine.id))
-            }
-        }
-    }
-
-    pub(crate) async fn delete(&self, machine: MachineIdentity<'_>, disks: DiskRetention, _request: Uuid) -> Result<Submitted, ProviderError> {
-        require_deleted_disk(machine, disks)?;
-        let operation = if self.is_deleted(machine).await? { None } else { self.client.submit(self.client.request(Method::DELETE, &["instances", machine.id])?).await? };
-        Ok(Submitted::new(machine.id, operation.map(Operation::Incus)))
-    }
-
-    pub(crate) async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
-        let owner = machine.owner(PROVIDER)?;
-        if self.is_present(machine).await? { find(&self.client, machine.id).await?.map_or(Ok(true), |(instance, _)| owns(&instance, owner).map(|()| false)) } else { Ok(true) }
-    }
-
-    pub(crate) async fn status(&self, operation: &OperationId) -> Result<Progress, ProviderError> { self.client.operation(*operation).await }
-
-    pub async fn rebuild(&self, machine: MachineIdentity<'_>, source: ImageSource<'_>) -> Result<Submitted, ProviderError> {
-        #[derive(Serialize)]
-        struct Rebuild<'image> {
-            source: Source<'image>,
-        }
-
-        let (instance, _) = existing(&self.client, machine.id).await?;
-        owns(&instance, machine.owner(PROVIDER)?)?;
-        let local = launch_image(&self.client, source).await?;
-        let source = local.as_ref().map_or(source, |image| ImageSource::Fingerprint(&image.fingerprint));
-        let operation = self.client.start(self.client.request(Method::POST, &["instances", machine.id, "rebuild"])?.json(&Rebuild { source: source.into() })).await?;
-        Ok(Submitted::new(machine.id, Some(Operation::Incus(operation))))
-    }
-
-    async fn change(&self, machine: MachineIdentity<'_>, change: InstanceChange<'_>) -> Result<Submitted, ProviderError> {
-        self.require_present(machine).await?;
-        change_instance(&self.client, machine.id, machine.owner(PROVIDER)?, change).await.map(|operation| Submitted::new(machine.id, operation.map(Operation::Incus)))
-    }
-
-    async fn power(&self, machine: MachineIdentity<'_>, running: bool) -> Result<Option<OperationId>, ProviderError> {
-        #[derive(Serialize)]
-        struct Transition {
-            action: &'static str,
-        }
-
-        let name = machine.id;
-        let (current, _) = existing(&self.client, name).await?;
-        owns(&current, machine.owner(PROVIDER)?)?;
-        current
-            .settings
-            .config
-            .get("volatile.uuid")
-            .is_some_and(|id| id == machine.immutable)
-            .ok_or_else(|| ProviderError::sdk(PROVIDER, "identify the instance")(format!("{name} no longer matches its recorded UUID")))?;
-        match (running, current.status_code) {
-            (true, 103 | 113) | (false, 102) => Ok(None),
-            _ => {
-                let action = if running { "start" } else { "stop" };
-                self.client.submit(self.client.request(Method::PUT, &["instances", name, "state"])?.json(&Transition { action })).await
-            }
-        }
-    }
-
-    async fn is_present(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
-        match self.read(machine.id).await? {
-            Some(found) if found.id == machine.immutable => Ok(true),
-            Some(_) => Err(ProviderError::configuration(PROVIDER, machine.id, "the instance's UUID changed")),
-            None => Ok(false),
-        }
-    }
-
-    async fn require_present(&self, machine: MachineIdentity<'_>) -> Result<(), ProviderError> {
-        self.is_present(machine).await?.ok_or_else(|| ProviderError::configuration(PROVIDER, machine.id, "the instance does not exist"))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Launch {
-    pub image: String,
-    pub remote: Option<Url>,
-    pub pool: Option<String>,
-    pub network: Option<String>,
-    pub profiles: Vec<String>,
-    pub user: String,
+    pub project: Project,
+    pub limits: Limits,
+    pub launch: Option<Launch>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -270,13 +95,88 @@ impl Limits {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum InstanceChange<'change> {
-    Adopt,
-    Resize(Limits),
-    Attach { name: &'change str, device: devices::Device<'change> },
-    DetachVolume { label: &'change str, pool: &'change str, volume: &'change str },
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub image: String,
+    pub remote: Option<Url>,
+    pub network: Option<String>,
+    pub profiles: Vec<String>,
+    pub user: String,
 }
+
+#[async_trait(?Send)]
+impl MachineProvider for Machines {
+    fn scope(&self) -> &dyn Scope { &self.project }
+
+    fn matches_size(&self, _: &str, hardware: &Hardware) -> bool {
+        self.limits.cpus.is_none_or(|limit| hardware.vcpus == Some(limit.get())) && self.limits.memory_bytes.is_none_or(|limit| hardware.memory_bytes == Some(limit.get()))
+    }
+
+    async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> {
+        let Some(Versioned { value: native, .. }) = self.project.native(Lookup::Id(id)).await? else { return Ok(None) };
+        let Found { identity, observed: Instance { size, hardware, power, .. }, .. } = native.describe()?;
+        let state = match power {
+            PowerState::Running => self.project.client.find::<State>(&["instances", id, "state"]).await?.map_or_default(|found| found.value),
+            _ => State::default(),
+        };
+        let memory_bytes = hardware.memory_bytes.or_else(|| state.memory?.total.filter(|&bytes| bytes > 0));
+        let addresses = state.network.into_values().flat_map(|interface| interface.addresses).filter(|entry| entry.scope == "global").map(|entry| entry.address);
+        Ok(Some(Machine {
+            id: identity.immutable,
+            state: native.status,
+            power,
+            region: native.location,
+            zone: None,
+            size,
+            hardware: Hardware { memory_bytes, architectures: vec![architecture(&native.settings.architecture)], ..hardware },
+            public: Vec::new(),
+            private: addresses.unique().collect(),
+        }))
+    }
+
+    async fn offer(&self, at: Timestamp) -> Result<Offer, ProviderError> { offers::incus::read(self, at).await }
+
+    async fn create(&self, request: &CreateRequest<'_>) -> Result<Receipt, ProviderError> {
+        let launch = self.launch.as_ref().ok_or_else(|| refused(request.name, "creating an instance needs its launch settings"))?;
+        let name = name_of("vm", Lookup::Owner(request.owner));
+        let requested = launch.remote.as_ref().map_or_else(|| ImageSource::Local(&launch.image), |server| ImageSource::SimpleStreams { server, alias: &launch.image });
+        let (source, image_profiles) = self.project.launch_source(requested).await?;
+        let stated = [Some(&launch.profiles), image_profiles.as_ref()].into_iter().flatten().find(|profiles| !profiles.is_empty());
+        let profiles = stated.map_or_else(|| vec!["default".to_owned()], Vec::clone);
+        let identity = [(OWNER_KEY.to_owned(), request.owner.to_string()), ("cloud-init.user-data".to_owned(), user_data(&launch.user, request.public_key))];
+        let config = identity.into_iter().chain(self.limits.config()).collect::<BTreeMap<_, _>>();
+        let devices = self.project.launch_devices(&profiles, launch.network.as_deref()).await?;
+        let body = json!({ "name": name, "type": "virtual-machine", "source": source, "config": config, "devices": devices, "profiles": profiles, "start": true });
+        let operation = self.project.client.submit(Method::POST, &["instances"], None, Some(&body)).await?;
+        Ok(Receipt::new(name, None, request.owner, operation))
+    }
+
+    async fn adopt(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.project.edit(&machine.identity.id, |settings| drop(settings.config.insert(OWNER_KEY.to_owned(), owner.to_string()))).await
+    }
+
+    async fn set_power(&self, machine: &Found<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let action = if running { "start" } else { "stop" };
+        self.project.client.submit(Method::PUT, &["instances", &machine.identity.id, "state"], None, Some(&json!({ "action": action }))).await
+    }
+
+    async fn resize(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.project.edit(&machine.identity.id, |settings| settings.config.extend(self.limits.config())).await
+    }
+
+    async fn delete(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.project.client.submit(Method::DELETE, &["instances", &machine.identity.id], None, None::<&Value>).await
+    }
+}
+
+impl Machines {
+    pub async fn rebuild(&self, machine: &str, source: ImageSource<'_>) -> Result<Option<Operation>, ProviderError> {
+        let (source, _) = self.project.launch_source(source).await?;
+        self.project.client.submit(Method::POST, &["instances", machine, "rebuild"], None, Some(&json!({ "source": source }))).await
+    }
+}
+
+// --- [ANSWERS]
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ObservedInstance {
@@ -291,30 +191,54 @@ pub(crate) struct ObservedInstance {
     #[serde(default)]
     expanded_config: BTreeMap<String, String>,
     #[serde(default)]
-    pub(crate) expanded_devices: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) expanded_devices: Devices,
 }
 
 impl ObservedInstance {
-    pub(crate) fn uuid(&self) -> Option<&str> { self.settings.config.get("volatile.uuid").map(String::as_str) }
+    fn owner(&self) -> Option<Uuid> { self.settings.config.get(OWNER_KEY)?.parse().ok() }
 
-    pub(crate) const fn is_stopped(&self) -> bool { self.status_code == 102 }
+    fn describe(&self) -> Result<Found<Instance>, ProviderError> {
+        let immutable = self.settings.config.get("volatile.uuid").ok_or_else(|| ProviderError::incomplete(PROVIDER, &self.name))?;
+        let power = match self.status_code {
+            102 => PowerState::Stopped,
+            103 | 111 | 113 => PowerState::Running,
+            106 => PowerState::Starting,
+            107..=109 => PowerState::Stopping,
+            110 => PowerState::Suspended,
+            _ => PowerState::Unknown,
+        };
+        let vcpus = self.expanded_config.get(CPU_LIMIT).and_then(|count| count.parse().ok()).filter(|&count| count > 0);
+        let memory_bytes = self.expanded_config.get(MEMORY_LIMIT).and_then(|amount| amount.parse::<ByteSize>().ok()).map(|size| size.as_u64());
+        let disks = self.expanded_devices.iter().filter(|(_, device)| device.get("type").is_some_and(|kind| kind == "disk"));
+        let disks = disks.filter_map(|(label, device)| {
+            let boot = device.get("path").is_some_and(|path| path == "/");
+            let id = device.get("source").filter(|_| !boot).cloned();
+            (boot || id.is_some()).then(|| MachineDisk { id, interface: Some(label.clone()), retention: if boot { DiskRetention::Delete } else { DiskRetention::Retain }, boot })
+        });
+        let hardware = Hardware { vcpus, memory_bytes, ..Hardware::default() };
+        let observed = Instance { size: self.kind.clone(), hardware, power, disks: disks.collect(), interfaces: Vec::new() };
+        Ok(Found::new(&self.name, immutable, self.owner(), true, observed))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Settings {
+pub(crate) struct Settings {
     architecture: String,
     config: BTreeMap<String, String>,
-    devices: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) devices: Devices,
     description: String,
     ephemeral: bool,
     profiles: Vec<String>,
     stateful: bool,
 }
 
-#[derive(Deserialize)]
+#[serde_as]
+#[derive(Default, Deserialize)]
 struct State {
     memory: Option<StateMemory>,
-    network: Option<BTreeMap<String, Interface>>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    network: BTreeMap<String, Interface>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -332,79 +256,17 @@ struct Interface {
 
 #[derive(Deserialize)]
 struct InterfaceAddress {
-    #[serde(rename = "address")]
-    ip: IpAddr,
-    scope: Scope,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Scope {
-    Global,
-    #[serde(other)]
-    Unroutable,
+    address: IpAddr,
+    scope: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn find(client: &Client, name: &str) -> Result<Option<(ObservedInstance, Option<HeaderValue>)>, ProviderError> {
-    client.find_named(&["instances", name], name, |instance: &ObservedInstance| &instance.name).await
-}
-
-pub(crate) async fn existing(client: &Client, name: &str) -> Result<(ObservedInstance, Option<HeaderValue>), ProviderError> {
-    find(client, name).await?.ok_or_else(|| ProviderError::configuration(PROVIDER, name, "the instance does not exist"))
-}
-
-pub(crate) async fn change_instance(client: &Client, name: &str, ownership: Uuid, action: InstanceChange<'_>) -> Result<Option<OperationId>, ProviderError> {
-    let (instance, etag) = existing(client, name).await?;
-    let mut settings = match (action, instance.settings.config.get(OWNER_KEY)) {
-        (InstanceChange::Adopt, None) => instance.settings,
-        (InstanceChange::Adopt, Some(_)) => return owns(&instance, ownership).map(|()| None),
-        _ => {
-            owns(&instance, ownership)?;
-            instance.settings
-        }
-    };
-    let changed = match action {
-        InstanceChange::Adopt => settings.config.insert(OWNER_KEY.to_owned(), ownership.to_string()).is_none(),
-        InstanceChange::Resize(resources) => {
-            let changes = resources.config().filter(|(key, value)| settings.config.get(key) != Some(value)).collect::<BTreeMap<_, _>>();
-            let resized = !changes.is_empty();
-            settings.config.extend(changes);
-            resized
-        }
-        InstanceChange::Attach { name: label, device } => {
-            let config = device.config();
-            match settings.devices.get(label).or_else(|| instance.expanded_devices.get(label)) {
-                Some(existing) if existing == &config => false,
-                Some(_) => return Err(ProviderError::sdk(PROVIDER, "attach the instance device")(format!("device label {label} is already in use"))),
-                None => {
-                    settings.devices.insert(label.to_owned(), config);
-                    true
-                }
-            }
-        }
-        InstanceChange::DetachVolume { label, pool, volume } => match (settings.devices.get(label), instance.expanded_devices.get(label)) {
-            (Some(held), _) if devices::is_volume(held, pool, volume) => settings.devices.remove(label).is_some(),
-            (None, None) => false,
-            _ => return Err(ProviderError::sdk(PROVIDER, "detach the instance volume")(format!("{label} is inherited or no longer refers to {pool}/{volume}"))),
-        },
-    };
-    if changed {
-        let etag = etag.ok_or_else(|| ProviderError::sdk(PROVIDER, "compare the instance before update")("the provider omitted the instance ETag"))?;
-        client.submit(client.request(Method::PUT, &["instances", name])?.header(IF_MATCH, etag).json(&settings)).await
-    } else {
-        Ok(None)
+pub(crate) fn name_of(kind: &str, lookup: Lookup<'_>) -> String {
+    match lookup {
+        Lookup::Id(name) => name.to_owned(),
+        Lookup::Owner(owner) => format!("{kind}-{}", owner.simple()),
     }
 }
 
-pub(crate) fn owns(instance: &ObservedInstance, owner: Uuid) -> Result<(), ProviderError> {
-    (instance.settings.config.get(OWNER_KEY).and_then(|value| value.parse::<Uuid>().ok()) == Some(owner))
-        .ok_or_else(|| ProviderError::sdk(PROVIDER, "match the instance owner")(format!("{} does not belong to {owner}", instance.name)))
-}
-
-fn machine_name(owner: Uuid) -> String { format!("vm-{}", owner.simple()) }
-
-fn require_deleted_disk(machine: MachineIdentity<'_>, disks: DiskRetention) -> Result<(), ProviderError> {
-    (disks == DiskRetention::Delete).ok_or_else(|| ProviderError::configuration(PROVIDER, machine.id, "deleting an Incus instance deletes its root disk"))
-}
+pub(crate) fn refused(resource: impl core::fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

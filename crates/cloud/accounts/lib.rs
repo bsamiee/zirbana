@@ -6,6 +6,8 @@
 pub mod aws;
 #[cfg(feature = "azure")]
 pub mod azure;
+#[cfg(any(feature = "azure", feature = "google"))]
+mod cache;
 #[cfg(feature = "cloudflare")]
 pub mod cloudflare;
 #[cfg(feature = "digitalocean")]
@@ -21,4 +23,4 @@ pub mod incus;
 mod provider;
 
 pub use errors::{Call, ProviderError};
-pub use provider::{Progress, Provider};
+pub use provider::{Operation, Progress, Provider};

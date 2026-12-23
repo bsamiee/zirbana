@@ -4,13 +4,12 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ipnet::IpNet;
-use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
@@ -18,15 +17,15 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use zirbana_accounts::{Provider, ProviderError, http};
 
-use crate::peers::{EnrollmentKey, EnrollmentKeySpec, Peer};
+use crate::peers::{EnrollmentKey, EnrollmentKeySpec, MeshProvider, Peer};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const ENDPOINT: &str = "https://api.tailscale.com/api/v2/";
 
 const PROVIDER: Provider = Provider::Tailscale;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [CLIENTS]
 
 #[derive(Debug, Clone, Copy)]
 pub enum Credential<'credential> {
@@ -36,63 +35,41 @@ pub enum Credential<'credential> {
 
 #[derive(Debug, Clone)]
 pub struct Client {
-    http: reqwest::Client,
-    authorization: Authorization,
-}
-
-#[derive(Debug, Clone)]
-enum Authorization {
-    AccessToken(HeaderValue),
-    OauthClient(Arc<OauthClient>),
+    api: http::Client,
+    oauth: Option<Arc<OauthClient>>,
 }
 
 #[derive(Debug)]
 struct OauthClient {
     id: String,
     secret: SecretString,
-    grant: Mutex<Option<Grant>>,
-}
-
-#[derive(Debug)]
-struct Grant {
-    refresh_at: Instant,
-    authorization: HeaderValue,
+    grant: Mutex<Option<(Instant, http::Client)>>,
 }
 
 impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
-        let authorization = match credential {
-            Credential::AccessToken(token) => {
-                let mut header = HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(format!("{token}:")))).map_err(ProviderError::sdk(PROVIDER, "encode API authentication"))?;
-                header.set_sensitive(true);
-                Authorization::AccessToken(header)
-            }
-            Credential::OauthClient { id, secret } => Authorization::OauthClient(Arc::new(OauthClient { id: id.to_owned(), secret: SecretString::from(secret.to_owned()), grant: Mutex::new(None) })),
-        };
-        Ok(Self { http: http::client()?, authorization })
+        let api = http::Client::hosted(PROVIDER, "https://api.tailscale.com/api/v2/")?;
+        match credential {
+            Credential::AccessToken(token) => api.authorized("Basic", &STANDARD.encode(format!("{token}:"))).map(|authorized| Self { api: authorized, oauth: None }),
+            Credential::OauthClient { id, secret } => Ok(Self { api, oauth: Some(Arc::new(OauthClient { id: id.to_owned(), secret: secret.into(), grant: Mutex::default() })) }),
+        }
     }
 
     #[must_use]
     pub fn tailnet(&self, name: &str) -> Tailnet { Tailnet { client: self.clone(), name: name.to_owned() } }
 
-    async fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<(RequestBuilder, HeaderValue), ProviderError> {
-        let authorization = match &self.authorization {
-            Authorization::AccessToken(header) => header.clone(),
-            Authorization::OauthClient(client) => client.header(&self.http).await?,
-        };
-        Ok((self.http.request(method, http::address(PROVIDER, ENDPOINT, path)?).header(AUTHORIZATION, authorization.clone()), authorization))
-    }
-
-    async fn checked<T>(&self, used: &HeaderValue, outcome: Result<T, ProviderError>) -> Result<T, ProviderError> {
-        if let (Authorization::OauthClient(client), Some(StatusCode::UNAUTHORIZED)) = (&self.authorization, outcome.as_ref().err().and_then(ProviderError::status)) {
-            drop(client.grant.lock().await.take_if(|grant| grant.authorization == used));
+    async fn call<T>(&self, request: impl AsyncFnOnce(http::Client) -> Result<T, ProviderError>) -> Result<T, ProviderError> {
+        let Some(oauth) = &self.oauth else { return request(self.api.clone()).await };
+        let answer = request(oauth.authorized(&self.api).await?).await;
+        if answer.as_ref().is_err_and(|error| error.status() == Some(StatusCode::UNAUTHORIZED)) {
+            *oauth.grant.lock().await = None;
         }
-        outcome
+        answer
     }
 }
 
 impl OauthClient {
-    async fn header(&self, client: &reqwest::Client) -> Result<HeaderValue, ProviderError> {
+    async fn authorized(&self, api: &http::Client) -> Result<http::Client, ProviderError> {
         #[derive(Deserialize)]
         struct Answer {
             access_token: SecretString,
@@ -101,18 +78,18 @@ impl OauthClient {
 
         let mut held = self.grant.lock().await;
         let now = Instant::now();
-        if let Some(grant) = held.as_ref().filter(|grant| now < grant.refresh_at) {
-            return Ok(grant.authorization.clone());
+        if let Some((_, client)) = held.as_ref().filter(|(refresh_at, _)| now < *refresh_at) {
+            return Ok(client.clone());
         }
         let fields = [("grant_type", "client_credentials"), ("client_id", self.id.as_str()), ("client_secret", self.secret.expose_secret())];
-        let Answer { access_token, expires_in } = http::read(PROVIDER, client.post(http::address(PROVIDER, ENDPOINT, ["oauth", "token"])?).form(&fields)).await?;
-        let lifetime = expires_in.get();
-        let refresh_at = now.checked_add(Duration::from_secs(lifetime - (lifetime / 10).max(1))).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the OAuth token lifetime")(lifetime.to_string()))?;
-        let authorization = http::bearer(PROVIDER, access_token.expose_secret())?;
-        *held = Some(Grant { refresh_at, authorization: authorization.clone() });
-        Ok(authorization)
+        let Answer { access_token, expires_in } = api.send(api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
+        let client = api.clone().authorized("Bearer", access_token.expose_secret())?;
+        *held = now.checked_add(Duration::from_secs(expires_in.get() / 10 * 9)).map(|refresh_at| (refresh_at, client.clone()));
+        Ok(client)
     }
 }
+
+// --- [TAILNETS]
 
 #[derive(Debug, Clone)]
 pub struct Tailnet {
@@ -121,57 +98,36 @@ pub struct Tailnet {
 }
 
 impl Tailnet {
-    // --- [PEERS]
+    pub async fn routes(&self, peer: &str) -> Result<Routes, ProviderError> { self.client.call(async |api| api.get(["device", peer, "routes"], &[]).await).await }
 
-    pub(crate) async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
+    pub async fn enable_routes(&self, peer: &str, enabled: &BTreeSet<IpNet>) -> Result<Routes, ProviderError> {
+        self.client.call(async |api| api.write(Method::POST, ["device", peer, "routes"], &json!({ "routes": enabled })).await).await
+    }
+}
+
+#[async_trait(?Send)]
+impl MeshProvider for Tailnet {
+    async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
         #[derive(Deserialize)]
         struct Listing {
             devices: Vec<Device>,
         }
-        let Listing { devices } = self.read(["tailnet", &self.name, "devices"]).await?;
-        Ok(devices
-            .into_iter()
-            .map(|device| Peer { name: device.hostname, id: device.node_id.filter(|id| !id.is_empty()).unwrap_or(device.id), addresses: device.addresses, connected: device.connected_to_control })
-            .collect())
+        let listed = self.client.call(async |api| api.get::<Listing>(["tailnet", &self.name, "devices"], &[]).await).await?;
+        let peer =
+            |device: Device| Peer { name: device.hostname, id: device.node_id.filter(|id| !id.is_empty()).unwrap_or(device.id), addresses: device.addresses, connected: device.connected_to_control };
+        Ok(listed.devices.into_iter().map(peer).collect())
     }
 
-    pub(crate) async fn delete_peer(&self, id: &str) -> Result<(), ProviderError> { self.delete(["device", id]).await }
+    async fn delete(&self, peer: &str) -> Result<(), ProviderError> { self.client.call(async |api| api.delete(["device", peer]).await).await }
 
-    // --- [AUTH_KEYS]
-
-    pub(crate) async fn create_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
+    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
         let tags = spec.groups.iter().map(|tag| format!("tag:{tag}")).collect::<Vec<_>>();
         let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": true, "reusable": false, "tags": tags });
         let body = json!({ "description": spec.description, "expirySeconds": spec.seconds(PROVIDER)?, "capabilities": { "devices": { "create": device } } });
-        self.write(["tailnet", &self.name, "keys"], &body).await
+        self.client.call(async |api| api.write(Method::POST, ["tailnet", &self.name, "keys"], &body).await).await
     }
 
-    pub(crate) async fn delete_key(&self, id: &str) -> Result<(), ProviderError> { self.delete(["tailnet", &self.name, "keys", id]).await }
-
-    // --- [ROUTES]
-
-    pub async fn routes(&self, peer: &str) -> Result<Routes, ProviderError> { self.read(["device", peer, "routes"]).await }
-
-    pub async fn enable_routes(&self, peer: &str, enabled: &BTreeSet<IpNet>) -> Result<Routes, ProviderError> { self.write(["device", peer, "routes"], &json!({ "routes": enabled })).await }
-
-    // --- [REQUESTS]
-
-    async fn read<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        let (request, used) = self.client.request(Method::GET, path).await?;
-        self.client.checked(&used, http::read(PROVIDER, request).await).await
-    }
-
-    async fn write<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, body: &serde_json::Value) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        let (request, used) = self.client.request(Method::POST, path).await?;
-        self.client.checked(&used, http::write(PROVIDER, request.json(body)).await).await.map(|(_, value)| value)
-    }
-
-    async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> {
-        let (request, used) = self.client.request(Method::DELETE, path).await?;
-        self.client.checked(&used, http::delete(PROVIDER, request).await).await
-    }
+    async fn delete_enrollment_key(&self, key: &str) -> Result<(), ProviderError> { self.client.call(async |api| api.delete(["tailnet", &self.name, "keys", key]).await).await }
 }
 
 #[serde_as]

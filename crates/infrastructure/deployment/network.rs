@@ -315,7 +315,7 @@ impl Resource<'_> {
     async fn wait(
         &self,
         observe: impl AsyncFn() -> Result<Option<networks::Network>, ProviderError>,
-        pending: Option<&zirbana_virtual_networks::Operation>,
+        pending: Option<&zirbana_accounts::Operation>,
         identity: Option<&str>,
     ) -> Result<networks::Network, DeploymentError> {
         let expired = match pending {
@@ -391,7 +391,7 @@ async fn settle(claim: &mut Claim<'_, Deployed>, id: &OperationId, network: &Nam
     }
 }
 
-async fn finished(networks: &Networks, operation: &zirbana_virtual_networks::Operation) -> Result<Progress, ProviderError> {
+async fn finished(networks: &Networks, operation: &zirbana_accounts::Operation) -> Result<Progress, ProviderError> {
     let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
     loop {
         match networks.status(operation).await? {
@@ -413,7 +413,7 @@ fn owns(held: &Operation, identity: &str) -> bool {
     }
 }
 
-fn provider_operation(held: &Operation) -> Result<Option<(&str, zirbana_virtual_networks::Operation)>, DeploymentError> {
+fn provider_operation(held: &Operation) -> Result<Option<(&str, zirbana_accounts::Operation)>, DeploymentError> {
     match held.receipts().last() {
         Some(NativeReceipt::ProviderOperation { locator, operation }) => Ok(Some((locator, serde_path_to_error::deserialize(operation)?))),
         _ => Ok(None),

@@ -48,7 +48,7 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
-    pub zones: Vec<zirbana_dns::Zone>,
+    pub zones: Vec<zirbana_dns::zones::Zone>,
     pub overlay: Option<String>,
     pub peers: Vec<Peer>,
     #[serde(skip_serializing_if = "Option::is_none")]

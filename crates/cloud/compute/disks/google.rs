@@ -1,272 +1,119 @@
-use core::cmp::Ordering;
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use bytesize::ByteSize;
 use futures::future::join_all;
-use google_cloud_compute_v1::client::Snapshots;
-use google_cloud_compute_v1::model::{AttachedDisk, DisksResizeRequest, Instance, Snapshot, ZoneSetLabelsRequest, disk, snapshot};
-use google_cloud_compute_v1::{client, model};
+use google_cloud_compute_v1::client;
+use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, ZoneSetLabelsRequest, disk, snapshot};
 use google_cloud_gax::options::RequestOptionsBuilder;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::{Client, Location, optional};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::google::{Location, optional};
+use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Attachment, Disk, Slot, gibibytes};
-use crate::machines::MachineIdentity;
-use crate::machines::google::{OWNER_LABEL, Zone, has_owner, instances, labelled_owner, numeric, owned, submit, submitted, submitted_in};
+use super::{Attachment, Disk, DiskProvider, gibibytes};
+use crate::machines::Instance;
+use crate::machines::google::{PROVIDER, Zone, found_as, labels, name_of, owned, refused, submit};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait(?Send)]
+impl DiskProvider for Zone {
+    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        if let Some(source) = snapshot {
+            let found = DiskProvider::snapshot(self, None, Lookup::Id(&source.id)).await?;
+            found.is_some_and(|found| found.ready && found.identity == *source).ok_or_else(|| refused(&source.id, "the source snapshot changed or is still being created"))?;
+        }
+        let name = name_of("resource", Lookup::Owner(owner));
+        let source = snapshot.map(|source| format!("projects/{}/global/snapshots/{}", self.project, source.id));
+        let body = model::Disk::new().set_name(&name).set_size_gb(size(bytes)?).set_or_clear_source_snapshot(source).set_labels(labels(owner));
+        let operation = submit!(self, self.location(), self.disks().await?.insert().set_zone(&self.name).set_body(body), owner, "create the Compute Engine disk")?;
+        Ok(Submitted::new(name, operation))
+    }
+
+    async fn adopt(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = &disk.identity.id;
+        let native = self.native_disk(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
+        let body = ZoneSetLabelsRequest::new().set_or_clear_label_fingerprint(native.label_fingerprint).set_labels(native.labels.into_iter().chain(labels(owner)));
+        submit!(self, self.location(), self.disks().await?.set_labels().set_zone(&self.name).set_resource(id).set_body(body), owner, "label the Compute Engine disk with its owner").map(Some)
+    }
+
+    async fn grow(&self, disk: &Found<Disk>, bytes: NonZero<u64>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let body = DisksResizeRequest::new().set_size_gb(size(bytes)?);
+        submit!(self, self.location(), self.disks().await?.resize().set_zone(&self.name).set_disk(&disk.identity.id).set_body(body), request, "grow the Compute Engine disk").map(Some)
+    }
+
+    async fn attach(&self, disk: &Found<Disk>, machine: &Found<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = &disk.identity.id;
+        let source = format!("projects/{}/zones/{}/disks/{id}", self.project, self.name);
+        let body = AttachedDisk::new().set_device_name(interface.unwrap_or(id)).set_source(source).set_auto_delete(false);
+        let call = self.instances().await?.attach_disk().set_zone(&self.name).set_instance(&machine.identity.id).set_body(body);
+        submit!(self, self.location(), call, request, "attach the Compute Engine disk").map(Some)
+    }
+
+    async fn detach(&self, disk: &Found<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let device = held.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, &disk.identity.id))?;
+        let call = self.instances().await?.detach_disk().set_zone(&self.name).set_instance(&held.machine).set_device_name(device);
+        submit!(self, self.location(), call, request, "detach the Compute Engine disk").map(Some)
+    }
+
+    async fn delete(&self, disk: &Found<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        submit!(self, self.location(), self.disks().await?.delete().set_zone(&self.name).set_disk(&disk.identity.id), request, "delete the Compute Engine disk").map(Some)
+    }
+
+    async fn snapshot(&self, _: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
+        let answer = self.snapshots().await?.get().set_project(&self.project).set_snapshot(name_of("resource", lookup)).send().await;
+        let found = owned(optional(answer, "read the Compute Engine snapshot")?, lookup, |found: &model::Snapshot| &found.labels)?;
+        found.map(|held| found_as(held.name, held.id, &held.labels, held.status == Some(snapshot::Status::Ready), ())).transpose()
+    }
+
+    async fn create_snapshot(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        let name = name_of("resource", Lookup::Owner(owner));
+        let source = format!("projects/{}/zones/{}/disks/{}", self.project, self.name, disk.identity.id);
+        let body = model::Snapshot::new().set_name(&name).set_source_disk(source).set_labels(labels(owner));
+        let operation = submit!(self, Location::Global, self.snapshots().await?.insert().set_body(body), owner, "start the Compute Engine snapshot")?;
+        Ok(Submitted::new(name, operation))
+    }
+
+    async fn delete_snapshot(&self, snapshot: &Found<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        submit!(self, Location::Global, self.snapshots().await?.delete().set_snapshot(&snapshot.identity.id), request, "delete the Compute Engine snapshot").map(Some)
+    }
+}
+
 impl Zone {
+    async fn native_disk(&self, lookup: Lookup<'_>) -> Result<Option<model::Disk>, ProviderError> {
+        let answer = self.disks().await?.get().set_project(&self.project).set_zone(&self.name).set_disk(name_of("resource", lookup)).send().await;
+        owned(optional(answer, "read the Compute Engine disk")?, lookup, |found| &found.labels)
+    }
+
     pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
-        let client = disks(&self.client).await?;
-        let get = async |name: &str| optional(client.get().set_project(&self.project).set_zone(&self.name).set_disk(name).send().await, "observe the Compute Engine disk");
-        let found = match lookup {
-            Lookup::Id(name) => get(name).await?,
-            Lookup::Owner(owner) => {
-                let name = resource_name(owner);
-                recovered(get(&name).await?, &name, owner, |disk| (disk.name.as_deref(), labelled_owner(&disk.labels)))?
-            }
-        };
-        match found {
-            Some(found) => self.describe_disk(found).await.map(Some),
-            None => Ok(None),
-        }
+        let Some(held) = self.native_disk(lookup).await? else { return Ok(None) };
+        let bytes = held.size_gb.and_then(|size| u64::try_from(size).ok()).map(|size| ByteSize::gib(size).as_u64());
+        let link = held.self_link.as_deref().map(|link| self.path(link));
+        let attached = self.attachments(&held.users, |instance| instance.disks.iter().find(|disk| disk.source.as_deref().map(|source| self.path(source)) == link)?.device_name.clone()).await?;
+        found_as(held.name.clone(), held.id, &held.labels, held.status == Some(disk::Status::Ready), Disk { bytes, attached }).map(Some)
     }
 
-    pub(crate) async fn create_disk(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let source = match snapshot {
-            Some(source) => {
-                let found = snapshots(&self.client)
-                    .await?
-                    .get()
-                    .set_project(&self.project)
-                    .set_snapshot(&source.id)
-                    .send()
-                    .await
-                    .map_err(ProviderError::sdk(Provider::Google, "observe the Compute Engine source snapshot"))?;
-                (found.id == Some(numeric(&source.immutable)?) && found.name.as_deref() == Some(source.id.as_str()) && found.status == Some(snapshot::Status::Ready))
-                    .ok_or_else(|| ProviderError::configuration(Provider::Google, &source.id, "the source snapshot changed or is still being created"))?;
-                Some(format!("projects/{}/global/snapshots/{}", self.project, source.id))
-            }
-            None => None,
-        };
-        let name = resource_name(owner);
-        let body = model::Disk::new().set_name(&name).set_size_gb(size(bytes)?).set_or_clear_source_snapshot(source).set_labels([(OWNER_LABEL, owner.to_string())]);
-        let answer = submit!(disks(&self.client).await?.insert().set_project(&self.project).set_zone(&self.name).set_body(body), owner, "create the Compute Engine disk")?;
-        submitted_in(self, &name, None, owner, answer)
+    pub(crate) async fn attachments(&self, users: &[String], interface: impl Fn(&model::Instance) -> Option<String>) -> Result<Vec<Attachment>, ProviderError> {
+        let machines = users.iter().map(|user| match self.path(user).split('/').collect_tuple() {
+            Some(("zones", zone, "instances", machine)) => Ok((zone, machine)),
+            _ => Err(refused(user, "it uses the resource and is no instance")),
+        });
+        join_all(machines.map(async |user| {
+            let (zone, machine) = user?;
+            let answer = self.instances().await?.get().set_project(&self.project).set_zone(zone).set_instance(machine).send().await;
+            let found = optional(answer, "read the instance using the resource")?;
+            Ok(Attachment { machine: machine.to_owned(), interface: found.as_ref().and_then(&interface) })
+        }))
+        .await
+        .into_iter()
+        .collect()
     }
 
-    pub(crate) async fn adopt_disk(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let error = ProviderError::sdk(Provider::Google, "adopt the Compute Engine disk");
-        let (id, wanted) = (disk.id.as_str(), owner.to_string());
-        let current = self.identified_disk(disk).await?;
-        match current.labels.get(OWNER_LABEL) {
-            Some(label) if label == &wanted => Ok(Submitted::unchanged(id)),
-            Some(label) => Err(error(format!("{id} already belongs to {label}"))),
-            None => {
-                let immutable = current.id;
-                let fingerprint = current.label_fingerprint.ok_or_else(|| error(format!("{id} did not report a label fingerprint")))?;
-                let labels = current.labels.into_iter().chain([(OWNER_LABEL.to_owned(), wanted)]);
-                let answer = submit!(
-                    disks(&self.client)
-                        .await?
-                        .set_labels()
-                        .set_project(&self.project)
-                        .set_zone(&self.name)
-                        .set_resource(id)
-                        .set_body(ZoneSetLabelsRequest::new().set_label_fingerprint(fingerprint).set_labels(labels)),
-                    owner,
-                    "adopt the Compute Engine disk"
-                )?;
-                submitted_in(self, id, immutable, owner, answer)
-            }
-        }
-    }
+    async fn disks(&self) -> Result<client::Disks, ProviderError> { self.client.open(async |credentials| client::Disks::builder().with_credentials(credentials).build().await).await }
 
-    pub(crate) async fn grow_disk(&self, disk: &Identity, bytes: NonZero<u64>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let id = disk.id.as_str();
-        let held = self.owned_disk(disk, owner).await?;
-        let current = held.size_gb.ok_or_else(|| ProviderError::sdk(Provider::Google, "read the Compute Engine disk size")("the disk omitted its size"))?;
-        let size = size(bytes)?;
-        match size.cmp(&current) {
-            Ordering::Equal => Ok(Submitted::unchanged(id)),
-            Ordering::Greater => {
-                let answer = submit!(
-                    disks(&self.client).await?.resize().set_project(&self.project).set_zone(&self.name).set_disk(id).set_body(DisksResizeRequest::new().set_size_gb(size)),
-                    request,
-                    "grow the Compute Engine disk"
-                )?;
-                submitted_in(self, id, held.id, request, answer)
-            }
-            Ordering::Less => Err(ProviderError::sdk(Provider::Google, "grow the Compute Engine disk")(format!("{id} cannot shrink from {current} GiB to {size} GiB"))),
-        }
-    }
-
-    pub(crate) async fn attach_disk(&self, disk: &Identity, machine: MachineIdentity<'_>, slot: Option<&Slot>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let error = ProviderError::sdk(Provider::Google, "attach the Compute Engine data disk");
-        let requested = match slot {
-            Some(Slot::Device(device)) => Some(device.as_str()),
-            Some(Slot::Lun(_)) => return Err(error("a Compute Engine attachment uses a device name".to_owned())),
-            None => None,
-        };
-        let client = instances(&self.client).await?;
-        let (current, held) = futures::join!(owned(&client, self, machine), self.owned_disk(disk, owner));
-        let current = current?;
-        held?;
-        let target = self.disk_path(&disk.id);
-        let is_source = |attached: &AttachedDisk| attached.source.as_deref().is_some_and(|link| self.path(link) == target);
-        let device = requested.or_else(|| current.disks.iter().find(|attached| is_source(attached))?.device_name.as_deref()).unwrap_or(&disk.id);
-        let selected = current
-            .disks
-            .iter()
-            .filter(|attached| attached.device_name.as_deref() == Some(device) || is_source(attached))
-            .at_most_one()
-            .map_err(|_| error(format!("{} has multiple attachments matching {device} or {}", machine.id, disk.id)))?;
-        match selected {
-            Some(attached) if attached.boot != Some(true) && attached.device_name.as_deref() == Some(device) && is_source(attached) && attached.auto_delete == Some(false) =>
-                Ok(Submitted::unchanged(&disk.id)),
-            Some(_) => Err(error(format!("{} already has a conflicting attachment for {device} or {}", machine.id, disk.id))),
-            None => {
-                let body = AttachedDisk::new().set_device_name(device).set_source(format!("projects/{}/{target}", self.project)).set_auto_delete(false);
-                let answer = submit!(client.attach_disk().set_project(&self.project).set_zone(&self.name).set_instance(machine.id).set_body(body), request, "attach the Compute Engine data disk")?;
-                submitted_in(self, &disk.id, current.id, request, answer)
-            }
-        }
-    }
-
-    pub(crate) async fn detach_disk(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let error = ProviderError::sdk(Provider::Google, "detach the Compute Engine data disk");
-        let client = instances(&self.client).await?;
-        let (current, held) = futures::join!(owned(&client, self, machine), self.owned_disk(disk, owner));
-        let current = current?;
-        held?;
-        let target = self.disk_path(&disk.id);
-        let selected = current
-            .disks
-            .iter()
-            .filter(|attached| attached.source.as_deref().is_some_and(|link| self.path(link) == target))
-            .at_most_one()
-            .map_err(|_| error(format!("{} has multiple attachments of {}", machine.id, disk.id)))?;
-        let Some(attached) = selected else { return Ok(Submitted::unchanged(&disk.id)) };
-        let device = attached
-            .device_name
-            .as_deref()
-            .filter(|device| interface.is_none_or(|expected| expected == *device) && attached.boot != Some(true))
-            .ok_or_else(|| error(format!("{} has {} attached as a boot disk or at a different device", machine.id, disk.id)))?;
-        let answer = submit!(client.detach_disk().set_project(&self.project).set_zone(&self.name).set_instance(machine.id).set_device_name(device), request, "detach the Compute Engine data disk")?;
-        submitted_in(self, &disk.id, current.id, request, answer)
-    }
-
-    pub(crate) async fn delete_disk(&self, disk: &Identity, _owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let answer = submit!(disks(&self.client).await?.delete().set_project(&self.project).set_zone(&self.name).set_disk(&disk.id), request, "delete the Compute Engine disk")?;
-        submitted_in(self, &disk.id, Some(numeric(&disk.immutable)?), request, answer)
-    }
-
-    pub(crate) async fn read_snapshot(&self, _disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
-        let client = snapshots(&self.client).await?;
-        let get = async |name: &str| optional(client.get().set_project(&self.project).set_snapshot(name).send().await, "observe the Compute Engine snapshot");
-        let found = match lookup {
-            Lookup::Id(name) => get(name).await?,
-            Lookup::Owner(owner) => {
-                let name = resource_name(owner);
-                recovered(get(&name).await?, &name, owner, |snapshot| (snapshot.name.as_deref(), labelled_owner(&snapshot.labels)))?
-            }
-        };
-        found.map(|held| found_as(held.name, held.id, labelled_owner(&held.labels), held.status == Some(snapshot::Status::Ready), ())).transpose()
-    }
-
-    pub(crate) async fn create_snapshot(&self, disk: &Identity, disk_owner: Option<Uuid>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        self.owned_disk(disk, disk_owner).await?;
-        let name = resource_name(owner);
-        let source = format!("projects/{}/{}", self.project, self.disk_path(&disk.id));
-        let answer = submit!(
-            snapshots(&self.client).await?.insert().set_project(&self.project).set_body(Snapshot::new().set_name(&name).set_source_disk(source).set_labels([(OWNER_LABEL, owner.to_string())])),
-            owner,
-            "start the Compute Engine disk snapshot"
-        )?;
-        submitted(&self.project, Location::Global, &name, None, owner, answer)
-    }
-
-    pub(crate) async fn delete_snapshot(&self, snapshot: &Identity, _owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let answer = submit!(snapshots(&self.client).await?.delete().set_project(&self.project).set_snapshot(&snapshot.id), request, "delete the Compute Engine snapshot")?;
-        submitted(&self.project, Location::Global, &snapshot.id, Some(numeric(&snapshot.immutable)?), request, answer)
-    }
-
-    async fn identified_disk(&self, disk: &Identity) -> Result<model::Disk, ProviderError> {
-        let found = disks(&self.client)
-            .await?
-            .get()
-            .set_project(&self.project)
-            .set_zone(&self.name)
-            .set_disk(&disk.id)
-            .send()
-            .await
-            .map_err(ProviderError::sdk(Provider::Google, "observe the Compute Engine disk"))?;
-        (found.id == Some(numeric(&disk.immutable)?) && found.name.as_deref() == Some(disk.id.as_str()))
-            .then_some(found)
-            .ok_or_else(|| ProviderError::sdk(Provider::Google, "identify the Compute Engine disk")(format!("{} no longer identifies disk {}", disk.id, disk.immutable)))
-    }
-
-    async fn owned_disk(&self, disk: &Identity, owner: Option<Uuid>) -> Result<model::Disk, ProviderError> {
-        let found = self.identified_disk(disk).await?;
-        has_owner(&found.labels, owner).then_some(found).ok_or_else(|| ProviderError::configuration(Provider::Google, &disk.id, "the disk has another owner"))
-    }
-
-    async fn describe_disk(&self, held: model::Disk) -> Result<Found<Disk>, ProviderError> {
-        let bytes = held
-            .size_gb
-            .and_then(|gib| u64::try_from(gib).ok())
-            .map(|gib| ByteSize::gib(gib).as_u64())
-            .ok_or_else(|| ProviderError::sdk(Provider::Google, "read the Compute Engine disk size")("the disk has no usable size"))?;
-        let attached = attachments(self, &held.users, |instance| {
-            let link = held.self_link.as_deref()?;
-            instance.disks.iter().find(|disk| disk.source.as_deref().is_some_and(|source| self.path(source) == self.path(link)))?.device_name.as_deref()
-        })
-        .await?;
-        found_as(held.name, held.id, labelled_owner(&held.labels), held.status == Some(disk::Status::Ready), Disk { bytes: Some(bytes), attached })
-    }
-
-    fn disk_path(&self, name: &str) -> String { format!("zones/{}/disks/{name}", self.name) }
+    async fn snapshots(&self) -> Result<client::Snapshots, ProviderError> { self.client.open(async |credentials| client::Snapshots::builder().with_credentials(credentials).build().await).await }
 }
 
-pub(crate) async fn disks(client: &Client) -> Result<client::Disks, ProviderError> { client.open(async |credentials| client::Disks::builder().with_credentials(credentials).build().await).await }
-
-async fn snapshots(client: &Client) -> Result<Snapshots, ProviderError> { client.open(async |credentials| Snapshots::builder().with_credentials(credentials).build().await).await }
-
-pub(crate) async fn attachments(zone: &Zone, users: &[String], interface: impl Fn(&Instance) -> Option<&str>) -> Result<Vec<Attachment>, ProviderError> {
-    let machines = users
-        .iter()
-        .map(|user| match zone.path(user).split('/').collect_tuple() {
-            Some(("zones", place, "instances", machine)) if !place.is_empty() && !machine.is_empty() => Ok((machine, place)),
-            _ => Err(ProviderError::sdk(Provider::Google, "resolve the Compute Engine attachment")(format!("unsupported attachment target {user}"))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    join_all(machines.into_iter().map(async |(machine, place)| {
-        let found = instances(&zone.client).await?.get().set_project(&zone.project).set_zone(place).set_instance(machine).send().await;
-        let found = optional(found, "observe the attached Compute Engine instance")?;
-        Ok(Attachment { machine: machine.to_owned(), interface: found.as_ref().and_then(&interface).map(str::to_owned) })
-    }))
-    .await
-    .into_iter()
-    .collect()
-}
-
-pub(crate) fn resource_name(owner: Uuid) -> String { format!("resource-{}", owner.simple()) }
-
-pub(crate) fn recovered<T>(found: Option<T>, name: &str, owner: Uuid, identity: impl FnOnce(&T) -> (Option<&str>, Option<Uuid>)) -> Result<Option<T>, ProviderError> {
-    found
-        .map(|found| {
-            (identity(&found) == (Some(name), Some(owner))).then_some(found).ok_or_else(|| ProviderError::configuration(Provider::Google, name, "the resource with the derived name has another owner"))
-        })
-        .transpose()
-}
-
-pub(crate) fn found_as<T>(name: Option<String>, id: Option<u64>, owner: Option<Uuid>, ready: bool, observed: T) -> Result<Found<T>, ProviderError> {
-    let (name, id) = name.zip(id).ok_or_else(|| ProviderError::sdk(Provider::Google, "observe the Compute Engine resource")("the response omitted its name or numeric ID"))?;
-    Ok(Found::new(&name, &id.to_string(), owner, ready, observed))
-}
-
-fn size(bytes: NonZero<u64>) -> Result<i64, ProviderError> { gibibytes(Provider::Google, bytes).map(|size| NonZero::<i64>::from(size).get()) }
+fn size(bytes: NonZero<u64>) -> Result<i64, ProviderError> { gibibytes(PROVIDER, bytes).map(|size| size.get().into()) }

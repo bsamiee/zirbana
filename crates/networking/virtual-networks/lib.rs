@@ -2,14 +2,13 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod firewalls;
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-pub mod internet_access;
 #[cfg(feature = "digitalocean")]
+pub mod firewalls;
+pub mod internet_access;
 pub mod nat_gateways;
 pub mod networks;
-mod operations;
+mod outcome;
 pub mod peerings;
 pub mod routes;
 
-pub use operations::{Operation, Outcome};
+pub use outcome::Outcome;

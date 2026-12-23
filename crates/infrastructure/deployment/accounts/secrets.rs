@@ -17,7 +17,8 @@ pub struct Secrets {
 
 impl Secrets {
     pub(crate) async fn read(token: &SecretString, project: &Name, config: &Name) -> Result<Self, AccountError> {
-        let mut names = doppler::Client::connect(token)?.download(project.as_ref(), config.as_ref()).await?;
+        let absent = || AccountError::Unavailable { target: format!("Doppler config `{config}` of project `{project}`"), missing: "secrets the token reads" };
+        let mut names = doppler::Client::connect(token)?.download(project.as_ref(), config.as_ref()).await?.ok_or_else(absent)?;
         Ok(Self { docker_auth_config: names.remove(AuthConfig::VARIABLE), names })
     }
 }

@@ -1,14 +1,15 @@
+use core::fmt::Debug;
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use futures::future::join;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
-#[cfg(any(feature = "azure", feature = "google"))]
-use zirbana_accounts::Progress;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Operation, Progress, ProviderError};
 
-use crate::networks::{Lookup, Network, Networks, is_same};
-#[cfg(all(any(feature = "azure", feature = "google"), any(feature = "aws", feature = "digitalocean")))]
-use crate::operations::foreign;
-use crate::operations::{Operation, Outcome};
+use crate::networks::{Lookup, Network, Networks};
+use crate::outcome::Outcome;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -40,172 +41,127 @@ pub enum PeeringState {
     Unknown,
 }
 
-#[derive(Debug, Clone)]
-pub struct Side<T> {
-    networks: T,
-    network: Network,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeeringLink {
+    pub identity: String,
+    pub state: PeeringState,
+    pub owned: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct Pair<T> {
-    sides: [Side<T>; 2],
+pub(crate) struct Pair<T> {
+    pub sides: [(T, Network); 2],
+    pub name: String,
+}
+
+impl<T> Pair<T> {
+    const fn direction(&self, side: usize) -> (&(T, Network), &Network) {
+        let [left, right] = &self.sides;
+        if side == 0 { (left, &right.1) } else { (right, &left.1) }
+    }
+}
+
+#[async_trait(?Send)]
+pub trait PeeringProvider: Debug + Send + Sync {
+    fn repeats_creation(&self) -> bool { true }
+
+    async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError>;
+
+    async fn connect(&self, side: usize, pending: Option<&PeeringLink>, request: Uuid) -> Result<Outcome<PeeringLink>, ProviderError>;
+
+    async fn disconnect(&self, side: usize, link: &PeeringLink, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct Peerings {
+    pair: Arc<dyn PeeringProvider>,
+    sides: [(Networks, Network); 2],
     name: String,
     recorded: Vec<String>,
 }
 
-impl<T> Pair<T> {
-    fn new(provider: Provider, [left, right]: [Side<T>; 2]) -> Self {
-        let mut ends = [left.network.id.as_str(), right.network.id.as_str()];
-        ends.sort_unstable();
-        let name = Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{provider}/{}", ends.join("/")).as_bytes());
-        Self { sides: [left, right], name: format!("peer-{}", name.simple()), recorded: Vec::new() }
-    }
-}
-
-macro_rules! dispatch {
-    ($peerings:expr, $pair:ident => $operation:expr) => {
-        match $peerings {
-            #[cfg(feature = "aws")]
-            Peerings::Aws($pair) => $operation,
-            #[cfg(feature = "azure")]
-            Peerings::Azure($pair) => $operation,
-            #[cfg(feature = "digitalocean")]
-            Peerings::Digitalocean($pair) => $operation,
-            #[cfg(feature = "google")]
-            Peerings::Google($pair) => $operation,
-        }
-    };
-}
-
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum Peerings {
-    #[cfg(feature = "aws")]
-    Aws(Pair<crate::networks::aws::Networks>),
-    #[cfg(feature = "azure")]
-    Azure(Box<Pair<crate::networks::azure::Networks>>),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(Pair<crate::networks::digitalocean::Networks>),
-    #[cfg(feature = "google")]
-    Google(Pair<crate::networks::google::Networks>),
-}
-
 impl Peerings {
-    pub fn between(left: (&Networks, &Network), right: (&Networks, &Network)) -> Result<Self, ProviderError> {
-        let ((source, first), (target, second)) = (left, right);
-        let provider = source.provider();
-        macro_rules! paired {
-            ($variant:ident, $left:expr, $($other:literal),+) => {
-                match target {
-                    Networks::$variant(networks) => Some([Side { networks: $left.clone(), network: first.clone() }, Side { networks: networks.clone(), network: second.clone() }]),
-                    #[cfg(any($(feature = $other),+))]
-                    _ => None,
-                }
-                .filter(|_| !is_same(provider, &first.id, &second.id))
-                .map(|sides| Self::$variant(Pair::new(provider, sides).into()))
-            };
-        }
-        match source {
-            #[cfg(feature = "aws")]
-            Networks::Aws(networks) => paired!(Aws, networks, "azure", "digitalocean", "google"),
-            #[cfg(feature = "azure")]
-            Networks::Azure(networks) => paired!(Azure, networks, "aws", "digitalocean", "google"),
-            #[cfg(feature = "digitalocean")]
-            Networks::Digitalocean(networks) => paired!(Digitalocean, networks, "aws", "azure", "google"),
-            #[cfg(feature = "google")]
-            Networks::Google(networks) => paired!(Google, networks, "aws", "azure", "digitalocean"),
-        }
-        .ok_or_else(|| ProviderError::configuration(provider, &first.id, "a peering connects two distinct networks of one provider"))
+    pub fn between((source, local): (&Networks, &Network), (target, remote): (&Networks, &Network)) -> Result<Self, ProviderError> {
+        let mut ends = [local.id.as_str(), remote.id.as_str()];
+        ends.sort_unstable();
+        let name = format!("peer-{}", Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{}/{}", source.provider(), ends.join("/")).as_bytes()).simple());
+        let pair = source.0.peering(&name, local, (&*target.0, remote)).filter(|_| local.id != remote.id);
+        let pair = pair.ok_or_else(|| ProviderError::configuration(source.provider(), &local.id, "a peering connects two distinct networks of one provider"))?;
+        Ok(Self { pair, sides: [(source.clone(), local.clone()), (target.clone(), remote.clone())], name, recorded: Vec::new() })
     }
 
     #[must_use]
-    pub fn with_recorded(mut self, peering: &Peering) -> Self {
-        dispatch!(&mut self, pair => pair.recorded.clone_from(&peering.identities));
-        self
-    }
+    pub fn with_recorded(self, peering: &Peering) -> Self { Self { recorded: peering.identities.clone(), ..self } }
 
     #[must_use]
-    pub const fn provider(&self) -> Provider {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(_) => Provider::Aws,
-            #[cfg(feature = "azure")]
-            Self::Azure(_) => Provider::Azure,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Provider::Digitalocean,
-            #[cfg(feature = "google")]
-            Self::Google(_) => Provider::Google,
-        }
-    }
+    pub fn repeats_creation(&self) -> bool { self.pair.repeats_creation() }
 
     #[must_use]
-    pub const fn repeats_creation(&self) -> bool { matches!(self.provider(), Provider::Azure | Provider::Google) }
+    pub fn matches_recorded(&self, observed: &Peering) -> bool { self.recorded == observed.identities }
 
-    #[must_use]
-    pub fn matches_recorded(&self, observed: &Peering) -> bool {
-        let recorded = dispatch!(self, pair => &pair.recorded);
-        recorded.len() == observed.identities.len() && recorded.iter().zip(&observed.identities).all(|(expected, actual)| is_same(self.provider(), expected, actual))
-    }
-
-    pub async fn read(&self) -> Result<Option<Peering>, ProviderError> { dispatch!(self, pair => pair.read().await) }
+    pub async fn read(&self) -> Result<Option<Peering>, ProviderError> { self.links().await.map(|links| combined(&links)) }
 
     pub async fn create(&self, request: Uuid) -> Result<Outcome<Peering>, ProviderError> {
-        let [(left, first), (right, second)] = dispatch!(self, pair => {
-            let [left, right] = &pair.sides;
-            let (first, second) = join(left.networks.read(Lookup::Id(&left.network.id)), right.networks.read(Lookup::Id(&right.network.id))).await;
-            [(&left.network, first?), (&right.network, second?)]
-        });
+        let [(source, local), (target, remote)] = &self.sides;
+        let (first, second) = join(source.read(Lookup::Id(&local.id)), target.read(Lookup::Id(&remote.id))).await;
         let is_unchanged = |expected: &Network, current: Option<Network>| {
-            current.is_some_and(|current| {
-                is_same(self.provider(), &current.id, &expected.id) && is_same(self.provider(), &current.identity, &expected.identity) && current.prefixes == expected.prefixes && current.ready
-            })
+            current.is_some_and(|current| current.ready && (&current.id, &current.identity, &current.prefixes) == (&expected.id, &expected.identity, &expected.prefixes))
         };
-        (is_unchanged(left, first) && is_unchanged(right, second)).ok_or_else(|| self.refused("a peered network changed or is still being provisioned"))?;
-        dispatch!(self, pair => pair.create(request).await)
+        (is_unchanged(local, first?) && is_unchanged(remote, second?)).ok_or_else(|| self.refused("a peered network changed or is still being provisioned"))?;
+        let mut links = self.links().await?;
+        let side = match links.iter().position(|link| link.as_ref().is_none_or(|link| link.state == PeeringState::PendingAcceptance)) {
+            Some(side) if links.iter().flatten().all(|link| !matches!(link.state, PeeringState::Deleting | PeeringState::Unknown)) => side,
+            _ => return combined(&links).map(Outcome::Ready).ok_or_else(|| ProviderError::incomplete(source.provider(), &self.name)),
+        };
+        match self.pair.connect(side, links.get(side).and_then(Option::as_ref), request).await? {
+            Outcome::Pending { resource, operation } => Ok(Outcome::Pending { resource, operation: self.of_side(side, &operation) }),
+            Outcome::Ready(link) => {
+                links.splice(side..=side, [Some(link)]);
+                combined(&links).map(Outcome::Ready).ok_or_else(|| ProviderError::incomplete(source.provider(), &self.name).unconfirmed())
+            }
+        }
     }
 
     pub async fn delete(&self, expected: &Peering, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match self.read().await? {
-            Some(current) if current.identities.iter().all(|id| expected.identities.iter().any(|expected| is_same(self.provider(), expected, id))) => {
-                dispatch!(self, pair => pair.delete(request).await)
+        let links = self.links().await?;
+        links.iter().flatten().all(|link| expected.identities.contains(&link.identity)).ok_or_else(|| self.refused("the peering has another identity"))?;
+        for (side, link) in links.iter().enumerate() {
+            let Some(link) = link.as_ref().filter(|link| link.state != PeeringState::Deleting) else { continue };
+            if let Some(operation) = self.pair.disconnect(side, link, request).await? {
+                return Ok(Some(self.of_side(side, &operation)));
             }
-            Some(_) => Err(self.refused("the peering has another identity")),
-            None => Ok(None),
         }
+        Ok(None)
     }
 
-    #[cfg(any(feature = "azure", feature = "google"))]
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        match self {
-            #[cfg(feature = "azure")]
-            Self::Azure(pair) => pair.status(operation).await,
-            #[cfg(feature = "google")]
-            Self::Google(pair) => pair.status(operation).await,
-            #[cfg(feature = "aws")]
-            Self::Aws(_) => Err(foreign(Provider::Aws, operation)),
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Err(foreign(Provider::Digitalocean, operation)),
-        }
+        let [(source, _), (target, _)] = &self.sides;
+        let (side, held) = operation.receipt::<(usize, Operation)>(source.provider())?;
+        if side == 0 { source.status(&held).await } else { target.status(&held).await }
     }
 
-    fn refused(&self, reason: &'static str) -> ProviderError { ProviderError::configuration(self.provider(), dispatch!(self, pair => &pair.name), reason) }
+    async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> {
+        let links = self.pair.links().await?;
+        links.iter().flatten().all(|link| link.owned || self.recorded.contains(&link.identity)).then_some(links).ok_or_else(|| self.refused("the connection between these networks has another owner"))
+    }
+
+    fn of_side(&self, side: usize, operation: &Operation) -> Operation { Operation::new(self.sides[0].0.provider(), json!((side, operation))) }
+
+    fn refused(&self, reason: &'static str) -> ProviderError { ProviderError::configuration(self.sides[0].0.provider(), &self.name, reason) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(any(feature = "azure", feature = "google"))]
-fn combined([left, right]: [Option<Peering>; 2]) -> Option<Peering> {
-    let state = match (left.as_ref().map(|side| side.state), right.as_ref().map(|side| side.state)) {
-        (None, None) => return None,
-        (Some(PeeringState::Active), Some(PeeringState::Active)) => PeeringState::Active,
-        (_, Some(PeeringState::Unknown)) | (Some(PeeringState::Unknown), _) => PeeringState::Unknown,
-        (_, Some(PeeringState::Deleting)) | (Some(PeeringState::Deleting), _) => PeeringState::Deleting,
+fn combined(links: &[Option<PeeringLink>]) -> Option<Peering> {
+    let present = links.iter().flatten().collect::<Vec<_>>();
+    let has = |state| present.iter().any(|link| link.state == state);
+    let state = match present.as_slice() {
+        [] => return None,
+        _ if has(PeeringState::Unknown) => PeeringState::Unknown,
+        _ if has(PeeringState::Deleting) => PeeringState::Deleting,
+        _ if has(PeeringState::PendingAcceptance) => PeeringState::PendingAcceptance,
+        present if present.len() == links.len() && present.iter().all(|link| link.state == PeeringState::Active) => PeeringState::Active,
         _ => PeeringState::Provisioning,
     };
-    Some(Peering { identities: left.into_iter().chain(right).flat_map(|side| side.identities).collect(), state })
-}
-
-#[cfg(any(feature = "azure", feature = "google"))]
-fn settled(sides: &[Option<Peering>; 2]) -> Option<Peering> {
-    combined(sides.clone()).filter(|peering| sides.iter().all(Option::is_some) || matches!(peering.state, PeeringState::Active | PeeringState::Deleting | PeeringState::Unknown))
+    Some(Peering { identities: present.into_iter().map(|link| link.identity.clone()).collect(), state })
 }

@@ -7,7 +7,7 @@ use zirbana::machine::StorageDisposition;
 use zirbana::names::Name;
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::PowerState;
-use zirbana_dns::RecordSet;
+use zirbana_dns::records::RecordSet;
 use zirbana_state::journal::{OperationId, OperationTarget};
 
 pub use crate::ingress::dns::DnsRetirement;

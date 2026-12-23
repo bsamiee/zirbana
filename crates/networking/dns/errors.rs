@@ -3,8 +3,6 @@ use core::{error, fmt};
 use reqwest::StatusCode;
 use zirbana_accounts::ProviderError;
 
-#[cfg(feature = "reconciliation")]
-use crate::changes::ChangeId;
 use crate::records::RecordKey;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -17,19 +15,10 @@ pub enum DnsError {
     Protocol { operation: &'static str, source: Box<dyn error::Error + Send + Sync> },
     #[error("{subject} is refused: {reason}")]
     Refused { subject: String, reason: &'static str },
-    #[error("DNS zone {0} is absent from the selected account")]
-    MissingZone(String),
-    #[error("DNS zone {0} is already present in the selected account")]
-    OccupiedZone(String),
-    #[error("record set {0} has another owner or was changed elsewhere")]
-    Conflict(RecordKey),
     #[error("{0} changed after planning")]
     Stale(String),
-    #[error("record set {0} is missing its provider identity or data")]
-    Incomplete(RecordKey),
-    #[cfg(feature = "reconciliation")]
-    #[error("the provider finished {count} DNS changes before an error: {source}", count = completed.len())]
-    Partial { completed: Vec<ChangeId>, source: Box<Self> },
+    #[error("the provider made {completed} requests of the plan before an error: {source}")]
+    Partial { completed: usize, source: Box<Self> },
 }
 
 impl DnsError {
@@ -46,9 +35,8 @@ impl DnsError {
     pub const fn rejected(&self) -> bool {
         match self {
             Self::Provider(source) => source.rejected(),
-            #[cfg(feature = "reconciliation")]
             Self::Partial { .. } => false,
-            _ => true,
+            Self::Protocol { .. } | Self::Refused { .. } | Self::Stale(_) => true,
         }
     }
 
@@ -56,9 +44,8 @@ impl DnsError {
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             Self::Provider(source) => source.status(),
-            #[cfg(feature = "reconciliation")]
             Self::Partial { source, .. } => source.status(),
-            _ => None,
+            Self::Protocol { .. } | Self::Refused { .. } | Self::Stale(_) => None,
         }
     }
 }

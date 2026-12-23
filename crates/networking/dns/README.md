@@ -2,7 +2,7 @@
 
 `zirbana-dns` compares the records a zone should hold with the records it holds, applies the difference with the provider's strongest precondition and proves the result on every authoritative name server. A plan refuses records another owner created or changed.
 
-Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. Without a provider the crate reads zones and proves propagation over DNS alone.
+Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. `Zones` also holds any other `ZoneProvider`. Without a provider, `zones::External` reads zones and proves propagation over DNS alone.
 
 ## Use
 
@@ -13,19 +13,20 @@ zirbana-dns = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
 ```rust
-use core::net::{IpAddr, Ipv4Addr};
 use core::time::Duration;
 
 use zirbana_accounts::digitalocean::Client;
-use zirbana_dns::{DnsError, Name, RecordSet, Ttl, Zones, digitalocean, propagation};
+use zirbana_dns::DnsError;
+use zirbana_dns::propagation::propagation;
+use zirbana_dns::records::{RecordSet, Ttl};
+use zirbana_dns::zones::{Zones, digitalocean};
 
-pub async fn point(token: &str, host: Name) -> Result<bool, DnsError> {
-    let zones = Zones::Digitalocean(digitalocean::Zones::new(Client::connect(token)?));
-    let zone = zones.open("example.com").await?;
-    let desired = RecordSet::addresses(host, Ttl::Seconds(300), [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))])?;
-    let plan = zone.plan("my-company", &[], &desired, false).await?;
+pub async fn point(token: &str) -> Result<bool, DnsError> {
+    let zone = Zones::from(digitalocean::Zones { client: Client::connect(token)? }).open("example.com").await?;
+    let desired = RecordSet::parse("www.example.com", "A", Ttl::Seconds(300), ["203.0.113.7"])?;
+    let plan = zone.plan("my-company", &[], &[desired.clone()], false).await?;
     zone.apply(&plan).await?;
-    Ok(propagation(zone.zone(), &desired[0], Duration::from_secs(60)).await?.is_published())
+    Ok(propagation(zone.zone(), &desired, Duration::from_mins(1)).await?.is_published())
 }
 ```
 
@@ -36,10 +37,11 @@ pub async fn point(token: &str, host: Name) -> Result<bool, DnsError> {
 ## Records
 
 - `ZoneClient::plan` takes the owner, the record sets last applied and the desired ones. Pass `resumed` when an earlier apply may have reached the provider
-- `RecordPlan::concurrency` states whether the provider applies the plan under a condition or after a read
-- `ZoneClient::apply` returns the provider's change IDs. `DnsError::Partial` holds the changes finished before a failure, `Stale` asks for a new plan and `Conflict` names a record another owner holds
+- `RecordSet::parse` reads values as a zone file writes them, `addresses` splits IP addresses by family and `new` takes the record data of `hickory-resolver`
+- `RecordPlan::is_conditional` states whether the provider applies the plan under a condition or after a read
+- `ZoneClient::apply` returns the operations `status` follows, where the provider finishes a change later. `DnsError::Partial` counts the requests made before a failure, `Stale` asks for a new plan and `Refused` names a record another owner holds
 - `present_challenge` and `clean_up_challenge` add and remove one TXT value beside others of its name, as ACME needs
 
 ## Propagation
 
-`propagation` and `withdrawal` find the delegation at the parent zone and ask every name server on each of its addresses. `ZoneClient::private_resolution` asks a given resolver about a private zone.
+`propagation` finds the delegation at the parent zone and asks every name server on each of its addresses. `is_published` and `is_withdrawn` judge the answers. `ZoneClient::private_resolution` asks a given resolver about a private zone.

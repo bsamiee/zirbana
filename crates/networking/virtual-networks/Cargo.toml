@@ -21,8 +21,8 @@ required-features = ["aws"]
 
 [features]
 aws = ["dep:aws-sdk-ec2", "dep:aws-types", "zirbana-accounts/aws"]
-azure = ["dep:azure_core", "dep:serde_json", "zirbana-accounts/azure"]
-digitalocean = ["dep:reqwest", "dep:serde_json", "dep:serde_with", "zirbana-accounts/digitalocean"]
+azure = ["dep:azure_core", "zirbana-accounts/azure"]
+digitalocean = ["dep:reqwest", "dep:serde_with", "zirbana-accounts/digitalocean"]
 google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "zirbana-accounts/google-compute"]
 
 [dependencies]
@@ -32,13 +32,14 @@ azure_core = { workspace = true, optional = true }
 google-cloud-compute-v1 = { workspace = true, features = ["firewalls", "networks", "routes", "subnetworks"], optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 
+async-trait.workspace = true
 derive_more = { workspace = true, features = ["display", "from_str"] }
 futures = { workspace = true, features = ["async-await", "std"] }
 ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "v5"] }
 zirbana-accounts.workspace = true

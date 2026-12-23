@@ -13,7 +13,8 @@ use zirbana::errors::grouped;
 use zirbana::names::Domain;
 use zirbana::provider::{DnsZone, cloudflare};
 use zirbana::route::Edge;
-use zirbana_dns::{Name, RecordSet, Ttl, ZoneIdentity};
+use zirbana_accounts::Provider;
+use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_docker::Daemon;
 use zirbana_edge::cache_rules::cloudflare::CacheRules;
 use zirbana_edge::tunnels::cloudflare::Tunnels;
@@ -115,10 +116,8 @@ async fn serve(gateway: &Gateway<'_>, connector: &Connector, claim: &mut Claim<'
     let Some(Route { tunnels, .. }) = connector.routes.first() else { return Ok(()) };
     observe_until(deadline, async || Ok(tunnels.read(connector.tunnel.id).await?.is_some_and(|tunnel| tunnel.status == Status::Healthy).then_some(()))).await?;
     let owner = gateway.project.to_string();
-    let target = Name::from_ascii(&connector.tunnel.hostname).map_err(io::Error::other)?;
     for Route { host, zone, cache_rules, caches, .. } in &connector.routes {
-        let name = Name::from_ascii(host.as_ref()).map_err(io::Error::other)?;
-        let record = RecordSet::cname(name, Ttl::Automatic, target.clone())?.proxied()?;
+        let record = RecordSet::parse(host.as_ref(), "CNAME", Ttl::Automatic, [connector.tunnel.hostname.as_str()])?.proxied()?;
         if *caches {
             cache_rules.respect_origin(host.as_ref(), &owner).await?;
         } else {
@@ -171,11 +170,11 @@ async fn route_clients(zone: &DnsZone, tunnel: &cloudflare::Tunnel, accounts: &A
     let refused = |reason: &str| DeploymentError::Destination { name: zone.id().to_string(), reason: reason.to_owned() };
     let tunnels = Tunnels::connect(accounts.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?).await?;
     let bound = accounts.zone_client(zone).await?;
-    let ZoneIdentity::Cloudflare { account, zone: remote, .. } = &bound.zone().identity else {
-        return Err(refused("Cloudflare proxies a tunnel's hostname from a Cloudflare zone alone"));
-    };
-    (account.parse() == Ok(tunnels.account())).ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a zone of the tunnel's own account alone"))?;
-    let rules = CacheRules::new(accounts.scope(zone.credential_scope()).cloudflare(zone.id())?, remote.clone());
+    let observed = bound.zone();
+    (observed.provider == Some(Provider::Cloudflare)).ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a Cloudflare zone alone"))?;
+    (observed.account.as_deref().and_then(|account| account.parse().ok()) == Some(tunnels.account()))
+        .ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a zone of the tunnel's own account alone"))?;
+    let rules = CacheRules::new(accounts.scope(zone.credential_scope()).cloudflare(zone.id())?, observed.id.clone());
     Ok((tunnels, rules))
 }
 

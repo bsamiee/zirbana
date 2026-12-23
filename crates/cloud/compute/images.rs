@@ -1,48 +1,61 @@
-use uuid::Uuid;
-use zirbana_accounts::{Progress, ProviderError};
+use std::sync::Arc;
 
-use crate::machines::MachineIdentity;
-use crate::resource::{Found, Lookup, Operation, Submitted, providers};
+use async_trait::async_trait;
+use uuid::Uuid;
+use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+
+use crate::machines::{Instance, MachineIdentity};
+use crate::resource::{Found, Lookup, Scope, Submitted, holder, removable};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
-pub(crate) mod aws;
+mod aws;
 #[cfg(feature = "azure")]
-pub(crate) mod azure;
+mod azure;
 #[cfg(feature = "digitalocean")]
-pub(crate) mod digitalocean;
+mod digitalocean;
 #[cfg(feature = "google")]
-pub(crate) mod google;
+mod google;
 #[cfg(feature = "incus")]
 pub mod incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-providers! {
-    #[derive(Debug, Clone)]
-    Images as images {
-        "aws" Aws(crate::machines::aws::Region),
-        "azure" Azure(crate::machines::azure::ResourceGroup),
-        "digitalocean" Digitalocean(crate::machines::digitalocean::Region),
-        "google" Google(crate::machines::google::Zone),
-        "incus" Incus(crate::machines::incus::Project),
-    }
+#[async_trait(?Send)]
+pub trait ImageProvider: Scope {
+    async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError>;
+
+    async fn create(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Submitted, ProviderError>;
+
+    async fn delete(&self, image: &Found<()>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct Images(Arc<dyn ImageProvider>);
+
+impl<P> From<P> for Images
+where P: ImageProvider + 'static
+{
+    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
 }
 
 impl Images {
-    pub async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> { images!(self, images => images.read_image(lookup, machine).await) }
+    #[must_use]
+    pub fn provider(&self) -> Provider { self.0.provider() }
 
-    pub async fn create(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> { images!(self, images => images.create_image(machine, owner).await) }
+    pub async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> { self.0.read(lookup, machine).await }
+
+    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.status(operation).await }
+
+    pub async fn create(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> { self.0.create(&holder(&*self.0, machine).await?, owner).await }
 
     pub async fn delete(&self, image: &Found<()>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let owner = image.owner.ok_or_else(|| ProviderError::configuration(self.provider(), &image.identity.id, "deleting an image requires its recorded owner"))?;
-        match self.read(Lookup::Id(&image.identity.id), None).await? {
-            None => Ok(Submitted::unchanged(&image.identity.id)),
-            Some(current) if current.is_unchanged(self.provider(), image) => images!(self, images => images.delete_image(&current.identity, owner, request).await),
-            Some(_) => Err(ProviderError::configuration(self.provider(), &image.identity.id, "the image's identity or owner changed")),
-        }
+        let id = &image.identity.id;
+        let operation = match removable(self.provider(), self.read(Lookup::Id(id), None).await?, image)? {
+            Some(found) => self.0.delete(&found, request).await?,
+            None => None,
+        };
+        Ok(Submitted::new(id, operation))
     }
-
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { images!(self, images => images.status(operation.try_into()?).await) }
 }

@@ -1,46 +1,26 @@
-use core::fmt::Display;
 use core::num::NonZero;
 
+use derive_more::{Deref, From};
 use futures::{TryStreamExt, stream};
-use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, RequestBuilder};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::errors::ProviderError;
 use crate::http;
-use crate::provider::{Progress, Provider};
+use crate::provider::{Operation, Progress, Provider};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const ENDPOINT: &str = "https://api.digitalocean.com/v2/";
 
 const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Client {
-    http: reqwest::Client,
-    authorization: HeaderValue,
-}
+#[derive(Debug, Clone, Deref, From)]
+pub struct Client(http::Client);
 
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { Ok(Self { http: http::client()?, authorization: http::bearer(PROVIDER, token)? }) }
-
-    pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
-        Ok(self.http.request(method, http::address(PROVIDER, ENDPOINT, path)?).header(AUTHORIZATION, self.authorization.clone()))
-    }
-
-    pub async fn get<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        http::read(PROVIDER, self.request(Method::GET, path)?.query(query)).await
-    }
-
-    pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
-    where T: DeserializeOwned {
-        http::find(PROVIDER, self.request(Method::GET, path)?).await
-    }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self) }
 
     pub async fn list<'path, 'query, T, Item>(
         &self,
@@ -49,35 +29,16 @@ impl Client {
         items: impl Fn(T) -> Vec<Item>,
     ) -> Result<Vec<Item>, ProviderError>
     where
-        T: DeserializeOwned,
+        T: DeserializeOwned + 'static,
     {
-        let mut url = http::address(PROVIDER, ENDPOINT, path)?;
-        url.query_pairs_mut().extend_pairs(query).append_pair("per_page", "200");
-        http::pages(PROVIDER, &self.http, Some(&self.authorization), url, |page: &mut Page<T>| page.links.as_mut()?.pages.as_mut()?.next.take().filter(|link| !link.is_empty()))
+        let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
+        let first = self.request(Method::GET, path)?.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request"))?;
+        self.follow(first.url().clone(), |page: &mut Page<T>| page.links.as_mut()?.pages.as_mut()?.next.take())
             .map_ok(|page| stream::iter(items(page.data).into_iter().map(Ok)))
             .try_flatten()
             .try_collect()
             .await
     }
-
-    pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        http::write(PROVIDER, self.request(method, path)?.json(body)).await.map(|(_, value)| value)
-    }
-
-    pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<(), ProviderError> {
-        let request = self.request(method, path)?;
-        let request = match body {
-            Some(body) => request.json(body),
-            None => request,
-        };
-        match http::send(PROVIDER, request).await.map_err(ProviderError::mutation)? {
-            response if response.status.is_success() => Ok(()),
-            response => Err(response.refused().mutation()),
-        }
-    }
-
-    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, path)?).await }
 
     pub async fn account(&self) -> Result<Account, ProviderError> {
         #[derive(Deserialize)]
@@ -87,39 +48,26 @@ impl Client {
         self.get::<Answer>(["account"], &[]).await.map(|answer| answer.account)
     }
 
-    pub async fn action(&self, action: ActionId) -> Result<Progress, ProviderError> {
-        #[derive(Deserialize)]
-        struct Answer {
-            action: Action,
-        }
-        match self.find::<Answer>(["actions", &action.id.to_string()]).await? {
+    pub async fn act<'path>(&self, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<Operation, ProviderError> {
+        self.write::<Started>(Method::POST, path, body).await.map(|started| started.action.id.into())
+    }
+
+    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
+        let failed = ProviderError::sdk(PROVIDER, "complete the action");
+        match self.find::<Started>(["actions", &id.to_string()]).await?.map(|started| started.action.status) {
             None => Ok(Progress::Expired),
-            Some(found) if found.action.id == action.id => found.action.progress(),
-            Some(_) => Err(omitted("observe the action", format_args!("action {}", action.id))),
+            Some(status) => match status.as_str() {
+                "in-progress" => Ok(Progress::Pending),
+                "completed" => Ok(Progress::Finished),
+                status => Err(failed(format!("action {id} is {status}"))),
+            },
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionId {
-    pub id: NonZero<u64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Action {
-    pub id: NonZero<u64>,
-    pub status: String,
-}
-
-impl Action {
-    pub fn progress(&self) -> Result<Progress, ProviderError> {
-        match self.status.as_str() {
-            "in-progress" => Ok(Progress::Pending),
-            "completed" => Ok(Progress::Finished),
-            "errored" => Err(ProviderError::sdk(PROVIDER, "complete the action")(format!("action {} failed", self.id))),
-            state => Err(ProviderError::sdk(PROVIDER, "read action status")(format!("action {} reported {state}", self.id))),
-        }
-    }
+impl From<NonZero<u64>> for Operation {
+    fn from(action: NonZero<u64>) -> Self { Self::new(PROVIDER, action.get().into()) }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,10 +87,20 @@ struct Team {
 }
 
 #[derive(Deserialize)]
+struct Started {
+    action: Action,
+}
+
+#[derive(Deserialize)]
+struct Action {
+    id: NonZero<u64>,
+    status: String,
+}
+
+#[derive(Deserialize)]
 struct Page<T> {
     #[serde(flatten)]
     data: T,
-    #[serde(default)]
     links: Option<Links>,
 }
 
@@ -155,7 +113,3 @@ struct Links {
 struct Next {
     next: Option<String>,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub fn omitted(operation: &'static str, field: impl Display) -> ProviderError { ProviderError::sdk(PROVIDER, operation)(format!("the provider omitted {field}")) }

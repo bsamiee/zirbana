@@ -66,7 +66,7 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let (_cloud, endpoint) = Cloud::start()?;
     let config = connect(Some(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-west-2")).await.into_builder().endpoint_url(endpoint).build();
     let client = aws_sdk_ec2::Client::new(&config);
-    let networks = Networks::Aws(aws::Networks::new(config));
+    let networks = Networks::from(aws::Networks::new(config));
     let spec = NetworkSpec { prefixes: vec!["10.20.0.0/16".parse()?], subnets: vec!["10.20.1.0/24".parse()?] };
     let network = created(networks.create(&spec, OWNER, Uuid::new_v4()).await?)?;
     let subnet_spec = SubnetSpec { parent: &network, prefix: "10.20.1.0/24".parse()?, location: Some("us-west-2a") };

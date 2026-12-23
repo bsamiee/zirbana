@@ -3,10 +3,9 @@ use std::collections::BTreeSet;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Operation, ProviderError};
 
 use crate::networks::{Network, NetworkSpec, Networks};
-use crate::operations::Operation;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -53,42 +52,13 @@ impl InternetAccess {
 
 impl Networks {
     pub async fn internet_access(&self, network: Option<&Network>, spec: &NetworkSpec, owner: &str) -> Result<Option<InternetAccess>, ProviderError> {
-        match (self, network) {
-            #[cfg(feature = "aws")]
-            (Self::Aws(networks), Some(network)) => networks.internet_access(network, spec, owner).await.map(Some),
-            #[cfg(feature = "azure")]
-            (Self::Azure(networks), Some(network)) => networks.internet_access(network, spec, owner).await.map(Some),
-            #[cfg(feature = "digitalocean")]
-            (Self::Digitalocean(_), _) => Ok(None),
-            #[cfg(feature = "google")]
-            (Self::Google(networks), Some(network)) => networks.internet_access(network, spec, owner).await.map(Some),
-            (_, None) => Ok(Some(InternetAccess::default())),
+        match network {
+            Some(network) => self.0.internet_access(network, spec, owner).await,
+            None => Ok(self.0.filters_traffic().then(InternetAccess::default)),
         }
     }
 
     pub async fn enable_internet_access(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(networks) => networks.enable_internet_access(network, spec, ingress, owner, request).await.map(|()| None),
-            #[cfg(feature = "azure")]
-            Self::Azure(networks) => networks.enable_internet_access(network, spec, ingress, owner, request).await,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Ok(None),
-            #[cfg(feature = "google")]
-            Self::Google(networks) => networks.enable_internet_access(network, spec, ingress, owner, request).await,
-        }
-    }
-
-    pub(crate) async fn disable_internet_access(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match self {
-            #[cfg(feature = "aws")]
-            Self::Aws(networks) => networks.disable_internet_access(network, owner, request).await.map(|()| None),
-            #[cfg(feature = "azure")]
-            Self::Azure(networks) => networks.disable_internet_access(network, owner, request).await,
-            #[cfg(feature = "digitalocean")]
-            Self::Digitalocean(_) => Ok(None),
-            #[cfg(feature = "google")]
-            Self::Google(networks) => networks.disable_internet_access(network, owner, request).await,
-        }
+        self.0.open(network, spec, ingress, owner, request).await
     }
 }

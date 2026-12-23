@@ -1,67 +1,25 @@
+use core::fmt::Debug;
+
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::Provider;
+use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+
+use crate::disks::Disk;
+use crate::machines::{Instance, MachineIdentity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-macro_rules! providers {
-    ($(#[$meta:meta])* $set:ident as $each:ident { $($feature:literal $variant:ident($held:ty)),+ $(,)? }) => {
-        $crate::resource::providers! {
-            $(#[$meta])*
-            $set { $($feature $variant($held)),+ }
-        }
+#[async_trait(?Send)]
+pub trait Scope: Debug + Send + Sync {
+    fn provider(&self) -> Provider;
 
-        macro_rules! $each {
-            ($$held:expr, $$provider:ident => $$operation:expr) => {
-                match $$held {
-                    $(#[cfg(feature = $feature)] $set::$variant($$provider) => $$operation),+
-                }
-            };
-        }
-    };
-    ($(#[$meta:meta])* $set:ident { $($feature:literal $variant:ident($held:ty)),+ $(,)? }) => {
-        $(#[$meta])*
-        #[non_exhaustive]
-        pub enum $set {
-            $(#[cfg(feature = $feature)] $variant($held)),+
-        }
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError>;
 
-        impl $set {
-            #[must_use]
-            pub const fn provider(&self) -> zirbana_accounts::Provider {
-                match self {
-                    $(#[cfg(feature = $feature)] Self::$variant(_) => zirbana_accounts::Provider::$variant),+
-                }
-            }
-        }
+    async fn disk(&self, _: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { Ok(None) }
 
-        $crate::resource::providers!(@held $set [] $($feature $variant($held))+);
-    };
-    (@held $set:ident [$($before:literal)*]) => {};
-    (@held $set:ident [$($before:literal)*] $feature:literal $variant:ident($held:ty) $($after:literal $next:ident($type:ty))*) => {
-        #[cfg(feature = $feature)]
-        impl From<$held> for $set {
-            fn from(held: $held) -> Self { Self::$variant(held) }
-        }
-
-        #[cfg(feature = $feature)]
-        impl<'held> TryFrom<&'held $set> for &'held $held {
-            type Error = zirbana_accounts::ProviderError;
-
-            fn try_from(set: &'held $set) -> Result<Self, Self::Error> {
-                match set {
-                    $set::$variant(held) => Ok(held),
-                    #[cfg(any($(feature = $before,)* $(feature = $after),*))]
-                    _ => Err(zirbana_accounts::ProviderError::configuration(set.provider(), stringify!($set), "it belongs to another provider")),
-                }
-            }
-        }
-
-        $crate::resource::providers!(@held $set [$($before)* $feature] $($after $next($type))*);
-    };
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError>;
 }
-
-pub(crate) use providers;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
@@ -69,7 +27,7 @@ pub struct Identity {
     pub immutable: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, derive_more::Display)]
 pub enum Lookup<'resource> {
     Id(&'resource str),
     Owner(Uuid),
@@ -80,19 +38,24 @@ pub struct Found<T> {
     pub identity: Identity,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub ready: bool,
     pub observed: T,
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
 impl<T> Found<T> {
-    pub(crate) fn new(id: &str, immutable: &str, owner: Option<Uuid>, ready: bool, observed: T) -> Self {
-        Self { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner, ready, observed }
+    #[must_use]
+    pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Found<U> {
+        let Self { identity, owner, revision, ready, observed } = self;
+        Found { identity, owner, revision, ready, observed: describe(observed) }
     }
 
-    pub(crate) fn is_unchanged(&self, provider: Provider, expected: &Self) -> bool {
-        self.owner == expected.owner && is_same(provider, &self.identity.id, &expected.identity.id) && is_same(provider, &self.identity.immutable, &expected.identity.immutable)
+    pub(crate) fn new(id: impl Into<String>, immutable: impl Into<String>, owner: Option<Uuid>, ready: bool, observed: T) -> Self {
+        Self { identity: Identity { id: id.into(), immutable: immutable.into() }, owner, revision: None, ready, observed }
     }
+
+    fn is(&self, provider: Provider, id: &str, immutable: &str) -> bool { is_same(provider, &self.identity.id, id) && is_same(provider, &self.identity.immutable, immutable) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,23 +65,7 @@ pub struct Submitted {
 }
 
 impl Submitted {
-    pub(crate) fn new(id: impl Into<String>, operation: Option<impl Into<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.map(Into::into) } }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
-    pub(crate) fn unchanged(id: impl Into<String>) -> Self { Self { id: Some(id.into()), operation: None } }
-}
-
-providers! {
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "provider", content = "operation", rename_all = "kebab-case")]
-    Operation {
-        "aws" Aws(crate::machines::aws::Operation),
-        "azure" Azure(zirbana_accounts::azure::Operation),
-        "digitalocean" Digitalocean(zirbana_accounts::digitalocean::ActionId),
-        "google" Google(zirbana_accounts::google::Operation),
-        "hostinger" Hostinger(crate::machines::hostinger::ActionId),
-        "incus" Incus(zirbana_accounts::incus::OperationId),
-    }
+    pub(crate) fn new(id: impl Into<String>, operation: impl Into<Option<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.into() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -129,4 +76,28 @@ pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
         Provider::Azure => left.eq_ignore_ascii_case(right),
         _ => left == right,
     }
+}
+
+pub(crate) fn recorded<T>(provider: Provider, found: Option<Found<T>>, expected: MachineIdentity<'_>) -> Result<Found<T>, ProviderError> {
+    let refused = |reason| ProviderError::configuration(provider, expected.id, reason);
+    let found = found.ok_or_else(|| refused("it does not exist"))?;
+    found.is(provider, expected.id, expected.immutable).ok_or_else(|| refused("it no longer has its recorded identity"))?;
+    (found.owner == expected.owner).then_some(found).ok_or_else(|| refused("it has another owner"))
+}
+
+pub(crate) fn removable<T: PartialEq>(provider: Provider, found: Option<Found<T>>, expected: &Found<T>) -> Result<Option<Found<T>>, ProviderError> {
+    let Identity { id, immutable } = &expected.identity;
+    let owner = expected.owner.ok_or_else(|| ProviderError::configuration(provider, id, "deleting it requires its recorded owner"))?;
+    found.map(|found| recorded(provider, Some(found), MachineIdentity { id, immutable, owner: Some(owner) })).transpose()
+}
+
+pub(crate) fn claimable<T>(provider: Provider, found: Option<Found<T>>, (id, immutable): (&str, &str), owner: Uuid) -> Result<Option<Found<T>>, ProviderError> {
+    match found {
+        Some(found) if found.owner == Some(owner) && found.is(provider, id, immutable) => Ok(None),
+        found => recorded(provider, found, MachineIdentity { id, immutable, owner: None }).map(Some),
+    }
+}
+
+pub(crate) async fn holder(scope: &dyn Scope, machine: MachineIdentity<'_>) -> Result<Found<Instance>, ProviderError> {
+    recorded(scope.provider(), scope.instance(Lookup::Id(machine.id)).await?, machine)
 }

@@ -14,19 +14,19 @@ impl Accounts {
     pub async fn networks(&self, provider: &Provider, target: impl fmt::Display) -> Result<Networks, AccountError> {
         let account = self.scope(provider.credential_scope());
         Ok(match provider {
-            Provider::Aws { region, .. } => Networks::Aws(aws::Networks::new(account.aws(region, target).await?)),
+            Provider::Aws { region, .. } => aws::Networks::new(account.aws(region, target).await?).into(),
             Provider::Azure { subscription, resource_group, region, .. } =>
-                Networks::Azure(azure::Networks { client: account.azure(target)?, subscription: subscription.clone(), resource_group: resource_group.clone(), region: region.clone() }),
-            Provider::Digitalocean { region, .. } => Networks::Digitalocean(digitalocean::Networks { client: account.digitalocean(target)?, region: region.clone() }),
-            Provider::Google { project, .. } => Networks::Google(google::Networks { client: account.google(target)?, project: project.clone() }),
+                azure::Networks { client: account.azure(target)?, subscription: subscription.clone(), resource_group: resource_group.clone(), region: region.clone() }.into(),
+            Provider::Digitalocean { region, .. } => digitalocean::Networks { client: account.digitalocean(target)?, region: region.clone() }.into(),
+            Provider::Google { project, .. } => google::Networks { client: account.google(target)?, project: project.clone() }.into(),
         })
     }
 
     pub fn mesh_peers(&self, mesh: &Mesh) -> Result<Peers, AccountError> {
         let account = self.scope(mesh.credential_scope());
         Ok(match mesh {
-            Mesh::Netbird { endpoint, .. } => Peers::Netbird(netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?),
-            Mesh::Tailscale { tailnet, .. } => Peers::Tailscale(account.tailscale(mesh)?.tailnet(tailnet)),
+            Mesh::Netbird { endpoint, .. } => netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?.into(),
+            Mesh::Tailscale { tailnet, .. } => account.tailscale(mesh)?.tailnet(tailnet).into(),
         })
     }
 

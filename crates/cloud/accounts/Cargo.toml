@@ -19,10 +19,10 @@ aws = ["dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-http-client", "dep:a
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio", "dep:uuid"]
 cloudflare = []
-digitalocean = []
+digitalocean = ["derive_more/deref", "derive_more/from"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:tokio"]
-google-compute = ["dep:google-cloud-compute-v1", "dep:uuid", "google"]
-hostinger = ["dep:serde_with"]
+google-compute = ["dep:google-cloud-compute-v1", "google"]
+hostinger = ["dep:serde_with", "derive_more/deref", "derive_more/from"]
 incus = ["dep:uuid"]
 
 [dependencies]

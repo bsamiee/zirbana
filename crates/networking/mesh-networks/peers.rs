@@ -1,8 +1,12 @@
+use core::fmt::Debug;
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use async_trait::async_trait;
+use derive_more::Deref;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -41,32 +45,17 @@ impl EnrollmentKeySpec<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum Peers {
-    #[cfg(feature = "netbird")]
-    Netbird(crate::netbird::Client),
-    #[cfg(feature = "tailscale")]
-    Tailscale(crate::tailscale::Tailnet),
+#[async_trait(?Send)]
+pub trait MeshProvider: Debug + Send + Sync {
+    async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError>;
+    async fn delete(&self, peer: &str) -> Result<(), ProviderError>;
+    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError>;
+    async fn delete_enrollment_key(&self, key: &str) -> Result<(), ProviderError>;
 }
 
-macro_rules! dispatch {
-    ($peers:expr, $provider:ident => $operation:expr) => {
-        match $peers {
-            #[cfg(feature = "netbird")]
-            Peers::Netbird($provider) => $operation,
-            #[cfg(feature = "tailscale")]
-            Peers::Tailscale($provider) => $operation,
-        }
-    };
-}
+#[derive(Debug, Clone, Deref)]
+pub struct Peers(Arc<dyn MeshProvider>);
 
-impl Peers {
-    pub async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> { dispatch!(self, provider => provider.list().await) }
-
-    pub async fn delete(&self, id: &str) -> Result<(), ProviderError> { dispatch!(self, provider => provider.delete_peer(id).await) }
-
-    pub async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> { dispatch!(self, provider => provider.create_key(spec).await) }
-
-    pub async fn delete_enrollment_key(&self, id: &str) -> Result<(), ProviderError> { dispatch!(self, provider => provider.delete_key(id).await) }
+impl<P: MeshProvider + 'static> From<P> for Peers {
+    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
 }

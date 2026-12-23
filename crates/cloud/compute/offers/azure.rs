@@ -1,16 +1,14 @@
-use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use bytesize::{GIB, MIB};
-use futures::{Stream, TryStreamExt, future};
+use futures::{TryStreamExt, future};
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::Url;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use tokio::sync::OnceCell;
 use zirbana_accounts::azure::{Client, Page, resource_url};
 use zirbana_accounts::{Provider, ProviderError, http};
 
@@ -19,41 +17,9 @@ use crate::hardware::{Hardware, architecture};
 use crate::machines::azure::Machines;
 use crate::{machines, quotas};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SKU_API: &str = "2021-07-01";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [CATALOG]
-
-#[derive(Debug, Clone, Default)]
-pub struct Skus {
-    regions: Arc<Mutex<BTreeMap<(String, String), Arc<OnceCell<Vec<ResourceSku>>>>>>,
-}
-
-impl Skus {
-    pub(crate) async fn find(&self, client: &Client, subscription: &str, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
-        let key = (subscription.to_ascii_lowercase(), region.to_ascii_lowercase());
-        let slot = Arc::clone(self.regions.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default());
-        let catalog = slot
-            .get_or_try_init(async || {
-                let mut url = resource_url(subscription, &["providers", "Microsoft.Compute", "skus"], SKU_API)?;
-                url.query_pairs_mut().append_pair("$filter", &format!("location eq '{}'", region.to_ascii_lowercase().replace('\'', "''")));
-                let pages = client.list(url, |page: &mut Page<ResourceSku>| page.next_link.take());
-                pages.map_ok(|page| futures::stream::iter(page.value.into_iter().map(Ok::<_, ProviderError>))).try_flatten().try_collect().await
-            })
-            .await?;
-        let matching = catalog
-            .iter()
-            .filter(|sku| sku.resource_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("virtualMachines")) && sku.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(size)));
-        let current = matching.clone().find(|sku| regions(sku).any(|name| name.eq_ignore_ascii_case(region)));
-        current
-            .or_else(|| matching.clone().find(|sku| regions(sku).all(str::is_empty)))
-            .cloned()
-            .ok_or_else(|| ProviderError::sdk(Provider::Azure, "find the VM size")(format!("{size} is not listed in {region}")))
-    }
-}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,22 +113,38 @@ struct Rate {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
-    let place = &machines.location;
+pub(crate) async fn sku(client: &Client, subscription: &str, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
+    let (subscription, region) = (subscription.to_ascii_lowercase(), region.to_ascii_lowercase());
+    let key = format!("{subscription}/{region}");
+    let catalog = client.cached(&key, async || {
+        let mut url = resource_url(&subscription, &["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
+        url.query_pairs_mut().append_pair("$filter", &format!("location eq '{}'", region.replace('\'', "''")));
+        let pages = client.list(url, |page: &mut Page<ResourceSku>| page.next_link.take());
+        pages.map_ok(|page| futures::stream::iter(page.value.into_iter().map(Ok::<_, ProviderError>))).try_flatten().try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
+    });
+    let catalog = catalog.await?;
+    let named = |text: &Option<String>, expected: &str| text.as_deref().is_some_and(|text| text.eq_ignore_ascii_case(expected));
+    let matching = catalog.iter().filter(|sku| named(&sku.resource_type, "virtualMachines") && named(&sku.name, size));
+    let current = matching.clone().find(|sku| regions(sku).any(|name| name.eq_ignore_ascii_case(&region)));
+    current.or_else(|| matching.clone().find(|sku| regions(sku).all(str::is_empty))).cloned().ok_or_else(|| ProviderError::configuration(Provider::Azure, size, "the region lists no such VM size"))
+}
+
+pub(crate) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
+    let place = &machines.group.location;
     let region = place.region.to_ascii_lowercase();
     let catalog = async {
-        let sku = machines.skus.find(&machines.client, &place.subscription, &place.region, &machines.size).await?;
-        let is_listed = regions(&sku).any(|location| location.eq_ignore_ascii_case(&place.region));
-        let rates = match (is_listed, sku.name.as_deref().filter(|name| !name.is_empty())) {
+        let found = sku(&machines.group.client, &place.subscription, &place.region, &machines.size).await?;
+        let is_listed = regions(&found).any(|location| location.eq_ignore_ascii_case(&place.region));
+        let rates = match (is_listed, found.name.as_deref().filter(|name| !name.is_empty())) {
             (true, Some(size)) => Some(prices(&region, size, at).await),
             _ => None,
         };
-        Ok::<_, ProviderError>((sku, rates))
+        Ok::<_, ProviderError>((found, rates))
     };
-    let (catalog, usage) = future::join(catalog, quotas::azure::read(machines)).await;
+    let (catalog, usage) = future::join(catalog, quotas::azure::read(&machines.group)).await;
     let (sku, rates) = catalog?;
     let (hardware, cores, storage) = hardware(&sku, &region, place.zone.as_deref());
-    let (quotas, warnings) = usage.quotas(place, sku.family.as_deref(), cores);
+    let (quotas, warnings) = quotas::azure::quotas(usage, place, sku.family.as_deref(), cores);
     let (prices, price_warnings) = match rates {
         Some(Ok((rates, gaps))) => {
             let missing = (rates.is_empty() && gaps.is_empty()).then(|| "Azure did not report a standard Linux consumption rate for this SKU and region".to_owned());
@@ -250,9 +232,9 @@ async fn prices(region: &str, size: &str, at: Timestamp) -> Result<(Vec<Price>, 
     let mut url = Url::parse("https://prices.azure.com/api/retail/prices").map_err(ProviderError::sdk(Provider::Azure, "address retail pricing"))?;
     let filter = format!("serviceName eq 'Virtual Machines' and armRegionName eq '{}' and armSkuName eq '{}' and priceType eq 'Consumption'", region.replace('\'', "''"), size.replace('\'', "''"));
     url.query_pairs_mut().append_pair("api-version", "2023-01-01-preview").append_pair("meterRegion", "'primary'").append_pair("$filter", &filter);
-    let client = http::client()?;
-    let pages = http::pages(Provider::Azure, &client, None, url, |page: &mut Rates| page.next_page_link.take().filter(|link| !link.is_empty()));
-    let (rates, failure) = rows(pages, |page| page.items).await;
+    let client = http::Client::new(Provider::Azure, http::client()?, url.clone())?;
+    let pages = client.follow(url, |page: &mut Rates| page.next_page_link.take()).map_ok(|page| page.items.into_iter().map(Ok));
+    let (rates, failures) = http::gather(pages).await;
     let candidates = rates
         .into_iter()
         .filter(|rate| {
@@ -275,7 +257,7 @@ async fn prices(region: &str, size: &str, at: Timestamp) -> Result<(Vec<Price>, 
                 .map(|date| (date, rate))
         });
     let (current, mut warnings): (Vec<_>, Vec<_>) = candidates.partition_result();
-    warnings.extend(failure.map(|error| error.to_string()));
+    warnings.extend(failures);
     let mut current = current.into_iter().filter(|(date, _)| date.is_none_or(|date| date <= at)).collect::<Vec<_>>();
     current.sort_by_key(|(date, _)| *date);
     let prices = current
@@ -290,17 +272,4 @@ async fn prices(region: &str, size: &str, at: Timestamp) -> Result<(Vec<Price>, 
         .into_values()
         .collect();
     Ok((prices, warnings))
-}
-
-pub(crate) async fn rows<Batch, Items>(stream: impl Stream<Item = Result<Batch, ProviderError>>, mut items: impl FnMut(Batch) -> Items) -> (Vec<Items::Item>, Option<ProviderError>)
-where Items: IntoIterator {
-    let mut stream = pin!(stream);
-    let mut values = Vec::new();
-    loop {
-        match stream.try_next().await {
-            Ok(Some(page)) => values.extend(items(page)),
-            Ok(None) => break (values, None),
-            Err(error) => break (values, Some(error)),
-        }
-    }
 }

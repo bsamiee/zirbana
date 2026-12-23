@@ -5,10 +5,9 @@ use std::collections::BTreeSet;
 use bytesize::ByteSize;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::Provider;
 
 use crate::hardware::Hardware;
-use crate::machines::Machines;
 use crate::quotas::Quota;
 use crate::reservations::Reservation;
 
@@ -17,7 +16,7 @@ use crate::reservations::Reservation;
 #[cfg(feature = "aws")]
 pub(crate) mod aws;
 #[cfg(feature = "azure")]
-pub mod azure;
+pub(crate) mod azure;
 #[cfg(feature = "digitalocean")]
 pub(crate) mod digitalocean;
 #[cfg(feature = "google")]
@@ -244,23 +243,4 @@ pub enum PriceScope {
     #[serde(rename = "account-catalog")]
     #[display("account catalog")]
     Account,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn read(machines: &Machines, at: jiff::Timestamp) -> Result<Offer, ProviderError> {
-    match machines {
-        #[cfg(feature = "aws")]
-        Machines::Aws(machines) => aws::read(machines, at).await,
-        #[cfg(feature = "azure")]
-        Machines::Azure(machines) => azure::read(machines, at).await,
-        #[cfg(feature = "digitalocean")]
-        Machines::Digitalocean(machines) => digitalocean::read(machines, at).await,
-        #[cfg(feature = "google")]
-        Machines::Google(machines) => google::read(machines, at).await,
-        #[cfg(feature = "hostinger")]
-        Machines::Hostinger(machines) => hostinger::read(machines, at).await,
-        #[cfg(feature = "incus")]
-        Machines::Incus(machines) => incus::read(machines, at).await,
-    }
 }

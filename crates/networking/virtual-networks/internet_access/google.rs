@@ -9,13 +9,12 @@ use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::Location;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::google::{Location, resource_path};
+use zirbana_accounts::{Operation, ProviderError};
 
 use super::{IngressRule, InternetAccess};
-use crate::networks::google::Networks;
-use crate::networks::{Network, NetworkSpec, is_same, prefix_name};
-use crate::operations::Operation;
+use crate::networks::google::{Networks, PROVIDER};
+use crate::networks::{Network, NetworkSpec, prefix_name};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,7 +23,7 @@ type Traffic = (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>);
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Networks {
-    pub(super) async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
+    pub(crate) async fn read_internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let held = self.rules(&self.firewalls().await?, network).await?;
         let internal = internal_name(owner);
         let is_internal = |rule: &Firewall| rule.name.as_ref() == Some(&internal);
@@ -34,7 +33,7 @@ impl Networks {
         Ok(InternetAccess { ready, ingress: ingress(managed), unmanaged: ingress(unmanaged) })
     }
 
-    pub(super) async fn enable_internet_access(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    pub(crate) async fn admit(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let firewalls = self.firewalls().await?;
         let mut held = self.rules(&firewalls, network).await?.into_iter().filter(|rule| is_owned(rule, owner)).filter_map(|rule| Some((rule.name.clone()?, rule))).collect::<BTreeMap<_, _>>();
         let public = ingress.iter().map(|rule| (rule.source, (rule.protocol.to_string(), rule.port.to_string()))).into_group_map();
@@ -53,28 +52,27 @@ impl Networks {
                 Some(_) => firewalls.update().set_project(&self.project).set_firewall(&name).set_request_id(request.to_string()).with_idempotency(true).set_body(body).send().await,
                 None => firewalls.insert().set_project(&self.project).set_request_id(request.to_string()).with_idempotency(true).set_body(body).send().await,
             };
-            return self.submitted(Location::Global, &name, request, answer, "change the network's firewall rule").map(|(operation, _)| Some(operation));
+            return self.submitted(&Location::Global, answer, "change the network's firewall rule").map(Some);
         }
         self.delete_rule(&firewalls, held.into_keys().next(), request).await
     }
 
-    pub(super) async fn disable_internet_access(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    pub(crate) async fn remove_firewall_rule(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let firewalls = self.firewalls().await?;
         let held = self.rules(&firewalls, network).await?.into_iter().find(|rule| is_owned(rule, owner));
         self.delete_rule(&firewalls, held.and_then(|rule| rule.name), request).await
     }
 
     async fn rules(&self, firewalls: &Firewalls, network: &Network) -> Result<Vec<Firewall>, ProviderError> {
-        let listed =
-            firewalls.list().set_project(&self.project).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(Provider::Google, "list the network's firewall rules"))?;
-        Ok(listed.into_iter().filter(|rule| rule.network.as_deref().is_some_and(|link| is_same(Provider::Google, link, &network.id))).collect())
+        let listed = firewalls.list().set_project(&self.project).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list the network's firewall rules"))?;
+        Ok(listed.into_iter().filter(|rule| rule.network.as_deref().is_some_and(|link| resource_path(link) == network.id)).collect())
     }
 
     async fn delete_rule(&self, firewalls: &Firewalls, name: Option<String>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let Some(name) = name else { return Ok(None) };
         let request = Uuid::new_v5(&request, name.as_bytes());
         let answer = firewalls.delete().set_project(&self.project).set_firewall(&name).set_request_id(request.to_string()).with_idempotency(true).send().await;
-        self.submitted(Location::Global, &name, request, answer, "delete the network's firewall rule").map(|(operation, _)| Some(operation))
+        self.submitted(&Location::Global, answer, "delete the network's firewall rule").map(Some)
     }
 
     async fn firewalls(&self) -> Result<Firewalls, ProviderError> { self.client.open(async |credentials| Firewalls::builder().with_credentials(credentials).build().await).await }

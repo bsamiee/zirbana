@@ -13,7 +13,6 @@ use zirbana_accounts::aws::AccessKey;
 use zirbana_accounts::{ProviderError, aws, azure, cloudflare, digitalocean, google, hostinger, incus};
 use zirbana_dns::DnsError;
 use zirbana_mesh_networks::tailscale;
-use zirbana_secret_stores::SecretStoreError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -45,8 +44,6 @@ pub enum AccountError {
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Dns(#[from] DnsError),
-    #[error(transparent)]
-    Secrets(#[from] SecretStoreError),
 }
 
 impl AccountError {
@@ -54,8 +51,8 @@ impl AccountError {
     pub const fn rejected(&self) -> bool {
         match self {
             Self::Dns(source) => source.rejected(),
-            Self::Provider(source) | Self::Secrets(SecretStoreError::Provider(source)) => source.rejected(),
-            Self::MissingCredential { .. } | Self::Unavailable { .. } | Self::Secrets(SecretStoreError::Missing { .. } | SecretStoreError::OtherScope { .. }) => true,
+            Self::Provider(source) => source.rejected(),
+            Self::MissingCredential { .. } | Self::Unavailable { .. } => true,
         }
     }
 
@@ -63,8 +60,8 @@ impl AccountError {
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             Self::Dns(source) => source.status(),
-            Self::Provider(source) | Self::Secrets(SecretStoreError::Provider(source)) => source.status(),
-            Self::MissingCredential { .. } | Self::Unavailable { .. } | Self::Secrets(SecretStoreError::Missing { .. } | SecretStoreError::OtherScope { .. }) => None,
+            Self::Provider(source) => source.status(),
+            Self::MissingCredential { .. } | Self::Unavailable { .. } => None,
         }
     }
 }
@@ -82,7 +79,6 @@ pub struct Accounts {
 struct Clients {
     aws: Mutex<BTreeMap<Option<String>, Arc<OnceCell<SdkConfig>>>>,
     azure: OnceLock<azure::Client>,
-    azure_skus: zirbana_compute::offers::azure::Skus,
     cloudflare: OnceLock<cloudflare::Client>,
     digitalocean: OnceLock<digitalocean::Client>,
     google: OnceLock<google::Client>,
@@ -141,7 +137,7 @@ impl Accounts {
                     [None, None, None, None] if self.is_native() => azure::Credential::Environment,
                     _ => return Err(self.missing(credentials::AZURE, target)),
                 };
-                Ok(azure::Client::connect(credential)?)
+                Ok(azure::Client::connect(credential, None)?)
             })
             .cloned()
     }

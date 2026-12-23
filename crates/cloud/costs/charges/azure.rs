@@ -1,5 +1,6 @@
 use core::ops::Range;
 
+use async_trait::async_trait;
 use azure_core::http::headers::CONTENT_TYPE;
 use azure_core::http::{Method, Request, StatusCode, Url};
 use itertools::Itertools;
@@ -8,10 +9,10 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 use zirbana_accounts::azure::{Client, resource_url};
-use zirbana_accounts::http::{collect_pages, parse};
+use zirbana_accounts::http::{gather, pages, parse};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Charge, Statement};
+use super::{BillingProvider, Charge, Statement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,8 +22,11 @@ pub struct BillingAccount {
     pub subscription: String,
 }
 
-impl BillingAccount {
-    pub async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
+#[async_trait(?Send)]
+impl BillingProvider for BillingAccount {
+    fn provider(&self) -> Provider { Provider::Azure }
+
+    async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
         let provider = Provider::Azure;
         let first = resource_url(&self.subscription, &["providers", "Microsoft.CostManagement", "query"], "2026-06-01")?;
         let payload = serde_json::to_vec(&serde_json::json!({
@@ -39,13 +43,13 @@ impl BillingAccount {
             },
         }))
         .map_err(ProviderError::sdk(provider, "encode the Cost Management query"))?;
-        let pages = collect_pages(provider, first.clone(), async |current: Url| {
+        let pages = pages(provider, first.clone(), async |current: Url| {
             let mut request = Request::new(current.clone(), Method::Post);
             request.insert_header(CONTENT_TYPE, "application/json");
             request.set_body(payload.clone());
-            let response = self.client.send(request).await.map_err(ProviderError::sdk(provider, "read Cost Management usage"))?;
+            let response = self.client.send(request).await?;
             if response.status() == StatusCode::NoContent {
-                return Ok((Vec::new(), Ok(None)));
+                return Ok((Vec::new(), None));
             }
             let answer = parse::<Answer>(response.body().as_ref()).map_err(ProviderError::sdk(provider, "decode Cost Management usage"))?.properties;
             let rows = answer
@@ -53,18 +57,17 @@ impl BillingAccount {
                 .iter()
                 .enumerate()
                 .map(|(index, row)| charge(&answer.columns, row).ok_or_else(|| format!("Azure Cost Management returned an invalid or incomplete row {} at {current}", index + 1)))
-                .collect();
+                .collect::<Vec<_>>();
             let next = answer.next_link.as_deref().map(str::trim).filter(|next| !next.is_empty()).map(|next| match current.join(next) {
                 Ok(mut url) if url.path().eq_ignore_ascii_case(first.path()) => {
                     url.set_fragment(None);
                     Ok(url)
                 }
-                _ => Err("Azure Cost Management returned a continuation outside the billing scope".to_owned()),
+                _ => Err(ProviderError::sdk(provider, "read the next Cost Management page")(next.to_owned())),
             });
-            Ok((rows, next.transpose()))
-        })
-        .await;
-        Ok(Statement::new(provider, Some(self.subscription.clone()), period, pages))
+            Ok((rows, next.transpose()?))
+        });
+        Ok(Statement::new(provider, Some(self.subscription.clone()), period, gather(pages).await))
     }
 }
 
