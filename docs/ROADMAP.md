@@ -20,13 +20,12 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [06]   | Connections open at the drain deadline fail a release that already switched     | `networking/reverse-proxy`                  | Remaining connections close and the release finishes       |
 |  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
 |  [08]   | Created networks lack a gateway on AWS and an ingress rule on Google Cloud      | `networking/virtual-networks`               | Created machines are reachable                             |
-|  [09]   | Schema changes wait for locks without limit inside a five-minute deadline       | `databases/postgres`                        | Lock waits are bounded and index builds are not            |
+|  [09]   | Index builds of a schema change end after five minutes                          | `deployment/services`                       | Builds run until they finish                               |
 |  [10]   | Locked buckets on SeaweedFS permit an overwrite                                 | `storage/object-storage`                    | Overwrites are refused and versions kept                   |
 |  [11]   | Release identity digests report text                                            | `deployment/releases`                       | Identity digests the resolved model                        |
 |  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
 |  [13]   | Units with a probe name a versioned engine path and restart at each upgrade     | `hosts/service-manager`                     | Unit files change when the service changes                 |
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
-|  [15]   | Database sessions idle in a transaction end after a fixed minute                | `databases/postgres`                        | Limit is a field with a stated default                     |
 |  [16]   | Pinned Traefik and Zitadel images have published advisories                     | `deployment/services`                       | Pins with a published advisory are replaced                |
 |  [17]   | Metric names and units differ from OpenTelemetry's conventions                  | `hosts/machine`                             | Published dashboards and alert rules read them             |
 |  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal           | `databases/postgres`                        | Hosted servers take the plan self-hosted ones take         |

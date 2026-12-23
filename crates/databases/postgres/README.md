@@ -27,7 +27,7 @@ async fn declare_orders(password: &SecretString, logins: &BTreeMap<String, &Secr
 }
 ```
 
-- `schema` compares a folder of SQL with a live database through `psql` and `pgschema`, orders changes across schemas and refuses each data loss that is not allowed. `tools::Tools` says where those programs run
+- `schema` compares a folder of SQL with a live database through `psql` and `pgschema`, orders changes across schemas and refuses each data loss that is not allowed. `tools::Tools` says where those programs run. Statements wait for a lock up to `ToolSession::lock_timeout`, three seconds unless set, and retry, and concurrent index builds have no limit
 - `schema::comparison` reconciles a schema given as statements, with no other program
 - `roles::privileges::SchemaGrant` grants, revokes and reads the privileges a role holds in one schema
 - `configuration` renders the server's file, names which changes need a reload, reconnect or restart, and confirms what PostgreSQL loaded

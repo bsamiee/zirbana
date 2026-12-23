@@ -1,5 +1,6 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use secrecy::{ExposeSecret, SecretString};
@@ -24,6 +25,8 @@ pub const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("local_preload_libraries", ""),
     ("search_path", "public,pg_temp"),
 ];
+
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

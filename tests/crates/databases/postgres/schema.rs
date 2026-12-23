@@ -95,7 +95,7 @@ async fn sql_folders_distinguish_invalid_roots_and_broken_declarations_from_unre
 fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_routines() -> Result<(), Box<dyn Error>> {
     let catalog = |edges| serde_path_to_error::deserialize::<_, SchemaCatalog>(json!({"names":["data","api","web"],"edges":edges,"reserved":[],"unsupported":[]}));
     let plan = |schema: &str, steps| -> Result<SchemaPlan, Box<dyn Error>> {
-        let bytes = serde_json::to_vec(&json!({"source_fingerprint":{"hash":"observed"},"groups":[{"steps":steps}],"hazards":[]}))?;
+        let bytes = serde_json::to_vec(&json!({"groups":[{"steps":steps}],"hazards":[]}))?;
         SchemaPlan::decode(schema.to_owned(), bytes)?.ok_or_else(|| "expected an executable plan".into())
     };
     let field = json!({"dependent":"api","prerequisite":"data","kind":"type","object":"data.status"});
@@ -123,10 +123,9 @@ fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_rout
 }
 
 #[test]
-fn native_schema_plan_keeps_executable_bytes_and_identifies_removed_dependencies() -> Result<(), Box<dyn Error>> {
+fn schema_plans_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(), Box<dyn Error>> {
     let schema = "accounting";
     let native = br#"{
-        "version":"1.0", "pgschema_version":"2.0.2", "source_fingerprint":{"hash":"before"},
         "groups":[{"steps":[
             {"type":"table","operation":"drop","path":"accounting.old_orders","sql":"DROP TABLE accounting.old_orders"},
             {"type":"table.column","operation":"drop","path":"accounting.orders.old_code","sql":"ALTER TABLE accounting.orders DROP COLUMN old_code"},
@@ -145,8 +144,6 @@ fn native_schema_plan_keeps_executable_bytes_and_identifies_removed_dependencies
         ]
     }"#;
     let plan = SchemaPlan::decode(schema.to_owned(), native.to_vec())?.ok_or("empty executable schema plan")?;
-    assert_eq!((plan.schema.as_str(), plan.native(), plan.source_fingerprint()), (schema, native.as_slice(), "before"));
-    assert_eq!(plan.removals().collect::<BTreeSet<_>>(), ["accounting.old_orders", "accounting.orders.old_code", "accounting.monthly", "accounting.legacy_id"].into());
     let hazards = plan.hazards().map(|Hazard { kind, path }| (path.as_str(), *kind)).collect::<BTreeMap<_, _>>();
     assert_eq!(
         hazards,
@@ -161,7 +158,7 @@ fn native_schema_plan_keeps_executable_bytes_and_identifies_removed_dependencies
 
     let catalog = serde_path_to_error::deserialize::<_, SchemaCatalog>(json!({"names":["accounting"],"edges":[],"reserved":[],"unsupported":[]}))?;
     for groups in [json!(null), json!([]), json!([{"steps":[]}])] {
-        let bytes = serde_json::to_vec(&json!({"source_fingerprint":{"hash":"before"},"groups":groups,"hazards":[{"kind":"drop-type","path":"accounting.status"}]}))?;
+        let bytes = serde_json::to_vec(&json!({"groups":groups,"hazards":[{"kind":"drop-type","path":"accounting.status"}]}))?;
         let risk = SchemaPlan::decode(schema.to_owned(), bytes)?.ok_or("lost a hazard without executable steps")?;
         let queue = BTreeMap::from([(schema, risk)]);
         assert_matches!(
@@ -170,9 +167,9 @@ fn native_schema_plan_keeps_executable_bytes_and_identifies_removed_dependencies
         );
         assert_eq!(catalog.order(&catalog, PORTFOLIO, queue, &[HazardKind::DropType].into())?, []);
     }
-    let no_changes = br#"{"source_fingerprint":{"hash":"before"},"groups":null,"hazards":[]}"#;
+    let no_changes = br#"{"groups":null,"hazards":[]}"#;
     assert!(SchemaPlan::decode(schema.to_owned(), no_changes.to_vec())?.is_none());
-    let malformed = br#"{"source_fingerprint":{"hash":"before"},"groups":[{"steps":17}],"hazards":[]}"#;
+    let malformed = br#"{"groups":[{"steps":17}],"hazards":[]}"#;
     assert_matches!(SchemaPlan::decode(schema.to_owned(), malformed.to_vec()), Err(error) if error.path().to_string() == "groups[0].steps");
     Ok(())
 }

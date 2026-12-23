@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use backon::{ExponentialBuilder, Retryable};
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 
 use super::definition::digest;
-use crate::connection::{ADMINISTRATOR, execute_formatted, maintenance_options, open, query_error, with_session};
+use crate::connection::{ADMINISTRATOR, LOCK_TIMEOUT, execute_formatted, maintenance_options, open, query_error, with_session};
 use crate::errors::PostgresError;
 use crate::server::Server;
 
@@ -236,7 +237,11 @@ impl Server<'_> {
                 execute_formatted(connection, grant).await.map_err(query_error(ADMINISTRATOR, database))
             })
             .await?;
-        let session = open(&maintenance_options(self.endpoints.server, owner, password, database)?, owner, database).await?;
-        with_session(session, owner, database, async |connection| reconcile(connection, declared).await.map_err(|source| PostgresError::Drift { database: database.to_owned(), source })).await
+        let options = maintenance_options(self.endpoints.server, owner, password, database)?.options([("lock_timeout", LOCK_TIMEOUT.as_millis())]);
+        let attempt = async || {
+            let session = open(&options, owner, database).await?;
+            with_session(session, owner, database, async |connection| reconcile(connection, declared).await.map_err(|source| PostgresError::Drift { database: database.to_owned(), source })).await
+        };
+        attempt.retry(ExponentialBuilder::default().with_jitter()).when(PostgresError::is_lock_timeout).await
     }
 }
