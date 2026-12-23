@@ -10,17 +10,17 @@ use secrecy::ExposeSecret;
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::errors::{Refusal, Subject, grouped};
-use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::service::ServiceKind;
 use zirbana_docker::containers::files::Upload;
+use zirbana_docker::projects::Owner;
 use zirbana_docker::{ContainerSpec, Daemon, ImageReference, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{InstancePort, Member, Routing, interface};
 
 use crate::containers::spec;
-use crate::ownership::{NAMESPACE, WorkloadLabel, session, unit_name};
+use crate::ownership::{NAMESPACE, WorkloadLabel, unit_name};
 use crate::services::definitions::ServiceDefinition;
 use crate::{DeploymentError, DriverError};
 
@@ -44,17 +44,17 @@ pub struct PortForward {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum PartLifetime<'home> {
-    Session(EngineHome<'home>),
-    Development { home: EngineHome<'home>, durable: &'home BTreeSet<String> },
+pub enum PartLifetime<'owner> {
+    Session(&'owner Owner),
+    Development { owner: &'owner Owner, durable: &'owner BTreeSet<String> },
     Durable,
 }
 
-impl<'home> PartLifetime<'home> {
+impl<'owner> PartLifetime<'owner> {
     #[must_use]
-    pub const fn session(self) -> Option<EngineHome<'home>> {
+    pub const fn session(self) -> Option<&'owner Owner> {
         match self {
-            Self::Session(home) | Self::Development { home, .. } => Some(home),
+            Self::Session(owner) | Self::Development { owner, .. } => Some(owner),
             Self::Durable => None,
         }
     }
@@ -143,15 +143,6 @@ pub fn parts(
         .collect::<Vec<_>>();
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|(instance, _)| project.container_name(instance)).unique().collect()));
     let published = fronts.into_iter().map(|(_, held)| (held, held)).collect::<Vec<_>>();
-    let owner = lifetime
-        .session()
-        .filter(|_| match lifetime {
-            PartLifetime::Session(_) => !machines.is_empty(),
-            PartLifetime::Development { durable, .. } => machines.iter().any(|(instance, ..)| !durable.contains(&project.container_name(instance))),
-            PartLifetime::Durable => false,
-        })
-        .map(|home| project.owner.clone().map_or_else(|| session(home, &project.name), Ok))
-        .transpose()?;
     let made = |instance: &Name,
                 member: Member,
                 image: &ImageReference,
@@ -159,7 +150,7 @@ pub fn parts(
      -> Result<ContainerSpec, DeploymentError> {
         let (lifetime, restart, owner) = match lifetime {
             PartLifetime::Development { durable, .. } if durable.contains(&project.container_name(instance)) => (Lifetime::Stable, Restart::Always, None),
-            PartLifetime::Session(_) | PartLifetime::Development { .. } => (Lifetime::Ephemeral, Restart::Never, owner.as_ref()),
+            PartLifetime::Session(owner) | PartLifetime::Development { owner, .. } => (Lifetime::Ephemeral, Restart::Never, Some(owner)),
             PartLifetime::Durable => (Lifetime::Stable, Restart::Always, None),
         };
         let ServiceDefinition { name: suffix, mut command, env, variables, user, port, volume, ready, stop, mut uploads } = unit;

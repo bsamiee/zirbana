@@ -112,7 +112,7 @@ fn assembled(
         },
         &flags,
         &upload,
-        PartLifetime::Session(EngineHome::User(home.path())),
+        PartLifetime::Session(&project.owner.clone().map_or_else(|| session(EngineHome::User(home.path()), env!("CARGO_PKG_VERSION"), PROJECT), Ok)?),
     ))
 }
 
@@ -292,7 +292,7 @@ fn a_network_is_scoped_to_a_session_only_when_every_part_has_that_session() -> R
     let cache = parted(&home, "cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let created = |plan| created_networks(plan).filter_map(|network| network.labels).collect::<Vec<_>>();
     let fingerprint = fingerprint(&home)?;
-    let (laptop, ports) = (fixture(session(EngineHome::User(home.path()), "laptop")?, None), kept(&[(SERVED, 49155)]));
+    let (laptop, ports) = (fixture(session(EngineHome::User(home.path()), env!("CARGO_PKG_VERSION"), "laptop")?, None), kept(&[(SERVED, 49155)]));
     let fixture_project = format!("fixture.laptop.{fingerprint}");
     let sessioned = |project, session| labels([("zirbana.project", project), ("zirbana.session", session), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())]);
     let held = assembled(&home, &laptop, vec![formed("cache", ServiceKind::Cache, Member::Valkey, nev![server()], &ports)?], &[])??;

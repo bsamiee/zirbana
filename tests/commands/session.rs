@@ -13,10 +13,10 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use tiny_http::{Method, Request, Response, Server};
 use zirbana::host::paths::{EngineHome, Location};
+use zirbana_deployment::development::sessions::version;
 
 use super::{DEADLINE, Process, accepted, bounded, engine, receive};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LABEL: &str = "workbench";
 
 struct Docker {
@@ -75,12 +75,12 @@ fn serving(home: &Path, waits: &[&str]) -> io::Result<Process> {
     Ok(daemon)
 }
 
-fn socket(home: &Path) -> PathBuf { EngineHome::User(home).path(Location::Socket { version: VERSION }) }
+fn located(home: &Path, location: fn(&str) -> Location<'_>) -> io::Result<PathBuf> { Ok(EngineHome::User(home).path(location(&version(Path::new(env!("CARGO_BIN_EXE_zirbana")))?))) }
 
-fn connected(home: &Path) -> io::Result<BufReader<UnixStream>> { Ok(BufReader::new(bounded(UnixStream::connect(socket(home))?)?)) }
+fn connected(home: &Path) -> io::Result<BufReader<UnixStream>> { Ok(BufReader::new(bounded(UnixStream::connect(located(home, |version| Location::Socket { version })?)?)?)) }
 
 fn listener(home: &Path) -> io::Result<UnixListener> {
-    let socket = socket(home);
+    let socket = located(home, |version| Location::Socket { version })?;
     fs_err::create_dir_all(socket.parent().ok_or(ErrorKind::NotFound)?)?;
     let listener = UnixListener::bind(socket)?;
     listener.set_nonblocking(true)?;
@@ -126,7 +126,7 @@ fn a_second_server_reports_ownership_and_leaves_the_first_reachable() -> io::Res
     let _first = serving(home.path(), &[])?;
     let second = Process::session(engine(home.path()).args(["internal", "leases"]), Some(tempfile::tempfile()?))?.output()?;
     let stderr = String::from_utf8_lossy(&second.stderr);
-    let lock = EngineHome::User(home.path()).path(Location::SessionLock { version: VERSION });
+    let lock = located(home.path(), |version| Location::SessionLock { version })?;
     let response = receive(&mut second.stdout.as_slice())?;
     assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "{stderr}");
     assert!(stderr.contains("another lease server holds") && stderr.contains(&lock.display().to_string()), "{stderr}");
@@ -142,7 +142,7 @@ fn a_second_server_reports_ownership_and_leaves_the_first_reachable() -> io::Res
 fn idle_exit_waits_for_the_socket_lock_and_unlinks_its_listener() -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
     let _docker = Docker::start(home.path(), None)?;
-    let lock = EngineHome::User(home.path()).path(Location::SocketLock { version: VERSION });
+    let lock = located(home.path(), |version| Location::SocketLock { version })?;
     fs_err::create_dir_all(lock.parent().ok_or(ErrorKind::NotFound)?)?;
     let held = fs_err::File::create(lock)?;
     held.lock_shared()?;
@@ -152,7 +152,11 @@ fn idle_exit_waits_for_the_socket_lock_and_unlinks_its_listener() -> io::Result<
     let answer = receive(&mut connection)?;
     assert_eq!((answer.get("id"), answer.pointer("/error/code")), (Some(&Value::Null), Some(&json!(-32700))), "{answer}");
     drop((connection, held));
-    assert_eq!((ExitCode::try_from(session.wait()?), fs_err::exists(socket(home.path()))?), (Ok(ExitCode::Ok), false), "releasing the socket lock permits idle shutdown");
+    assert_eq!(
+        (ExitCode::try_from(session.wait()?), fs_err::exists(located(home.path(), |version| Location::Socket { version })?)?),
+        (Ok(ExitCode::Ok), false),
+        "releasing the socket lock permits idle shutdown"
+    );
     Ok(())
 }
 
@@ -199,7 +203,7 @@ fn attach_owns_each_process_groups_hold_until_its_input_closes() -> io::Result<(
 #[test]
 fn attach_reports_the_native_session_start_failure() -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
-    let lock = EngineHome::User(home.path()).path(Location::SessionLock { version: VERSION });
+    let lock = located(home.path(), |version| Location::SessionLock { version })?;
     fs_err::create_dir_all(lock.parent().ok_or(ErrorKind::NotFound)?)?;
     let guard = fs_err::File::create(&lock)?;
     guard.try_lock()?;

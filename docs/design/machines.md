@@ -60,7 +60,7 @@ OVHcloud, Scaleway, Vultr and Linode machines take the same fields through their
 | :-----: | :-------------- | :------------------------------------------------------------------------------------------ |
 |  [01]   | Docker Engine   | Installs the release's pinned version. Engines found in place keep their settings           |
 |  [02]   | Socket access   | Writes a `docker.socket` drop-in with `SocketUser`, since a new group reaches no open login |
-|  [03]   | Machine agent   | Copies the engine binary and registers it with systemd                                      |
+|  [03]   | Machine agent   | Copies a static engine under its content digest, else downloads the release, for systemd    |
 |  [04]   | Private network | Joins the environment's network                                                             |
 |  [05]   | Updates         | Applies security updates, and reboots inside `maintenance` after moving replicas away       |
 

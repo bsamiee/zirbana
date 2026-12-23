@@ -87,6 +87,7 @@ Fixtures yield the app's own generated type and need no test runner plug-in. One
 
 One detached process per user and engine version owns cleanup, as an owner inside the caller's process tree dies with it.
 
+- Version of an engine built from source holds the inode and modification time of its file, so each rebuild has its own session
 - Socket is `~/.zirbana/session/<version>.sock`, with JSON-RPC 2.0 as one message per line of at most 1 MiB
 - `hold { label }` shares resources between connections, `fixture { request, own }` returns a handle and values, `release { handle }` ends one
 - Ending a connection by any means releases what it held

@@ -45,7 +45,7 @@ use crate::development::guest;
 use crate::host::{Host, Run, processors};
 use crate::inventory::{inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
-use crate::ownership::{home_identity, project, session};
+use crate::ownership::{home_identity, project};
 use crate::report::{Local, Plan};
 use crate::services::assembly::PartLifetime;
 use crate::services::{Operations, SchemaInputs, Services};
@@ -423,7 +423,6 @@ pub(crate) async fn container_plan(
     let answers =
         OptionFuture::from((resolved.is_none() && !pending.is_empty()).then(|| pulls(pending.iter().map(|container| &container.image), host.auth_config.as_ref(), bound))).await.transpose()?;
     let now = Timestamp::now();
-    let session = lifetime.session().map(|owner| session(owner, &project.name)).transpose()?;
     let (wanted, acquired): (Vec<_>, Vec<_>) = pending
         .iter()
         .map(|container| {
@@ -443,7 +442,7 @@ pub(crate) async fn container_plan(
                 let binding = PortBinding { host_ip: Some(address.to_string()), host_port: None };
                 row.body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
             }
-            if let Some(owner) = session.as_ref().filter(|_| matches!(container.lifetime, Lifetime::Ephemeral)) {
+            if let Some(owner) = lifetime.session().filter(|_| matches!(container.lifetime, Lifetime::Ephemeral)) {
                 row.project = row.project.owned_by(owner.clone());
             }
             Ok::<_, DeploymentError>((row, image.clone()))

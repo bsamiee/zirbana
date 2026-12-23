@@ -66,7 +66,7 @@ enum Allocation {
 impl Lease {
     pub async fn acquire(
         docker: &Docker,
-        home: &Path,
+        (home, version): (&Path, &str),
         label: &LeaseKey,
         root: &Path,
         asked: zirbana_leases::LeaseRequest<Request>,
@@ -95,7 +95,8 @@ impl Lease {
             false if installation != Installation::default() => Some(template_name(&serde_jcs::to_vec(&installation)?, None)),
             false => None,
         };
-        let project = ownership::fixture(ownership::session(engine, label.as_ref())?, scope.as_deref());
+        let holder = ownership::session(engine, version, label.as_ref())?;
+        let project = ownership::fixture(holder.clone(), scope.as_deref());
         let guarding = OptionFuture::from((!dedicated).then(|| lock(engine.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
         let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
         let reader = engine_role(&database, EngineRole::Reader);
@@ -115,7 +116,7 @@ impl Lease {
         };
         let mut lease = Self { allocation: None, docker: docker.clone(), runtime, bound };
         let prepared = async {
-            let server = Box::pin(fixture_server(docker, engine, (&project, &instance), (category, member, machine), &installation, bound, dedicated.then_some(&mut lease.allocation))).await?;
+            let server = Box::pin(fixture_server(docker, (&project, &holder, &instance), (category, member, machine), &installation, bound, dedicated.then_some(&mut lease.allocation))).await?;
             if dedicated {
                 let server = provisioned(server).await?;
                 let login = |role| match server.shares.get(role) {
@@ -215,8 +216,7 @@ pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
 
 async fn fixture_server(
     docker: &Docker,
-    home: EngineHome<'_>,
-    (project, instance): (&Project, &Name),
+    (project, holder, instance): (&Project, &zirbana_docker::projects::Owner, &Name),
     (category, member, machine): (ServiceKind, Member, Requirements),
     installation: &Installation,
     bound: NonZero<usize>,
@@ -272,7 +272,7 @@ async fn fixture_server(
         configure(services.first_mut(), installation, &BTreeMap::new()).map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
         let held = vec![Formed { instance: instance.clone(), image: ImageReference::from(&pinned), category, member, services, ports: &stored.ports }];
         let (flags, upload) = crate::services::fronted(&held)?;
-        let staged = parts(project, held, &[], engine, &flags, &upload, PartLifetime::Session(home))?;
+        let staged = parts(project, held, &[], engine, &flags, &upload, PartLifetime::Session(holder))?;
         let plan = Plan::new(project, &[], &staged, &live)?;
         allocation.take().into_iter().for_each(|slot| *slot = Some(Allocation::Server(project.clone())));
         Ok((record, Operations { images: plan.images([&pinned])?, plan, reloads: Vec::new(), volumes: Vec::new(), handovers: BTreeSet::new() }))

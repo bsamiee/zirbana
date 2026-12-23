@@ -17,7 +17,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana::host::paths::{EngineHome, Location};
-use zirbana_deployment::development::sessions::VERSION;
+use zirbana_deployment::development::sessions::version;
 use zirbana_deployment::ownership::{self, NAMESPACE};
 use zirbana_docker::{Docker, Label};
 use zirbana_leases::{Client, LeaseKey, LeaseState};
@@ -135,14 +135,15 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
     let (docker, home, other_home) = (local_docker().await?, home()?, tempfile::tempdir()?);
     let engine = Path::new(env!("CARGO_BIN_EXE_zirbana"));
     let base = unique("host-session");
-    let [owned, peer, version, foreign] = ["owned", "peer", "version", "foreign"].map(|kind| format!("{base}-{kind}"));
-    let names = [&owned, &peer, &version, &foreign].map(String::clone).to_vec();
+    let [owned, peer, older, foreign] = ["owned", "peer", "version", "foreign"].map(|kind| format!("{base}-{kind}"));
+    let names = [&owned, &peer, &older, &foreign].map(String::clone).to_vec();
     let cleanup = Cleanup::named(&docker, names.clone(), names.clone(), names, Vec::new());
     docker.api().create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
     let mut server = crate::support::session(home.path()).await?;
     let result = async {
         let session_home = EngineHome::User(home.path());
-        let socket = session_home.path(Location::Socket { version: VERSION });
+        let version = version(engine)?;
+        let socket = session_home.path(Location::Socket { version: &version });
         let hold = async |label: &LeaseKey| {
             let mut session = Client::new(UnixStream::connect(&socket).await?);
             session.hold(label).await.map_err(io::Error::other)?;
@@ -156,17 +157,17 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         let holders = |holders| LeaseState::Held { holders, expires_in_ms: None };
         let status = time::timeout(WAIT, observer.status()).await??;
         assert_eq!(status.leases, BTreeMap::from([(label.clone(), holders(2)), (peer_label.clone(), holders(1))]));
-        let labels = |home, label: &LeaseKey| ownership::session(home, label.as_ref()).map(|owner| owner.labels(&NAMESPACE));
+        let labels = |home, label: &LeaseKey| ownership::session(home, &version, label.as_ref()).map(|owner| owner.labels(&NAMESPACE));
         let marks = labels(session_home, &label)?;
         let versioned = marks.clone().into_iter().chain([(NAMESPACE.key(Label::Engine), "0.0.1-trial".to_owned())]).collect();
         let peer_marks = labels(session_home, &peer_label)?;
         let foreign_marks = labels(EngineHome::User(other_home.path()), &label)?;
         let (first, second, third, fourth) =
-            tokio::join!(allocate(&docker, &owned, marks), allocate(&docker, &peer, peer_marks), allocate(&docker, &version, versioned), allocate(&docker, &foreign, foreign_marks));
+            tokio::join!(allocate(&docker, &owned, marks), allocate(&docker, &peer, peer_marks), allocate(&docker, &older, versioned), allocate(&docker, &foreign, foreign_marks));
         let (first, second, third, fourth) = (first?, second?, third?, fourth?);
         assert_eq!(present(&docker, &owned, &first).await?, [true; 4]);
         assert_eq!(present(&docker, &peer, &second).await?, [true; 4]);
-        assert_eq!(present(&docker, &version, &third).await?, [true; 4]);
+        assert_eq!(present(&docker, &older, &third).await?, [true; 4]);
         assert_eq!(present(&docker, &foreign, &fourth).await?, [true; 4]);
         let pid = attach.id().and_then(|id| i32::try_from(id).ok()).and_then(Pid::from_raw).ok_or_else(|| io::Error::other("attach exited before its process group could be killed"))?;
         kill_process_group(pid, Signal::KILL).map_err(io::Error::from)?;
@@ -189,7 +190,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         drop(observer);
         assert!(time::timeout(WAIT, server.wait()).await??.success(), "the idle session server exits after its final cleanup");
         assert_matches!(UnixStream::connect(&socket).await, Err(error) if error.kind() == io::ErrorKind::NotFound);
-        assert_eq!(present(&docker, &version, &third).await?, [true; 4], "cleanup preserves objects of a different engine version");
+        assert_eq!(present(&docker, &older, &third).await?, [true; 4], "cleanup preserves objects of a different engine version");
         assert_eq!(present(&docker, &foreign, &fourth).await?, [true; 4], "cleanup preserves the same label in a different home");
         Ok::<_, Box<dyn core::error::Error>>(())
     }

@@ -72,4 +72,4 @@ pub fn home_identity(home: EngineHome<'_>) -> io::Result<String> {
     Ok(hex::encode(Hash::hash(path.as_os_str().as_encoded_bytes())))
 }
 
-pub fn session(home: EngineHome<'_>, session: &str) -> io::Result<Owner> { Ok(Owner { home: home_identity(home)?, session: session.to_owned(), engine: env!("CARGO_PKG_VERSION").to_owned() }) }
+pub fn session(home: EngineHome<'_>, engine: &str, session: &str) -> io::Result<Owner> { Ok(Owner { home: home_identity(home)?, session: session.to_owned(), engine: engine.to_owned() }) }

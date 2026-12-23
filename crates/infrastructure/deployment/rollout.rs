@@ -26,16 +26,17 @@ use zirbana_state::record::{Record, Replaced, assign_ports};
 use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::development::guest;
+use crate::development::sessions::version;
 use crate::host::{Host, Run, lock, processors};
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
-use crate::ownership::{WorkloadLabel, home_identity, labelled, project};
+use crate::ownership::{WorkloadLabel, labelled, project, session};
 use crate::plan::{Mode, Target, local, local_resources};
 use crate::report::{Local, Plan};
 use crate::services::assembly::PartLifetime;
 use crate::services::{Services, apply_with_ports};
 
-// --- [RESULT] ---------------------------------------------------------------------------
+// --- [RESULT] --------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,11 +151,11 @@ pub(crate) async fn applied_services(
     let backend = &document.backend;
     let project = services.project;
     let names = services.names().cloned().collect::<Vec<_>>();
-    let identity = home_identity(home)?;
+    let owner = session(home, &version(&host.engine)?, &project.name)?;
     let mut replaced = BTreeMap::new();
     let applied = apply_with_ports((docker, daemon, project), &names, bound, services.reserved_ports(), Record::default(), async |engine, host_daemon, refused, previous| {
         let mut observed = engine.observe_project(project, bound).await?;
-        observed.home = Some(identity.clone());
+        observed.home = Some(owner.home.clone());
         if let LocalApply::Durable(plan) = &mut mode {
             plan.observe_local(&observed);
         }
@@ -186,7 +187,7 @@ pub(crate) async fn applied_services(
             LocalApply::Durable(_) => PartLifetime::Durable,
             LocalApply::Session => {
                 observed.retain_others = true;
-                PartLifetime::Development { home, durable: &durable }
+                PartLifetime::Development { owner: &owner, durable: &durable }
             }
         };
         let operations = services.changes(&record, (host, engine, host_daemon), (containers, None, None), observed, lifetime, None).await?;
