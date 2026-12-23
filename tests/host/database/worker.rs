@@ -26,8 +26,8 @@ use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema, StreamStorage};
 use zirbana_jobs::{
-    CancellationReason, DeadLetter, DeadLetterCause, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, Replay, ScheduleError, Shutdown, Worker,
-    WorkerConfig, WorkerEvent,
+    CancellationReason, DeadLetter, DeadLetterCause, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, Replay, ScheduleError, Shutdown,
+    Worker, WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
 use zirbana_placement::catalog::postgres::PORT;

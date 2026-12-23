@@ -19,7 +19,11 @@ use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, S
 use super::worker::{Failed, PASSWORD, on};
 use crate::support::endpoint::docker_host;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
 const FILE: SettingsFile<'static> = SettingsFile { revision_setting: "platform.revision" };
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 struct Container<'name>(&'name str);
 
@@ -51,6 +55,8 @@ impl Tools for Container<'_> {
 }
 
 fn owned(settings: &[(&str, &str)]) -> BTreeMap<String, String> { settings.iter().map(|&(name, value)| (name.to_owned(), value.to_owned())).collect() }
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_server_configuration_tells_restarts_from_reloads_and_refuses_what_it_cannot_hold() -> Result<(), Failed> {

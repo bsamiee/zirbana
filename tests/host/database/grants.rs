@@ -23,9 +23,9 @@ use zirbana_deployment::{DriverError, RecordError};
 use zirbana_docker::DockerError;
 use zirbana_postgres::databases::{ApplyError, ChangeOutcome, ChangeTarget, ServerPlan};
 use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::schema::hazards::HazardKind;
-use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
 
 use super::server::{Started, begun, login, sqlstate};
