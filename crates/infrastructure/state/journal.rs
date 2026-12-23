@@ -463,16 +463,10 @@ fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation,
         Some(prior) => prior.outcome == next.outcome,
         None => next.outcome != OperationOutcome::Applied || advance.as_ref().or_else(|| receipts.last()).and_then(|last| last.completes(id)) == Some(true),
     });
-<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/state/journal.rs
     settles.ok_or_else(|| conflict(id, "the result conflicts with a previous completion or lacks native evidence"))?;
-||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/state/journal.rs
-    settles.ok_or_else(|| conflict(id, JournalConflict::Outcome))?;
-=======
-    settles.ok_or_else(|| conflict(id, JournalConflict::Outcome))?;
     if matches!((receipts.last(), &advance), (Some(NativeReceipt::Task { exit: None, .. }), Some(NativeReceipt::Task { exit: None, .. }))) {
         receipts.pop();
     }
->>>>>>> /tmp/tmp.tDP20G9VY0
     receipts.extend(advance);
     *settled = settled.take().or(settlement);
     Ok(())

@@ -200,16 +200,8 @@ impl Target {
         let Work { project, host, bound, images, .. } = *work;
         let parts = services.names().cloned().collect::<Vec<_>>();
         work.unsettled.insert(id.name().clone(), docker.clone());
-<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/deployment/machines.rs
-        docker.recover_replacements(project).await?;
-        let preserved = claim.state().contents.record.clone();
-||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/deployment/machines.rs
-        docker.recover_replacements(project).await?;
-        let preserved = claim.state().record.clone();
-=======
         docker.recover_replacements(project, None).await?;
-        let preserved = claim.state().record.clone();
->>>>>>> /tmp/tmp.2o1JoyqJod
+        let preserved = claim.state().contents.record.clone();
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {
             let mut reservations = Vec::new();
             let prepared = async {

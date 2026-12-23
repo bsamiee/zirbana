@@ -420,12 +420,7 @@ fn provider_operation(held: &Operation) -> Result<Option<(&str, zirbana_virtual_
     }
 }
 
-<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/deployment/network.rs
-fn latest<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> { state.journal().latest(target) }
-||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/deployment/network.rs
-fn latest<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> { state.journal().latest(target) }
-=======
-async fn answered<T, E>(claim: &mut Claim<'_>, id: &OperationId, answer: Result<T, E>) -> Result<T, DeploymentError>
+async fn answered<T, E>(claim: &mut Claim<'_, Deployed>, id: &OperationId, answer: Result<T, E>) -> Result<T, DeploymentError>
 where DeploymentError: From<E> {
     let error = match answer.map_err(DeploymentError::from) {
         Ok(value) => return Ok(value),
@@ -438,19 +433,10 @@ where DeploymentError: From<E> {
     }
     Err(error)
 }
->>>>>>> /tmp/tmp.GSH8beoKv6
 
-<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/deployment/network.rs
 fn current<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
-    latest(state, target).filter(|(id, held)| id.action != OperationAction::Retire || held.outcome() != Some(&OperationOutcome::Applied))
-||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/deployment/network.rs
-fn current<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
-    latest(state, target).filter(|(id, held)| id.action != OperationAction::Retire || held.outcome() != Some(&OperationOutcome::Applied))
-=======
-fn current<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
     let standing = state.journal().latest_where(target, |_, held| !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. })));
     standing.filter(|(id, held)| id.action != OperationAction::Retire || held.outcome().is_none())
->>>>>>> /tmp/tmp.GSH8beoKv6
 }
 
 fn allocation<T: DeserializeOwned>(held: &Operation) -> Result<Option<T>, DeploymentError> {

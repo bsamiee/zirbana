@@ -17,21 +17,9 @@ use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/tests/crates/infrastructure/state/environment.rs
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot};
 use zirbana_state::errors::{StateFailure, StateLocation};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
-||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/tests/crates/infrastructure/state/environment.rs
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
-use zirbana_state::errors::{JournalConflict, StateFailure, StateLocation};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::{Holder, Revision};
-=======
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot};
-use zirbana_state::errors::{JournalConflict, StateFailure, StateLocation};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::{Holder, Revision};
->>>>>>> /tmp/tmp.xoG8dqdw2s
 
 use super::bucket::ann;
 
@@ -201,7 +189,7 @@ async fn a_failed_archive_write_leaves_the_pending_release_available_for_retry()
 #[test]
 fn a_new_release_settles_the_work_of_the_one_it_replaces_and_keeps_provider_requests_open() -> Result<(), Box<dyn core::error::Error>> {
     let (first, second) = (Timestamp::constant(1_795_592_607, 0), Timestamp::constant(1_795_592_707, 0));
-    let mut state = Snapshot::default();
+    let mut state = Snapshot::<()>::default();
     let [replaced, current] = [first, second].map(|at| DeploymentIdentity { revision: Revision::new(at), fingerprint: at.to_string() });
     let release = state.begin_release(replaced.clone(), OperationAction::Apply, None, first)?;
     let of = |target, action| OperationId { revision: replaced.revision, target, action };
