@@ -26,7 +26,6 @@ use zirbana_state::record::{Record, Replaced, assign_ports};
 use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::development::guest;
-use crate::development::sessions::version;
 use crate::host::{Host, Run, lock, processors};
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
@@ -151,7 +150,7 @@ pub(crate) async fn applied_services(
     let backend = &document.backend;
     let project = services.project;
     let names = services.names().cloned().collect::<Vec<_>>();
-    let owner = session(home, &version(&host.engine)?, &project.name)?;
+    let owner = session(home, &host.engine.version, &project.name)?;
     let mut replaced = BTreeMap::new();
     let applied = apply_with_ports((docker, daemon, project), &names, bound, services.reserved_ports(), Record::default(), async |engine, host_daemon, refused, previous| {
         let mut observed = engine.observe_project(project, bound).await?;

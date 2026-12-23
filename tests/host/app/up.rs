@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
-use zirbana_deployment::development::sessions::version;
+use zirbana_deployment::host::Engine;
 use zirbana_docker::Label;
 
 use crate::image::bases::ran;
@@ -252,7 +252,7 @@ process.exitCode = 23;
     assert_eq!(volumes.into_iter().map(|volume| volume.name).collect::<Vec<_>>(), [format!("zirbana.{project}.main-app-portfolio-db")]);
     let bound = timeout(Duration::from_secs(3), TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await?;
     assert!(matches!(&bound, Err(source) if source.kind() == io::ErrorKind::ConnectionRefused), "web listener after session release: {bound:?}");
-    let socket = home.path().join(format!(".zirbana/session/{}.sock", version(Path::new(env!("CARGO_BIN_EXE_zirbana")))?));
+    let socket = home.path().join(format!(".zirbana/session/{}.sock", Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version));
     assert!(!fs_err::tokio::try_exists(&socket).await?, "the session left its listener at {}", socket.display());
     cleaned.map_err(Into::into)
 }

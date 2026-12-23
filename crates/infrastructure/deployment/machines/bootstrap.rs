@@ -1,22 +1,22 @@
 use core::num::NonZero;
+use std::env;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::{env, io};
+use std::path::PathBuf;
 
 use oci_spec::image::Arch;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::names::Name;
+use zirbana::project::Version;
+use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::WriteOptions;
-use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::plan::Action;
 
 use super::daemons::{manager, scope_of};
 use crate::DeploymentError;
 use crate::development::cleanup::{self, Installation};
-use crate::development::sessions::VERSION;
-use crate::host::Host;
+use crate::host::{Engine, Host};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -28,11 +28,6 @@ const CURRENT: &str = "current";
 pub(crate) fn engine_path(home: EngineHome<'_>) -> PathBuf { home.path(Location::Engine { version: CURRENT }) }
 
 pub(crate) fn current_engine(home: EngineHome<'_>) -> PathBuf { home.path(Location::Directory(Directory::Engine)).join(CURRENT) }
-
-pub(crate) async fn content_version(engine: &Path) -> Result<String, MachineError> {
-    let digest = Machine::Local.digest(engine, Privilege::User).await?;
-    digest.map(|digest| format!("{VERSION}+{}", hex::encode(&digest[..6]))).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, engine.display().to_string()).into())
-}
 
 async fn select(machine: &Machine, home: EngineHome<'_>, version: &str) -> Result<(), DeploymentError> {
     let link = current_engine(home);
@@ -50,7 +45,7 @@ pub(crate) async fn install_local<K, O>(host: &Host, installations: Vec<Installa
         };
         if differs {
             let options = WriteOptions { mode: 0o755, privilege: scope.into(), create_new: false };
-            Machine::Local.upload(&host.engine, &home.path(Location::Engine { version: &version }), options).await?;
+            Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), options).await?;
             select(&Machine::Local, home, &version).await?;
         }
         if !matches!(timer.action, Action::Unchanged) {
@@ -61,7 +56,7 @@ pub(crate) async fn install_local<K, O>(host: &Host, installations: Vec<Installa
     Ok(())
 }
 
-pub(crate) async fn install_remote(machine: &Machine, target: &Name, controller: &Host, scope: Scope) -> Result<PathBuf, DeploymentError> {
+pub(crate) async fn install_remote(machine: &Machine, target: &Name, engine: &Engine, scope: Scope) -> Result<(), DeploymentError> {
     const ACQUIRE: &str = r#"
         set -e
         path=$1 version=$2 release=$3
@@ -84,35 +79,30 @@ pub(crate) async fn install_remote(machine: &Machine, target: &Name, controller:
         other => return Err(DeploymentError::Unsupported { target: target.clone(), reason: format!("no engine release for {other}") }),
     };
     let portable = cfg!(target_feature = "crt-static") && local == env::consts::ARCH;
-    let version = match portable {
-        true => content_version(&controller.engine).await?,
-        false if cfg!(debug_assertions) => {
-            let reason = format!("a development engine runs on another host as a static build alone, built with `--target {local}-unknown-linux-musl`");
-            return Err(DeploymentError::Unsupported { target: target.clone(), reason });
-        }
-        false => VERSION.to_owned(),
-    };
+    (portable || engine.version == Version::VERSION).ok_or_else(|| {
+        let reason = format!("an engine built from source runs on another host as a static build alone, built with `--target {local}-unknown-linux-musl`");
+        DeploymentError::Unsupported { target: target.clone(), reason }
+    })?;
     let scoped = EngineHome::new(scope, &home);
-    let copy = scoped.path(Location::Engine { version: &version });
+    let copy = scoped.path(Location::Engine { version: &engine.version });
     let privilege = Privilege::from(scope_of(scope));
     let test = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(r#"test -f "$1" && test -x "$1""#), OsStr::new("sh"), copy.as_os_str()];
     let present = machine.run(test, &[], privilege).await?;
     match present.status {
         0 => (),
-        1 if portable => machine.upload(&controller.engine, &copy, WriteOptions { mode: 0o755, privilege, create_new: false }).await?,
+        1 if portable => machine.upload(&engine.path, &copy, WriteOptions { mode: 0o755, privilege, create_new: false }).await?,
         1 => {
-            let asset = format!("{}/releases/download/v{VERSION}/zirbana-linux-{cpu}", env!("CARGO_PKG_REPOSITORY"));
-            let arguments = ["sh", "-c", ACQUIRE, "sh"].map(OsStr::new).into_iter().chain([copy.as_os_str(), OsStr::new(VERSION), OsStr::new(&asset)]);
+            let asset = format!("{}/releases/download/v{}/zirbana-linux-{cpu}", env!("CARGO_PKG_REPOSITORY"), Version::VERSION);
+            let arguments = ["sh", "-c", ACQUIRE, "sh"].map(OsStr::new).into_iter().chain([copy.as_os_str(), OsStr::new(Version::VERSION), OsStr::new(&asset)]);
             machine.exec(arguments, &[], privilege).await?;
         }
         _ => drop(machine.require_success(present, || format!("test -x {}", copy.display()))?),
     }
-    select(machine, scoped, &version).await?;
+    select(machine, scoped, &engine.version).await?;
     let services = manager(machine.clone(), &home);
     services.recover(&cleanup::service_name(scoped), NonZero::<usize>::MIN).await?;
-    let installation = Installation::observe(&services, scoped, false).await?;
-    services.apply_change(&installation.timer).await?;
-    Ok(copy)
+    let timer = services.plan_schedule(&cleanup::timer(&services, scoped)?).await?;
+    Ok(services.apply_change(&timer).await?)
 }
 
 pub(crate) async fn destination(machine: &Machine, target: &Name) -> Result<(PathBuf, Arch), DeploymentError> {

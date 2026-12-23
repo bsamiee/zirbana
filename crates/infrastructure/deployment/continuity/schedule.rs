@@ -35,7 +35,7 @@ pub(crate) async fn schedule(document: &Document, named: &Environment, host: &Ho
             let scheduled = ScheduledService {
                 id,
                 schedule: Schedule::Interval(policy.every.into()),
-                program: text(&host.engine)?.to_owned(),
+                program: text(&host.engine.path)?.to_owned(),
                 arguments,
                 environment: BTreeMap::new(),
                 working_directory: Some(host.root.clone()),

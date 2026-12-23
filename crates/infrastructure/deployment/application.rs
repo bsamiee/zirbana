@@ -29,7 +29,6 @@ use zirbana_state::unit::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{Secret, app_variable};
-use crate::development::sessions::version;
 use crate::host::Host;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
 
@@ -81,7 +80,7 @@ pub(crate) async fn launched(
     let bindings = Bindings::new(instances);
     let schedule = zirbana_placement::scheduling::Applications::plan(document, document.apps.iter().map(|app| &app.id))
         .map_err(|error| DeploymentError::Unsupported { target: document.backend.clone(), reason: error.to_string() })?;
-    let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &version(&host.engine)?, &project.name)?);
+    let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &host.engine.version, &project.name)?);
     docker.recover_replacements(project).await?;
     let mut requested = document
         .apps

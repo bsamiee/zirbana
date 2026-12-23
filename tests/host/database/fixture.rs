@@ -18,7 +18,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 use zirbana::host::paths::{EngineHome, Location};
-use zirbana_deployment::development::sessions::version;
+use zirbana_deployment::host::Engine;
 use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
 use zirbana_docker::{Docker, Label};
 use zirbana_leases::Client;
@@ -162,7 +162,7 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     let group = i32::try_from(first.child.id().ok_or_else(|| io::Error::other("no process group for session attach"))?)?;
     let (mut second, joined) = Attached::start(home.path(), app.path(), group).await?;
     assert_eq!(joined, label);
-    let socket = EngineHome::User(home.path()).path(Location::Socket { version: &version(Path::new(env!("CARGO_BIN_EXE_zirbana")))? });
+    let socket = EngineHome::User(home.path()).path(Location::Socket { version: &Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version });
     let mut holder = Client::new(UnixStream::connect(socket).await?);
     timeout(DEADLINE, holder.hold(&label)).await??;
     let (one, two) = tokio::try_join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"))?;

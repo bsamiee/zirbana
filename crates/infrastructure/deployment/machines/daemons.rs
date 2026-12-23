@@ -22,7 +22,7 @@ use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId
 
 use super::bootstrap::{destination, engine_path, install_remote};
 use crate::DeploymentError;
-use crate::host::Host;
+use crate::host::Engine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -205,7 +205,7 @@ pub(crate) async fn reconcile(
     machine: &Id<{ Kind::Machine }>,
     daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
     bound: NonZero<usize>,
-    controller: &Host,
+    engine: &Engine,
 ) -> Result<(), DeploymentError> {
     let environment = environment.id.name();
     let prefix = service_prefix(&document.backend, environment);
@@ -222,7 +222,7 @@ pub(crate) async fn reconcile(
     let observation = manager.observe(&prefix, &services, bound).await?;
     let plan = manager.plan(&prefix, &services, &observation).map_err(|failures| refusals(failures, &prefix, &subject).map_or_else(DeploymentError::from, refused))?;
     let probed = wanted.iter().filter(|daemon| matches!(daemon.keep.ready, Some(Ready::Probe { .. }))).map(|daemon| daemon.scope).collect::<BTreeSet<_>>();
-    let failures = stream::iter(probed).filter_map(async |scope| install_remote(&host, machine.name(), controller, scope).await.err()).collect::<Vec<_>>().await;
+    let failures = stream::iter(probed).filter_map(async |scope| install_remote(&host, machine.name(), engine, scope).await.err()).collect::<Vec<_>>().await;
     NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors)))?;
     Ok(manager.apply(&plan, bound).await?)
 }

@@ -17,7 +17,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana::host::paths::{EngineHome, Location};
-use zirbana_deployment::development::sessions::version;
+use zirbana_deployment::host::Engine;
 use zirbana_deployment::ownership::{self, NAMESPACE};
 use zirbana_docker::{Docker, Label};
 use zirbana_leases::{Client, LeaseKey, LeaseState};
@@ -142,7 +142,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
     let mut server = crate::support::session(home.path()).await?;
     let result = async {
         let session_home = EngineHome::User(home.path());
-        let version = version(engine)?;
+        let version = Engine::read(engine.to_owned())?.version;
         let socket = session_home.path(Location::Socket { version: &version });
         let hold = async |label: &LeaseKey| {
             let mut session = Client::new(UnixStream::connect(&socket).await?);
