@@ -2,20 +2,20 @@
 
 `zirbana-compute` creates, reads, changes and deletes machines, disks, snapshots, images and reserved addresses, and reads offers with prices, quotas and reservations. One set of operations covers every provider, and each value reports its owner so a program changes only what it created or adopted.
 
-## Providers
+## [01]-[PROVIDERS]
 
 Each provider is a feature, and none is on by default. `Machines`, `Disks`, `Images` and `Addresses` each hold any implementation of their provider trait.
 
-| Feature | Machines | Disks and images | Addresses | Offers | Quotas |
-| :--- | :-: | :-: | :-: | :-: | :-: |
-| `aws` | Yes | Yes | Yes | Yes | Yes |
-| `azure` | Yes | Yes | Yes | Yes | Yes |
-| `digitalocean` | Yes | Yes | Yes | Yes | Yes |
-| `google` | Yes | Yes | Yes | Yes | Yes |
-| `hostinger` | Order, power, rebuild, upgrade | No | No | Yes | No |
-| `incus` | Yes | Yes | No | Without prices | Yes |
+| [INDEX] | [FEATURE]      |           [MACHINES]           | [DISKS_AND_IMAGES] | [ADDRESSES] |    [OFFERS]    | [QUOTAS] |
+| :-----: | :------------- | :----------------------------: | :----------------: | :---------: | :------------: | :------: |
+|  [01]   | `aws`          |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [02]   | `azure`        |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [03]   | `digitalocean` |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [04]   | `google`       |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [05]   | `hostinger`    | Order, power, rebuild, upgrade |         No         |     No      |      Yes       |    No    |
+|  [06]   | `incus`        |              Yes               |        Yes         |     No      | Without prices |   Yes    |
 
-## Use
+## [02]-[USE]
 
 ```toml
 [dependencies]
@@ -36,10 +36,12 @@ pub async fn droplet(token: &str, id: &str) -> Result<Option<Machine>, ProviderE
 }
 ```
 
-## Operations
+## [03]-[OPERATIONS]
 
-- `create` takes an owner UUID, and the provider's `launch` states what to create. Keep the UUID before the call, since `recover` finds the machine by it after a lost reply
-- `Receipt` holds what the provider answered. Pass it to `created` until the machine is ready. `awaiting` names a step a person takes first, after which `resume` continues
+- `create` takes an owner UUID, and the provider's `launch` states what to create
+- Store the owner UUID before the call. `recover` finds the machine by it after a lost reply
+- `Receipt` holds what the provider answered. Pass it to `created` until the machine is ready
+- `Receipt::awaiting` names a step a person takes first, after which `resume` continues
 - AWS and Google Cloud also use the owner UUID as their idempotency token
 - `Submission` holds the resource ID and the operation `status` follows
 - `ProviderError::rejected` tells a refused change from one that may have taken effect
@@ -47,7 +49,7 @@ pub async fn droplet(token: &str, id: &str) -> Result<Option<Machine>, ProviderE
 - `delete` takes a stopped machine whose disks are already kept or deleted as requested. `update` stops it and sets both
 - `Machines::offer` returns what the provider reports. `warnings` and `price_warnings` list each fact it could not read
 
-## Scopes
+## [04]-[SCOPES]
 
 `Disks`, `Images` and `Addresses` take one scope of `machines`: `aws::Region`, `azure::ResourceGroup`, `digitalocean::Region`, `google::Zone` or `incus::Project`.
 

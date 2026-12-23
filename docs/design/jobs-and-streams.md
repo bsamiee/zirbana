@@ -92,7 +92,7 @@ Expressions have five fields, in UTC unless `zone` names an IANA zone. `dst` is 
 
 | [INDEX] | [VALUE]                                                | [ORDER]           | [LONGEST_RETENTION]    | [LARGEST_RECORD]      |
 | :-----: | :----------------------------------------------------- | :---------------- | :--------------------- | :-------------------- |
-|  [01]   | `selfHosted.postgres()`, default                       | Per key           | Disk share             | 1 GB                  |
+|  [01]   | `selfHosted.postgres()`, default                       | Per key           | `retention`, `size`    | 1 GB                  |
 |  [02]   | `selfHosted.nats()`                                    | Per subject       | `max_age`, `max_bytes` | `max_payload`         |
 |  [03]   | `selfHosted.kafka()`, `aws.msk()`, `confluent.kafka()` | Per partition     | `retention.ms`         | `message.max.bytes`   |
 |  [04]   | `aws.kinesis()`                                        | Per partition key | 365 days               | 10 MiB                |
@@ -104,7 +104,7 @@ Expressions have five fields, in UTC unless `zone` names an IANA zone. `dst` is 
 - New groups start at the oldest record unless `from` is `'end'` or a position
 - Failing records hold their key back through `attempts`, then become dead letters, and the key continues
 - PostgreSQL keeps `partition` records in each range partition, 200,000 unless stated
-- `DETACH PARTITION CONCURRENTLY` drops partitions past `retention` or the stream's share of disk
+- `DETACH PARTITION CONCURRENTLY` drops partitions past `retention`, or the oldest past `size`, which has no limit unless stated
 - Unread records in a dropped partition are counted for each group and raise an alert
 - PostgreSQL streams take the write rate of one primary, and plans suggest NATS or Kafka from measured rate
 
