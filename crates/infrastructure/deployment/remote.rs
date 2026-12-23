@@ -29,6 +29,7 @@ use crate::host::{Host, Run, store};
 use crate::machines::connections::Connections;
 use crate::network::Topology;
 use crate::plan::{Deployment, Opening};
+use crate::provisioning::Provisioning;
 use crate::record::Deployed;
 use crate::release::{Release, app_failure};
 use crate::report::Plan;
@@ -91,7 +92,7 @@ pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Openin
         .bounded(async || {
             claim.require_basis(*basis).await?;
             let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
-            Box::pin(topology.admit_operators(networks, Revision::new(host.started), &mut claim, deadline)).await?;
+            Box::pin(topology.admit_operators(networks, &mut Provisioning { claim: &mut claim, revision: Revision::new(host.started), deadline: Some(deadline) })).await?;
             Ok(claim.state().basis()?)
         })
         .await;
@@ -192,9 +193,10 @@ async fn deploy(
     Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, work.deadline))).await?;
     let planned_networks = plan.inventory().map(|evidence| &evidence.connectivity).ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
     let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
-    let (attachments, peerings) = topology.prepare(planned_networks, revision, claim, (bound, work.deadline)).await?;
+    let (attachments, peerings) = topology.prepare(planned_networks, &mut Provisioning { claim, revision, deadline: Some(work.deadline) }, bound).await?;
     failures.extend(Box::pin(server::provision(work, plan, &attachments, &mut machines, claim)).await?);
-    if let Err(error) = Box::pin(topology.reconcile_routes(planned_networks, &attachments, &machines, (revision, work.deadline), claim)).await {
+    let provisioning = &mut Provisioning { claim, revision, deadline: Some(work.deadline) };
+    if let Err(error) = Box::pin(topology.reconcile_routes(planned_networks, &attachments, &machines, provisioning)).await {
         failed(target, error, &mut failures)?;
     }
     let mut engines = BTreeMap::new();

@@ -4,24 +4,21 @@ use std::collections::BTreeSet;
 
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
-use tokio::time::{Instant, timeout_at};
-use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
-use zirbana_accounts::Progress;
 use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::{internet_access, networks};
 
 use super::provider_network::ProviderNetwork;
-use super::{Network, Topology, allocated, allocation, evidence, finished, provider_operation, refuse};
+use super::{Topology, allocated, refuse};
 use crate::DeploymentError;
+use crate::provisioning::{Provisioning, Steps, intent, submission};
 use crate::record::Deployed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -97,54 +94,26 @@ async fn public_address(network: &Name) -> Result<IpNet, DeploymentError> {
     Ok(IpAddr::V4(answer.data.ip).into())
 }
 
-pub(super) async fn reconcile(
-    vpc: &ProviderNetwork<'_>,
-    instance: &networks::Network,
-    planned: &Network,
-    revision: Revision,
-    claim: &mut Claim<'_, Deployed>,
-    deadline: Instant,
-) -> Result<(), DeploymentError> {
-    let Some(InternetAccess::Provider { desired, .. }) = &planned.internet_access else { return Ok(()) };
-    let name = &vpc.declared.name;
-    let target = OperationTarget::InternetAccess(name.clone());
-    let pending = claim
-        .state()
-        .journal()
-        .current(&target)
-        .filter(|(_, held)| held.outcome().is_none())
-        .map(|(id, held)| Ok::<_, DeploymentError>((id.clone(), provider_operation(held)?.map(|(_, operation)| operation))));
-    let pending = pending.transpose()?;
-    if pending.is_none() && vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?.is_none_or(|observed| observed.matches(desired)) {
-        return Ok(());
+pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+    let target = OperationTarget::InternetAccess(vpc.declared.name.clone());
+    let read = async || Ok::<_, DeploymentError>(vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?);
+    let is_open = |found: Option<&internet_access::InternetAccess>| found.is_none_or(|found| found.matches(desired));
+    if run.state().journal().unsettled_for(&target, OperationAction::Apply).is_none() && is_open(read().await?.as_ref()) {
+        return Ok(true);
     }
-    let (id, mut running) = pending.unwrap_or((OperationId { revision, target, action: OperationAction::Apply }, None));
-    claim.dispatch(&id, Timestamp::now(), None, evidence(&instance.identity, desired)?).await?;
-    let opened = async {
-        loop {
-            if let Some(operation) = &running {
-                finished(&vpc.networks, operation).await?;
-            }
-            running = vpc.networks.enable_internet_access(instance, &vpc.spec, desired, &vpc.owner, Uuid::new_v4()).await?;
-            let Some(operation) = &running else { break };
-            claim.receive(&id, NativeReceipt::ProviderOperation { locator: instance.id.clone(), operation: serde_json::to_value(operation)? }).await?;
-        }
-        Ok(claim.complete(&id, evidence(&instance.identity, desired)?, Timestamp::now()).await?)
-    };
-    timeout_at(deadline, opened).await.map_err(|_| refuse(name, "the network did not open to the internet before the deadline"))?
+    let steps = Steps::of(
+        async |_| read().await,
+        |found, _| is_open(found),
+        async |_, request| Ok(submission(None, vpc.networks.enable_internet_access(instance, &vpc.spec, desired, &vpc.owner, request).await?)),
+        async |operation| vpc.status(operation).await,
+    );
+    let steps = Steps { intent: serde_json::to_value(desired)?, repeats: true, ..steps };
+    Ok(run.converge(&run.operation(&target, OperationAction::Apply), steps).await?.is_ready())
 }
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, held: &Operation, network: &Name) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, network: &Name) -> Result<bool, DeploymentError> {
     let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
-    if let Some((_, operation)) = provider_operation(held)?
-        && vpc.networks.status(&operation).await? == Progress::Pending
-    {
-        return Ok(false);
-    }
-    let instance = allocated(claim.state(), network, &OperationTarget::VirtualNetwork(network.clone()))?;
-    let observed = vpc.networks.internet_access(Some(&instance), &vpc.spec, &vpc.owner).await?;
-    let settled = allocation::<BTreeSet<IngressRule>>(held)?.filter(|desired| observed.is_some_and(|observed| observed.matches(desired)));
-    let Some(desired) = settled else { return Ok(false) };
-    claim.complete(id, evidence(&instance.identity, &desired)?, Timestamp::now()).await?;
-    Ok(true)
+    let Some(desired) = intent::<BTreeSet<IngressRule>>(claim.state(), id)? else { return Ok(false) };
+    let instance = allocated(claim.state(), network, &vpc.target())?;
+    reconcile(&vpc, &instance, &desired, &mut Provisioning { claim, revision: id.revision, deadline: None }).await
 }

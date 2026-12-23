@@ -24,6 +24,7 @@ use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::host::{Host, Run, processors};
 use crate::ownership::project;
+use crate::provisioning::Provisioning;
 use crate::record::Deployed;
 use crate::remote::environment_store;
 
@@ -93,8 +94,6 @@ pub enum RemovalError {
     RootStorage,
     #[error("retirement would erase durable storage for {owners:?}")]
     DurableStorage { owners: BTreeSet<Name> },
-    #[error("an earlier retirement uses a different storage disposition")]
-    StorageChanged,
     #[error("the provider has yet to establish that the machine is retired")]
     ProviderPending,
     #[error(transparent)]
@@ -198,7 +197,7 @@ impl Retirement {
                         let blocked = clients || outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
                         (!blocked || current.power.is_none()).then_some(()).ok_or(RemovalError::Clients)?;
                         let request = inputs.named.retire_machines.iter().find(|request| &request.machine == machine).ok_or(RemovalError::Drift)?;
-                        Ok(Outcome::Removed(provider::remove(request, accounts, current, claim, (self.revision, deadline)).await?))
+                        Ok(Outcome::Removed(provider::remove(request, accounts, current, &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) }).await?))
                     }
                     (OperationTarget::Container { machine, engine, identity } | OperationTarget::Network { machine, engine, identity }, effect) => {
                         let view = machines.get(machine).ok_or(RemovalError::Drift)?;
@@ -235,7 +234,8 @@ impl Retirement {
                     (_, Effect::Resource { resource }) => {
                         let same = matches!(current, Some(Effect::Resource { resource: found }) if found == resource || found.is_none());
                         same.ok_or(RemovalError::Drift)?;
-                        Ok(Outcome::Removed(removal.remove(target, machines.values().map(|runtime| &runtime.docker), claim, (self.revision, deadline)).await?))
+                        let run = &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) };
+                        Ok(Outcome::Removed(removal.remove(target, machines.values().map(|runtime| &runtime.docker), run).await?))
                     }
                     _ => Err(RemovalError::Drift.into()),
                 }

@@ -75,8 +75,7 @@ impl Secret {
     #[must_use]
     pub fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
         let sets = match capacity {
-            Capacity::Ssh(_) => return None,
-            Capacity::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. }) => return None,
+            Capacity::Ssh(_) | Capacity::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. }) => return None,
             Capacity::Aws(_) => AWS,
             Capacity::Azure(_) => AZURE,
             Capacity::Digitalocean(_) => DIGITALOCEAN,

@@ -212,6 +212,8 @@ pub enum DeploymentError {
     AppOption { app: Name, reason: String },
     #[error("{target}: {reason}")]
     Unsupported { target: Name, reason: String },
+    #[error("{target} {reason}")]
+    Resource { target: Box<OperationTarget>, reason: String },
     #[error("{}", .0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Applications(NEVec<LaunchFailure>),
     #[error("{}", .0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]

@@ -21,6 +21,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::route::Route;
 use zirbana::service::ServiceKind;
+use zirbana_compute::machines::Receipt;
 use zirbana_placement::catalog::{Generated, Member, requirements};
 use zirbana_placement::postgres::Installation;
 use zirbana_state::environment::Exposed;
@@ -78,6 +79,7 @@ pub struct Allocation {
     pub immutable_id: Option<String>,
     pub scope: Option<serde_json::Value>,
     pub operation: Option<OperationId>,
+    pub receipt: Option<Receipt>,
 }
 
 #[serde_as]

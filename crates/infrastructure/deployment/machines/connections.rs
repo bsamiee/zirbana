@@ -119,8 +119,8 @@ impl<'environment> Connections<'environment> {
                 let certificate = Certificate::from_openssh(certificate).map_err(|error| unsupported(machine, format!("the SSH certificate cannot be read: {error}")))?;
                 Ok(Auth::Certificate { key: key()?, certificate: Arc::new(certificate) })
             }
-            Some(Identity::Agent { key, socket }) => {
-                let stated = key.as_deref().map(|key| public_key(machine, key)).transpose()?;
+            Some(Identity::Agent { key: stated, socket }) => {
+                let stated = stated.as_deref().map(|text| public_key(machine, text)).transpose()?;
                 let held = held_identities(socket.as_deref()).await.map_err(|error| unsupported(machine, format!("the SSH agent did not list its identities: {error}")))?;
                 let matching = held.into_iter().filter(|identity| stated.as_ref().is_none_or(|stated| stated.key_data() == identity.public_key().key_data()));
                 let mut matching = matching.sorted_by_key(|identity| matches!(identity, AgentIdentity::PublicKey { .. })).collect::<Vec<_>>();

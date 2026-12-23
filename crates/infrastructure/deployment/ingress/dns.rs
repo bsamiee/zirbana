@@ -340,5 +340,5 @@ fn addresses(host: &Domain, zone: &DnsZone, origins: &[IpAddr], ttl: Option<NonZ
             .ok_or_else(|| super::refused(owner, format!("new records of {} require a DNS TTL", set.key())))
     };
     let sets = RecordSet::addresses(host.as_ref(), Ttl::Automatic, origins.iter().copied())?;
-    sets.into_iter().map(|set| ttl_of(&set).map(|ttl| set.with_ttl(ttl))).collect()
+    sets.into_iter().map(|set| ttl_of(&set).map(|lifetime| set.with_ttl(lifetime))).collect()
 }

@@ -1,22 +1,20 @@
 use std::collections::BTreeMap;
 
 use ipnet::{IpNet, Ipv4Net};
-use jiff::Timestamp;
-use tokio::time::{Instant, timeout_at};
 use zirbana::names::Name;
 use zirbana::network::{Nat, Subnet};
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Progress, ProviderError};
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::nat_gateways::{NatGateway, NatGateways, NatSpec, Placement, TimeoutSeconds};
-use zirbana_virtual_networks::networks::Lookup;
+use zirbana_virtual_networks::networks::{self, Lookup};
 use zirbana_virtual_networks::routes::NextHop;
-use zirbana_virtual_networks::{Outcome, networks};
 
 use super::provider_network::ProviderNetwork;
-use super::routes::{Journal, find};
-use super::{Network, Resource, Topology, allocated, allocation, evidence, keep, label, refuse, segment, settle, settled};
+use super::routes::SubnetRoutes;
+use super::{Topology, allocated, keep, label, refuse, segment, settled};
 use crate::DeploymentError;
+use crate::provisioning::{Provisioning, Steps, recorded, refused, submission};
 use crate::record::Deployed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,58 +32,64 @@ impl<'desired> Gateway<'desired> {
         let Some(desired) = &subnet.nat else { return Ok(None) };
         let network = &vpc.declared.name;
         let api = vpc.networks.nat_gateways().ok_or_else(|| refuse(network, "the declared provider has no NAT deployment path"))?;
-        let name = name(topology, network, subnet.cidr);
-        Ok(Some(Self { api, name, network, subnet, desired }))
+        Ok(Some(Self { api, name: name(topology, network, subnet.cidr), network, subnet, desired }))
     }
 
     async fn read(&self) -> Result<Option<NatGateway>, ProviderError> { self.api.read(self.desired.existing.as_deref().map_or(Lookup::Owner(&self.name), Lookup::Id)).await }
 
-    async fn reconcile(&self, operation: Resource<'_>, parent: &networks::Network, current: Option<NatGateway>, claim: &mut Claim<'_, Deployed>) -> Result<NatGateway, DeploymentError> {
-        let desired = self.spec(claim.state(), parent, current.as_ref())?;
-        current.as_ref().is_none_or(|gateway| is_compatible(gateway, &desired)).ok_or_else(|| operation.refuse("belongs to another subnet or fixed address"))?;
-        let (id, outcome) = operation.acquire(current, self.desired.existing.is_some(), |gateway| gateway.id.clone(), async |_| self.api.create(&desired).await.map(Outcome::Ready), claim).await?;
-        let Outcome::Ready(gateway) = outcome else { return Err(operation.refuse("is awaiting its provider")) };
-        if !gateway.is_active() || gateway.size == desired.size {
-            settle(claim, &id, self.network, (&gateway.id, &gateway), gateway.matches(&desired)).await?;
-            return Ok(gateway);
+    async fn ensure(&self, run: &mut Provisioning<'_, '_>, parent: &networks::Network) -> Result<Option<NatGateway>, DeploymentError> {
+        let target = OperationTarget::Nat { network: self.network.clone(), subnet: self.subnet.cidr };
+        let placement = self.placement(run.state(), parent)?;
+        let is_placed = |found: &NatGateway| self.spec(&placement, Some(found)).is_ok_and(|spec| found.matches(&NatSpec { size: found.size, ..spec }));
+        let birth = if self.desired.existing.is_some() { OperationAction::Adopt } else { OperationAction::Create };
+        let steps = Steps::of(
+            async |_| Ok(self.read().await?),
+            |found, _| found.is_some_and(is_placed),
+            async |found, _| match found {
+                None => Ok(submission(self.api.create(&self.spec(&placement, None)?).await?.id, None)),
+                Some(found) if !found.is_active() => Ok(submission(None, None)),
+                Some(_) => Err(refused(&target, "belongs to another subnet or fixed address")),
+            },
+            async |_| Ok(Progress::Finished),
+        );
+        let Some(gateway) = run.ensure((&target, birth, false), steps).await? else { return Ok(None) };
+        let desired = self.spec(&placement, Some(&gateway))?;
+        if gateway.size == desired.size {
+            return Ok(Some(gateway));
         }
-        let resize = match (id.action, claim.state().journal().get(&id).and_then(Operation::outcome)) {
-            (OperationAction::Resize, None) => id,
-            (OperationAction::Create, None) => {
-                claim.receive(&id, evidence(&gateway.id, &gateway)?).await?;
-                return Err(operation.refuse("was created with a different capacity"));
-            }
-            _ => {
-                settle(claim, &id, self.network, (&gateway.id, &gateway), gateway.matches(&NatSpec { size: gateway.size, ..desired.clone() })).await?;
-                operation.operation(OperationAction::Resize)
-            }
-        };
-        claim.state().journal().get(&resize).and_then(Operation::outcome).is_none().ok_or_else(|| operation.refuse("changed after this revision resized it"))?;
-        claim.dispatch(&resize, Timestamp::now(), None, evidence(&gateway.id, &gateway)?).await?;
-        let resized = self.api.update(&gateway, desired.size, desired.timeouts).await?;
-        settle(claim, &resize, self.network, (&resized.id, &resized), resized.matches(&desired)).await?;
-        Ok(resized)
+        let resize = Steps::of(
+            async |_| Ok(self.read().await?),
+            |found, _| found.is_some_and(|found| found.matches(&desired)),
+            async |found: Option<&NatGateway>, _| {
+                let found = found.ok_or_else(|| refused(&target, "no longer exists"))?;
+                Ok(submission(self.api.update(found, desired.size, desired.timeouts).await?.id, None))
+            },
+            async |_| Ok(Progress::Finished),
+        );
+        let resized = run.converge(&run.operation(&target, OperationAction::Resize), resize).await?;
+        Ok(if resized.is_ready() { self.read().await? } else { None })
     }
 
-    fn spec(&self, state: &Snapshot<Deployed>, parent: &networks::Network, current: Option<&NatGateway>) -> Result<NatSpec, DeploymentError> {
+    fn placement(&self, state: &Snapshot<Deployed>, parent: &networks::Network) -> Result<Placement, DeploymentError> {
         let (_, segment) = segment(state, self.network, self.desired.uplink.map_or(self.subnet.cidr, IpNet::V4))?;
-        let placement = Placement { network: parent.id.clone(), subnet: Some(segment.id), default_gateway: true };
+        Ok(Placement { network: parent.id.clone(), subnet: Some(segment.id), default_gateway: true })
+    }
+
+    fn spec(&self, placement: &Placement, current: Option<&NatGateway>) -> Result<NatSpec, DeploymentError> {
         let adopted = current.filter(|_| self.desired.existing.is_some());
         Ok(NatSpec {
             name: adopted.map_or_else(|| self.name.clone(), |gateway| gateway.name.clone()),
             size: self.desired.size.or_else(|| current.map(|current| current.size)).ok_or_else(|| refuse(self.network, "a new NAT gateway requires capacity"))?,
-            placement: Placement { default_gateway: self.desired.existing.is_none() || adopted.is_some_and(|gateway| gateway.placements.contains(&placement)), ..placement },
+            placement: Placement { default_gateway: self.desired.existing.is_none() || adopted.is_some_and(|gateway| gateway.placements.contains(placement)), ..placement.clone() },
             public_ip: self.desired.address,
             timeouts: TimeoutSeconds::default(),
         })
     }
 }
 
-fn is_compatible(gateway: &NatGateway, desired: &NatSpec) -> bool { gateway.is_placed(&desired.placement) && desired.public_ip.zip(gateway.public_ip()).is_none_or(|(ip, found)| ip == found) }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn name(topology: &Topology<'_>, network: &Name, subnet: IpNet) -> String { label(format_args!("{}/{}/nat/{network}/{subnet}", topology.backend, topology.environment.id.name())) }
+fn name(topology: &Topology<'_>, network: &Name, subnet: IpNet) -> String { label(format_args!("{}/{}/nat/{network}/{subnet}", topology.backend, topology.environment.id.name())) }
 
 pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>) -> Result<BTreeMap<IpNet, Option<NatGateway>>, DeploymentError> {
     let mut observed = BTreeMap::new();
@@ -97,56 +101,47 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>) 
     Ok(observed)
 }
 
-pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, revision: Revision, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<(), DeploymentError> {
+pub(super) async fn find(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, state: &Snapshot<Deployed>, subnet: IpNet) -> Result<Option<NatGateway>, DeploymentError> {
+    let Some(api) = vpc.networks.nat_gateways() else { return Ok(None) };
+    let network = &vpc.declared.name;
+    let recorded = recorded::<NatGateway>(state, &OperationTarget::Nat { network: network.clone(), subnet })?;
+    let name = name(topology, network, subnet);
+    Ok(api.read(recorded.as_ref().map_or(Lookup::Owner(&name), |held| Lookup::Id(&held.id))).await?)
+}
+
+pub(super) async fn reconcile(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in topology.environment.networks.iter().filter(|network| network.subnets.iter().any(|subnet| subnet.nat.is_some())) {
         let name = &declared.name;
         let Some(vpc) = topology.open(declared).await? else { continue };
-        let report = planned.get(name).ok_or_else(|| refuse(name, "no NAT gateway observations were recorded"))?;
         for subnet in &declared.subnets {
             let Some(gateway) = Gateway::of(topology, &vpc, subnet)? else { continue };
             let applied = async {
-                let (parent, actual) = segment(claim.state(), name, subnet.cidr)?;
-                let operation = Resource { network: name, networks: &vpc.networks, revision, target: OperationTarget::Nat { network: name.clone(), subnet: subnet.cidr } };
-                let created = gateway.reconcile(operation, &parent, report.nat.get(&subnet.cidr).cloned().flatten(), claim).await?;
+                let (parent, actual) = segment(run.state(), name, subnet.cidr)?;
+                let Some(created) = gateway.ensure(run, &parent).await? else { return Ok(()) };
                 let (destination, hop) = (IpNet::V4(Ipv4Net::default()), NextHop::NatGateway(created.id));
                 let routes = vpc.subnet(&parent, subnet).routes(&actual);
                 let table = routes.read().await?;
-                let found = find(&table, destination)?;
-                if found.is_none() && table.inherited.iter().any(|route| route.destination == destination && route.next_hop.as_ref() == Some(&hop)) {
+                let inherits = table.inherited.iter().any(|route| route.destination == destination && route.next_hop.as_ref() == Some(&hop));
+                if inherits && super::routes::find(&table, destination)?.is_none() {
                     return Ok(());
                 }
-                Journal { network: name, subnet: subnet.cidr, routes: &routes, revision, claim }.route(destination, &hop, found, None).await
+                SubnetRoutes { network: name, subnet: subnet.cidr, routes: &routes }.route(run, destination, &hop, None).await.map(drop)
             };
-            let applied = timeout_at(deadline, applied).await.map_err(|_| refuse(name, "the NAT gateway did not converge before the deadline")).flatten();
+            let applied = Box::pin(applied).await;
             keep(&mut failures, name, applied)?;
         }
     }
     settled(failures)
 }
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, held: &Operation, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
     let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
     let Some(gateway) = vpc.declared_subnet(prefix).map(|subnet| Gateway::of(topology, &vpc, subnet)).transpose()?.flatten() else { return Ok(false) };
-    let adopted = gateway.desired.existing.is_some();
-    let recorded = allocation::<NatGateway>(held)?;
-    match id.action {
-        OperationAction::Create if !adopted => (),
-        OperationAction::Adopt if adopted => (),
-        OperationAction::Resize if recorded.is_some() => (),
-        _ => return Ok(false),
-    }
-    let found = match &recorded {
-        Some(recorded) => gateway.api.read(Lookup::Id(&recorded.id)).await?,
-        None => gateway.read().await?,
-    };
-    let Some(found) = found else { return Ok(false) };
-    let parent = allocated(claim.state(), network, &OperationTarget::VirtualNetwork(network.clone()))?;
-    let desired = gateway.spec(claim.state(), &parent, Some(&found))?;
-    let desired = if id.action == OperationAction::Adopt { NatSpec { size: found.size, ..desired } } else { desired };
-    if !found.matches(&desired) {
+    if id.action == OperationAction::Retire {
         return Ok(false);
     }
-    claim.complete(id, evidence(&found.id, &found)?, Timestamp::now()).await?;
-    Ok(true)
+    let parent = allocated(claim.state(), network, &vpc.target())?;
+    let mut run = Provisioning { claim, revision: id.revision, deadline: None };
+    Ok(gateway.ensure(&mut run, &parent).await?.is_some())
 }

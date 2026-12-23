@@ -13,7 +13,7 @@ use zirbana::errors::grouped;
 use zirbana::names::Domain;
 use zirbana::provider::{DnsZone, cloudflare};
 use zirbana::route::Edge;
-use zirbana_accounts::Provider;
+use zirbana_accounts::{Progress, Provider};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_edge::tunnels::{Status, Tunnel};
@@ -26,6 +26,7 @@ use super::gateway::{Entry, Gateway};
 use super::{dns, observe_until};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::provisioning::{Provisioning, Steps, submission};
 use crate::record::Deployed;
 
 // --- [CONNECTORS] ----------------------------------------------------------------------
@@ -141,23 +142,28 @@ pub(crate) async fn remove<'docker>(
     accounts: &Accounts,
     dockers: impl IntoIterator<Item = &'docker Docker>,
     target: &OperationTarget,
-    (claim, revision): (&mut Claim<'_, Deployed>, Revision),
+    run: &mut Provisioning<'_, '_>,
 ) -> Result<OperationId, DeploymentError> {
-    let found = find(named, accounts, claim.state(), target).await?;
-    let id = crate::network::withdrawn(claim, target, revision).await?;
-    claim.intend(&id, Timestamp::now(), None).await?;
-    if let Some((tunnels, tunnel)) = found {
-        let connector = connector_name(&super::gateway::proxy_name(project), tunnel.id);
-        for docker in dockers {
-            if docker.container(&connector).await?.is_some() {
-                docker.stop_and_remove(&connector).await?;
-            }
+    let Some((tunnels, tunnel)) = find(named, accounts, run.state(), target).await? else {
+        let id = run.operation(target, OperationAction::Retire);
+        return run.forget(target).await.map(|()| id);
+    };
+    let connector = connector_name(&super::gateway::proxy_name(project), tunnel.id);
+    for docker in dockers {
+        if docker.container(&connector).await?.is_some() {
+            docker.stop_and_remove(&connector).await?;
         }
-        let deleted = tunnels.delete(tunnel.id).await;
-        crate::network::answered(claim, &id, deleted).await?;
     }
-    claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
-    Ok(id)
+    let steps = Steps::of(
+        async |_| Ok(tunnels.read(tunnel.id).await?),
+        |found, _| found.is_none(),
+        async |_, _| {
+            tunnels.delete(tunnel.id).await?;
+            Ok(submission(None, None))
+        },
+        async |_| Ok(Progress::Finished),
+    );
+    run.retire(target, steps).await
 }
 
 fn connector_name(gateway: &str, tunnel: Uuid) -> String { format!("{gateway}-{tunnel}") }

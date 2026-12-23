@@ -1,13 +1,15 @@
+use std::collections::BTreeSet;
+
 use ipnet::IpNet;
-use uuid::Uuid;
 use zirbana::network::{Provider, Subnet, Vpc};
 use zirbana_accounts::{Operation, ProviderError};
-use zirbana_virtual_networks::Outcome;
+use zirbana_state::journal::{OperationAction, OperationTarget};
 use zirbana_virtual_networks::networks::{self, Lookup, NetworkSpec, Networks, SubnetSpec, prefix_name};
 use zirbana_virtual_networks::routes::Routes;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::provisioning::{Provisioning, Steps, refused, sent, submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,17 +32,34 @@ impl<'definition> ProviderNetwork<'definition> {
         Ok(Some(Self { networks, declared, owner, spec }))
     }
 
+    pub(super) fn target(&self) -> OperationTarget { OperationTarget::VirtualNetwork(self.declared.name.clone()) }
+
     pub(super) fn existing(&self) -> Option<&'definition str> { self.declared.provider.as_ref().and_then(Provider::existing) }
 
     pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> { self.networks.read(self.existing().map_or(Lookup::Owner(&self.owner), Lookup::Id)).await }
 
-    pub(super) async fn create(&self, request: Uuid) -> Result<Outcome<networks::Network>, ProviderError> { self.networks.create(&self.spec, &self.owner, request).await }
-
     pub(super) fn matches(&self, network: &networks::Network) -> bool { self.networks.matches(&self.spec, network) }
+
+    pub(super) async fn status(&self, operation: &Operation) -> Result<zirbana_accounts::Progress, ProviderError> { self.networks.status(operation).await }
+
+    pub(super) async fn ensure(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<networks::Network>, DeploymentError> {
+        let target = self.target();
+        let steps = Steps::of(
+            async |_| Ok(self.read().await?),
+            |found, _| found.is_some_and(|found| found.ready && self.matches(found)),
+            async |found, request| match found {
+                None => Ok(sent(self.networks.create(&self.spec, &self.owner, request).await?)),
+                Some(found) => mismatched(&target, found),
+            },
+            async |operation| self.status(operation).await,
+        );
+        let birth = if self.existing().is_some() { OperationAction::Adopt } else { OperationAction::Create };
+        run.ensure((&target, birth, false), steps).await
+    }
 
     pub(super) fn subnet<'network>(&'network self, parent: &'network networks::Network, declared: &'network Subnet) -> ProviderSubnet<'network> {
         ProviderSubnet {
-            networks: &self.networks,
+            network: self,
             spec: SubnetSpec { parent, prefix: declared.cidr, location: declared.location.as_deref() },
             existing: declared.existing.as_deref(),
             owner: prefix_name(&self.owner, declared.cidr),
@@ -52,24 +71,42 @@ impl<'definition> ProviderNetwork<'definition> {
 
 #[derive(Debug)]
 pub(super) struct ProviderSubnet<'network> {
-    networks: &'network Networks,
+    network: &'network ProviderNetwork<'network>,
     spec: SubnetSpec<'network>,
     existing: Option<&'network str>,
     owner: String,
 }
 
 impl ProviderSubnet<'_> {
-    pub(super) fn is_adopted(&self) -> bool { self.existing.is_some() || self.networks.is_default_subnet(&self.spec) }
-
-    pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> { self.networks.read_subnet(&self.spec, self.existing.map_or(Lookup::Owner(&self.owner), Lookup::Id)).await }
-
-    pub(super) async fn create(&self, request: Uuid) -> Result<Outcome<networks::Network>, ProviderError> { self.networks.create_subnet(&self.spec, &self.owner, request).await }
-
-    pub(super) async fn delete(&self, expected: &networks::Network, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.networks.delete_subnet(&self.spec, expected, &self.owner, request).await
+    pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> {
+        self.network.networks.read_subnet(&self.spec, self.existing.map_or(Lookup::Owner(&self.owner), Lookup::Id)).await
     }
 
-    pub(super) fn matches(&self, subnet: &networks::Network) -> bool { subnet.prefixes.iter().eq([&self.spec.prefix]) }
+    pub(super) async fn ensure(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<networks::Network>, DeploymentError> {
+        let networks = &self.network.networks;
+        let target = OperationTarget::Subnet { network: self.network.declared.name.clone(), subnet: self.spec.prefix };
+        let steps = Steps::of(
+            async |_| Ok(self.read().await?),
+            |found, _| found.is_some_and(|found| found.ready && found.prefixes == BTreeSet::from([self.spec.prefix])),
+            async |found, request| match found {
+                None => Ok(sent(networks.create_subnet(&self.spec, &self.owner, request).await?)),
+                Some(found) => mismatched(&target, found),
+            },
+            async |operation| self.network.status(operation).await,
+        );
+        let birth = if self.existing.is_some() || networks.is_default_subnet(&self.spec) { OperationAction::Adopt } else { OperationAction::Create };
+        run.ensure((&target, birth, false), steps).await
+    }
 
-    pub(super) fn routes(&self, subnet: &networks::Network) -> Routes { Routes::of(self.networks, self.spec.parent, subnet, &self.owner) }
+    pub(super) async fn delete(&self, expected: &networks::Network, request: uuid::Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.network.networks.delete_subnet(&self.spec, expected, &self.owner, request).await
+    }
+
+    pub(super) fn routes(&self, subnet: &networks::Network) -> Routes { Routes::of(&self.network.networks, self.spec.parent, subnet, &self.owner) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn mismatched(target: &OperationTarget, found: &networks::Network) -> Result<zirbana_compute::Submission, DeploymentError> {
+    (!found.ready).then(|| submission(None, None)).ok_or_else(|| refused(target, "has no native resource matching the declaration"))
 }

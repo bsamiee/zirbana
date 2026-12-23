@@ -52,8 +52,8 @@ impl<'definition> Inputs<'definition> {
                 Desired {
                     applications: placed.processes.into_iter().map(|run| run.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
+                    instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).collect(),
                     hosted: placed.resources.instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect(),
-                    instances: placed.resources.instances.into_iter().map(|instance| instance.name().clone()).collect(),
                     public_domains: placed.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| route.address.fqdn.clone()).collect(),
                 }
             }

@@ -7,8 +7,8 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::Edge;
 use zirbana_docker::{Docker, Project};
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::environment::Snapshot;
+use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::report::{Effect, Location, Outcome};
 use super::unavailable;
@@ -18,6 +18,7 @@ use crate::accounts::compute::AssetDetails;
 use crate::accounts::requirements::{Scope, required};
 use crate::host::Host;
 use crate::network::Topology;
+use crate::provisioning::Provisioning;
 use crate::record::Deployed;
 
 // --- [DISCOVERY] -----------------------------------------------------------------------
@@ -36,7 +37,7 @@ pub(crate) fn undeclared<'state>(state: &'state Snapshot<Deployed>, named: &Envi
         _ => true,
     };
     let targets = state.journal().iter().map(|(id, _)| &id.target).filter(|target| !declared(target));
-    targets.unique_by(|target| target.to_string()).filter(|target| state.journal().current(target).is_some()).sorted_by_key(|target| rank(target)).collect()
+    targets.unique_by(ToString::to_string).filter(|target| state.journal().current(target).is_some()).sorted_by_key(|target| rank(target)).collect()
 }
 
 const fn rank(target: &OperationTarget) -> u8 {
@@ -113,7 +114,7 @@ impl Resources<'_> {
         let (resource, attached) = match target {
             OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::Address(_) => {
                 let found = crate::storage::find(self.recorded, self.accounts, state, target).await?;
-                let attached = found.as_ref().and_then(|found| found.observed.attachments()).and_then(|attached| attached.first()).map(|attached| attached.machine.clone());
+                let attached = found.as_ref().and_then(|found| found.observed.attachments().first()).map(|attached| attached.machine.clone());
                 let described = found.map(|found| match found.observed {
                     AssetDetails::Address(address) => address.ip.map_or(found.identity.id, |ip| ip.to_string()),
                     AssetDetails::Disk(disk) => disk.bytes.map_or_else(|| found.identity.id.clone(), |bytes| format!("{} of {}", found.identity.id, bytesize::ByteSize(bytes))),
@@ -151,19 +152,16 @@ impl Resources<'_> {
 
     // --- [REMOVAL]
 
-    pub(super) async fn remove<'docker>(
-        &self,
-        target: &OperationTarget,
-        dockers: impl IntoIterator<Item = &'docker Docker>,
-        claim: &mut Claim<'_, Deployed>,
-        (revision, deadline): (Revision, tokio::time::Instant),
-    ) -> Result<OperationId, DeploymentError> {
+    pub(super) async fn remove<'docker>(&self, target: &OperationTarget, dockers: impl IntoIterator<Item = &'docker Docker>, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
         match target {
             OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::Address(_) =>
-                crate::storage::remove(self.recorded, self.accounts, target, claim, (revision, deadline)).await,
-            OperationTarget::ManagedDatabase(_) => crate::hosted::remove(self.accounts, target, claim, (revision, deadline)).await,
-            OperationTarget::Tunnel { .. } => crate::ingress::edge::remove((self.recorded, self.project), self.accounts, dockers, target, (claim, revision)).await,
-            _ => Box::pin(self.topology().remove(target, claim, revision, deadline)).await,
+                Box::pin(crate::storage::remove(self.recorded, self.accounts, target, run)).await,
+            OperationTarget::ManagedDatabase(_) => {
+                let deadline = run.deadline.unwrap_or_else(tokio::time::Instant::now);
+                crate::hosted::remove(self.accounts, target, run.claim, (run.revision, deadline)).await
+            }
+            OperationTarget::Tunnel { .. } => crate::ingress::edge::remove((self.recorded, self.project), self.accounts, dockers, target, run).await,
+            _ => Box::pin(self.topology().remove(target, run)).await,
         }
     }
 }

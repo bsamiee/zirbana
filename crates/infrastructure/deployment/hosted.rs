@@ -15,6 +15,7 @@ use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
 use zirbana::service::Form;
+use zirbana_accounts::Progress;
 use zirbana_managed_databases::servers::digitalocean::{PoolSpec, Servers};
 use zirbana_managed_databases::servers::{Connection, Endpoint, Engine, Server, ServerProvider, ServerSpec};
 use zirbana_placement::catalog::Generated;
@@ -27,6 +28,7 @@ use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::accounts::Accounts;
+use crate::provisioning::{Provisioning, Steps, submission};
 use crate::record::{CredentialKind, Deployed, draw_credentials};
 use crate::services::postgres::DatabaseRequest;
 use crate::shares::{credentials, postgres_server, raised, recorded_roles, refused};
@@ -276,26 +278,24 @@ pub(crate) async fn find(accounts: &Accounts, state: &Snapshot<Deployed>, target
 }
 
 pub(crate) async fn remove(accounts: &Accounts, target: &OperationTarget, claim: &mut Claim<'_, Deployed>, (revision, deadline): (Revision, Instant)) -> Result<OperationId, DeploymentError> {
+    let held = recorded(accounts, claim.state(), target)?;
     let found = find(accounts, claim.state(), target).await?;
-    let owner = recorded(accounts, claim.state(), target)?;
-    let id = crate::network::withdrawn(claim, target, revision).await?;
-    claim.intend(&id, Timestamp::now(), None).await?;
-    if let Some((found, (servers, (_, owner), _))) = found.zip(owner) {
-        let deleting = async {
-            let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
-            let deleted = servers.delete(&found.id, owner).await;
-            crate::network::answered(claim, &id, deleted).await?;
-            while servers.read(&found.id).await?.is_some() {
-                sleep(delays.next().unwrap_or_default()).await;
+    let run = &mut Provisioning { claim, revision, deadline: Some(deadline) };
+    let steps = Steps::of(
+        async |_| match (&held, &found) {
+            (Some((servers, ..)), Some(found)) => Ok(servers.read(&found.id).await?),
+            _ => Ok(None),
+        },
+        |found, _| found.is_none(),
+        async |found, _| {
+            if let Some(((servers, (_, owner), _), found)) = held.as_ref().zip(found) {
+                servers.delete(&found.id, *owner).await?;
             }
-            Ok::<_, DeploymentError>(())
-        };
-        timeout_at(deadline, deleting)
-            .await
-            .map_err(|_| DeploymentError::Destination { name: target.to_string(), reason: "the provider has not confirmed its removal before the deadline".to_owned() })??;
-    }
-    claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
-    Ok(id)
+            Ok(submission(None, None))
+        },
+        async |_| Ok(Progress::Finished),
+    );
+    run.retire(target, steps).await
 }
 
 fn recorded(accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<(Servers, (String, Uuid), Option<String>)>, DeploymentError> {
