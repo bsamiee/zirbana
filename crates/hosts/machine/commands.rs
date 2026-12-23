@@ -1,4 +1,6 @@
 use core::iter;
+use core::pin::Pin;
+use core::task::{Poll, ready};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
@@ -7,9 +9,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use bytes::Bytes;
-use futures::future::OptionFuture;
+use futures::future::{FusedFuture, OptionFuture};
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt, future, stream};
+use futures::{FutureExt, Stream, StreamExt, future, stream};
 use itertools::Itertools;
 use tokio::io::AsyncRead;
 use tokio::process::Command;
@@ -79,20 +81,34 @@ impl Machine {
             Self::Local => {
                 let failed = |source| self.unstarted(&words, source);
                 let mut child = local(&invocation).map_err(failed)?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(failed)?;
-                let reading = child.stdout.take().ok_or_else(|| failed(io::ErrorKind::BrokenPipe.into()))?;
+                let mut reading = ReaderStream::new(child.stdout.take().ok_or_else(|| failed(io::ErrorKind::BrokenPipe.into()))?);
                 let (host, line) = (self.host().into_owned(), describe(&words));
-                let ended = stream::once(async move {
+                let ended = async move {
                     match child.wait_with_output().await {
-                        Ok(output) if output.status.success() => None,
-                        Ok(output) => Some(Err(MachineError::Ended { host, command: line, status: output.status, stderr: String::from_utf8_lossy_owned(output.stderr) })),
-                        Err(source) => Some(Err(MachineError::Start { host, command: line, source })),
+                        Ok(output) if output.status.success() => Ok(()),
+                        Ok(output) => Err(MachineError::Ended { host, command: line, status: output.status, stderr: String::from_utf8_lossy_owned(output.stderr) }),
+                        Err(source) => Err(MachineError::Start { host, command: line, source }),
+                    }
+                };
+                let mut ended = Box::pin(ended.fuse());
+                let mut failure = None;
+                Ok(stream::poll_fn(move |cx| {
+                    if let Poll::Ready(result) = ended.as_mut().poll(cx) {
+                        failure = result.err();
+                    }
+                    match ready!(Pin::new(&mut reading).poll_next(cx)) {
+                        Some(bytes) => Poll::Ready(Some(bytes.map_err(MachineError::from))),
+                        None if ended.is_terminated() => Poll::Ready(failure.take().map(Err)),
+                        None => Poll::Pending,
                     }
                 })
-                .filter_map(core::future::ready);
-                Ok(stream::select(ReaderStream::new(reading).map_err(MachineError::from), ended).boxed())
+                .boxed())
             }
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Ok(ReaderStream::new(client.process(&invocation).await?.fail_on_exit_status()).map_err(MachineError::from).boxed()),
+            Self::Ssh(client) => {
+                let process = client.process(&invocation).await?.without_input().fail_on_exit_status();
+                Ok(ReaderStream::new(process).map(|bytes| bytes.map_err(MachineError::from)).boxed())
+            }
         }
     }
 
@@ -103,7 +119,7 @@ impl Machine {
         }
     }
 
-    fn elevated(&self, words: &[OsString], privilege: Privilege) -> Vec<OsString> {
+    pub(super) fn elevated(&self, words: &[OsString], privilege: Privilege) -> Vec<OsString> {
         #[cfg(feature = "ssh")]
         const SUDO: [&str; 4] = ["sh", "-c", r#"test "$(id -u)" -eq 0 && exec "$@"; exec sudo -n "$@""#, "sh"];
         let prefix: &[&str] = match self {
@@ -119,10 +135,10 @@ impl Machine {
         prefix.iter().map(OsString::from).chain(words.iter().cloned()).collect()
     }
 
-    fn unstarted(&self, words: &[OsString], source: io::Error) -> MachineError { MachineError::Start { host: self.host().into_owned(), command: describe(words), source } }
+    pub(super) fn unstarted(&self, words: &[OsString], source: io::Error) -> MachineError { MachineError::Start { host: self.host().into_owned(), command: describe(words), source } }
 }
 
-fn local(invocation: &[OsString]) -> io::Result<Command> {
+pub(super) fn local(invocation: &[OsString]) -> io::Result<Command> {
     let (program, arguments) = invocation.split_first().ok_or(io::ErrorKind::InvalidInput)?;
     let mut command = Command::new(program);
     command.args(arguments).kill_on_drop(true);

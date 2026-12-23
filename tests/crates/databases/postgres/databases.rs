@@ -145,7 +145,7 @@ fn login_reconciliation_preserves_foreign_roles_and_precedes_database_work() -> 
         ("shop_db", RoleState::Terminating, Some(15)),
         ("shop_db_owner", RoleState::Active, None),
         ("shop_db_read", RoleState::Disabled, Some(9)),
-        (PORTFOLIO, RoleState::Active, Some(15)),
+        (PORTFOLIO, RoleState::Active, Some(16)),
         (MIGRATOR, RoleState::PasswordMismatch, None),
         ("portfolio_db_read", RoleState::Active, None),
         ("occupied_db", RoleState::Foreign, None),
@@ -183,8 +183,8 @@ fn login_reconciliation_preserves_foreign_roles_and_precedes_database_work() -> 
         .collect::<BTreeMap<_, _>>();
     assert_eq!(
         limited,
-        [("adoptable_db", 15), ("adoptable_db_read", 3), ("new_db", 15), ("new_db_read", 3), ("occupied_db_read", 3), (MIGRATOR, 2), ("portfolio_db_read", 3), ("shop_db_read", 3)].into(),
-        "fourteen backends and one direct maintenance session for each runtime role, with known matching limits retained"
+        [("adoptable_db", 16), ("adoptable_db_read", 3), ("new_db", 16), ("new_db_read", 3), ("occupied_db_read", 3), (MIGRATOR, 2), ("portfolio_db_read", 3), ("shop_db_read", 3)].into(),
+        "distribute the remaining slots among runtime roles and retain matching limits"
     );
     assert!(
         database_steps.iter().all(|step| matches!(step.target(), ChangeTarget::Database(database) if database != "old_db")),

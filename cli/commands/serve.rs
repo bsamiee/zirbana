@@ -4,7 +4,6 @@ use std::process::ExitCode;
 use futures::FutureExt;
 use tokio::net::TcpListener;
 use tokio::signal::unix::SignalKind;
-use tokio::task::LocalSet;
 use zirbana::app::process::Stop;
 use zirbana_mcp::Server;
 use zirbana_telemetry::OtlpReceiver;
@@ -23,7 +22,7 @@ pub(super) fn mcp(project: Project) -> Result<ExitCode, CliError> {
     let host = project.host()?;
     serving(async {
         let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
-        Ok(Box::pin(LocalSet::new().run_until(Server::new(host, within).serve_stdio(stopped.map(|_| ())))).await?)
+        Ok(Box::pin(Server::new(host, within).serve_stdio(stopped.map(|_| ()))).await?)
     })
 }
 

@@ -1,20 +1,39 @@
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 use itertools::Itertools;
+use serde::Serialize;
 use zirbana::names::Name;
 use zirbana::network::Subnet;
 use zirbana_accounts::Progress;
+use zirbana_compute::Identity;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationId, OperationTarget};
+use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::networks::Network;
-use zirbana_virtual_networks::peerings::Peering;
-use zirbana_virtual_networks::routes::Routes;
+use zirbana_virtual_networks::routes::{NextHop, Route, Routes};
 
+use super::nat::default_route;
 use super::provider_network::ProviderNetwork;
 use super::routes::SubnetRoutes;
-use super::{Topology, refuse};
+use super::{Topology, refuse, routes};
 use crate::DeploymentError;
 use crate::provisioning::{Provisioning, Resource, Steps, allocation, recorded, refused, submission};
 use crate::record::Deployed;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(transparent)]
+struct SubnetRemoval {
+    #[serde(skip)]
+    parent: Network,
+    #[serde(skip)]
+    metadata_only: bool,
+    subnet: Network,
+}
+
+impl Resource for SubnetRemoval {
+    fn identity(&self) -> Identity { self.subnet.identity() }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -22,13 +41,20 @@ impl Topology<'_> {
     pub(crate) async fn find(&self, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
         let network = match target {
             OperationTarget::VirtualNetwork(network) | OperationTarget::Subnet { network, .. } | OperationTarget::Nat { network, .. } => network,
-            OperationTarget::Peering { .. } => return Ok(recorded::<Peering>(state, target)?.map(|held| held.identity().id)),
+            OperationTarget::Peering { .. } => return super::peering::find(self, state, target).await,
             _ => return Ok(None),
         };
         let vpc = self.provider_network(network).await?;
         let found = match target {
             OperationTarget::Nat { subnet, .. } => return Ok(super::nat::find(self, &vpc, state, *subnet).await?.map(|gateway| gateway.id)),
-            OperationTarget::Subnet { subnet, .. } => segment(&vpc, *subnet).await?.map(|(_, found)| found),
+            OperationTarget::Subnet { subnet, .. } => match segment(&vpc, *subnet).await? {
+                Some((parent, found)) => {
+                    let parent_target = vpc.target();
+                    allocation(state, &parent_target)?.map_or(Ok(()), |held| held.check(&parent_target, Some(&parent)))?;
+                    Some(found)
+                }
+                None => None,
+            },
             _ => vpc.read().await?,
         };
         allocation(state, target)?.map_or(Ok(()), |held| held.check(target, found.as_ref()))?;
@@ -40,7 +66,13 @@ impl Topology<'_> {
             OperationTarget::Peering { .. } => super::peering::disconnect(self, run, target).await,
             OperationTarget::Nat { network, subnet } => {
                 let vpc = self.provider_network(network).await?;
-                clear_routes(&vpc, *subnet, run, |destination| destination == IpNet::V4(Ipv4Net::default())).await?;
+                if let Some(gateway) = recorded::<NatGateway>(run.state(), target)? {
+                    let destination = default_route();
+                    let route = recorded::<Route>(run.state(), &routes::target(network, *subnet, destination))?;
+                    if route.is_some_and(|route| route.next_hop == Some(NextHop::NatGateway(gateway.id))) {
+                        clear_routes(&vpc, *subnet, run, |candidate| candidate == destination).await?;
+                    }
+                }
                 let state = run.state().clone();
                 let steps = Steps::of(
                     async |_| super::nat::find(self, &vpc, &state, *subnet).await,
@@ -59,13 +91,31 @@ impl Topology<'_> {
                 let vpc = self.provider_network(network).await?;
                 clear_routes(&vpc, *subnet, run, |_| true).await?;
                 remove_table(&vpc, *subnet, run).await?;
-                let declared = undeclared(*subnet);
+                let fallback = undeclared(*subnet);
+                let declared = vpc.declared_subnet(*subnet).unwrap_or(&fallback);
+                let parent_target = vpc.target();
+                let ownership = allocation(run.state(), &parent_target)?;
                 let steps = Steps::of(
-                    async |_| Ok(segment(&vpc, *subnet).await?.map(|(_, found)| found)),
+                    async |_| {
+                        let Some(parent) = vpc.read().await? else { return Ok(None) };
+                        ownership.as_ref().map_or(Ok(()), |held| held.check(&parent_target, Some(&parent)))?;
+                        let child = vpc.subnet(&parent, declared);
+                        Ok(match child.read().await? {
+                            Some(native) => Some(SubnetRemoval { parent, metadata_only: false, subnet: native }),
+                            None => child.metadata().await?.map(|id| {
+                                let native = Network { id: id.clone(), identity: id, revision: None, prefixes: [*subnet].into(), ready: false };
+                                SubnetRemoval { parent, metadata_only: true, subnet: native }
+                            }),
+                        })
+                    },
                     |found, _| found.is_none(),
-                    async |found, request| match vpc.read().await?.zip(found) {
-                        Some((parent, found)) => Ok(submission(None, vpc.subnet(&parent, &declared).delete(found, request).await?)),
-                        None => Ok(submission(None, None)),
+                    async |found, request| {
+                        let operation = match found {
+                            Some(found) if found.metadata_only => vpc.subnet(&found.parent, declared).forget(request).await.map(|()| None)?,
+                            Some(found) => vpc.subnet(&found.parent, declared).delete(&found.subnet, request).await?,
+                            None => None,
+                        };
+                        Ok(submission(None, operation))
                     },
                     async |operation| vpc.status(operation).await,
                 );
@@ -164,7 +214,8 @@ async fn routes(vpc: &ProviderNetwork<'_>, prefix: IpNet, needed: bool) -> Resul
 
 async fn segment(vpc: &ProviderNetwork<'_>, prefix: IpNet) -> Result<Option<(Network, Network)>, DeploymentError> {
     let Some(parent) = vpc.read().await? else { return Ok(None) };
-    let found = vpc.subnet(&parent, &undeclared(prefix)).read().await?;
+    let fallback = undeclared(prefix);
+    let found = vpc.subnet(&parent, vpc.declared_subnet(prefix).unwrap_or(&fallback)).read().await?;
     Ok(found.map(|found| (parent, Network { revision: None, ..found })))
 }
 

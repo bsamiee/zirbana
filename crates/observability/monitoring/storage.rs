@@ -1,12 +1,9 @@
-use core::ops::RangeInclusive;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-
-use crate::probes::{CheckResult, ProbeIdentity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,45 +51,6 @@ impl MonitoringStore {
     }
 
     fn writer(&self) -> Result<&SqlitePool, StoreError> { self.pool.as_ref().filter(|_| self.writable).ok_or(StoreError::ReadOnly) }
-
-    // --- [CHECKS]
-
-    pub async fn record_result(&self, probe: ProbeIdentity<'_>, result: &CheckResult) -> Result<(), StoreError> {
-        sqlx::query("INSERT OR REPLACE INTO check_result (namespace, environment, name, location, started, failure) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
-            .bind(probe.namespace)
-            .bind(probe.environment)
-            .bind(probe.name)
-            .bind(probe.location)
-            .bind(nanoseconds(result.started))
-            .bind(&result.failure)
-            .execute(self.writer()?)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn delete_results_before(&self, oldest: Timestamp) -> Result<u64, StoreError> {
-        Ok(sqlx::query("DELETE FROM check_result WHERE started < ?").bind(nanoseconds(oldest)).execute(self.writer()?).await?.rows_affected())
-    }
-
-    pub async fn check_results(&self, probe: ProbeIdentity<'_>, range: RangeInclusive<Timestamp>) -> Result<Vec<CheckResult>, StoreError> {
-        let Some(pool) = &self.pool else { return Ok(Vec::new()) };
-        let rows = sqlx::query_as::<_, (i64, Option<String>)>(
-            "SELECT started, failure FROM check_result
-             WHERE namespace = ?1 AND environment = ?2 AND name = ?3 AND location = ?4 AND started BETWEEN ?5 AND ?6 ORDER BY started",
-        )
-        .bind(probe.namespace)
-        .bind(probe.environment)
-        .bind(probe.name)
-        .bind(probe.location)
-        .bind(nanoseconds(*range.start()))
-        .bind(nanoseconds(*range.end()))
-        .fetch_all(pool)
-        .await?;
-        let result = |(started, failure): (i64, _)| Ok(CheckResult { started: Timestamp::from_nanosecond(started.into()).map_err(|source| sqlx::Error::Decode(source.into()))?, failure });
-        rows.into_iter().map(result).collect()
-    }
-
-    // --- [ALERTS]
 
     pub async fn record_alert(&self, identity: &str, through: Timestamp, firing: bool, payload: &str) -> Result<(), StoreError> {
         let mut transaction = self.writer()?.begin().await?;

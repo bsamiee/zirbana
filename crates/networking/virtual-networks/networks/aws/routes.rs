@@ -28,7 +28,9 @@ struct Tables(Vec<types::RouteTable>);
 impl Tables {
     fn main(&self) -> impl Iterator<Item = &types::RouteTable> { self.0.iter().filter(|table| table.associations().iter().any(|association| association.main() == Some(true))) }
 
-    fn managed(&self, owner: &str) -> Option<&types::RouteTable> { self.0.iter().find(|table| is_owned(table.tags(), owner)) }
+    fn managed(&self, owner: &str) -> Result<Option<&types::RouteTable>, ProviderError> {
+        self.0.iter().filter(|table| is_owned(table.tags(), owner)).at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, owner))
+    }
 }
 
 enum Target {
@@ -47,7 +49,7 @@ impl RouteProvider for SubnetRoutes {
 
     async fn read(&self) -> Result<RouteTable, ProviderError> {
         let tables = self.tables().await?;
-        let managed = tables.managed(&self.owner);
+        let managed = tables.managed(&self.owner)?;
         let associated = tables.0.iter().flat_map(|table| table.associations().iter().filter(|held| held.subnet_id() == Some(&self.subnet)).map(move |held| (table, held))).next();
         let attached = associated.map(|(table, association)| {
             let ready = association.association_state().and_then(|status| status.state()) == Some(&RouteTableAssociationStateCode::Associated);
@@ -69,17 +71,21 @@ impl RouteProvider for SubnetRoutes {
 
     // --- [ROUTES]
 
-    async fn put(&self, table: Option<&TableIdentity>, _: Option<&Route>, destination: IpNet, next_hop: &NextHop, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn put(&self, table: Option<&TableIdentity>, current: Option<&Route>, destination: IpNet, next_hop: &NextHop, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let target = match next_hop {
             NextHop::Interface(interface) => Target::Interface(interface.clone()),
             NextHop::Peering(peering) => Target::Peering(peering.clone()),
             NextHop::Address(_) | NextHop::Machine(_) | NextHop::NatGateway(_) => return Err(self.refused("a VPC route needs a network interface or a peering")),
         };
-        self.write(&self.tables().await?, &table.ok_or_else(|| missing(&self.owner))?.id, destination, target).await.map(|()| None)
+        let (tables, table) = (self.tables().await?, table.ok_or_else(|| missing(&self.owner))?);
+        self.route_unchanged(&tables, table, destination, current)?;
+        self.write(&tables, &table.id, destination, target).await.map(|()| None)
     }
 
     async fn remove(&self, table: Option<&TableIdentity>, held: &Route, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (tables, table) = (self.tables().await?, &table.ok_or_else(|| missing(&self.owner))?.id);
+        let (tables, table) = (self.tables().await?, table.ok_or_else(|| missing(&self.owner))?);
+        self.route_unchanged(&tables, table, held.destination, Some(held))?;
+        let table = &table.id;
         let gateway = tables.main().flat_map(types::RouteTable::routes).find(|native| range(native) == Some(&held.destination.to_string())).and_then(internet_gateway);
         match gateway {
             Some(gateway) => self.write(&tables, table, held.destination, Target::InternetGateway(gateway.to_owned())).await,
@@ -103,7 +109,8 @@ impl RouteProvider for SubnetRoutes {
 
     async fn attach(&self, table: Option<&TableIdentity>, _: &[Machine<'_>], _: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {
         let tables = self.tables().await?;
-        let managed = tables.managed(&self.owner).ok_or_else(|| missing(&self.owner))?;
+        let id = &table.ok_or_else(|| missing(&self.owner))?.id;
+        let managed = tables.managed(&self.owner)?.filter(|managed| managed.route_table_id() == Some(id)).ok_or_else(|| missing(&self.owner))?;
         managed.associations().is_empty().ok_or_else(|| self.refused("the route table is associated with another subnet or gateway"))?;
         let inherits_lists = tables.main().flat_map(types::RouteTable::routes).any(|native| native.destination_prefix_list_id().is_some());
         (!inherits_lists).ok_or_else(|| self.refused("associating the table would remove inherited prefix list routes"))?;
@@ -111,7 +118,6 @@ impl RouteProvider for SubnetRoutes {
         let ready = routes.iter().filter(|route| route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
         inherited.iter().all(|route| ready.contains(&route.destination)).ok_or_else(|| self.refused("associating the table would remove inherited routes"))?;
         let occupied = managed.routes().iter().filter_map(range).collect::<BTreeSet<_>>();
-        let id = &table.ok_or_else(|| missing(&self.owner))?.id;
         for native in tables.main().flat_map(types::RouteTable::routes) {
             if let Some((destination, gateway)) = destination(native, id)?.zip(internet_gateway(native))
                 && !occupied.contains(destination.to_string().as_str())
@@ -167,9 +173,12 @@ impl RouteProvider for SubnetRoutes {
 }
 
 impl SubnetRoutes {
-    async fn tables(&self) -> Result<Tables, ProviderError> {
-        let request = self.networks.client.describe_route_tables().filters(filter("vpc-id", &self.network)).into_paginator().items();
-        request.send().try_collect().await.map(Tables).map_err(read_error("read VPC route tables"))
+    async fn tables(&self) -> Result<Tables, ProviderError> { self.networks.route_tables(&self.network).await.map(Tables) }
+
+    fn route_unchanged(&self, tables: &Tables, table: &TableIdentity, destination: IpNet, expected: Option<&Route>) -> Result<(), ProviderError> {
+        let managed = tables.managed(&self.owner)?.filter(|managed| managed.route_table_id() == Some(&table.id)).ok_or_else(|| missing(&self.owner))?;
+        let observed = routes(managed, true).filter_ok(|route| route.destination == destination).collect::<Result<Vec<_>, _>>()?;
+        observed.iter().eq(expected).ok_or_else(|| self.refused("the route changed before the request"))
     }
 
     async fn write(&self, tables: &Tables, table: &str, destination: IpNet, target: Target) -> Result<(), ProviderError> {
@@ -198,6 +207,13 @@ impl SubnetRoutes {
         let interfaces = self.networks.client.describe_network_interfaces().set_filters(Some(filters)).into_paginator().items().send().try_collect().await;
         let interfaces = interfaces.map_err(read_error("read gateway network interfaces"))?;
         interfaces.into_iter().exactly_one().map_err(|_| refused(machine.id, "the gateway must have exactly one interface in the selected subnet"))
+    }
+}
+
+impl Networks {
+    pub(super) async fn route_tables(&self, network: &str) -> Result<Vec<types::RouteTable>, ProviderError> {
+        let request = self.client.describe_route_tables().filters(filter("vpc-id", network)).into_paginator().items();
+        request.send().try_collect().await.map_err(read_error("read VPC route tables"))
     }
 }
 

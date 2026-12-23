@@ -1,10 +1,9 @@
 use core::fmt::Display;
 use core::num::NonZero;
 use std::ffi::OsString;
-use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::thread;
+use std::{io, thread};
 
 use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
@@ -76,9 +75,12 @@ pub struct Host {
 }
 
 impl Host {
-    pub(crate) fn register(&self, project: &Project) -> io::Result<()> {
-        let folder = EngineHome::User(&self.home).path(Location::CheckoutFolder { project: &project.name });
-        zirbana_filesystem::replace(&folder, 0o644, self.root.as_os_str().as_encoded_bytes())
+    pub(crate) async fn register(&self, project: &Project) -> Result<Lock, DeploymentError> {
+        let home = EngineHome::User(&self.home);
+        let guard = lock(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await?;
+        let folder = home.path(Location::CheckoutFolder { project: &project.name });
+        zirbana_filesystem::replace(&folder, 0o644, self.root.as_os_str().as_encoded_bytes())?;
+        Ok(guard)
     }
 
     pub(crate) fn records(&self, project: &Project) -> PathBuf { EngineHome::User(&self.home).path(Location::Checkout { project: &project.name }) }
@@ -171,25 +173,19 @@ impl Run {
     async fn drive<T, E>(&mut self, deadline: Option<(Duration, Instant)>, stopped: impl FnOnce(Cancel) -> Result<T, E>, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E> {
         tokio::select! {
             biased;
-            cancel = self.stop(deadline) => stopped(cancel),
+            cancel = stop(self.cancellation.as_ref(), self.signals.as_mut(), deadline) => stopped(cancel),
             done = Box::pin(async { work().await }) => done,
         }
     }
 
-    pub(crate) async fn interrupted(&mut self) -> Cancel { self.stop(self.budget()).await }
+    pub(crate) async fn interrupted(&mut self) -> Cancel {
+        let deadline = self.budget();
+        stop(self.cancellation.as_ref(), self.signals.as_mut(), deadline).await
+    }
 
-    async fn stop(&mut self, deadline: Option<(Duration, Instant)>) -> Cancel {
-        let expired = OptionFuture::from(deadline.map(async |(stated, end)| {
-            sleep_until(end).await;
-            stated
-        }));
-        tokio::select! {
-            biased;
-            Some(()) = OptionFuture::from(self.cancellation.as_ref().map(CancellationToken::cancelled)) => Cancel::Requested,
-            Some(stated) = expired => Cancel::Timeout(stated),
-            Some(received) = OptionFuture::from(self.signals.as_mut().map(Signals::received)) => Cancel::Signal(received),
-            else => core::future::pending().await,
-        }
+    pub(crate) async fn cancelled(&self) -> DeploymentError {
+        let cancel = stop(self.cancellation.as_ref(), None, self.budget()).await;
+        DeploymentError::Ended { command: self.command, cancel }
     }
 
     fn budget(&self) -> Option<(Duration, Instant)> {
@@ -200,6 +196,20 @@ impl Run {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn stop(token: Option<&CancellationToken>, signals: Option<&mut Signals>, deadline: Option<(Duration, Instant)>) -> Cancel {
+    let expired = OptionFuture::from(deadline.map(async |(stated, end)| {
+        sleep_until(end).await;
+        stated
+    }));
+    tokio::select! {
+        biased;
+        Some(()) = OptionFuture::from(token.map(CancellationToken::cancelled)) => Cancel::Requested,
+        Some(stated) = expired => Cancel::Timeout(stated),
+        Some(received) = OptionFuture::from(signals.map(Signals::received)) => Cancel::Signal(received),
+        else => core::future::pending().await,
+    }
+}
 
 pub(crate) async fn store(backend: &Name, bucket: &ExistingBucket, held: &std::collections::BTreeMap<String, SecretString>) -> Result<Store, DeploymentError> {
     if !bucket.supports_conditional_writes() {
@@ -231,8 +241,6 @@ pub(crate) async fn store(backend: &Name, bucket: &ExistingBucket, held: &std::c
 }
 
 pub fn processors() -> Result<NonZero<usize>, DeploymentError> { thread::available_parallelism().map_err(|source| DeploymentError::Io { operation: Operation::Count, source }) }
-
-pub fn ignore_broken_pipe(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
 pub(crate) async fn lock(path: PathBuf, access: Access) -> Result<Lock, DeploymentError> { Ok(task::spawn_blocking(move || Lock::acquire(&path, access)).await.map_err(io::Error::from)??) }
 

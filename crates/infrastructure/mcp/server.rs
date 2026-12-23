@@ -10,9 +10,11 @@ use rmcp::model::{
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
     UpdateTaskParams,
 };
-use rmcp::service::{Peer, RequestContext, RoleServer};
+use rmcp::service::{Peer, QuitReason, RequestContext, RoleServer, ServerInitializeError, serve_server_with_ct};
 use rmcp::task_manager::{DEFAULT_TASK_TTL_MS, TaskExit, TaskManager, TaskOptions};
+use rmcp::transport::IntoTransport;
 use rmcp::{ErrorData, ServerHandler};
+use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zirbana::app::process::Stop;
@@ -24,34 +26,85 @@ use crate::tools::{self, Answer, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+pub struct Server {
+    host: Host,
+    within: Option<Duration>,
+}
+
 #[derive(Clone, derive_more::Debug)]
-#[debug("Server")]
-pub struct Server(Rc<State>);
+#[debug("Session")]
+pub(crate) struct Session(Rc<State>);
 
 struct State {
     host: Host,
     within: Option<Duration>,
-    router: ToolRouter<Server>,
+    router: ToolRouter<Session>,
     stopped: CancellationToken,
     children: TaskTracker,
     tasks: TaskManager,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("could not open the MCP transport")]
+    Initialize(#[source] Box<ServerInitializeError>),
+    #[error("the MCP transport task ended")]
+    Serve(#[from] tokio::task::JoinError),
+    #[error("the MCP transport stopped unexpectedly")]
+    Stopped,
+}
+
 impl Server {
     #[must_use]
-    pub fn new(host: Host, within: Option<Duration>) -> Self {
-        Self(Rc::new(State { host, within, router: tools::router(), stopped: CancellationToken::new(), children: TaskTracker::new(), tasks: TaskManager::new() }))
+    pub const fn new(host: Host, within: Option<Duration>) -> Self { Self { host, within } }
+
+    pub async fn serve<E, A>(self, transport: impl IntoTransport<RoleServer, E, A>, shutdown: impl Future<Output = ()>) -> Result<(), TransportError>
+    where E: core::error::Error + Send + Sync + 'static {
+        LocalSet::new()
+            .run_until(async {
+                let session = Session(Rc::new(State {
+                    host: self.host,
+                    within: self.within,
+                    router: tools::router(),
+                    stopped: CancellationToken::new(),
+                    children: TaskTracker::new(),
+                    tasks: TaskManager::new(),
+                }));
+                let stopped = &session.0.stopped;
+                let listening = async {
+                    match serve_server_with_ct(session.clone(), transport, stopped.clone()).await {
+                        Ok(service) => match service.waiting().await? {
+                            QuitReason::JoinError(error) => Err(error.into()),
+                            QuitReason::Cancelled | QuitReason::Closed => Ok(()),
+                            _ => Err(TransportError::Stopped),
+                        },
+                        Err(ServerInitializeError::Cancelled | ServerInitializeError::ConnectionClosed(_)) => Ok(()),
+                        Err(error) => Err(TransportError::Initialize(Box::new(error))),
+                    }
+                };
+                let mut listening = pin!(listening);
+                let result = tokio::select! {
+                    result = &mut listening => result,
+                    () = shutdown => {
+                        stopped.cancel();
+                        listening.await
+                    }
+                };
+                stopped.cancel();
+                session.0.children.close();
+                session.0.children.wait().await;
+                session.0.tasks.shutdown();
+                result
+            })
+            .await
     }
 
-    pub(crate) fn stopped(&self) -> CancellationToken { self.0.stopped.clone() }
+    #[cfg(feature = "stdio")]
+    pub async fn serve_stdio(self, shutdown: impl Future<Output = ()>) -> Result<(), TransportError> { self.serve(rmcp::transport::io::stdio_pipes(), shutdown).await }
+}
 
-    pub(crate) async fn close(&self) {
-        self.0.stopped.cancel();
-        self.0.children.close();
-        self.0.children.wait().await;
-        self.0.tasks.shutdown();
-    }
-
+impl Session {
     pub(crate) async fn run<T>(
         &self,
         command: &'static str,
@@ -60,10 +113,14 @@ impl Server {
         work: impl AsyncFnOnce(&mut Run, &Host) -> Result<T, DeploymentError>,
     ) -> Result<T, DeploymentError> {
         let State { host, within: limit, .. } = self.0.as_ref();
-        let root = directory.map_or_else(|| Ok(host.root.clone()), |path| fs_err::canonicalize(host.root.join(path)))?;
-        let host = Host { root, started: Timestamp::now(), ..host.clone() };
-        let mut run = Run::new(command, host.started).with_cancellation(token);
+        let started = Timestamp::now();
+        let mut run = Run::new(command, started).with_cancellation(token);
         run.bound(within.into_iter().chain(*limit).min());
+        let root = match directory {
+            Some(path) => run.bounded(async || fs_err::tokio::canonicalize(host.root.join(path)).await.map_err(DeploymentError::from)).await?,
+            None => host.root.clone(),
+        };
+        let host = Host { root, started, ..host.clone() };
         work(&mut run, &host).await
     }
 
@@ -77,8 +134,11 @@ impl Server {
         let stop = self.0.stopped.child_token();
         let limit = scope.within.into_iter().chain(self.0.within).min();
         let work = {
-            let (server, token) = (self.clone(), stop.clone());
-            async move { Box::pin(server.run(command, scope, token, work)).await.unwrap_or_else(|error| Answer::failed(&error, None)) }
+            let (session, token) = (self.clone(), stop.clone());
+            async move {
+                let directory = scope.directory.clone();
+                Box::pin(session.run(command, scope, token, work)).await.unwrap_or_else(|error| Answer::failed(&error, None)).in_directory(directory.as_deref())
+            }
         };
         match limit.filter(|_| background && context.client_capabilities().is_some_and(|client| client.supports_tasks())) {
             Some(limit) => {
@@ -100,17 +160,17 @@ impl Server {
             None => {
                 let cancelled = context.ct.clone();
                 let answer = self.0.children.spawn_local(async move { observed(work, stop, context, cancelled.cancelled()).await }).await.map_err(internal)?;
-                Ok(answer.result.into())
+                Ok(answer.into_result().into())
             }
         }
     }
 }
 
-impl ServerHandler for Server {
+impl ServerHandler for Session {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_completions().enable_tasks().build())
             .with_server_info(Implementation::new("zirbana", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Operate a backend from its definition. Use directory to select a project relative to the server root. Set within to bound a background task.")
+            .with_instructions("Operate a backend from its definition. Use directory to select a project by path. Set within to bound a background task.")
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> { self.0.router.get(name).cloned() }
@@ -152,19 +212,19 @@ pub(crate) fn internal(error: impl core::fmt::Display) -> ErrorData { ErrorData:
 
 async fn observed(work: impl Future<Output = Answer>, stop: CancellationToken, context: RequestContext<RoleServer>, cancelled: impl Future<Output = ()>) -> Answer {
     let token = context.meta.get_progress_token();
-    notify(&context.peer, token.clone(), 0.0, "Started").await;
-    let mut operation = pin!(work);
-    let answer = tokio::select! {
+    let mut operation = pin!(async {
+        stop.run_until_cancelled(notify(&context.peer, token.clone(), 0.0, "Started")).await.unwrap_or_default();
+        let answer = work.await;
+        stop.run_until_cancelled(notify(&context.peer, token, 1.0, "Finished")).await.unwrap_or_default();
+        answer
+    });
+    tokio::select! {
         answer = &mut operation => answer,
         () = cancelled => {
             stop.cancel();
             operation.await
         }
-    };
-    if !answer.cancelled {
-        notify(&context.peer, token, 1.0, "Finished").await;
     }
-    answer
 }
 
 async fn notify(peer: &Peer<RoleServer>, token: Option<ProgressToken>, progress: f64, message: &str) {

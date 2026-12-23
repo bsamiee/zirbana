@@ -51,10 +51,12 @@ pub enum StateFailure {
 }
 
 impl StateFailure {
+    pub(crate) const fn recorded(revision: Revision) -> Self { Self::Release { revision, reason: "is already in the state history" } }
+
     pub(crate) fn write_uncertain(&self) -> bool {
         match self {
             Self::Independent(_) | Self::Unconditional { .. } => true,
-            Self::Request { status: Some(status), .. } => status.is_server_error() && !matches!(*status, StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED),
+            Self::Request { status: Some(status), .. } => status.is_success() || status.is_server_error() && !matches!(*status, StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED),
             Self::Request { source, .. } => !matches!(**source, SdkError::ConstructionFailure(_)),
             _ => false,
         }

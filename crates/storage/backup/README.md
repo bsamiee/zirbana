@@ -1,6 +1,6 @@
-# Archive repository
+# [ARCHIVE_REPOSITORY]
 
-`zirbana-backup` keeps dated archives of anything in one bucket. Your metadata travels with each archive, and an archive counts only when its size and metadata read back as written.
+`zirbana-backup` keeps dated archives with application metadata in one bucket.
 
 ```rust
 use std::num::NonZero;
@@ -10,16 +10,16 @@ use uuid::Uuid;
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_object_storage::ObjectStorage;
 
-async fn save_orders(storage: ObjectStorage, id: Uuid, file: &Path, bytes: u64) -> Result<(), RepositoryError> {
+async fn save_orders(storage: ObjectStorage, id: Uuid, file: &Path) -> Result<(), RepositoryError> {
     let format = ArchiveFormat { content_type: "application/x-tar", metadata_name: "source" };
     let repository = Repository::<String>::new(storage, "backups".into(), "production/".into(), format);
     let orders = Subject { service: "postgres".into(), name: "orders".into() };
-    let archive = repository.save(&orders, id, &"primary".to_owned(), file, bytes).await?;
-    repository.retain(&archive, NonZero::new(14).unwrap(), NonZero::<usize>::MIN).await
+    repository.save(&orders, id, &"primary".to_owned(), file).await?;
+    repository.retain(&orders, NonZero::new(14).unwrap(), NonZero::<usize>::MIN).await
 }
 ```
 
-- `save` never replaces an archive, and a repeated call with one `id` finds the first upload
-- `discard_unfinished` clears the parts of an interrupted upload before a retry
+- `save` creates the archive only when the key is free and reads back the size and metadata. Repeating the same request returns the existing archive
+- `discard_unfinished` clears the parts of selected interrupted uploads
 - `open` downloads into your file and returns the metadata
-- `retain` counts complete archives alone, so a broken one never pushes out a good one
+- `retain` keeps the newest complete archives for a subject, ordered by storage time and then archive ID

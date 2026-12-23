@@ -38,8 +38,7 @@ pub enum Kind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never \
-    stands where a container's is wanted.")]
+#[schemars(description = "Typed resource identifier serialized as `<kind>:<name>`.")]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Annotation::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
 #[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), name_pattern())))]
 #[display("{KIND}:{name}")]
@@ -85,7 +84,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.")]
+#[schemars(description = "DNS zone identifier serialized as `zone:<domain>`.")]
 #[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain_pattern())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
 #[display("zone:{domain}")]
 pub struct ZoneId {
@@ -102,14 +101,13 @@ impl FromStr for ZoneId {
 
 #[expect(clippy::module_name_repetitions, reason = "`Process` is the process itself")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it \
-    returns.")]
+#[schemars(description = "Reference to a process by app and process name. Use it in route and placement definitions.")]
 #[serde(deny_unknown_fields)]
 #[display("process `{process}` of `{app}`")]
 pub struct ProcessReference {
-    #[schemars(description = "The app that declares it.")]
+    #[schemars(description = "App that declares the process.")]
     pub app: Id<{ Kind::App }>,
-    #[schemars(description = "Its name under that app's `processes`.")]
+    #[schemars(description = "Process name as declared in the app's `processes` map.")]
     pub process: Name,
 }
 

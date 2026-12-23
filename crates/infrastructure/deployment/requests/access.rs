@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use zirbana::names::Name;
@@ -40,7 +41,7 @@ pub struct Exec {
     pub app: Name,
     #[arg(last = true, required = true, help = "The command and its arguments, after `--`")]
     #[schemars(with = "Vec<String>", length(min = 1), description = "The command and its arguments")]
-    #[serde(deserialize_with = "words")]
+    #[serde(deserialize_with = "command")]
     pub command: Vec<OsString>,
     #[arg(skip)]
     #[schemars(description = "Text sent to the command's standard input")]
@@ -84,3 +85,5 @@ impl Logs {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn words<'de, D: Deserializer<'de>>(reader: D) -> Result<Vec<OsString>, D::Error> { Ok(Vec::<String>::deserialize(reader)?.into_iter().map(OsString::from).collect()) }
+
+fn command<'de, D: Deserializer<'de>>(reader: D) -> Result<Vec<OsString>, D::Error> { Ok(NEVec::<String>::deserialize(reader)?.into_iter().map(OsString::from).collect()) }

@@ -28,7 +28,7 @@ use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::checkout;
 use crate::plan::{Mode, local_daemons, local_resources};
 use crate::record::Record;
-use crate::rollout::{applied_services, holding_project};
+use crate::rollout::applied_services;
 use crate::services::Services;
 use crate::worker::{Maintenance, routes};
 use crate::{DeploymentError, Exchange};
@@ -67,10 +67,9 @@ impl Session {
     pub async fn start(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let resources = local_resources(document)?;
         let located = locate(&document.apps, host).await?;
-        let files = place(&document.backend, &located, host).await?;
+        let files = place(&located, host).await?;
         let project = checkout(&document.backend, &host.root);
         let (install, daemons) = local_daemons(document, host, &resources, bound, Mode::Apply).await?;
-        host.register(&project)?;
         install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
         let session = Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&daemons, &located)), bound)).await?;
         Ok(Self { files, ..session })
@@ -125,7 +124,7 @@ pub(crate) async fn started(
     bound: NonZero<usize>,
 ) -> Result<Session, DeploymentError> {
     let project = checkout(&document.backend, &host.root);
-    let work = routes(instances, &document.backend)?;
+    let mut work = routes(instances, &document.backend)?;
     let services = Services::resolve(&host.root, &project, instances, &document.local.postgres, bound).await?;
     let applications = served.filter(|_| !document.apps.is_empty()).map(|(_, located)| (document, located));
     let needs = applications.is_some() || !containers.is_empty() || !instances.is_empty();
@@ -135,14 +134,14 @@ pub(crate) async fn started(
     drop(guarding);
     let supervisor = manager(Machine::Local, &host.home);
     supervisor.apply(&guest::agent(host, document.local.docker.start).await?, bound).await?;
+    let _holding = host.register(&project).await?;
     let runtime = OptionFuture::from(needs.then(async || {
         let (docker, daemon) = guest::docker(home).await?.ok_or_else(|| guest::stopped(home))?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
         let label = LeaseKey::try_new(&project.name).expect("a project's text");
         let session = held(&host.home, &host.engine, &label).await?;
-        let holding = holding_project(home, &project).await?;
         let (record, replaced) = Box::pin(applied_services((&docker, &daemon), (document, host), (containers, instances), &services, None, bound)).await?;
-        Ok::<_, DeploymentError>(((docker, daemon, holding), session, record, replaced))
+        Ok::<_, DeploymentError>(((docker, daemon), session, record, replaced))
     }))
     .await
     .transpose()?;
@@ -160,12 +159,12 @@ pub(crate) async fn started(
         .filter_ok(|(_, ports)| !ports.is_empty())
         .collect::<Result<_, zirbana_placement::PlanError>>()?;
     OptionFuture::from(served.map(|(daemons, _)| supervisor.apply(daemons, bound))).await.transpose()?;
+    if let Some((docker, ..)) = &runtime {
+        work.retain(docker, &record, bound).await?;
+    }
     let work = work.start(&record)?;
     let launched = OptionFuture::from(
-        runtime
-            .as_ref()
-            .zip(applications)
-            .map(|((docker, daemon, _holding), definition)| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, instances, &record, bound))),
+        runtime.as_ref().zip(applications).map(|((docker, daemon), definition)| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, instances, &record, bound))),
     )
     .await
     .transpose();

@@ -23,6 +23,7 @@ pub enum Status {
     Stopped,
     Broken,
     Installing,
+    Uninitialized,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -85,12 +86,13 @@ impl Lima {
     pub fn search_path(&self) -> &OsStr { &self.search }
 
     pub fn require_socket_room(&self, name: &str) -> Result<(), LimaError> {
-        let longest = SocketAddr::from_pathname(self.home.join(name).join("ssh.sock.1234567890123456"));
-        longest.map(drop).map_err(|source| LimaError::SocketPath { home: self.home.clone(), instance: name.to_owned(), source })
+        let socket = self.home.join(name).join("ssh.sock.1234567890123456");
+        let bytes = socket.as_os_str().len();
+        SocketAddr::from_pathname(socket).map(drop).map_err(|source| LimaError::SocketPath { home: self.home.clone(), instance: name.to_owned(), bytes, source })
     }
 
     pub async fn instance(&self, name: &str) -> Result<Option<Instance>, LimaError> {
-        if !fs_err::tokio::try_exists(self.home.join(name)).await? {
+        if !fs_err::tokio::try_exists(self.home.join(name).join("lima.yaml")).await? {
             return Ok(None);
         }
         if !fs_err::tokio::try_exists(&self.program).await? {

@@ -180,7 +180,10 @@ impl Networks {
         let (named, others): (Vec<_>, Vec<_>) = listed.into_iter().partition(|firewall| firewall.name == owner);
         let held = unique(owner, named.into_iter())?;
         held.as_ref().is_none_or(|firewall| firewall.tags.contains(&tag)).ok_or_else(|| refused(owner, "the firewall with the matching name has another owner"))?;
-        let applies = |firewall: &Firewall| firewall.tags.contains(&tag) || droplets.iter().any(|droplet| firewall.droplet_ids.contains(&droplet.id) || !firewall.tags.is_disjoint(&droplet.tags));
+        let applies = |firewall: &Firewall| {
+            firewall.status == "succeeded"
+                && (firewall.tags.contains(&tag) || !droplets.is_empty() && droplets.iter().all(|droplet| firewall.droplet_ids.contains(&droplet.id) || !firewall.tags.is_disjoint(&droplet.tags)))
+        };
         Ok(Observation {
             held,
             others: others.into_iter().filter(applies).collect(),

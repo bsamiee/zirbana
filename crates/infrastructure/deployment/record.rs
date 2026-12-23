@@ -16,14 +16,14 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
 use zirbana::environment::Environment;
+use zirbana::hosting::ServiceKind;
 use zirbana::machine::{Asset, AssetKey, Assets};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::route::Route;
-use zirbana::service::ServiceKind;
 use zirbana_compute::machines::Receipt;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, Member, requirements};
+use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_placement::postgres::Installation;
 use zirbana_state::environment::Exposed;
 use zirbana_state::journal::{Journal, OperationId, OperationTarget};
@@ -75,6 +75,7 @@ impl Deployed {
 #[serde(deny_unknown_fields)]
 pub struct Allocation {
     pub request: String,
+    pub launch: Option<String>,
     #[serialize_always]
     pub id: Option<String>,
     pub immutable_id: Option<String>,
@@ -104,11 +105,11 @@ impl Record {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
             let identity = (instance.category, instance.placed, instance.declared().is_some());
             let changed = held
-                .filter(|held| (held.category, held.member, held.declared) != identity)
-                .map(|Ownership { category, member, declared, .. }| format!("{name} already belongs to a {} {member} instance of {category}", if *declared { "declared" } else { "derived" }));
+                .filter(|held| (held.category, held.engine, held.declared) != identity)
+                .map(|Ownership { category, engine, declared, .. }| format!("{name} already belongs to a {} {engine} instance of {category}", if *declared { "declared" } else { "derived" }));
             let claimed = instance.shares.iter().flat_map(|share| {
-                let (spelling, owner) = (&share.spelling, &share.owner);
-                let taken = held.and_then(|held| held.shares.get(spelling)).filter(|&held| held != owner).map(|held| format!("{name}/{spelling} belongs to {held}, requested by {owner}"));
+                let (native_name, owner) = (&share.native_name, &share.owner);
+                let taken = held.and_then(|held| held.shares.get(native_name)).filter(|&held| held != owner).map(|held| format!("{name}/{native_name} belongs to {held}, requested by {owner}"));
                 let moved = holders.get(owner).filter(|&&holder| holder != name).map(|holder| format!("{owner} is stored on {holder}, requested on {name}"));
                 [taken, moved].into_iter().flatten()
             });
@@ -120,8 +121,8 @@ impl Record {
                 .entry(instance.name().clone())
                 .or_default()
                 .ownership
-                .get_or_insert_with(|| Box::new(Ownership { category: instance.category, member: instance.placed, declared: instance.declared().is_some(), shares: BTreeMap::new() }));
-            ownership.shares.extend(instance.shares.iter().map(|share| (share.spelling.clone(), share.owner.clone())));
+                .get_or_insert_with(|| Box::new(Ownership { category: instance.category, engine: instance.placed, declared: instance.declared().is_some(), shares: BTreeMap::new() }));
+            ownership.shares.extend(instance.shares.iter().map(|share| (share.native_name.clone(), share.owner.clone())));
         });
         Ok(self)
     }
@@ -132,7 +133,7 @@ impl Record {
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
     category: ServiceKind,
-    member: Member,
+    engine: ServiceEngine,
     declared: bool,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     shares: BTreeMap<String, Owner>,
@@ -156,6 +157,8 @@ pub struct Instance {
 }
 
 impl Instance {
+    pub(crate) fn share_owner(&self, share: &str) -> Option<&Owner> { self.ownership.as_ref()?.shares.get(share) }
+
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
         match (observed.map(created), self.volume_created_at) {

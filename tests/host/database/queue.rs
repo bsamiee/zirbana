@@ -8,7 +8,7 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana::service::{Part, ServiceKind};
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{InitialPosition, Outcome, Poll, Postgres, Shutdown, WorkerConfig, WorkerEvent};
@@ -24,7 +24,7 @@ use crate::support::services::{LocalServices, credential, endpoints, shared};
 async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_destination() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-queue").await?;
     let document = json!({
-        "schema": env!("CARGO_PKG_VERSION"), "backend": case.backend, "local": shared(Part::Postgres, &[]),
+        "schema": env!("CARGO_PKG_VERSION"), "backend": case.backend, "local": shared(ResourceKind::Postgres, &[]),
         "apps": [
             {
                 "id":"app:api", "source":{"node":{"folder":"./apps/api"}},

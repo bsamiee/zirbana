@@ -1,4 +1,4 @@
-# Cloud costs
+# [CLOUD_COSTS]
 
 `zirbana-costs` reads what cloud and hosting accounts were charged and what a provider's catalog asks. Charges of every provider arrive in one record whose fields carry the column names of the [FOCUS](https://focus.finops.org) billing specification.
 
@@ -28,7 +28,7 @@ pub async fn november(token: &str) -> Result<Statement, ProviderError> {
 
 `Statement` holds the charges of the period, the account's balances and subscriptions where the provider reports them, and warnings for rows or pages it left incomplete. `charges::BillingAccount` holds any provider's account behind one type, and any other `BillingProvider`.
 
-Google Cloud publishes charge rows through a BigQuery export, so its statement names the linked billing account, holds no charge and warns when billing is off.
+Google Cloud statements report the project ID, linked billing account and billing status. Charge rows for linked accounts require the project's BigQuery billing export.
 
 ## [02]-[READ_PRICES]
 

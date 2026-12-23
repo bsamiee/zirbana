@@ -105,6 +105,7 @@ async fn timeout_cancels_a_handler_and_the_lease_remains_held_until_expiry() -> 
         Err(JobsError::LeaseLost { id, delivery }) if id == lapsing_id && delivery == lapsing.lease.delivery,
         "a lapsed delivery cannot settle",
     );
+    assert_cancel(answer(&worker, NONE).await?, &lapsing.lease, CancellationReason::Lost);
     let again = work(&worker).await?;
     assert_eq!((&again.lease.id, again.lease.attempt.get(), start.elapsed()), (&lapsing_id, 2, lease), "only the abandoned job becomes ready at lease expiry");
     assert_ne!(again.lease.delivery, lapsing.lease.delivery, "redelivery owns a fresh lease");
@@ -134,6 +135,7 @@ async fn repeated_lease_expiry_buries_exhausted_work_and_allows_the_next_job() -
         assert_eq!((&held.lease.id, held.lease.attempt.get(), start.elapsed()), (&exhausted, attempt, at), "each attempt starts at the previous lease's expiry");
         assert_cancel(answer(&worker, NONE).await?, &held.lease, CancellationReason::Timeout);
         assert_eq!(start.elapsed(), at + timeout, "each attempt times out with the same limit");
+        assert_cancel(answer(&worker, NONE).await?, &held.lease, CancellationReason::Lost);
         Ok::<_, Failed>(())
     };
     abandon(1, Duration::ZERO).await?;
@@ -232,7 +234,8 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
 #[tokio::test(start_paused = true)]
 async fn the_first_shutdown_grace_releases_a_running_delivery_to_another_worker() -> Result<(), Failed> {
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let worker = queue.worker(WorkerConfig::default());
+    let config = WorkerConfig { retry: RetryPolicy { attempts: NonZero::<u32>::MIN, ..RetryPolicy::default() }, ..WorkerConfig::default() };
+    let worker = queue.worker(config.clone());
     let start = Instant::now();
     let id = queue.send(NewJob::new(&73)?);
     let running = work(&worker).await?;
@@ -244,9 +247,9 @@ async fn the_first_shutdown_grace_releases_a_running_delivery_to_another_worker(
     assert_eq!(start.elapsed(), Duration::from_secs(1) + grace.get(), "the first shutdown grace governs cancellation");
     assert_matches!((answer(&worker, ONE).await?, answer(&worker, ONE).await?), (WorkerEvent::Shutdown, WorkerEvent::Shutdown), "later polls also end");
     assert_matches!(completed(&worker, &running, Outcome::Failed).await, Err(JobsError::WorkerStopped { source: None }), "the ended worker cannot settle");
-    let replacement = queue.worker(WorkerConfig::default());
+    let replacement = queue.worker(config);
     let released = work(&replacement).await?;
-    assert_eq!((&released.lease.id, released.lease.attempt.get()), (&id, 2), "another worker can immediately take the released job");
+    assert_eq!((&released.lease.id, released.lease.attempt), (&id, running.lease.attempt), "another worker takes the released job with its attempt intact");
     assert_ne!(released.lease.delivery, running.lease.delivery, "shutdown invalidates the former delivery");
     completed(&replacement, &released, Outcome::Completed).await?;
     Ok(())

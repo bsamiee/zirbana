@@ -125,6 +125,8 @@ pub enum Input {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EcosystemError {
+    #[error("cannot quote a build argument for the shell")]
+    Argument(#[from] shlex::QuoteError),
     #[error("no {lockfile} is at or above `{}`", folder.display())]
     Unlocked { folder: PathBuf, lockfile: &'static str },
     #[error("`{}` is no member of the workspace at `{}`", folder.display(), root.display())]

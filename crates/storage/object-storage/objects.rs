@@ -26,9 +26,12 @@ impl ObjectStorage {
         const OPERATION: &str = "ListObjectsV2";
         let mut pages = self.s3.list_objects_v2().bucket(bucket).prefix(prefix).into_paginator().send();
         let mut objects = Vec::new();
+        let mut previous = None;
         while let Some(page) = pages.try_next().await.map_err(read_error(OPERATION, prefix))? {
-            let continues = page.is_truncated() != Some(true) || page.next_continuation_token().is_some_and(|token| !token.is_empty());
-            continues.ok_or_else(|| StorageError::unreadable(OPERATION, prefix, "a truncated page with no `NextContinuationToken`"))?;
+            let next = page.next_continuation_token().filter(|token| !token.is_empty());
+            let continues = page.is_truncated() != Some(true) || next.is_some() && next != previous.as_deref();
+            continues.ok_or_else(|| StorageError::unreadable(OPERATION, prefix, "a truncated page with no advancing `NextContinuationToken`"))?;
+            previous = next.map(str::to_owned);
             objects.extend(page.contents.into_iter().flatten());
         }
         Ok(objects)

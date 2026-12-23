@@ -15,7 +15,7 @@ use zirbana_accounts::{Operation, ProviderError};
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
 use crate::machines::google::{PROVIDER, Zone, found_as, labelled_owner, labels, name_of, owned, refused, submit};
-use crate::resource::{Identity, Lookup, Observation, Submission};
+use crate::resource::{Identity, Lookup, Observation, Submission, recorded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -36,6 +36,8 @@ impl DiskProvider for Zone {
     async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &disk.identity.id;
         let native = self.native_disk(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
+        let identity = found_as(native.name.clone(), native.id, labelled_owner(&native.labels), true, ())?;
+        recorded(PROVIDER, Some(identity), (id, &disk.identity.immutable), disk.owner)?;
         let body = ZoneSetLabelsRequest::new().set_or_clear_label_fingerprint(native.label_fingerprint).set_labels(native.labels.into_iter().chain(labels(owner)));
         submit!(self, self.location(), self.disks().await?.set_labels().set_zone(&self.name).set_resource(id).set_body(body), owner, "label the Compute Engine disk with its owner").map(Some)
     }
@@ -53,8 +55,14 @@ impl DiskProvider for Zone {
         submit!(self, self.location(), call, request, "attach the Compute Engine disk").map(Some)
     }
 
-    async fn detach(&self, disk: &Observation<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn detach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let device = held.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, &disk.identity.id))?;
+        machine
+            .observed
+            .disks
+            .iter()
+            .any(|attached| attached.interface.as_deref() == Some(device) && attached.id.as_deref() == Some(disk.identity.id.as_str()))
+            .ok_or_else(|| refused(device, "the machine reports a different disk at this device"))?;
         let call = self.instances().await?.detach_disk().set_zone(&self.name).set_instance(&held.machine).set_device_name(device);
         submit!(self, self.location(), call, request, "detach the Compute Engine disk").map(Some)
     }
@@ -105,7 +113,8 @@ impl Zone {
             let (zone, machine) = user?;
             let answer = self.instances().await?.get().set_project(&self.project).set_zone(zone).set_instance(machine).send().await;
             let found = optional(answer, "read the instance using the resource")?;
-            Ok(Attachment { machine: machine.to_owned(), interface: found.as_ref().and_then(&interface) })
+            let identity = if zone == self.name { machine.to_owned() } else { format!("zones/{zone}/instances/{machine}") };
+            Ok(Attachment { machine: identity, interface: found.as_ref().and_then(&interface) })
         }))
         .await
         .into_iter()

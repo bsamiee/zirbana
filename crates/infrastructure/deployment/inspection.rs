@@ -6,11 +6,11 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 use zirbana::environment::Environment;
+use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::service::{Form, ServiceKind};
-use zirbana_placement::services::form;
+use zirbana_placement::services::hosted_service;
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot, StateBasis};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{Journal, OperationOutcome, Revision};
@@ -27,45 +27,45 @@ use crate::remote::environment_store;
 mod receipts;
 mod repair;
 
-pub(crate) use repair::{adopt, repair};
+pub use repair::{Adoption, RepairReport, adopt, repair};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-pub(crate) struct Inspection {
-    backend: Name,
-    environment: Name,
-    state: State,
+pub struct Inspection {
+    pub backend: Name,
+    pub environment: Name,
+    pub state: State,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
-pub(crate) enum State {
+pub enum State {
     Recorded(Box<StateRecord>),
     Absent { holder: Option<Holder> },
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct StateRecord {
-    basis: StateBasis,
-    holder: Option<Holder>,
-    revisions: Vec<Revision>,
-    pending: Option<DeploymentIdentity>,
-    applied: Option<DeploymentIdentity>,
-    servers: BTreeMap<Name, Allocation>,
-    hosts: BTreeMap<Name, String>,
-    volumes: BTreeMap<Name, Name>,
-    instances: BTreeMap<Name, Instance>,
-    journal: Journal,
+pub struct StateRecord {
+    pub basis: StateBasis,
+    pub holder: Option<Holder>,
+    pub revisions: Vec<Revision>,
+    pub pending: Option<DeploymentIdentity>,
+    pub applied: Option<DeploymentIdentity>,
+    pub servers: BTreeMap<Name, Allocation>,
+    pub hosts: BTreeMap<Name, String>,
+    pub volumes: BTreeMap<Name, Name>,
+    pub instances: BTreeMap<Name, Instance>,
+    pub journal: Journal,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Instance {
-    ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
-    system_identifier: Option<u64>,
-    volume_created_at: Option<Timestamp>,
-    ownership: Option<Box<Ownership>>,
+pub struct Instance {
+    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
+    pub system_identifier: Option<u64>,
+    pub volume_created_at: Option<Timestamp>,
+    pub ownership: Option<Box<Ownership>>,
 }
 
 impl StateRecord {
@@ -119,9 +119,9 @@ impl fmt::Display for Inspection {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct History {
-    environment: Name,
-    revisions: Vec<Revision>,
+pub struct History {
+    pub environment: Name,
+    pub revisions: Vec<Revision>,
 }
 
 impl fmt::Display for History {
@@ -132,9 +132,9 @@ impl fmt::Display for History {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct ClaimRemoval {
-    environment: Name,
-    removed: Option<Holder>,
+pub struct ClaimRemoval {
+    pub environment: Name,
+    pub removed: Option<Holder>,
 }
 
 impl fmt::Display for ClaimRemoval {
@@ -150,7 +150,7 @@ impl fmt::Display for ClaimRemoval {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
+pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment).await?;
         let state = match storage.inspect(environment).await {
@@ -163,13 +163,13 @@ pub(crate) async fn inspect(run: &mut Run, document: &Document, host: &Host, env
     .await
 }
 
-pub(crate) async fn history(run: &mut Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
-    let inspection = inspect(run, document, host, environment).await?;
-    let revisions = match inspection.state {
-        State::Recorded(recorded) => recorded.revisions.into_iter().sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect(),
-        State::Absent { .. } => Vec::new(),
-    };
-    Ok(History { environment: inspection.environment, revisions })
+pub async fn history(run: &mut Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
+    run.bounded(async || {
+        let retained = stored(document, host, environment).await?.inspect::<Deployed>(environment).await?;
+        let revisions = retained.revisions.into_iter().sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect();
+        Ok(History { environment: environment.clone(), revisions })
+    })
+    .await
 }
 
 async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
@@ -183,8 +183,8 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
         Some(_) => {
             let named = document.environment(environment);
             let managed = match named {
-                Some(named) => matches!(form(document, named, ServiceKind::SecretStore), Some(Form::DopplerProject)),
-                None => document.forms.iter().any(|candidate| matches!(candidate, Form::DopplerProject)),
+                Some(named) => matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject)),
+                None => document.hosted.iter().any(|candidate| matches!(candidate, HostedService::DopplerProject)),
             };
             let config = named.map_or(environment, Environment::secret_configuration);
             let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());
@@ -200,7 +200,7 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
     }
 }
 
-pub(crate) async fn unlock(run: &mut Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
+pub async fn unlock(run: &mut Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
     let state = document.state.as_ref().ok_or_else(|| DeploymentError::FileState { backend: document.backend.clone() })?;
     run.bounded(async || {
         let names = state_inputs(document, host, &environment).await?.names;

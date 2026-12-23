@@ -7,9 +7,9 @@ use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Project as Definition;
-use zirbana::service::{Part, ServiceKind};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::ownership::checkout;
@@ -17,7 +17,7 @@ use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::{Instance, Record};
 use zirbana_deployment::{DeploymentError, DriverError, rollout};
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_placement::catalog::{Generated, Member, instance};
+use zirbana_placement::catalog::{Generated, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
 
@@ -78,9 +78,8 @@ impl LocalServices {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn shared(part: Part, members: &[Member]) -> Value {
-    let members = members.iter().map(ToString::to_string).collect::<Vec<_>>();
-    json!({"members": members, "instances": [{"part": part, "id": format!("instance:{}", instance(part.into()))}]})
+pub(crate) fn shared(service: ResourceKind, self_hosted: &[SelfHostedService]) -> Value {
+    json!({"selfHosted": self_hosted, "instances": [{"service": service, "id": format!("instance:{}", instance(service.into()))}]})
 }
 
 pub(crate) fn recorded_port(held: &Instance, port: NonZero<u16>) -> io::Result<NonZero<u16>> {

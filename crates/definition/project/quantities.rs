@@ -17,9 +17,8 @@ const DAYS: &str = "a span of whole days above zero, with no month or year";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
-#[schemars(description = "A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, \
-    `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count \
-    of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.")]
+#[schemars(description = "Positive duration with microsecond precision. Accepts compact values such as `2d`, `30s`, and `1h 30m`, as well as ISO 8601 values such as \
+    `PT30S`. A day is 24 hours. Use fixed units such as days or hours.")]
 #[schemars(with = "String")]
 #[display("{_0:#}")]
 pub struct Duration(SignedDuration);
@@ -61,7 +60,7 @@ impl From<Duration> for core::time::Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.")]
+#[schemars(description = "Positive duration in whole 24-hour days, for policies such as bucket expiration.")]
 #[schemars(with = "String")]
 #[display("{_0}d")]
 pub struct Days(pub NonZero<u64>);
@@ -81,7 +80,7 @@ impl FromStr for Days {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).")]
+#[schemars(description = "Positive byte count. Accepts bytes or SI and IEC units such as `50 MB` and `8GiB`.")]
 #[schemars(with = "String")]
 pub struct Size(pub NonZero<u64>);
 

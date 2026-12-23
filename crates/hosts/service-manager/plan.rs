@@ -63,7 +63,6 @@ pub(crate) struct ServiceChange {
     pub(crate) name: String,
     pub(crate) changes: Vec<Change>,
     pub(crate) after: BTreeSet<String>,
-    pub(crate) before: BTreeMap<ServiceId, ServiceStatus>,
 }
 
 impl Plan {
@@ -104,10 +103,7 @@ impl ServiceManager {
             ranks.insert(name, rank);
             ranks
         });
-        let grouping = |name: String, changes: Vec<Change>, after| {
-            let before = changes.iter().filter_map(|change| loaded.get(&change.service).cloned().map(|status| (change.service.clone(), status))).collect();
-            ServiceChange { name, changes, after, before }
-        };
+        let grouping = |name: String, changes: Vec<Change>, after| ServiceChange { name, changes, after };
         let ranked = wanted.into_iter().map(|(name, UnitSpec { service, files })| {
             let mut changes = removals.remove(name).unwrap_or_default();
             let cleared = changes.iter().any(|change| change.service == service.id);
@@ -142,7 +138,8 @@ impl ServiceManager {
         let name = path.file_stem()?.to_str()?;
         let parent = path.parent()?;
         let scope = Scope::ALL.into_iter().find(|&scope| parent == self.units(scope) || parent == self.folders(scope).state)?;
-        is_label(name.strip_prefix(prefix)?).then(|| ServiceId::new(name.to_owned(), scope)).zip(FileKind::of(path))
+        let id = is_label(name.strip_prefix(prefix)?).then(|| ServiceId::new(name.to_owned(), scope))?;
+        self.service_paths(&id).values().any(|owned| owned == path).then_some(id).zip(FileKind::of(path))
     }
 
     fn timers(&self, prefix: &str, held: &BTreeMap<PathBuf, Vec<u8>>) -> BTreeMap<ServiceId, PathBuf> {
@@ -176,7 +173,7 @@ impl ServiceManager {
             let own = wanted.get(id.name.as_str()).filter(|wanted| wanted.service.id.scope == id.scope);
             let stray = paths.into_iter().filter(|path| own.is_none_or(|owned| !owned.files.contains_key(path))).collect::<BTreeSet<_>>();
             (own.is_none() || !stray.is_empty()).then(|| {
-                let gone = stray.into_iter().chain(self.manager.native().native_paths(self, &id, false)).collect();
+                let gone = stray.into_iter().chain(self.associated_paths(&id, false)).collect();
                 (id.name.clone(), [Change { service: id, action: Action::Remove(gone), upload: None, readiness: None }])
             })
         }))

@@ -45,7 +45,7 @@ mod repair;
 mod rollback;
 
 pub(crate) use gateway::observed;
-pub(crate) use publication::{detach, live_backends, occupied, retained_backends};
+pub(crate) use publication::{detach, live_backends, occupied, recreated, retained_backends};
 pub(crate) use repair::repair;
 pub(crate) use rollback::{rollback, rollback_machines, rollback_source};
 
@@ -180,8 +180,10 @@ pub(crate) async fn reconcile(
         configuration: routes(&upstreams, certificates)?.render()?,
         backends: backend_locations(owner.name(), upstreams.iter().flat_map(|upstream| &upstream.sources))?,
         names: certificates.into_iter().flat_map(|_| direct.iter().map(|(host, _)| (*host).clone())).collect(),
+        domains: direct.iter().map(|(host, _)| *host).chain(tunnels.iter().map(|(host, _, _)| *host)).cloned().collect(),
     };
     let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
+    gateway.resume_drain(claim, revision).await?;
     claim.intend(&id, Timestamp::now(), Some(owner.clone())).await?;
     let published = async {
         let proxy = gateway.container(daemon, (&public, &private), certificates).await?;
@@ -208,7 +210,7 @@ pub(crate) async fn reconcile(
 
 fn owner(environment: &Environment, placement: &Placement, claim: &Claim<'_, Deployed>) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
     let held = claim.state().journal().iter().filter_map(|(id, operation)| match &id.target {
-        OperationTarget::Ingress(machine) => Some(((operation.at(), id.revision), machine)),
+        OperationTarget::Ingress(machine) => Some((operation.sequence(), machine)),
         _ => None,
     });
     let held = held.max_by_key(|(key, _)| *key).map(|(_, machine)| machine);

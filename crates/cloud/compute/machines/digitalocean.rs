@@ -163,6 +163,9 @@ pub(crate) struct Droplet {
     networks: Networks,
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
+    volume_ids: Vec<Uuid>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
     tags: Vec<String>,
 }
 
@@ -180,7 +183,8 @@ impl Droplet {
         let id = self.id.to_string();
         let power = self.power();
         let boot = MachineDisk { id: None, interface: None, retention: DiskRetention::Delete, boot: true };
-        let observed = Instance { size: self.size_slug.clone(), hardware: Hardware::default(), power, disks: vec![boot], interfaces: Vec::new() };
+        let data = self.volume_ids.iter().map(|volume| MachineDisk { id: Some(volume.to_string()), interface: None, retention: DiskRetention::Retain, boot: false });
+        let observed = Instance { size: self.size_slug.clone(), hardware: Hardware::default(), power, disks: iter::once(boot).chain(data).collect(), interfaces: Vec::new() };
         Observation::new(id.clone(), id, tagged_owner(&self.tags, "owner:"), matches!(power, PowerState::Running | PowerState::Stopped), observed)
     }
 }

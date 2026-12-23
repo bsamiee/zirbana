@@ -14,7 +14,7 @@ use zirbana_accounts::azure::{COMPUTE_API, Client, DISK_API, NETWORK_API, Networ
 use zirbana_accounts::http::parse;
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkAttachment, PowerState, Receipt};
+use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkAttachment, PowerState, Receipt};
 use crate::addresses::azure::PublicIp;
 use crate::disks::Disk;
 use crate::hardware::Hardware;
@@ -34,7 +34,7 @@ const OWNER_TAG: &str = "owner";
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceType {
     namespace: &'static str,
-    name: &'static str,
+    pub(crate) name: &'static str,
     version: &'static str,
 }
 
@@ -124,7 +124,7 @@ impl ResourceGroup {
         Ok(Some(Observation { revision, ..Observation::new(&id, immutable, owner, ready, (observed, native)) }))
     }
 
-    async fn interface(&self, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> { self.client.get(self.url(ResourceType::NETWORK_INTERFACES, Lookup::Id(id))?).await }
+    async fn native_interface(&self, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> { self.client.get(self.url(ResourceType::NETWORK_INTERFACES, Lookup::Id(id))?).await }
 }
 
 #[async_trait(?Send)]
@@ -165,6 +165,8 @@ pub enum Image {
 
 #[async_trait(?Send)]
 impl MachineProvider for Machines {
+    fn create_is_idempotent(&self) -> bool { true }
+
     fn scope(&self) -> &dyn Scope { &self.group }
 
     fn matches_size(&self, size: &str, _: &Hardware) -> bool { self.size.eq_ignore_ascii_case(size) }
@@ -175,7 +177,7 @@ impl MachineProvider for Machines {
         let region = native.location.unwrap_or_default();
         let machine = native.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         let state = machine.power_state().unwrap_or_default().to_owned();
-        let interfaces = join_all(instance.interfaces.iter().sorted_by_key(|interface| !interface.primary).map(async |interface| self.group.interface(&interface.id).await));
+        let interfaces = join_all(instance.interfaces.iter().sorted_by_key(|interface| !interface.primary).map(async |interface| self.group.native_interface(&interface.id).await));
         let (interfaces, sku) = join(interfaces, offers::azure::sku(&self.group.client, &self.group.location.subscription, &region, &instance.size)).await;
         let interfaces = interfaces.into_iter().collect::<Result<Vec<_>, _>>()?;
         let addresses = interfaces.iter().filter_map(|interface| interface.properties.as_ref()).flat_map(|properties| &properties.ip_configurations).filter_map(|held| held.properties.as_ref());
@@ -248,16 +250,21 @@ impl MachineProvider for Machines {
         self.group.change(ResourceType::VIRTUAL_MACHINES, Method::Patch, machine, request, Some(&body)).await
     }
 
-    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskRetention, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskDisposition, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
-        machine.observed.disks.iter().all(|disk| disk.id.is_some()).ok_or_else(|| refused(id, "deleting it deletes its ephemeral boot disk"))?;
+        machine.observed.disks.iter().all(|disk| disk.id.is_some() || disk.retention == retention.for_disk(disk)).ok_or_else(|| refused(id, "deleting it deletes its ephemeral boot disk"))?;
         let response = self.group.client.send(Request::new(self.group.url(ResourceType::VIRTUAL_MACHINES, Lookup::Id(id))?, Method::Get)).await?;
         let mut body: Value = parse(response.body().as_ref()).map_err(ProviderError::sdk(PROVIDER, "read the virtual machine's disks"))?;
         let mut storage = body.pointer_mut("/properties/storageProfile").map(Value::take).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
-        let option = if retention == DiskRetention::Delete { "Delete" } else { "Detach" };
-        let state = |disk: &mut Value| disk.as_object_mut().map(|fields| fields.insert("deleteOption".to_owned(), option.into()));
-        storage.get_mut("osDisk").and_then(state);
-        storage.get_mut("dataDisks").and_then(Value::as_array_mut).into_iter().flatten().for_each(|disk| drop(state(disk)));
+        let state = |disk: &mut Value, wanted| {
+            let option = match wanted {
+                DiskRetention::Delete => "Delete",
+                DiskRetention::Retain => "Detach",
+            };
+            disk.as_object_mut().map(|fields| fields.insert("deleteOption".to_owned(), option.into()))
+        };
+        storage.get_mut("osDisk").and_then(|disk| state(disk, retention.boot));
+        storage.get_mut("dataDisks").and_then(Value::as_array_mut).into_iter().flatten().for_each(|disk| drop(state(disk, retention.data)));
         self.group.change(ResourceType::VIRTUAL_MACHINES, Method::Patch, machine, request, Some(&json!({ "properties": { "storageProfile": storage } }))).await
     }
 
@@ -267,7 +274,7 @@ impl MachineProvider for Machines {
         let deleted =
             attached.into_iter().filter(|interface| interface.properties.as_ref().is_some_and(|settings| settings.delete_option.as_deref() == Some("Delete"))).filter_map(|interface| interface.id);
         join_all(deleted.map(async |id| {
-            let held = self.group.interface(&id).await?;
+            let held = self.group.native_interface(&id).await?;
             (tagged_owner(&held) == owner).ok_or_else(|| refused(&id, "deleting the virtual machine would delete a network interface of another owner"))
         }))
         .await
@@ -309,7 +316,7 @@ impl Machines {
     }
 
     async fn check_interface(&self, id: &str, network: Option<&NetworkAttachment>) -> Result<(), ProviderError> {
-        let interface = self.group.interface(id).await?;
+        let interface = self.group.native_interface(id).await?;
         let connects = |subnet: &str| {
             let configurations = interface.properties.iter().flat_map(|properties| &properties.ip_configurations);
             configurations.filter_map(|held| held.properties.as_ref()?.subnet.as_ref()?.id.as_deref()).any(|connected| connected.eq_ignore_ascii_case(subnet))

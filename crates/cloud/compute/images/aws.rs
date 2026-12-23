@@ -27,7 +27,7 @@ impl ImageProvider for Region {
 
     async fn delete(&self, image: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &image.identity.id;
-        self.client.deregister_image().image_id(id).delete_associated_snapshots(true).send().await.map_err(write_error("deregister the EC2 image"))?;
+        self.client.deregister_image().image_id(id).delete_associated_snapshots(false).send().await.map_err(write_error("deregister the EC2 image"))?;
         Ok(Some(Effect::Delete.on(id)))
     }
 }

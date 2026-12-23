@@ -1,4 +1,4 @@
-# The zirbana command
+# [CLI]
 
 `zirbana` plans, deploys and operates a backend from the definition in the current folder.
 
@@ -7,11 +7,15 @@ zirbana up
 zirbana plan production
 zirbana apply production
 zirbana logs api.web production --tail 20
+zirbana rollback production --out rollback.json
+zirbana rollback --apply --plan rollback.json
+zirbana backup list production --instance postgres --database app
+zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
 ```
 
 - Reports print as text, or as JSON with `--json`
 - `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation
-- A failure prints its message and causes on standard error, with the next command to run when one recovers from it, and exits with the status below
+- Failures print causes and recovery commands on standard error and return the exit status below
 - `zirbana mcp` serves the same operations to an agent over standard input and output
 - `zirbana internal` holds the commands a service or library starts
 
@@ -24,4 +28,4 @@ zirbana logs api.web production --tail 20
 |  [05]   |    75    | Cancellation, timeout or a claim another run holds, which a later run can clear |
 |  [06]   |    77    | Missing permission or login                                                     |
 
-Every request and its failure class is in `zirbana-deployment::requests`, which `zirbana mcp` reads as well.
+CLI and MCP operations share requests and failure classes from `zirbana-deployment::requests`.

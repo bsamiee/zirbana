@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
@@ -10,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use validated::Validated;
 use zirbana_machine::files::WriteOptions;
 
-use crate::errors::ServiceError;
+use crate::errors::{Field, ServiceError};
 use crate::manager::ServiceManager;
 use crate::plan::{Action, Change, Plan, ServiceChange};
 use crate::readiness::wait;
-use crate::service::{Scope, ServiceId, grouped, has_timer};
-use crate::status::{ActiveState, ProcessState, ServiceStatus};
+use crate::service::{Scope, ServiceId, ServicePath, grouped, has_timer};
+use crate::status::ProcessState;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,20 +24,37 @@ use crate::status::{ActiveState, ProcessState, ServiceStatus};
 enum Stage {
     Preparing,
     Applying,
+    Restored,
     Applied,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Unit {
+struct Unit<Placement: Ord> {
     active: bool,
-    paths: BTreeSet<PathBuf>,
+    paths: BTreeSet<Placement>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Journal {
-    name: String,
     stage: Stage,
-    units: BTreeMap<Scope, Unit>,
+    unit: Unit<ServicePath>,
+    user: Option<Unit<ServicePath>>,
+}
+
+impl Journal {
+    fn units(&self, manager: &ServiceManager, name: &str, owner: Scope) -> Result<BTreeMap<Scope, Unit<PathBuf>>, ServiceError> {
+        let user = self.user.as_ref().filter(|_| owner == Scope::System).map(|unit| (Scope::User, unit));
+        user.into_iter()
+            .chain([(owner, &self.unit)])
+            .map(|(scope, unit)| {
+                let id = ServiceId::new(name.to_owned(), scope);
+                let mut paths = manager.service_paths(&id);
+                let paths =
+                    unit.paths.iter().map(|place| paths.remove(place).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("unexpected file of {id}")))).collect::<io::Result<_>>()?;
+                Ok((scope, Unit { active: unit.active, paths }))
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -76,11 +94,11 @@ impl ServiceManager {
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)
     }
 
-    async fn reconcile_service(&self, failed: &BTreeSet<String>, ServiceChange { name, changes, after, before }: &ServiceChange) -> Result<(), (String, NEVec<ServiceError>)> {
+    async fn reconcile_service(&self, failed: &BTreeSet<String>, ServiceChange { name, changes, after }: &ServiceChange) -> Result<(), (String, NEVec<ServiceError>)> {
         let dependencies = after.iter().filter(|dependency| failed.contains(*dependency)).cloned().collect();
         let result = match NEVec::try_from_vec(dependencies) {
             Some(dependencies) => Err(NEVec::new(ServiceError::FailedDependencies { service: name.clone(), dependencies })),
-            None => self.reconcile(name, changes, before).await,
+            None => self.reconcile(name, changes).await,
         };
         result.map_err(|errors| (name.clone(), errors))
     }
@@ -97,24 +115,7 @@ fn sole_scope(service: &ServiceChange) -> Option<Scope> {
 // --- [CHANGE]
 
 impl ServiceManager {
-    pub async fn apply_change(&self, change: &Change) -> Result<(), NEVec<ServiceError>> {
-        let ServiceId { name, scope } = &change.service;
-        if matches!(change.action, Action::Unchanged) {
-            return Ok(());
-        }
-        let native = self.manager.native();
-        let before = if has_timer(change.paths()) {
-            native.schedule_status(self, *scope, name).await?.map(|schedule| ServiceStatus {
-                process: schedule.last_run,
-                active: Some(if schedule.active { ActiveState::Active } else { ActiveState::Inactive }),
-                ..ServiceStatus::default()
-            })
-        } else {
-            OptionFuture::from(native.is_running(self, *scope).await?.then(|| self.status(*scope, name))).await.transpose()?
-        };
-        let before = before.map(|status| (change.service.clone(), status)).into_iter().collect();
-        self.reconcile(name, core::slice::from_ref(change), &before).await
-    }
+    pub async fn apply_change(&self, change: &Change) -> Result<(), NEVec<ServiceError>> { self.reconcile(&change.service.name, core::slice::from_ref(change)).await }
 
     async fn enact(&self, change: &Change) -> Result<(), ServiceError> {
         self.manager.native().apply(self, change).await?;
@@ -136,26 +137,66 @@ impl ServiceManager {
 // --- [JOURNAL]
 
 impl ServiceManager {
-    async fn reconcile(&self, name: &str, changes: &[Change], loaded: &BTreeMap<ServiceId, ServiceStatus>) -> Result<(), NEVec<ServiceError>> {
+    async fn reconcile(&self, name: &str, changes: &[Change]) -> Result<(), NEVec<ServiceError>> {
         changes.iter().find_map(Change::overridden).map_or(Ok(()), Err)?;
+        ServiceId::is_label(name).ok_or_else(|| self.unsupported(name, Field::Text, name.to_owned()))?;
         let affected = changes.iter().filter(|change| !matches!(change.action, Action::Unchanged | Action::Overridden(_))).map(|change| (change.service.scope, change.paths().cloned()));
-        let units = grouped::<_, _, BTreeSet<_>>(affected)
+        let mut units = grouped::<_, _, BTreeSet<_>>(affected)
             .into_iter()
-            .map(|(scope, stated)| {
+            .map(|(scope, mut stated)| {
                 let id = ServiceId::new(name.to_owned(), scope);
-                let active = loaded.get(&id).is_some_and(|status| status.active.map_or(status.process != ProcessState::NotLoaded, |_| status.is_active()));
-                let mut paths = stated;
-                paths.extend(self.manager.native().native_paths(self, &id, has_timer(&paths)));
-                paths.insert(self.uploads(&id));
-                (scope, Unit { active, paths })
+                let uploads = self.uploads(&id);
+                let outside = changes
+                    .iter()
+                    .filter(|change| change.service == id)
+                    .filter_map(|change| change.upload.as_ref())
+                    .map(|(copy, _)| copy)
+                    .find(|copy| copy.parent() != Some(uploads.as_path()) || copy.file_name().is_none());
+                outside.map_or(Ok(()), |path| Err(self.unsupported(name, Field::Text, path.display().to_string())))?;
+                stated.extend(self.associated_paths(&id, has_timer(&stated)));
+                stated.insert(uploads);
+                let paths = self.service_paths(&id).into_iter().map(|(place, path)| (path, place)).collect::<BTreeMap<_, _>>();
+                let paths = stated.into_iter().map(|path| paths.get(&path).copied().ok_or_else(|| self.unsupported(name, Field::Text, path.display().to_string()))).collect::<Result<_, _>>()?;
+                Ok::<_, ServiceError>((scope, paths))
             })
-            .collect::<BTreeMap<_, _>>();
-        let Some((&owner, _)) = units.last_key_value() else { return Ok(()) };
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let Some((owner, owner_paths)) = units.pop_last() else { return Ok(()) };
         let file = self.journal(&ServiceId::new(name.to_owned(), owner));
-        let mut journal = Journal { name: name.to_owned(), stage: Stage::Preparing, units };
+        let capture = async |scope, paths: BTreeSet<ServicePath>| -> Result<_, ServiceError> {
+            let native = self.manager.native();
+            let active = if paths.contains(&ServicePath::Timer) {
+                native.schedule_status(self, scope, name).await?.is_some_and(|status| status.active)
+            } else {
+                let status = OptionFuture::from(native.is_running(self, scope).await?.then(|| self.status(scope, name))).await.transpose()?;
+                status.is_some_and(|status| status.active.map_or(status.process != ProcessState::NotLoaded, |_| status.is_active()))
+            };
+            Ok(Unit { active, paths })
+        };
+        self.exclusive(name, owner, async {
+            let unit = capture(owner, owner_paths).await?;
+            let user = OptionFuture::from(units.remove(&Scope::User).map(|paths| capture(Scope::User, paths))).await.transpose()?;
+            self.apply_journal(changes, name, file, owner, Journal { stage: Stage::Preparing, unit, user }).await
+        })
+        .await
+    }
+
+    async fn exclusive<T>(&self, name: &str, owner: Scope, work: impl Future<Output = Result<T, NEVec<ServiceError>>>) -> Result<T, NEVec<ServiceError>> {
+        let lock = |scope| self.journal(&ServiceId::new(name.to_owned(), scope)).with_extension(format!("{scope}.lock"));
+        let failed = |source| NEVec::new(ServiceError::from(source));
+        let executing = async {
+            match owner {
+                Scope::User => work.await,
+                Scope::System => self.machine.while_locked(&lock(owner), owner.into(), work, failed).await,
+            }
+        };
+        self.machine.while_locked(&lock(Scope::User), Scope::User.into(), executing, failed).await
+    }
+
+    async fn apply_journal(&self, changes: &[Change], name: &str, file: PathBuf, owner: Scope, mut journal: Journal) -> Result<(), NEVec<ServiceError>> {
+        let units = journal.units(self, name, owner)?;
         self.record(&journal, &file, owner).await?;
         let outcome = async {
-            for (&scope, Unit { paths, .. }) in &journal.units {
+            for (&scope, Unit { paths, .. }) in &units {
                 self.back_up(Backup::Take, scope, owner, paths).await?;
             }
             journal.stage = Stage::Applying;
@@ -172,7 +213,7 @@ impl ServiceManager {
             Err(errors) if is_connection_lost(errors) => self.settle_reconnected(&file, owner).await,
             result => {
                 let settled = match result {
-                    Ok(()) => self.settle(&journal, &file, owner).await.map(|()| true),
+                    Ok(()) => self.settle(journal, &file, owner, name).await.map(|()| true),
                     Err(_) => self.settle_recorded(&file, owner).await,
                 };
                 match settled {
@@ -201,26 +242,32 @@ impl ServiceManager {
         match self.machine.read(file, owner.into()).await.map_err(ServiceError::from)? {
             Some(bytes) => {
                 let journal = self.decode(file, &bytes)?;
-                self.settle(&journal, file, owner).await?;
-                Ok(journal.stage == Stage::Applied)
+                let applied = journal.stage == Stage::Applied;
+                self.settle(journal, file, owner, self.journal_name(file)?).await?;
+                Ok(applied)
             }
             None => Ok(false),
         }
     }
 
-    async fn settle(&self, journal: &Journal, file: &Path, owner: Scope) -> Result<(), NEVec<ServiceError>> {
+    async fn settle(&self, mut journal: Journal, file: &Path, owner: Scope, name: &str) -> Result<(), NEVec<ServiceError>> {
         let native = self.manager.native();
-        let backups = async |step: Backup| each(&journal.units, async |scope, unit| self.back_up(step, scope, owner, &unit.paths).await).await;
+        let units = journal.units(self, name, owner)?;
+        let backups = async |step: Backup| each(&units, async |scope, unit| self.back_up(step, scope, owner, &unit.paths).await).await;
         match journal.stage {
-            Stage::Applying => {
-                each(&journal.units, async |scope, unit| {
-                    let id = ServiceId::new(journal.name.clone(), scope);
-                    native.stop(self, &id, has_timer(&unit.paths)).await
-                })
-                .await?;
-                backups(Backup::Restore).await?;
-                each(&journal.units, async |scope, unit| {
-                    let id = ServiceId::new(journal.name.clone(), scope);
+            Stage::Applying | Stage::Restored => {
+                if journal.stage == Stage::Applying {
+                    each(&units, async |scope, unit| {
+                        let id = ServiceId::new(name.to_owned(), scope);
+                        native.stop(self, &id, has_timer(&unit.paths)).await
+                    })
+                    .await?;
+                    backups(Backup::Restore).await?;
+                    journal.stage = Stage::Restored;
+                    self.record(&journal, file, owner).await?;
+                }
+                each(&units, async |scope, unit| {
+                    let id = ServiceId::new(name.to_owned(), scope);
                     native.resume(self, &id, &unit.paths, unit.active).await
                 })
                 .await?;
@@ -273,6 +320,14 @@ impl ServiceManager {
 
     fn journal(&self, ServiceId { name, scope }: &ServiceId) -> PathBuf { self.folders(*scope).state.join(format!(".{name}.journal")) }
 
+    fn journal_name<'file>(&self, file: &'file Path) -> Result<&'file str, ServiceError> {
+        file.file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|stem| stem.strip_prefix('.'))
+            .filter(|name| ServiceId::is_label(name))
+            .ok_or_else(|| self.unsupported("", Field::Text, file.display().to_string()))
+    }
+
     async fn record(&self, journal: &Journal, file: &Path, owner: Scope) -> Result<(), ServiceError> {
         let bytes = serde_json::to_vec(journal).map_err(|source| ServiceError::Encode { subject: file.display().to_string(), source: Box::new(source) })?;
         let options = WriteOptions { mode: 0o600, privilege: owner.into(), create_new: journal.stage == Stage::Preparing };
@@ -282,7 +337,7 @@ impl ServiceManager {
     fn decode(&self, file: &Path, bytes: &[u8]) -> Result<Journal, ServiceError> { Ok(self.machine.decode(&format!("journal `{}`", file.display()), bytes)?) }
 }
 
-async fn each(units: &BTreeMap<Scope, Unit>, step: impl AsyncFn(Scope, &Unit) -> Result<(), ServiceError>) -> Result<(), NEVec<ServiceError>> {
+async fn each(units: &BTreeMap<Scope, Unit<PathBuf>>, step: impl AsyncFn(Scope, &Unit<PathBuf>) -> Result<(), ServiceError>) -> Result<(), NEVec<ServiceError>> {
     stream::iter(units).then(async |(&scope, unit)| step(scope, unit).await).collect::<Vec<_>>().await.into_iter().collect::<Validated<(), _>>().ok()
 }
 
@@ -294,7 +349,10 @@ impl ServiceManager {
     pub async fn recover(&self, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
         let parallel = if self.manager.native().is_serial() { 1 } else { bound.get() };
         let failed = stream::iter(journals(self, prefix).await?)
-            .map(async |(file, bytes, owner)| self.settle(&self.decode(&file, &bytes)?, &file, owner).await)
+            .map(async |(file, owner)| {
+                let name = self.journal_name(&file)?;
+                self.exclusive(name, owner, async { self.settle_recorded(&file, owner).await.map(drop) }).await
+            })
             .buffered(parallel)
             .filter_map(async |result| result.err())
             .flat_map(stream::iter)
@@ -304,11 +362,11 @@ impl ServiceManager {
     }
 }
 
-async fn journals(manager: &ServiceManager, prefix: &str) -> Result<impl Iterator<Item = (PathBuf, Vec<u8>, Scope)>, NEVec<ServiceError>> {
+async fn journals(manager: &ServiceManager, prefix: &str) -> Result<impl Iterator<Item = (PathBuf, Scope)>, NEVec<ServiceError>> {
     let prefix = format!(".{prefix}");
-    let read = async |scope| manager.read_folder(scope, &manager.folders(scope).state, &prefix).await.map(|files| files.into_iter().map(move |(path, bytes)| (path, bytes, scope)));
+    let read = async |scope| manager.read_folder(scope, &manager.folders(scope).state, &prefix).await.map(|files| files.into_keys().map(move |path| (path, scope)));
     let (user, system) = futures::future::join(read(Scope::User), read(Scope::System)).await;
     Ok(Validated::from(user).map2(Validated::from(system), core::iter::chain).ok()?.filter(|(file, ..)| file.extension() == Some(OsStr::new("journal"))))
 }
 
-pub(crate) async fn interrupted(manager: &ServiceManager, prefix: &str) -> Result<BTreeSet<PathBuf>, NEVec<ServiceError>> { Ok(journals(manager, prefix).await?.map(|(path, ..)| path).collect()) }
+pub(crate) async fn interrupted(manager: &ServiceManager, prefix: &str) -> Result<BTreeSet<PathBuf>, NEVec<ServiceError>> { Ok(journals(manager, prefix).await?.map(|(path, _)| path).collect()) }

@@ -1,10 +1,10 @@
 use core::iter;
 
 use crate::app::source::Source;
+use crate::hosting::ServiceKind;
 use crate::names::{Key, VariableName};
 use crate::resource::Request;
 use crate::resource::identity::{ClientType, Identity};
-use crate::service::ServiceKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,8 +52,6 @@ pub enum Encoding {
     Flag,
     Store,
 }
-
-// --- [PROPERTIES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, derive_more::FromStr)]
 #[display(rename_all = "SCREAMING_SNAKE_CASE")]

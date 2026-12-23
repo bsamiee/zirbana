@@ -1,6 +1,7 @@
 use core::fmt;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,7 @@ impl InvalidValue {
 #[error("{at}: {reason}")]
 pub struct Refusal {
     pub at: Site,
-    pub reason: String,
+    pub reason: Box<str>,
     pub related: Box<[Site]>,
 }
 
@@ -39,28 +40,41 @@ impl From<InvalidValue> for Refusal {
 pub struct Site {
     pub subject: Subject,
     pub field: Pointer,
+    declaration: Option<Arc<Pointer>>,
 }
 
 impl Site {
     #[must_use]
-    pub fn key(&self, key: &(impl AsRef<str> + ?Sized)) -> Self { self.within(Segment::Key(key.as_ref().to_owned())) }
+    pub fn key(&self, key: &(impl AsRef<str> + ?Sized)) -> Self { self.within([Segment::Key(key.as_ref().to_owned())]) }
 
     #[must_use]
-    pub fn keys(&self, keys: &[&str]) -> Self { Self { subject: self.subject.clone(), field: self.field.join(keys.iter().map(|&key| Segment::Key(key.to_owned()))) } }
+    pub fn keys(&self, keys: &[&str]) -> Self { self.within(keys.iter().map(|&key| Segment::Key(key.to_owned()))) }
 
     #[must_use]
-    pub fn index(&self, index: usize) -> Self { self.within(Segment::Index(index)) }
+    pub fn index(&self, index: usize) -> Self { self.within([Segment::Index(index)]) }
 
     #[must_use]
-    pub fn refuse(self, reason: impl Into<String>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
+    pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
 
-    fn within(&self, segment: Segment) -> Self { Self { subject: self.subject.clone(), field: self.field.join([segment]) } }
+    pub(crate) fn declaration(&self, subject: impl Into<Subject>) -> Self { Self { subject: subject.into(), field: Pointer::default(), declaration: self.position().map(Arc::new) } }
+
+    pub(crate) fn position(&self) -> Option<Pointer> {
+        let field = || self.field.0.iter().cloned();
+        match (&self.declaration, &self.subject) {
+            (Some(declaration), _) => Some(declaration.join(field())),
+            (None, Subject::Backend) => Some(self.field.clone()),
+            (None, Subject::Local) => Some(Pointer(core::iter::once(Segment::Key(crate::reference::LOCAL.to_owned())).chain(field()).collect())),
+            (None, _) => None,
+        }
+    }
+
+    fn within(&self, segments: impl IntoIterator<Item = Segment>) -> Self { Self { subject: self.subject.clone(), field: self.field.join(segments), declaration: self.declaration.clone() } }
 }
 
 impl<T> From<T> for Site
 where Subject: From<T>
 {
-    fn from(subject: T) -> Self { Self { subject: subject.into(), field: Pointer::default() } }
+    fn from(subject: T) -> Self { Self { subject: subject.into(), field: Pointer::default(), declaration: None } }
 }
 
 impl fmt::Display for Site {
@@ -79,7 +93,7 @@ pub enum Subject {
     #[display("`local`")]
     Local,
     #[display("`{kind}:{name}`")]
-    Thing { kind: Kind, name: Name },
+    Named { kind: Kind, name: Name },
     #[display("{_0}")]
     Process(ProcessReference),
     #[display("`{_0}`")]
@@ -93,7 +107,7 @@ pub enum Subject {
 }
 
 impl<const KIND: Kind> From<&Id<KIND>> for Subject {
-    fn from(value: &Id<KIND>) -> Self { Self::Thing { kind: KIND, name: value.name().clone() } }
+    fn from(value: &Id<KIND>) -> Self { Self::Named { kind: KIND, name: value.name().clone() } }
 }
 
 // --- [POINTERS]
@@ -147,7 +161,7 @@ pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: imp
     let sites = grouped::<_, _, Vec<_>>(claims.into_iter().map(|(key, site)| (key, [site])));
     let refused = sites.into_iter().filter_map(|(key, mut related)| {
         let at = related.pop()?;
-        (!related.is_empty()).then(|| Refusal { at, reason: reason(&key), related: related.into() })
+        (!related.is_empty()).then(|| Refusal { related: related.into(), ..at.refuse(reason(&key)) })
     });
     refused.collect()
 }

@@ -1,122 +1,52 @@
 # [SECURITY]
 
-Secrets, sign-in, permissions, customer keys, operator access, audit records and trust in images.
+Secrets, user and device identity, authorization, customer API keys, operator access, audit and artifact trust are independently declared capabilities.
 
-## [01]-[DEFINITION]
+[Secret store package](../../crates/security/secret-stores/README.md) operations read Doppler configs. [Bucket state](../../crates/infrastructure/state/README.md) supports sealed records and replacement recipients. The model declares app identity roles. Supplier lifecycle, directory migration and other access operations below follow the target contract.
 
-```ts
-const keys = apiKeys('customers', { limit: { requests: 100, per: '1s' } });
-const api = app('api', node('./api'), {
-    resources: {
-        auth: identity({ callback: '/auth/callback' }),
-        permissions: authorization({ model: './access.fga' }),
-        audit: auditLog(),
-        keys,
-    },
-    env: { STRIPE_KEY: secret() },
-    processes: { web: { port: 3000 } },
-});
+## [01]-[SECRETS]
 
-environment('production', {
-    services: {
-        secrets: azure.keyVault(),
-        identity: selfHosted.zitadel({ logins: ['passkey', google.login()], organizations: true }),
-        authorization: selfHosted.openfga(),
-    },
-    routes: [route(api.processes.web, { subdomain: 'api', authorize: keys })],
-    access: [grant(github.team('platform'), 'edit'), grant(entra.group('support'), 'view')],
-});
-```
+`secret()` supplies a named runtime value. State-sealing identities, the app's secret store, provider login and build access have independent scopes. Sealed state can store generated credentials. Self-hosted OpenBao or Infisical and hosted alternatives such as AWS Secrets Manager, Google Secret Manager, Azure Key Vault, Vault and Doppler can supply app values. Each driver states its selected version, scope, payload and access semantics.
 
-## [02]-[SECRETS]
+Resolve secrets only for the operation that consumes them. Plans and generated app interfaces carry names and types. Runtime values change through the consuming process's bindings. An operation that depends on a secret names its missing or inaccessible reference without emitting its value. Moving secret stores compares versions and changes bindings alongside their readers. Preserve prior copies through the recovery interval and retire them under their owning policy.
 
-| [INDEX] | [SUPPLIER]                        | [READ_BY]                             | [BOUND]                             |
-| :-----: | :-------------------------------- | :------------------------------------ | :---------------------------------- |
-|  [01]   | Sealed state, the default         | `age` recipients, hybrid post-quantum | State store's size                  |
-|  [02]   | `selfHosted.openbao`, `hcp.vault` | Kubernetes, JWT or AppRole login      | KV version 2 keeps 10 versions      |
-|  [03]   | `infisical`                       | Machine identity                      | Hosted or self-hosted               |
-|  [04]   | `aws.secretsManager`              | IAM role                              | 64 KiB a value, `AWSPREVIOUS` label |
-|  [05]   | `google.secretManager`            | Service account                       | 64 KiB a version                    |
-|  [06]   | `azure.keyVault`                  | Managed identity                      | 25 KB a value                       |
-|  [07]   | `doppler`, `onePassword`          | Service token of one config or vault  | Provider's plan                     |
+## [02]-[ROTATION]
 
-- `zirbana secrets set STRIPE_KEY production` writes a value. Plans name each missing secret with its first reader before any change
-- Operations read values at use. Plans, records, images and logs hold references and keyed fingerprints
-- Generated passwords are 32 letters and digits, which need no encoding in a URL. Passwords of an existing volume are never drawn again
-- Moving stores copies each value, compares fingerprints, switches readers, then deletes the source's copies
+Create a scoped successor and record its identity. Observe use at the intended consumers. Drain old sessions or wait for the expiry of existing grants, then retire the old credential. After interruption, compare both versions with observed consumers and resume. If a supplier cannot hold concurrent credentials, plan the required interruption.
 
-### [02.1]-[ROTATION]
+| [INDEX] | [CREDENTIAL]     | [SUCCESSOR_AND_RETIREMENT]                                           |
+| :-----: | :--------------- | :------------------------------------------------------------------- |
+|  [01]   | PostgreSQL login | New login with required grants, then disable and drain               |
+|  [02]   | Valkey user      | Persist overlapping passwords, then retire the old one               |
+|  [03]   | Provider access  | New scoped key or token, then revoke the predecessor                 |
+|  [04]   | Signed grants    | New signing identity with verifiers overlapping through grant expiry |
+|  [05]   | State recipient  | Reseal reachable state and history to the intended readers           |
+|  [06]   | Data key         | Make it current for writes and retain predecessor while referenced   |
 
-`zirbana rotate production db` creates a successor, uses it once, releases it to every reader, then retires the first:
+Directory removal, state resealing and service credential replacement have different effects. Resealing controls later copies. An earlier copy already readable by a former recipient remains readable to them. The plan identifies dependent grants and shared credentials that must change to end continuing access.
 
-| [INDEX] | [CREDENTIAL]               | [SUCCESSOR]                                             | [RETIRED_BY]                               |
-| :-----: | :------------------------- | :------------------------------------------------------ | :----------------------------------------- |
-|  [01]   | PostgreSQL login           | Second role with `IN ROLE`, same settings and `CONNECT` | `NOLOGIN`, then ending its sessions        |
-|  [02]   | Valkey user                | Second password by `ACL SETUSER`, `ACL SAVE`            | Password removed, `ACL SAVE`               |
-|  [03]   | AWS access key             | Second key of one user, IAM's limit                     | Key deleted                                |
-|  [04]   | Provider token, SSH key    | New token or key with the same scope                    | Old one deleted                            |
-|  [05]   | Webhook or URL signing key | Second key ID, both verified                            | After the longest lifetime signed          |
-|  [06]   | State recipient            | Every object sealed again                               | Recipient removed, readable secrets listed |
-|  [07]   | Data encryption key        | New key for new data                                    | Once no data under it remains              |
+## [03]-[IDENTITY_AND_AUTHORIZATION]
 
-## [03]-[DIRECTORY]
+`identity({ callback })` supplies an issuer, discovery or JWKS address, audience and, where requested, an app client. A server app can hold confidential credentials. A file or native app uses a public client and PKCE. Derive allowed redirects from declared routes and native callbacks. Machine clients request the receiving app's audience and get independently scoped credentials.
 
-| [INDEX] | [SUPPLIER]                            | [TENANT_SSO]                         | [SCIM]                            |
-| :-----: | :------------------------------------ | :----------------------------------- | :-------------------------------- |
-|  [01]   | `selfHosted.zitadel`, `zitadel.cloud` | SAML, OIDC per organization          | Users per organization, no groups |
-|  [02]   | `selfHosted.keycloak`                 | SAML, OIDC per realm or organization | Users and groups per realm        |
-|  [03]   | `auth0`, `workos`                     | SAML, OIDC per organization          | Users and groups per connection   |
-|  [04]   | `aws.cognito`                         | SAML, OIDC per user pool             | None                              |
-|  [05]   | `google.identityPlatform`             | SAML, OIDC per tenant                | None                              |
+Self-hosted Zitadel and Keycloak, and hosted options such as Zitadel Cloud, Auth0, WorkOS, Cognito and Google Identity Platform, report supported SSO, tenants, SCIM, passkeys and workload identities. Keep organization identity, member and group state, and external issuer mappings at their native scope. Changing directories preserves stable app users through explicit issuer and subject mappings. A passkey's relying-party binding and unsupported password export can require re-enrollment. Plans state those effects and how still-valid sessions transition. [OAuth security best practice](https://www.rfc-editor.org/rfc/rfc9700) · [SCIM](https://www.rfc-editor.org/rfc/rfc7644.html) · [WebAuthn](https://www.w3.org/TR/webauthn-3/)
 
-- `identity()` alone gives `ISSUER`, `JWKS_URL` and `AUDIENCE`. `callback` adds a confidential client, a `files` app gets a public client with PKCE
-- `native: ['app.studio:/callback']` adds a native client. Redirects derive from the app's routes, with loopback under `up`
-- Apps calling another app's process receive a machine client and request that app's audience
-- Zitadel and Keycloak run on their own PostgreSQL 18 server, the newest major they accept
-- Passkeys bind to the directory's domain. Changing it is planned with the count of users who must enroll again
-- User changes reach apps as events with OIDC claim names, read by position
-- Moving directories copies users under stable IDs. Plans count passkeys and password hashes the target refuses
+`authorization({ model })` supplies one relationship store, its model or schema and the native app interface. Self-hosted OpenFGA or SpiceDB and hosted Auth0 FGA or Authzed use their own model and relationship semantics. A rollout keeps the former model usable by retained releases where the supplier supports parallel versions. Plan incompatible tuple changes and their ordered transfer. Refuse a model change stranding live relationships. A change of model language needs an explicit translation and a compatible relationship move. [OpenFGA model migrations](https://openfga.dev/docs/modeling/migrating/migrating-models)
 
-## [04]-[AUTHORIZATION]
+## [04]-[CUSTOMER_API_KEYS]
 
-- `selfHosted.openfga` and `auth0.fga` read `.fga` models, `selfHosted.spicedb` and `authzed` read `.zed` schemas
-- Changing from one language to the other needs a new model, and stored relationships are copied
-- Each request is one store. Apps receive `URL`, `STORE_ID`, `MODEL_ID` and `TOKEN`, and use the supplier's own SDK
-- Model changes write an immutable version. Copies of the previous release keep their `MODEL_ID` until they stop
-- Removing a relation that stored tuples name is refused with their count
+`apiKeys({ limit })` creates a scoped service for issuing, expiring and revoking customer keys and metering their use. Return generated high-entropy keys at issuance. Retain a verifier, owner, key identity and policy without retaining the presented key. A named route can use the engine's authorization service beside its proxy, a hosted API gateway or a compatible managed key service.
 
-## [05]-[API_KEYS]
+Observe revocation and effective limits at each serving endpoint. A cache has an explicit maximum age and the distributed counters declare their scope, consistency and outage policy. Unknown credentials and exhausted budgets have distinct results. Authorized requests carry verified owner and key identity to the app. Usage records keep a stable key, meter and period to join the [billing contract](company-services.md).
 
-- Apps create, list, limit, expire and revoke keys through `KEYS_URL`. Each key is returned once and stored as SHA-256
-- `authorize` on a route makes its proxy ask the engine's authorization role on its own machine, over Envoy `ext_authz` or HTTP forward authentication
-- Passed requests hold owner and key ID headers without the key. Unknown keys answer 401, and exhausted limits 429 with `Retry-After`
-- Machines share their counters. Losing them passes known keys and alerts
-- Checks are cached for `revocation`, 10 seconds unless stated, and a revoked key fails everywhere within it
-- Usage is one row per key and minute, delivered to the app as events
-- `aws.apiGateway`, `cloudflare.apiShield` and `kong.konnect` hold keys at their own edge
+## [05]-[OPERATORS_AND_AUDIT]
 
-## [06]-[OPERATORS]
+`access` grants named operations on a project or environment to people or groups from an external or self-hosted directory. A viewer can inspect authorized state and telemetry. An editor can change deployments. Administrative grants cover access and state changes. Interactive shells, database credentials, state access and release mutations each use their own scope. A lease to a shell or database records its issuer, expiry and the revocation boundary of already open sessions.
 
-| [INDEX] | [ROLE]  | [CAN]                                                          |
-| :-----: | :------ | :------------------------------------------------------------- |
-|  [01]   | `view`  | `plan`, `logs`, `metrics`, `traces`                            |
-|  [02]   | `edit`  | `apply`, `connect`, `exec`, `rollback`, `run`                  |
-|  [03]   | `admin` | `rotate`, `secrets`, `state`, `restore`, removal of protection |
+`auditLog()` accepts app events in the originating transaction. Operator, service and directory events retain actor, action, scope, time, release and result. Export immutable batches with stable identities to the selected retention store. Record the last accepted batch and compare its manifest and retention before replaying after a restore. Apply the declared retention, 365 days by default. Removing the application stops new records and keeps the retained archive and its declared readers.
 
-- Groups come from GitHub, GitLab, Google Workspace, Entra, Okta or the environment's own directory
-- Grants become state recipients, SSH certificates that expire, database logins and network policy. `for: '4h'` ends one by itself
-- Removing a person seals records again and prints each secret they read access to, ready for `rotate`
+## [06]-[ARTIFACT_TRUST]
 
-## [07]-[AUDIT]
+Image identity is the digest used by the release. Attach the bill of materials, provenance and signatures to that digest. A selected policy states required signer identities, artifact evidence, accepted findings and time-bounded exceptions. Evaluate it against the exact artifacts deploying to each target. Refusals identify the affected digest and missing evidence or finding. Keep runtime findings tied to the running release.
 
-- Engine operations, operator sessions, directory changes and `auditLog()` events hold actor, action, target, time and release
-- App events commit in the transaction of their cause
-- Each hour's rows become one object written with `If-None-Match: *` under the bucket's object lock, listing its SHA-256
-- `auditLog({ keep: '365d' })` is the default, PCI DSS 10.5.1's minimum. `drift` reports a removed lock
-
-## [08]-[IMAGES]
-
-- Sigstore signs a build's bill of materials and provenance with the pipeline's OIDC identity, leaving no key to store
-- Grype matches the bill of materials on self-hosted runs. Amazon ECR, Artifact Registry, Defender and Docker Scout scan at their registry
-- High or critical findings with a fixed version stop the release, naming package and version. `allow: [{ id, until }]` excepts one until a date
-- Images without a scan or signature wait. Running images are matched daily, and new findings alert
+Use Sigstore or another selected trust service. Grype can scan self-hosted artifacts. Hosted registries and scanners include Amazon ECR, Artifact Registry, Microsoft Defender and Docker Scout. Promotion preserves attestations and carries operator policy independently of the registry. [Sigstore signature verification](https://docs.sigstore.dev/cosign/verifying/verify/)

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use nonempty_collections::NEVec;
 use redis::acl::Rule;
-use redis::{Cmd, ToRedisArgs, Value};
+use redis::{Cmd, RedisResult, ToRedisArgs, Value};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::connection::{ADMINISTRATOR, Server};
@@ -81,8 +81,12 @@ impl Server {
     pub async fn observe(&self) -> Result<Users, ValkeyError> {
         let mut requests = redis::pipe();
         requests.add_command(Cmd::acl_list()).cmd("COMMAND").arg(("LIST", "FILTERBY", "PATTERN", "ts.*"));
-        let (users, commands) = requests.query_async::<(Vec<Vec<u8>>, Vec<String>)>(&mut self.0.clone()).await.map_err(command_error(ADMINISTRATOR, "ACL LIST"))?;
-        Ok(Users::new(users, &commands))
+        let (users, commands) = requests
+            .ignore_errors()
+            .query_async::<(RedisResult<Vec<Vec<u8>>>, RedisResult<Vec<String>>)>(&mut self.0.clone())
+            .await
+            .map_err(command_error(ADMINISTRATOR, "ACL LIST / COMMAND LIST"))?;
+        Ok(Users::new(users.map_err(command_error(ADMINISTRATOR, "ACL LIST"))?, &commands.map_err(command_error(ADMINISTRATOR, "COMMAND LIST"))?))
     }
 
     pub async fn apply(&self, changes: &[AccessChange]) -> Result<(), NEVec<ValkeyError>> {
@@ -94,12 +98,12 @@ impl Server {
                 AccessChange::Delete { user } => batch.acl_deluser(&[user]),
             };
         }
-        let replies = batch.acl_save().query_async::<Vec<Value>>(&mut self.0.clone()).await.map_err(|source| NEVec::new(command_error(ADMINISTRATOR, "EXEC")(source)))?;
+        let replies = batch.acl_save().query_async::<Vec<RedisResult<Value>>>(&mut self.0.clone()).await.map_err(|source| NEVec::new(command_error(ADMINISTRATOR, "EXEC")(source)))?;
         let sent = changes.iter().map(|change| match change {
             AccessChange::Set { user, .. } => (user.as_str(), "ACL SETUSER"),
             AccessChange::Delete { user } => (user.as_str(), "ACL DELUSER"),
         });
-        let failures = iter::zip(sent.chain([(ADMINISTRATOR, "ACL SAVE")]), replies).filter_map(|((user, command), reply)| reply.extract_error().err().map(command_error(user, command)));
+        let failures = iter::zip(sent.chain([(ADMINISTRATOR, "ACL SAVE")]), replies).filter_map(|((user, command), reply)| reply.err().map(command_error(user, command)));
         NEVec::try_from_vec(failures.collect()).map_or(Ok(()), Err)
     }
 }

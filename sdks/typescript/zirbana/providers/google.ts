@@ -40,7 +40,7 @@ function instance(image: string, user: import("../definition.ts").UserName, opti
 /**
  * A Cloud DNS managed zone in its Google Cloud project.
  *
- * @param domain The identity of the zone, including its domain.
+ * @param domain Zone domain, serialized as `zone:<domain>`.
  */
 function dns(domain: string, options: Omit<import("../definition.ts").GoogleDnsZone, "id">): {
     readonly "google.dns": import("../definition.ts").GoogleDnsZone;

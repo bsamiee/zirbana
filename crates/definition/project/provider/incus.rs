@@ -11,7 +11,7 @@ use crate::names::{UserName, VariableName};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "IncusMachine", description = "Capacity borrowed from an Incus project.")]
+#[schemars(rename = "IncusMachine", description = "Virtual machine capacity in an Incus project.")]
 pub struct Machine {
     pub endpoint: Endpoint,
     pub project: String,

@@ -4,15 +4,15 @@ use std::path::PathBuf;
 use itertools::Itertools;
 use rstest::rstest;
 use zirbana::errors::InvalidValue;
+use zirbana::hosting::ServiceKind;
 use zirbana::names::{Folder, Name};
 use zirbana::reference::{Id, Owner};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
-use zirbana::service::ServiceKind;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::resources::{Os, Resources, resolved};
-use zirbana_placement::services::{Home, Share, ShareKind, Work};
+use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, ShareKind};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
 use super::app;
@@ -31,13 +31,18 @@ fn of(app: &str, key: &str) -> Result<Owner, InvalidValue> { Ok(Owner::App { app
 #[test]
 fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(), Failure> {
     fn named(name: &str) -> Result<Owner, InvalidValue> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
-    fn here<const S: usize>(name: Owner, retention: &str, senders: [(Owner, usize); S]) -> Result<Work, InvalidValue> {
-        Ok(Work { name, home: Home::Here { retention: retention.parse()?, partition: None, size: None, senders: BTreeMap::from(senders) } })
+    fn here<const S: usize>(name: Owner, retention: &str, senders: [(Owner, usize); S]) -> Result<MessageBinding, InvalidValue> {
+        Ok(MessageBinding { name, delivery: DeliveryMode::Stored { retention: retention.parse()?, partition: None, size: None, senders: BTreeMap::from(senders) } })
     }
-    fn there(name: Owner, receiver: &str) -> Result<Work, InvalidValue> { Ok(Work { name, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) }) }
-    fn database<const Q: usize, const T: usize>(owner: Owner, spelling: &str, queues: [Result<Work, InvalidValue>; Q], streams: [Result<Work, InvalidValue>; T]) -> Result<Share, InvalidValue> {
+    fn there(name: Owner, receiver: &str) -> Result<MessageBinding, InvalidValue> { Ok(MessageBinding { name, delivery: DeliveryMode::Forwarded(Id::try_from(Name::try_new(receiver)?)?) }) }
+    fn database<const Q: usize, const T: usize>(
+        owner: Owner,
+        native_name: &str,
+        queues: [Result<MessageBinding, InvalidValue>; Q],
+        streams: [Result<MessageBinding, InvalidValue>; T],
+    ) -> Result<Share, InvalidValue> {
         let (queues, streams) = (queues.into_iter().collect::<Result<_, _>>()?, streams.into_iter().collect::<Result<_, _>>()?);
-        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams, .. }, spelling: spelling.to_owned(), replicas: 1 })
+        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams, .. }, native_name: native_name.to_owned(), replicas: 1 })
     }
     let text = document([
         app(
@@ -71,7 +76,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
         database(of("shop", "db")?, "shop_db", [there(named("invoices")?, "billing")], [there(of("shop", "events")?, "shop")])?,
         database(of("shop", "events")?, "shop_events", [], [here(of("shop", "events")?, "6d", [])])?,
     ]
-    .map(|share| (ServiceKind::RelationalDatabase, Member::Postgres, vec![share]));
+    .map(|share| (ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![share]));
     let definition = decode(&text)?;
     let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
     let got = instances.iter().map(|instance| (instance.category, instance.placed, instance.shares.clone())).sorted().collect::<Vec<_>>();
@@ -79,7 +84,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     let bindings = Bindings::new(&instances);
     let movers = [named("uploads")?, named("transcoded")?, named("invoices")?, of("api", "events")?, of("billing", "events")?, of("shop", "events")?, of("api", "archive")?];
     assert_eq!(
-        movers.map(|work| bindings.work_database(&work).map(|share| share.spelling.as_str())),
+        movers.map(|work| bindings.work_database(&work).map(|share| share.native_name.as_str())),
         [Some("media_uploads"), Some("api_db"), Some("billing_ledger"), Some("api_events"), Some("billing_events"), Some("shop_events"), None],
     );
     let bound = definition
@@ -125,7 +130,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
         .apps
         .iter()
         .map(|app| {
-            let databases = bindings.needed(app).into_iter().flat_map(|instance| &instance.shares).map(|share| share.spelling.as_str()).sorted_unstable().collect::<Vec<_>>();
+            let databases = bindings.needed(app).into_iter().flat_map(|instance| &instance.shares).map(|share| share.native_name.as_str()).sorted_unstable().collect::<Vec<_>>();
             (app.id.name().as_ref(), databases)
         })
         .collect::<BTreeMap<_, _>>();
@@ -191,7 +196,7 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
     vec![],
     Some(("services/billing/db/schema", vec![SchemaRisk::AlterColumnType], "10s"))
 )]
-#[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"folder":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some(("apps/api/sql", vec![], "3s")))]
+#[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some(("apps/api/sql", vec![], "3s")))]
 #[case::image_from_the_definitions_folder(
     r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
     r#","structure":"./db/legacy""#,
@@ -216,7 +221,7 @@ fn database_structure_resolves_from_its_app_or_definition_and_keeps_settings(
     let structure = structure.transpose()?;
     let settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("3s".to_owned())), ("jit".to_owned(), Setting::Boolean(false))]);
     let kind = ShareKind::Database { extensions: extensions.into_iter().collect(), settings, structure, .. };
-    let want = Share { owner: of("portfolio", "db")?, kind, spelling: "portfolio_db".to_owned(), replicas: 1 };
+    let want = Share { owner: of("portfolio", "db")?, kind, native_name: "portfolio_db".to_owned(), replicas: 1 };
     let definition = decode(&text)?;
     let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
     assert_eq!(instances.into_iter().flat_map(|instance| instance.shares).collect::<Vec<_>>(), vec![want], "{text}");

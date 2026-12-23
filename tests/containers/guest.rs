@@ -61,13 +61,13 @@ fn guest_size_is_stated_in_whole_mebibytes(#[case] stated: Docker, #[case] cpus:
 #[case::release_that_reads_as_no_version(
     Docker::default(),
     Some(listed("Stopped", 4, 4_294_967_296, "29.10")),
-    Change::Edit { running: false, settings: nev![format!(".param.release = \"{RELEASE}\"")] },
+    Change::Edit { running: false, settings: nev![format!(r#".param["release"] = "{RELEASE}""#)] },
     false
 )]
 #[case::everything_differs(
     docker(Some(const { NonZero::new(1).unwrap() }), Some(const { NonZero::new(1_610_612_736).unwrap() })),
     Some(listed("Broken", 2, 2_147_483_648, "29.9.3")),
-    Change::Edit { running: false, settings: nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned(), format!(".param.release = \"{RELEASE}\"")] },
+    Change::Edit { running: false, settings: nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned(), format!(r#".param["release"] = "{RELEASE}""#)] },
     false
 )]
 #[case::stopped_owing_an_edit(
@@ -118,11 +118,10 @@ fn a_home_too_deep_for_a_socket_is_refused_where_the_guest_is_acted_on() -> Resu
 async fn an_unsuccessful_lima_edit_restarts_the_predecessor_and_retains_the_edit_error(#[case] restart: i64) -> Result<(), Box<dyn core::error::Error>> {
     let home = tempfile::tempdir()?;
     let layout = EngineHome::User(home.path());
-    let bin = layout.path(Location::Directory(Directory::Bin));
     let lima = layout.path(Location::Directory(Directory::Lima));
-    fs_err::create_dir_all(bin)?;
-    fs_err::create_dir_all(&lima)?;
     let runner = layout.path(Location::Limactl);
+    fs_err::create_dir_all(runner.parent().ok_or("missing Lima binary directory")?)?;
+    fs_err::create_dir_all(&lima)?;
     fs_err::write(&runner, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$LIMA_HOME/arguments\"\ncase \"$1\" in\n  edit) exit 23 ;;\n  start) exit {restart} ;;\nesac\n"))?;
     fs_err::set_permissions(&runner, std::fs::Permissions::from_mode(0o700))?;
     let declared = docker(Some(NonZero::<u16>::MIN), None);

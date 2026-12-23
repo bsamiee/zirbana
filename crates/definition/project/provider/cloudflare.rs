@@ -21,7 +21,7 @@ pub struct Tunnel {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "CloudflareZone")]
 pub struct Zone {
-    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
     pub id: ZoneId,
     #[schemars(description = "The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.")]
     pub account: Option<String>,

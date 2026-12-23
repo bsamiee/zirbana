@@ -89,18 +89,23 @@ impl ServiceLevelObjective {
         let objective = Self { target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
         (0.0 < target && target < 1.0).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
         (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
-        objective.alerts.iter().try_for_each(|rule @ AlertRule { budget, short, long }| {
+        objective.alerts.iter().try_for_each(|AlertRule { budget, short, long }| {
             [interval, *short, *long, window]
                 .is_sorted()
                 .ok_or_else(|| InvalidSetting::new("alert", format!("has windows {short:?} and {long:?} out of order between {interval:?} and {window:?}")))?;
-            let share = objective.max_budget_share(rule);
-            (0.0 < *budget && *budget <= 1.0 && *budget < share).ok_or_else(|| InvalidSetting::new("alert", format!("spends {budget} of the budget, where {long:?} spends less than {share}")))
+            let maximum = f64::from(objective.interval.count(*long)) / (f64::from(objective.interval.count(window)) * objective.error_budget());
+            (0.0 < *budget && *budget <= 1.0 && *budget < maximum).ok_or_else(|| InvalidSetting::new("alert", format!("spends {budget} of the budget, where {long:?} spends less than {maximum}")))
         })?;
         Ok(objective)
     }
 
     #[must_use]
-    pub fn range(&self, through: Timestamp) -> RangeInclusive<Timestamp> { through.saturating_sub(self.window.saturating_add(self.interval.0)).unwrap_or(Timestamp::MIN)..=through }
+    pub fn range(&self, through: Timestamp) -> RangeInclusive<Timestamp> {
+        let end = self.interval.index(through) * self.interval.nanos();
+        let start = end - i128::from(self.interval.count(self.window)) * self.interval.nanos();
+        let time = |nanos| Timestamp::from_nanosecond(nanos).unwrap_or(Timestamp::MIN);
+        time(start)..=time(end - 1)
+    }
 
     pub fn evaluate(&self, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport {
         let intervals = self.interval.count(self.window);
@@ -137,13 +142,14 @@ impl ServiceLevelObjective {
             .alerts
             .iter()
             .map(|rule| {
-                let (long, short, max_budget_share) = (recent(rule.long), recent(rule.short), self.max_budget_share(rule));
-                let firing = match [long, short].map(|window| window.meets(1.0 - rule.budget / max_budget_share)) {
+                let (long, short) = (recent(rule.long), recent(rule.short));
+                let limit = rule.budget * (f64::from(intervals) / f64::from(long.expected));
+                let firing = match [long, short].map(|window| window.meets(limit.mul_add(-self.error_budget(), 1.0))) {
                     [Some(false), Some(false)] => Some(true),
                     [Some(true), _] | [_, Some(true)] => Some(false),
                     _ => None,
                 };
-                AlertState { rule: *rule, limit: rule.budget / (max_budget_share * (1.0 - self.target)), burn_rate: self.burn_rate(long).min(self.burn_rate(short)), long, short, firing }
+                AlertState { rule: *rule, limit, burn_rate: self.burn_rate(long).min(self.burn_rate(short)), long, short, firing }
             })
             .collect();
         let measured = recent(self.window);
@@ -160,12 +166,15 @@ impl ServiceLevelObjective {
         }
     }
 
-    fn burn_rate(&self, measured: Availability) -> f64 { f64::from(measured.failed) / (f64::from(measured.expected) * (1.0 - self.target)) }
+    fn burn_rate(&self, measured: Availability) -> f64 { f64::from(measured.failed) / (f64::from(measured.expected) * self.error_budget()) }
 
-    fn max_budget_share(&self, rule: &AlertRule) -> f64 { f64::from(self.interval.count(rule.long)) / (f64::from(self.interval.count(self.window)) * (1.0 - self.target)) }
+    fn error_budget(&self) -> f64 { 1.0 - self.target }
 }
 
 impl Availability {
+    #[must_use]
+    pub const fn unobserved(self) -> u32 { self.expected.saturating_sub(self.available.saturating_add(self.failed)) }
+
     fn ratio(self) -> Option<f64> {
         let observed = self.available + self.failed;
         (observed != 0).then(|| f64::from(self.available) / f64::from(observed))

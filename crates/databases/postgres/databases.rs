@@ -409,18 +409,29 @@ impl Server<'_> {
                 execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)").bind(database).bind(owner)).await?;
             }
             DatabaseChange::GrantPrivileges { database, roles, declared_schema } => self.grant_privileges(connection, database, roles, *declared_schema).await?,
-            DatabaseChange::SetTempFileLimit { database, roles, kibibytes } => database_settings::limit_temp_files(connection, database, roles, *kibibytes).await?,
+            DatabaseChange::SetTempFileLimit { database, roles, kibibytes } => {
+                self.configure(connection, database, async |session| Ok(database_settings::limit_temp_files(session, database, roles, *kibibytes).await?)).await?;
+            }
             DatabaseChange::UpdateExtensions { database, extensions, library_paths } => extensions::apply(connection, database, extensions, library_paths).await?,
             DatabaseChange::Configure { database, settings } => {
-                let mut transaction = connection.begin().await?;
-                database_settings::apply(&mut transaction, database, settings).await?;
-                set_settings_pending(&mut transaction, database, self.owner, true).await?;
-                transaction.commit().await?;
-                OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::reconnect(port, self.endpoints.password, Some(database)))).await.transpose()?;
-                set_settings_pending(connection, database, self.owner, false).await?;
+                self.configure(connection, database, async |session| database_settings::apply(session, database, settings).await).await?;
             }
             DatabaseChange::ApplySchema { .. } => (),
         }
         Ok(())
+    }
+
+    async fn configure(&self, connection: &mut PgConnection, database: &str, change: impl AsyncFnOnce(&mut PgConnection) -> Result<(), PostgresError>) -> Result<(), PostgresError> {
+        let mut transaction = connection.begin().await?;
+        change(&mut transaction).await?;
+        match self.endpoints.pooler {
+            Some(port) => {
+                set_settings_pending(&mut transaction, database, self.owner, true).await?;
+                transaction.commit().await?;
+                pgbouncer::reconnect(port, self.endpoints.password, Some(database)).await?;
+                Ok(set_settings_pending(connection, database, self.owner, false).await?)
+            }
+            None => Ok(transaction.commit().await?),
+        }
     }
 }

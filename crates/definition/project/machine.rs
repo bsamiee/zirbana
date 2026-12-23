@@ -17,18 +17,18 @@ use crate::schema::{Annotation, builder};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A machine of an environment, and what it runs on.")]
+#[schemars(description = "Machine available for deployment in an environment.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "machine", module: "zirbana", positional: vec!["id", "capacity"] })]
 pub struct Machine {
-    #[schemars(description = "Identity of this machine: `machine:` and the name its writer chose.")]
+    #[schemars(description = "Unique machine name within the backend. The serialized ID starts with `machine:`.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Machine }>,
-    #[schemars(description = "What it runs on: a server a provider rents, or a machine a project owns.")]
+    #[schemars(description = "Provider offering or existing machine reached over SSH.")]
     pub capacity: Capacity,
-    #[schemars(description = "An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.")]
+    #[schemars(description = "Provider server to create or use. Without this field, provider capacity describes an offering for planning only.")]
     pub server: Option<Server> = None,
-    #[schemars(description = "How SSH to it opens, where it departs from the key of the secret store and a direct route.")]
+    #[schemars(description = "SSH authentication, host verification, routing, and connection settings.")]
     #[serde(default)]
     pub connection: Connection = Connection { .. },
 }
@@ -55,42 +55,38 @@ impl Machine {
     #[must_use]
     pub fn provisioning(&self) -> Option<&Server> { self.server.as_ref().filter(|server| !matches!(server, Server::Existing { .. })) }
 
-    pub(crate) fn check(&self, environment: &Environment) -> Option<Refusal> {
-        const UNATTACHED: &str = "needs a native subnet or a network this environment attaches it to";
+    pub(crate) fn check(&self, at: &Site, environment: &Environment) -> impl Iterator<Item = Refusal> + use<> {
         let attached = || environment.subnets_for(&self.id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(&self.capacity)));
         let present = |value: &Option<String>| value.as_deref().is_some_and(|text| !text.is_empty());
-        let reason = match (&self.capacity, self.server.as_ref()?) {
-            (Capacity::Ssh(_), _) => "is reached over SSH, where no provider supplies a server",
-            (Capacity::Digitalocean(spec), Server::Droplet { .. }) if !present(&spec.region) => "needs a DigitalOcean region",
-            (Capacity::Hostinger(spec), Server::Vps(_)) if spec.data_center.is_none() => "needs a Hostinger data center",
-            (Capacity::Aws(_), Server::Ec2(spec)) if !present(&spec.subnet) && !attached() => UNATTACHED,
-            (Capacity::Google(_), Server::Compute(google::Launch { user, .. })) | (Capacity::Azure(_), Server::VirtualMachine(azure::Launch { user, .. })) if *user == UserName::default() =>
-                "needs a login other than `root`",
-            (Capacity::Google(_), Server::Compute(spec)) if !present(&spec.network) && !present(&spec.subnetwork) && !attached() => UNATTACHED,
-            (_, Server::Existing { .. })
-            | (Capacity::Digitalocean(_), Server::Droplet { .. })
-            | (Capacity::Hostinger(_), Server::Vps(_))
-            | (Capacity::Aws(_), Server::Ec2(_))
-            | (Capacity::Google(_), Server::Compute(_))
-            | (Capacity::Azure(_), Server::VirtualMachine(_))
-            | (Capacity::Incus(_), Server::Incus(_)) => return None,
-            (_, Server::Droplet { .. } | Server::Ec2(_) | Server::Compute(_) | Server::VirtualMachine(_) | Server::Vps(_) | Server::Incus(_)) => "names another provider than its capacity",
+        let server = at.key("server");
+        let refuse = |reason| server.clone().refuse(reason);
+        let binding = |native| (!native && !attached()).then(|| refuse("needs a native subnet or a network this environment attaches it to"));
+        let login = |provider, user: &UserName| (*user == UserName::default()).then(|| server.keys(&[provider, "user"]).refuse("needs a login other than `root`"));
+        let faults = match (&self.capacity, &self.server) {
+            (Capacity::Ssh(_), Some(_)) => [Some(refuse("is reached over SSH, where no provider supplies a server")), None],
+            (Capacity::Digitalocean(spec), Some(Server::Droplet { .. })) => [(!present(&spec.region)).then(|| refuse("needs a DigitalOcean region")), None],
+            (Capacity::Hostinger(spec), Some(Server::Vps(_))) => [spec.data_center.is_none().then(|| refuse("needs a Hostinger data center")), None],
+            (Capacity::Aws(_), Some(Server::Ec2(spec))) => [binding(present(&spec.subnet)), None],
+            (Capacity::Google(_), Some(Server::Compute(spec))) => [login("google.instance", &spec.user), binding(present(&spec.network) || present(&spec.subnetwork))],
+            (Capacity::Azure(_), Some(Server::VirtualMachine(spec))) => [login("azure.vm", &spec.user), None],
+            (Capacity::Incus(_), Some(Server::Incus(_))) | (_, Some(Server::Existing { .. }) | None) => [None, None],
+            (_, Some(Server::Droplet { .. } | Server::Ec2(_) | Server::Compute(_) | Server::VirtualMachine(_) | Server::Vps(_) | Server::Incus(_))) =>
+                [Some(refuse("names another provider than its capacity")), None],
         };
-        Some(Site::from(&self.id).key("server").refuse(reason))
+        faults.into_iter().flatten()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A machine a project owns, reached over SSH by a user who holds passwordless sudo there, its key held in the secret store \
-    by machine name.")]
+#[schemars(description = "Existing machine reached over SSH. The login user must have passwordless sudo. By default, use the private key stored under the machine name.")]
 #[serde(deny_unknown_fields)]
 pub struct Ssh {
-    #[schemars(description = "Its IP address or host name.")]
+    #[schemars(description = "Hostname or IP address of the SSH server.")]
     pub host: Host,
-    #[schemars(description = "User it is reached as: `root` unless stated.")]
+    #[schemars(description = "SSH username. Defaults to `root`.")]
     #[serde(default)]
     pub user: UserName,
-    #[schemars(description = "TCP port of its SSH server: 22 unless stated.")]
+    #[schemars(description = "SSH port. Defaults to 22.")]
     #[serde(default = "Ssh::default_port")]
     pub port: NonZero<u16> = Self::default_port(),
 }
@@ -110,63 +106,63 @@ pub struct ServerConnection<'server> {
 // --- [CONNECTION]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "MachineConnection", description = "How SSH to a machine opens.")]
+#[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connection {
-    #[schemars(description = "What signs the login. Unless stated, it is the private key the secret store holds by machine name.")]
+    #[schemars(description = "SSH login identity. Defaults to the private key stored under the machine name.")]
     pub identity: Option<Identity> = None,
-    #[schemars(description = "What the machine proves itself by. Unless stated, the first `apply` learns its host key and later ones require it.")]
+    #[schemars(description = "Expected SSH host key or certificate authority. Omit to record the host key on the first apply and require it on later connections.")]
     pub host: Option<HostIdentity> = None,
-    #[schemars(description = "Machine of this environment to connect through.")]
+    #[schemars(description = "Machine in this environment to use as an SSH jump host.")]
     pub jump: Option<Id<{ Kind::Machine }>> = None,
-    #[schemars(description = "Longest wait for one connection to open and log in: 30 seconds unless stated.")]
+    #[schemars(description = "Timeout for connecting and authenticating. Defaults to 30 seconds.")]
     pub timeout: Duration = Duration::from_secs(const { NonZero::new(30).unwrap() }),
-    #[schemars(description = "Silence after which the machine is asked whether it still answers: 15 seconds unless stated.")]
+    #[schemars(description = "Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds.")]
     pub keepalive: Duration = Duration::from_secs(const { NonZero::new(15).unwrap() }),
-    #[schemars(description = "Unanswered questions that end the connection: 3 unless stated.")]
+    #[schemars(description = "Consecutive unanswered keepalives before disconnecting. Defaults to 3.")]
     pub unanswered: NonZero<u16> = const { NonZero::new(3).unwrap() },
-    #[schemars(description = "Commands and streams open on it at once: as many as the work needs unless stated. OpenSSH accepts 10 by its own `MaxSessions`.")]
+    #[schemars(description = "Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit.")]
     pub sessions: Option<NonZero<u16>> = None,
-    #[schemars(description = "Algorithms offered to the machine, by their SSH names and most preferred first.")]
+    #[schemars(description = "SSH algorithm preferences, ordered from most preferred to least preferred.")]
     pub algorithms: Algorithms = Algorithms { .. },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "SshIdentity", description = "What signs an SSH login in place of the secret store's private key alone.")]
+#[schemars(rename = "SshIdentity", description = "Alternative SSH credentials for signing in to the machine.")]
 #[serde(deny_unknown_fields)]
 pub enum Identity {
     #[serde(rename = "sshAgent")]
-    #[schemars(description = "An identity an SSH agent holds. No private key is asked for.")]
+    #[schemars(description = "Authenticate through a local SSH agent.")]
     #[schemars(transform = builder(&[]))]
     Agent {
-        #[schemars(description = "Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred.")]
+        #[schemars(description = "OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent.")]
         key: Option<String>,
-        #[schemars(description = "Socket of the agent: `SSH_AUTH_SOCK` unless stated.")]
+        #[schemars(description = "SSH agent socket path. Defaults to `SSH_AUTH_SOCK`.")]
         socket: Option<String>,
     },
     #[serde(rename = "sshCertificate")]
-    #[schemars(description = "An OpenSSH certificate of the secret store's private key.")]
+    #[schemars(description = "OpenSSH user certificate for the private key stored under the machine name.")]
     #[schemars(transform = builder(&["certificate"]))]
     Certificate {
-        #[schemars(description = "The certificate, as its `-cert.pub` file holds it.")]
+        #[schemars(description = "Contents of the OpenSSH user certificate file, usually named `-cert.pub`.")]
         certificate: String,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "What a machine proves its identity by, in OpenSSH form.")]
+#[schemars(description = "OpenSSH host verification by pinned key or certificate authority.")]
 #[serde(deny_unknown_fields)]
 pub enum HostIdentity {
-    #[schemars(description = "The host key it presents.")]
+    #[schemars(description = "Expected OpenSSH host public key.")]
     #[serde(rename = "hostKey")]
     Key(String),
-    #[schemars(description = "Public key of the authority that signs its host certificate.")]
+    #[schemars(description = "OpenSSH public key of the authority trusted to sign host certificates.")]
     #[serde(rename = "hostAuthority")]
     Authority(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "SshAlgorithms", description = "SSH algorithms by kind. Those of an empty list are the engine's own choice.")]
+#[schemars(rename = "SshAlgorithms", description = "SSH algorithm preferences by category. Empty lists use the engine defaults.")]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Algorithms {
     pub key_exchange: Vec<String> = Vec::new(),
@@ -179,14 +175,14 @@ pub struct Algorithms {
 // --- [CAPACITY]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "What a machine runs on: a server a provider rents, or a machine a project owns.")]
+#[schemars(description = "Provider offering or existing machine reached over SSH.")]
 pub enum Capacity {
     #[serde(rename = "ssh")]
-    #[schemars(description = "A machine a project owns, reached over SSH.")]
+    #[schemars(description = "Existing machine reached over SSH.")]
     #[schemars(transform = builder(&[]))]
     Ssh(Ssh),
     #[serde(rename = "digitalocean.server")]
-    #[schemars(description = "A Droplet DigitalOcean rents, by its size and an optional region.")]
+    #[schemars(description = "DigitalOcean Droplet size and optional region.")]
     #[schemars(transform = builder(&[]))]
     Digitalocean(digitalocean::Server),
     #[serde(rename = "aws.ec2")]
@@ -280,12 +276,12 @@ impl<'machine> ProviderLocation<'machine> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "A server that supplies a machine's declared provider capacity.")]
+#[schemars(description = "Provider server to create or use for a machine.")]
 pub enum Server {
     #[serde(rename = "existing")]
     #[schemars(transform = builder(&["id"]))]
     Existing {
-        #[schemars(description = "The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID.")]
+        #[schemars(description = "Provider-assigned server ID, name, or resource path in the selected account.")]
         id: String,
         #[serde(default)]
         user: UserName,
@@ -333,9 +329,9 @@ pub enum ExistingPolicy {
     #[default]
     #[schemars(description = "Use the machine without acquiring provider ownership.")]
     Observe,
-    #[schemars(description = "Adopt the observed machine under the environment's ownership.")]
+    #[schemars(description = "Adopt the existing server into the environment's managed state.")]
     Adopt,
-    #[schemars(description = "Adopt the observed machine and reconcile its declared provider size.")]
+    #[schemars(description = "Adopt the existing server and resize it to the declared provider capacity.")]
     Resize,
 }
 
@@ -344,9 +340,9 @@ pub enum ExistingPolicy {
 #[schemars(rename = "RetireMachine", transform = Annotation::Builder { name: "retireMachine", module: "zirbana", positional: vec!["machine", "capacity", "providerId"] })]
 pub struct Retirement {
     pub machine: Id<{ Kind::Machine }>,
-    #[schemars(description = "The account and location of the recorded machine.")]
+    #[schemars(description = "Account and location of the server to retire.")]
     pub capacity: Capacity,
-    #[schemars(description = "The native resource identity to retire. It must be recorded under this environment's ownership.")]
+    #[schemars(description = "Provider-assigned ID of the server to retire. The environment must already manage it.")]
     pub provider_id: String,
     #[serde(default)]
     pub storage: StorageDisposition,
@@ -363,22 +359,22 @@ pub enum StorageDisposition {
 // --- [THIS_COMPUTER]
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Docker of this computer, as a writer departs from the engine's own choices.")]
+#[schemars(description = "Configuration for Docker on the development computer.")]
 #[serde(deny_unknown_fields)]
 pub struct Docker {
-    #[schemars(description = "Processors for the Linux guest on macOS. Lima chooses the initial count when omitted.")]
+    #[schemars(description = "Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default.")]
     pub cpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "Memory for the Linux guest on macOS. Lima chooses the initial size when omitted.")]
+    #[schemars(description = "Memory for the Linux guest on macOS. Omit to use Lima's default.")]
     pub memory: Option<Size> = None,
-    #[schemars(description = "When Docker starts, where the engine starts it on first use otherwise.")]
+    #[schemars(description = "Automatic Docker startup policy. Omit to start Docker on first use.")]
     pub start: Option<DockerStart> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "When Docker of this computer starts, as a writer departs from its start on first use.")]
+#[schemars(description = "Automatic Docker startup policy for the development computer.")]
 #[serde(rename_all = "lowercase")]
 pub enum DockerStart {
-    #[schemars(description = "With its user's login.")]
+    #[schemars(description = "Start when the user signs in.")]
     Login,
 }
 
@@ -390,8 +386,8 @@ pub enum DockerStart {
 pub struct Assets(pub Vec<Asset>);
 
 impl Assets {
-    pub(crate) fn check(&self, environment: &Environment) -> Vec<Refusal> {
-        let list = Site::from(&environment.id).key("machineAssets");
+    pub(crate) fn check(&self, root: &Site, environment: &Environment) -> Vec<Refusal> {
+        let list = root.key("machineAssets");
         let machines = index(environment.machines.iter().map(|machine| (&machine.id, machine)));
         let keys = self.0.iter().map(Asset::key).collect::<Vec<_>>();
         let assets = &index(keys.iter().zip(&self.0));
@@ -568,13 +564,13 @@ pub enum AssetKey {
 #[serde(deny_unknown_fields)]
 pub struct Disk {
     pub name: Name,
-    #[schemars(description = "Machine capacity declaration identifying this disk's provider and location. The disk can outlive the machine.")]
+    #[schemars(description = "Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine.")]
     pub scope: Id<{ Kind::Machine }>,
     pub source: DiskSource,
-    #[schemars(description = "Attach the disk to this machine after verifying native ownership and locality.")]
+    #[schemars(description = "Machine attachment for the disk. The machine and disk must have compatible provider accounts and locations.")]
     pub attachment: Option<DiskAttachment>,
     pub placement: Option<DiskPlacement>,
-    #[schemars(description = "Credential prefix for this disk. Omit to use the account selected by its scope.")]
+    #[schemars(description = "Credential variable prefix for the disk. Omit to use the account selected by `scope`.")]
     pub credential: Option<VariableName>,
 }
 
@@ -645,7 +641,7 @@ pub enum SnapshotSource {
 #[serde(deny_unknown_fields)]
 pub struct ReservedAddress {
     pub name: Name,
-    #[schemars(description = "Machine capacity identifying the provider and location of this address.")]
+    #[schemars(description = "Machine declaration identifying the reserved address's provider and location.")]
     pub scope: Id<{ Kind::Machine }>,
     pub source: AddressSource,
     pub attachment: Option<AddressAttachment>,
@@ -677,7 +673,7 @@ pub enum AddressFamily {
 #[serde(deny_unknown_fields)]
 pub struct AddressAttachment {
     pub machine: Id<{ Kind::Machine }>,
-    #[schemars(description = "Provider interface identity when the machine has no unique primary interface.")]
+    #[schemars(description = "Provider network interface ID. Specify it when the machine has no unique primary interface.")]
     pub interface: Option<String>,
 }
 
@@ -688,22 +684,22 @@ pub struct AddressAttachment {
 #[schemars(rename = "MachineImage")]
 pub struct Image {
     pub name: Name,
-    #[schemars(description = "A stopped machine whose boot image is captured.")]
+    #[schemars(description = "Stopped machine whose boot disk becomes the image.")]
     pub machine: Id<{ Kind::Machine }>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check_jumps(environment: &Environment) -> Vec<Refusal> {
-    let jumps = || environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
-    let looped = cycles(jumps().map(|(id, jump)| (id.name(), jump.name())));
-    let refused = jumps().filter_map(|(id, jump)| {
+pub(crate) fn check_jumps(machines: &Site, environment: &Environment) -> Vec<Refusal> {
+    let jumps = || environment.machines.iter().enumerate().filter_map(|(index, machine)| Some((index, &machine.id, machine.connection.jump.as_ref()?)));
+    let looped = cycles(jumps().map(|(_, id, jump)| (id.name(), jump.name())));
+    let refused = jumps().filter_map(|(index, id, jump)| {
         let reason = match environment.machines.iter().any(|machine| machine.id == *jump) {
             false => format!("`{}` holds no `{jump}`", environment.id),
             true if looped.contains(id.name()) => "its jump machines lead back to itself".to_owned(),
             true => return None,
         };
-        Some(Site::from(id).keys(&["connection", "jump"]).refuse(reason))
+        Some(machines.index(index).declaration(id).keys(&["connection", "jump"]).refuse(reason))
     });
     refused.collect()
 }

@@ -4,8 +4,8 @@ use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use zirbana::app::App;
+use zirbana::hosting::ServiceKind;
 use zirbana::resource::connection::{Connection, Encoding, Property};
-use zirbana::service::ServiceKind;
 
 use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset};
 

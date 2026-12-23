@@ -1,5 +1,5 @@
 [alias]
-xtask = "run --locked --package xtask --"
+xtask = "run --package xtask --"
 
 [build]
 fingerprint = "content"
@@ -8,12 +8,8 @@ fingerprint = "content"
 CLIPPY_CONF_DIR                      = { value = ".config", relative = true }
 PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
 
-[resolver]
-feature-unification = "workspace"
-
 [unstable]
 checksum-freshness         = true
-feature-unification        = true
 profile-hint-mostly-unused = true
 
 [profile.dev.package.aws-sdk-iam]

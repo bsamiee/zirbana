@@ -21,7 +21,6 @@ use crate::development::cleanup::collect_if_due;
 use crate::development::{Session, started};
 use crate::host::{Host, Run, processors};
 use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
-use crate::ownership::checkout;
 use crate::plan::local_resources;
 use crate::requests::{Exec, defined};
 use crate::{Cancel, DeploymentError, Operation};
@@ -32,7 +31,7 @@ impl Exec {
     pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (command, mut holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
-            let ended = pty::run(command, session_failure(holding.as_mut())).await;
+            let ended = pty::run(command, interrupted(run, holding.as_mut())).await;
             finish(holding, ended.map_err(DeploymentError::from).flatten()).await
         })
         .await
@@ -44,6 +43,13 @@ impl Exec {
             captured(run, command, holding, self.stdin.as_deref().map(str::as_bytes), streams).await
         })
         .await
+    }
+}
+
+async fn interrupted(run: &Run, session: Option<&mut Session>) -> DeploymentError {
+    tokio::select! {
+        failure = session_failure(session) => failure,
+        failure = run.cancelled() => failure,
     }
 }
 
@@ -88,7 +94,6 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         collect_if_due(&host.home, bound).await;
         Ok(None)
     } else {
-        host.register(&checkout(&document.backend, &host.root))?;
         Box::pin(started(document, host, &containers, &parts, None, bound)).await.map(Some)
     }?;
     let serving = holding.as_ref().map_or_else(Default::default, |held| crate::services::serving(&held.record));

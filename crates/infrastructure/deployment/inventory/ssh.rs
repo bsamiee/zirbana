@@ -1,18 +1,19 @@
 use core::fmt;
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::Path;
 use std::sync::Arc;
 
-use bollard::models::{ContainerInspectResponse, ContainerSummaryStateEnum, DeviceRequest};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest, PortSummaryTypeEnum};
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 use zirbana::names::Name;
-use zirbana::reference::ProcessReference;
+use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::{DockerError, Label, Project};
 use zirbana_machine::MachineError;
 use zirbana_machine::docker::{GROUP, Installation, RELEASE};
@@ -41,8 +42,47 @@ pub struct Observation {
     pub running: BTreeMap<ProcessReference, usize>,
     #[serde(rename = "runningError", skip_serializing_if = "Option::is_none")]
     running_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) containers: Option<BTreeMap<String, Container>>,
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub bootstrap: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Container {
+    pub(crate) id: String,
+    bridge: Option<IpAddr>,
+    ports: Vec<(u16, SocketAddr)>,
+}
+
+impl Container {
+    fn read(native: &ContainerSummary, bridge: &str) -> Option<Self> {
+        let id = native.id.clone()?;
+        let bridge = native
+            .network_settings
+            .as_ref()
+            .and_then(|settings| settings.networks.as_ref()?.get(bridge))
+            .and_then(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address).find_map(|address| address.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())));
+        let ports = native
+            .ports
+            .iter()
+            .flatten()
+            .filter(|port| port.typ == Some(PortSummaryTypeEnum::TCP))
+            .filter_map(|port| {
+                let ip = port.ip.as_ref()?.parse::<IpAddr>().ok()?.to_canonical();
+                let outer = NonZero::new(port.public_port?)?;
+                Some((port.private_port, SocketAddr::new(ip, outer.get())))
+            })
+            .collect();
+        Some(Self { id, bridge, ports })
+    }
+
+    pub(crate) fn endpoint(&self, origin: Option<IpAddr>, port: u16) -> Option<SocketAddr> {
+        match origin.as_ref().map(IpAddr::to_canonical) {
+            Some(ip) => self.ports.iter().find_map(|&(inside, outside)| (inside == port && outside.ip() == ip).then_some(outside)),
+            None => self.bridge.map(|ip| SocketAddr::new(ip, port)),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -239,24 +279,32 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
     let active = async {
         let engine = engine.as_ref().map_err(|error| Report::new(error).to_string())?;
         let containers = engine.project_containers(project).await.map_err(|error| Report::new(error).to_string())?;
-        Ok::<_, String>(
-            containers
-                .into_iter()
-                .filter(|native| native.id.is_some() && native.state == Some(ContainerSummaryStateEnum::RUNNING) && project.runs_currently(native))
-                .filter_map(|native| ProcessReference::from_hostname(labelled(native.labels.as_ref(), WorkloadLabel::Application)?).ok())
-                .counts()
-                .into_iter()
-                .collect(),
-        )
+        let containers = containers.iter().filter_map(|native| {
+            let labels = native.labels.as_ref();
+            let name = labelled(labels, Label::Name)?;
+            let name = name.parse::<Id<{ Kind::Container }>>().map_or(Cow::Borrowed(name), |container| Cow::Owned(project.container_name(container.name())));
+            let canonical = project.runs_currently(native) && labelled(labels, Label::Session).is_none() && native.names.iter().flatten().any(|actual| actual.trim_start_matches('/') == name.as_ref());
+            canonical.then_some((native, name, labels))
+        });
+        let running = containers
+            .clone()
+            .filter(|(native, _, _)| native.id.is_some() && native.state == Some(ContainerSummaryStateEnum::RUNNING))
+            .filter_map(|(_, _, labels)| ProcessReference::from_hostname(labelled(labels, WorkloadLabel::Application)?).ok())
+            .counts()
+            .into_iter()
+            .collect();
+        let bridge = project.network().name;
+        let identities = containers.filter_map(|(native, name, _)| Some((name.into_owned(), Container::read(native, &bridge)?))).collect();
+        Ok::<_, String>((running, identities))
     };
     let (host, running) = tokio::join!(collect(connection, engine.as_ref(), project, workloads, bound), active);
     let host = host?;
     let bootstrap = matches!(host.docker, Docker::Unavailable { .. }) && Installation::observe(&connection.clone().into(), GROUP).await.is_ok_and(|state| !state.changes(&RELEASE).is_empty());
-    let (running, running_error) = match running {
-        Ok(running) => (running, None),
-        Err(error) => (BTreeMap::new(), Some(error)),
+    let (running, containers, running_error) = match running {
+        Ok((running, containers)) => (running, Some(containers), None),
+        Err(error) => (BTreeMap::new(), None, Some(error)),
     };
-    Ok(Observation { running, running_error, bootstrap, ..host })
+    Ok(Observation { running, running_error, containers, bootstrap, ..host })
 }
 
 pub(crate) async fn reached(
@@ -315,7 +363,7 @@ async fn collect(
     let (machine, docker, interfaces) = tokio::join!(Host::observe(&host), Box::pin(docker), Interface::observe(&host));
     let (docker, accelerators) = docker.unwrap_or_else(|error| (Docker::Unavailable { error }, None));
     let connectivity = interfaces.map_err(Arc::new);
-    Ok(Observation { machine: machine.map_err(DriverError::from)?, docker, connectivity, accelerators, running: BTreeMap::new(), running_error: None, bootstrap: false })
+    Ok(Observation { machine: machine.map_err(DriverError::from)?, docker, connectivity, accelerators, running: BTreeMap::new(), running_error: None, containers: None, bootstrap: false })
 }
 
 fn interfaces<S: serde::Serializer>(reading: &Result<Vec<Interface>, Arc<MachineError>>, serializer: S) -> Result<S::Ok, S::Error> {

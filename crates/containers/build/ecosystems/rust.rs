@@ -8,7 +8,7 @@ use glob::{MatchOptions, Pattern};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 
-use crate::definition::{Steps, Workspace, copy, exec_form, packaged, quote};
+use crate::definition::{Steps, Workspace, copy, exec_form, packaged};
 use crate::ecosystems::{BuildInputs, DEBIAN, EcosystemError, IMAGES, Images, Input, find_present, find_root, in_repository, join_within, reachable_from};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -167,13 +167,13 @@ pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u
     Ok(BuildInputs { root, files, manifests, sources, placeholders, installed: true, images: PIN })
 }
 
-pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, binary: Option<&str>, custom: bool) -> Steps {
+pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, binary: Option<&str>, custom: bool) -> Result<Steps, shlex::QuoteError> {
     const OUT: &str = "/out";
     const TARGET: &str = "/target";
     const HOME: &str = "/cargo";
-    let selected = binary.map_or_default(|named| format!(" --bin {}", quote(named)));
-    let package = quote(if member.is_empty() { "." } else { member });
-    Steps {
+    let selected = binary.map(shlex::try_quote).transpose()?.map_or_default(|named| format!(" --bin {named}"));
+    let package = shlex::try_quote(if member.is_empty() { "." } else { member })?;
+    Ok(Steps {
         prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={TARGET} CARGO_HOME={HOME} CARGO_INSTALL_ROOT=/usr/local/cargo")),
         stores: &[HOME],
         outputs: &[TARGET],
@@ -181,7 +181,7 @@ pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, binary: Opt
         output: in_repository(folder),
         runtime: if custom { packaged(&in_repository(folder)) } else { copy("build", &format!("{OUT}/bin/"), "/usr/local/bin/") },
         ..
-    }
+    })
 }
 
 pub(crate) fn build_command(command: Option<&NEVec<String>>, install: Option<String>) -> String {

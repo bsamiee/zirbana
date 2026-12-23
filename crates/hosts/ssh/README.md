@@ -1,4 +1,4 @@
-# SSH client
+# [SSH]
 
 `zirbana-ssh` runs commands, opens subsystems and forwards streams over SSH. Failures name the host, the command and what the server answered.
 
@@ -26,7 +26,8 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 
 - `Client::run` returns stdout, stderr and status. `Client::exec` requires status zero and returns stdout. Both read their input from any `AsyncRead`
 - `Client::process` streams a command, and `Client::subsystem` opens one, SFTP for example. Drive input and output together
-- `Process::fail_on_exit_status` reports a failed command through the read side
+- `Process::without_input` closes stdin while reading output
+- `Process::fail_on_exit_status` reports a failed command through the read side. `wait_success` drains output and requires status zero
 - `Client::attach` joins a local console to a shell or command under the default `terminal` feature
 
 ## [03]-[FORWARD]

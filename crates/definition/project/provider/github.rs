@@ -32,16 +32,16 @@ impl Delivery {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "GitHubDelivery", description = "GitHub delivery settings. An omitted repository and branch use the repository origin and its default branch.")]
+#[schemars(rename = "GitHubDelivery", description = "GitHub delivery settings. By default, use the Git repository's origin and default branch.")]
 pub struct GitHub {
-    #[schemars(description = "Environment to promote after a revision reaches the production branch.")]
+    #[schemars(description = "Environment deployed when a revision reaches the production branch.")]
     pub production: Id<{ Kind::Environment }>,
     #[schemars(description = "Repository owned by the named GitHub user or organization.")]
     pub repository: Option<Repository> = None,
     #[schemars(description = "Production branch, using the repository's default when omitted.")]
     #[serde_as(deserialize_as = "Option<Branch>")]
     pub branch: Option<String> = None,
-    #[schemars(description = "Isolated deployments for open pull requests and when to retire them.")]
+    #[schemars(description = "Preview deployments for open pull requests and their expiration policy.")]
     pub preview: Option<PreviewPolicy> = None,
     #[schemars(description = "Cron schedule for GitHub Actions to inspect drift and expire previews.")]
     pub drift: Option<CronExpression> = None,

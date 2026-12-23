@@ -16,6 +16,7 @@ bench = false
 
 [dependencies]
 aws-sdk-s3.workspace = true
+fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }

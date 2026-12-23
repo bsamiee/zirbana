@@ -1,5 +1,6 @@
 use core::fmt;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use aws_types::SdkConfig;
@@ -130,13 +131,18 @@ impl Accounts {
         self.clients
             .azure
             .get_or_try_init(|| {
-                let credential = match [credentials::AZURE_ACCESS_TOKEN, credentials::AZURE_TENANT_ID, credentials::AZURE_CLIENT_ID, credentials::AZURE_CLIENT_SECRET].map(|name| self.value(name)) {
-                    [Some(token), ..] => azure::Credential::AccessToken(token),
-                    [None, Some(tenant), Some(client), Some(secret)] => azure::Credential::ClientSecret { tenant, client, secret },
-                    [None, None, None, None] if self.is_native() => azure::Credential::Environment,
-                    _ => return Err(self.missing(credentials::AZURE, target)),
-                };
-                Ok(azure::Client::connect(credential, Some(self.value(credentials::AZURE_AUTHORITY_HOST).unwrap_or_default()))?)
+                let credential =
+                    match [credentials::AZURE_ACCESS_TOKEN, credentials::AZURE_TENANT_ID, credentials::AZURE_CLIENT_ID, credentials::AZURE_CLIENT_SECRET, credentials::AZURE_FEDERATED_TOKEN_FILE]
+                        .map(|name| self.value(name))
+                    {
+                        [Some(token), ..] => azure::Credential::AccessToken(token),
+                        [None, Some(tenant), Some(client), Some(secret), _] => azure::Credential::ClientSecret { tenant, client, secret },
+                        [None, Some(tenant), Some(client), None, Some(token_file)] => azure::Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) },
+                        [None, None, None, None, None] if self.is_native() => azure::Credential::Environment,
+                        _ => return Err(self.missing(credentials::AZURE, target)),
+                    };
+                let authority = self.value(credentials::AZURE_AUTHORITY_HOST).or_else(|| (!self.is_native()).then_some(""));
+                Ok(azure::Client::connect(credential, authority)?)
             })
             .cloned()
     }

@@ -10,14 +10,14 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::process::{Ready, Restart, Start, Stop, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject, repeated};
+use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana::service::ServiceKind;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::Owner;
 use zirbana_docker::{ContainerSpec, Daemon, ImageReference, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, Member, Routing, interface};
+use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 
 use super::traefik::listeners;
 use crate::containers::spec;
@@ -45,7 +45,7 @@ pub(crate) struct ServiceInstance<'record> {
     pub(crate) name: Name,
     pub(crate) image: ImageReference,
     pub(crate) category: ServiceKind,
-    pub(crate) member: Member,
+    pub(crate) engine: ServiceEngine,
     pub(crate) containers: NEVec<ServiceContainer>,
     pub(crate) ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>,
 }
@@ -100,14 +100,14 @@ pub(crate) fn specs(
     let services = instances
         .into_iter()
         .map(|instance| {
-            let ServiceInstance { name, image, category, member, containers, ports } = instance;
+            let ServiceInstance { name, image, category, engine, containers, ports } = instance;
             let (units, refused): (Vec<_>, Vec<_>) = containers.into_iter().map(|container| unit(&name, category, ports, container)).partition_result();
             failures.extend(refused.into_iter().map(DriverError::from));
-            (name, member, image, units)
+            (name, engine, image, units)
         })
         .collect::<Vec<_>>();
     let units = services.iter().flat_map(|(name, _, _, units)| units.iter().map(move |unit| (name, unit))).collect::<Vec<_>>();
-    let service = |name: &Name| Site::from(Subject::Thing { kind: Kind::Instance, name: name.clone() });
+    let service = |name: &Name| Site::from(Subject::Named { kind: Kind::Instance, name: name.clone() });
     let claims = iter::chain(declared.iter().map(|container| (container.id.name(), Site::from(&container.id))), units.iter().map(|(name, unit)| (&unit.alias, service(name))));
     let listening = units.iter().filter_map(|(_, unit)| match unit.exposure {
         Exposure::Proxied(port) | Exposure::Direct(port) => Some((port, service(&unit.alias))),
@@ -128,7 +128,7 @@ pub(crate) fn specs(
     let shared = project.network().name;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|&(name, ..)| project.container_name(name)).unique().collect()));
     let published = fronts.into_iter().map(|(_, _, listen, _)| (listen, listen)).collect::<Vec<_>>();
-    let made = |(instance, member, image): (&Name, Member, &ImageReference), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
+    let made = |(instance, engine, image): (&Name, ServiceEngine, &ImageReference), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
         let (lifetime, restart, owner) = lifetime.supervision(&project.container_name(instance));
         let ServiceContainer { name, mut command, env, variables, user, port, volume, ready, stop, mut uploads } = container;
         let (networks, bindings) = match exposure {
@@ -149,7 +149,7 @@ pub(crate) fn specs(
             env: Some(secrets.chain(variables.iter().map(|(variable, value)| format!("{variable}={value}"))).collect()),
             user: user.map(str::to_owned),
             exposed_ports: (!exposed.is_empty()).then_some(exposed),
-            labels: Some(name.is_none().then(|| (NAMESPACE.key(WorkloadLabel::Member), member.to_string())).into_iter().collect()),
+            labels: Some(name.is_none().then(|| (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string())).into_iter().collect()),
             host_config: Some(HostConfig { mounts, port_bindings: (!port_bindings.is_empty()).then_some(port_bindings), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
@@ -160,8 +160,8 @@ pub(crate) fn specs(
     };
     let (assembled, errors): (Vec<_>, Vec<_>) = services
         .into_iter()
-        .map(|(name, member, image, members)| {
-            let (specs, errors): (Vec<_>, Vec<_>) = members.into_iter().map(|unit| made((&name, member, &image), unit)).partition_result();
+        .map(|(name, engine, image, members)| {
+            let (specs, errors): (Vec<_>, Vec<_>) = members.into_iter().map(|unit| made((&name, engine, &image), unit)).partition_result();
             (NEVec::try_from_vec(specs), errors)
         })
         .unzip();

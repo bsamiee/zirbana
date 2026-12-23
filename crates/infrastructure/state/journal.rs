@@ -1,6 +1,6 @@
-use core::fmt;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use core::{fmt, slice};
+use std::collections::{BTreeMap, BTreeSet};
 
 use gix_hash::ObjectId;
 use ipnet::IpNet;
@@ -171,6 +171,8 @@ impl OperationTarget {
 }
 
 impl OperationId {
+    pub(crate) const fn is_release(&self) -> bool { matches!((&self.target, self.action), (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback)) }
+
     const fn belongs_to_release(&self, held: &Operation) -> bool {
         match (&self.target, self.action) {
             (OperationTarget::Release | OperationTarget::Artifact { .. } | OperationTarget::ArtifactReplica { .. } | OperationTarget::Process { .. }, _)
@@ -242,6 +244,9 @@ pub enum NativeReceipt {
         declaration: Option<serde_json::Value>,
     },
     ReleaseSource(ReleaseSource),
+    ReleaseRepair {
+        source: Revision,
+    },
     ReleaseGuard {
         digest: Digest,
     },
@@ -276,8 +281,10 @@ impl NativeReceipt {
             Self::Task { exit, .. } => (matches!(target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }), *exit == Some(0)),
             Self::Process { .. } => (matches!(target, OperationTarget::Process { .. }), true),
             Self::Preview { .. } => (matches!(target, OperationTarget::Preview { .. }), true),
-            Self::ReleaseSource(_) | Self::Rollback { .. } => (matches!(target, OperationTarget::Release), false),
-            Self::ReleaseGuard { .. } => (matches!(target, OperationTarget::Release), true),
+            Self::ReleaseSource(_) => (matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply)), false),
+            Self::ReleaseRepair { source } => (matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply)) && source.id != id.revision.id, false),
+            Self::Rollback { .. } => (matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Rollback)), false),
+            Self::ReleaseGuard { .. } => (id.is_release(), true),
             Self::Route { .. } => (matches!(target, OperationTarget::Route(_) | OperationTarget::Ingress(_)), true),
             Self::Backup { .. } => (matches!(target, OperationTarget::Backup { .. }), true),
             Self::Removed => (retires, true),
@@ -285,17 +292,18 @@ impl NativeReceipt {
         belongs.then_some(terminal && retires == matches!(self, Self::Removed))
     }
 
-    fn follows(&self, previous: &Self) -> bool {
+    fn follows(&self, previous: &Self, target: &OperationTarget) -> bool {
         match (previous, self) {
             (Self::Task { container: held, exit: None }, Self::Task { container: identity, exit: Some(_) })
             | (Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. }, Self::Machine { identity } | Self::ProviderAllocation { identity, .. }) => held == identity,
+            (Self::Task { exit: None, .. }, Self::Task { exit: None, .. }) => matches!(target, OperationTarget::Task { .. }),
+            (Self::ProviderOperation { locator: held, .. }, Self::ProviderOperation { locator, .. }) => held == locator,
             (_, Self::Removed)
-            | (Self::Task { exit: None, .. }, Self::Task { exit: None, .. })
             | (Self::ReleaseGuard { .. }, Self::ReleaseGuard { .. })
             | (Self::Route { .. }, Self::Route { .. })
-            | (Self::ReleaseSource(_) | Self::Rollback { .. }, Self::ReleaseGuard { .. })
+            | (Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. }, Self::ReleaseGuard { .. })
             | (Self::ProviderOperation { .. }, Self::ProviderAllocation { .. })
-            | (Self::ProviderOperation { .. } | Self::ProviderAllocation { .. }, Self::ProviderOperation { .. }) => true,
+            | (Self::ProviderAllocation { .. }, Self::ProviderOperation { .. }) => true,
             _ => false,
         }
     }
@@ -319,6 +327,7 @@ struct Settlement {
 #[serde(deny_unknown_fields)]
 pub struct Operation {
     request: Uuid,
+    sequence: NonZero<usize>,
     at: Timestamp,
     machine: Option<Id<{ Kind::Machine }>>,
     receipts: Vec<NativeReceipt>,
@@ -328,6 +337,9 @@ pub struct Operation {
 impl Operation {
     #[must_use]
     pub const fn request(&self) -> Uuid { self.request }
+
+    #[must_use]
+    pub const fn sequence(&self) -> NonZero<usize> { self.sequence }
 
     #[must_use]
     pub const fn at(&self) -> Timestamp { self.at }
@@ -389,10 +401,20 @@ impl Journal {
     }
 
     #[must_use]
+    pub fn repair_source(&self, revision: Revision) -> Option<Revision> {
+        let release = self.get(&OperationId { revision, target: OperationTarget::Release, action: OperationAction::Apply })?;
+        let source = release.receipts().iter().find_map(|receipt| match receipt {
+            NativeReceipt::ReleaseRepair { source } => Some(*source),
+            _ => None,
+        })?;
+        self.for_revision(source).any(|(id, predecessor)| id.is_release() && predecessor.sequence() < release.sequence()).then_some(source)
+    }
+
+    #[must_use]
     pub fn latest(&self, target: &OperationTarget) -> Option<(&OperationId, &Operation)> { self.latest_where(target, |_, _| true) }
 
     pub fn latest_where(&self, target: &OperationTarget, matches: impl Fn(&OperationId, &Operation) -> bool) -> Option<(&OperationId, &Operation)> {
-        self.iter().filter(|(id, operation)| &id.target == target && matches(id, operation)).max_by_key(|(id, operation)| (operation.at(), id.revision))
+        self.iter().filter(|(id, operation)| &id.target == target && matches(id, operation)).max_by_key(|(_, operation)| operation.sequence())
     }
 
     #[must_use]
@@ -419,10 +441,11 @@ impl Journal {
                 let request = held.request;
                 self.record(id, receipt, None).map(|()| request)
             }
-            None => match self.latest_where(&id.target, |prior, operation| id.exclusive() && prior.exclusive() && operation.settlement.is_none()) {
+            None => match id.exclusive().then(|| self.unsettled().find(|(prior, _)| prior.target == id.target && prior.exclusive())).flatten() {
                 Some((prior, operation)) => Err(conflict(id, format_args!("recover pending request {} for {prior} before changing this resource", operation.request))),
                 None => {
-                    let mut operation = Operation { request: Uuid::new_v4(), at, machine, receipts: Vec::new(), settlement: None };
+                    let sequence = NonZero::<usize>::MIN.checked_add(self.0.values().map(Vec::len).sum()).ok_or_else(|| conflict(id, "the journal has exhausted its operation sequence"))?;
+                    let mut operation = Operation { request: Uuid::new_v4(), sequence, at, machine, receipts: Vec::new(), settlement: None };
                     apply_record(&mut operation, id, receipt, None)?;
                     let request = operation.request;
                     self.0.entry(id.revision.id).or_default().push((id.clone(), operation));
@@ -441,9 +464,15 @@ impl Journal {
     }
 
     pub(super) fn replace_releases(&mut self, current: Option<Revision>, at: Timestamp) {
-        let reason = || current.map_or_else(|| "its release was withdrawn".to_owned(), |revision| format!("release {revision} replaced its own"));
-        let replaced = self.0.values_mut().flatten().filter(|(id, held)| Some(id.revision) != current && held.settlement.is_none() && id.belongs_to_release(held));
-        replaced.for_each(|(_, held)| held.settlement = Some(Settlement { outcome: OperationOutcome::Rejected { reason: reason() }, at }));
+        let reason = |previous| current.map_or_else(|| "its release was withdrawn".to_owned(), |revision| format!("release {revision} replaced {previous}"));
+        let repairs = core::iter::successors(current.and_then(|revision| self.repair_source(revision)), |&revision| self.repair_source(revision)).collect::<BTreeSet<_>>();
+        let replaced = self.0.values_mut().flatten().filter(|(id, held)| {
+            Some(id.revision) != current
+                && held.settlement.is_none()
+                && id.belongs_to_release(held)
+                && !(matches!((&id.target, id.action), (OperationTarget::Task { .. }, OperationAction::Run)) && repairs.contains(&id.revision))
+        });
+        replaced.for_each(|(id, held)| held.settlement = Some(Settlement { outcome: OperationOutcome::Rejected { reason: reason(id.revision) }, at }));
     }
 
     fn record(&mut self, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
@@ -456,8 +485,14 @@ impl Journal {
 
 fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
     let advance = receipt.filter(|next| receipts.last() != Some(next));
+    let predecessors = match (&id.target, receipts.as_slice()) {
+        (OperationTarget::Task { .. }, [.., last]) => slice::from_ref(last),
+        _ => receipts.as_slice(),
+    };
     if let Some(next) = &advance
-        && (settled.is_some() && !matches!(next, NativeReceipt::ReleaseGuard { .. }) || next.completes(id).is_none() || !receipts.iter().all(|prior| next.follows(prior)))
+        && (settled.as_ref().is_some_and(|prior| !matches!((&prior.outcome, next), (OperationOutcome::Applied, NativeReceipt::ReleaseGuard { .. })))
+            || next.completes(id).is_none()
+            || !predecessors.iter().all(|prior| next.follows(prior, &id.target)))
     {
         return Err(conflict(id, "the receipt conflicts with the recorded evidence or the operation target"));
     }
@@ -466,9 +501,6 @@ fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation,
         None => next.outcome != OperationOutcome::Applied || advance.as_ref().or_else(|| receipts.last()).and_then(|last| last.completes(id)) == Some(true),
     });
     settles.ok_or_else(|| conflict(id, "the result conflicts with a previous completion or lacks native evidence"))?;
-    if matches!((receipts.last(), &advance), (Some(NativeReceipt::Task { exit: None, .. }), Some(NativeReceipt::Task { exit: None, .. }))) {
-        receipts.pop();
-    }
     receipts.extend(advance);
     *settled = settled.take().or(settlement);
     Ok(())

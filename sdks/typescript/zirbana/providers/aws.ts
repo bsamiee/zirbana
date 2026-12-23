@@ -49,9 +49,9 @@ function instance(ami: string, user: import("../definition.ts").UserName, option
 }
 
 /**
- * A Route 53 hosted zone, read by hosted zone ID with the AWS credential.
+ * Amazon Route 53 hosted zone located by its hosted zone ID.
  *
- * @param domain The identity of the zone, including its domain.
+ * @param domain Zone domain, serialized as `zone:<domain>`.
  */
 function route53(domain: string, options: Omit<import("../definition.ts").Route53Zone, "id">): {
     readonly "aws.route53": import("../definition.ts").Route53Zone;

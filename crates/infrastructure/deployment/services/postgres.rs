@@ -28,7 +28,7 @@ use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseSpec, Endpoints, Server, pgbouncer};
 
 use self::definition::{LIMITS, USER};
-use self::queues::{QueueChange, QueueRequest, SCHEMA};
+use self::queues::{QueuePlan, QueueRequest, SCHEMA};
 use self::schemas::SchemaInput;
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, ShareRequest, raised};
@@ -58,7 +58,7 @@ const SERVER_SETTINGS: [(&str, &str); MAINTENANCE_SETTINGS.len() + 1] = {
 #[derive(Debug)]
 pub(crate) struct DatabaseRequest<'request> {
     pub(crate) owner: &'request Owner,
-    pub(crate) spelling: &'request str,
+    pub(crate) native_name: &'request str,
     pub(crate) roles: RoleNames,
     pub(crate) extensions: BTreeMap<String, Option<String>>,
     pub(crate) settings: BTreeMap<String, String>,
@@ -69,16 +69,16 @@ pub(crate) struct DatabaseRequest<'request> {
 }
 
 impl<'request> DatabaseRequest<'request> {
-    pub(crate) fn new((owner, spelling): (&'request Owner, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
+    pub(crate) fn new((owner, native_name): (&'request Owner, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
         const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
         let (extensions, settings) = (requested_extensions(extensions), written(settings));
-        Self { owner, spelling, roles: role_names(spelling), extensions, settings, limits, replicas, schema: None, queues: NO_QUEUES }
+        Self { owner, native_name, roles: role_names(native_name), extensions, settings, limits, replicas, schema: None, queues: NO_QUEUES }
     }
 
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
-        let Self { spelling, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, schema, .. } = self;
+        let Self { native_name, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, schema, .. } = self;
         DatabaseSpec {
-            name: spelling,
+            name: native_name,
             roles,
             extensions,
             settings,
@@ -138,7 +138,7 @@ pub(crate) fn endpoints(stored: InstanceRecord<'_>) -> Result<Endpoints<'_>, Rec
 }
 
 pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> BTreeMap<String, RoleNames> {
-    let names = desired.iter().map(|request| request.spelling).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
+    let names = desired.iter().map(|request| request.native_name).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
     let generated = names.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
     names.into_iter().filter(|name| !generated.contains(*name)).map(|name| (name.to_owned(), role_names(name))).collect()
 }
@@ -154,8 +154,8 @@ pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desire
             DatabaseRefusal::SchemaManagement { database } => (database, "structure", "the database already took another folder".to_owned()),
             DatabaseRefusal::SchemaFile { database, path } => (database, "structure", format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())),
         };
-        let owner = desired.iter().find(|request| request.spelling == database).map(|request| Subject::Owner(request.owner.clone()));
-        Site::from(owner.unwrap_or_else(|| Subject::Thing { kind: Kind::Instance, name: instance.clone() })).keys(&["postgres", field]).refuse(reason)
+        let owner = desired.iter().find(|request| request.native_name == database).map(|request| Subject::Owner(request.owner.clone()));
+        Site::from(owner.unwrap_or_else(|| Subject::Named { kind: Kind::Instance, name: instance.clone() })).keys(&["postgres", field]).refuse(reason)
     });
     PlanError::Refused(refusals.collect())
 }
@@ -192,15 +192,34 @@ pub(crate) async fn reconcile(
     Ok((created, refused))
 }
 
-async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> Result<(ServerPlan, Vec<QueueChange>, Vec<DriverError>), NEVec<DriverError>> {
+async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DriverError>), NEVec<DriverError>> {
     let ServiceTarget { stored, bound, .. } = target;
     let server = server(endpoints(stored).map_err(DriverError::from)?, bound);
     let (open_files, free_bytes) = tokio::join!(open_files(target), free_bytes(target));
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
-    let logins = queues::logins(desired);
+    let mut logins = queues::logins(desired);
     let recorded = recorded_roles(desired, stored.instance);
-    let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded, open_files: Some(open_files?), free_bytes };
-    let observed = server.observe(&spec, &passwords(stored.instance)).await.map_err(raised)?;
+    let spec = ServerSpec { databases: &databases, logins: &[], recorded: &recorded, open_files: Some(open_files?), free_bytes };
+    let observed = server.observe(&ServerSpec { logins: &logins, ..spec }, &passwords(stored.instance)).await.map_err(raised)?;
+    let definitions = desired.iter().map(|request| (request.native_name, request.queues.definitions.as_slice())).collect::<BTreeMap<_, _>>();
+    let homes = recorded.iter().filter_map(|(database, roles)| {
+        let held = observed.databases.get(database);
+        let wanted = definitions.get(database.as_str()).copied().unwrap_or_default();
+        let recorded_relay = roles.additional.first().is_some_and(|relay| stored.instance.share_secret(relay, Generated::Password).is_some());
+        (!wanted.is_empty() || recorded_relay && held.is_some_and(|state| state.is_marked)).then_some((database, roles, wanted, held.is_some()))
+    });
+    let queueing = stream::iter(homes)
+        .map(async |(database, roles, wanted, exists)| queues::plan(&server, roles, wanted, exists).await.map(|work| (database, roles, work)).map_err(|source| Box::new((database.clone(), source))))
+        .buffered(bound.get())
+        .collect::<Vec<_>>();
+    let (work, unread): (Vec<_>, Vec<_>) = queueing.await.into_iter().partition_result();
+    let relay = work.iter().filter_map(|(database, roles, plan)| {
+        let no_relay = definitions.get(database.as_str()).is_none_or(|wanted| wanted.is_empty());
+        let held = roles.additional.first().and_then(|role| observed.roles.get(role)).and_then(|role| role.connection_limit).unwrap_or_default();
+        (no_relay && plan.retains_relay()).then(|| queues::relay_login(roles, usize::try_from(held.saturating_sub(2)).unwrap_or_default())).flatten()
+    });
+    logins.extend(relay);
+    let spec = ServerSpec { logins: &logins, ..spec };
     let mut planned = spec.plan(&observed, bound).map_err(|refusals| DriverError::from(refused(&refusals, stored.name, desired)))?;
     let changing = planned
         .changes
@@ -215,11 +234,6 @@ async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> R
         .collect::<BTreeSet<_>>();
     let comparing = stream::iter(core::mem::take(&mut planned.changes)).map(|change| compared(target, &server, (&observed, &changing), change)).buffered(bound.get()).collect::<Vec<_>>();
     let (changes, mut errors): (Vec<_>, Vec<_>) = comparing.await.into_iter().partition_result();
-    let queueing = stream::iter(desired)
-        .map(async |request| queues::plan(&server, request, observed.databases.contains_key(request.spelling)).await.map_err(|source| Box::new((request.spelling.to_owned(), source))))
-        .buffered(bound.get())
-        .collect::<Vec<_>>();
-    let (work, unread): (Vec<_>, Vec<_>) = queueing.await.into_iter().partition_result();
     errors.extend(unread);
     let rejected = errors.iter().map(|failed| failed.0.as_str()).collect::<BTreeSet<_>>();
     let excluded = rejected.iter().flat_map(|&database| role_names(database).iter().map(str::to_owned).collect::<Vec<_>>()).collect::<BTreeSet<_>>();
@@ -228,7 +242,7 @@ async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> R
         ChangeTarget::Role(role) => !excluded.contains(role),
     }));
     planned.pooler_limits = planned.pooler_limits.filter(|_| rejected.is_empty());
-    let work = work.into_iter().flatten().filter(|change| !rejected.contains(change.database())).collect();
+    let work = work.into_iter().filter(|(database, _, _)| !rejected.contains(database.as_str())).map(|(database, _, work)| (database.clone(), work)).collect();
     Ok((planned, work, errors.into_iter().map(|failed| failed.1).collect()))
 }
 
@@ -274,19 +288,14 @@ async fn compared(
     }
 }
 
-async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }: &ServerPlan, work: &[QueueChange]) -> Result<(BTreeSet<String>, Vec<DriverError>), DriverError> {
+async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }: &ServerPlan, work: &BTreeMap<String, QueuePlan>) -> Result<(BTreeSet<String>, Vec<DriverError>), DriverError> {
     let ServiceTarget { docker, stored, bound, .. } = target;
     let server = server(endpoints(stored)?, bound);
     let applied = server.apply(changes, &|role| stored.instance.share_secret(role, Generated::Password)).await;
     let is_ready = |changed: ChangeTarget<'_>| applied.get(&changed).is_none_or(|outcome| outcome.failure.is_none());
-    let ready_work = work.iter().filter(|change| is_ready(ChangeTarget::Database(change.database())) && change.required_role().is_none_or(|role| is_ready(ChangeTarget::Role(role))));
-    let queued = stream::iter(zirbana::errors::grouped::<_, _, Vec<_>>(ready_work.map(|change| (change.database(), [change]))))
-        .map(async |(_, group)| {
-            for change in group {
-                queues::apply(&server, change, |role| stored.credential(role, Generated::Password)).await?;
-            }
-            Ok::<_, DriverError>(())
-        })
+    let ready_work = work.iter().filter(|(database, _)| is_ready(ChangeTarget::Database(database)));
+    let queued = stream::iter(ready_work)
+        .map(async |(database, group)| queues::apply(&server, database, group, |role| stored.credential(role, Generated::Password), |role| is_ready(ChangeTarget::Role(role))).await)
         .buffered(bound.get())
         .collect::<Vec<_>>()
         .await;

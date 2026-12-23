@@ -72,7 +72,7 @@ impl PlacementConflict {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn service(instance: &Name) -> Subject { Subject::Thing { kind: Kind::Instance, name: instance.clone() } }
+pub(crate) fn service(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, name: instance.clone() } }
 
 pub(crate) fn conflicts(faults: impl IntoIterator<Item = PlacementConflict>) -> Result<(), PlanError> {
     NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), |faults| Err(PlanError::Conflicts(faults)))

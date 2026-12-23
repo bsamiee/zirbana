@@ -25,7 +25,7 @@ pub const NAMESPACE: Namespace = Namespace::new("zirbana");
 pub enum WorkloadLabel {
     Application,
     Ingress,
-    Member,
+    ServiceEngine,
     Release,
     Build,
     Tree,

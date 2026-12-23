@@ -6,7 +6,7 @@ use jiff::civil::Date;
 use zirbana_accounts::google::Client;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{BillingProvider, Statement};
+use super::{BillingProvider, ProjectBilling, Statement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,7 +16,7 @@ pub struct BillingAccount {
     pub project: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl BillingProvider for BillingAccount {
     fn provider(&self) -> Provider { Provider::Google }
 
@@ -25,7 +25,8 @@ impl BillingProvider for BillingAccount {
         let billing = self.client.open(async |credentials| CloudBilling::builder().with_credentials(credentials).build().await).await?;
         let found = billing.get_project_billing_info().set_name(format!("projects/{}", self.project)).send().await.map_err(ProviderError::sdk(provider, "read the project's billing account"))?;
         let account = (!found.billing_account_name.is_empty()).then_some(found.billing_account_name);
-        let warning = if found.billing_enabled { "Google Cloud charge rows require the project's configured BigQuery billing export" } else { "Cloud Billing is disabled for the project" };
-        Ok(Statement::new(provider, account, period, (Vec::new(), vec![warning.to_owned()])))
+        let warnings = (found.billing_enabled || account.is_some()).then(|| "Google Cloud charge rows require the project's BigQuery billing export".to_owned()).into_iter().collect();
+        let project_billing = Some(ProjectBilling { project_id: found.project_id, billing_enabled: found.billing_enabled });
+        Ok(Statement { project_billing, ..Statement::new(provider, account, period, (Vec::new(), warnings)) })
     }
 }

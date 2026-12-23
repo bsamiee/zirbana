@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-Operate a backend from .NET. The package holds the engine for macOS and Linux. Definitions are written in `backend.ts` or `backend.py`, and `zirbana generate` writes each C# app a typed file of its connections and settings.
+Operate a backend from .NET 11 or later. The package holds the engine for macOS and Linux. Write the definition in `backend.ts` or `backend.py` and use `zirbana generate` to write the C# app's typed connections and settings.
 
 ```sh
 dotnet add package Zirbana

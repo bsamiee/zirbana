@@ -21,9 +21,9 @@ use zirbana::reference::{Id, Kind, LOCAL, Owner, ProcessReference};
 use zirbana::resource::Request;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, Member};
+use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::services::{Instance, InstanceForm};
+use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_ssh::SshError;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
@@ -90,7 +90,7 @@ struct Container {
 enum Client {
     Shell,
     Postgres(Option<(Name, String)>),
-    Redis { member: Member, account: Option<(Name, String)> },
+    Redis { engine: ServiceEngine, account: Option<(Name, String)> },
 }
 
 impl FromStr for Address {
@@ -161,7 +161,7 @@ impl Subject {
         }
     }
 
-    fn services<P: InstanceForm>(&self, document: &Document, instances: &[Instance<P>]) -> Result<BTreeMap<Name, (String, Client)>, DeploymentError> {
+    fn services<P: ServicePlacement>(&self, document: &Document, instances: &[Instance<P>]) -> Result<BTreeMap<Name, (String, Client)>, DeploymentError> {
         let mut matches = Vec::new();
         match self {
             Self::Request { app, key, .. } => {
@@ -184,11 +184,11 @@ impl Subject {
         matches
             .into_iter()
             .map(|(instance, share, target)| {
-                let account = share.map(|share| (instance.name().clone(), share.spelling.clone()));
-                let client = match instance.placed.member() {
-                    Some(Member::Postgres) => Client::Postgres(account),
-                    Some(member @ (Member::Valkey | Member::Redis)) => Client::Redis { member, account },
-                    Some(Member::Seaweedfs | Member::Rustfs | Member::Traefik | Member::Zitadel | Member::Cloudflared) => Client::Shell,
+                let account = share.map(|share| (instance.name().clone(), share.native_name.clone()));
+                let client = match instance.placed.engine() {
+                    Some(ServiceEngine::Postgres) => Client::Postgres(account),
+                    Some(engine @ (ServiceEngine::Valkey | ServiceEngine::Redis)) => Client::Redis { engine, account },
+                    Some(ServiceEngine::Seaweedfs | ServiceEngine::Rustfs | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared) => Client::Shell,
                     None => return Err(DeploymentError::Unsupported { target: instance.name().clone(), reason: "the service runs at its provider".to_owned() }),
                 };
                 Ok((instance.name().clone(), (target, client)))
@@ -220,10 +220,10 @@ impl Container {
             (Client::Postgres(_), None) => (["psql", "-X", "-U", "postgres", "-d", "postgres"].map(str::to_owned).into(), None),
             (Client::Postgres(_), Some((database, password))) =>
                 (["psql", "-X", "--host=127.0.0.1", "-U", database, "-d", database].map(str::to_owned).into(), Some(vec![format!("PGPASSWORD={password}")])),
-            (Client::Redis { member, .. }, None) => (vec![format!("{member}-cli")], None),
-            (Client::Redis { member, .. }, Some((user, password))) => {
-                let variable = crate::services::valkey::client_auth(*member).ok_or(RecordError::Tenants { member: *member })?;
-                (vec![format!("{member}-cli"), "--user".to_owned(), user.to_owned()], Some(vec![format!("{variable}={password}")]))
+            (Client::Redis { engine, .. }, None) => (vec![format!("{engine}-cli")], None),
+            (Client::Redis { engine, .. }, Some((user, password))) => {
+                let variable = crate::services::valkey::client_auth(*engine).ok_or(RecordError::UnsupportedClient { engine: *engine })?;
+                (vec![format!("{engine}-cli"), "--user".to_owned(), user.to_owned()], Some(vec![format!("{variable}={password}")]))
             }
         };
         Ok(ExecConfig { cmd: Some(command), env: environment, ..ExecConfig::default() })
@@ -436,7 +436,7 @@ impl Connect {
     pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let channel = run.bounded(async || self.channel(definition.document(), host).await).await?;
-            run.interruptible(async || channel.attach(&self.command, Console::stdio()?).await).await
+            run.bounded(async || channel.attach(&self.command, Console::stdio()?).await).await
         })
         .await
     }

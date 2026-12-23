@@ -48,6 +48,8 @@ pub enum SshError {
     CallerStream { host: String },
     #[error("`{host}` refused the SSH forward at {address}")]
     Forward { host: String, address: SocketAddr },
+    #[error("`{host}` returned port {port} for the SSH forward at {address}")]
+    ForwardPort { host: String, address: SocketAddr, port: u32 },
     #[error("`{host}` opened no SSH channel to {address}: {}", reason.description())]
     ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
     #[error("could not listen locally at {address} for SSH on `{host}`")]
@@ -99,7 +101,10 @@ impl SshError {
     }
 
     #[must_use]
-    pub fn is_retryable(&self) -> bool { self.is_transport_loss() || matches!(self, Self::Unreached { .. } | Self::NoExitStatus { reason: NoExitStatus::Missing, source: None, .. }) }
+    pub fn is_retryable(&self) -> bool {
+        self.is_transport_loss()
+            || matches!(self, Self::Unreached { .. } | Self::ChannelOpen { reason: ChannelOpenFailure::ConnectFailed, .. } | Self::NoExitStatus { reason: NoExitStatus::Missing, source: None, .. })
+    }
 
     #[must_use]
     pub fn is_resource_shortage(&self) -> bool {

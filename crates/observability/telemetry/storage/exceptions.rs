@@ -150,7 +150,10 @@ impl TelemetryStore {
         let mut snapshot = readers.begin().await?;
         let mut select = QueryBuilder::new(
             "WITH selected AS (
-                 SELECT record.rowid AS id, record.*, resource.namespace, resource.service, resource.environment, resource.deployment FROM telemetry_error AS record ",
+                 SELECT record.rowid AS id, record.*, resource.namespace, resource.service, resource.environment, resource.deployment,
+                        row_number() OVER (PARTITION BY record.trace, record.span, record.event, iif(record.trace IS NULL OR record.span IS NULL, record.rowid, NULL)
+                                           ORDER BY record.batch DESC, record.rowid) AS occurrence
+                 FROM telemetry_error AS record ",
         );
         selection.push_records(&mut select, "at");
         let rows = select
@@ -158,7 +161,7 @@ impl TelemetryStore {
                 "), ranked AS (
                  SELECT *, row_number() OVER (whole ORDER BY at DESC, trace DESC, id DESC) AS rank, min(at) OVER whole AS first,
                         first_value(deployment) OVER (whole ORDER BY at, deployment IS NULL) AS first_deployment, count(event) OVER whole AS span_events, count(*) OVER whole AS occurrences
-                 FROM selected WINDOW whole AS (PARTITION BY iif(kind IS NULL, id, NULL), namespace, service, environment, kind, function, file, frame)
+                 FROM selected WHERE occurrence = 1 WINDOW whole AS (PARTITION BY iif(kind IS NULL, id, NULL), namespace, service, environment, kind, function, file, frame)
              )
              SELECT *, count(*) OVER () AS total FROM ranked WHERE rank = 1 ORDER BY at DESC, id DESC LIMIT ",
             )

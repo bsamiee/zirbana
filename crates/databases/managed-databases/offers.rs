@@ -52,6 +52,11 @@ pub struct Offer {
     pub warnings: Vec<String>,
 }
 
+impl Offer {
+    #[must_use]
+    pub fn latest_major(&self) -> Option<NonZero<u16>> { self.versions.iter().filter_map(|version| major_version(version)).max() }
+}
+
 impl fmt::Display for Offer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PostgreSQL")?;

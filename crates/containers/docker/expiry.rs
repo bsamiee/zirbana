@@ -24,14 +24,16 @@ use crate::projects::{Label, Namespace, Project, filters};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lifetime {
-    pub time: SignedDuration,
-    pub renews_on_activity: bool,
+    time: SignedDuration,
+    renews_on_activity: bool,
 }
 
 impl Lifetime {
+    pub fn new(time: SignedDuration, renews_on_activity: bool) -> Result<Self, DockerError> { time.is_positive().then_some(Self { time, renews_on_activity }).ok_or(DockerError::Lifetime { time }) }
+
     fn hash(&self, project: &Project, identity: &str) -> String {
         let Self { time, renews_on_activity } = self;
-        hex::encode(Hash::hash(format!("{project}\n{identity}\n{time}\n{renews_on_activity}").as_bytes()))
+        hex::encode(Hash::hash(format!("{}\n{project}\n{identity}\n{time}\n{renews_on_activity}", project.namespace).as_bytes()))
     }
 
     #[must_use]
@@ -89,7 +91,7 @@ impl Deadline {
 
     pub fn renewed(held: Option<&Self>, namespace: &Namespace, container: &ContainerSummary, accepted: Option<u64>, now: Timestamp) -> Result<Option<Self>, DockerError> {
         let labels = container.labels.as_ref();
-        let time = namespace.value(labels, Label::Time).map(str::parse::<SignedDuration>).transpose()?;
+        let time = namespace.value(labels, Label::Time).map(|time| Lifetime::new(time.parse()?, true).map(|lifetime| lifetime.time)).transpose()?;
         match (time.zip(accepted), held) {
             (None, _) => Ok(None),
             (Some((_, accepted)), None) => Ok(due(namespace, None, labels).map(|at| Self { at, accepted })),
@@ -147,18 +149,25 @@ impl Docker {
             let stale = due(namespace, None, labels).is_some_and(|at| at < now) || ended && container.created.is_some_and(|created| created < helpers_before.as_second());
             return if stale { Ok(self.remove_confirmed(id).await.map(|()| true)?) } else { Ok(false) };
         }
-        if namespace.value(labels, Label::Renew).is_some() {
-            self.renew(namespace, deadlines, container, now).await?;
-        }
-        let Some(at) = due(namespace, Deadline::read(&deadlines.join(id)).await?.as_ref(), labels).filter(|&at| at < now) else { return Ok(false) };
-        self.remove_confirmed(id).await?;
+        let held = match namespace.value(labels, Label::Renew) {
+            Some(_) => {
+                let (held, next) = self.renewal(namespace, deadlines, container, now).await?;
+                next.or(held)
+            }
+            None => Deadline::read(&deadlines.join(id)).await?,
+        };
+        let Some(at) = due(namespace, held.as_ref(), labels).filter(|&at| at < now) else { return Ok(false) };
         if let Some(lifetime) = namespace.value(labels, Label::Expiry) {
             Deadline { at, accepted: 0 }.write(record(deadlines, lifetime)).await?;
         }
-        Ok(true)
+        self.remove_confirmed(id).await.map(|()| true).map_err(NEVec::from)
     }
 
     pub async fn renew(&self, namespace: &Namespace, deadlines: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Deadline>, NEVec<DockerError>> {
+        self.renewal(namespace, deadlines, container, now).await.map(|(_, next)| next)
+    }
+
+    async fn renewal(&self, namespace: &Namespace, deadlines: &Path, container: &ContainerSummary, now: Timestamp) -> Result<(Option<Deadline>, Option<Deadline>), NEVec<DockerError>> {
         let id = summary_id(container)?;
         let file = deadlines.join(id);
         let sampling = (container.state == Some(ContainerSummaryStateEnum::RUNNING)).then(|| self.accepted_connections(namespace, id));
@@ -168,7 +177,7 @@ impl Docker {
         if let Some(next) = &next {
             next.write(file).await?;
         }
-        Ok(next)
+        Ok((held, next))
     }
 }
 
@@ -190,7 +199,10 @@ pub(crate) fn helper_labels(namespace: &Namespace, within: Duration) -> Result<H
     Ok(Project::helper(namespace.clone()).labels().into_iter().chain([(namespace.key(Label::Deadline), deadline.to_string())]).collect())
 }
 
-fn record(deadlines: &Path, lifetime: &str) -> PathBuf { deadlines.join(format!(".expiry.{lifetime}")) }
+fn record(deadlines: &Path, lifetime: &str) -> PathBuf {
+    let file = url::form_urlencoded::byte_serialize(lifetime.as_bytes()).collect::<String>();
+    deadlines.join(format!(".expiry.{file}"))
+}
 
 fn due(namespace: &Namespace, held: Option<&Deadline>, labels: Option<&HashMap<String, String>>) -> Option<Timestamp> {
     held.map(|held| held.at).or_else(|| namespace.value(labels, Label::Deadline)?.parse().ok())

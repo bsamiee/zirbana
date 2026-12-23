@@ -127,8 +127,9 @@ impl Store {
     }
 
     pub async fn unlock(&self, environment: Name) -> Result<Option<Holder>, StateFailure> {
-        let Some(mut found) = self.current(&environment).await? else { return Ok(None) };
-        let Some(claim) = found.record.claim.clone() else { return Ok(None) };
+        let (Some(tag), record) = self.get(&environment).await? else { return Ok(None) };
+        let Some(claim) = record.claim.clone() else { return Ok(None) };
+        let mut found = Stored { tag, record };
         while self.put(&environment, Some(&found.tag), Envelope { version: Uuid::new_v4(), claim: None, ..found.record }).await?.is_none() {
             found = self.current(&environment).await?.filter(|next| next.record.claim.as_ref() == Some(&claim)).ok_or_else(|| self.changed(&environment))?;
         }
@@ -170,14 +171,9 @@ impl Store {
 
     async fn snapshot(&self, key: &str, revision: Revision) -> Result<Object, StateFailure> { self.fetch(key).await?.ok_or_else(|| self.unread(key, format!("revision {revision} is missing"))) }
 
-    async fn archive(&self, environment: &Name, revision: Revision, sealed: &[u8], claim: &str) -> Result<(), StateFailure> {
+    async fn archive(&self, environment: &Name, revision: Revision, sealed: &[u8]) -> Result<(), StateFailure> {
         let key = archived(&self.backend, environment, revision);
-        let mut tag = None;
-        while self.write(&key, sealed, tag.as_deref()).await?.is_none() {
-            tag = self.fetch(&key).await?.map(|staged| staged.tag);
-            self.confirm(environment, claim).await?;
-        }
-        Ok(())
+        self.write(&key, sealed, None).await?.map(drop).ok_or_else(|| self.unread(&key, format!("another snapshot is stored as revision {revision}")))
     }
 
     // --- [CALLS]
@@ -242,28 +238,30 @@ impl Store {
         }
     }
 
-    async fn keys(&self, prefix: &str) -> Result<Vec<String>, StateFailure> {
-        let pages = self.client.list_objects_v2().bucket(&self.bucket).prefix(prefix).into_paginator().send().try_collect().await;
-        let pages = pages.map_err(|failure| self.failure(Method::GET, prefix, failure))?;
-        Ok(pages.into_iter().flat_map(|page| page.contents.unwrap_or_default()).filter_map(|entry| entry.key).collect())
-    }
-
     async fn get(&self, environment: &Name) -> Result<(Option<String>, Envelope), StateFailure> {
         match self.current(environment).await? {
             Some(Stored { tag, record }) => Ok((Some(tag), record)),
-            None => self.vacant(environment).await.map(|()| Default::default()),
+            None => self.vacant(environment).await,
         }
     }
 
     async fn current(&self, environment: &Name) -> Result<Option<Stored>, StateFailure> {
-        let Some(Object { tag, body }) = self.fetch(&object(&self.backend, environment)).await? else { return Ok(None) };
-        read(&body).map(|record| Some(Stored { tag, record })).map_err(|source| self.unread(&object(&self.backend, environment), source))
+        let key = object(&self.backend, environment);
+        let Some(Object { tag, body }) = self.fetch(&key).await? else { return Ok(None) };
+        read(&body).map(|record| Some(Stored { tag, record })).map_err(|source| self.unread(&key, source))
     }
 
-    async fn vacant(&self, environment: &Name) -> Result<(), StateFailure> {
-        let key = object(&self.backend, environment);
-        let occupied = self.keys(&format!("{}/{environment}/", self.backend)).await?.into_iter().find(|found| *found != key);
-        occupied.map_or(Ok(()), |found| Err(self.unread(&key, format!("`{found}` exists without it"))))
+    async fn vacant(&self, environment: &Name) -> Result<(Option<String>, Envelope), StateFailure> {
+        let prefix = history(&self.backend, environment);
+        let listed = self.client.list_objects_v2().bucket(&self.bucket).prefix(&prefix).max_keys(1).send().await.map_err(|failure| self.failure(Method::GET, &prefix, failure))?;
+        match listed.contents().first().and_then(|entry| entry.key()) {
+            None => Ok(Default::default()),
+            Some(found) => self
+                .current(environment)
+                .await?
+                .map(|Stored { tag, record }| (Some(tag), record))
+                .ok_or_else(|| self.unread(&object(&self.backend, environment), format!("`{found}` exists without its environment state"))),
+        }
     }
 
     // --- [EVIDENCE]
@@ -303,7 +301,9 @@ impl Lock<'_> {
 
     pub(crate) async fn save(&mut self, root: &StateKey, bytes: &[u8], revision: Option<Revision>) -> Result<(), StateFailure> {
         self.resume().await?;
-        let (record, sealed) = (self.stored.record.clone(), root.seal(bytes)?);
+        let record = self.stored.record.clone();
+        revision.map(|revision| record.history.iter().all(|prior| prior.id != revision.id).ok_or_else(|| StateFailure::recorded(revision))).transpose()?;
+        let sealed = root.seal(bytes)?;
         let archive = revision.map(|revision| Archived { revision, sealed: Arc::clone(&sealed) });
         self.commit(Envelope { state: Some(sealed), archive, ..record }).await?;
         self.resume().await
@@ -341,12 +341,16 @@ impl Lock<'_> {
     pub(crate) async fn resume(&mut self) -> Result<(), StateFailure> {
         self.refresh().await?;
         self.holds(&self.stored).ok_or_else(|| self.store.changed(&self.environment))?;
-        if let Some(Archived { revision, sealed }) = self.stored.record.archive.clone() {
-            self.store.archive(&self.environment, revision, &sealed, &self.stored.tag).await?;
-            self.stored.record.archive = None;
-            self.stored.record.history.push(revision);
+        match &self.stored.record.archive {
+            Some(Archived { revision, sealed }) => {
+                self.store.archive(&self.environment, *revision, sealed).await?;
+                let mut record = self.stored.record.clone();
+                record.archive = None;
+                record.history.push(*revision);
+                self.commit(record).await
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 
     async fn commit(&mut self, record: Envelope) -> Result<(), StateFailure> {
@@ -370,8 +374,12 @@ impl Lock<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn object(backend: &Name, environment: &Name) -> String { format!("{backend}/{}/{environment}/state", Kind::Environment) }
+fn prefix(backend: &Name, environment: &Name) -> String { format!("{backend}/{}/{environment}/", Kind::Environment) }
 
-fn archived(backend: &Name, environment: &Name, revision: Revision) -> String { format!("{backend}/{}/{environment}/history/{}.age", Kind::Environment, revision.id) }
+fn object(backend: &Name, environment: &Name) -> String { format!("{}state", prefix(backend, environment)) }
+
+fn history(backend: &Name, environment: &Name) -> String { format!("{}history/", prefix(backend, environment)) }
+
+fn archived(backend: &Name, environment: &Name, revision: Revision) -> String { format!("{}{}.age", history(backend, environment), revision.id) }
 
 fn status<E>(failure: &SdkError<E, HttpResponse>) -> Option<StatusCode> { failure.raw_response().map(|raw| raw.status().into()) }

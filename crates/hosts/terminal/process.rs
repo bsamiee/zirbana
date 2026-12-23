@@ -38,7 +38,7 @@ impl From<ExitStatus> for std::process::ExitCode {
     fn from(status: ExitStatus) -> Self {
         match status {
             ExitStatus::Exited(code) => Self::from(code),
-            ExitStatus::Signalled(signal) => u8::try_from(128 + signal).map_or(Self::FAILURE, Self::from),
+            ExitStatus::Signalled(signal) => u8::try_from(signal).ok().and_then(|signal| 128_u8.checked_add(signal)).map_or(Self::FAILURE, Self::from),
         }
     }
 }

@@ -1,4 +1,4 @@
-# Services and timers
+# [SERVICE_MANAGER]
 
 `zirbana-service-manager` plans, installs and recovers services and timers under systemd and launchd, on this computer or a Linux host over SSH.
 
@@ -30,7 +30,7 @@ User services run while their user has a session. The package never turns linger
 
 ## [02]-[CHANGES_AND_RECOVERY]
 
-Each change writes a journal, keeps the previous files, applies, and then deletes both. A failure restores the previous files and running state. `recover` settles changes an ended process left behind, and `plan` refuses to run over them.
+Each change holds an exclusive lock and journals the files it can restore. A failure restores their contents before restarting services. `recover` waits for the lock and resumes from the journal. Applying changes over SSH requires a client opened with `Client::open`.
 
 ## [03]-[READINESS]
 

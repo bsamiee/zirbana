@@ -50,14 +50,14 @@ impl FromStr for Endpoint {
 #[schemars(rename = "VirtualNetwork")]
 pub struct Vpc {
     pub name: Name,
-    #[schemars(with = "Vec<IpNet>", length(min = 1), description = "Disjoint IPv4 or IPv6 CIDR blocks in this routing domain.")]
+    #[schemars(with = "Vec<IpNet>", length(min = 1), description = "Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.")]
     pub blocks: NEVec<IpNet>,
     #[serde(default)]
     pub subnets: Vec<Subnet>,
-    #[schemars(description = "Other networks in this environment with an explicit peering relationship. One declaration owns each pair.")]
+    #[schemars(description = "Other networks in this environment to peer with. Declare each peering once.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<Name>,
-    #[schemars(description = "Ranges that reach SSH on machines of a network this environment creates: the address of the computer applying unless stated.")]
+    #[schemars(description = "CIDR ranges allowed to reach SSH on a new AWS, Azure, or Google Cloud network. Defaults to the computer running apply.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<IpNet>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,7 +66,7 @@ pub struct Vpc {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "The provider, account and location of a private network. Supply an existing network ID to adopt it.")]
+#[schemars(description = "Cloud provider, account, and location of the private network. Supply an existing ID to adopt a network.")]
 #[schemars(rename = "NetworkProvider")]
 pub enum Provider {
     #[serde(rename = "aws.vpc", rename_all = "camelCase")]
@@ -155,7 +155,7 @@ pub struct Subnet {
     #[schemars(description = "Native identity of an existing subnet to adopt.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub existing: Option<String>,
-    #[schemars(description = "Managed IPv4 outbound translation for this subnet, with an optional fixed address.")]
+    #[schemars(description = "DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nat: Option<Nat>,
 }
@@ -182,11 +182,11 @@ pub struct StaticRoute {
 pub struct Nat {
     #[schemars(description = "Native identity of an existing NAT gateway to adopt.")]
     pub existing: Option<String>,
-    #[schemars(description = "Provider plan capacity, for providers that require a sized gateway.")]
+    #[schemars(description = "DigitalOcean NAT gateway size. Required when creating a gateway.")]
     pub size: Option<NonZero<u64>>,
     #[schemars(description = "An allocated, unassigned public IPv4 address from the provider account.")]
     pub address: Option<Ipv4Addr>,
-    #[schemars(description = "A separate provider subnet with public egress when the gateway must live outside this private subnet.")]
+    #[schemars(description = "Separate public subnet for providers that place NAT gateways outside the private subnet. Leave unset for DigitalOcean.")]
     pub uplink: Option<Ipv4Net>,
 }
 
@@ -194,7 +194,7 @@ pub struct Nat {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "Private access over an existing overlay. Independent of cloud and container networking.")]
+#[schemars(description = "Private connectivity over an existing overlay network.")]
 #[schemars(rename = "Network")]
 pub enum Mesh {
     #[serde(rename = "tailscale.tailnet")]
@@ -229,8 +229,8 @@ impl fmt::Display for Mesh {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(environment: &Environment) -> Vec<Refusal> {
-    let list = Site::from(&environment.id).key("networks");
+pub(crate) fn check(environment_at: &Site, environment: &Environment) -> Vec<Refusal> {
+    let list = environment_at.key("networks");
     let machines = &index(environment.machines.iter().map(|machine| (&machine.id, machine)));
     let topology = &index(environment.networks.iter().map(|network| (&network.name, network)));
     let peered = environment.networks.iter().enumerate().flat_map(|(position, network)| {
@@ -247,7 +247,7 @@ pub(crate) fn check(environment: &Environment) -> Vec<Refusal> {
         let (blocks, operators) = (ranges("blocks", network.blocks.as_ref()), ranges("operators", &network.operators));
         let subnets = network.subnets.iter().enumerate().map(|(index, subnet)| (subnet.cidr, root.key("subnets").index(index).key("cidr"))).collect_vec();
         let spelled = [&blocks, &operators, &subnets].into_iter().flatten().filter_map(|(range, at)| canonical(*range, at)).collect_vec();
-        let peers = network.peers.iter().unique().enumerate().flat_map(|(index, peer)| {
+        let peers = network.peers.iter().enumerate().unique_by(|&(_, peer)| peer).flat_map(|(index, peer)| {
             let at = root.key("peers").index(index);
             peer_faults(network, peer, topology).into_iter().map(move |reason| at.clone().refuse(reason)).collect_vec()
         });
@@ -315,24 +315,20 @@ fn check_subnet(network: &Vpc, subnet: &Subnet, root: &Site, machines: &BTreeMap
     });
     let translated = nat.iter().flat_map(|nat| {
         let at = root.key("nat");
-        let possible = match provider {
-            Some(Provider::Aws { .. }) => nat.size.is_none() && (nat.existing.is_some() || nat.uplink.is_some()),
-            Some(Provider::Digitalocean { .. }) => nat.existing.is_some() || nat.size.is_some(),
-            Some(Provider::Azure { .. } | Provider::Google { .. }) => nat.size.is_none() && nat.uplink.is_none(),
-            None => false,
+        let options = match provider {
+            Some(Provider::Digitalocean { .. }) => [
+                (nat.existing.is_none() && nat.size.is_none()).then(|| at.key("size").refuse("a new DigitalOcean NAT gateway needs a size")),
+                nat.uplink.map(|_| at.key("uplink").refuse("a DigitalOcean NAT gateway attaches to its declared subnet")),
+            ],
+            Some(Provider::Aws { .. } | Provider::Azure { .. } | Provider::Google { .. }) | None => [Some(at.clone().refuse("the engine deploys managed NAT through DigitalOcean")), None],
         };
-        let uplink = nat.uplink.map(IpNet::V4);
-        let foreign = |range: IpNet| range.trunc() == cidr.trunc() || network.subnets.iter().all(|held| held.cidr.trunc() != range.trunc());
-        [
-            cidr.addr().is_ipv6().then(|| at.clone().refuse("a NAT gateway needs an IPv4 subnet")),
-            (!possible).then(|| at.clone().refuse("the network's provider takes no NAT gateway with these options")),
-            uplink.and_then(|uplink| canonical(uplink, &at.key("uplink"))),
-            uplink.filter(|&uplink| foreign(uplink)).map(|uplink| at.key("uplink").refuse(format!("`{uplink}` is no other subnet of `{}`", network.name))),
-            routes.iter().any(|route| route.to.addr().is_ipv4() && route.to.prefix_len() == 0).then(|| at.clone().refuse("the subnet's own default route conflicts with a NAT gateway")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect_vec()
+        options
+            .into_iter()
+            .chain([
+                cidr.addr().is_ipv6().then(|| at.clone().refuse("a NAT gateway needs an IPv4 subnet")),
+                routes.iter().any(|route| route.to.addr().is_ipv4() && route.to.prefix_len() == 0).then(|| at.clone().refuse("the subnet's own default route conflicts with a NAT gateway")),
+            ])
+            .flatten()
     });
     let destinations_twice = repeated(routes.iter().enumerate().map(|(index, route)| (route.to.trunc(), destinations.index(index))), |to| format!("`{to}` is routed more than once"));
     outside.into_iter().chain(unknown).chain(listed(&root.key("machines"), members)).chain(destinations_twice).chain(routed).chain(translated).collect()

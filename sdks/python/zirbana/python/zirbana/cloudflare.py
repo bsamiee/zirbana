@@ -19,11 +19,11 @@ def r2() -> Literal["cloudflare.r2"]:
 def r2(bucket: str, /, *, credential: str | None | EllipsisType = ...) -> zirbana.BucketCloudflareR2:
     ...
 def r2(bucket: str | None = None, /, *, credential: str | None | EllipsisType = ...) -> Literal["cloudflare.r2"] | zirbana.BucketCloudflareR2:
-    """A bucket of Cloudflare R2, reached with native S3 credentials. Its name takes 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
+    """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.
 
     Args:
-        bucket: Name of the bucket, held as written for its provider to refuse.
-        credential: Prefix of the credential variables for this account.
+        bucket: Provider-assigned bucket name.
+        credential: Credential variable prefix for the bucket's account.
     """
     return zirbana._values.written("cloudflare.r2" if bucket is None else {"cloudflare.r2": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
 
@@ -31,10 +31,10 @@ def tunnel(*, cache: bool | None = None, credential: str | None | EllipsisType =
     return zirbana._values.written({"cloudflare.tunnel": {**({"cache": cache} if not (cache is None) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
 
 def zone(domain: str, /, *, account: str | None | EllipsisType = ..., credential: str | None | EllipsisType = ...) -> zirbana.ZoneCloudflareZone:
-    """A Cloudflare zone, resolved by exact domain and optional account.
+    """Cloudflare zone located by exact domain and optional account.
 
     Args:
-        domain: The identity of the zone, including its domain.
+        domain: Zone domain, serialized as `zone:<domain>`.
         account: The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.
     """
     return zirbana._values.written({"cloudflare.zone": {"id": zirbana.ZoneId(zirbana._values.named("zone", domain, "cloudflare.zone", "domain")), **({"account": account} if not (isinstance(account, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})

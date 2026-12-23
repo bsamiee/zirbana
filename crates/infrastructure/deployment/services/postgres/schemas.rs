@@ -30,8 +30,8 @@ use crate::services::ServiceTarget;
 #[derive(Debug)]
 pub(crate) struct SchemaInput {
     files: Arc<BTreeMap<PathBuf, Vec<u8>>>,
+    source: Structure,
     allowed_hazards: BTreeSet<HazardKind>,
-    lock_timeout: Duration,
 }
 
 impl SchemaInput {
@@ -45,10 +45,10 @@ impl SchemaInput {
             SchemaRisk::AlterColumnType => HazardKind::AlterColumnType,
             SchemaRisk::RestartSequence => HazardKind::RestartSequence,
         });
-        Self { files, allowed_hazards: allowed_hazards.collect(), lock_timeout: structure.lock_timeout.into() }
+        Self { files, source: structure.clone(), allowed_hazards: allowed_hazards.collect() }
     }
 
-    pub(super) fn declared(&self) -> DeclaredSchema<'_> { DeclaredSchema { files: &self.files, allowed_hazards: &self.allowed_hazards, lock_timeout: self.lock_timeout } }
+    pub(super) fn declared(&self) -> DeclaredSchema<'_> { DeclaredSchema { files: &self.files, allowed_hazards: &self.allowed_hazards, lock_timeout: self.source.lock_timeout.into() } }
 }
 
 #[derive(Debug)]
@@ -84,7 +84,7 @@ impl SchemaInputs {
         self.0.iter().flat_map(|(instance, shares)| shares.iter().map(move |(owner, input)| (instance, owner, input.declared().approval_digest())))
     }
 
-    pub(crate) fn get(&self, instance: &Name, owner: &Owner) -> Option<&Arc<SchemaInput>> { self.0.get(instance)?.get(owner) }
+    pub(crate) fn get(&self, instance: &Name, owner: &Owner, structure: &Structure) -> Option<Arc<SchemaInput>> { self.0.get(instance)?.get(owner).filter(|input| &input.source == structure).cloned() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -70,6 +70,12 @@ impl Image {
 // --- [OBSERVATION]
 
 impl Docker {
+    pub(crate) async fn image_for(&self, reference: &ImageReference) -> Result<Image, DockerError> {
+        let ImageReference { name, digest } = reference;
+        let held = self.image(name, None).await?.ok_or_else(|| DockerError::ImageMissing { digest: digest.clone() })?;
+        held.has_digest(digest).then_some(held).ok_or_else(|| DockerError::ImageChanged { image: name.clone(), digest: digest.clone() })
+    }
+
     pub async fn image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<Image>, DockerError> {
         let digest = |text: String| text.parse::<Digest>().map_err(|_| DockerError::missing(format!("digest of image {name}")));
         let options = platform.map(|_| InspectImageOptions { manifests: true, platform: None });

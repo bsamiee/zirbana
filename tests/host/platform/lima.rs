@@ -23,7 +23,7 @@ use zirbana_service_manager::Manager;
 
 use crate::support::{home, unique};
 
-// --- [FIXTURE] ---------------------------------------------------------------------------
+// --- [FIXTURE] -------------------------------------------------------------------------
 
 const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 const DOCKER_SOCKET: &str = "unix:///var/run/docker.sock";
@@ -90,17 +90,17 @@ fn completed(output: Output) -> io::Result<Vec<u8>> {
 fn text(output: Output) -> io::Result<String> { String::from_utf8(completed(output)?).map_err(io::Error::other).map(|text| text.trim_end().to_owned()) }
 
 async fn prepare(home: &GuestHome) -> io::Result<()> {
-    let root = EngineHome::User(home.path()).path(Location::Data);
+    let root = EngineHome::User(home.path()).path(Location::LimaRelease);
     time::timeout(Duration::from_secs(120), Lima::install(&reqwest::Client::new(), &root)).await?.map_err(io::Error::other)
 }
 
-// --- [CASES] -----------------------------------------------------------------------------
+// --- [CASES] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_missing_lima_runner_or_stale_receipt_reinstalls_the_release() -> io::Result<()> {
     let home = GuestHome(home()?);
     let runner = home.runner();
-    let receipt = runner.with_added_extension("sha256");
+    let receipt = EngineHome::User(home.path()).path(Location::LimaRelease).join(".sha256");
     prepare(&home).await?;
     let release = home.text(["--version"]).await?;
     let original = fs_err::File::open(&runner)?;
@@ -177,7 +177,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     Ok(())
 }
 
-// --- [NETWORK PEERS] ---------------------------------------------------------------------
+// --- [NETWORK_PEERS] -------------------------------------------------------------------
 
 async fn guest_to_host(home: &GuestHome) -> io::Result<()> {
     let peer = Server::http((Ipv4Addr::UNSPECIFIED, 0)).map_err(io::Error::other)?;

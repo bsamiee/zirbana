@@ -1,4 +1,5 @@
 use jiff::Timestamp;
+use zirbana_docker::containers::is_running;
 use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
@@ -28,15 +29,28 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
         claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
         return Ok(true);
     };
-    let draining = match operation.action {
-        OperationAction::Publish => false,
-        OperationAction::Drain if stored.outcome() == Some(&OperationOutcome::Applied) => true,
-        _ => return Ok(false),
-    };
+    if operation.action == OperationAction::Drain && stored.outcome() == Some(&OperationOutcome::Applied) {
+        let running = docker.container(&held.proxy).await?.is_some_and(|proxy| is_running(&proxy));
+        if running && !held.release.routes()?.are_loaded(&observed(docker, &held.proxy).await?) {
+            return Ok(false);
+        }
+        let connected = held.connected(docker).await?;
+        let expired = held.drain_remaining(claim.state().journal().require(operation)?.at()).is_zero();
+        if !connected.is_empty() && !expired {
+            return Ok(false);
+        }
+        if retained_proxy(docker, project).await?.as_deref() == Some(&held.proxy) {
+            claim.require_current().await?;
+            docker.complete_handover(project, &gateway.name).await?;
+        }
+        finish(claim, operation, connected).await?;
+        return Ok(true);
+    }
+    if operation.action != OperationAction::Publish {
+        return Ok(false);
+    }
     let project_name = project.to_string();
-    let incomplete = claim.state().journal().iter().any(|(id, entry)| match (&id.target, id.action) {
-        (OperationTarget::Route(_) | OperationTarget::Tunnel { .. }, OperationAction::Publish | OperationAction::Create) if id.revision == operation.revision =>
-            entry.outcome() != Some(&OperationOutcome::Applied),
+    let unfinished_tunnels = claim.state().journal().iter().any(|(id, entry)| match (&id.target, id.action) {
         (OperationTarget::Tunnel { name, .. }, OperationAction::Create) if name == &project_name => entry.outcome().is_none(),
         _ => false,
     });
@@ -44,24 +58,20 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
         return Ok(false);
     }
     let installed = gateway.installed(&held.proxy).await?;
-    if installed != held.release.configuration && installed == held.previous && !draining {
+    let dns = || held.release.dns(claim.state(), operation.revision);
+    if installed != held.release.configuration && installed == held.previous && dns().flatten().all(|entry| entry.receipts().is_empty()) {
         let reason = "the proxy serves the routes from before this release".to_owned();
         claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
         return Ok(true);
     }
-    if incomplete || installed != held.release.configuration {
+    if installed != held.release.configuration || unfinished_tunnels || dns().any(|entry| entry.and_then(|entry| entry.outcome()) != Some(&OperationOutcome::Applied)) {
         return Ok(false);
     }
     let routes = held.release.routes()?;
-    let evidence = match operation.action {
-        OperationAction::Publish => held.active(&gateway, &routes).await?.map(serde_json::to_value).transpose()?,
-        OperationAction::Drain if routes.are_loaded(&observed(docker, &held.proxy).await?) => Some(serde_json::to_value(held.connected(docker).await?)?),
-        _ => None,
-    };
-    let Some(receipt) = evidence else { return Ok(false) };
-    if draining || held.retired.is_empty() {
+    let Some(certificates) = held.active(&gateway, &routes).await? else { return Ok(false) };
+    if held.retired.is_empty() {
         claim.require_current().await?;
         docker.complete_handover(project, &gateway.name).await?;
     }
-    finish(claim, operation, receipt).await.map(|()| true)
+    held.published(claim, operation, owner, certificates).await.map(|()| true)
 }

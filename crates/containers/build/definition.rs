@@ -1,5 +1,4 @@
 use core::iter;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -117,22 +116,22 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
             Ecosystem::Python { .. } => python::steps(workspace, inputs, custom),
             Ecosystem::Dotnet { .. } => dotnet::steps(workspace, custom),
             Ecosystem::Rust { binary, .. } => rust::steps(workspace, binary.as_deref(), custom),
-        };
+        }?;
         let staged = |entry: &String| copy("src", entry, &in_repository(entry));
-        let write = |path: &str, text: &str| literal_file(text, |delimiter| format!("RUN install -D -m 0644 /dev/stdin {} <<'{delimiter}'", quote(path)));
+        let write = |path: &str, text: &str| {
+            let destination = in_repository(path);
+            let quoted = shlex::try_quote(&destination)?;
+            Ok::<_, shlex::QuoteError>(literal_file(text, |delimiter| format!("RUN install -D -m 0644 /dev/stdin {quoted} <<'{delimiter}'")))
+        };
         let (manifests, prepared) = (inputs.manifests.iter().map(staged), steps.prepare.is_some());
         let sources = if custom { Either::Left(iter::once(copy("src", ".", &in_repository("")))) } else { Either::Right(inputs.sources.iter().map(staged)) };
         let builder = inputs.images.builder;
-        let written = steps.outputs.iter().copied().map(str::to_owned).chain(cache.iter().map(|kept| in_repository(&normalize(kept)))).unique();
-        let mounts = steps.stores.iter().copied().map(cache_mount).chain(written.map(|output| {
-            let id = hash([project, &root, builder, &output].join("\0").as_bytes());
-            format!("{},id={}-$TARGETARCH,sharing=locked", cache_mount(&output), id.digest())
-        }));
-        let placeholders = inputs.placeholders.iter().filter(|_| !custom).map(|placeholder| write(&in_repository(placeholder), ""));
+        let placeholders = inputs.placeholders.iter().filter(|_| !custom).map(|placeholder| write(placeholder, "")).collect::<Result<Vec<_>, _>>()?;
         let generated = generated
             .map(|(path, text)| {
                 let within = join_within("", path)?;
-                (!within.is_empty()).then_some((within, text)).ok_or_else(|| EcosystemError::Outside { path: PathBuf::from(path) })
+                let path = (!within.is_empty()).then_some(within).ok_or_else(|| EcosystemError::Outside { path: PathBuf::from(path) })?;
+                write(&path, text).map_err(EcosystemError::from)
             })
             .transpose()?;
         let build = match (ecosystem, command) {
@@ -140,25 +139,32 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
             (_, Some(words)) => Some(exec_form(words)),
             (_, None) => steps.build,
         };
+        let packages = inputs.images.package_manager.as_ref().map(ToString::to_string);
+        let store = hash(serde_json::json!([builder, packages]).to_string().as_bytes());
+        let output = hash(serde_json::json!([project, root, member, store, build, arguments]).to_string().as_bytes());
+        let written = steps.outputs.iter().copied().map(str::to_owned).chain(cache.iter().map(|kept| in_repository(&normalize(kept)))).unique();
+        let stores = steps.stores.iter().map(|target| cache_mount(target, &store, false)).collect::<Vec<_>>();
+        let outputs = written.map(|target| cache_mount(&target, &output, true)).collect::<Vec<_>>();
+        let run = |step, writes: bool| iter::once("RUN".to_owned()).chain(stores.iter().cloned()).chain(outputs.iter().filter(|_| writes).cloned()).chain([step]).join(" ");
         let (runtime, last) = match served {
             Some(relative) => (FILE_SERVER, copy("build", &normalize(&Path::new(&steps.output).join(join_within("", &normalize(relative))?)), PUBLIC)),
             None => (inputs.images.runtime, steps.runtime),
         };
         let stage = iter::once(if steps.native { format!("FROM --platform=$BUILDPLATFORM {builder} AS build") } else { format!("FROM {builder} AS build") })
-            .chain(["ARG TARGETARCH".to_owned()])
+            .chain(["ARG BUILDPLATFORM\nARG TARGETPLATFORM\nARG TARGETARCH".to_owned()])
             .chain(steps.prelude)
             .chain([format!("WORKDIR {root}")])
             .chain(inputs.files.iter().map(staged))
             .chain(manifests.clone().filter(|_| !prepared))
             .chain(placeholders)
-            .chain(steps.install)
+            .chain(steps.install.map(|step| run(step, false)))
             .chain(sources)
             .chain(manifests.filter(|_| prepared))
-            .chain(generated.map(|(path, text)| write(&in_repository(&path), text)))
-            .chain(steps.prepare)
+            .chain(generated)
+            .chain(steps.prepare.map(|step| run(step, false)))
             .chain(arguments.keys().map(|name| format!("ARG {name}")))
-            .chain(build.map(|build| iter::once("RUN".to_owned()).chain(mounts).chain([build]).join(" ")))
-            .chain(steps.package.filter(|_| served.is_none()));
+            .chain(build.map(|step| run(step, true)))
+            .chain(steps.package.filter(|_| served.is_none()).map(|step| run(step, false)));
         let dockerfile = assemble(stage, runtime, last);
         let builder_images = steps.native.then(|| builder.to_owned()).into_iter().collect();
         let target_images = iter::chain((!steps.native).then_some(builder), [runtime]).unique().map(str::to_owned).collect();
@@ -172,8 +178,6 @@ pub(crate) fn assemble(stage: impl IntoIterator<Item = String>, runtime: &str, l
     let lines = iter::once(format!("FROM scratch AS src\nCOPY --from={CONTEXT} . /")).chain(stage).chain([format!("FROM {runtime}"), last]);
     format!("{}\n", lines.format("\n"))
 }
-
-pub(crate) fn cached(mounts: &[&str], command: &str) -> String { iter::once("RUN".to_owned()).chain(mounts.iter().copied().map(cache_mount)).chain([command.to_owned()]).join(" ") }
 
 pub(crate) fn packaged(from: &str) -> String { format!("WORKDIR /app\n{}", copy("build", from, ".")) }
 
@@ -189,16 +193,16 @@ pub(crate) fn literal_file(text: &str, instruction: impl FnOnce(&str) -> String)
     format!("{}\n{text}{ending}{delimiter}", instruction(&delimiter))
 }
 
-#[expect(clippy::expect_used, reason = "A word holds no NUL: manifests naming a target with one are refused where read, and paths hold none")]
-pub(crate) fn quote(word: &str) -> Cow<'_, str> { shlex::try_quote(word).expect("a word of a shell command holds no NUL") }
-
-fn cache_mount(target: &str) -> String {
-    if target.chars().any(|character| character.is_whitespace() || matches!(character, ',' | '"' | '\'' | '\\' | '$')) {
+fn cache_mount(target: &str, scope: &Digest, locked: bool) -> String {
+    let path = if target.chars().any(|character| character.is_whitespace() || matches!(character, ',' | '"' | '\'' | '\\' | '$')) {
         let escaped = target.replace('\\', r"\\").replace('$', r"\$").replace('\'', r"\'").replace('"', r#"\"""#);
-        format!(r#"--mount=type=cache,"target={escaped}""#)
+        format!(r#""target={escaped}""#)
     } else {
-        format!("--mount=type=cache,target={target}")
-    }
+        format!("target={target}")
+    };
+    let id = hash([scope.digest(), target].join("\0").as_bytes());
+    let sharing = if locked { ",sharing=locked" } else { "" };
+    format!("--mount=type=cache,{path},id={}-$BUILDPLATFORM-$TARGETPLATFORM{sharing}", id.digest())
 }
 
 // --- [DIGESTS]

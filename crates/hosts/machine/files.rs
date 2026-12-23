@@ -117,8 +117,9 @@ impl Machine {
                         case ${path##*/} in
                             "$prefix"*)
                                 if test -L "$path"; then
+                                    target=$(readlink -- "$path" && printf .)
                                     printf '%s\0link\0' "$path"
-                                    readlink -- "$path" | base64
+                                    printf '%s' "${target%.}" | base64
                                     printf '\0'
                                 elif test -f "$path"; then
                                     emit "$path"
@@ -259,7 +260,7 @@ impl Machine {
             let path = path.to_owned();
             return Ok(spawn_blocking(move || zirbana_filesystem::replace(&path, options.mode, bytes.as_slice())).await.map_err(io::Error::from)??);
         }
-        self.stage(path, bytes.len().to_string(), bytes.as_slice(), options).await
+        self.stage(path, u64::try_from(bytes.len()).map_err(io::Error::other)?, bytes.as_slice(), options).await
     }
 
     pub async fn upload(&self, source: &Path, path: &Path, options: WriteOptions) -> Result<(), MachineError> {
@@ -268,12 +269,12 @@ impl Machine {
             let (path, file) = (path.to_owned(), opened.into_std().await);
             return Ok(spawn_blocking(move || zirbana_filesystem::replace(&path, options.mode, file)).await.map_err(io::Error::from)??);
         }
-        self.stage(path, opened.metadata().await?.len().to_string(), opened, options).await
+        self.stage(path, opened.metadata().await?.len(), opened, options).await
     }
 
     fn replaces_directly(&self, options: WriteOptions) -> bool { matches!(self, Self::Local) && !options.create_new && (options.privilege == Privilege::User || rustix::process::geteuid().is_root()) }
 
-    async fn stage(&self, path: &Path, size: String, input: impl AsyncRead + Unpin, WriteOptions { mode, privilege, create_new }: WriteOptions) -> Result<(), MachineError> {
+    async fn stage(&self, path: &Path, size: u64, input: impl AsyncRead + Unpin, WriteOptions { mode, privilege, create_new }: WriteOptions) -> Result<(), MachineError> {
         const STAGE: &str = r#"
             set -e
             target=$1
@@ -304,8 +305,9 @@ impl Machine {
             persist "$parent""#;
         let mode = format!("{:o}", mode & 0o7777);
         let effect = if create_new { "create" } else { "replace" };
-        let command = ["sh", "-c", STAGE, "sh"].map(OsStr::new).into_iter().chain([path.as_os_str()]).chain([mode.as_str(), &size, effect].map(OsStr::new));
-        let output = self.feed(command, input, privilege).await?;
+        let length = size.to_string();
+        let command = ["sh", "-c", STAGE, "sh"].map(OsStr::new).into_iter().chain([path.as_os_str()]).chain([mode.as_str(), &length, effect].map(OsStr::new));
+        let output = self.feed(command, tokio::io::AsyncReadExt::take(input, size.saturating_add(1)), privilege).await?;
         match output.status {
             ABSENT if create_new => Err(io::Error::new(io::ErrorKind::AlreadyExists, path.display().to_string()).into()),
             _ => self.require_success(output, || format!("write {}", path.display())).map(drop),

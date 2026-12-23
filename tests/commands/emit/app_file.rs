@@ -36,8 +36,6 @@ fn app(source: &str) -> String {
     format!(r#"export default {{ schema: "<version>", backend: "tools", apps: [{{ id: "app:shop", source: {source}, settings: {{ logLevel: {{ setting: "info" }} }} }}] }};"#)
 }
 
-// --- [RESOURCES]
-
 #[track_caller]
 fn stdout(output: &Output) -> &[u8] {
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -242,7 +240,7 @@ fn app_layout_refusal_preserves_every_existing_file(#[case] source: &str, #[case
 
 #[test]
 fn a_non_csharp_project_gets_no_csharp_binding() -> Result<(), Failure> {
-    let root = folder(&[("backend.ts", &app(r#"{ dotnet: { folder: "./apps/api/Api.fsproj" } }"#)), ("apps/api/Api.fsproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#)])?;
+    let root = folder(&[("backend.ts", &app(r#"{ dotnet: { project: "./apps/api/Api.fsproj" } }"#)), ("apps/api/Api.fsproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#)])?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["generate"]).output()?;
     assert_eq!((stdout(&output), listed(root.path())?), (b"".as_slice(), before));

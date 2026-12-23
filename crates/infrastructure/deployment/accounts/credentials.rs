@@ -4,12 +4,12 @@ use std::ffi::OsStr;
 
 use heck::AsShoutySnakeCase;
 use itertools::{Either, Itertools};
+use zirbana::hosting::HostedService;
 use zirbana::machine::Capacity;
 use zirbana::names::{Key, VariableName};
 use zirbana::network::{Mesh, Provider};
 use zirbana::provider::{DnsZone, ExistingBucket, incus};
 use zirbana::reference::{Id, Kind};
-use zirbana::service::Form;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -27,8 +27,9 @@ pub const AZURE_AUTHORITY_HOST: &str = "AZURE_AUTHORITY_HOST";
 pub const AZURE_ACCESS_TOKEN: &str = "AZURE_ACCESS_TOKEN";
 pub const AZURE_CLIENT_ID: &str = "AZURE_CLIENT_ID";
 pub const AZURE_CLIENT_SECRET: &str = "AZURE_CLIENT_SECRET";
+pub const AZURE_FEDERATED_TOKEN_FILE: &str = "AZURE_FEDERATED_TOKEN_FILE";
 pub const AZURE_TENANT_ID: &str = "AZURE_TENANT_ID";
-pub const AZURE: CredentialSets = CredentialSets(&[&[AZURE_ACCESS_TOKEN], &[AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET]]);
+pub const AZURE: CredentialSets = CredentialSets(&[&[AZURE_ACCESS_TOKEN], &[AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET], &[AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_FEDERATED_TOKEN_FILE]]);
 
 pub const BACKBLAZE: CredentialSets = CredentialSets(&[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]]);
 
@@ -135,18 +136,18 @@ impl From<&ExistingBucket> for Secret {
     }
 }
 
-impl From<&Form> for Secret {
-    fn from(form: &Form) -> Self {
-        let sets = match form {
-            Form::AwsRds(_) | Form::AwsObjectStorage(_) => AWS,
-            Form::AzurePostgres(_) => AZURE,
-            Form::GoogleCloudSql(_) => GOOGLE,
-            Form::DigitaloceanPostgres(_) => DIGITALOCEAN,
-            Form::DigitaloceanSpaces(_) => SPACES,
-            Form::CloudflareR2 => R2,
-            Form::DopplerProject => DOPPLER,
+impl From<&HostedService> for Secret {
+    fn from(offering: &HostedService) -> Self {
+        let sets = match offering {
+            HostedService::AwsRds(_) | HostedService::AwsObjectStorage(_) => AWS,
+            HostedService::AzurePostgres(_) => AZURE,
+            HostedService::GoogleCloudSql(_) => GOOGLE,
+            HostedService::DigitaloceanPostgres(_) => DIGITALOCEAN,
+            HostedService::DigitaloceanSpaces(_) => SPACES,
+            HostedService::CloudflareR2 => R2,
+            HostedService::DopplerProject => DOPPLER,
         };
-        Self::credential(form.credential_scope(), sets)
+        Self::credential(offering.credential_scope(), sets)
     }
 }
 

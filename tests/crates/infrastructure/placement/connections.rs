@@ -7,11 +7,11 @@ use rstest::rstest;
 use zirbana::app::process::{Attempts, Probe, Ready, Restart, Signal, Start, Stop, Supervision};
 use zirbana::container::{Lifetime, Renew};
 use zirbana::daemon::{Binary, Scope};
+use zirbana::hosting::{SelfHostedService, ServiceKind};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
-use zirbana::service::{SelfHosted, ServiceKind};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_project_tests::{assert_refused, decode};
 
@@ -91,11 +91,11 @@ fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(),
 // --- [APPS]
 
 #[rstest]
-#[case::default(Vec::new(), Member::Valkey)]
-#[case::redis(vec![SelfHosted::Redis], Member::Redis)]
-fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::Linux)] system: Os, #[case] members: Vec<SelfHosted>, #[case] cache: Member) -> Result<(), Failure> {
+#[case::default(Vec::new(), ServiceEngine::Valkey)]
+#[case::redis(vec![SelfHostedService::Redis], ServiceEngine::Redis)]
+fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::Linux)] system: Os, #[case] members: Vec<SelfHostedService>, #[case] cache: ServiceEngine) -> Result<(), Failure> {
     let mut document = ported(3001, r#","prepare":{"once":true},"publish":{"once":true}"#)?;
-    document.local.members = members;
+    document.local.self_hosted = members;
     let resources = resolved(&document, system).map_err(PlanError::Refused)?;
     let got = resources
         .instances
@@ -106,7 +106,7 @@ fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::L
     let want = [
         ("cache-app-api-cache", ServiceKind::Cache, cache, vec![("api.cache".to_owned(), 1)]),
         ("cache-app-portfolio-cache", ServiceKind::Cache, cache, vec![("portfolio.cache".to_owned(), 3)]),
-        ("main-app-portfolio-db", ServiceKind::RelationalDatabase, Member::Postgres, vec![("portfolio.db".to_owned(), 3)]),
+        ("main-app-portfolio-db", ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![("portfolio.db".to_owned(), 3)]),
     ];
     assert_eq!(got, want, "{system:?}");
     Ok(())

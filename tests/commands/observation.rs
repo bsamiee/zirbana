@@ -4,8 +4,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana_deployment::observation::open_checks;
-use zirbana_monitoring::probes::{CheckResult, ProbeIdentity};
+use zirbana_deployment::observation::retention;
+use zirbana_telemetry::signals::{Encoding, unix_nanos};
+use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 
 use super::{Process, engine};
 
@@ -47,11 +48,18 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
     );
 
     let (began, recovered) = ("2001-03-27T19:49:00Z", "2001-03-27T19:50:00Z");
-    let store = open_checks(&path).await?;
-    for (at, location, failure) in [(began, "external", Some("503")), (recovered, "external", None), ("2001-03-27T19:51:00Z", "internal", Some("timeout"))] {
-        let identity = ProbeIdentity { namespace: "shop", environment: "production", name: "health", location };
-        store.record_result(identity, &CheckResult { started: at.parse()?, failure: failure.map(str::to_owned) }).await?;
-    }
+    let attribute = |key: &str, value: &str| json!({"key": key, "value": {"stringValue": value}});
+    let logs = [(began, "external", Some("503")), (recovered, "external", None), ("2001-03-27T19:51:00Z", "internal", Some("timeout"))]
+        .into_iter()
+        .map(|(at, location, failure)| {
+            let attributes = core::iter::once(attribute("probe.location", location)).chain(failure.map(|cause| attribute("error.type", cause))).collect::<Vec<_>>();
+            Ok::<_, jiff::Error>(json!({"timeUnixNano": unix_nanos(at.parse()?).to_string(), "eventName": "probe.http", "attributes": attributes}))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let identity = [attribute("service.namespace", "shop"), attribute("service.name", "health"), attribute("deployment.environment.name", "production")];
+    let request = json!({"resourceLogs": [{"resource": {"attributes": identity}, "scopeLogs": [{"logRecords": logs}]}]});
+    let batch = Batch::decode(Signal::Logs, Encoding::Json, &serde_json::to_vec(&request)?).map_err(std::io::Error::other)?;
+    TelemetryStore::open(&path, retention()).await?.record(&batch, Timestamp::now(), None).await?;
 
     let uncertain = objective(&["--target", "0.75", "--window", "4m"])?;
     assert_eq!(

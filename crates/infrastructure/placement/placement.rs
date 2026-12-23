@@ -9,16 +9,16 @@ use zirbana::app::App;
 use zirbana::daemon::Scope;
 use zirbana::environment::{Environment, Scheduling};
 use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
+use zirbana::hosting::{Place, PlacementTarget, WorkloadSelector};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana::route::{Address, Route, Target};
-use zirbana::service::{On, Thing};
 
 use crate::keep::kept;
 use crate::network::{PrivatePath, Routes};
-use crate::resources::{Os, Resources, Run, forms_twice, processes};
+use crate::resources::{Os, Resources, Run, duplicate_hosted_services, processes};
 use crate::scheduling::{Compute, Workload};
-use crate::services::{InstancePlacement, collisions, connection_copies, instances, members_twice, requested};
+use crate::services::{InstancePlacement, collisions, connection_copies, duplicate_self_hosted_services, instances};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,15 +85,14 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let here = runs(&document.apps, environment);
     let (processes, running) = processes(environment, &here);
     let copies = grouped::<_, _, Vec<_>>(processes.iter().map(|run| (&run.process.app, [(&run.once, run.on.count())])));
-    let (shares, asked) = requested(here.iter().copied(), &within, |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
-    let (containers, daemons, held) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, |thing| landing(environment, &thing, 1));
-    let (instances, placing) = instances(document, environment, &shares);
+    let (containers, daemons, held) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, |workload| candidates_for(environment, &workload, 1));
+    let (instances, placing) = instances(document, environment, here, |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, clashes) = routes(document, environment);
     let clustered = (environment.scheduling == Scheduling::Cluster).then(|| root.key("scheduling").refuse("this release schedules on `machine` alone"));
-    let mut refused = forms_twice(&Site::from(Subject::Backend), &document.forms);
-    refused.extend(forms_twice(&root, &environment.forms));
-    refused.extend(members_twice(&root, &environment.members));
-    refused.extend(clustered.into_iter().chain(running).chain(asked).chain(held).chain(placing).chain(clashes));
+    let mut refused = duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted);
+    refused.extend(duplicate_hosted_services(&root, &environment.hosted));
+    refused.extend(duplicate_self_hosted_services(&root, &environment.self_hosted));
+    refused.extend(clustered.into_iter().chain(running).chain(held).chain(placing).chain(clashes));
     refused.extend(collisions(&instances, &within));
     let ingress = environment.ingress.as_ref().map(|edge| edge.machine.clone());
     let resources = Resources { containers, daemons, instances };
@@ -136,24 +135,24 @@ fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute
     (iter::chain(stated, derived).map(|(_, route)| route).collect(), faults)
 }
 
-pub(crate) fn landing(environment: &Environment, thing: &Thing, most: usize) -> Result<Candidates, Refusal> {
+pub(crate) fn candidates_for(environment: &Environment, workload: &WorkloadSelector, most: usize) -> Result<Candidates, Refusal> {
     let list = Site::from(&environment.id).key("place");
-    let row = environment.place.iter().enumerate().find(|(_, row)| row.thing == *thing).map(|(index, row)| (list.index(index), row));
-    landed_on(environment, thing, row.as_ref().map(|(at, row)| (at, row.on.as_ref(), row.replicas)), most)
+    let row = environment.place.iter().enumerate().find(|(_, row)| row.workload == *workload).map(|(index, row)| (list.index(index), row));
+    candidates(environment, workload, row.as_ref().map(|(at, row)| (at, *row)), most)
 }
 
-pub(crate) fn landed_on(environment: &Environment, thing: &impl core::fmt::Display, row: Option<(&Site, Option<&On>, Option<NonZero<u16>>)>, most: usize) -> Result<Candidates, Refusal> {
-    let machines = match row {
-        Some((_, Some(On::Machines(on)), _)) => on.clone().into_nonempty_iter().collect(),
-        Some((at, Some(On::Form(form)), _)) => return Err(at.key("on").refuse(format!("{form} does not run {thing}"))),
-        Some((_, None, _)) | None => NEBTreeSet::try_from_set(environment.machines.iter().map(|machine| machine.id.clone()).collect())
-            .ok_or_else(|| Site::from(&environment.id).key("machines").refuse(format!("no machine runs {thing}")))?,
+pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::Display, row: Option<(&Site, &Place)>, most: usize) -> Result<Candidates, Refusal> {
+    let machines = match row.map(|(at, row)| (at, &row.on)) {
+        Some((_, Some(PlacementTarget::Machines(on)))) => on.clone().into_nonempty_iter().collect(),
+        Some((at, Some(PlacementTarget::Hosted(offering)))) => return Err(at.key("on").refuse(format!("{offering} does not run {workload}"))),
+        Some((_, None)) | None => NEBTreeSet::try_from_set(environment.machines.iter().map(|machine| machine.id.clone()).collect())
+            .ok_or_else(|| Site::from(&environment.id).key("machines").refuse(format!("no machine runs {workload}")))?,
     };
-    let replicas = row.map_or(Replicas::Count(NonZero::<u16>::MIN), |(_, _, replicas)| replicas.map_or(Replicas::Every, Replicas::Count));
+    let replicas = row.map_or(Replicas::Count(NonZero::<u16>::MIN), |(_, row)| row.replicas.map_or(Replicas::Every, Replicas::Count));
     let candidates = Candidates { machines, replicas };
     let copies = candidates.count();
     match row {
-        Some((at, ..)) if copies > most => Err(at.key("replicas").refuse(format!("{copies} copies of {thing}, which runs as one"))),
+        Some((at, ..)) if copies > most => Err(at.key("replicas").refuse(format!("{copies} copies of {workload}, which runs as one"))),
         _ => Ok(candidates),
     }
 }

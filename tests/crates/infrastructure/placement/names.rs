@@ -1,20 +1,18 @@
 use itertools::Itertools;
 use rstest::rstest;
+use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::provider::aws;
 use zirbana::reference::Owner;
-use zirbana::service::{Form, ServiceKind};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::services::Hosting;
-use zirbana_project_tests::{assert_refused, checked, decode};
+use zirbana_project_tests::{assert_refused, decode};
 
 use super::{ONE, app, document, planned, realized};
 use crate::Failure;
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-// --- [IDENTITIES]
 
 #[test]
 fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(), Failure> {
@@ -23,7 +21,7 @@ fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(),
     let shares = resources
         .instances
         .iter()
-        .flat_map(|instance| instance.shares.iter().map(move |share| (share.owner.to_string(), instance.name().as_ref(), share.spelling.as_str())))
+        .flat_map(|instance| instance.shares.iter().map(move |share| (share.owner.to_string(), instance.name().as_ref(), share.native_name.as_str())))
         .sorted_unstable()
         .collect::<Vec<_>>();
     assert_eq!(
@@ -37,24 +35,24 @@ fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(),
             ("photo-desk.orderEvents", "main-app-photo-desk-orderevents", "photo-desk_orderevents"),
             ("photo-desk.sessionCache", "cache-app-photo-desk-sessioncache", "photo-desk_sessioncache"),
         ]
-        .map(|(owner, instance, spelling)| (owner.to_owned(), instance, spelling))
+        .map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name))
     );
     Ok(())
 }
 
 #[rstest]
 #[case::machine_pooler_reserves_its_service_name("", true)]
-#[case::hosted_postgres_leaves_the_name_available(r#","place":[{"thing":"instance:ledger","on":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}}]"#, false)]
-fn only_a_machine_database_claims_its_pooler_name(#[case] form: &str, #[case] reserves_pooler: bool) -> Result<(), Failure> {
-    let text = document(&[], &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:ledger"}},{{"part":"cache","id":"instance:ledger-pgbouncer"}}]{form}"#));
+#[case::hosted_postgres_leaves_the_name_available(r#","place":[{"workload":"instance:ledger","on":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}}]"#, false)]
+fn only_a_machine_database_claims_its_pooler_name(#[case] offering: &str, #[case] reserves_pooler: bool) -> Result<(), Failure> {
+    let text = document(&[], &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger"}},{{"service":"cache","id":"instance:ledger-pgbouncer"}}]{offering}"#));
     if reserves_pooler {
-        assert_refused(planned(&text)?, &["`instance:ledger-pgbouncer` <- `instance:ledger`"], form);
+        assert_refused(planned(&text)?, &["`instance:ledger-pgbouncer` <- `instance:ledger`"], offering);
     } else {
         let placement = realized(&text)?;
         let got =
-            placement.resources.instances.iter().map(|instance| (instance.name().as_ref(), instance.category, &instance.placed.form)).sorted_unstable_by_key(|(name, ..)| *name).collect::<Vec<_>>();
-        let database = Hosting::Provider(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None }));
-        let cache = Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? };
+            placement.resources.instances.iter().map(|instance| (instance.name().as_ref(), instance.category, &instance.placed.hosting)).sorted_unstable_by_key(|(name, ..)| *name).collect::<Vec<_>>();
+        let database = Hosting::Provider(HostedService::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None }));
+        let cache = Hosting::Machine { engine: ServiceEngine::Valkey, on: "machine:web".parse()? };
         assert_eq!(got, [("ledger", ServiceKind::RelationalDatabase, &database), ("ledger-pgbouncer", ServiceKind::Cache, &cache)]);
     }
     Ok(())
@@ -68,18 +66,18 @@ fn only_a_machine_database_claims_its_pooler_name(#[case] form: &str, #[case] re
 #[case::outside_the_suffix("shop", "S3AliasData", Some("shop-s3aliasdata"))]
 #[case::shorter_than_the_suffix("shop", "S3Alia", Some("shop-s3alia"))]
 #[case::outside_the_prefix("sthreefold", "Assets", Some("sthreefold-assets"))]
-fn reserved_bucket_names_are_refused_after_case_folding(#[case] application: &str, #[case] key: &str, #[case] spelling: Option<&str>) -> Result<(), Failure> {
+fn amazon_s3_reserves_bucket_names_after_case_folding(#[case] application: &str, #[case] key: &str, #[case] native_name: Option<&str>) -> Result<(), Failure> {
     let source = app(application, &format!(r#","needs":{{"{key}":{{"bucket":{{}}}}}}"#));
-    let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{source}]}}"#);
+    let text = document(&[source], &format!(r#"{ONE},"hosted":[{{"aws.objectStorage":{{"region":"eu-west-1"}}}}]"#));
     let owner = Owner::App { app: format!("app:{application}").parse()?, key: key.parse()? };
-    match spelling {
+    match native_name {
         None => {
-            assert_refused(checked(&text)?.and_then(|document| resolved(&document, Os::Linux)), &[&format!("`{owner}`")], key);
+            assert_refused(planned(&text)?, &[&format!("`{owner}`")], key);
         }
-        Some(spelling) => {
-            let resources = resolved(&decode(&text)?, Os::Linux).map_err(PlanError::Refused)?;
-            let shares = resources.instances.iter().flat_map(|instance| &instance.shares).map(|share| (&share.owner, share.spelling.as_str())).collect::<Vec<_>>();
-            assert_eq!(shares, [(&owner, spelling)]);
+        Some(native_name) => {
+            let resources = realized(&text)?.resources;
+            let shares = resources.instances.iter().flat_map(|instance| &instance.shares).map(|share| (&share.owner, share.native_name.as_str())).collect::<Vec<_>>();
+            assert_eq!(shares, [(&owner, native_name)]);
         }
     }
     Ok(())

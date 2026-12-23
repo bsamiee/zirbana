@@ -17,6 +17,7 @@ use crate::container::{Container, Lifetime};
 use crate::daemon::{Binary, Daemon};
 use crate::decoding::Text;
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, listed, repeated};
+use crate::hosting::{HostedService, Instance, Place, SelfHostedService};
 use crate::machine::{Capacity, Docker, Machine, Retirement, check_jumps};
 use crate::names::{Domain, Key, Name};
 use crate::network::{Subnet, Vpc};
@@ -26,8 +27,7 @@ use crate::quantities::Duration;
 use crate::reference::{Id, Kind, ProcessReference};
 use crate::route::{Address, Ingress, Route, Target};
 use crate::schema::Annotation;
-use crate::service::{Form, Instance, Place, SelfHosted};
-use crate::{literal, network, route, service};
+use crate::{hosting, literal, network, route};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -37,64 +37,62 @@ const WINDOW: &str = "a window: at least one weekday from `mon` to `sun`, and wh
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the \
-    resolver derives.")]
+#[schemars(description = "Deployment environment with its own machines, services, application settings, and routes.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "environment", module: "zirbana", positional: vec!["id"] })]
 pub struct Environment {
-    #[schemars(description = "Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute \
-        unless stated.")]
+    #[schemars(description = "Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.")]
     #[serde(default)]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub postgres: BTreeMap<String, crate::resource::postgres::Setting> = BTreeMap::new(),
-    #[schemars(description = "Identity of this environment: `environment:` and the name its writer chose, which is never `local`.")]
+    #[schemars(description = "Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Environment }>,
-    #[schemars(description = "Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.")]
+    #[schemars(description = "Default DNS zone for routes that omit their own zone.")]
     pub zone: Option<DnsZone> = None,
-    #[schemars(description = "Name prefixing each of its names, so it shares a zone and a list of routes with another environment.")]
+    #[schemars(description = "Label added to route subdomains so environments can share a DNS zone.")]
     pub label: Option<Name> = None,
-    #[schemars(description = "Machines this environment places things on, each stated whole here and in no other environment.")]
+    #[schemars(description = "Machines available to this environment. Each machine belongs to one environment.")]
     #[serde(default)]
     pub machines: Vec<Machine> = Vec::new(),
     #[schemars(description = "Disks, snapshots, addresses, and images owned independently of any machine.")]
     #[serde(default, rename = "machineAssets")]
     pub machine_assets: crate::machine::Assets = crate::machine::Assets(Vec::new()),
-    #[schemars(description = "Recorded machines to retire. Omitting a machine from the deployment never retires it.")]
+    #[schemars(description = "Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place.")]
     #[serde(default, rename = "retireMachines")]
     pub retire_machines: Vec<Retirement> = Vec::new(),
     #[schemars(description = "Private address spaces, subnet membership and static routes. Each network has its own routing table.")]
     #[serde(default)]
     pub networks: Vec<Vpc> = Vec::new(),
-    #[schemars(description = "Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.")]
+    #[schemars(description = "Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine.")]
     #[serde(default)]
     pub scheduling: Scheduling = Scheduling::Machine,
-    #[schemars(description = "Form of each category where it differs here from the backend's `forms`.")]
+    #[schemars(description = "Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.")]
     #[serde(default)]
-    pub forms: Vec<Form> = Vec::new(),
-    #[schemars(description = "Name of the selected secrets configuration. When omitted the environment's own name is used.")]
+    pub hosted: Vec<HostedService> = Vec::new(),
+    #[schemars(description = "Secrets configuration name. Defaults to the environment name.")]
     #[serde(rename = "secretConfig")]
     pub secret_config: Option<Name> = None,
-    #[schemars(description = "Member serving each category in place of the catalog's default.")]
+    #[schemars(description = "Overrides for default self-hosted service implementations.")]
     #[serde(default)]
-    pub members: Vec<SelfHosted> = Vec::new(),
-    #[schemars(description = "Bucket every stateful part of this environment backs up into, where the plan warns of none.")]
+    #[serde(rename = "selfHosted")]
+    pub self_hosted: Vec<SelfHostedService> = Vec::new(),
+    #[schemars(description = "Existing bucket for database recovery copies. Required when `backupPolicy` is set.")]
     pub backup: Option<ExistingBucket> = None,
     #[schemars(description = "Scheduled backup frequency and retained copies.")]
     #[serde(rename = "backupPolicy")]
     pub backup_policy: Option<BackupPolicy> = None,
-    #[schemars(description = "Instances that need their own values, each replacing the instance its member derives here.")]
+    #[schemars(description = "Named service instances that can serve requests from more than one app.")]
     #[serde(default)]
     pub instances: Vec<Instance> = Vec::new(),
-    #[schemars(description = "Apps of the backend that run here, at least one: every app unless stated.")]
+    #[schemars(description = "Nonempty list of apps to run in this environment. Omit to run every app in the backend.")]
     #[schemars(with = "Option<Vec<Id<{ Kind::App }>>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<crate::decoding::Distinct>")]
     pub apps: Option<NEVec<Id<{ Kind::App }>>> = None,
-    #[schemars(description = "Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine \
-        derives and records.")]
+    #[schemars(description = "Explicit workload and service placement rules. Omit a rule to let the engine choose placement.")]
     #[serde(default)]
     pub place: Vec<Place> = Vec::new(),
-    #[schemars(description = "Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.")]
+    #[schemars(description = "Explicit hostname and path mappings for app processes, containers, and identity endpoints.")]
     #[serde(default)]
     pub routes: Vec<Route> = Vec::new(),
     #[schemars(description = "Stable entry point for routes in this environment.")]
@@ -104,17 +102,16 @@ pub struct Environment {
     #[schemars(description = "Prometheus endpoints to scrape while observing the environment.")]
     #[serde(default)]
     pub prometheus: Vec<crate::telemetry::Scrape> = Vec::new(),
-    #[schemars(description = "Values of an app's plain settings here, one row per app.")]
+    #[schemars(description = "Plain setting overrides, grouped by app. Secret settings come from the secret store.")]
     #[serde(default)]
     pub settings: Vec<Override> = Vec::new(),
-    #[schemars(description = "Containers of this environment.")]
+    #[schemars(description = "Containers deployed in this environment.")]
     #[serde(default)]
     pub containers: Vec<Container> = Vec::new(),
-    #[schemars(description = "Programs a host's supervisor runs here.")]
+    #[schemars(description = "Programs to run under the host service manager.")]
     #[serde(default)]
     pub daemons: Vec<Daemon> = Vec::new(),
-    #[schemars(description = "Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, \
-        recorded and printed by every plan, unless stated.")]
+    #[schemars(description = "UTC maintenance window for operations that pause writes.")]
     pub window: Option<Window> = None,
 }
 
@@ -173,63 +170,62 @@ impl Environment {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "How an environment places what runs on its machines.")]
+#[schemars(description = "Scheduling mode for environment workloads.")]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Scheduling {
-    #[schemars(description = "Docker Engine on each machine, the engine placing each thing on one machine with no scheduler.")]
+    #[schemars(description = "Place workloads directly on the environment's Docker hosts.")]
     #[default]
     Machine,
-    #[schemars(description = "One K3s cluster over the machines, whose scheduler places, restarts, and replaces what no row constrains.")]
+    #[schemars(description = "Schedule workloads on a shared K3s cluster. Cluster scheduling is unavailable in the current engine.")]
     Cluster,
 }
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Values of one app's plain settings in an environment.")]
+#[schemars(description = "Overrides for one app's plain settings in an environment.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "override", module: "zirbana", positional: vec!["app", "values"] })]
 pub struct Override {
-    #[schemars(description = "The app whose settings it overrides.")]
+    #[schemars(description = "App receiving the overrides.")]
     pub app: Id<{ Kind::App }>,
-    #[schemars(description = "Text of each plain setting it overrides, by the setting's key.")]
+    #[schemars(description = "Replacement values keyed by the app's declared setting names.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     pub values: BTreeMap<Key, String>,
 }
 
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "What runs on this computer, the one implied machine of the environment every backend has.")]
+#[schemars(description = "Development configuration for the computer running the engine.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Local {
-    #[schemars(description = "Service engines to use on this computer in place of catalog defaults.")]
-    pub members: Vec<SelfHosted> = Vec::new(),
-    #[schemars(description = "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.")]
+    #[schemars(description = "Overrides for default self-hosted service implementations on the development computer.")]
+    #[serde(rename = "selfHosted")]
+    pub self_hosted: Vec<SelfHostedService> = Vec::new(),
+    #[schemars(description = "Named local service instances. Individual requests without an assignment get their own instance.")]
+    pub instances: Vec<Instance> = Vec::new(),
+    #[schemars(description = "Docker startup and macOS Linux guest settings.")]
     pub docker: Docker = Docker { .. },
-    #[schemars(description = "Server-start settings for PostgreSQL instances on this computer, `idle_in_transaction_session_timeout` one minute \
-        unless stated.")]
+    #[schemars(description = "Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub postgres: BTreeMap<String, crate::resource::postgres::Setting> = BTreeMap::new(),
-    #[schemars(description = "Containers this computer runs.")]
+    #[schemars(description = "Containers to run on the development computer.")]
     pub containers: Vec<Container> = Vec::new(),
-    #[schemars(description = "Programs the supervisor of this computer runs directly.")]
+    #[schemars(description = "Programs to run under the development computer's service manager.")]
     pub daemons: Vec<Daemon> = Vec::new(),
 }
 
-// --- [SCHEDULES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-#[schemars(description = "Whole hours in UTC, on each of its weekdays, inside which a step that pauses an instance's writes runs.")]
+#[schemars(description = "Weekly UTC maintenance window for operations that pause writes.")]
 #[schemars(deny_unknown_fields)]
 pub struct Window {
-    #[schemars(description = "Weekdays it opens on, at least one.")]
+    #[schemars(description = "Weekdays on which the window starts. Specify at least one.")]
     #[schemars(with = "BTreeSet<Weekday>", length(min = 1))]
     weekdays: NEBTreeSet<Weekday>,
-    #[schemars(description = "Whole UTC hour it opens at, from 0 to 23.")]
+    #[schemars(description = "Inclusive start hour in UTC, from 0 through 23.")]
     #[schemars(range(max = 23))]
     start: u8,
-    #[schemars(description = "Whole UTC hour it closes at, excluded, from 0 to 23 and other than `start`, below `start` where it closes past \
-        midnight.")]
+    #[schemars(description = "Exclusive end hour in UTC, from 0 through 23. An earlier end crosses midnight. Start and end must differ.")]
     #[schemars(range(max = 23))]
     end: u8,
 }
@@ -313,25 +309,28 @@ pub struct BackupPolicy {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn declarations(environments: &[Environment]) -> impl Iterator<Item = (Site, &Environment)> + Clone {
+    let list = Site::from(Subject::Backend).key("environments");
+    environments.iter().enumerate().map(move |(index, environment)| (list.index(index).declaration(&environment.id), environment))
+}
+
 pub(crate) fn check(document: &Document, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let environments = &document.environments;
-    let root = Site::from(Subject::Backend).key("environments");
-    let machines = environments.iter().flat_map(|environment| {
-        let list = Site::from(&environment.id).key("machines");
+    let environments = declarations(&document.environments);
+    let machines = environments.clone().flat_map(|(root, environment)| {
+        let list = root.key("machines");
         environment.machines.iter().enumerate().map(move |(index, machine)| (&machine.id, list.index(index)))
     });
-    let hosts = environments.iter().flat_map(route::hosts);
+    let hosts = environments.clone().flat_map(|(root, environment)| route::hosts(&root, environment));
     let hosts = repeated(hosts, |(_, host)| format!("`{host}` answers in more than one environment"));
-    listed(&root, environments.iter().map(|environment| &environment.id))
+    listed(&Site::from(Subject::Backend).key("environments"), document.environments.iter().map(|environment| &environment.id))
         .into_iter()
         .chain(repeated(machines, |machine| format!("`{machine}` is stated more than once")))
         .chain(hosts)
-        .chain(environments.iter().flat_map(|environment| check_environment(document, environment, declared)))
+        .chain(environments.flat_map(|(root, environment)| check_environment(document, environment, declared, &root)))
         .collect()
 }
 
-fn check_environment(document: &Document, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let root = Site::from(&environment.id);
+fn check_environment(document: &Document, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, root: &Site) -> Vec<Refusal> {
     let has_machine = |id: &Id<{ Kind::Machine }>| environment.machines.iter().any(|machine| machine.id == *id);
     let apps = environment.apps.iter().flatten().enumerate().filter_map(|(index, app)| environment.app(declared, app).err().map(|reason| root.key("apps").index(index).refuse(reason)));
     let backup = (environment.backup_policy.is_some() && environment.backup.is_none()).then(|| root.key("backupPolicy").refuse("scheduled backups need a `backup` bucket"));
@@ -352,15 +351,18 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
     let retiring = root.key("retireMachines");
     let retirements = environment.retire_machines.iter().enumerate().filter_map(|(index, retired)| {
         let at = retiring.index(index);
-        let declaration = environment.machines.iter().find(|machine| machine.id == retired.machine);
+        let declaration = environment.machines.iter().enumerate().find(|(_, machine)| machine.id == retired.machine);
         match (declaration, &retired.capacity) {
-            (Some(machine), _) => Some(Refusal { related: Box::new([Site::from(&machine.id)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
+            (Some((position, machine)), _) =>
+                Some(Refusal { related: Box::new([root.key("machines").index(position).declaration(&machine.id)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
             (None, Capacity::Ssh(_)) => Some(at.key("capacity").refuse("a machine reached over SSH alone has no provider to retire it")),
             (None, _) => None,
         }
     });
     let overrides = root.key("settings");
-    check_workloads(&root, &environment.containers, &environment.daemons)
+    let machines = root.key("machines");
+    let machine_faults = environment.machines.iter().enumerate().flat_map(|(index, machine)| machine.check(&machines.index(index).declaration(&machine.id), environment));
+    check_workloads(root, &environment.containers, &environment.daemons)
         .into_iter()
         .chain(apps)
         .chain(backup)
@@ -370,14 +372,14 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .chain(directory)
         .chain(listed(&retiring, environment.retire_machines.iter().map(|retired| &retired.machine)))
         .chain(retirements)
-        .chain(environment.machines.iter().filter_map(|machine| machine.check(environment)))
-        .chain(check_jumps(environment))
-        .chain(environment.machine_assets.check(environment))
-        .chain(network::check(environment))
-        .chain(service::check(environment, &document.apps, declared))
+        .chain(machine_faults)
+        .chain(check_jumps(&machines, environment))
+        .chain(environment.machine_assets.check(root, environment))
+        .chain(network::check(root, environment))
+        .chain(hosting::check(root, environment, &document.apps, declared))
         .chain(listed(&overrides, environment.settings.iter().map(|row| &row.app)))
         .chain(environment.settings.iter().enumerate().flat_map(|(index, row)| check_override(environment, declared, &overrides.index(index), row)))
-        .chain(route::check(environment, declared))
+        .chain(route::check(root, environment, declared))
         .collect()
 }
 

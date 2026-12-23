@@ -1,16 +1,3 @@
-CREATE TABLE IF NOT EXISTS check_result (
-    namespace TEXT NOT NULL,
-    environment TEXT NOT NULL,
-    name TEXT NOT NULL,
-    location TEXT NOT NULL,
-    started INTEGER NOT NULL,
-    failure TEXT,
-    PRIMARY KEY (namespace, environment, name, location, started)
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS check_result_started
-    ON check_result (started);
-
 CREATE TABLE IF NOT EXISTS alert_state (
     identity TEXT PRIMARY KEY,
     through INTEGER NOT NULL,

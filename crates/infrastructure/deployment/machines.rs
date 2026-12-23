@@ -21,6 +21,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::{Daemon, Docker, Project};
+use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, RELEASE, prepare};
 use zirbana_machine::facts::network::Interface;
 use zirbana_machine::{Machine, MachineError};
@@ -38,7 +39,7 @@ use zirbana_state::journal::Revision;
 
 use crate::accounts::{AccountError, Accounts};
 use crate::host::Host;
-use crate::host::paths::EngineHome;
+use crate::host::paths::{EngineHome, Location};
 use crate::inventory::{demand, overlay_addresses, ssh};
 use crate::record::{Deployed, Record};
 use crate::services::Services;
@@ -54,7 +55,7 @@ pub mod daemons;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-pub(crate) struct Work<'deployment> {
+pub(crate) struct Rollout<'deployment> {
     pub project: &'deployment Project,
     pub document: &'deployment Document,
     pub environment: &'deployment Environment,
@@ -75,7 +76,7 @@ pub(crate) struct Admission {
     pub failures: Vec<(Name, DeploymentError)>,
 }
 
-impl Work<'_> {
+impl Rollout<'_> {
     pub(crate) async fn admit(&self, placement: &Placement, endpoints: &BTreeMap<Name, (zirbana_ssh::Client, Docker, Daemon)>) -> Admission {
         let requested = placement.processes.iter().filter(|run| run.gpus.is_some()).flat_map(|run| run.on.iter().map(move |(machine, &copies)| (machine.name(), [(run, copies)])));
         let requested = grouped::<_, _, Vec<_>>(requested);
@@ -194,14 +195,14 @@ impl Target {
         &self,
         (id, (reached, docker, daemon)): (&Id<{ Kind::Machine }>, (zirbana_ssh::Client, Docker, Daemon)),
         services: Services<'_>,
-        work: &mut Work<'_>,
+        rollout: &mut Rollout<'_>,
         Allocation { ingress, private, devices, revision, hosted }: Allocation<'_>,
         claim: &mut Claim<'_, Deployed>,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
-        let Work { project, host, bound, images, .. } = *work;
+        let Rollout { project, host, bound, images, .. } = *rollout;
         let parts = services.names().cloned().collect::<Vec<_>>();
-        work.unsettled.insert(id.name().clone(), docker.clone());
+        rollout.unsettled.insert(id.name().clone(), docker.clone());
         docker.recover_replacements(project, None).await?;
         let preserved = claim.state().contents.record.clone();
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {
@@ -265,10 +266,11 @@ impl Target {
             let held = tokio::sync::Mutex::new(&mut *claim);
             let (created, failures) = services
                 .reconcile(&docker, &managed, async |instance, created| {
-                    crate::application::seeds::intend(work.document, &self.instances, instance, created, revision, Some((&hosted, id)), *held.lock().await).await
+                    crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), *held.lock().await).await
                 })
                 .await?;
-            let acknowledged = crate::application::seeds::acknowledge((&docker, project), work.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
+            let acknowledged =
+                crate::application::seeds::acknowledge((&docker, project), rollout.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
             Ok::<_, DeploymentError>((failures, acknowledged))
         }
         .await;
@@ -289,19 +291,28 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
     match docker.daemon().await {
         Ok(daemon) => Ok((connection, docker, daemon)),
         Err(error) => {
-            let _preparing = bootstrap::lock_remote(&connection, EngineHome::System).await?;
-            let mut machine = Machine::from(connection.clone());
-            let changes = Installation::observe(&machine, GROUP).await?.changes(&RELEASE);
-            if changes.is_empty() {
-                let daemon = docker.daemon().await.map_err(|_| error)?;
-                Ok((connection, docker, daemon))
-            } else {
-                prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await.map_err(DriverError::from)?;
-                let client = machine.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
-                let prepared = Docker::connect(zirbana_docker::Host::from(&client))?;
-                let daemon = prepared.daemon().await?;
-                Ok((client, prepared, daemon))
-            }
+            let machine = Machine::from(connection.clone());
+            machine
+                .while_locked(
+                    &EngineHome::System.path(Location::InstallLock),
+                    Privilege::Root,
+                    async {
+                        let mut machine = machine.clone();
+                        let changes = Installation::observe(&machine, GROUP).await?.changes(&RELEASE);
+                        if changes.is_empty() {
+                            let daemon = docker.daemon().await.map_err(|_| error)?;
+                            Ok((connection, docker, daemon))
+                        } else {
+                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await.map_err(DriverError::from)?;
+                            let client = machine.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
+                            let prepared = Docker::connect(zirbana_docker::Host::from(&client))?;
+                            let daemon = prepared.daemon().await?;
+                            Ok((client, prepared, daemon))
+                        }
+                    },
+                    DeploymentError::from,
+                )
+                .await
         }
     }
 }

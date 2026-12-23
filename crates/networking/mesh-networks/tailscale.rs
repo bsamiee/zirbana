@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use zirbana_accounts::{Provider, ProviderError, http};
 
-use crate::peers::{EnrollmentKey, EnrollmentKeySpec, MeshProvider, Peer};
+use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, MeshProvider, Peer, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -43,7 +43,7 @@ pub struct Client {
 struct OauthClient {
     id: String,
     secret: SecretString,
-    grant: Mutex<Option<(Instant, http::Client)>>,
+    grant: Mutex<Option<(Instant, Arc<http::Client>)>>,
 }
 
 impl Client {
@@ -56,20 +56,21 @@ impl Client {
     }
 
     #[must_use]
-    pub fn tailnet(&self, name: &str) -> Tailnet { Tailnet { client: self.clone(), name: name.to_owned() } }
+    pub fn tailnet(&self, name: &str) -> Tailnet { Tailnet { client: self.clone(), scope: Scope { provider: PROVIDER, network: name.to_owned() } } }
 
     async fn call<T>(&self, request: impl AsyncFnOnce(http::Client) -> Result<T, ProviderError>) -> Result<T, ProviderError> {
         let Some(oauth) = &self.oauth else { return request(self.api.clone()).await };
-        let answer = request(oauth.authorized(&self.api).await?).await;
+        let grant = oauth.authorized(&self.api).await?;
+        let answer = request((*grant).clone()).await;
         if answer.as_ref().is_err_and(|error| error.status() == Some(StatusCode::UNAUTHORIZED)) {
-            *oauth.grant.lock().await = None;
+            drop(oauth.grant.lock().await.take_if(|(_, held)| Arc::ptr_eq(&grant, held)));
         }
         answer
     }
 }
 
 impl OauthClient {
-    async fn authorized(&self, api: &http::Client) -> Result<http::Client, ProviderError> {
+    async fn authorized(&self, api: &http::Client) -> Result<Arc<http::Client>, ProviderError> {
         #[derive(Deserialize)]
         struct Answer {
             access_token: SecretString,
@@ -79,12 +80,13 @@ impl OauthClient {
         let mut held = self.grant.lock().await;
         let now = Instant::now();
         if let Some((_, client)) = held.as_ref().filter(|(refresh_at, _)| now < *refresh_at) {
-            return Ok(client.clone());
+            return Ok(Arc::clone(client));
         }
         let fields = [("grant_type", "client_credentials"), ("client_id", self.id.as_str()), ("client_secret", self.secret.expose_secret())];
         let Answer { access_token, expires_in } = api.send(api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
-        let client = api.clone().authorized("Bearer", access_token.expose_secret())?;
-        *held = now.checked_add(Duration::from_secs(expires_in.get() / 10 * 9)).map(|refresh_at| (refresh_at, client.clone()));
+        let lifetime = expires_in.get();
+        let client = Arc::new(api.clone().authorized("Bearer", access_token.expose_secret())?);
+        *held = now.checked_add(Duration::from_secs(lifetime - (lifetime / 10).max(1))).map(|refresh_at| (refresh_at, Arc::clone(&client)));
         Ok(client)
     }
 }
@@ -94,14 +96,25 @@ impl OauthClient {
 #[derive(Debug, Clone)]
 pub struct Tailnet {
     client: Client,
-    name: String,
+    scope: Scope,
 }
 
 impl Tailnet {
-    pub async fn routes(&self, peer: &str) -> Result<Routes, ProviderError> { self.client.call(async |api| api.get(["device", peer, "routes"], &[]).await).await }
+    pub async fn routes(&self, peer: &Peer) -> Result<Routes, ProviderError> {
+        let id = self.scope.resource(&peer.scope, &peer.id)?;
+        self.client.call(async |api| api.get(["device", id, "routes"], &[]).await).await
+    }
 
-    pub async fn enable_routes(&self, peer: &str, enabled: &BTreeSet<IpNet>) -> Result<Routes, ProviderError> {
-        self.client.call(async |api| api.write(Method::POST, ["device", peer, "routes"], &json!({ "routes": enabled })).await).await
+    pub async fn enable_routes(&self, peer: &Peer, enabled: &BTreeSet<IpNet>) -> Result<Routes, ProviderError> {
+        let id = self.scope.resource(&peer.scope, &peer.id)?;
+        let path = ["device", id, "routes"];
+        let routes = enabled.iter().map(IpNet::trunc).collect::<BTreeSet<_>>();
+        self.client
+            .call(async |api| {
+                api.submit(Method::POST, path, Some(&json!({ "routes": routes }))).await?;
+                api.get(path, &[]).await.map_err(ProviderError::unconfirmed)
+            })
+            .await
     }
 }
 
@@ -112,22 +125,33 @@ impl MeshProvider for Tailnet {
         struct Listing {
             devices: Vec<Device>,
         }
-        let listed = self.client.call(async |api| api.get::<Listing>(["tailnet", &self.name, "devices"], &[]).await).await?;
-        let peer =
-            |device: Device| Peer { name: device.hostname, id: device.node_id.filter(|id| !id.is_empty()).unwrap_or(device.id), addresses: device.addresses, connected: device.connected_to_control };
+        let listed = self.client.call(async |api| api.get::<Listing>(["tailnet", &self.scope.network, "devices"], &[]).await).await?;
+        let peer = |device: Device| Peer {
+            name: device.hostname,
+            id: device.node_id.filter(|id| !id.is_empty()).unwrap_or(device.id),
+            addresses: device.addresses,
+            connected: device.connected_to_control,
+            scope: self.scope.clone(),
+        };
         Ok(listed.devices.into_iter().map(peer).collect())
     }
 
-    async fn delete(&self, peer: &str) -> Result<(), ProviderError> { self.client.call(async |api| api.delete(["device", peer]).await).await }
-
-    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
-        let tags = spec.groups.iter().map(|tag| format!("tag:{tag}")).collect::<Vec<_>>();
-        let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": true, "reusable": false, "tags": tags });
-        let body = json!({ "description": spec.description, "expirySeconds": spec.seconds(PROVIDER)?, "capabilities": { "devices": { "create": device } } });
-        self.client.call(async |api| api.write(Method::POST, ["tailnet", &self.name, "keys"], &body).await).await
+    async fn delete(&self, peer: &Peer) -> Result<(), ProviderError> {
+        let id = self.scope.resource(&peer.scope, &peer.id)?;
+        self.client.call(async |api| api.delete(["device", id]).await).await
     }
 
-    async fn delete_enrollment_key(&self, key: &str) -> Result<(), ProviderError> { self.client.call(async |api| api.delete(["tailnet", &self.name, "keys", key]).await).await }
+    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
+        let tags = spec.groups.iter().map(|tag| format!("tag:{}", tag.strip_prefix("tag:").unwrap_or(tag))).collect::<BTreeSet<_>>();
+        let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": true, "reusable": false, "tags": tags });
+        let body = json!({ "description": spec.description, "expirySeconds": spec.seconds(PROVIDER)?, "capabilities": { "devices": { "create": device } } });
+        self.client.call(async |api| api.write::<IssuedKey>(Method::POST, ["tailnet", &self.scope.network, "keys"], &body).await).await.map(|key| key.issued(&self.scope))
+    }
+
+    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> {
+        let id = self.scope.resource(&key.scope, &key.id)?;
+        self.client.call(async |api| api.delete(["tailnet", &self.scope.network, "keys", id]).await).await
+    }
 }
 
 #[serde_as]

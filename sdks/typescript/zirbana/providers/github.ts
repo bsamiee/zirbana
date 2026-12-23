@@ -6,7 +6,7 @@ export type Delivery = {
     readonly "github.delivery": import("../definition.ts").GitHubDelivery;
 };
 
-/** @param production Environment to promote after a revision reaches the production branch. */
+/** @param production Environment deployed when a revision reaches the production branch. */
 function delivery(production: import("../definition.ts").Environment, options: Omit<import("../definition.ts").GitHubDelivery, "production"> = {}): {
     readonly "github.delivery": import("../definition.ts").GitHubDelivery;
 } {

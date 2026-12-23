@@ -194,15 +194,17 @@ async fn conflicted(folder: &Path, path: &str) -> io::Result<()> {
     Ok(())
 }
 
+const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 123\n";
+
 async fn large_file_outside(folder: &Path) -> io::Result<()> {
     wrote(folder, ".gitattributes", b"*.bin filter=lfs diff=lfs merge=lfs -text\n").await?;
-    wrote(folder, "data.bin", b"version https://git-lfs.github.com/spec/v1\n").await?;
+    wrote(folder, "data.bin", LFS_POINTER).await?;
     git(folder, &["add", ".gitattributes", "data.bin"]).await.map(drop)
 }
 
 async fn large_file_inside(folder: &Path) -> io::Result<()> {
     wrote(folder, ".gitattributes", b"*.bin filter=lfs diff=lfs merge=lfs -text\n").await?;
-    wrote(folder, "apps/web/model.bin", b"version https://git-lfs.github.com/spec/v1\n").await
+    wrote(folder, "apps/web/model.bin", LFS_POINTER).await
 }
 
 // --- [TREES] ---------------------------------------------------------------------------
@@ -219,7 +221,6 @@ async fn large_file_inside(folder: &Path) -> io::Result<()> {
 #[case::link_without_symlinks(link_without_symlinks, &["apps"])]
 #[case::submodule_moved_under_diff_ignore(submodule_moved_under_diff_ignore, &["apps"])]
 #[case::submodule_ignored_in_gitmodules(submodule_ignored_in_gitmodules, &[])]
-#[case::conflict_inside(async |folder: &Path| conflicted(folder, "apps/web/index.js").await, &["apps"])]
 #[case::large_file_outside(large_file_outside, &["apps"])]
 #[case::two_paths(staged_and_on_disk, &["apps/web", "libs"])]
 #[tokio::test]
@@ -274,6 +275,7 @@ async fn a_clean_tree_is_the_tree_of_head() -> Result<(), Box<dyn Error>> {
 
 #[rstest]
 #[case::large_file_untracked(large_file_inside, "apps/web/model.bin", Refusal::LfsPointer)]
+#[case::conflict(async |folder: &Path| conflicted(folder, "apps/web/index.js").await, "apps/web/index.js", Refusal::Unmerged)]
 #[case::submodule_dirty(submodule_dirty, "apps/sub", Refusal::DirtySubmodule)]
 #[case::submodule_untracked(submodule_untracked, "apps/sub", Refusal::DirtySubmodule)]
 #[case::submodule_dirty_ignored_by_its_own_setting(submodule_dirty_ignored_by_its_own_setting, "apps/sub", Refusal::DirtySubmodule)]

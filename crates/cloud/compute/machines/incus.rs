@@ -15,13 +15,19 @@ use uuid::Uuid;
 use zirbana_accounts::incus::{Client, VersionedResource};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, PowerState, Receipt};
+use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineIdentity, MachineProvider, NetworkInterface, PowerState, Receipt};
 use crate::cloud_init::user_data;
 use crate::disks::Disk;
 use crate::hardware::{Hardware, architecture};
 use crate::images::incus::ImageSource;
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope};
+use crate::resource::{Lookup, Observation, Scope, recorded};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod snapshots;
+
+pub use snapshots::InstanceSnapshot;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,15 +54,27 @@ impl Project {
     pub(crate) async fn native(&self, lookup: Lookup<'_>) -> Result<Option<VersionedResource<ObservedInstance>>, ProviderError> {
         let name = name_of("vm", lookup);
         let found = self.client.find::<ObservedInstance>(&["instances", &name]).await?;
-        let is_foreign = found.as_ref().is_some_and(|found| matches!(lookup, Lookup::Owner(owner) if found.value.owner() != Some(owner)));
-        (!is_foreign).then_some(found).ok_or_else(|| refused(name, "the instance with the derived name has another owner"))
+        match (&found, lookup) {
+            (Some(found), _) if found.value.name != name => Err(refused(name, "Incus returned another instance")),
+            (Some(found), Lookup::Owner(owner)) if found.value.owner()? != Some(owner) => Err(refused(name, "the instance with the derived name has another owner")),
+            _ => Ok(found),
+        }
     }
 
-    pub(crate) async fn edit(&self, id: &str, change: impl FnOnce(&mut Settings)) -> Result<Option<Operation>, ProviderError> {
-        let VersionedResource { mut value, etag } = self.native(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
-        change(&mut value.settings);
-        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
-        self.client.submit(Method::PUT, &["instances", id], Some(etag), Some(&value.settings)).await
+    pub(crate) async fn identified(&self, machine: MachineIdentity<'_>) -> Result<VersionedResource<ObservedInstance>, ProviderError> {
+        let found = self.native(Lookup::Id(machine.id)).await?.ok_or_else(|| refused(machine.id, "it does not exist"))?;
+        recorded(PROVIDER, Some(found.value.describe()?), (machine.id, machine.immutable), machine.owner)?;
+        Ok(found)
+    }
+
+    pub(crate) async fn edit(&self, machine: MachineIdentity<'_>, change: impl FnOnce(&mut ObservedInstance) -> Result<bool, ProviderError>) -> Result<Option<Operation>, ProviderError> {
+        let VersionedResource { mut value, etag } = self.identified(machine).await?;
+        if change(&mut value)? {
+            let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, machine.id))?;
+            self.client.submit(Method::PUT, &["instances", machine.id], Some(etag), Some(&value.settings)).await
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -97,12 +115,14 @@ pub struct Launch {
     pub image: String,
     pub remote: Option<Url>,
     pub network: Option<String>,
-    pub profiles: Vec<String>,
+    pub profiles: Option<Vec<String>>,
     pub user: String,
 }
 
 #[async_trait(?Send)]
 impl MachineProvider for Machines {
+    fn create_is_idempotent(&self) -> bool { true }
+
     fn scope(&self) -> &dyn Scope { &self.project }
 
     fn matches_size(&self, _: &str, hardware: &Hardware) -> bool {
@@ -137,19 +157,24 @@ impl MachineProvider for Machines {
         let launch = self.launch.as_ref().ok_or_else(|| refused(request.name, "creating an instance needs its launch settings"))?;
         let name = name_of("vm", Lookup::Owner(request.owner));
         let requested = launch.remote.as_ref().map_or_else(|| ImageSource::Local(&launch.image), |server| ImageSource::SimpleStreams { server, alias: &launch.image });
+        let network = match (launch.network.as_deref(), request.network) {
+            (_, Some(network)) if network.ip_forwarding => Err(refused(request.name, "Incus does not configure guest forwarding through its network device")),
+            (Some(declared), Some(network)) if declared != network.network => Err(refused(request.name, "the declared network differs from the prepared one")),
+            (declared, prepared) => Ok(prepared.map(|network| network.network.as_str()).or(declared)),
+        }?;
         let (source, image_profiles) = self.project.launch_source(requested).await?;
-        let stated = [Some(&launch.profiles), image_profiles.as_ref()].into_iter().flatten().find(|profiles| !profiles.is_empty());
-        let profiles = stated.map_or_else(|| vec!["default".to_owned()], Vec::clone);
+        let default = ["default".to_owned()];
+        let profiles = launch.profiles.as_deref().or(image_profiles.as_deref()).unwrap_or(&default);
         let identity = [(OWNER_KEY.to_owned(), request.owner.to_string()), ("cloud-init.user-data".to_owned(), user_data(&launch.user, request.public_key))];
         let config = identity.into_iter().chain(self.limits.config()).collect::<BTreeMap<_, _>>();
-        let devices = self.project.launch_devices(&profiles, launch.network.as_deref()).await?;
+        let devices = self.project.launch_devices(profiles, network).await?;
         let body = json!({ "name": name, "type": "virtual-machine", "source": source, "config": config, "devices": devices, "profiles": profiles, "start": true });
         let operation = self.project.client.submit(Method::POST, &["instances"], None, Some(&body)).await?;
         Ok(Receipt::new(name, None, request.owner, operation))
     }
 
     async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.project.edit(&machine.identity.id, |settings| drop(settings.config.insert(OWNER_KEY.to_owned(), owner.to_string()))).await
+        self.project.edit(machine.into(), |instance| Ok(instance.settings.config.insert(OWNER_KEY.to_owned(), owner.to_string()).is_none())).await
     }
 
     async fn set_power(&self, machine: &Observation<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -158,7 +183,37 @@ impl MachineProvider for Machines {
     }
 
     async fn resize(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.project.edit(&machine.identity.id, |settings| settings.config.extend(self.limits.config())).await
+        self.project
+            .edit(machine.into(), |instance| {
+                (instance.power() == PowerState::Stopped).ok_or_else(|| refused(&machine.identity.id, "it changes size while stopped"))?;
+                let changes = self.limits.config().filter(|(key, value)| instance.expanded_config.get(key) != Some(value)).collect::<Vec<_>>();
+                let needs_update = !changes.is_empty();
+                instance.settings.config.extend(changes);
+                Ok(needs_update)
+            })
+            .await
+    }
+
+    async fn retain_disks(&self, machine: &Observation<Instance>, disposition: DiskDisposition, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.project
+            .edit(machine.into(), |instance| {
+                let live = instance.describe()?.observed;
+                (live.power == PowerState::Stopped && live.disks == machine.observed.disks).ok_or_else(|| refused(&machine.identity.id, "the machine or its devices changed before retirement"))?;
+                live.disks
+                    .iter()
+                    .filter(|disk| disk.retention != disposition.for_disk(disk))
+                    .try_for_each(|disk| {
+                        (!disk.boot).ok_or_else(|| refused(&machine.identity.id, "Incus deletes the instance's root volume with the instance"))?;
+                        let (label, identity) = disk.interface.as_deref().zip(disk.id.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &machine.identity.id))?;
+                        let (pool, name) = identity.split_once('/').ok_or_else(|| ProviderError::incomplete(PROVIDER, label))?;
+                        let device =
+                            instance.devices().get_mut(label).filter(|device| is_volume(device, pool, name)).ok_or_else(|| refused(label, "the instance inherits this device from a profile"))?;
+                        device.insert("dependent".to_owned(), (disposition.data == DiskRetention::Delete).to_string());
+                        Ok(())
+                    })
+                    .map(|()| true)
+            })
+            .await
     }
 
     async fn delete(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -167,14 +222,18 @@ impl MachineProvider for Machines {
 }
 
 impl Machines {
-    pub async fn rebuild(&self, machine: &str, source: ImageSource<'_>) -> Result<Option<Operation>, ProviderError> {
+    pub async fn rebuild(&self, machine: MachineIdentity<'_>, source: ImageSource<'_>) -> Result<Option<Operation>, ProviderError> {
+        machine.owner.ok_or_else(|| refused(machine.id, "rebuilding it requires its recorded owner"))?;
         let (source, _) = self.project.launch_source(source).await?;
-        self.project.client.submit(Method::POST, &["instances", machine, "rebuild"], None, Some(&json!({ "source": source }))).await
+        let instance = self.project.identified(machine).await?;
+        (instance.value.power() == PowerState::Stopped).ok_or_else(|| refused(machine.id, "rebuilding it requires a stopped instance"))?;
+        self.project.client.submit(Method::POST, &["instances", machine.id, "rebuild"], None, Some(&json!({ "source": source }))).await
     }
 }
 
 // --- [ANSWERS]
 
+#[serde_as]
 #[derive(Debug, Deserialize)]
 pub(crate) struct ObservedInstance {
     name: String,
@@ -186,45 +245,59 @@ pub(crate) struct ObservedInstance {
     #[serde(flatten)]
     settings: Settings,
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
     expanded_config: BTreeMap<String, String>,
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
     pub(crate) expanded_devices: Devices,
 }
 
 impl ObservedInstance {
-    fn owner(&self) -> Option<Uuid> { self.settings.config.get(OWNER_KEY)?.parse().ok() }
+    fn owner(&self) -> Result<Option<Uuid>, ProviderError> { owner(&self.settings.config) }
 
-    fn describe(&self) -> Result<Observation<Instance>, ProviderError> {
-        let immutable = self.settings.config.get("volatile.uuid").ok_or_else(|| ProviderError::incomplete(PROVIDER, &self.name))?;
-        let power = match self.status_code {
+    pub(crate) const fn devices(&mut self) -> &mut Devices { &mut self.settings.devices }
+
+    const fn power(&self) -> PowerState {
+        match self.status_code {
             102 => PowerState::Stopped,
             103 | 111 | 113 => PowerState::Running,
-            106 => PowerState::Starting,
-            107..=109 => PowerState::Stopping,
+            101 | 105 | 106 => PowerState::Starting,
+            104 | 107..=109 => PowerState::Stopping,
             110 => PowerState::Suspended,
             _ => PowerState::Unknown,
-        };
+        }
+    }
+
+    fn describe(&self) -> Result<Observation<Instance>, ProviderError> {
+        let immutable = self.settings.config.get("volatile.uuid").and_then(|id| id.parse::<Uuid>().ok()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &self.name))?;
+        let power = self.power();
         let vcpus = self.expanded_config.get(CPU_LIMIT).and_then(|count| count.parse().ok()).filter(|&count| count > 0);
         let memory_bytes = self.expanded_config.get(MEMORY_LIMIT).and_then(|amount| amount.parse::<ByteSize>().ok()).map(|size| size.as_u64());
-        let disks = self.expanded_devices.iter().filter(|(_, device)| device.get("type").is_some_and(|kind| kind == "disk"));
-        let disks = disks.filter_map(|(label, device)| {
-            let boot = device.get("path").is_some_and(|path| path == "/");
-            let id = device.get("source").filter(|_| !boot).cloned();
-            (boot || id.is_some()).then(|| MachineDisk { id, interface: Some(label.clone()), retention: if boot { DiskRetention::Delete } else { DiskRetention::Retain }, boot })
+        let disks = self.expanded_devices.iter().filter(|(_, device)| field(device, "type") == Some("disk")).filter_map(|(label, device)| {
+            let boot = field(device, "path") == Some("/");
+            let id = field(device, "pool").zip(field(device, "source")).filter(|_| !boot).map(|(pool, source)| format!("{pool}/{}", volume_name(source)));
+            let dependent = matches!(field(device, "dependent"), Some("true" | "1" | "yes" | "on"));
+            let retention = if boot || dependent { DiskRetention::Delete } else { DiskRetention::Retain };
+            (boot || id.is_some()).then(|| MachineDisk { id, interface: Some(label.clone()), retention, boot })
         });
+        let interfaces = self.expanded_devices.iter().filter(|(_, device)| field(device, "type") == Some("nic")).map(|(id, _)| NetworkInterface { id: id.clone(), primary: false });
         let hardware = Hardware { vcpus, memory_bytes, ..Hardware::default() };
-        let observed = Instance { size: self.kind.clone(), hardware, power, disks: disks.collect(), interfaces: Vec::new() };
-        Ok(Observation::new(&self.name, immutable, self.owner(), true, observed))
+        let observed = Instance { size: self.kind.clone(), hardware, power, disks: disks.collect(), interfaces: interfaces.collect() };
+        Ok(Observation::new(&self.name, immutable.to_string(), self.owner()?, matches!(power, PowerState::Running | PowerState::Stopped), observed))
     }
 }
 
+#[serde_as]
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Settings {
     architecture: String,
+    #[serde_as(as = "DefaultOnNull")]
     config: BTreeMap<String, String>,
-    pub(crate) devices: Devices,
+    #[serde_as(as = "DefaultOnNull")]
+    devices: Devices,
     description: String,
     ephemeral: bool,
+    #[serde_as(as = "DefaultOnNull")]
     profiles: Vec<String>,
     stateful: bool,
 }
@@ -267,6 +340,10 @@ pub(crate) fn name_of(kind: &str, lookup: Lookup<'_>) -> String {
 }
 
 pub(crate) fn refused(resource: impl core::fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+
+pub(crate) fn owner(config: &BTreeMap<String, String>) -> Result<Option<Uuid>, ProviderError> {
+    config.get(OWNER_KEY).map(|mark| mark.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Incus owner"))).transpose()
+}
 
 impl Project {
     pub(super) async fn launch_devices(&self, profiles: &[String], network: Option<&str>) -> Result<Devices, ProviderError> {
@@ -318,6 +395,12 @@ fn free_label(devices: &Devices, role: &str) -> String {
 
 fn device<'value>(entries: impl IntoIterator<Item = (&'value str, &'value str)>) -> BTreeMap<String, String> { entries.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
 
+fn field<'device>(device: &'device BTreeMap<String, String>, name: &str) -> Option<&'device str> { device.get(name).map(String::as_str).filter(|value| !value.is_empty()) }
+
+fn volume_name(source: &str) -> &str { source.split_once('/').map_or(source, |(volume, _)| volume) }
+
 pub(crate) fn volume(pool: &str, name: &str) -> BTreeMap<String, String> { device([("type", "disk"), ("pool", pool), ("source", name)]) }
 
-pub(crate) fn is_volume(held: &BTreeMap<String, String>, pool: &str, name: &str) -> bool { volume(pool, name).iter().all(|(key, value)| held.get(key) == Some(value)) }
+pub(crate) fn is_volume(held: &BTreeMap<String, String>, pool: &str, name: &str) -> bool {
+    field(held, "type") == Some("disk") && field(held, "pool") == Some(pool) && field(held, "source").map(volume_name) == Some(name) && field(held, "path") != Some("/")
+}

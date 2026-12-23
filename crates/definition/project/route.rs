@@ -17,7 +17,8 @@ use crate::app::App;
 use crate::app::process::{HttpPath, optional_route_path};
 use crate::decoding::{ExternallyTagged, Tagged};
 use crate::environment::Environment;
-use crate::errors::{InvalidValue, Refusal, Site, grouped, repeated};
+use crate::errors::{InvalidValue, Refusal, Site, repeated};
+use crate::hosting::ResourceKind;
 use crate::names::Domain;
 use crate::network::Endpoint;
 use crate::provider::{DnsZone, cloudflare};
@@ -25,29 +26,27 @@ use crate::quantities::Duration;
 use crate::reference::{Id, Kind, ProcessReference, ZoneId};
 use crate::resource::Request;
 use crate::schema::{Annotation, builder};
-use crate::service::Part;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the \
-    directory.")]
+#[schemars(description = "Map a hostname and path to an app process, container, or identity endpoint.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "route", module: "zirbana", positional: vec!["target"] })]
 pub struct Route {
-    #[schemars(description = "What it reaches, at that thing's `port`.")]
+    #[schemars(description = "Process, container, or identity endpoint that receives matching requests.")]
     #[serde_as(deserialize_as = "ExternallyTagged<Target>")]
     pub target: Target,
-    #[schemars(description = "Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`.")]
+    #[schemars(description = "Subdomain within the DNS zone. Defaults to the zone apex for workloads and `auth` for identity.")]
     pub subdomain: Option<Domain> = None,
-    #[schemars(description = "Path from `/` it answers under, every path below it included: `/` unless stated.")]
+    #[schemars(description = "URL path prefix that matches the path and its descendants. Defaults to `/`.")]
     #[schemars(with = "Option<String>")]
     #[serde(default, deserialize_with = "optional_route_path")]
     pub path: Option<HttpPath> = None,
-    #[schemars(description = "How long the reverse proxy waits for an answer: its member's own unless stated.")]
+    #[schemars(description = "Time the reverse proxy waits for an upstream response. Omit to use the proxy's default.")]
     pub timeout: Option<Duration> = None,
-    #[schemars(description = "Zone it answers under, where it is another than its environment's.")]
+    #[schemars(description = "DNS zone override for this route. Defaults to the environment's zone.")]
     pub zone: Option<DnsZone> = None,
     #[serde(default)]
     pub visibility: Visibility = Visibility::Public,
@@ -98,9 +97,9 @@ impl<'de> Tagged<'de> for Target {
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: Error {
-        match Part::deserialize(word.into_deserializer()) {
-            Ok(Part::Identity) => Ok(Self::Identity),
-            Ok(Part::Postgres | Part::Bucket | Part::Cache | Part::Kv | Part::Stream) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
+        match ResourceKind::deserialize(word.into_deserializer()) {
+            Ok(ResourceKind::Identity) => Ok(Self::Identity),
+            Ok(ResourceKind::Postgres | ResourceKind::Bucket | ResourceKind::Cache | ResourceKind::Kv | ResourceKind::Stream) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
             Err(value::Error { .. }) => word.parse().map(Self::Container).map_err(E::custom::<InvalidValue>),
         }
     }
@@ -151,14 +150,14 @@ pub struct Acme {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn hosts(environment: &Environment) -> impl Iterator<Item = ((Visibility, Domain), Site)> {
-    let routes = Site::from(&environment.id).key("routes");
+pub(crate) fn hosts(root: &Site, environment: &Environment) -> impl Iterator<Item = ((Visibility, Domain), Site)> + use<> {
+    let routes = root.key("routes");
     let answered = environment.routes.iter().enumerate().filter_map(move |(index, route)| Some(((route.visibility, environment.route_address(route).ok()??.fqdn), routes.index(index))));
-    grouped::<_, _, Vec<_>>(answered.map(|(host, at)| (host, [at]))).into_iter().filter_map(|(host, sites)| Some((host, sites.into_iter().next()?)))
+    answered.rev().collect::<BTreeMap<_, _>>().into_iter()
 }
 
-pub(crate) fn check(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let list = Site::from(&environment.id).key("routes");
+pub(crate) fn check(root: &Site, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
+    let list = root.key("routes");
     let rows = environment.routes.iter().enumerate().map(|(index, route)| (list.index(index), route, environment.route_address(route))).collect_vec();
     let unported = |target: &Target| match target {
         Target::Process(reference) => match environment.process(declared, reference) {

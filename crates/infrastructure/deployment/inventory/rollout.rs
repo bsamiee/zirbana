@@ -12,7 +12,7 @@ use zirbana::names::Name;
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Host, Project};
-use zirbana_placement::catalog::{Generated, Member, requirements};
+use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::{Installation, PORT};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
@@ -98,7 +98,7 @@ impl Machine<'_> {
         })
     }
 
-    async fn service(&self, instance: &Instance<InstancePlacement>, member: Member) -> Result<Service, DeploymentError> {
+    async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<Service, DeploymentError> {
         let target = instance.name();
         let unit = self.project.container_name(target);
         let stored = self.state.contents.record.stored(target).ok();
@@ -116,13 +116,13 @@ impl Machine<'_> {
             .shares
             .iter()
             .filter_map(|share| match &share.kind {
-                ShareKind::Database { extensions, settings, .. } => Some((share.spelling.as_str(), extensions, (requested_extensions(extensions), written(settings)))),
+                ShareKind::Database { extensions, settings, .. } => Some((share.native_name.as_str(), extensions, (requested_extensions(extensions), written(settings)))),
                 _ => None,
             })
             .collect::<Vec<_>>();
         let unsupported = invalid(target);
-        let (image, desired) = match member {
-            Member::Postgres => {
+        let (image, desired) = match engine {
+            ServiceEngine::Postgres => {
                 let requested = Installation::requested(databases.iter().map(|&(database, extensions, _)| (database, extensions))).map_err(&unsupported)?;
                 let installation = match &volume {
                     Some(_) => requested.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
@@ -130,16 +130,16 @@ impl Machine<'_> {
                 };
                 (pinned(&installation.image()), Some(installation.parameters(self.settings).map_err(&unsupported)?))
             }
-            _ => (pinned(member.image()), None),
+            _ => (pinned(engine.image()), None),
         };
         let identity = running.and_then(|held| held.id.as_deref()).filter(|_| config.and_then(|body| body.cmd.as_ref()).is_some_and(|args| args.iter().any(|word| word == ARGUMENT)));
         let digest = image.digest.to_string();
         let running_manifest = running.and_then(|held| held.image_manifest_descriptor.as_ref()?.digest.as_deref());
         let holds = async |name: &str| self.docker.image(name, None).await.map(|held| held.is_some_and(|held| held.has_digest(&image.digest)));
         let native = async {
-            match (member, running_manifest, running_image.as_deref()) {
-                (Member::Postgres, Some(manifest), _) if manifest == digest => Ok(true),
-                (Member::Postgres, _, Some(image_id)) => holds(image_id).await,
+            match (engine, running_manifest, running_image.as_deref()) {
+                (ServiceEngine::Postgres, Some(manifest), _) if manifest == digest => Ok(true),
+                (ServiceEngine::Postgres, _, Some(image_id)) => holds(image_id).await,
                 _ => Ok(false),
             }
         };
@@ -181,10 +181,10 @@ impl Inventory {
         bound: NonZero<usize>,
     ) {
         let managed = placement.resources.instances.iter().filter_map(|instance| {
-            let Hosting::Machine { member, on } = &instance.placed.form else { return None };
-            requirements(instance.category, *member)?;
+            let Hosting::Machine { engine, on } = &instance.placed.hosting else { return None };
+            requirements(instance.category, *engine)?;
             let host = self.machines.get(on.name())?.host.as_ref()?;
-            matches!(host.docker, ssh::Docker::Available { .. }).then_some((on.name(), [(instance, *member)]))
+            matches!(host.docker, ssh::Docker::Available { .. }).then_some((on.name(), [(instance, *engine)]))
         });
         let grouped = zirbana::errors::grouped::<_, _, Vec<_>>(managed);
         let results = stream::iter(grouped)
@@ -195,7 +195,7 @@ impl Inventory {
                     let observed = docker.observe_project(project, bound).await?;
                     let host = Machine { project, state, settings, docker, observed, bound };
                     let results =
-                        stream::iter(instances).map(async |(instance, member)| (instance.name().clone(), host.service(instance, member).await)).buffered(bound.get()).collect::<Vec<_>>().await;
+                        stream::iter(instances).map(async |(instance, engine)| (instance.name().clone(), host.service(instance, engine).await)).buffered(bound.get()).collect::<Vec<_>>().await;
                     Ok::<_, DeploymentError>(results)
                 }
                 .await;

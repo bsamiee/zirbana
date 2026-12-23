@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use serde_with::DeserializeAs;
 
 use crate::decoding::{ExternallyTagged, Tagged};
+use crate::hosting::ServiceKind;
 use crate::names::Name;
 use crate::quantities::Duration;
 use crate::reference::{ProcessField, ProcessReference};
@@ -16,7 +17,6 @@ use crate::resource::postgres::Postgres;
 use crate::resource::queue::{Named, Queue, Receive, Role};
 use crate::resource::stream::Stream;
 use crate::schema::Annotation;
-use crate::service::ServiceKind;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -34,7 +34,7 @@ const RETENTION: Duration = Duration::from_secs(NonZero::new(7 * 86_400).unwrap(
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema, strum::EnumDiscriminants)]
-#[schemars(description = "A service share or process reference. An unnamed share is private to its app. A named bucket or queue belongs to the backend.")]
+#[schemars(description = "Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.")]
 #[schemars(rename_all = "lowercase", transform = queue_without_options)]
 #[strum_discriminants(name(RequestTag), vis(pub(super)), derive(Deserialize, strum::IntoStaticStr))]
 #[strum_discriminants(serde(rename_all = "lowercase", variant_identifier), strum(serialize_all = "lowercase", const_into_str))]
@@ -42,28 +42,25 @@ pub enum Request {
     #[schemars(description = "A PostgreSQL database.")]
     #[schemars(transform = Annotation::Builder { name: "postgres", module: "zirbana", positional: vec![] })]
     Postgres(Postgres),
-    #[schemars(description = "A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name \
-        and every app that passes it shares, and its app alone holds otherwise.")]
+    #[schemars(description = "Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app.")]
     #[schemars(transform = Annotation::Builder { name: "bucket", module: "zirbana", positional: vec!["name"] })]
     Bucket(Bucket),
-    #[schemars(description = "Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels.")]
+    #[schemars(description = "Cache with isolated keys and pub/sub channels. The server can evict cached keys.")]
     #[schemars(transform = Annotation::Builder { name: "cache", module: "zirbana", positional: vec![] })]
     Cache,
-    #[schemars(description = "Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it.")]
+    #[schemars(description = "Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.")]
     #[schemars(transform = Annotation::Builder { name: "kv", module: "zirbana", positional: vec![] })]
     Kv,
-    #[schemars(description = "A stream, with how long it keeps an entry no group read.")]
+    #[schemars(description = "Append-only event stream with configurable retention.")]
     #[schemars(transform = Annotation::Builder { name: "stream", module: "zirbana", positional: vec![] })]
     Stream(Stream),
-    #[schemars(description = "A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone \
-        holds and receives otherwise.")]
+    #[schemars(description = "Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.")]
     #[schemars(transform = Annotation::Builder { name: "queue", module: "zirbana", positional: vec!["name"] })]
     Queue(Queue),
-    #[schemars(description = "A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.")]
+    #[schemars(description = "Receive and process jobs from a named queue. Exactly one app can receive from each named queue.")]
     #[schemars(transform = Annotation::Builder { name: "receive", module: "zirbana", positional: vec!["queue"] })]
     Receive(Receive),
-    #[schemars(description = "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a \
-        sign-in client where it states one.")]
+    #[schemars(description = "Access to the environment's identity provider. An app can validate tokens and register a client for sign-in.")]
     #[schemars(transform = Annotation::Builder { name: "identity", module: "zirbana", positional: vec![] })]
     Identity(Identity),
     #[schemars(untagged)]

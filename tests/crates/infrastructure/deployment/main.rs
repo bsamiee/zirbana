@@ -55,7 +55,7 @@ fn volume(instance: &str) -> String { format!("zirbana.tools.local.{instance}") 
 
 fn instance(secrets: &[(Generated, &str)], ports: &[(u16, u16)], shares: Vec<(&str, ShareCredentials)>) -> Result<Instance, TryFromIntError> {
     let ports = ports.iter().map(|&(container, loopback)| Ok((NonZero::try_from(container)?, NonZero::try_from(loopback)?))).collect::<Result<_, TryFromIntError>>()?;
-    let shares = shares.into_iter().map(|(spelling, share)| (spelling.to_owned(), share)).collect();
+    let shares = shares.into_iter().map(|(native_name, share)| (native_name.to_owned(), share)).collect();
     Ok(Instance { secrets: secrets.iter().map(|&(secret, text)| (secret, text.into())).collect(), ports, shares, ..Instance::default() })
 }
 
@@ -75,7 +75,7 @@ fn exposed(share: &ShareCredentials) -> (CredentialKind, Vec<String>) {
 
 fn plain(instance: &Instance) -> (BTreeMap<Generated, String>, BTreeMap<NonZero<u16>, NonZero<u16>>, BTreeMap<String, (CredentialKind, Vec<String>)>) {
     let texts = instance.secrets.iter().map(|(&secret, text)| (secret, text.expose_secret().to_owned())).collect();
-    (texts, instance.ports.clone(), instance.shares.iter().map(|(spelling, share)| (spelling.clone(), exposed(share))).collect())
+    (texts, instance.ports.clone(), instance.shares.iter().map(|(native_name, share)| (native_name.clone(), exposed(share))).collect())
 }
 
 // --- [FORMS]
@@ -126,8 +126,8 @@ fn a_share_keeps_each_secret_it_holds_and_draws_each_secret_its_ask_lacks() -> R
     ])?;
     let asked = [("portfolio", CredentialKind::Login), ("files", CredentialKind::Key)];
     let after = draw_credentials(held.clone(), &postgres, asked, StdRng::seed_from_u64(286));
-    let shares = after.instances.get(&postgres).map_or_default(|kept| kept.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share))).collect::<BTreeMap<_, _>>());
-    let got = |spelling: &str| shares.get(spelling).map(|(holds, texts)| (*holds, texts.as_slice()));
+    let shares = after.instances.get(&postgres).map_or_default(|kept| kept.shares.iter().map(|(native_name, share)| (native_name.as_str(), exposed(share))).collect::<BTreeMap<_, _>>());
+    let got = |native_name: &str| shares.get(native_name).map(|(holds, texts)| (*holds, texts.as_slice()));
     assert_eq!(shares.keys().copied().collect::<Vec<_>>(), ["blog", "files", "portfolio"], "each share held or asked, no other");
     assert_eq!(got("blog"), Some((CredentialKind::Login, [FIVE.to_owned()].as_slice())), "a share no ask names kept");
     assert_eq!(got("portfolio"), Some((CredentialKind::Login, [TWO.to_owned()].as_slice())), "a held login keeps its password when asked again");
@@ -194,7 +194,7 @@ fn a_docker_refusal_overrides_an_existing_publisher() -> Result<(), Failure> {
     Ok(())
 }
 
-// --- [RETAINED VOLUMES] ----------------------------------------------------------------
+// --- [RETAINED_VOLUMES] ----------------------------------------------------------------
 
 #[test]
 fn retained_volume_identity_requires_the_same_observed_creation_time() {
@@ -226,9 +226,9 @@ fn retained_volume_identity_requires_the_same_observed_creation_time() {
 fn instances() -> impl Strategy<Value = Instance> {
     let text = || any::<String>().prop_map(SecretString::from);
     let share = prop_oneof![text().prop_map(|password| ShareCredentials::Login { password }), (text(), text()).prop_map(|(id, secret)| ShareCredentials::Key { id, secret }),];
-    let spelling = prop_oneof!["[a-z_]{1,6}", Just(Generated::AccessKeyId.to_string()), Just(Generated::SecretAccessKey.to_string())];
+    let native_name = prop_oneof!["[a-z_]{1,6}", Just(Generated::AccessKeyId.to_string()), Just(Generated::SecretAccessKey.to_string())];
     let ports = btree_map(any::<NonZero<u16>>(), any::<NonZero<u16>>(), 0..3);
-    (btree_map(select(SECRETS.to_vec()), text(), 0..3), ports, btree_map(spelling, share, 0..3)).prop_map(|(secrets, ports, shares)| Instance { secrets, ports, shares, ..Instance::default() })
+    (btree_map(select(SECRETS.to_vec()), text(), 0..3), ports, btree_map(native_name, share, 0..3)).prop_map(|(secrets, ports, shares)| Instance { secrets, ports, shares, ..Instance::default() })
 }
 
 proptest! {

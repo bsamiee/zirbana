@@ -5,9 +5,10 @@ use google_cloud_compute_v1::model::{NetworkPeering, NetworksAddPeeringRequest, 
 use google_cloud_gax::options::RequestOptionsBuilder;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path};
+use zirbana_accounts::google::optional;
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Networks, PROVIDER, refused};
+use super::{Networks, refused};
 use crate::networks::{Network, Outcome};
 use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
@@ -30,8 +31,11 @@ impl PeeringProvider for Pair<Networks> {
         Ok(Outcome::Pending { resource: self.name.clone(), operation })
     }
 
-    async fn disconnect(&self, side: usize, _: &PeeringLink, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let ((networks, local), _) = self.direction(side);
+    async fn disconnect(&self, side: usize, expected: &PeeringLink, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (endpoint, remote) = self.direction(side);
+        let (networks, local) = endpoint;
+        let Some(found) = self.link(endpoint, remote).await? else { return Ok(None) };
+        (found.identity == expected.identity).ok_or_else(|| refused(&self.name, "the peering changed before it could be removed"))?;
         let call = networks.vpcs().await?.remove_peering().set_project(&networks.project).set_network(networks.name(&local.id, "global/networks")?);
         let call = call.set_body(NetworksRemovePeeringRequest::new().set_name(&self.name)).set_request_id(Uuid::new_v5(&request, local.id.as_bytes()).to_string());
         networks.submitted(&Location::Global, call.with_idempotency(true).send().await, "remove the VPC peering").map(Some)
@@ -41,7 +45,8 @@ impl PeeringProvider for Pair<Networks> {
 impl Pair<Networks> {
     async fn link(&self, (networks, local): &(Networks, Network), remote: &Network) -> Result<Option<PeeringLink>, ProviderError> {
         let call = networks.vpcs().await?.get().set_project(&networks.project).set_network(networks.name(&local.id, "global/networks")?);
-        let found = call.send().await.map_err(ProviderError::sdk(PROVIDER, "read VPC peerings"))?;
+        let Some(found) = optional(call.send().await, "read VPC peerings")? else { return Ok(None) };
+        found.id.is_some_and(|id| id.to_string() == local.identity).ok_or_else(|| refused(&self.name, "the peered network has another identity"))?;
         let Some(peering) = found.peerings.into_iter().find(|peering| peering.name.as_ref() == Some(&self.name)) else { return Ok(None) };
         peering.network.is_some_and(|link| resource_path(&link) == remote.id).ok_or_else(|| refused(&self.name, "the peering points to another remote network"))?;
         let state = match peering.state {

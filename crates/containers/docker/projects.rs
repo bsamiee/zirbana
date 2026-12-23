@@ -61,6 +61,7 @@ pub enum Label {
     Name,
     ConfigHash,
     Image,
+    ImageId,
     Inherited,
     Readiness,
     Uploads,

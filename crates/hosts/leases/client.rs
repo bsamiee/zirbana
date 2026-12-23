@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use core::fmt::NumBuffer;
 use core::num::NonZero;
 use core::str::FromStr;
@@ -5,6 +6,7 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(unix)]
 use hmac_sha256::Hash;
 use jsonrpsee_types::Id;
 use serde::de::DeserializeOwned;
@@ -12,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::LeaseError;
+#[cfg(unix)]
 use crate::process::Process;
 use crate::protocol::{self, Channel, Method, Step};
 
@@ -30,6 +33,7 @@ impl LeaseKey {
     }
 }
 
+#[cfg(unix)]
 impl From<Process> for LeaseKey {
     fn from(Process { pid, started_at, group, pid_namespace }: Process) -> Self {
         let mut buffer = NumBuffer::new();

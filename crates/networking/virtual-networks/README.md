@@ -1,4 +1,4 @@
-# Virtual networks
+# [VIRTUAL_NETWORKS]
 
 `zirbana-virtual-networks` manages private networks at cloud providers: networks and subnets, route tables and routes, peerings, NAT gateways and firewalls. Every resource it creates carries its owner (a subnet at Azure through a tag on its network), so a lost reply is answered by reading the resource back, and a change or deletion refuses a resource that another owner holds or that changed since it was read.
 
@@ -70,6 +70,7 @@ pub async fn open(networks: &Networks, network: &Network, spec: &NetworkSpec, of
 
 - `Outcome::Pending` holds the provider's operation. Store it, then pass it to `status` to learn whether the change is pending, finished or expired
 - `create`, `create_subnet` and `create_table` return the resource their owner already holds
+- After Azure reports an asynchronous subnet deletion complete, `forget_subnet` removes its ownership tag from the virtual network
 - Requests take an ID chosen by the caller. Sending the same ID again continues the same change at AWS, Azure and Google Cloud
 - `routes::Routes` covers route tables on AWS and Azure, tagged static routes on Google Cloud and routes of a DigitalOcean subnet
 - `peerings::Peerings::between` connects a pair of networks of one provider across accounts and regions, and requests, accepts and removes both sides

@@ -102,14 +102,12 @@ async fn catalog<T: Tools>(session: ToolSession<'_, T>, reserved_schemas: &[&str
 }
 
 async fn prepare<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_, T>, owner: &str) -> Result<(), T::Failure> {
-    let role = format!("\"{}\"", owner.replace('"', "\"\""));
-    let database = format!("\"{}\"", scratch.database.replace('"', "\"\""));
-    let password = scratch.password.expose_secret().replace('\'', "''");
-    let create = format!(
-        "CREATE ROLE {role} LOGIN PASSWORD '{password}'; ALTER DATABASE {database} OWNER TO {role}; \
-         ALTER DEFAULT PRIVILEGES FOR ROLE {role} REVOKE EXECUTE ON ROUTINES FROM PUBLIC;"
-    );
-    scratch.psql(create.as_bytes(), &[]).await?;
+    let create = br#"\getenv owner_password PGPASSWORD
+CREATE ROLE :"owner" LOGIN PASSWORD :'owner_password';
+ALTER DATABASE :"database" OWNER TO :"owner";
+ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" REVOKE EXECUTE ON ROUTINES FROM PUBLIC;
+"#;
+    scratch.psql(create, &["-v", &format!("owner={owner}"), "-v", &format!("database={}", scratch.database)]).await?;
     let extensions = target.psql(include_bytes!("schema/extensions.sql"), &[]).await?;
     let settings = target.psql(include_bytes!("schema/settings.sql"), &[]).await?;
     let copied = [extensions, settings].concat();

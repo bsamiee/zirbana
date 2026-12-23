@@ -1,4 +1,4 @@
-# zirbana-jobs
+# [JOBS]
 
 Queues, durable workflows, schedules and streams for a Rust service. Jobs commit with the application's own PostgreSQL rows, and a memory store runs the same handlers in a test or a single process.
 
@@ -32,7 +32,7 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 - `NewJob` holds the payload with an optional deduplication key, delay and headers. Keys are free again once their job ends
 - `NewJob::new` adds the current OpenTelemetry context as `traceparent`, and the handler's span continues that trace
 - `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version and schedule
-- `Worker::run` calls one handler per slot, renews leases, retries with backoff and drains at shutdown
+- `Worker::run` renews leases, retries with backoff and releases jobs interrupted by shutdown with their attempts intact
 - `Worker::poll` and `Worker::complete` give a caller the slots directly, one poll at a time
 - Failed jobs are kept as dead letters with their cause. `replay` keeps the job's identity and recorded steps
 - `Cron` takes a time zone and a daylight saving rule. Workers sharing a queue send each due time once
@@ -50,7 +50,7 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 - `MemoryStream` and `Postgres::stream` give each consumer group its own position and every record of a stream
 - Workers opening one group share its records. Records with one key are handled in order, others side by side
 - Failing records hold back their key alone, until they succeed or become dead letters
-- `seek` moves a group with no record in hand
+- `seek` moves a group with no record in hand, including to a position future appends have yet to reach
 - `delete_group` removes a group with its waiting records and dead letters
 
 ## [04]-[POSTGRESQL]
@@ -76,15 +76,19 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 ```
 
 - `Schema` names the database schema, `jobs` unless `Schema::new` says otherwise. `install` creates it in a database without one
-- `StreamStorage` sets entries per partition, 200,000 unless stated, and the bytes a stream keeps. Retention drops whole partitions
+- `Schema::retire` stops new jobs and stream writes while queued work drains. `define` reopens the name
+- Change a queue's kind or destination after stored work, retained messages and consumer groups are cleared
+- `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions
 - `definition` and `Privileges` give the same objects and grants as data for a tool that compares and applies schemas
-- Every operation of `Schema` takes a pool, a connection or your open transaction
+- Operations on an installed schema take a pool, a connection or an open transaction
 - `with_notifications` listens on a direct connection. Sends wake the workers of their queue
 - Listening workers sleep until the next job is due. Transaction pooling uses polling
-- `Delivery::step_in_transaction` and `Delivery::complete_in_transaction` commit database writes together with the recorded result
+- `Delivery::step_in_transaction` joins the caller's transaction and rolls back a failing step to its savepoint
+- `Delivery::complete_in_transaction` commits database writes and job completion together
 - `JobsError::CommitUnknown` reports a lost commit reply. Look the job up before repeating an effect
-- `OutboxRelay` wakes on each send, carries jobs and signals to queues of other databases and appends stream records
-- Messages arrive once after a lost reply, and `conflicts` lists messages with a receipt that disagrees
+- `OutboxRelay` wakes on each send, transfers jobs and signals across databases and appends stream records
+- `Schema::relay_work` identifies local work, receiving queues and destinations with retained messages or receipts to remove
+- Each source has its own receipt position for restoring lost messages. `conflicts` lists repeated messages with changed content
 
 | [INDEX] | [SQLSTATE] | `ErrorCode`        | [RAISED_WHEN]                                        |
 | :-----: | :--------- | :----------------- | :--------------------------------------------------- |
@@ -92,7 +96,8 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 |  [02]   | `JB002`    | `UnknownQueue`     | Database has no queue or stream with this name       |
 |  [03]   | `JB003`    | `InvalidArgument`  | Delay or signal does not fit the queue               |
 |  [04]   | `JB004`    | `NonDeterministic` | Run differs from its recorded steps                  |
-|  [05]   | `JB005`    | `WrongQueueKind`   | Queue is stored elsewhere, or is of the other kind   |
+|  [05]   | `JB005`    | `WrongQueueKind`   | Queue kind or location conflicts                     |
+|  [06]   | `JB006`    | `QueueRetired`     | Queue or stream stopped accepting jobs or records    |
 
 ## [05]-[FEATURES]
 

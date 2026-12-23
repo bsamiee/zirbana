@@ -152,10 +152,11 @@ impl Routes {
 
     pub async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, request: Uuid) -> Result<Outcome<Option<Route>>, ProviderError> {
         let RouteChange { destination, next_hop, previous } = change;
-        let current = self.find(destination).await?;
+        let observed = self.read().await?;
+        let current = self.find(observed.routes, destination)?;
         (current.as_ref() == previous).ok_or_else(|| self.provider.refused("the route changed before the request"))?;
         current.as_ref().is_none_or(|route| route.managed).ok_or_else(|| self.provider.refused("the route belongs to another owner or to the network itself"))?;
-        (!self.has_tables() || table.is_some()).ok_or_else(|| self.provider.refused("the route needs a managed route table"))?;
+        self.current_table(table, observed.managed.as_ref())?;
         let operation = match (&current, next_hop) {
             (None, None) => return Ok(Outcome::Ready(None)),
             (Some(route), Some(hop)) if route.ready && route.next_hop.as_ref() == Some(hop) => return Ok(Outcome::Ready(current)),
@@ -164,12 +165,12 @@ impl Routes {
         };
         match operation {
             Some(operation) => Ok(Outcome::Pending { resource: destination.to_string(), operation }),
-            None => self.find(destination).await.map(Outcome::Ready).map_err(ProviderError::unconfirmed),
+            None => self.read().await.and_then(|updated| self.find(updated.routes, destination)).map(Outcome::Ready).map_err(ProviderError::unconfirmed),
         }
     }
 
-    async fn find(&self, destination: IpNet) -> Result<Option<Route>, ProviderError> {
-        let found = self.read().await?.routes.into_iter().filter(|route| route.destination == destination).at_most_one();
+    fn find(&self, routes: BTreeSet<Route>, destination: IpNet) -> Result<Option<Route>, ProviderError> {
+        let found = routes.into_iter().filter(|route| route.destination == destination).at_most_one();
         found.map_err(|_| ProviderError::ambiguous(self.provider(), format_args!("{destination} of {}", self.provider.subnet())))
     }
 
@@ -188,8 +189,7 @@ impl Routes {
 
     pub async fn attach(&self, table: Option<&TableIdentity>, machines: &[Machine<'_>], request: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {
         let before = self.read().await?;
-        (!self.has_tables() || table.is_some() && table.map(|known| &known.id) == before.managed.as_ref().map(|held| &held.id))
-            .ok_or_else(|| self.provider.refused("the managed route table changed"))?;
+        self.current_table(table, before.managed.as_ref())?;
         match (before.attached, table) {
             (Some(held), Some(table)) if held.table == table.id => Ok(Outcome::Ready(held)),
             (Some(_), _) => Err(self.provider.refused("the subnet already has another route table")),
@@ -208,11 +208,17 @@ impl Routes {
 
     pub async fn delete_table(&self, table: &TableIdentity, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let observed = self.read().await?;
-        match (observed.managed, observed.attached) {
-            (None, _) => Ok(None),
-            (Some(held), None) if (&held.id, &held.identity) == (&table.id, &table.identity) => self.provider.delete_table(&held, request).await,
+        match observed.managed {
+            None => Ok(None),
+            Some(held) if (&held.id, &held.identity) == (&table.id, &table.identity) && observed.attached.is_none_or(|attached| attached.table != held.id) =>
+                self.provider.delete_table(&held, request).await,
             _ => Err(self.provider.refused("the managed route table changed or remains attached")),
         }
+    }
+
+    fn current_table(&self, expected: Option<&TableIdentity>, observed: Option<&TableIdentity>) -> Result<(), ProviderError> {
+        let matches = expected.zip(observed).is_some_and(|(expected, observed)| observed.ready && (&observed.id, &observed.identity) == (&expected.id, &expected.identity));
+        (!self.has_tables() || matches).ok_or_else(|| self.provider.refused("the route needs the observed managed route table"))
     }
 
     // --- [GATEWAYS]

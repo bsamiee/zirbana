@@ -7,10 +7,10 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
 use zirbana::errors::Refusal;
+use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Kind, Owner, reserved};
-use zirbana::service::ServiceKind;
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -21,7 +21,7 @@ use zirbana_lima::LimaError;
 use zirbana_machine::docker::GROUP;
 use zirbana_object_storage::StorageError;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, Member};
+use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
@@ -84,8 +84,8 @@ pub enum Cancel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    #[error("{member} serves no tenant")]
-    Tenants { member: Member },
+    #[error("{engine} has no supported client for this account")]
+    UnsupportedClient { engine: ServiceEngine },
     #[error("the store's record of `{instance}` holds no {field}")]
     Missing { instance: Name, field: String },
     #[error("cannot transfer data implicitly. {}", _0.iter().format("\n"))]
@@ -248,9 +248,9 @@ pub enum DeploymentError {
     Stranger { app: Name, held: Option<NEVec<Name>> },
     #[error("{}", _0.iter().format("\n"))]
     Unset(NEVec<Refusal>),
-    #[error("the catalog holds no form of member `{member}` on a machine for a {category}")]
-    Formless { category: ServiceKind, member: Member },
-    #[error("the store's record of `{instance}` holds no {}, which its form draws", secrets.iter().format(", "))]
+    #[error("cannot run {engine} on a machine for {category}")]
+    UnsupportedEngine { category: ServiceKind, engine: ServiceEngine },
+    #[error("the record for `{instance}` lacks the required credentials {}", secrets.iter().format(", "))]
     Undrawn { instance: Name, secrets: NEVec<Generated> },
     #[error("no running container of `{instance}` holds its {secret}")]
     Unexposed { instance: Name, secret: Generated },

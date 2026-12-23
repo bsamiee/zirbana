@@ -8,8 +8,8 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::VariantArray;
 
 use crate::errors::InvalidValue;
+use crate::hosting::ServiceKind;
 use crate::resource::connection::Property;
-use crate::service::ServiceKind;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -239,8 +239,6 @@ pub struct ContainerVariable(String);
 fn validate_container_variable(name: &str) -> Result<(), InvalidValue> {
     (!name.is_empty() && !name.contains(['=', '\0'])).ok_or_else(|| InvalidValue::new("a container's variable name: not empty, with no `=` and no NUL character", name))
 }
-
-// --- [SCHEMAS]
 
 macro_rules! text_schema {
     ($($text:ident as $name:literal { inline: $inline:literal $(, $key:literal: $value:expr)* $(,)? }),+ $(,)?) => {$(

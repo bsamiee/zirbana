@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -12,7 +13,7 @@ use crate::manager::{Control, InitSystem, ServiceManager};
 use crate::plan::{Action, Change};
 use crate::readiness::Readiness;
 use crate::schedule::{ScheduleStatus, ScheduledService};
-use crate::service::{Attempts, File, FileKind, Limits, Scope, Service, ServiceId, Signal, Start, Stop};
+use crate::service::{Attempts, File, FileKind, Limits, Scope, Service, ServiceId, ServicePath, Signal, Start, Stop};
 use crate::status::{Observation, ProcessState, ServiceStatus};
 
 mod calendar;
@@ -45,7 +46,9 @@ impl InitSystem for Launchd {
         }
     }
 
-    fn native_paths(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Vec<PathBuf> { scheduled.then(|| self.unit_path(manager, id, Start::Login)).into_iter().collect() }
+    fn associated_paths(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Vec<(ServicePath, PathBuf)> {
+        scheduled.then(|| (ServicePath::Unit, self.unit_path(manager, id, Start::Login))).into_iter().collect()
+    }
 
     fn files(&self, manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> { property_list::service(manager, service) }
 
@@ -96,9 +99,14 @@ impl InitSystem for Launchd {
     async fn apply(&self, manager: &ServiceManager, change: &Change) -> Result<(), ServiceError> {
         let id @ ServiceId { name, scope } = &change.service;
         let scope = *scope;
+        let install = async |files: &BTreeMap<PathBuf, File>| {
+            let logs = &manager.folders(scope).logs;
+            manager.machine.exec(["mkdir", "-p", "--"].map(OsStr::new).into_iter().chain([logs.as_os_str()]), &[], scope.into()).await?;
+            manager.install(change, files).await
+        };
         match &change.action {
             Action::Unchanged | Action::Overridden(_) => Ok(()),
-            Action::Install(files) => manager.install(change, files).await,
+            Action::Install(files) => install(files).await,
             Action::Remove(paths) => {
                 self.stop(manager, id, false).await?;
                 Ok(manager.machine.remove(paths.iter().cloned().chain([manager.uploads(id)]), scope.into()).await?)
@@ -106,9 +114,7 @@ impl InitSystem for Launchd {
             Action::Start(files) | Action::Restart(files) => {
                 let (domain, _) = domain(manager, scope).await?;
                 let target = format!("{domain}/{name}");
-                let logs = &manager.folders(scope).logs;
-                manager.machine.exec(["mkdir".as_ref(), "-p".as_ref(), "--".as_ref(), logs.as_os_str()], &[], scope.into()).await?;
-                manager.install(change, files).await?;
+                install(files).await?;
                 let restarts = matches!(change.action, Action::Restart(_));
                 OptionFuture::from(restarts.then(|| bootout(manager, scope, &target))).await.transpose()?;
                 let Some((list, _)) = files.iter().find(|(_, file)| file.kind == FileKind::PropertyList) else { return Ok(()) };
@@ -160,8 +166,22 @@ impl InitSystem for Launchd {
     async fn stop(&self, manager: &ServiceManager, id: &ServiceId, _: bool) -> Result<(), ServiceError> { bootout(manager, id.scope, &target(manager, id).await?).await }
 
     async fn resume(&self, manager: &ServiceManager, id: &ServiceId, paths: &BTreeSet<PathBuf>, active: bool) -> Result<(), ServiceError> {
-        let list = paths.iter().find(|path| FileKind::of(path) == Some(FileKind::PropertyList)).filter(|_| active);
-        OptionFuture::from(list.map(|list| resume(manager, id.scope, list))).await.transpose().map(drop)
+        if !active {
+            return Ok(());
+        }
+        let lists = paths.iter().filter(|path| FileKind::of(path) == Some(FileKind::PropertyList)).map(PathBuf::as_path);
+        let installed = manager.machine.read_all(lists, id.scope.into()).await?;
+        let login = self.unit_path(manager, id, Start::Login);
+        match installed.get_key_value(&login).or_else(|| installed.first_key_value()) {
+            Some((path, installed)) => {
+                let (domain, _) = domain(manager, id.scope).await?;
+                let process = self.status(manager, id.scope, &id.name).await?.process;
+                OptionFuture::from((process == ProcessState::NotLoaded).then(|| bootstrap(manager, id.scope, &domain, path))).await.transpose()?;
+                let manual = !property_list::runs_at_load(installed) && !property_list::is_scheduled(installed);
+                if manual && !matches!(process, ProcessState::Running { .. }) { kickstart(manager, id.scope, &format!("{domain}/{}", id.name)).await } else { Ok(()) }
+            }
+            None => Ok(()),
+        }
     }
 }
 

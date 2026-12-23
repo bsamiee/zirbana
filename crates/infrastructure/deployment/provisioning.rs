@@ -12,12 +12,11 @@ use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Operation, Progress, ProviderError};
 use zirbana_compute::machines::Machine;
 use zirbana_compute::{Identity, Lookup, Submission};
-use zirbana_edge::tunnels::Tunnel;
+use zirbana_edge::Tunnel;
 use zirbana_managed_databases::servers::Server;
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_virtual_networks::Outcome;
-use zirbana_virtual_networks::internet_access::InternetAccess;
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::networks::Network;
 use zirbana_virtual_networks::peerings::Peering;
@@ -28,7 +27,7 @@ use crate::record::Deployed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const BIRTHS: [OperationAction; 3] = [OperationAction::Create, OperationAction::Adopt, OperationAction::Capture];
+const ACQUISITIONS: [OperationAction; 3] = [OperationAction::Create, OperationAction::Adopt, OperationAction::Capture];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,21 +53,20 @@ identified! {
     Machine => |held| (held.id, held.id),
     NatGateway => |held| (held.id, held.id),
     Network => |held| (held.id, held.identity),
-    Server => |held| (held.id, held.id),
     Route => |held| (held.id, held.identity),
     TableAttachment => |held| (held.table, held.identity),
     TableIdentity => |held| (held.id, held.identity),
+}
+
+impl Resource for Server {
+    fn identity(&self) -> Identity { Identity { id: self.id.clone(), immutable: self.immutable_id.clone().unwrap_or_else(|| self.id.clone()) } }
 }
 
 impl<T: Serialize> Resource for zirbana_compute::Observation<T> {
     fn identity(&self) -> Identity { self.identity.clone() }
 }
 
-impl Resource for InternetAccess {
-    fn identity(&self) -> Identity { Identity { id: String::new(), immutable: String::new() } }
-}
-
-impl Resource for Tunnel {
+impl Resource for Tunnel<Uuid> {
     fn identity(&self) -> Identity { Identity { id: self.id.to_string(), immutable: self.id.to_string() } }
 }
 
@@ -112,7 +110,7 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn of(operation: &zirbana_state::journal::Operation) -> Result<Option<Self>, DeploymentError> {
+    fn of(operation: &journal::Operation) -> Result<Option<Self>, DeploymentError> {
         match operation.receipts().last() {
             Some(NativeReceipt::ProviderAllocation { receipt, .. }) => Ok(Some(serde_path_to_error::deserialize(receipt)?)),
             _ => Ok(None),
@@ -131,6 +129,16 @@ pub(crate) struct Allocation {
 }
 
 impl Allocation {
+    fn from_operations(operations: &[(&OperationId, &journal::Operation)]) -> Result<Option<Self>, DeploymentError> {
+        let Some(((_, first), changes)) = operations.split_first() else { return Ok(None) };
+        let initial = Evidence::of(first)?;
+        let owner = initial.as_ref().and_then(|receipt| receipt.owner).unwrap_or_else(|| first.request());
+        let submitted = initial.as_ref().and_then(|receipt| receipt.submission.as_ref()?.id.clone());
+        let latest = changes.iter().rev().find_map(|(_, entry)| Evidence::of(entry).map(|receipt| receipt?.observed).transpose()).transpose()?;
+        let (identity, observed) = latest.or_else(|| initial?.observed).unzip();
+        Ok(Some(Self { owner, submitted, identity, observed: observed.unwrap_or_default() }))
+    }
+
     pub(crate) fn lookup(&self) -> Lookup<'_> {
         let known = self.identity.as_ref().map(|identity| identity.id.as_str()).or(self.submitted.as_deref());
         known.map_or(Lookup::Owner(self.owner), Lookup::Id)
@@ -139,8 +147,7 @@ impl Allocation {
     pub(crate) fn resource<T: DeserializeOwned>(&self) -> Result<Option<T>, DeploymentError> { Ok(self.identity.is_some().then(|| serde_path_to_error::deserialize(&self.observed)).transpose()?) }
 
     pub(crate) fn check(&self, target: &OperationTarget, found: Option<&impl Resource>) -> Result<(), DeploymentError> {
-        let same = |left: &Identity, right: &Identity| left.id.eq_ignore_ascii_case(&right.id) && left.immutable.eq_ignore_ascii_case(&right.immutable);
-        let changed = found.map(Resource::identity).zip(self.identity.as_ref()).is_some_and(|(seen, held)| !same(&seen, held));
+        let changed = found.map(Resource::identity).zip(self.identity.as_ref()).is_some_and(|(seen, held)| seen != *held);
         (!changed).ok_or_else(|| refused(target, "has a different native identity from the recorded one"))
     }
 }
@@ -163,7 +170,7 @@ impl Provisioning<'_, '_> {
 
     pub(crate) async fn ensure<T: Resource>(
         &mut self,
-        (target, birth, replaces): (&OperationTarget, OperationAction, bool),
+        (target, acquisition, replaces): (&OperationTarget, OperationAction, bool),
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
             impl Fn(Option<&T>, Uuid) -> bool,
@@ -171,19 +178,19 @@ impl Provisioning<'_, '_> {
             impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
         >,
     ) -> Result<Option<T>, DeploymentError> {
-        let held = allocation(self.state(), target)?;
-        let life = life(self.state(), target);
-        let first = life.first().map(|(id, _)| id.action);
-        let pending = life.iter().rev().find(|(id, entry)| entry.outcome().is_none() && [birth, OperationAction::Replace].contains(&id.action)).map(|(id, _)| (*id).clone());
-        first.is_none_or(|action| action == birth).ok_or_else(|| refused(target, "has a different ownership mode from the recorded state"))?;
+        let operations = active_operations(self.state(), target);
+        let held = Allocation::from_operations(&operations)?;
+        let first = operations.first().map(|(id, _)| id.action);
+        let pending = operations.iter().rev().find(|(id, entry)| entry.outcome().is_none() && [acquisition, OperationAction::Replace].contains(&id.action)).map(|(id, _)| (*id).clone());
+        first.is_none_or(|action| action == acquisition).ok_or_else(|| refused(target, "has a different ownership mode from the recorded state"))?;
         let id = match (pending, held) {
             (Some(pending), _) => pending,
             (None, None) => {
                 let found = (steps.read)(None).await?;
-                match (birth, found.is_some()) {
+                match (acquisition, found.is_some()) {
                     (OperationAction::Create, true) => return Err(refused(target, "is visible without recorded ownership")),
                     (OperationAction::Adopt, false) => return Err(refused(target, "was not found at its declared native identity")),
-                    _ => self.operation(target, birth),
+                    _ => self.operation(target, acquisition),
                 }
             }
             (None, Some(held)) => {
@@ -213,15 +220,26 @@ impl Provisioning<'_, '_> {
         >,
     ) -> Result<OperationId, DeploymentError> {
         let id = self.operation(target, OperationAction::Retire);
-        self.converge(&id, steps).await.map(|_| id)
+        match self.converge(&id, steps).await? {
+            Poll::Ready(_) => Ok(id),
+            Poll::Pending => Err(refused(target, "removal is pending")),
+        }
     }
 
     pub(crate) async fn forget(&mut self, target: &OperationTarget) -> Result<(), DeploymentError> {
         if self.state().journal().current(target).is_none() {
             return Ok(());
         }
-        let steps = Steps::of(async |_| Ok(None::<Network>), |_, _| true, async |_, _| Ok(submission(None, None)), async |_| Ok(Progress::Finished));
-        self.retire(target, steps).await.map(drop)
+        let id = self.operation(target, OperationAction::Retire);
+        self.claim
+            .update(|state| {
+                let now = Timestamp::now();
+                let journal = state.journal_mut();
+                journal.intend(&id, now, None)?;
+                journal.complete(&id, NativeReceipt::Removed, now)?;
+                Ok(())
+            })
+            .await
     }
 
     pub(crate) async fn converge<T: Resource>(
@@ -235,12 +253,12 @@ impl Provisioning<'_, '_> {
         >,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
         match self.deadline {
-            Some(deadline) => timeout_at(deadline, self.settle(id, steps)).await.map_err(|_| refused(&id.target, format!("did not settle its {} before the deadline", id.action)))?,
-            None => self.settle(id, steps).await,
+            Some(deadline) => timeout_at(deadline, self.advance(id, steps)).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
+            None => self.advance(id, steps).await,
         }
     }
 
-    async fn settle<T: Resource>(
+    async fn advance<T: Resource>(
         &mut self,
         id: &OperationId,
         Steps { machine, intent, read, reached, send, status, repeats }: Steps<
@@ -250,20 +268,24 @@ impl Provisioning<'_, '_> {
             impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
         >,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
-        let (request, mut evidence, settled) = self.begin(id, machine, intent).await?;
-        let held = allocation(self.state(), &id.target)?.unwrap_or(Allocation { owner: request, submitted: None, identity: None, observed: Value::Null });
+        let existing = self.state().journal().get(id);
+        let settled = existing.is_some_and(|entry| entry.outcome().is_some());
+        let resumed = existing.is_some();
+        let (request, mut evidence) = self.begin(id, machine, intent).await?;
+        let held = allocation(self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
         let creates = matches!(id.action, OperationAction::Create | OperationAction::Capture);
-        let mut submitted = evidence.submission.as_ref().map(|submission| submission.operation.clone());
+        let mut pending = evidence.submission.as_ref().and_then(|sent| sent.operation.as_ref());
         let mut identified = Allocation { submitted: evidence.submission.as_ref().and_then(|sent| sent.id.clone()).or(held.submitted.clone()), ..held };
         let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
         loop {
-            let running = match &submitted {
-                Some(Some(operation)) => status(operation).await? == Progress::Pending,
-                _ => false,
-            };
-            if !running {
+            if let Some(operation) = pending
+                && status(operation).await? != Progress::Pending
+            {
+                pending = None;
+            }
+            if pending.is_none() {
                 let found = read(Some(identified.lookup())).await?;
-                if submitted.is_none() {
+                if id.action != OperationAction::Replace || evidence.submission.is_none() {
                     identified.check(&id.target, found.as_ref())?;
                 }
                 if reached(found.as_ref(), request) {
@@ -274,22 +296,28 @@ impl Provisioning<'_, '_> {
                     }
                     return Ok(Poll::Ready(found));
                 }
-                settled.then(|| refused(&id.target, "is no longer in the state its operation reached")).map_or(Ok(()), Err)?;
+                if settled {
+                    return Err(refused(&id.target, "is no longer in the state its operation reached"));
+                }
+                if self.deadline.is_none() {
+                    return Ok(Poll::Pending);
+                }
                 let observed = found.as_ref().map(observation).transpose()?;
-                let due = match &submitted {
+                let due = match &evidence.submission {
+                    None if creates && resumed && found.is_none() =>
+                        return Err(refused(&id.target, "has an unresolved creation request with no visible resource. Recover the original request before ordering another")),
                     None => !creates || repeats || found.is_none(),
-                    Some(Some(_)) => repeats,
-                    Some(None) => repeats && observed != evidence.observed,
+                    Some(_) => repeats && observed != evidence.observed,
                 };
-                if due && self.deadline.is_some() {
+                if due {
+                    self.claim.require_current().await?;
                     let submission = self.answered(id, send(found.as_ref(), request).await).await?;
                     identified.submitted = submission.id.clone().or(identified.submitted);
-                    evidence = Evidence { submission: Some(submission.clone()), observed, ..evidence };
+                    evidence = Evidence { submission: Some(submission), observed, ..evidence };
                     self.claim.receive(id, evidence.receipt(request)?).await?;
-                    submitted = Some(submission.operation);
+                    pending = evidence.submission.as_ref().and_then(|sent| sent.operation.as_ref());
                     continue;
                 }
-                submitted = submitted.map(|_| None);
             }
             if self.deadline.is_none() {
                 return Ok(Poll::Pending);
@@ -298,31 +326,26 @@ impl Provisioning<'_, '_> {
         }
     }
 
-    async fn begin(&mut self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence, bool), DeploymentError> {
+    async fn begin(&mut self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
         let journal = self.state().journal();
         if let Some(entry) = journal.get(id) {
             if let Some(OperationOutcome::Rejected { reason }) = entry.outcome() {
                 return Err(refused(&id.target, reason));
             }
             let recorded = Evidence::of(entry)?.unwrap_or_else(|| Evidence { intent: intent.clone(), owner: None, submission: None, observed: None });
-            let evidence = match recorded.intent == intent {
-                true => recorded,
-                false if BIRTHS.contains(&id.action) => return Err(refused(&id.target, "was requested with settings that differ from the declared ones")),
-                false => Evidence { intent, submission: None, ..recorded },
-            };
-            return Ok((entry.request(), evidence, entry.outcome().is_some()));
+            if recorded.intent != intent {
+                return Err(refused(&id.target, "was requested with settings that differ from the declared ones"));
+            }
+            return Ok((entry.request(), recorded));
         }
         let held = allocation(self.state(), &id.target)?;
         let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), submission: None, observed: held.and_then(|held| Some((held.identity?, held.observed))) };
-        let withdrawn = journal.unsettled().filter(|(prior, _)| id.action == OperationAction::Retire && prior.target == id.target).map(|(prior, _)| prior.clone()).collect::<Vec<_>>();
         self.claim
             .update(|state| {
                 let (draft, now) = (state.journal_mut(), Timestamp::now());
-                let reason = || OperationOutcome::Rejected { reason: "its declaration was removed before it finished".to_owned() };
-                withdrawn.iter().try_for_each(|prior| draft.finish(prior, reason(), now))?;
                 let request = draft.intend(id, now, machine)?;
                 draft.receive(id, evidence.receipt(request)?)?;
-                Ok((request, evidence, false))
+                Ok((request, evidence))
             })
             .await
     }
@@ -347,21 +370,17 @@ pub(crate) fn sent<T: Resource>(outcome: Outcome<T>) -> Submission {
 }
 
 pub(crate) fn intent<T: DeserializeOwned>(state: &Snapshot<Deployed>, id: &OperationId) -> Result<Option<T>, DeploymentError> {
-    let evidence = state.journal().get(id).map(Evidence::of).transpose()?.flatten();
+    state.journal().get(id).map(requested).transpose().map(Option::flatten)
+}
+
+pub(crate) fn requested<T: DeserializeOwned>(operation: &journal::Operation) -> Result<Option<T>, DeploymentError> {
+    let evidence = Evidence::of(operation)?;
     Ok(evidence.map(|evidence| serde_path_to_error::deserialize(&evidence.intent)).transpose()?)
 }
 
 pub(crate) fn submission(id: impl Into<Option<String>>, operation: Option<Operation>) -> Submission { Submission { id: id.into(), operation } }
 
-pub(crate) fn allocation(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Allocation>, DeploymentError> {
-    let life = life(state, target);
-    let evidence = life.iter().map(|(_, entry)| Evidence::of(entry)).collect::<Result<Vec<_>, _>>()?;
-    let Some(((_, first), birth)) = life.first().zip(evidence.first()) else { return Ok(None) };
-    let owner = birth.as_ref().and_then(|birth| birth.owner).unwrap_or_else(|| first.request());
-    let submitted = birth.as_ref().and_then(|birth| birth.submission.as_ref()?.id.clone());
-    let (identity, observed) = evidence.into_iter().flatten().rev().find_map(|held| held.observed).unzip();
-    Ok(Some(Allocation { owner, submitted, identity, observed: observed.unwrap_or_default() }))
-}
+pub(crate) fn allocation(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Allocation>, DeploymentError> { Allocation::from_operations(&active_operations(state, target)) }
 
 pub(crate) fn recorded<T: DeserializeOwned>(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
     allocation(state, target)?.map(|held| held.resource()).transpose().map(Option::flatten)
@@ -369,11 +388,15 @@ pub(crate) fn recorded<T: DeserializeOwned>(state: &Snapshot<Deployed>, target: 
 
 pub(crate) fn refused(target: &OperationTarget, reason: impl Into<String>) -> DeploymentError { DeploymentError::Resource { target: Box::new(target.clone()), reason: reason.into() } }
 
-fn life<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Vec<(&'state OperationId, &'state zirbana_state::journal::Operation)> {
+pub(crate) fn origin<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state journal::Operation)> {
+    active_operations(state, target).into_iter().find(|(id, _)| ACQUISITIONS.contains(&id.action))
+}
+
+fn active_operations<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Vec<(&'state OperationId, &'state journal::Operation)> {
     let journal = state.journal();
-    let retired = journal.latest_where(target, |id, entry| id.action == OperationAction::Retire && entry.outcome() == Some(&OperationOutcome::Applied)).map(|(_, entry)| entry.at());
+    let retired = journal.latest_where(target, |id, entry| id.action == OperationAction::Retire && entry.outcome() == Some(&OperationOutcome::Applied)).map(|(_, entry)| entry.sequence());
     let standing = journal.iter().filter(|(id, entry)| id.target == *target && !matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. })));
-    standing.filter(|(_, entry)| retired.is_none_or(|retired| entry.at() > retired)).sorted_by_key(|(_, entry)| entry.at()).collect()
+    standing.filter(|(_, entry)| retired.is_none_or(|retired| entry.sequence() > retired)).sorted_by_key(|(_, entry)| entry.sequence()).collect()
 }
 
 fn observation(found: &impl Resource) -> Result<(Identity, Value), DeploymentError> { Ok((found.identity(), serde_json::to_value(found)?)) }

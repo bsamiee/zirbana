@@ -1,5 +1,5 @@
+use zirbana::hosting::HostedService;
 use zirbana::provider::ExistingBucket;
-use zirbana::service::Form;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 
 use super::Accounts;
@@ -9,16 +9,16 @@ use crate::DeploymentError;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub(crate) async fn service_storage(&self, form: &Form) -> Result<Option<ObjectStorage>, DeploymentError> {
-        let accounts = self.scope(form.credential_scope());
-        let storage = match form {
-            Form::AwsObjectStorage(spec) => ObjectStorage::aws(&accounts.aws(&spec.region, form).await?),
-            Form::DigitaloceanSpaces(spec) => {
-                let [id, secret] = accounts.keys(SPACES, form)?;
+    pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<ObjectStorage>, DeploymentError> {
+        let accounts = self.scope(offering.credential_scope());
+        let storage = match offering {
+            HostedService::AwsObjectStorage(spec) => ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?),
+            HostedService::DigitaloceanSpaces(spec) => {
+                let [id, secret] = accounts.keys(SPACES, offering)?;
                 ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })
             }
-            Form::CloudflareR2 => accounts.r2(form)?,
-            Form::AwsRds(_) | Form::AzurePostgres(_) | Form::GoogleCloudSql(_) | Form::DigitaloceanPostgres(_) | Form::DopplerProject => return Ok(None),
+            HostedService::CloudflareR2 => accounts.r2(offering)?,
+            HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) | HostedService::DopplerProject => return Ok(None),
         };
         Ok(Some(storage))
     }

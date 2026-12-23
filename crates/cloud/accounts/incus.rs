@@ -84,6 +84,7 @@ impl Client {
         let id = operation.receipt::<Uuid>(PROVIDER)?;
         match self.find::<Background>(&["operations", &id.to_string()]).await?.map(|found| found.value) {
             None => Ok(Progress::Expired),
+            Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),
             Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending),
             Some(Background { status_code: 200, .. }) => Ok(Progress::Finished),
             Some(Background { status_code, err, .. }) => Err(ProviderError::sdk(PROVIDER, "complete the operation")(format!("{id} returned {status_code}: {err}"))),

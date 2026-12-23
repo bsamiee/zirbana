@@ -53,9 +53,9 @@ impl DiskProvider for Region {
         Ok(Some(Effect::Attach(instance.clone()).on(volume)))
     }
 
-    async fn detach(&self, disk: &Observation<Disk>, held: &Attachment, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn detach(&self, disk: &Observation<Disk>, _: &Observation<Instance>, held: &Attachment, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &disk.identity.id;
-        self.client.detach_volume().instance_id(&held.machine).volume_id(id).send().await.map_err(write_error("detach the EBS volume"))?;
+        self.client.detach_volume().instance_id(&held.machine).volume_id(id).set_device(held.interface.clone()).send().await.map_err(write_error("detach the EBS volume"))?;
         Ok(Some(Effect::Detach(held.machine.clone()).on(id)))
     }
 

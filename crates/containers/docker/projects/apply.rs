@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, stream};
 use nonempty_collections::NEVec;
+use tokio::sync::RwLock;
 use zirbana_registry::PinnedImage;
 
 use crate::client::Docker;
@@ -11,34 +12,46 @@ use crate::containers::volume_mounts;
 use crate::errors::DockerError;
 use crate::images::ImageReference;
 use crate::projects::Project;
-use crate::projects::plan::{Change, Dependencies, Plan, Resource};
+use crate::projects::plan::{Change, Dependencies, Inputs, Plan, Resource};
 use crate::projects::replacement::Retention;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub async fn apply_plan(&self, project: &Project, plan: Plan, images: Vec<PinnedImage>, retained: &BTreeSet<String>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
+    pub async fn apply_plan(&self, project: &Project, mut plan: Plan, images: Vec<PinnedImage>, retained: &BTreeSet<String>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
+        let inputs = RwLock::new(core::mem::take(&mut plan.inputs));
         let apply = async |change: Change| {
             let retention = match &change {
                 Change::Recreate { spec, .. } if retained.contains(&spec.name) => Retention::KeepRunning,
                 _ => Retention::Remove,
             };
-            Box::pin(self.apply_change(project, change, retention)).await
+            Box::pin(self.apply_change_with_inputs(project, change, retention, &inputs)).await
         };
         plan.execute(images, async |image| self.acquire(&image, None).await.map(drop).map_err(NEVec::from), apply, bound).await
     }
 
     pub async fn apply_change(&self, project: &Project, change: Change, retention: Retention) -> Result<(), NEVec<DockerError>> {
+        self.apply_change_with_inputs(project, change, retention, &RwLock::default()).await
+    }
+
+    pub(super) async fn apply_change_with_inputs(&self, project: &Project, change: Change, retention: Retention, inputs: &RwLock<Inputs>) -> Result<(), NEVec<DockerError>> {
         match change {
-            Change::CreateNetwork(request) => Ok(self.ensure_network(&project.namespace, *request).await.map(drop)?),
+            Change::CreateNetwork(request) => {
+                let name = request.name.clone();
+                let id = self.ensure_network(&project.namespace, *request).await?;
+                inputs.write().await.networks.insert(name, id);
+                Ok(())
+            }
             Change::RemoveNetwork { name, id } => Ok(self.remove_network(&name, &id).await?),
             Change::CreateVolume { name, mut body } => {
                 body.name = Some(name);
-                Ok(self.ensure_volume(&project.namespace, *body).await.map(drop)?)
+                let created = self.ensure_volume(&project.namespace, *body).await?;
+                inputs.write().await.volumes.insert(created.name.clone(), created);
+                Ok(())
             }
-            Change::Create(spec) => self.install(&spec).await,
-            Change::Replace { name, members } => Box::pin(self.replace_set(project, &name, members)).await,
-            Change::Recreate { id, spec, .. } => Box::pin(self.recreate(&spec, &id, retention)).await,
+            Change::Create(spec) => self.install(&spec, inputs).await,
+            Change::Replace { name, members } => Box::pin(self.replace_set(project, &name, members, inputs)).await,
+            Change::Recreate { id, spec, .. } => Box::pin(self.recreate(&spec, &id, retention, inputs)).await,
             Change::Start { id, spec, update } => {
                 if let Some(body) = update {
                     self.update(&id, *body).await?;
@@ -62,7 +75,7 @@ impl Plan {
         apply: impl AsyncFn(Change) -> Result<(), NEVec<E>>,
         bound: NonZero<usize>,
     ) -> Result<(), NEVec<E>> {
-        let Self { create, levels, remove, dependencies } = self;
+        let Self { create, levels, remove, dependencies, .. } = self;
         let wanted = images.len();
         let (missing, unacquired): (Vec<_>, Vec<_>) = batch(images, |image| ImageReference::from(image), &acquire, bound).await.into_iter().unzip();
         tracing::info!(images = wanted - missing.len(), "acquired the containers' images");

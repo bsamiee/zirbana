@@ -8,7 +8,7 @@ from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, ove
 from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
 import zirbana._values
 
-__all__ = ["AccountBucket", "Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "Form", "FormAwsObjectStorage", "FormAwsRds", "FormAzureFlexibleServer", "FormDigitaloceanPostgres", "FormDigitaloceanSpaces", "FormGoogleCloudSql", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Member", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "ObjectStorage", "Objects", "Once", "OnceSeed", "OnceSeedFields", "OtlpProtocol", "Override", "Package", "Part", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
+__all__ = ["AccountBucket", "Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostedService", "HostedServiceAwsObjectStorage", "HostedServiceAwsRds", "HostedServiceAzureFlexibleServer", "HostedServiceDigitaloceanPostgres", "HostedServiceDigitaloceanSpaces", "HostedServiceGoogleCloudSql", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "ObjectStorage", "Objects", "Once", "OnceSeed", "OnceSeedFields", "OtlpProtocol", "Override", "Package", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "ResourceKind", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "SelfHostedService", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
 
 AppId = NewType("AppId", str)
 
@@ -25,12 +25,12 @@ MachineId = NewType("MachineId", str)
 ZoneId = NewType("ZoneId", str)
 
 class AccountBucket(TypedDict):
-    """An existing bucket its provider finds by name in the credential's account."""
+    """Existing bucket located by name in the provider account."""
 
     bucket: str
-    """Name of the bucket, held as written for its provider to refuse."""
+    """Provider-assigned bucket name."""
     credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
+    """Credential variable prefix for the bucket's account."""
 
 class Acme(TypedDict):
     directory: NotRequired[Endpoint | None]
@@ -40,7 +40,7 @@ class Acme(TypedDict):
 
 class AddressAttachment(TypedDict):
     interface: NotRequired[str | None]
-    """Provider interface identity when the machine has no unique primary interface."""
+    """Provider network interface ID. Specify it when the machine has no unique primary interface."""
     machine: MachineId
 
 type AddressFamily = Literal["ipv4", "ipv6"]
@@ -60,18 +60,18 @@ class AddressSourceAdoptAddressFields(TypedDict):
     id: str
 
 class App(TypedDict):
-    """An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs."""
+    """Deployable application with a source, processes, resource requests, and settings."""
 
     id: AppId
-    """Identity of this app: `app:` and the name its writer chose."""
+    """Unique app name within the backend. The serialized ID starts with `app:`."""
     needs: NotRequired[Mapping[str, Request]]
-    """Each share of a part this app requests, under the key its code reads it by."""
+    """Resource and process requests keyed by the names the app uses to access them."""
     processes: NotRequired[ReadOnly[Mapping[str, zirbana._values.Row[ProcessReference]]]]
-    """Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print."""
+    """Processes keyed by name. Use a process reference in placement and route definitions."""
     settings: NotRequired[Mapping[str, Setting]]
-    """Each setting this app reads, under its key."""
+    """Application settings keyed by name. Plain values can be overridden per environment."""
     source: Source
-    """What the engine builds this app's image from."""
+    """Application build input, static files, or prebuilt image."""
 
 type Asset = AssetDisk | AssetDiskSnapshot | AssetReservedAddress | AssetMachineImage
 
@@ -88,13 +88,13 @@ class AssetMachineImage(TypedDict):
     machineImage: MachineImage
 
 type Attempts = Literal["unlimited"] | int
-"""How many starts a supervisor tries: a count, or no limit."""
+"""Maximum start attempts. Accepts a positive count or `unlimited`."""
 
 class AwsEc2(TypedDict):
     """An EC2 instance type in an AWS region."""
 
     credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
+    """Credential variable prefix for the AWS account."""
     instanceType: str
     """The EC2 instance type, such as `c8g.large`."""
     region: str
@@ -117,7 +117,7 @@ class AwsLaunch(TypedDict):
     """The SSH login provided by the selected AMI."""
 
 AwsRds = TypedDict("AwsRds", {"class": str, "credential": NotRequired[str | None], "region": str})
-"""Amazon RDS for PostgreSQL in an AWS region."""
+"""Amazon RDS for PostgreSQL in an AWS region, available for planning."""
 
 class AwsS3(TypedDict):
     bucket: str
@@ -129,12 +129,12 @@ class AwsS3(TypedDict):
 class AzureDnsZone(TypedDict):
     credential: NotRequired[str | None]
     id: ZoneId
-    """The identity of the zone, including its domain."""
+    """Zone domain, serialized as `zone:<domain>`."""
     resourceGroup: str
     subscription: str
 
 class AzureFlexibleServer(TypedDict):
-    """Azure Database for PostgreSQL Flexible Server in a subscription and region."""
+    """Azure Database for PostgreSQL Flexible Server, available for planning."""
 
     credential: NotRequired[str | None]
     region: str
@@ -161,13 +161,13 @@ class AzureVirtualMachine(TypedDict):
     """An Azure virtual machine size in a subscription and location."""
 
     credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
+    """Credential variable prefix for Azure."""
     region: str
     """The Azure location name to query."""
     size: str
     """The virtual machine SKU name."""
     subscription: str
-    """The Azure subscription ID whose restrictions apply."""
+    """Azure subscription used to discover available VM sizes."""
     zone: NotRequired[str | None]
     """A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings."""
 
@@ -195,7 +195,7 @@ class BackupPolicy(TypedDict):
     """Number of completed recovery copies kept for each database."""
 
 type Base = BaseNode | BasePython | BaseDotnet | BaseRust
-"""A project folder on a named base, which the engine builds by its package manager's own recipe."""
+"""Source project built with its language toolchain and package manager."""
 
 class BaseNode(TypedDict):
     """A package folder of a pnpm workspace."""
@@ -210,7 +210,7 @@ class BasePython(TypedDict):
 class BaseDotnet(TypedDict):
     """A .NET project file."""
 
-    dotnet: Package
+    dotnet: Dotnet
 
 class BaseRust(TypedDict):
     """A crate folder of a Cargo workspace."""
@@ -218,23 +218,23 @@ class BaseRust(TypedDict):
     rust: Crate
 
 type Binary = Literal["present"] | BinaryFile
-"""Where a daemon's program comes from."""
+"""Source of the daemon executable."""
 
 class BinaryFile(TypedDict):
-    """A file the engine uploads, by its path."""
+    """Upload an executable from the specified file path."""
 
     file: str
 
 type Bucket = BucketBackblazeB2 | BucketCloudflareR2 | BucketAwsS3 | BucketS3Compatible
-"""An existing bucket at the named provider."""
+"""Existing object storage bucket for remote state or backups."""
 
 type _BucketBackblazeB2BackblazeB2 = AccountBucket
 BucketBackblazeB2 = TypedDict("BucketBackblazeB2", {"backblaze.b2": _BucketBackblazeB2BackblazeB2})
-"""A bucket of Backblaze B2, in the region its key's account fixes, which holds a backup alone and serves no app's object storage. Its name takes 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account."""
+"""Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials."""
 
 type _BucketCloudflareR2CloudflareR2 = AccountBucket
 BucketCloudflareR2 = TypedDict("BucketCloudflareR2", {"cloudflare.r2": _BucketCloudflareR2CloudflareR2})
-"""A bucket of Cloudflare R2, reached with native S3 credentials. Its name takes 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account."""
+"""Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials."""
 
 type _BucketAwsS3AwsS3 = AwsS3
 BucketAwsS3 = TypedDict("BucketAwsS3", {"aws.s3": _BucketAwsS3AwsS3})
@@ -242,19 +242,19 @@ BucketAwsS3 = TypedDict("BucketAwsS3", {"aws.s3": _BucketAwsS3AwsS3})
 
 type _BucketS3CompatibleS3Compatible = S3Compatible
 BucketS3Compatible = TypedDict("BucketS3Compatible", {"s3.compatible": _BucketS3CompatibleS3Compatible})
-"""An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match."""
+"""Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`."""
 
 type Capacity = CapacitySsh | CapacityDigitaloceanServer | CapacityAwsEc2 | CapacityAzureVirtualMachine | CapacityGoogleCompute | CapacityHostingerVps | CapacityIncusMachine
-"""What a machine runs on: a server a provider rents, or a machine a project owns."""
+"""Provider offering or existing machine reached over SSH."""
 
 class CapacitySsh(TypedDict):
-    """A machine a project owns, reached over SSH."""
+    """Existing machine reached over SSH."""
 
     ssh: Ssh
 
 type _CapacityDigitaloceanServerDigitaloceanServer = DigitaloceanServer
 CapacityDigitaloceanServer = TypedDict("CapacityDigitaloceanServer", {"digitalocean.server": _CapacityDigitaloceanServerDigitaloceanServer})
-"""A Droplet DigitalOcean rents, by its size and an optional region."""
+"""DigitalOcean Droplet size and optional region."""
 
 type _CapacityAwsEc2AwsEc2 = AwsEc2
 CapacityAwsEc2 = TypedDict("CapacityAwsEc2", {"aws.ec2": _CapacityAwsEc2AwsEc2})
@@ -276,76 +276,76 @@ class CloudflareZone(TypedDict):
     """The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain."""
     credential: NotRequired[str | None]
     id: ZoneId
-    """The identity of the zone, including its domain."""
+    """Zone domain, serialized as `zone:<domain>`."""
 
 class Container(TypedDict):
-    """A Docker container for any purpose, with a lifetime."""
+    """Standalone Docker container with its own lifetime and restart policy."""
 
     command: NotRequired[Sequence[str] | None]
-    """Arguments that replace its image's command, run through its image's entrypoint."""
+    """Command arguments replacing the image's default command. The image entry point still runs."""
     env: NotRequired[Mapping[str, str]]
-    """Each variable its image reads, with its value."""
+    """Environment variables passed to the container."""
     id: ContainerId
-    """Identity of this container: `container:` and the name its writer chose."""
+    """Unique container name within its environment. The serialized ID starts with `container:`."""
     image: str
-    """Image it runs."""
+    """Container image reference."""
     keep: NotRequired[Keep]
-    """How it is kept running."""
+    """Startup, restart, readiness, and shutdown settings."""
     lifetime: NotRequired[Lifetime]
-    """When it stops existing: stable unless stated."""
+    """Container removal policy. Defaults to `stable`."""
     logs: NotRequired[Logs]
-    """Its output, which Docker's `json-file` driver writes and rotates."""
+    """Rotation policy for Docker's `json-file` logging driver."""
     port: NotRequired[int | None]
-    """Port it listens on, which a route to it and a `ready` probe naming no port reach."""
+    """Listening port used by routes and readiness probes that omit a port."""
 
 class Crate(TypedDict):
-    """A crate folder and the binary its image runs, and how its build departs from building that binary."""
+    """Build settings for a Rust crate and its executable."""
 
     bin: NotRequired[str | None]
-    """Binary the image runs."""
+    """Name of the executable to run in the image."""
     build: NotRequired[Sequence[str] | None]
-    """Argument list run after the fetch, in place of building the binary."""
+    """Custom build command run after fetching dependencies. Replaces the default binary build."""
     cache: NotRequired[Sequence[str]]
-    """Folders kept between builds, each from the repository's root."""
+    """Cache directories relative to the repository root, preserved between builds."""
     env: NotRequired[Mapping[str, str | Setting]]
-    """Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key."""
+    """Build environment variables mapped to plain app settings by setting key."""
     folder: str
-    """Crate folder, from the repository's root."""
+    """Crate directory relative to the repository root."""
 
 type Cron5 = str
 """A five-field GitHub Actions cron expression."""
 
 class Daemon(TypedDict):
-    """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux."""
+    """Native service managed by launchd on macOS or systemd on Linux."""
 
     after: NotRequired[Sequence[DaemonId]]
-    """Daemons it starts after."""
+    """Daemons that must start before this one."""
     binary: NotRequired[Binary]
-    """Where its program comes from: present on its host unless stated."""
+    """Executable source. Defaults to a program already installed on the host."""
     command: Sequence[str]
-    """Program and its arguments."""
+    """Executable and command arguments."""
     cwd: NotRequired[WorkingDirectory | None]
-    """Folder it runs in: its scope's engine folder unless stated."""
+    """Working directory. Defaults to the engine directory for the service's scope."""
     env: NotRequired[Mapping[str, str]]
-    """Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces."""
+    """Process environment. The default `PATH` is used unless overridden here."""
     id: DaemonId
-    """Identity of this daemon: `daemon:` and the name its writer chose."""
+    """Unique daemon name within its environment. The serialized ID starts with `daemon:`."""
     keep: NotRequired[Keep]
-    """How it is kept running."""
+    """Startup, restart, readiness, and shutdown settings."""
     limits: NotRequired[Limits]
-    """Resources it may hold."""
+    """Resource limits for the daemon."""
     logs: NotRequired[Logs]
     """File limits for launchd on macOS. Omit on Linux, where the journal controls retention."""
     scope: NotRequired[Scope | None]
-    """Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine."""
+    """Service manager scope. Defaults to the user scope locally and system scope in named environments."""
     user: NotRequired[UserName | None]
-    """User it runs as, under system scope: root unless stated."""
+    """Username for a system service. Defaults to `root`."""
 
 type Days = str
-"""A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it."""
+"""Positive duration in whole 24-hour days, for policies such as bucket expiration."""
 
 class DigitaloceanPostgres(TypedDict):
-    """DigitalOcean Managed PostgreSQL in a DigitalOcean region."""
+    """DigitalOcean Managed PostgreSQL. The engine can provision databases without schema, queue, or stream reconciliation."""
 
     credential: NotRequired[str | None]
     region: str
@@ -357,7 +357,7 @@ class DigitaloceanServer(TypedDict):
     """A Droplet size and its optional region, resolved from DigitalOcean's current offerings."""
 
     credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
+    """Credential variable prefix for DigitalOcean."""
     region: NotRequired[str | None]
     """A region slug. Omit it to discover the size in every offered region."""
     size: str
@@ -369,13 +369,13 @@ class DigitaloceanZone(TypedDict):
 
 class Disk(TypedDict):
     attachment: NotRequired[DiskAttachment | None]
-    """Attach the disk to this machine after verifying native ownership and locality."""
+    """Machine attachment for the disk. The machine and disk must have compatible provider accounts and locations."""
     credential: NotRequired[str | None]
-    """Credential prefix for this disk. Omit to use the account selected by its scope."""
+    """Credential variable prefix for the disk. Omit to use the account selected by `scope`."""
     name: str
     placement: NotRequired[DiskPlacement | None]
     scope: MachineId
-    """Machine capacity declaration identifying this disk's provider and location. The disk can outlive the machine."""
+    """Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine."""
     source: DiskSource
 
 class DiskAttachment(TypedDict):
@@ -425,108 +425,114 @@ class DiskSourceRestoreDiskFields(TypedDict):
     snapshot: str
 
 class Docker(TypedDict):
-    """Docker of this computer, as a writer departs from the engine's own choices."""
+    """Configuration for Docker on the development computer."""
 
     cpus: NotRequired[int | None]
-    """Processors for the Linux guest on macOS. Lima chooses the initial count when omitted."""
+    """Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default."""
     memory: NotRequired[Size | None]
-    """Memory for the Linux guest on macOS. Lima chooses the initial size when omitted."""
+    """Memory for the Linux guest on macOS. Omit to use Lima's default."""
     start: NotRequired[DockerStart | None]
-    """When Docker starts, where the engine starts it on first use otherwise."""
+    """Automatic Docker startup policy. Omit to start Docker on first use."""
 
 type DockerStart = Literal["login"]
-"""When Docker of this computer starts, as a writer departs from its start on first use."""
+"""Automatic Docker startup policy for the development computer."""
 
 class Document(TypedDict):
-    """One backend as its definition printed it, holding what its writer stated and nothing else."""
+    """Backend definition containing apps, environments, and defaults shared across deployments."""
 
     apps: NotRequired[Sequence[App]]
-    """Apps of the backend, each of which every environment runs unless it narrows its apps."""
+    """Apps defined in this backend. Named environments run every app by default."""
     backend: str
-    """Name of the backend, which marks everything made for it."""
+    """Backend name used to identify its deployments and resources."""
     delivery: NotRequired[github.Delivery | None]
     """How a code host promotes revisions and manages previews for this backend."""
     environments: NotRequired[Sequence[Environment]]
-    """Environments of the backend beside `local`."""
-    forms: NotRequired[Sequence[Form]]
-    """Default hosted services for environments. Each environment may override a category."""
+    """Named deployment environments, such as staging and production."""
+    hosted: NotRequired[Sequence[HostedService]]
+    """Default hosted services by resource category. Named environments can override individual categories."""
     local: NotRequired[Local]
-    """This computer, an environment every backend has whether or not it is stated."""
+    """Configuration for running the backend on the development computer."""
     network: NotRequired[Network | None]
     """Private connectivity shared across machines and CI."""
     schema: str
-    """Release that printed this document."""
+    """Definition schema version emitted by the SDK."""
     state: NotRequired[Bucket | None]
-    """An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host."""
+    """Existing dedicated bucket for remote state. It must support conditional object writes and be separate from the backup bucket."""
     telemetry: NotRequired[Telemetry | None]
     """Default OpenTelemetry export destination for application processes."""
     timeout: NotRequired[Duration | None]
-    """How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
+    """Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation."""
 
-    Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
-    """
+class Dotnet(TypedDict):
+    """Build settings for a .NET project."""
+
+    build: NotRequired[Sequence[str] | None]
+    """Custom build command run after restore. Replaces `dotnet publish`."""
+    cache: NotRequired[Sequence[str]]
+    """Cache directories relative to the repository root, preserved between builds."""
+    env: NotRequired[Mapping[str, str | Setting]]
+    """Build environment variables mapped to plain app settings by setting key."""
+    project: str
+    """Project file path relative to the repository root."""
 
 type Duration = str
-"""A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
-
-A day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.
-"""
+"""Positive duration with microsecond precision. Accepts compact values such as `2d`, `30s`, and `1h 30m`, as well as ISO 8601 values such as `PT30S`. A day is 24 hours. Use fixed units such as days or hours."""
 
 type Endpoint = str
 
 class Environment(TypedDict):
-    """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives."""
+    """Deployment environment with its own machines, services, application settings, and routes."""
 
     apps: NotRequired[Sequence[AppId] | None]
-    """Apps of the backend that run here, at least one: every app unless stated."""
+    """Nonempty list of apps to run in this environment. Omit to run every app in the backend."""
     backup: NotRequired[Bucket | None]
-    """Bucket every stateful part of this environment backs up into, where the plan warns of none."""
+    """Existing bucket for database recovery copies. Required when `backupPolicy` is set."""
     backupPolicy: NotRequired[BackupPolicy | None]
     """Scheduled backup frequency and retained copies."""
     containers: NotRequired[Sequence[Container]]
-    """Containers of this environment."""
+    """Containers deployed in this environment."""
     daemons: NotRequired[Sequence[Daemon]]
-    """Programs a host's supervisor runs here."""
-    forms: NotRequired[Sequence[Form]]
-    """Form of each category where it differs here from the backend's `forms`."""
+    """Programs to run under the host service manager."""
+    hosted: NotRequired[Sequence[HostedService]]
+    """Hosted service overrides by resource category. Categories omitted here inherit the backend defaults."""
     id: EnvironmentId
-    """Identity of this environment: `environment:` and the name its writer chose, which is never `local`."""
+    """Environment name. The serialized ID starts with `environment:`. `local` is reserved for development."""
     ingress: NotRequired[Ingress | None]
     """Stable entry point for routes in this environment."""
     instances: NotRequired[Sequence[Instance]]
-    """Instances that need their own values, each replacing the instance its member derives here."""
+    """Named service instances that can serve requests from more than one app."""
     label: NotRequired[str | None]
-    """Name prefixing each of its names, so it shares a zone and a list of routes with another environment."""
+    """Label added to route subdomains so environments can share a DNS zone."""
     machineAssets: NotRequired[Sequence[Asset]]
     """Disks, snapshots, addresses, and images owned independently of any machine."""
     machines: NotRequired[Sequence[Machine]]
-    """Machines this environment places things on, each stated whole here and in no other environment."""
-    members: NotRequired[Sequence[Member]]
-    """Member serving each category in place of the catalog's default."""
+    """Machines available to this environment. Each machine belongs to one environment."""
     networks: NotRequired[Sequence[VirtualNetwork]]
     """Private address spaces, subnet membership and static routes. Each network has its own routing table."""
     place: NotRequired[Sequence[Place]]
-    """Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records."""
+    """Explicit workload and service placement rules. Omit a rule to let the engine choose placement."""
     postgres: NotRequired[Mapping[str, PostgresSetting]]
-    """Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute unless stated."""
+    """Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default."""
     prometheus: NotRequired[Sequence[Scrape]]
     """Prometheus endpoints to scrape while observing the environment."""
     retireMachines: NotRequired[Sequence[RetireMachine]]
-    """Recorded machines to retire. Omitting a machine from the deployment never retires it."""
+    """Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place."""
     routes: NotRequired[Sequence[Route]]
-    """Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives."""
+    """Explicit hostname and path mappings for app processes, containers, and identity endpoints."""
     scheduling: NotRequired[Scheduling]
-    """Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated."""
+    """Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine."""
     secretConfig: NotRequired[str | None]
-    """Name of the selected secrets configuration. When omitted the environment's own name is used."""
+    """Secrets configuration name. Defaults to the environment name."""
+    selfHosted: NotRequired[Sequence[SelfHostedService]]
+    """Overrides for default self-hosted service implementations."""
     settings: NotRequired[Sequence[Override]]
-    """Values of an app's plain settings here, one row per app."""
+    """Plain setting overrides, grouped by app. Secret settings come from the secret store."""
     telemetry: NotRequired[Telemetry | None]
     """Override the telemetry collector for this environment."""
     window: NotRequired[Window | None]
-    """Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated."""
+    """UTC maintenance window for operations that pause writes."""
     zone: NotRequired[Zone | None]
-    """Zone its routes, its directory, and its mail answer under, where a route names no zone of its own."""
+    """Default DNS zone for routes that omit their own zone."""
 
 type ExistingPolicy = Literal["observe", "adopt", "resize"]
 
@@ -545,49 +551,26 @@ class ExtensionNameVersion(TypedDict):
 
 type _FilesFrom = Base
 Files = TypedDict("Files", {"folder": str, "from": NotRequired[_FilesFrom | None]})
-"""A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
-
-type Form = FormAwsRds | FormAzureFlexibleServer | FormGoogleCloudSql | FormDigitaloceanPostgres | FormAwsObjectStorage | FormDigitaloceanSpaces | Literal["cloudflare.r2", "doppler.project"]
-"""A hosted service selected for an app resource or the backend. Each regional service names the scope of its own provider."""
-
-type _FormAwsRdsAwsRds = AwsRds
-FormAwsRds = TypedDict("FormAwsRds", {"aws.rds": _FormAwsRdsAwsRds})
-
-type _FormAzureFlexibleServerAzureFlexibleServer = AzureFlexibleServer
-FormAzureFlexibleServer = TypedDict("FormAzureFlexibleServer", {"azure.flexibleServer": _FormAzureFlexibleServerAzureFlexibleServer})
-
-type _FormGoogleCloudSqlGoogleCloudSql = GoogleCloudSql
-FormGoogleCloudSql = TypedDict("FormGoogleCloudSql", {"google.cloudSql": _FormGoogleCloudSqlGoogleCloudSql})
-
-type _FormDigitaloceanPostgresDigitaloceanPostgres = DigitaloceanPostgres
-FormDigitaloceanPostgres = TypedDict("FormDigitaloceanPostgres", {"digitalocean.postgres": _FormDigitaloceanPostgresDigitaloceanPostgres})
-
-type _FormAwsObjectStorageAwsObjectStorage = ObjectStorage
-FormAwsObjectStorage = TypedDict("FormAwsObjectStorage", {"aws.objectStorage": _FormAwsObjectStorageAwsObjectStorage})
-"""Amazon S3 for app object storage in an AWS region."""
-
-type _FormDigitaloceanSpacesDigitaloceanSpaces = ObjectStorage
-FormDigitaloceanSpaces = TypedDict("FormDigitaloceanSpaces", {"digitalocean.spaces": _FormDigitaloceanSpacesDigitaloceanSpaces})
-"""DigitalOcean Spaces for app object storage in a DigitalOcean region."""
+"""Static files served from the repository or from a build output directory."""
 
 class GitHubDelivery(TypedDict):
-    """GitHub delivery settings. An omitted repository and branch use the repository origin and its default branch."""
+    """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
 
     branch: NotRequired[str | None]
     """Production branch, using the repository's default when omitted."""
     drift: NotRequired[Cron5 | None]
     """Cron schedule for GitHub Actions to inspect drift and expire previews."""
     preview: NotRequired[PreviewPolicy | None]
-    """Isolated deployments for open pull requests and when to retire them."""
+    """Preview deployments for open pull requests and their expiration policy."""
     production: EnvironmentId
-    """Environment to promote after a revision reaches the production branch."""
+    """Environment deployed when a revision reaches the production branch."""
     repository: NotRequired[Repository | None]
     """Repository owned by the named GitHub user or organization."""
     runner: NotRequired[str | None]
     """GitHub Actions runner label for the workflow."""
 
 class GoogleCloudSql(TypedDict):
-    """Cloud SQL for PostgreSQL in a Google Cloud project and region."""
+    """Cloud SQL for PostgreSQL in a Google Cloud project and region, available for planning."""
 
     credential: NotRequired[str | None]
     project: str
@@ -601,7 +584,7 @@ class GoogleCompute(TypedDict):
     """A Compute Engine machine type in a Google Cloud project and zone."""
 
     credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
+    """Credential variable prefix for Google Cloud."""
     machineType: str
     """The Compute Engine machine type name."""
     project: str
@@ -612,7 +595,7 @@ class GoogleCompute(TypedDict):
 class GoogleDnsZone(TypedDict):
     credential: NotRequired[str | None]
     id: ZoneId
-    """The identity of the zone, including its domain."""
+    """Zone domain, serialized as `zone:<domain>`."""
     managedZone: str
     """The managed zone name or ID inside the project."""
     project: str
@@ -631,17 +614,40 @@ class GoogleLaunch(TypedDict):
     """The SSH user enrolled through instance metadata."""
 
 type HostIdentity = HostIdentityHostKey | HostIdentityHostAuthority
-"""What a machine proves its identity by, in OpenSSH form."""
+"""OpenSSH host verification by pinned key or certificate authority."""
 
 class HostIdentityHostKey(TypedDict):
-    """The host key it presents."""
+    """Expected OpenSSH host public key."""
 
     hostKey: str
 
 class HostIdentityHostAuthority(TypedDict):
-    """Public key of the authority that signs its host certificate."""
+    """OpenSSH public key of the authority trusted to sign host certificates."""
 
     hostAuthority: str
+
+type HostedService = HostedServiceAwsRds | HostedServiceAzureFlexibleServer | HostedServiceGoogleCloudSql | HostedServiceDigitaloceanPostgres | HostedServiceAwsObjectStorage | HostedServiceDigitaloceanSpaces | Literal["cloudflare.r2", "doppler.project"]
+"""Hosted service for a resource category. Regional offerings specify their own provider and region."""
+
+type _HostedServiceAwsRdsAwsRds = AwsRds
+HostedServiceAwsRds = TypedDict("HostedServiceAwsRds", {"aws.rds": _HostedServiceAwsRdsAwsRds})
+
+type _HostedServiceAzureFlexibleServerAzureFlexibleServer = AzureFlexibleServer
+HostedServiceAzureFlexibleServer = TypedDict("HostedServiceAzureFlexibleServer", {"azure.flexibleServer": _HostedServiceAzureFlexibleServerAzureFlexibleServer})
+
+type _HostedServiceGoogleCloudSqlGoogleCloudSql = GoogleCloudSql
+HostedServiceGoogleCloudSql = TypedDict("HostedServiceGoogleCloudSql", {"google.cloudSql": _HostedServiceGoogleCloudSqlGoogleCloudSql})
+
+type _HostedServiceDigitaloceanPostgresDigitaloceanPostgres = DigitaloceanPostgres
+HostedServiceDigitaloceanPostgres = TypedDict("HostedServiceDigitaloceanPostgres", {"digitalocean.postgres": _HostedServiceDigitaloceanPostgresDigitaloceanPostgres})
+
+type _HostedServiceAwsObjectStorageAwsObjectStorage = ObjectStorage
+HostedServiceAwsObjectStorage = TypedDict("HostedServiceAwsObjectStorage", {"aws.objectStorage": _HostedServiceAwsObjectStorageAwsObjectStorage})
+"""Amazon S3 for app object storage in an AWS region."""
+
+type _HostedServiceDigitaloceanSpacesDigitaloceanSpaces = ObjectStorage
+HostedServiceDigitaloceanSpaces = TypedDict("HostedServiceDigitaloceanSpaces", {"digitalocean.spaces": _HostedServiceDigitaloceanSpacesDigitaloceanSpaces})
+"""DigitalOcean Spaces for app object storage in a DigitalOcean region."""
 
 class HostingerLaunch(TypedDict):
     """Order and set up a prepaid VPS in the selected data center."""
@@ -657,28 +663,28 @@ class HostingerVps(TypedDict):
     """A VPS plan in the Hostinger billing catalog."""
 
     credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
+    """Credential variable prefix for Hostinger."""
     dataCenter: NotRequired[int | None]
     """The VPS data center ID. Omit it to discover every VPS data center the account can see."""
     plan: str
     """The billing catalog item ID of the VPS plan."""
 
 type Http = str
-"""Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`."""
+"""HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`."""
 
 class Identity(TypedDict):
-    """The roles an app holds at its environment's directory beside a resource server's, each stated by its field."""
+    """Identity provider registration for an app or native client."""
 
     callback: NotRequired[str | None]
-    """Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app."""
+    """Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE."""
     native: NotRequired[Sequence[Redirect]]
-    """Redirects of a native client, given a client of its own where it lists one: none unless stated."""
+    """Redirect URIs for an optional separate native client."""
 
 class Image(TypedDict):
-    """An image a consumer builds by its own means, the one escape from the bases."""
+    """Prebuilt container image."""
 
     reference: str
-    """The image, named by digest."""
+    """Container image reference pinned by digest."""
 
 type IncusEndpoint = IncusEndpointUnix | IncusEndpointHttps
 
@@ -702,7 +708,7 @@ class IncusLaunch(TypedDict):
     user: NotRequired[UserName]
 
 class IncusMachine(TypedDict):
-    """Capacity borrowed from an Incus project."""
+    """Virtual machine capacity in an Incus project."""
 
     cpus: NotRequired[int | None]
     credential: NotRequired[str | None]
@@ -721,21 +727,21 @@ class Ingress(TypedDict):
     """Time to live for managed DNS records, in seconds."""
 
 class Instance(TypedDict):
-    """An instance a writer names, for a part that needs its own values."""
+    """Named service instance. Assign resources to it with `serves` and select its location with a placement rule."""
 
     id: InstanceId
-    """Identity of this instance: `instance:` and the name its writer chose, its part no part of it."""
+    """Unique instance name within its environment. The serialized ID starts with `instance:`."""
     major: NotRequired[int | None]
-    """Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its provider serves it."""
+    """Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider."""
     move: NotRequired[Move | None]
-    """Method of the move a change of its machine or form takes, in place of the method the plan derives."""
-    part: Part
-    """Part it runs, by the word of its request's builder."""
+    """Data-transfer method when changing the instance's machine or provider. Available only in named environments."""
     serves: NotRequired[Sequence[InstanceServesItemQueue | AppId] | None]
-    """Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated."""
+    """Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL."""
+    service: ResourceKind
+    """Resource category this instance serves, such as `postgres` or `bucket`."""
 
 class InstanceServesItemQueue(TypedDict):
-    """A queue the backend owns, as `needs` prints it."""
+    """Named queue whose receiver has no PostgreSQL request. Assign the receiving app to place a queue that uses its database."""
 
     queue: ReadOnly[QueueName]
 
@@ -749,56 +755,58 @@ type Ipv6Net = str
 """An IPv6 address with prefix length"""
 
 class Keep(TypedDict):
-    """How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts as ready, and how it stops."""
+    """Startup, restart, readiness, and shutdown settings for a daemon or container."""
 
     attempts: NotRequired[Attempts]
-    """How many starts its supervisor tries: no limit unless stated."""
+    """Maximum number of start attempts. Unlimited by default."""
     ready: NotRequired[Ready | None]
-    """When a started thing counts as ready, where none makes it ready once started."""
+    """Readiness probe. A daemon or container is ready at startup by default."""
     restart: NotRequired[Restart | None]
-    """Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and never for an ephemeral one, unless stated."""
+    """Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run once by default."""
     start: NotRequired[Start | None]
-    """When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or expiring container, and at a stated act alone for an ephemeral one, unless stated."""
+    """Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request."""
     stop: NotRequired[Stop]
-    """How it is stopped."""
+    """Shutdown signal and grace period."""
 
 type Lifetime = Literal["ephemeral", "stable"] | LifetimeExpiring
-"""When a container stops existing."""
+"""When the engine removes a container."""
 
 class LifetimeExpiring(TypedDict):
-    """Removed once a time passes, which a stated condition renews."""
+    """Remove when the lifetime expires. The renewal rule can extend it."""
 
     expiring: LifetimeExpiringFields
 
 class LifetimeExpiringFields(TypedDict):
     renew: NotRequired[Renew | None]
-    """What renews that time."""
+    """Event that renews the container's lifetime."""
     time: Duration
-    """Time until it is removed."""
+    """Lifetime before automatic removal."""
 
 class Limits(TypedDict):
-    """Resources a daemon may hold."""
+    """Resource limits for a native service."""
 
     cpus: NotRequired[int | None]
-    """Processors it may use."""
+    """Maximum CPU allocation."""
     files: NotRequired[int | None]
-    """Files it may hold open."""
+    """Maximum open file descriptors."""
     memory: NotRequired[Size | None]
-    """Memory it may hold."""
+    """Maximum memory usage."""
 
 class Local(TypedDict):
-    """What runs on this computer, the one implied machine of the environment every backend has."""
+    """Development configuration for the computer running the engine."""
 
     containers: NotRequired[Sequence[Container]]
-    """Containers this computer runs."""
+    """Containers to run on the development computer."""
     daemons: NotRequired[Sequence[Daemon]]
-    """Programs the supervisor of this computer runs directly."""
+    """Programs to run under the development computer's service manager."""
     docker: NotRequired[Docker]
-    """Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts."""
-    members: NotRequired[Sequence[Member]]
-    """Service engines to use on this computer in place of catalog defaults."""
+    """Docker startup and macOS Linux guest settings."""
+    instances: NotRequired[Sequence[Instance]]
+    """Named local service instances. Individual requests without an assignment get their own instance."""
     postgres: NotRequired[Mapping[str, PostgresSetting]]
-    """Server-start settings for PostgreSQL instances on this computer, `idle_in_transaction_session_timeout` one minute unless stated."""
+    """Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default."""
+    selfHosted: NotRequired[Sequence[SelfHostedService]]
+    """Overrides for default self-hosted service implementations on the development computer."""
 
 class Logs(TypedDict):
     """Log file limits for a Docker container or a launchd job."""
@@ -806,50 +814,47 @@ class Logs(TypedDict):
     maxFiles: NotRequired[int]
     """Maximum number of files including the active log. By default only the active log remains."""
     maxSize: NotRequired[Size]
-    """Size at which a file rotates: 50 MB unless stated."""
+    """Log size before rotation. Defaults to 50 MB."""
 
 class Machine(TypedDict):
-    """A machine of an environment, and what it runs on."""
+    """Machine available for deployment in an environment."""
 
     capacity: Capacity
-    """What it runs on: a server a provider rents, or a machine a project owns."""
+    """Provider offering or existing machine reached over SSH."""
     connection: NotRequired[MachineConnection]
-    """How SSH to it opens, where it departs from the key of the secret store and a direct route."""
+    """SSH authentication, host verification, routing, and connection settings."""
     id: MachineId
-    """Identity of this machine: `machine:` and the name its writer chose."""
+    """Unique machine name within the backend. The serialized ID starts with `machine:`."""
     server: NotRequired[Server | None]
-    """An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering."""
+    """Provider server to create or use. Without this field, provider capacity describes an offering for planning only."""
 
 class MachineConnection(TypedDict):
-    """How SSH to a machine opens."""
+    """SSH authentication, host verification, and connection settings."""
 
     algorithms: NotRequired[SshAlgorithms]
-    """Algorithms offered to the machine, by their SSH names and most preferred first."""
+    """SSH algorithm preferences, ordered from most preferred to least preferred."""
     host: NotRequired[HostIdentity | None]
-    """What the machine proves itself by. Unless stated, the first `apply` learns its host key and later ones require it."""
+    """Expected SSH host key or certificate authority. Omit to record the host key on the first apply and require it on later connections."""
     identity: NotRequired[SshIdentity | None]
-    """What signs the login. Unless stated, it is the private key the secret store holds by machine name."""
+    """SSH login identity. Defaults to the private key stored under the machine name."""
     jump: NotRequired[MachineId | None]
-    """Machine of this environment to connect through."""
+    """Machine in this environment to use as an SSH jump host."""
     keepalive: NotRequired[Duration]
-    """Silence after which the machine is asked whether it still answers: 15 seconds unless stated."""
+    """Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds."""
     sessions: NotRequired[int | None]
-    """Commands and streams open on it at once: as many as the work needs unless stated. OpenSSH accepts 10 by its own `MaxSessions`."""
+    """Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit."""
     timeout: NotRequired[Duration]
-    """Longest wait for one connection to open and log in: 30 seconds unless stated."""
+    """Timeout for connecting and authenticating. Defaults to 30 seconds."""
     unanswered: NotRequired[int]
-    """Unanswered questions that end the connection: 3 unless stated."""
+    """Consecutive unanswered keepalives before disconnecting. Defaults to 3."""
 
 class MachineImage(TypedDict):
     machine: MachineId
-    """A stopped machine whose boot image is captured."""
+    """Stopped machine whose boot disk becomes the image."""
     name: str
 
-type Member = Literal["redis", "rustfs"]
-"""A member of the catalog that serves its category in place of the category's default."""
-
 type Move = Literal["physical", "logical", "copy", "import"]
-"""How a stateful instance moves to another machine or form, from the closed set a writer states one from."""
+"""Data-transfer method for a stateful service changing machines or providers."""
 
 class Nat(TypedDict):
     address: NotRequired[str | None]
@@ -857,12 +862,12 @@ class Nat(TypedDict):
     existing: NotRequired[str | None]
     """Native identity of an existing NAT gateway to adopt."""
     size: NotRequired[int | None]
-    """Provider plan capacity, for providers that require a sized gateway."""
+    """DigitalOcean NAT gateway size. Required when creating a gateway."""
     uplink: NotRequired[Ipv4Net | None]
-    """A separate provider subnet with public egress when the gateway must live outside this private subnet."""
+    """Separate public subnet for providers that place NAT gateways outside the private subnet. Leave unset for DigitalOcean."""
 
 type Network = NetworkTailscaleTailnet | NetworkNetbirdNetwork
-"""Private access over an existing overlay. Independent of cloud and container networking."""
+"""Private connectivity over an existing overlay network."""
 
 type _NetworkTailscaleTailnetFields = NetworkTailscaleTailnetFields
 NetworkTailscaleTailnet = TypedDict("NetworkTailscaleTailnet", {"tailscale.tailnet": _NetworkTailscaleTailnetFields})
@@ -880,7 +885,7 @@ class NetworkNetbirdNetworkFields(TypedDict):
     """Management API root, including its API path. Hosted and self-managed endpoints use the same contract."""
 
 type NetworkProvider = NetworkProviderAwsVpc | NetworkProviderAzureVirtualNetwork | NetworkProviderDigitaloceanVpc | NetworkProviderGoogleVpc
-"""The provider, account and location of a private network. Supply an existing network ID to adopt it."""
+"""Cloud provider, account, and location of the private network. Supply an existing ID to adopt a network."""
 
 type _NetworkProviderAwsVpcFields = NetworkProviderAwsVpcFields
 NetworkProviderAwsVpc = TypedDict("NetworkProviderAwsVpc", {"aws.vpc": _NetworkProviderAwsVpcFields})
@@ -917,24 +922,24 @@ class NetworkProviderGoogleVpcFields(TypedDict):
     project: str
 
 class ObjectStorage(TypedDict):
-    """Object storage a provider hosts for apps in one region."""
+    """Regional hosted object storage configuration for app buckets."""
 
     credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
+    """Credential variable prefix for the provider account."""
     region: str
-    """The provider's name of the region."""
+    """Provider region for the bucket."""
 
 class Objects(TypedDict):
-    """A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin key and held by every form of object storage."""
+    """Object storage bucket with optional sharing, public reads, expiration, and object locks."""
 
     expire: NotRequired[Days | None]
-    """Time in whole days after which an object expires: never unless stated."""
+    """Expire objects after this many whole days. Omit to keep objects until deleted."""
     lock: NotRequired[bool]
-    """Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated."""
+    """Prevent app credentials from deleting or replacing stored objects. Defaults to `false`."""
     name: NotRequired[str]
-    """Name of the bucket, under which the backend owns it."""
+    """Shared bucket name. Omit to create a bucket private to the app."""
     public: NotRequired[bool]
-    """Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated."""
+    """Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`."""
 
 type Once = bool | OnceSeed
 
@@ -947,60 +952,54 @@ class OnceSeedFields(TypedDict):
 type OtlpProtocol = Literal["grpc", "http/protobuf", "http/json"]
 
 class Override(TypedDict):
-    """Values of one app's plain settings in an environment."""
+    """Overrides for one app's plain settings in an environment."""
 
     app: AppId
-    """The app whose settings it overrides."""
+    """App receiving the overrides."""
     values: Mapping[str, str]
-    """Text of each plain setting it overrides, by the setting's key."""
+    """Replacement values keyed by the app's declared setting names."""
 
 class Package(TypedDict):
-    """A package of a Node or Python workspace, or a .NET project, and how its build departs from its base's own."""
+    """Build settings for a package in a Node.js or Python workspace."""
 
     build: NotRequired[Sequence[str] | None]
-    """Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build."""
+    """Custom build command run after installing workspace dependencies. Replaces the default build command."""
     cache: NotRequired[Sequence[str]]
-    """Folders kept between builds, each from the repository's root."""
+    """Cache directories relative to the repository root, preserved between builds."""
     env: NotRequired[Mapping[str, str | Setting]]
-    """Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key."""
+    """Build environment variables mapped to plain app settings by setting key."""
     folder: str
-    """Folder, from the repository's root, or for .NET its project file."""
-
-type Part = Literal["postgres", "bucket", "cache", "kv", "stream", "identity"]
-"""Part a request names by its builder's word, passed uncalled.
-
-An instance runs one, and a place row places the instance its requests derive. A queue is none, since its share sits on PostgreSQL.
-"""
+    """Package directory relative to the repository root."""
 
 class Place(TypedDict):
-    """Where a thing of an environment runs, and how many copies run."""
+    """Placement rule for a workload or service instance, including its eligible destinations and replica count."""
 
-    on: NotRequired[MachineId | Sequence[MachineId] | Form | None]
-    """Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated."""
+    on: NotRequired[MachineId | Sequence[MachineId] | HostedService | None]
+    """Eligible machines or a hosted service in the same category. Omit to use the configured hosted service or all machines in the environment."""
     replicas: NotRequired[int | None]
-    """How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated."""
-    thing: ProcessReference | ContainerId | DaemonId | InstanceId | Part
-    """What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance."""
+    """Total copies of a continuous process. Omit to run one per eligible machine. Other workloads support one copy. Hosted services manage their own replicas."""
+    workload: ProcessReference | ContainerId | DaemonId | InstanceId | ResourceKind
+    """Process, container, daemon, named instance, or resource category to place."""
 
 class Postgres(TypedDict):
-    """A request of a PostgreSQL database."""
+    """PostgreSQL database with its own connection settings, schema, and limits."""
 
     extensions: NotRequired[Sequence[Extension]]
-    """Extensions the database creates, each named once."""
+    """PostgreSQL extensions to install. List each extension once."""
     limits: NotRequired[PostgresLimits]
-    """Share of its server the database may hold."""
+    """Limits for this database's use of its PostgreSQL server."""
     settings: NotRequired[Mapping[str, PostgresSetting]]
     """Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration."""
     structure: NotRequired[str | Structure | None]
-    """Wanted structure of the database, written as its folder alone or with the hazards a change may carry."""
+    """Desired schema, specified by a SQL folder path or a schema configuration with allowed changes."""
 
 class PostgresLimits(TypedDict):
-    """Share of a PostgreSQL server one database may hold."""
+    """Connection and temporary disk space limits for one PostgreSQL database."""
 
     reservedConnections: NotRequired[int]
-    """Connections to the server kept for direct sessions beyond one for each replica of its app, one unless stated."""
+    """Extra direct connections reserved beyond one per app replica. Defaults to one."""
     tempFilePercent: NotRequired[int | None]
-    """Percent of the disk's free space its queries may fill with temporary files, divided among its sessions. Unless stated, the sessions of every database share half of the free space."""
+    """Percentage of free disk space available for temporary query files, divided among sessions. By default, all databases share half of the free space."""
 
 type PostgresSetting = str | int | bool
 """A PostgreSQL setting. Use text for units, lists, decimal values and other PostgreSQL syntax."""
@@ -1012,42 +1011,42 @@ class PreviewPolicy(TypedDict):
     """Maximum lifetime from pull request creation."""
 
 class Process(TypedDict):
-    """A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits."""
+    """Application process or one-time task. Continuous processes restart after exit."""
 
     cpus: NotRequired[int | None]
-    """Processors one copy needs, and may use: no limit unless stated."""
+    """CPUs requested and limited per replica. Omit for no limit."""
     entry: NotRequired[Sequence[str] | None]
-    """Arguments it runs, the first a program or a file of app code inside the built app: its base's entry unless stated."""
+    """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
     gpus: NotRequired[int | None]
-    """GPUs one copy needs: none unless stated."""
+    """Number of GPUs required per replica. Omit to request none."""
     keep: NotRequired[Steady]
-    """When a copy counts as ready, and how it stops: ready once started unless stated."""
+    """Readiness criteria and shutdown behavior."""
     memory: NotRequired[Size | None]
-    """Memory one copy needs, and may hold: no limit unless stated."""
+    """Memory requested and limited per replica. Omit for no limit."""
     once: NotRequired[Once]
-    """Run continuously, once per release, or once for the database named by an app-local PostgreSQL request."""
+    """Choose continuous execution, a task that runs once per release, or a seed task for an app-local PostgreSQL request."""
     port: NotRequired[int | None]
-    """Port it listens on, which a route reaches: none unless stated, so no route reaches it."""
+    """Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port."""
 
 class ProcessReference(TypedDict):
-    """A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns."""
+    """Reference to a process by app and process name. Use it in route and placement definitions."""
 
     app: AppId
-    """The app that declares it."""
+    """App that declares the process."""
     process: str
-    """Its name under that app's `processes`."""
+    """Process name as declared in the app's `processes` map."""
 
 type _QueueDatabase = str | RequestPostgres
 type _QueueFrom = str | RequestPostgres
 type _QueueRetention = Duration
 Queue = TypedDict("Queue", {"database": NotRequired[_QueueDatabase], "from": NotRequired[_QueueFrom], "name": NotRequired[ReadOnly[str]], "retention": NotRequired[_QueueRetention]})
-"""A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where it states a name, and its app's alone otherwise."""
+"""Job queue options, including identity, retention, and transactional database selection."""
 
 class QueueName(Queue):
     name: ReadOnly[str]
 
 type Ready = Literal["notify"] | ReadyHttpWithin | ReadyTcpWithin | ReadyExecWithin
-"""When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
+"""When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
 
 class ReadyHttpWithin(TypedDict):
     """Ready once an HTTP request answers."""
@@ -1074,15 +1073,15 @@ class ReadyExecWithin(TypedDict):
     """How long a start may take to pass its probe: 60 seconds unless stated."""
 
 class Receive(TypedDict):
-    """A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in."""
+    """Receiver for a named queue. Jobs run in the app's chosen PostgreSQL database."""
 
     database: NotRequired[str | RequestPostgres | None]
-    """The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key."""
+    """This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request."""
     queue: ReceiveQueue
-    """The queue, as `needs` prints its value."""
+    """Named queue this app receives from."""
 
 class ReceiveQueue(TypedDict):
-    """The queue, as `needs` prints its value."""
+    """Named queue this app receives from."""
 
     queue: ReadOnly[QueueName]
 
@@ -1090,14 +1089,14 @@ type Redirect = str
 """A redirect of a native client: an absolute URI of its own scheme or of `https`, or of `http` to `localhost` or a loopback address."""
 
 type Renew = Literal["activity"]
-"""What renews an expiring container's time."""
+"""Events that renew the lifetime of an expiring container."""
 
 class Repository(TypedDict):
     name: str
     owner: str
 
 type Request = RequestPostgres | RequestBucket | Literal["cache", "kv", "queue"] | RequestStream | RequestQueue | RequestReceive | RequestIdentity | ProcessReference
-"""A service share or process reference. An unnamed share is private to its app. A named bucket or queue belongs to the backend."""
+"""Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend."""
 
 class RequestPostgres(TypedDict):
     """A PostgreSQL database."""
@@ -1105,27 +1104,27 @@ class RequestPostgres(TypedDict):
     postgres: Postgres
 
 class RequestBucket(TypedDict):
-    """A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise."""
+    """Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app."""
 
     bucket: Objects
 
 class RequestStream(TypedDict):
-    """A stream, with how long it keeps an entry no group read."""
+    """Append-only event stream with configurable retention."""
 
     stream: Stream
 
 class RequestQueue(TypedDict):
-    """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise."""
+    """Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs."""
 
     queue: ReadOnly[Queue]
 
 class RequestReceive(TypedDict):
-    """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it."""
+    """Receive and process jobs from a named queue. Exactly one app can receive from each named queue."""
 
     receive: Receive
 
 class RequestIdentity(TypedDict):
-    """The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one."""
+    """Access to the environment's identity provider. An app can validate tokens and register a client for sign-in."""
 
     identity: Identity
 
@@ -1136,59 +1135,62 @@ class ReservedAddress(TypedDict):
     resourceGroup: NotRequired[str | None]
     """Azure resource group for the public address. Omit elsewhere."""
     scope: MachineId
-    """Machine capacity identifying the provider and location of this address."""
+    """Machine declaration identifying the reserved address's provider and location."""
     source: AddressSource
 
+type ResourceKind = Literal["postgres", "bucket", "cache", "kv", "stream", "identity"]
+"""Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category."""
+
 type Restart = Literal["never", "on-failure", "always"]
-"""Whether a kept thing starts again after it exits."""
+"""Restart policy after a daemon or container exits."""
 
 class RetireMachine(TypedDict):
     capacity: Capacity
-    """The account and location of the recorded machine."""
+    """Account and location of the server to retire."""
     machine: MachineId
     providerId: str
-    """The native resource identity to retire. It must be recorded under this environment's ownership."""
+    """Provider-assigned ID of the server to retire. The environment must already manage it."""
     storage: NotRequired[StorageDisposition]
 
 class Route(TypedDict):
-    """A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory."""
+    """Map a hostname and path to an app process, container, or identity endpoint."""
 
     edge: NotRequired[cloudflare.Edge | None]
     path: NotRequired[str | None]
-    """Path from `/` it answers under, every path below it included: `/` unless stated."""
+    """URL path prefix that matches the path and its descendants. Defaults to `/`."""
     subdomain: NotRequired[str | None]
-    """Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`."""
+    """Subdomain within the DNS zone. Defaults to the zone apex for workloads and `auth` for identity."""
     target: ProcessReference | ContainerId | Literal["identity"]
-    """What it reaches, at that thing's `port`."""
+    """Process, container, or identity endpoint that receives matching requests."""
     timeout: NotRequired[Duration | None]
-    """How long the reverse proxy waits for an answer: its member's own unless stated."""
+    """Time the reverse proxy waits for an upstream response. Omit to use the proxy's default."""
     visibility: NotRequired[Visibility]
     zone: NotRequired[Zone | None]
-    """Zone it answers under, where it is another than its environment's."""
+    """DNS zone override for this route. Defaults to the environment's zone."""
 
 class Route53Zone(TypedDict):
     credential: NotRequired[str | None]
     hostedZone: str
     """The Route 53 hosted zone ID, which distinguishes zones with the same domain."""
     id: ZoneId
-    """The identity of the zone, including its domain."""
+    """Zone domain, serialized as `zone:<domain>`."""
     region: NotRequired[str | None]
     """The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint."""
 
 class S3Compatible(TypedDict):
     bucket: str
     credential: NotRequired[str | None]
-    """Prefix for this bucket's S3 credentials."""
+    """Credential variable prefix for the S3-compatible store."""
     endpoint: Endpoint
     region: str
 
 type Scheduling = Literal["machine", "cluster"]
-"""How an environment places what runs on its machines."""
+"""Scheduling mode for environment workloads."""
 
 type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence"]
 
 type Scope = Literal["user", "system"]
-"""Whose supervisor runs a daemon."""
+"""User or system service manager scope."""
 
 class Scrape(TypedDict):
     """An application or service endpoint that publishes Prometheus metrics in this environment."""
@@ -1202,15 +1204,18 @@ class Scrape(TypedDict):
     timeout: NotRequired[Duration | None]
     """Time allowed for one scrape before recording the endpoint as unavailable."""
 
+type SelfHostedService = Literal["redis", "rustfs"]
+"""Self-hosted service implementation that replaces the default for its category."""
+
 type Server = ServerExisting | ServerDigitaloceanDroplet | ServerAwsInstance | ServerGoogleInstance | ServerAzureVm | ServerHostingerOrder | ServerIncusInstance
-"""A server that supplies a machine's declared provider capacity."""
+"""Provider server to create or use for a machine."""
 
 class ServerExisting(TypedDict):
     existing: ServerExistingFields
 
 class ServerExistingFields(TypedDict):
     id: str
-    """The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID."""
+    """Provider-assigned server ID, name, or resource path in the selected account."""
     policy: NotRequired[ExistingPolicy]
     port: NotRequired[int]
     private: NotRequired[bool]
@@ -1245,18 +1250,18 @@ type _ServerIncusInstanceIncusInstance = IncusLaunch
 ServerIncusInstance = TypedDict("ServerIncusInstance", {"incus.instance": _ServerIncusInstanceIncusInstance})
 
 type Setting = SettingSetting | Literal["secret"]
-"""A setting an app reads: a plain value with its default, or a secret the secret store holds."""
+"""Application setting supplied as a plain value or retrieved from the secret store."""
 
 class SettingSetting(TypedDict):
-    """A plain value, with its default."""
+    """Plain default value that an environment can override."""
 
     setting: str
 
 type Signal = Literal["HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM", "WINCH"]
-"""A signal that asks a program to stop, by its name without `SIG`."""
+"""Shutdown signal name without the `SIG` prefix."""
 
 type Size = str
-"""A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`)."""
+"""Positive byte count. Accepts bytes or SI and IEC units such as `50 MB` and `8GiB`."""
 
 type SnapshotSource = SnapshotSourceCopyDisk | SnapshotSourceAdoptSnapshot
 
@@ -1275,30 +1280,30 @@ class SnapshotSourceAdoptSnapshotFields(TypedDict):
     scope: MachineId
 
 type Source = SourceFiles | SourceImage | Base
-"""What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest."""
+"""Application source to build, static files to serve, or an existing container image."""
 
 class SourceFiles(TypedDict):
-    """A folder served as it is."""
+    """Static files served directly or produced by an app build."""
 
     files: Files
 
 class SourceImage(TypedDict):
-    """An image built by a consumer's own means."""
+    """Existing container image pinned by digest."""
 
     image: Image
 
 class Ssh(TypedDict):
-    """A machine a project owns, reached over SSH by a user who holds passwordless sudo there, its key held in the secret store by machine name."""
+    """Existing machine reached over SSH. The login user must have passwordless sudo. By default, use the private key stored under the machine name."""
 
     host: str
-    """Its IP address or host name."""
+    """Hostname or IP address of the SSH server."""
     port: NotRequired[int]
-    """TCP port of its SSH server: 22 unless stated."""
+    """SSH port. Defaults to 22."""
     user: NotRequired[UserName]
-    """User it is reached as: `root` unless stated."""
+    """SSH username. Defaults to `root`."""
 
 class SshAlgorithms(TypedDict):
-    """SSH algorithms by kind. Those of an empty list are the engine's own choice."""
+    """SSH algorithm preferences by category. Empty lists use the engine defaults."""
 
     cipher: NotRequired[Sequence[str]]
     compression: NotRequired[Sequence[str]]
@@ -1307,30 +1312,30 @@ class SshAlgorithms(TypedDict):
     mac: NotRequired[Sequence[str]]
 
 type SshIdentity = SshIdentitySshAgent | SshIdentitySshCertificate
-"""What signs an SSH login in place of the secret store's private key alone."""
+"""Alternative SSH credentials for signing in to the machine."""
 
 class SshIdentitySshAgent(TypedDict):
-    """An identity an SSH agent holds. No private key is asked for."""
+    """Authenticate through a local SSH agent."""
 
     sshAgent: SshIdentitySshAgentFields
 
 class SshIdentitySshAgentFields(TypedDict):
     key: NotRequired[str | None]
-    """Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred."""
+    """OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent."""
     socket: NotRequired[str | None]
-    """Socket of the agent: `SSH_AUTH_SOCK` unless stated."""
+    """SSH agent socket path. Defaults to `SSH_AUTH_SOCK`."""
 
 class SshIdentitySshCertificate(TypedDict):
-    """An OpenSSH certificate of the secret store's private key."""
+    """OpenSSH user certificate for the private key stored under the machine name."""
 
     sshCertificate: SshIdentitySshCertificateFields
 
 class SshIdentitySshCertificateFields(TypedDict):
     certificate: str
-    """The certificate, as its `-cert.pub` file holds it."""
+    """Contents of the OpenSSH user certificate file, usually named `-cert.pub`."""
 
 type Start = Literal["boot", "login", "manual"]
-"""When a kept thing starts."""
+"""When a daemon or container starts."""
 
 class StaticRoute(TypedDict):
     to: IpNet
@@ -1338,40 +1343,38 @@ class StaticRoute(TypedDict):
     """The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet."""
 
 class Steady(TypedDict):
-    """How an app process is kept, as its writer departs from no probe and a stop's own defaults.
-
-    It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.
-    """
+    """Readiness and shutdown settings for an application process."""
 
     ready: NotRequired[Ready | None]
-    """When a started copy counts as ready, where none makes it ready once started."""
+    """Readiness probe. A running process is ready by default unless its source supplies a probe."""
     stop: NotRequired[Stop]
-    """How it is stopped."""
+    """Shutdown signal and grace period."""
 
 class Stop(TypedDict):
-    """How a kept thing is stopped."""
+    """Shutdown signal and time before forced termination."""
 
     signal: NotRequired[Signal | None]
-    """Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated."""
+    """Initial shutdown signal. Defaults to `TERM` or the container image's stop signal."""
     within: NotRequired[Duration]
-    """How long it may take to exit before it is killed: 10 seconds unless stated."""
+    """Grace period before forced termination. Defaults to 10 seconds."""
 
 type StorageDisposition = Literal["retain", "delete"]
 
 type _StreamFrom = str | RequestPostgres
 type _StreamRetention = Duration
-Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": NotRequired[int], "retention": NotRequired[_StreamRetention], "size": NotRequired[Size]})
+type _StreamSize = Size
+Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": NotRequired[int], "retention": NotRequired[_StreamRetention], "size": NotRequired[_StreamSize]})
 """A stream with separate retained history and an optional transactional publishing database."""
 
 class Structure(TypedDict):
-    """Wanted structure of a database: a folder of SQL in its app's folder, the hazards a change of it may carry and how long it waits for a lock."""
+    """SQL schema directory and reconciliation options."""
 
     allow: NotRequired[Sequence[SchemaRisk]]
     """Kinds of potentially destructive changes permitted when reconciling this database."""
     folder: str
-    """Folder of SQL."""
+    """SQL directory relative to the application source."""
     lockTimeout: NotRequired[Duration]
-    """How long a statement waits for a lock before it leaves the queue and tries again: 3 seconds unless stated."""
+    """Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds."""
 
 class Subnet(TypedDict):
     cidr: IpNet
@@ -1381,7 +1384,7 @@ class Subnet(TypedDict):
     """Provider availability zone or region for this subnet."""
     machines: NotRequired[Sequence[MachineId]]
     nat: NotRequired[Nat | None]
-    """Managed IPv4 outbound translation for this subnet, with an optional fixed address."""
+    """DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet."""
     routes: NotRequired[Sequence[StaticRoute]]
 
 class Telemetry(TypedDict):
@@ -1392,9 +1395,9 @@ class Telemetry(TypedDict):
     protocol: NotRequired[OtlpProtocol | None]
     """Export transport. Defaults to OTLP over HTTP with binary protobuf."""
     request: NotRequired[Size | None]
-    """Largest batch the engine sends in one request: 64 MiB unless stated."""
+    """Maximum export request size. Defaults to 64 MiB."""
     response: NotRequired[Size | None]
-    """Largest reply the engine reads: 4 MiB unless stated."""
+    """Maximum collector response size. Defaults to 4 MiB."""
     traces: NotRequired[Exporter | None]
 
 class Tunnel(TypedDict):
@@ -1408,12 +1411,12 @@ type UserName = str
 
 class VirtualNetwork(TypedDict):
     blocks: Sequence[IpNet]
-    """Disjoint IPv4 or IPv6 CIDR blocks in this routing domain."""
+    """Nonoverlapping IPv4 or IPv6 CIDR blocks for the network."""
     name: str
     operators: NotRequired[Sequence[IpNet]]
-    """Ranges that reach SSH on machines of a network this environment creates: the address of the computer applying unless stated."""
+    """CIDR ranges allowed to reach SSH on a new AWS, Azure, or Google Cloud network. Defaults to the computer running apply."""
     peers: NotRequired[Sequence[str]]
-    """Other networks in this environment with an explicit peering relationship. One declaration owns each pair."""
+    """Other networks in this environment to peer with. Declare each peering once."""
     provider: NotRequired[NetworkProvider | None]
     subnets: NotRequired[Sequence[Subnet]]
 
@@ -1423,32 +1426,32 @@ type Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 """A day of the week, by its first three letters."""
 
 class Window(TypedDict):
-    """Whole hours in UTC, on each of its weekdays, inside which a step that pauses an instance's writes runs."""
+    """Weekly UTC maintenance window for operations that pause writes."""
 
     end: int
-    """Whole UTC hour it closes at, excluded, from 0 to 23 and other than `start`, below `start` where it closes past midnight."""
+    """Exclusive end hour in UTC, from 0 through 23. An earlier end crosses midnight. Start and end must differ."""
     start: int
-    """Whole UTC hour it opens at, from 0 to 23."""
+    """Inclusive start hour in UTC, from 0 through 23."""
     weekdays: Sequence[Weekday]
-    """Weekdays it opens on, at least one."""
+    """Weekdays on which the window starts. Specify at least one."""
 
 type WorkingDirectory = str
 """A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end."""
 
 type Zone = ZoneCloudflareZone | ZoneDigitaloceanZone | ZoneAwsRoute53 | ZoneGoogleDns | ZoneAzureDns | ZoneExternalZone
-"""An existing DNS zone named by its domain and the provider locator that owns it."""
+"""Existing DNS zone and the information needed to locate it at its provider."""
 
 type _ZoneCloudflareZoneCloudflareZone = CloudflareZone
 ZoneCloudflareZone = TypedDict("ZoneCloudflareZone", {"cloudflare.zone": _ZoneCloudflareZoneCloudflareZone})
-"""A Cloudflare zone, resolved by exact domain and optional account."""
+"""Cloudflare zone located by exact domain and optional account."""
 
 type _ZoneDigitaloceanZoneDigitaloceanZone = DigitaloceanZone
 ZoneDigitaloceanZone = TypedDict("ZoneDigitaloceanZone", {"digitalocean.zone": _ZoneDigitaloceanZoneDigitaloceanZone})
-"""A DNS domain in the DigitalOcean account authorized by the credential."""
+"""DigitalOcean DNS zone in the account selected by the credentials."""
 
 type _ZoneAwsRoute53AwsRoute53 = Route53Zone
 ZoneAwsRoute53 = TypedDict("ZoneAwsRoute53", {"aws.route53": _ZoneAwsRoute53AwsRoute53})
-"""A Route 53 hosted zone, read by hosted zone ID with the AWS credential."""
+"""Amazon Route 53 hosted zone located by its hosted zone ID."""
 
 type _ZoneGoogleDnsGoogleDns = GoogleDnsZone
 ZoneGoogleDns = TypedDict("ZoneGoogleDns", {"google.dns": _ZoneGoogleDnsGoogleDns})
@@ -1459,13 +1462,13 @@ ZoneAzureDns = TypedDict("ZoneAzureDns", {"azure.dns": _ZoneAzureDnsAzureDns})
 """A public Azure DNS zone in its subscription and resource group."""
 
 class ZoneExternalZone(TypedDict):
-    """An externally managed domain, observed through DNS without a provider credential."""
+    """Domain managed outside the engine. DNS records are observed through DNS queries."""
 
     externalZone: ZoneExternalZoneFields
 
 class ZoneExternalZoneFields(TypedDict):
     id: ZoneId
-    """The identity of the zone, including its domain."""
+    """Zone domain, serialized as `zone:<domain>`."""
 
 def acme(email: str, /, *, directory: Endpoint | None | EllipsisType = ...) -> Acme:
     return zirbana._values.written({"email": email, **({"directory": directory} if not (isinstance(directory, EllipsisType)) else {})})
@@ -1486,14 +1489,14 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._
 def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     ...
 def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
-    """An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
+    """Deployable application with a source, processes, resource requests, and settings.
 
     Args:
-        name: Identity of this app: `app:` and the name its writer chose.
-        source: What the engine builds this app's image from.
-        needs: Each share of a part this app requests, under the key its code reads it by.
-        processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
-        settings: Each setting this app reads, under its key.
+        name: Unique app name within the backend. The serialized ID starts with `app:`.
+        source: Application build input, static files, or prebuilt image.
+        needs: Resource and process requests keyed by the names the app uses to access them.
+        processes: Processes keyed by name. Use a process reference in placement and route definitions.
+        settings: Application settings keyed by name. Plain values can be overridden per environment.
     """
     return zirbana._values.written({"id": AppId(zirbana._values.named("app", name, "app", "name")), "source": zirbana._values.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": zirbana._values.keyed(zirbana._values.project(needs), needs, [[None, "stream", "from"], [None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"], [None, "receive", "queue", "queue", "from"]])} if not (needs is None) else {}), **({"processes": cast(Mapping[str, zirbana._values.Row[ProcessReference]], zirbana._values.attach(zirbana._values.keyed(processes, needs, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(zirbana._values.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"settings": settings} if not (settings is None) else {})})
 
@@ -1513,10 +1516,10 @@ def node(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., ca
     """A package folder of a pnpm workspace.
 
     Args:
-        folder: Folder, from the repository's root, or for .NET its project file.
-        build: Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build.
-        cache: Folders kept between builds, each from the repository's root.
-        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+        folder: Package directory relative to the repository root.
+        build: Custom build command run after installing workspace dependencies. Replaces the default build command.
+        cache: Cache directories relative to the repository root, preserved between builds.
+        env: Build environment variables mapped to plain app settings by setting key.
     """
     return zirbana._values.written({"node": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
@@ -1524,88 +1527,88 @@ def python(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., 
     """A project folder of a uv workspace.
 
     Args:
-        folder: Folder, from the repository's root, or for .NET its project file.
-        build: Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build.
-        cache: Folders kept between builds, each from the repository's root.
-        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+        folder: Package directory relative to the repository root.
+        build: Custom build command run after installing workspace dependencies. Replaces the default build command.
+        cache: Cache directories relative to the repository root, preserved between builds.
+        env: Build environment variables mapped to plain app settings by setting key.
     """
     return zirbana._values.written({"python": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
-def dotnet(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
+def dotnet(project: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
     """A .NET project file.
 
     Args:
-        folder: Folder, from the repository's root, or for .NET its project file.
-        build: Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build.
-        cache: Folders kept between builds, each from the repository's root.
-        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+        project: Project file path relative to the repository root.
+        build: Custom build command run after restore. Replaces `dotnet publish`.
+        cache: Cache directories relative to the repository root, preserved between builds.
+        env: Build environment variables mapped to plain app settings by setting key.
     """
-    return zirbana._values.written({"dotnet": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return zirbana._values.written({"dotnet": {"project": project, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def rust(folder: str, /, *, bin: str | None | EllipsisType = ..., build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseRust:
     """A crate folder of a Cargo workspace.
 
     Args:
-        folder: Crate folder, from the repository's root.
-        bin: Binary the image runs.
-        build: Argument list run after the fetch, in place of building the binary.
-        cache: Folders kept between builds, each from the repository's root.
-        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+        folder: Crate directory relative to the repository root.
+        bin: Name of the executable to run in the image.
+        build: Custom build command run after fetching dependencies. Replaces the default binary build.
+        cache: Cache directories relative to the repository root, preserved between builds.
+        env: Build environment variables mapped to plain app settings by setting key.
     """
     return zirbana._values.written({"rust": {"folder": folder, **({"bin": bin} if not (isinstance(bin, EllipsisType)) else {}), **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def file(file: str, /) -> BinaryFile:
-    """A file the engine uploads, by its path."""
+    """Upload an executable from the specified file path."""
     return zirbana._values.written({"file": file})
 
 def s3_compatible(bucket: str, /, *, credential: str | None | EllipsisType = ..., endpoint: Endpoint, region: str) -> BucketS3Compatible:
-    """An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match.
+    """Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.
 
     Args:
-        credential: Prefix for this bucket's S3 credentials.
+        credential: Credential variable prefix for the S3-compatible store.
     """
     return zirbana._values.written({"s3.compatible": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "endpoint": endpoint, "region": region}})
 
 def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> CapacitySsh:
-    """A machine a project owns, reached over SSH.
+    """Existing machine reached over SSH.
 
     Args:
-        host: Its IP address or host name.
-        port: TCP port of its SSH server: 22 unless stated.
-        user: User it is reached as: `root` unless stated.
+        host: Hostname or IP address of the SSH server.
+        port: SSH port. Defaults to 22.
+        user: SSH username. Defaults to `root`.
     """
     return zirbana._values.written({"ssh": {"host": host, **({"port": port} if not (port is None) else {}), **({"user": user} if not (user is None) else {})}})
 
 def container(name: str, /, *, command: Sequence[str] | None | EllipsisType = ..., env: Mapping[str, str] | None = None, image: str, keep: Keep | None = None, lifetime: Lifetime | None = None, logs: Logs | None = None, port: int | None | EllipsisType = ...) -> Container:
-    """A Docker container for any purpose, with a lifetime.
+    """Standalone Docker container with its own lifetime and restart policy.
 
     Args:
-        name: Identity of this container: `container:` and the name its writer chose.
-        command: Arguments that replace its image's command, run through its image's entrypoint.
-        env: Each variable its image reads, with its value.
-        image: Image it runs.
-        keep: How it is kept running.
-        lifetime: When it stops existing: stable unless stated.
-        logs: Its output, which Docker's `json-file` driver writes and rotates.
-        port: Port it listens on, which a route to it and a `ready` probe naming no port reach.
+        name: Unique container name within its environment. The serialized ID starts with `container:`.
+        command: Command arguments replacing the image's default command. The image entry point still runs.
+        env: Environment variables passed to the container.
+        image: Container image reference.
+        keep: Startup, restart, readiness, and shutdown settings.
+        lifetime: Container removal policy. Defaults to `stable`.
+        logs: Rotation policy for Docker's `json-file` logging driver.
+        port: Listening port used by routes and readiness probes that omit a port.
     """
     return zirbana._values.written({"id": ContainerId(zirbana._values.named("container", name, "container", "name")), **({"command": command} if not (isinstance(command, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), "image": image, **({"keep": keep} if not (keep is None) else {}), **({"lifetime": lifetime} if not (lifetime is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"port": port} if not (isinstance(port, EllipsisType)) else {})})
 
 def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None | EllipsisType = ..., env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None | EllipsisType = ..., user: UserName | None | EllipsisType = ...) -> Daemon:
-    """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
+    """Native service managed by launchd on macOS or systemd on Linux.
 
     Args:
-        name: Identity of this daemon: `daemon:` and the name its writer chose.
-        after: Daemons it starts after.
-        binary: Where its program comes from: present on its host unless stated.
-        command: Program and its arguments.
-        cwd: Folder it runs in: its scope's engine folder unless stated.
-        env: Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces.
-        keep: How it is kept running.
-        limits: Resources it may hold.
+        name: Unique daemon name within its environment. The serialized ID starts with `daemon:`.
+        after: Daemons that must start before this one.
+        binary: Executable source. Defaults to a program already installed on the host.
+        command: Executable and command arguments.
+        cwd: Working directory. Defaults to the engine directory for the service's scope.
+        env: Process environment. The default `PATH` is used unless overridden here.
+        keep: Startup, restart, readiness, and shutdown settings.
+        limits: Resource limits for the daemon.
         logs: File limits for launchd on macOS. Omit on Linux, where the journal controls retention.
-        scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
-        user: User it runs as, under system scope: root unless stated.
+        scope: Service manager scope. Defaults to the user scope locally and system scope in named environments.
+        user: Username for a system service. Defaults to `root`.
     """
     return zirbana._values.written({"id": DaemonId(zirbana._values.named("daemon", name, "daemon", "name")), **({"after": cast(Sequence[DaemonId], zirbana._values.refer(after, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("daemon",))), "daemon", "after"))} if not (after is None) else {}), **({"binary": binary} if not (binary is None) else {}), "command": command, **({"cwd": cwd} if not (isinstance(cwd, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), **({"keep": keep} if not (keep is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"scope": scope} if not (isinstance(scope, EllipsisType)) else {}), **({"user": user} if not (isinstance(user, EllipsisType)) else {})})
 
@@ -1618,56 +1621,54 @@ def adopt_disk(id: str, /, *, size: Size | None | EllipsisType = ...) -> DiskSou
 def restore_disk(snapshot: str, size: Size, /) -> DiskSourceRestoreDisk:
     return zirbana._values.written({"restoreDisk": {"snapshot": snapshot, "size": size}})
 
-def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: github.Delivery | None | EllipsisType = ..., environments: Sequence[Environment] | None = None, forms: Sequence[Form] | None = None, local: Local | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
-    """One backend as its definition printed it, holding what its writer stated and nothing else.
+def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: github.Delivery | None | EllipsisType = ..., environments: Sequence[Environment] | None = None, hosted: Sequence[HostedService] | None = None, local: Local | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
+    """Backend definition containing apps, environments, and defaults shared across deployments.
 
     Args:
-        backend: Name of the backend, which marks everything made for it.
-        apps: Apps of the backend, each of which every environment runs unless it narrows its apps.
+        backend: Backend name used to identify its deployments and resources.
+        apps: Apps defined in this backend. Named environments run every app by default.
         delivery: How a code host promotes revisions and manages previews for this backend.
-        environments: Environments of the backend beside `local`.
-        forms: Default hosted services for environments. Each environment may override a category.
-        local: This computer, an environment every backend has whether or not it is stated.
+        environments: Named deployment environments, such as staging and production.
+        hosted: Default hosted services by resource category. Named environments can override individual categories.
+        local: Configuration for running the backend on the development computer.
         network: Private connectivity shared across machines and CI.
-        state: An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host.
+        state: Existing dedicated bucket for remote state. It must support conditional object writes and be separate from the backup bucket.
         telemetry: Default OpenTelemetry export destination for application processes.
-        timeout: How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
-
-            Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
+        timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
     """
-    return zirbana._values.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana._values.Declared)
+    return zirbana._values.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana._values.Declared)
 
-def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, ingress: Ingress | None | EllipsisType = ..., instances: Sequence[Instance] | None = None, label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, prometheus: Sequence[Scrape] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
-    """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.
+def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, hosted: Sequence[HostedService] | None = None, ingress: Ingress | None | EllipsisType = ..., instances: Sequence[Instance] | None = None, label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, machines: Sequence[Machine] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, prometheus: Sequence[Scrape] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., self_hosted: Sequence[SelfHostedService] | None = None, settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
+    """Deployment environment with its own machines, services, application settings, and routes.
 
     Args:
-        name: Identity of this environment: `environment:` and the name its writer chose, which is never `local`.
-        apps: Apps of the backend that run here, at least one: every app unless stated.
-        backup: Bucket every stateful part of this environment backs up into, where the plan warns of none.
+        name: Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.
+        apps: Nonempty list of apps to run in this environment. Omit to run every app in the backend.
+        backup: Existing bucket for database recovery copies. Required when `backupPolicy` is set.
         backup_policy: Scheduled backup frequency and retained copies.
-        containers: Containers of this environment.
-        daemons: Programs a host's supervisor runs here.
-        forms: Form of each category where it differs here from the backend's `forms`.
+        containers: Containers deployed in this environment.
+        daemons: Programs to run under the host service manager.
+        hosted: Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.
         ingress: Stable entry point for routes in this environment.
-        instances: Instances that need their own values, each replacing the instance its member derives here.
-        label: Name prefixing each of its names, so it shares a zone and a list of routes with another environment.
+        instances: Named service instances that can serve requests from more than one app.
+        label: Label added to route subdomains so environments can share a DNS zone.
         machine_assets: Disks, snapshots, addresses, and images owned independently of any machine.
-        machines: Machines this environment places things on, each stated whole here and in no other environment.
-        members: Member serving each category in place of the catalog's default.
+        machines: Machines available to this environment. Each machine belongs to one environment.
         networks: Private address spaces, subnet membership and static routes. Each network has its own routing table.
-        place: Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records.
-        postgres: Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute unless stated.
+        place: Explicit workload and service placement rules. Omit a rule to let the engine choose placement.
+        postgres: Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.
         prometheus: Prometheus endpoints to scrape while observing the environment.
-        retire_machines: Recorded machines to retire. Omitting a machine from the deployment never retires it.
-        routes: Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.
-        scheduling: Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.
-        secret_config: Name of the selected secrets configuration. When omitted the environment's own name is used.
-        settings: Values of an app's plain settings here, one row per app.
+        retire_machines: Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place.
+        routes: Explicit hostname and path mappings for app processes, containers, and identity endpoints.
+        scheduling: Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine.
+        secret_config: Secrets configuration name. Defaults to the environment name.
+        self_hosted: Overrides for default self-hosted service implementations.
+        settings: Plain setting overrides, grouped by app. Secret settings come from the secret store.
         telemetry: Override the telemetry collector for this environment.
-        window: Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated.
-        zone: Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.
+        window: UTC maintenance window for operations that pause writes.
+        zone: Default DNS zone for routes that omit their own zone.
     """
-    return zirbana._values.written({"id": EnvironmentId(zirbana._values.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], zirbana._values.refer(apps, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"ingress": ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"members": members} if not (members is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"prometheus": prometheus} if not (prometheus is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
+    return zirbana._values.written({"id": EnvironmentId(zirbana._values.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], zirbana._values.refer(apps, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"ingress": ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"prometheus": prometheus} if not (prometheus is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"selfHosted": self_hosted} if not (self_hosted is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
 
 def otlp(endpoint: Endpoint, /, *, protocol: OtlpProtocol | None | EllipsisType = ...) -> Exporter:
     return zirbana._values.written({"endpoint": endpoint, **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {})})
@@ -1675,114 +1676,106 @@ def otlp(endpoint: Endpoint, /, *, protocol: OtlpProtocol | None | EllipsisType 
 def ingress(machine: Machine, /, *, addresses: Sequence[str] | None = None, certificates: Acme | None | EllipsisType = ..., ttl: int | None | EllipsisType = ...) -> Ingress:
     return zirbana._values.written({"machine": cast(MachineId, zirbana._values.refer(machine, zirbana._values.Accepted(kinds=("machine",)), "ingress", "machine")), **({"addresses": addresses} if not (addresses is None) else {}), **({"certificates": certificates} if not (isinstance(certificates, EllipsisType)) else {}), **({"ttl": ttl} if not (isinstance(ttl, EllipsisType)) else {})})
 
-def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], name: str, /, *, major: int | None | EllipsisType = ..., move: Move | None | EllipsisType = ..., serves: Sequence[InstanceServesItemQueue | App] | None | EllipsisType = ...) -> Instance:
-    """An instance a writer names, for a part that needs its own values.
+def instance(service: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], name: str, /, *, major: int | None | EllipsisType = ..., move: Move | None | EllipsisType = ..., serves: Sequence[InstanceServesItemQueue | App] | None | EllipsisType = ...) -> Instance:
+    """Named service instance. Assign resources to it with `serves` and select its location with a placement rule.
 
     Args:
-        part: Part it runs, by the word of its request's builder.
-        name: Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
-        major: Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its provider serves it.
-        move: Method of the move a change of its machine or form takes, in place of the method the plan derives.
-        serves: Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.
+        service: Resource category this instance serves, such as `postgres` or `bucket`.
+        name: Unique instance name within its environment. The serialized ID starts with `instance:`.
+        major: Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.
+        move: Data-transfer method when changing the instance's machine or provider. Available only in named environments.
+        serves: Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL.
     """
-    return zirbana._values.written({"part": cast(Part, zirbana._values.refer(part, zirbana._values.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "part")), "id": InstanceId(zirbana._values.named("instance", name, "instance", "name")), **({"major": major} if not (isinstance(major, EllipsisType)) else {}), **({"move": move} if not (isinstance(move, EllipsisType)) else {}), **({"serves": None if serves is None else cast(Sequence[InstanceServesItemQueue | AppId], zirbana._values.refer(serves, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if not (isinstance(serves, EllipsisType)) else {})})
+    return zirbana._values.written({"service": cast(ResourceKind, zirbana._values.refer(service, zirbana._values.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "service")), "id": InstanceId(zirbana._values.named("instance", name, "instance", "name")), **({"major": major} if not (isinstance(major, EllipsisType)) else {}), **({"move": move} if not (isinstance(move, EllipsisType)) else {}), **({"serves": None if serves is None else cast(Sequence[InstanceServesItemQueue | AppId], zirbana._values.refer(serves, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if not (isinstance(serves, EllipsisType)) else {})})
 
 def ephemeral() -> Literal["ephemeral"]:
-    """Removed when it stops, or when its session's last connection closes."""
+    """Remove when the container stops or the last session connection closes."""
     return zirbana._values.written("ephemeral")
 
 def expiring(time: Duration, /, *, renew: Renew | None | EllipsisType = ...) -> LifetimeExpiring:
-    """Removed once a time passes, which a stated condition renews.
+    """Remove when the lifetime expires. The renewal rule can extend it.
 
     Args:
-        time: Time until it is removed.
-        renew: What renews that time.
+        time: Lifetime before automatic removal.
+        renew: Event that renews the container's lifetime.
     """
     return zirbana._values.written({"expiring": {"time": time, **({"renew": renew} if not (isinstance(renew, EllipsisType)) else {})}})
 
 def stable() -> Literal["stable"]:
-    """Removed by a stated act of a person alone."""
+    """Keep until explicitly removed."""
     return zirbana._values.written("stable")
 
 def machine(name: str, capacity: Capacity, /, *, connection: MachineConnection | None = None, server: Server | None | EllipsisType = ...) -> Machine:
-    """A machine of an environment, and what it runs on.
+    """Machine available for deployment in an environment.
 
     Args:
-        name: Identity of this machine: `machine:` and the name its writer chose.
-        capacity: What it runs on: a server a provider rents, or a machine a project owns.
-        connection: How SSH to it opens, where it departs from the key of the secret store and a direct route.
-        server: An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.
+        name: Unique machine name within the backend. The serialized ID starts with `machine:`.
+        capacity: Provider offering or existing machine reached over SSH.
+        connection: SSH authentication, host verification, routing, and connection settings.
+        server: Provider server to create or use. Without this field, provider capacity describes an offering for planning only.
     """
     return zirbana._values.written({"id": MachineId(zirbana._values.named("machine", name, "machine", "name")), "capacity": capacity, **({"connection": connection} if not (connection is None) else {}), **({"server": server} if not (isinstance(server, EllipsisType)) else {})})
-
-def redis() -> Literal["redis"]:
-    """Use Redis for cache and durable key-value storage."""
-    return zirbana._values.written("redis")
-
-def rustfs() -> Literal["rustfs"]:
-    """The member `rustfs`, for object storage."""
-    return zirbana._values.written("rustfs")
 
 def nat(*, address: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ..., size: int | None | EllipsisType = ..., uplink: Ipv4Net | None | EllipsisType = ...) -> Nat:
     return zirbana._values.written({**({"address": address} if not (isinstance(address, EllipsisType)) else {}), **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"size": size} if not (isinstance(size, EllipsisType)) else {}), **({"uplink": uplink} if not (isinstance(uplink, EllipsisType)) else {})})
 
 def override(app: App, values: Mapping[str, str], /) -> Override:
-    """Values of one app's plain settings in an environment.
+    """Overrides for one app's plain settings in an environment.
 
     Args:
-        app: The app whose settings it overrides.
-        values: Text of each plain setting it overrides, by the setting's key.
+        app: App receiving the overrides.
+        values: Replacement values keyed by the app's declared setting names.
     """
     return zirbana._values.written({"app": cast(AppId, zirbana._values.refer(app, zirbana._values.Accepted(kinds=("app",)), "override", "app")), "values": values})
 
-def place(thing: zirbana._values.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None | EllipsisType = ..., replicas: int | None | EllipsisType = ...) -> Place:
-    """Where a thing of an environment runs, and how many copies run.
+def place(workload: zirbana._values.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | HostedService | None | EllipsisType = ..., replicas: int | None | EllipsisType = ...) -> Place:
+    """Placement rule for a workload or service instance, including its eligible destinations and replica count.
 
     Args:
-        thing: What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
-        on: Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated.
-        replicas: How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.
+        workload: Process, container, daemon, named instance, or resource category to place.
+        on: Eligible machines or a hosted service in the same category. Omit to use the configured hosted service or all machines in the environment.
+        replicas: Total copies of a continuous process. Omit to run one per eligible machine. Other workloads support one copy. Hosted services manage their own replicas.
     """
-    return zirbana._values.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, zirbana._values.refer(thing, zirbana._values.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "thing")), **({"on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, zirbana._values.refer(on, zirbana._values.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=zirbana._values.Accepted(kinds=("machine",))), "place", "on"))} if not (isinstance(on, EllipsisType)) else {}), **({"replicas": replicas} if not (isinstance(replicas, EllipsisType)) else {})})
+    return zirbana._values.written({"workload": cast(ProcessReference | ContainerId | DaemonId | InstanceId | ResourceKind, zirbana._values.refer(workload, zirbana._values.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "workload")), **({"on": None if on is None else cast(MachineId | Sequence[MachineId] | HostedService, zirbana._values.refer(on, zirbana._values.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=zirbana._values.Accepted(kinds=("machine",))), "place", "on"))} if not (isinstance(on, EllipsisType)) else {}), **({"replicas": replicas} if not (isinstance(replicas, EllipsisType)) else {})})
 
 def postgres(*, extensions: Sequence[Extension] | None = None, limits: PostgresLimits | None = None, settings: Mapping[str, PostgresSetting] | None = None, structure: str | Structure | None | EllipsisType = ...) -> RequestPostgres:
     """A PostgreSQL database.
 
     Args:
-        extensions: Extensions the database creates, each named once.
-        limits: Share of its server the database may hold.
+        extensions: PostgreSQL extensions to install. List each extension once.
+        limits: Limits for this database's use of its PostgreSQL server.
         settings: Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.
-        structure: Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
+        structure: Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.
     """
     return zirbana._values.written({"postgres": {**({"extensions": extensions} if not (extensions is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"structure": structure} if not (isinstance(structure, EllipsisType)) else {})}})
 
 def bucket(name: str | None = None, /, *, expire: Days | None | EllipsisType = ..., lock: bool | None = None, public: bool | None = None) -> RequestBucket:
-    """A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
+    """Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app.
 
     Args:
-        name: Name of the bucket, under which the backend owns it.
-        expire: Time in whole days after which an object expires: never unless stated.
-        lock: Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
-        public: Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
+        name: Shared bucket name. Omit to create a bucket private to the app.
+        expire: Expire objects after this many whole days. Omit to keep objects until deleted.
+        lock: Prevent app credentials from deleting or replacing stored objects. Defaults to `false`.
+        public: Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`.
     """
     return zirbana._values.written({"bucket": {**({"name": name} if not (name is None) else {}), **({"expire": expire} if not (isinstance(expire, EllipsisType)) else {}), **({"lock": lock} if not (lock is None) else {}), **({"public": public} if not (public is None) else {})}})
 
 def cache() -> Literal["cache"]:
-    """Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels."""
+    """Cache with isolated keys and pub/sub channels. The server can evict cached keys."""
     return zirbana._values.written("cache")
 
 def kv() -> Literal["kv"]:
-    """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
+    """Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired."""
     return zirbana._values.written("kv")
 
 def stream(*, from_: RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
-    """A stream, with how long it keeps an entry no group read.
+    """Append-only event stream with configurable retention.
 
     Args:
-        from_: The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.
-        partition: Entries of one partition, which retention drops whole: 200,000 unless stated.
-        retention: How long an entry no group read is kept: 7 days unless stated.
-        size: Bytes the stream keeps, past which its oldest partitions are dropped whole: no limit unless stated.
+        from_: PostgreSQL request for transactional publishing through its outbox. Omit to use the app's sole PostgreSQL request when one exists.
+        partition: Entries per partition. Retention removes whole partitions. Defaults to 200,000.
+        retention: Retention for unread entries. Defaults to 7 days.
+        size: Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.
     """
     return zirbana._values.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"partition": partition} if not (partition is None) else {}), **({"retention": retention} if not (retention is None) else {}), **({"size": size} if not (size is None) else {})}})
 
@@ -1805,31 +1798,31 @@ def queue(*, database: RequestPostgres | None = None, retention: Duration) -> Re
 def queue(*, database: RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
     ...
 def queue(name: str | None = None, /, *, database: RequestPostgres | None = None, from_: RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
-    """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
+    """Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.
 
     Args:
-        name: Name of the queue, under which the backend owns it.
-        database: The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.
-        from_: The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently.
-        retention: How long finished and dead work is kept: 7 days unless stated.
+        name: Name shared by sending and receiving apps. Omit for an app-private queue.
+        database: PostgreSQL request used by a private queue. For a named queue, configure the receiving database on `receive`.
+        from_: PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request. The receiver chooses its database separately.
+        retention: Retention of completed and dead-letter jobs. Defaults to 7 days.
     """
     return zirbana._values.written("queue" if name is None and database is None and from_ is None and retention is None else {"queue": {**({"name": name} if not (name is None) else {}), **({"database": database} if not (database is None) else {}), **({"from": from_} if not (from_ is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
 
 def receive(queue: ReceiveQueue, /, *, database: RequestPostgres | None | EllipsisType = ...) -> RequestReceive:
-    """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
+    """Receive and process jobs from a named queue. Exactly one app can receive from each named queue.
 
     Args:
-        queue: The queue, as `needs` prints its value.
-        database: The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key.
+        queue: Named queue this app receives from.
+        database: This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request.
     """
     return zirbana._values.written({"receive": {"queue": queue, **({"database": database} if not (isinstance(database, EllipsisType)) else {})}})
 
 def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redirect] | None = None) -> RequestIdentity:
-    """The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one.
+    """Access to the environment's identity provider. An app can validate tokens and register a client for sign-in.
 
     Args:
-        callback: Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app.
-        native: Redirects of a native client, given a client of its own where it lists one: none unless stated.
+        callback: Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE.
+        native: Redirect URIs for an optional separate native client.
     """
     return zirbana._values.written({"identity": {**({"callback": callback} if not (isinstance(callback, EllipsisType)) else {}), **({"native": native} if not (native is None) else {})}})
 
@@ -1837,14 +1830,14 @@ def retire_machine(machine: Machine, capacity: Capacity, provider_id: str, /, *,
     return zirbana._values.written({"machine": cast(MachineId, zirbana._values.refer(machine, zirbana._values.Accepted(kinds=("machine",)), "retire_machine", "machine")), "capacity": capacity, "providerId": provider_id, **({"storage": storage} if not (storage is None) else {})})
 
 def route(target: zirbana._values.Row[ProcessReference] | Container | Callable[..., RequestIdentity], /, *, edge: cloudflare.Edge | None | EllipsisType = ..., path: str | None | EllipsisType = ..., subdomain: str | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ..., visibility: Visibility | None = None, zone: Zone | None | EllipsisType = ...) -> Route:
-    """A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.
+    """Map a hostname and path to an app process, container, or identity endpoint.
 
     Args:
-        target: What it reaches, at that thing's `port`.
-        path: Path from `/` it answers under, every path below it included: `/` unless stated.
-        subdomain: Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`.
-        timeout: How long the reverse proxy waits for an answer: its member's own unless stated.
-        zone: Zone it answers under, where it is another than its environment's.
+        target: Process, container, or identity endpoint that receives matching requests.
+        path: URL path prefix that matches the path and its descendants. Defaults to `/`.
+        subdomain: Subdomain within the DNS zone. Defaults to the zone apex for workloads and `auth` for identity.
+        timeout: Time the reverse proxy waits for an upstream response. Omit to use the proxy's default.
+        zone: DNS zone override for this route. Defaults to the environment's zone.
     """
     return zirbana._values.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], zirbana._values.refer(target, zirbana._values.Accepted(kinds=("container",), rows=True, builders=((identity, "identity"),)), "route", "target")), **({"edge": edge} if not (isinstance(edge, EllipsisType)) else {}), **({"path": path} if not (isinstance(path, EllipsisType)) else {}), **({"subdomain": subdomain} if not (isinstance(subdomain, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {}), **({"visibility": visibility} if not (visibility is None) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
 
@@ -1859,15 +1852,23 @@ def scrape(endpoint: Endpoint, service: str, /, *, maximum: Size | None | Ellips
     """
     return zirbana._values.written({"endpoint": endpoint, "service": service, **({"maximum": maximum} if not (isinstance(maximum, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})})
 
+def redis() -> Literal["redis"]:
+    """Use Redis for cache and durable key-value storage."""
+    return zirbana._values.written("redis")
+
+def rustfs() -> Literal["rustfs"]:
+    """RustFS object storage. Self-hosted deployment with RustFS is unavailable."""
+    return zirbana._values.written("rustfs")
+
 def existing(id: str, /, *, policy: ExistingPolicy | None = None, port: int | None = None, private: bool | None = None, user: UserName | None = None) -> ServerExisting:
     return zirbana._values.written({"existing": {"id": id, **({"policy": policy} if not (policy is None) else {}), **({"port": port} if not (port is None) else {}), **({"private": private} if not (private is None) else {}), **({"user": user} if not (user is None) else {})}})
 
 def setting(setting: str, /) -> SettingSetting:
-    """A plain value, with its default."""
+    """Plain default value that an environment can override."""
     return zirbana._values.written({"setting": setting})
 
 def secret() -> Literal["secret"]:
-    """A value never written in code."""
+    """Value resolved from the environment's secret store."""
     return zirbana._values.written("secret")
 
 def copy_disk(disk: str, /) -> SnapshotSourceCopyDisk:
@@ -1877,36 +1878,36 @@ def adopt_snapshot(scope: Machine, id: str, /, *, credential: str | None | Ellip
     return zirbana._values.written({"adoptSnapshot": {"scope": cast(MachineId, zirbana._values.refer(scope, zirbana._values.Accepted(kinds=("machine",)), "adopt_snapshot", "scope")), "id": id, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
 
 def files(folder: str, from_: Base | None | EllipsisType = ..., /) -> SourceFiles:
-    """A folder served as it is.
+    """Static files served directly or produced by an app build.
 
     Args:
-        folder: Folder served, from the repository's root, or inside the output of `from`.
-        from_: Base whose build writes the folder.
+        folder: Directory to serve, relative to the repository root or the project built by `from`.
+        from_: Source project that builds the files to serve.
     """
     return zirbana._values.written({"files": {"folder": folder, **({"from": from_} if not (isinstance(from_, EllipsisType)) else {})}})
 
 def image(reference: str, /) -> SourceImage:
-    """An image built by a consumer's own means.
+    """Existing container image pinned by digest.
 
     Args:
-        reference: The image, named by digest.
+        reference: Container image reference pinned by digest.
     """
     return zirbana._values.written({"image": {"reference": reference}})
 
 def ssh_agent(*, key: str | None | EllipsisType = ..., socket: str | None | EllipsisType = ...) -> SshIdentitySshAgent:
-    """An identity an SSH agent holds. No private key is asked for.
+    """Authenticate through a local SSH agent.
 
     Args:
-        key: Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred.
-        socket: Socket of the agent: `SSH_AUTH_SOCK` unless stated.
+        key: OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent.
+        socket: SSH agent socket path. Defaults to `SSH_AUTH_SOCK`.
     """
     return zirbana._values.written({"sshAgent": {**({"key": key} if not (isinstance(key, EllipsisType)) else {}), **({"socket": socket} if not (isinstance(socket, EllipsisType)) else {})}})
 
 def ssh_certificate(certificate: str, /) -> SshIdentitySshCertificate:
-    """An OpenSSH certificate of the secret store's private key.
+    """OpenSSH user certificate for the private key stored under the machine name.
 
     Args:
-        certificate: The certificate, as its `-cert.pub` file holds it.
+        certificate: Contents of the OpenSSH user certificate file, usually named `-cert.pub`.
     """
     return zirbana._values.written({"sshCertificate": {"certificate": certificate}})
 
@@ -1923,9 +1924,9 @@ def vpc(name: str, blocks: Sequence[IpNet], /, *, operators: Sequence[IpNet] | N
     return zirbana._values.written({"name": name, "blocks": blocks, **({"operators": operators} if not (operators is None) else {}), **({"peers": peers} if not (peers is None) else {}), **({"provider": provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
 
 def external_zone(domain: str, /) -> ZoneExternalZone:
-    """An externally managed domain, observed through DNS without a provider credential.
+    """Domain managed outside the engine. DNS records are observed through DNS queries.
 
     Args:
-        domain: The identity of the zone, including its domain.
+        domain: Zone domain, serialized as `zone:<domain>`.
     """
     return zirbana._values.written({"externalZone": {"id": ZoneId(zirbana._values.named("zone", domain, "external_zone", "domain"))}})

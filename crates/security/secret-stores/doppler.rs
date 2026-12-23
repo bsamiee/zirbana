@@ -24,10 +24,11 @@ impl Client {
             return Ok(None);
         }
         let body = response.body.clone();
-        let secrets = response.decode::<BTreeMap<String, SecretString>>()?;
+        let decoded = response.decode::<BTreeMap<String, SecretString>>();
         if let Ok(mut raw) = body.try_into_mut() {
             raw.as_mut().zeroize();
         }
+        let secrets = decoded?;
         let is_scope = [("DOPPLER_PROJECT", project), ("DOPPLER_CONFIG", config)].into_iter().all(|(name, requested)| secrets.get(name).is_none_or(|held| held.expose_secret() == requested));
         is_scope.then_some(Some(secrets)).ok_or_else(|| ProviderError::configuration(PROVIDER, format_args!("config `{config}` of project `{project}`"), "the token belongs to another config"))
     }

@@ -1,5 +1,6 @@
 use core::error;
 use std::env;
+use std::path::Path;
 use std::sync::Arc;
 
 use azure_core::cloud::CloudConfiguration;
@@ -11,8 +12,11 @@ use azure_core::http::policies::Policy;
 use azure_core::http::policies::auth::BearerTokenAuthorizationPolicy;
 use azure_core::http::request::options::ClientRequestId;
 use azure_core::http::{ClientOptions, Context, Method, Pipeline, RawResponse, Request, RetryOptions, StatusCode, Transport, Url};
-use azure_identity::{ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, WorkloadIdentityCredential};
-use futures::Stream;
+use azure_identity::{
+    ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
+    WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
+};
+use futures::{Stream, TryStreamExt, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -42,6 +46,7 @@ const ENDPOINT: &str = "https://management.azure.com/";
 pub enum Credential<'credential> {
     AccessToken(&'credential str),
     ClientSecret { tenant: &'credential str, client: &'credential str, secret: &'credential str },
+    WorkloadIdentity { tenant: &'credential str, client: &'credential str, token_file: &'credential Path },
     Environment,
 }
 
@@ -62,19 +67,17 @@ impl Client {
         let cloud = cloud(authority_host.map_or_else(|| env::var("AZURE_AUTHORITY_HOST").unwrap_or_default(), str::to_owned).as_str())?;
         let endpoint = Url::parse(cloud.endpoint().unwrap_or(ENDPOINT)).map_err(ProviderError::sdk(PROVIDER, "address Azure Resource Manager"))?;
         let scope = cloud.default_scope().map_err(ProviderError::sdk(PROVIDER, "select the token scope"))?;
-        let provider: Option<Arc<dyn TokenCredential>> = match credential {
-            Credential::AccessToken(_) => None,
+        let client_options = ClientOptions { cloud: Some(Arc::new(cloud)), ..ClientOptions::default() };
+        let (bearer, provider): (_, Option<Arc<dyn TokenCredential>>) = match credential {
+            Credential::AccessToken(token) => (Some(Secret::new(token.to_owned())), None),
             Credential::ClientSecret { tenant, client, secret } => {
-                let options = ClientSecretCredentialOptions { client_options: ClientOptions { cloud: Some(Arc::new(cloud)), ..ClientOptions::default() } };
-                ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), Some(options))
-                    .map(|held| Some(held as Arc<dyn TokenCredential>))
-                    .map_err(ProviderError::sdk(PROVIDER, "build client credential"))?
+                let options = ClientSecretCredentialOptions { client_options };
+                let identity =
+                    ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), Some(options)).map_err(ProviderError::sdk(PROVIDER, "build client credential"))?;
+                (None, Some(identity))
             }
-            Credential::Environment => Some(environment()?),
-        };
-        let bearer = match credential {
-            Credential::AccessToken(token) => Some(Secret::new(token.to_owned())),
-            Credential::ClientSecret { .. } | Credential::Environment => None,
+            Credential::WorkloadIdentity { tenant, client, token_file } => (None, Some(workload_identity(client_options, Some((tenant, client, token_file)))?)),
+            Credential::Environment => (None, Some(environment(client_options)?)),
         };
         let authorization = provider.map(|provider| Arc::new(BearerTokenAuthorizationPolicy::new(provider, [scope])) as Arc<dyn Policy>);
         let transport = Transport::new(Arc::new(crate::http::client()?));
@@ -84,7 +87,6 @@ impl Client {
     }
 
     async fn exchange(&self, mut request: Request, context: &Context<'_>) -> azure_core::Result<RawResponse> {
-        *request.url_mut() = self.locate(request.url())?;
         let operation = format!("{} {}", request.method(), request.url());
         if let Some(token) = &self.0.bearer {
             request.insert_header(AUTHORIZATION, format!("Bearer {}", token.secret()));
@@ -96,17 +98,24 @@ impl Client {
         pipeline.send(context, &mut request, None).await.map_err(|error| error.with_context_fn(|| operation))
     }
 
-    fn locate(&self, url: &Url) -> azure_core::Result<Url> {
-        let mut located = url.clone();
-        let is_at = |endpoint: &Url| url.origin() == endpoint.origin() && url.username().is_empty() && url.password().is_none();
-        (is_at(&self.0.endpoint) || is_at(&Url::parse(ENDPOINT)?) && located.set_host(self.0.endpoint.host_str()).is_ok())
-            .then_some(located)
-            .ok_or_else(|| azure_core::Error::with_message(ErrorKind::DataConversion, format!("invalid Azure Resource Manager endpoint {url}")))
+    pub fn resolve_url(&self, mut url: Url) -> Result<Url, ProviderError> {
+        let is_at = |address: &Url, endpoint: &Url| address.origin() == endpoint.origin() && address.username().is_empty() && address.password().is_none();
+        let public = Url::parse(ENDPOINT).map_err(ProviderError::sdk(PROVIDER, "address Azure Resource Manager"))?;
+        url.set_fragment(None);
+        match () {
+            () if is_at(&url, &self.0.endpoint) => Ok(url),
+            () if is_at(&url, &public) => {
+                url.set_host(self.0.endpoint.host_str()).map_err(ProviderError::sdk(PROVIDER, "address Azure Resource Manager"))?;
+                Ok(url)
+            }
+            () => Err(ProviderError::configuration(PROVIDER, url, "the URL is outside the Resource Manager endpoint")),
+        }
     }
 
     // --- [QUERIES]
 
-    pub async fn send(&self, request: Request) -> Result<RawResponse, ProviderError> {
+    pub async fn send(&self, mut request: Request) -> Result<RawResponse, ProviderError> {
+        *request.url_mut() = self.resolve_url(request.url().clone())?;
         self.exchange(request, &Context::default()).await.map_err(ProviderError::sdk(PROVIDER, "read the Azure resource"))
     }
 
@@ -131,12 +140,14 @@ impl Client {
     }
 
     pub fn list<T: DeserializeOwned + Send + 'static>(&self, first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, ProviderError>> {
-        let client = self.clone();
-        pages(PROVIDER, first, async move |url: Url| {
-            let mut page = client.get(url.clone()).await?;
-            let next = next(&mut page).map(|link| continuation(PROVIDER, &url, &link)).transpose()?.flatten();
-            Ok((page, next))
-        })
+        stream::iter([self.resolve_url(first)]).map_ok(move |first| pages(PROVIDER, first, move |url| self.read_page(url, next))).try_flatten()
+    }
+
+    async fn read_page<T: DeserializeOwned>(&self, url: Url, next: fn(&mut T) -> Option<String>) -> Result<(T, Result<Option<Url>, ProviderError>), ProviderError> {
+        let address = url.clone();
+        let mut page = self.get(url).await?;
+        let next = next(&mut page).map(|link| continuation(PROVIDER, &address, &link, str::eq_ignore_ascii_case)).transpose().map(Option::flatten);
+        Ok((page, next))
     }
 
     pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
@@ -155,7 +166,8 @@ impl Client {
         attempt: Uuid,
         body: Option<&impl Serialize>,
     ) -> Result<Option<Operation>, ProviderError> {
-        let mut request = Request::new(self.locate(url).map_err(ProviderError::sdk(PROVIDER, operation))?, method);
+        let url = self.resolve_url(url.clone())?;
+        let mut request = Request::new(url.clone(), method);
         match revision {
             Some(Revision::New) => request.insert_header(HeaderName::from_static("if-none-match"), "*"),
             Some(Revision::Match(etag)) => request.insert_header(IF_MATCH, etag.to_owned()),
@@ -166,7 +178,7 @@ impl Client {
         match self.exchange(request, &context).await {
             Err(error) if method == Method::Delete && error.http_status() == Some(StatusCode::NotFound) => Ok(None),
             Err(error) => Err(ProviderError::sdk(PROVIDER, operation)(error).mutation()),
-            Ok(response) => operations::started(method, url, &response).map_err(ProviderError::unconfirmed),
+            Ok(response) => operations::started(method, &url, &response).map_err(ProviderError::unconfirmed),
         }
     }
 
@@ -183,14 +195,21 @@ impl Client {
 
 fn decode<T: DeserializeOwned>(response: &RawResponse) -> Result<T, ProviderError> { parse(response.body().as_ref()).map_err(ProviderError::sdk(PROVIDER, "decode the Azure resource")) }
 
-fn environment() -> Result<Arc<dyn TokenCredential>, ProviderError> {
+fn environment(client_options: ClientOptions) -> Result<Arc<dyn TokenCredential>, ProviderError> {
     Ok(match () {
-        () if env::var_os("AZURE_FEDERATED_TOKEN_FILE").is_some() => WorkloadIdentityCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?,
+        () if env::var_os("AZURE_FEDERATED_TOKEN_FILE").is_some() => workload_identity(client_options, None)?,
         () if ["IDENTITY_ENDPOINT", "MSI_ENDPOINT"].into_iter().any(|name| env::var_os(name).is_some())
             || env::var("AZURE_TOKEN_CREDENTIALS").is_ok_and(|value| value.eq_ignore_ascii_case("ManagedIdentityCredential")) =>
-            ManagedIdentityCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?,
+            ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions { client_options, ..ManagedIdentityCredentialOptions::default() }))
+                .map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?,
         () => DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?,
     })
+}
+
+fn workload_identity(client_options: ClientOptions, settings: Option<(&str, &str, &Path)>) -> Result<Arc<dyn TokenCredential>, ProviderError> {
+    let (tenant_id, client_id, token_file_path) = settings.map_or_default(|(tenant, client, path)| (Some(tenant.to_owned()), Some(client.to_owned()), Some(path.to_path_buf())));
+    let options = WorkloadIdentityCredentialOptions { credential_options: ClientAssertionCredentialOptions { client_options }, tenant_id, client_id, token_file_path, ..Default::default() };
+    Ok(WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?)
 }
 
 fn cloud(authority: &str) -> Result<CloudConfiguration, ProviderError> {

@@ -14,6 +14,7 @@ pub enum ErrorCode {
     InvalidArgument,
     NonDeterministic,
     WrongQueueKind,
+    QueueRetired,
     Unavailable,
     Refused,
 }
@@ -56,11 +57,12 @@ impl JobsError {
     #[must_use]
     pub const fn is_transient(&self) -> bool { matches!(self.code(), Some(ErrorCode::Unavailable)) }
 
-    pub(crate) const fn is_unconfirmed(&self) -> bool {
-        cfg_select! {
-            feature = "postgres" => matches!(self, Self::CommitUnknown { .. }),
-            _ => false,
+    pub(crate) const fn retry_settlement(&self) -> bool {
+        #[cfg(feature = "postgres")]
+        if matches!(self, Self::CommitUnknown { .. }) {
+            return true;
         }
+        self.is_transient()
     }
 }
 

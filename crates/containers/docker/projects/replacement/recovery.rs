@@ -29,6 +29,20 @@ impl Docker {
         }
     }
 
+    pub async fn archive_handover(&self, project: &Project, name: &str) -> Result<(), NEVec<DockerError>> {
+        let containers = self.scoped_containers(project).await?;
+        match Transactions::listed(project, &containers).get(name)? {
+            None => Ok(()),
+            Some(transaction) if transaction.settlement == Settlement::Kept => {
+                for record in transaction.predecessors().rev() {
+                    self.retain(project, record.id()?).await?;
+                }
+                Ok(())
+            }
+            Some(_) => Err(DockerError::from(Conflict { name: name.to_owned(), owner: ConflictOwner::Replacement }).into()),
+        }
+    }
+
     pub async fn roll_back_handover(&self, project: &Project, name: &str) -> Result<(), NEVec<DockerError>> {
         let containers = self.scoped_containers(project).await?;
         match Transactions::listed(project, &containers).get(name)? {

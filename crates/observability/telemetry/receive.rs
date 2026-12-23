@@ -1,11 +1,12 @@
 use core::fmt;
 use core::num::NonZero;
+use core::pin::pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::error::Report;
 use std::io;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{self, DefaultBodyLimit, Path, Request, State};
@@ -14,7 +15,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use jiff::Timestamp;
+use negotiator::preferred_media_types;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{LogsService, LogsServiceServer};
 use opentelemetry_proto::tonic::collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse};
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::{MetricsService, MetricsServiceServer};
@@ -30,12 +33,12 @@ use prost::Message;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use tonic::Code;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tower_http::decompression::RequestDecompressionLayer;
-use tower_http::timeout::RequestBodyTimeoutLayer;
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::signals::{Batch, Encoding, Signal};
 use crate::storage::{Query, QueryKind, QueryResult, StoreError, TelemetryStore};
@@ -63,6 +66,9 @@ struct Shared {
     exports: Semaphore,
     queries: Semaphore,
 }
+
+#[derive(Clone)]
+struct BodyReceived(Arc<AtomicBool>);
 
 struct ReceiverStatistics {
     registry: Registry,
@@ -123,9 +129,13 @@ impl OtlpReceiver {
 // --- [QUERIES]
 
 async fn exposition(State(receiver): State<Arc<Shared>>, headers: HeaderMap) -> Response {
-    let openmetrics = headers.get_all(ACCEPT).iter().any(|accepted| accepted.to_str().is_ok_and(|kinds| kinds.contains("application/openmetrics-text")));
-    let (content_type, encode): (_, fn(&mut String, &Registry) -> fmt::Result) =
-        if openmetrics { ("application/openmetrics-text; version=1.0.0; charset=utf-8", text::encode) } else { (prometheus_text::CONTENT_TYPE, prometheus_text::encode) };
+    const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+    let accepted = headers.get_all(ACCEPT).iter().filter_map(|header| header.to_str().ok()).collect::<Vec<_>>().join(",");
+    let offered = [prometheus_text::CONTENT_TYPE, OPENMETRICS];
+    let (content_type, encode): (_, fn(&mut String, &Registry) -> fmt::Result) = match preferred_media_types(Some(&accepted), Some(&offered)).first().map(String::as_str) {
+        Some(OPENMETRICS) => (OPENMETRICS, text::encode),
+        _ => (prometheus_text::CONTENT_TYPE, prometheus_text::encode),
+    };
     let mut body = String::new();
     let status = encode(&mut body, &receiver.statistics.registry).map_or(StatusCode::INTERNAL_SERVER_ERROR, |()| StatusCode::OK);
     (status, [(CONTENT_TYPE, content_type), (VARY, "Accept")], body).into_response()
@@ -152,6 +162,8 @@ macro_rules! exports {
             #[tonic::async_trait]
             impl $service for Shared {
                 async fn export(&self, request: tonic::Request<$request>) -> Result<tonic::Response<$reply>, tonic::Status> {
+                    let complete = request.extensions().get::<BodyReceived>().ok_or_else(|| tonic::Status::internal("Missing body reception state"))?;
+                    complete.0.store(true, Ordering::Relaxed);
                     self.ingest(Batch::$signal(request.into_inner())).await.map_err(|Refusal(_, code, message)| tonic::Status::new(code, message))?;
                     Ok(tonic::Response::new($reply::default()))
                 }
@@ -166,11 +178,12 @@ macro_rules! exports {
                     .accept_compressed(CompressionEncoding::Gzip)
                     .send_compressed(CompressionEncoding::Gzip);
                 let state = Arc::clone(receiver);
-                let handler = post(move |headers, body| receive(state, Signal::$signal, headers, body)).layer((RequestDecompressionLayer::new(), DefaultBodyLimit::max(max_bytes)));
+                let handler = post(move |complete, headers, body| receive(state, Signal::$signal, complete, headers, body))
+                    .layer((RequestBodyLimitLayer::new(max_bytes), RequestDecompressionLayer::new(), DefaultBodyLimit::max(max_bytes)));
                 let routes = Routes::from(Router::new().route(&format!("/v1/{}", Signal::$signal), handler)).add_service(service).into_axum_router();
-                let router = router.merge(routes.route_layer(from_fn_with_state((Arc::clone(receiver), Signal::$signal), admit)));
+                let router = router.merge(routes.route_layer(from_fn_with_state((Arc::clone(receiver), Signal::$signal), accept_export)));
             )+
-            router.layer(RequestBodyTimeoutLayer::new(receiver.limits.body_timeout))
+            router
         }
     };
 }
@@ -181,11 +194,23 @@ exports!(
     Traces: TraceService, TraceServiceServer, ExportTraceServiceRequest, ExportTraceServiceResponse;
 );
 
-async fn admit(State((receiver, signal)): State<(Arc<Shared>, Signal)>, request: Request, next: Next) -> Response {
+async fn accept_export(State((receiver, signal)): State<(Arc<Shared>, Signal)>, mut request: Request, next: Next) -> Response {
     let labels = SignalLabel { signal: signal.into() };
     let started = Instant::now();
     let response = match receiver.exports.try_acquire() {
-        Ok(_slot) => next.run(request).await,
+        Ok(_slot) => {
+            let media = content_type(request.headers()).map(str::to_owned);
+            let complete = BodyReceived(Arc::new(AtomicBool::new(false)));
+            request.extensions_mut().insert(complete.clone());
+            let mut response = pin!(next.run(request));
+            match timeout(receiver.limits.body_timeout, &mut response).await {
+                Ok(answer) if answer.status() == StatusCode::PAYLOAD_TOO_LARGE && !complete.0.load(Ordering::Relaxed) =>
+                    Refusal(StatusCode::PAYLOAD_TOO_LARGE, Code::ResourceExhausted, format!("OTLP request exceeds {} bytes", receiver.limits.body_bytes)).response(media.as_deref()),
+                Ok(response) => response,
+                Err(_) if complete.0.load(Ordering::Relaxed) => response.await,
+                Err(_) => Refusal(StatusCode::REQUEST_TIMEOUT, Code::DeadlineExceeded, "Timed out receiving OTLP telemetry".to_owned()).response(media.as_deref()),
+            }
+        }
         Err(_) => Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, "Telemetry receiver is busy".to_owned()).response(content_type(request.headers())),
     };
     let is_accepted = response.status().is_success() && tonic::Status::from_header_map(response.headers()).is_none_or(|status| status.code() == Code::Ok);
@@ -197,14 +222,15 @@ async fn admit(State((receiver, signal)): State<(Arc<Shared>, Signal)>, request:
     response
 }
 
-async fn receive(receiver: Arc<Shared>, signal: Signal, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Response {
+async fn receive(receiver: Arc<Shared>, signal: Signal, Extension(complete): Extension<BodyReceived>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Response {
+    complete.0.store(true, Ordering::Relaxed);
     let media = content_type(&headers);
     let stored = async {
         let encoding = media.and_then(Encoding::from_content_type);
         let encoding = encoding.ok_or_else(|| Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, Code::Unimplemented, "Expected application/x-protobuf or application/json".to_owned()))?;
         let payload = body.map_err(|error| match error.status() {
             StatusCode::PAYLOAD_TOO_LARGE => Refusal(StatusCode::PAYLOAD_TOO_LARGE, Code::ResourceExhausted, error.body_text()),
-            _ => Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, error.body_text()),
+            _ => Refusal(StatusCode::BAD_REQUEST, Code::InvalidArgument, error.body_text()),
         })?;
         let batch = Batch::decode(signal, encoding, &payload).map_err(|error| Refusal(StatusCode::BAD_REQUEST, Code::InvalidArgument, error.to_string()))?;
         receiver.ingest(batch).await.map(|()| encoding)

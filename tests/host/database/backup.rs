@@ -8,11 +8,11 @@ use bollard::query_parameters::CreateContainerOptions;
 use serde_json::json;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
-use zirbana::service::{Part, ServiceKind};
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::continuity::schedule::VARIABLE;
 use zirbana_deployment::record::Record;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
 
 use crate::support::cleanup::Cleanup;
@@ -25,12 +25,12 @@ const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secr
 #[tokio::test]
 async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_copies() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-archive").await?;
-    case.apply(json!({"docs": {"db": {"postgres": {}}}}), shared(Part::Postgres, &[])).await?;
+    case.apply(json!({"docs": {"db": {"postgres": {}}}}), shared(ResourceKind::Postgres, &[])).await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let name = zirbana_placement::catalog::instance(ServiceKind::RelationalDatabase);
 
     let store = unique("host-archive-store");
-    let image = Member::Seaweedfs.image();
+    let image = ServiceEngine::Seaweedfs.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     case.docker.acquire(&image, None).await?;
     let cleanup = Cleanup::containers(&case.docker, vec![store.clone()]);

@@ -148,20 +148,17 @@ pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Re
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
 }
 
-#[cfg(feature = "storage")]
 pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
     attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()
 }
 
-#[cfg(feature = "storage")]
-pub(crate) fn text<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes str> {
+#[must_use]
+pub fn text<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes str> {
     match attribute(attributes, key)? {
         Value::StringValue(value) if !value.is_empty() => Some(value),
         _ => None,
     }
 }
-
-// --- [TIME]
 
 #[must_use]
 pub fn unix_nanos(time: Timestamp) -> u64 { u64::try_from(time.as_nanosecond()).unwrap_or_default() }

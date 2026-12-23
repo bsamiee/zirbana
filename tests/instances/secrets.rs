@@ -29,7 +29,7 @@ fn credential(owner: Subject, scope: Option<&str>, sets: CredentialSets, first: 
 
 fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, InvalidValue> { Ok(Required { first, owner, value: Secret::Named(name.parse()?) }) }
 
-fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
+fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_new(name).map(|name| Subject::Named { kind, name }) }
 
 // --- [SECRETS] -------------------------------------------------------------------------
 
@@ -40,7 +40,7 @@ fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_ne
         "backend": "tools",
         "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
         "state": {"cloudflare.r2": {"bucket": "company-state"}},
-        "forms": ["cloudflare.r2"],
+        "hosted": ["cloudflare.r2"],
         "apps": [
             {
                 "id": "app:portfolio",
@@ -56,7 +56,7 @@ fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_ne
         credential(Subject::Backend, None, R2, Operation::Access)?,
         named(Subject::Backend, "ZIRBANA_ROOT_KEY", Operation::Access)?,
         named(Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }), "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", Operation::Deploy)?,
-        named(thing(Kind::Machine, "web-1")?, "ZIRBANA_MACHINE_WEB_1_KEY", Operation::Access)?,
+        named(workload(Kind::Machine, "web-1")?, "ZIRBANA_MACHINE_WEB_1_KEY", Operation::Access)?,
     ]),
     Some((
         &["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_SESSION_TOKEN", "TAILSCALE_API_KEY", "TAILSCALE_OAUTH_CLIENT_ID",
@@ -70,7 +70,7 @@ fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_ne
         "schema": "<version>",
         "backend": "tools",
         "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
-        "forms": [{"digitalocean.spaces":{"region":"sfo3","credential":"MEDIA"}}],
+        "hosted": [{"digitalocean.spaces":{"region":"sfo3","credential":"MEDIA"}}],
         "apps": [
             { "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } }, "settings": { "stripeKey": "secret" }, "processes": { "web": {} } },
             { "id": "app:worker", "source": { "node": { "folder": "./apps/worker" } }, "processes": { "work": {} }, "needs": {"assets":{"bucket":{}}} }
@@ -88,9 +88,9 @@ fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_ne
     || Ok(vec![
         credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
         credential(Subject::Zone("zone:example.com".parse()?), None, CLOUDFLARE, Operation::Access)?,
-        credential(thing(Kind::Machine, "web")?, None, DIGITALOCEAN, Operation::Access)?,
-        credential(thing(Kind::Environment, "production")?, None, BACKBLAZE, Operation::Backup)?,
-        credential(thing(Kind::Instance, "object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
+        credential(workload(Kind::Machine, "web")?, None, DIGITALOCEAN, Operation::Access)?,
+        credential(workload(Kind::Environment, "production")?, None, BACKBLAZE, Operation::Backup)?,
+        credential(workload(Kind::Instance, "object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
     ])
 )]
 #[case::machineless_environment_of_a_backend_with_machines(
@@ -98,7 +98,7 @@ fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_ne
         "schema": "<version>",
         "backend": "tools",
         "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
-        "forms": ["cloudflare.r2"],
+        "hosted": ["cloudflare.r2"],
         "environments": [
             { "id": "environment:production" },
             { "id": "environment:staging", "machines": [{ "id": "machine:stage", "capacity": { "ssh": { "host": "203.0.113.8" } } }] }
@@ -115,7 +115,7 @@ fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_ne
     || Ok(vec![])
 )]
 #[case::provider_form_no_instance_takes(
-    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "forms": ["cloudflare.r2"] }] }"#,
+    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "hosted": ["cloudflare.r2"] }] }"#,
     || Ok(vec![])
 )]
 fn each_operation_requests_only_the_inputs_of_its_owners(

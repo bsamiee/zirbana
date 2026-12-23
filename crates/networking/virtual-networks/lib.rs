@@ -1,5 +1,3 @@
-#![cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod internet_access;

@@ -1,4 +1,4 @@
-# Provider accounts
+# [PROVIDER_ACCOUNTS]
 
 `zirbana-accounts` opens authenticated clients of cloud and hosting providers from credentials given as values. It reads no configuration file of its own, reports each failure with its request, status and provider code, and tells a rejected change from one whose outcome is unknown.
 
@@ -24,8 +24,9 @@ pub async fn team(token: &str) -> Result<Option<String>, ProviderError> {
 ## [02]-[ACCOUNTS]
 
 - `aws::connect` takes an access key and region, or uses the SDK's credential chain. It returns the configuration every AWS SDK client accepts
-- `azure::Client` takes an access token, a client secret or the environment's identity, and sends conditional Resource Manager requests
-- `azure::Client::connect` takes the authority host of the Azure Government or China cloud, and reads `AZURE_AUTHORITY_HOST` without one
+- `azure::Client` accepts an access token, a client secret, a workload identity or an ambient credential
+- `azure::Credential::WorkloadIdentity` takes the tenant ID, client ID and projected token file path
+- `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
 - `google::Client` takes a service account, an external account or application default credentials
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
 - `cloudflare::Client`, `digitalocean::Client` and `hostinger::Client` take an API token

@@ -83,7 +83,7 @@ impl Scope for Machines {
     async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> {
         let found = match lookup {
             Lookup::Id(id) => self.server(numeric(id)?).await?,
-            Lookup::Owner(owner) => self.list().await?.into_iter().find(|server| server.owner() == Some(owner)),
+            Lookup::Owner(owner) => self.list().await?.into_iter().filter(|server| server.owner() == Some(owner)).at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, owner))?,
         };
         Ok(found.map(VirtualMachine::describe))
     }

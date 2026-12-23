@@ -6,6 +6,7 @@ use nonempty_collections::NEVec;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
+use zirbana::hosting::{HostedService, PlacementTarget, ServiceKind};
 use zirbana::literal;
 use zirbana::machine::Identity;
 use zirbana::names::Name;
@@ -13,9 +14,8 @@ use zirbana::project::Document;
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Kind, Owner};
 use zirbana::route::{Edge, Visibility};
-use zirbana::service::{Form, On, ServiceKind};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::services::{Hosting, form};
+use zirbana_placement::services::{Hosting, hosted_service};
 
 use crate::accounts::credentials::{CLOUDFLARE, ROOT_KEY, Secret, app_variable, machine_variable};
 
@@ -26,7 +26,7 @@ pub enum Scope<'placement> {
     Access,
     Repair,
     Backup,
-    Deploy(Vec<(&'placement Name, &'placement Form)>),
+    Deploy(Vec<(&'placement Name, &'placement HostedService)>),
 }
 
 impl<'placement> Scope<'placement> {
@@ -37,8 +37,8 @@ impl<'placement> Scope<'placement> {
                 .resources
                 .instances
                 .iter()
-                .filter_map(|instance| match &instance.placed.form {
-                    Hosting::Provider(form) => Some((instance.name(), form)),
+                .filter_map(|instance| match &instance.placed.hosting {
+                    Hosting::Provider(offering) => Some((instance.name(), offering)),
                     Hosting::Machine { .. } => None,
                 })
                 .collect(),
@@ -80,14 +80,14 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         Scope::Repair => {
             let relational = ServiceKind::RelationalDatabase;
             let overrides = environment.place.iter().filter_map(|place| match &place.on {
-                Some(On::Form(provider)) if provider.serves() == relational => Some(provider),
+                Some(PlacementTarget::Hosted(provider)) if provider.serves() == relational => Some(provider),
                 _ => None,
             });
-            wanted.extend(form(document, environment, relational).into_iter().chain(overrides).map(|provider| (Secret::from(provider), Subject::from(&environment.id))));
+            wanted.extend(hosted_service(document, environment, relational).into_iter().chain(overrides).map(|provider| (Secret::from(provider), Subject::from(&environment.id))));
         }
-        Scope::Deploy(forms) => {
+        Scope::Deploy(offerings) => {
             wanted.extend(document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|apps| apps.contains(&app.id))).flat_map(app_secrets));
-            wanted.extend(forms.into_iter().map(|(name, provider)| (Secret::from(provider), Subject::Thing { kind: Kind::Instance, name: name.clone() })));
+            wanted.extend(offerings.into_iter().map(|(name, provider)| (Secret::from(provider), Subject::Named { kind: Kind::Instance, name: name.clone() })));
         }
     }
     let overlay = document.network.iter().map(|network| (Secret::from(network), Subject::Backend));

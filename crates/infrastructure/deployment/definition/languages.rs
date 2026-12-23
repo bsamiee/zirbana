@@ -21,7 +21,12 @@ pub(crate) struct Runtime {
 impl Language {
     pub(crate) const fn runtime(self) -> Runtime {
         match self {
-            Self::TypeScript => Runtime { file: "backend.ts", program: "node", arguments: &["--input-type=module", "--eval", r#"await import("zirbana/evaluation")"#], unset: &["NODE_OPTIONS"] },
+            Self::TypeScript => Runtime {
+                file: "backend.ts",
+                program: "node",
+                arguments: &["--input-type=module", "--eval", r#"await import(process.env.ZIRBANA_EVALUATOR ?? "zirbana/evaluation")"#],
+                unset: &["NODE_OPTIONS"],
+            },
             Self::Python => Runtime { file: "backend.py", program: "python3", arguments: &["-m", "zirbana.evaluation"], unset: &["PYTHONSAFEPATH", "PYTHONINSPECT"] },
         }
     }

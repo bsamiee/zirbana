@@ -49,13 +49,38 @@ pub struct VerifiedRestore {
 }
 
 struct Inventory {
-    objects: BTreeMap<String, Value>,
+    objects: BTreeMap<InventoryObject, Value>,
     totals: VerifiedRestore,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum InventoryObject {
+    DatabaseSetting(String),
+    Extension(String),
+    LargeObjects,
+    Relation(String, String),
+}
+
+impl fmt::Display for InventoryObject {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn identifier(name: &str) -> std::borrow::Cow<'_, str> {
+            match name.find(['.', '"']) {
+                Some(_) => std::borrow::Cow::Owned(format!("\"{}\"", name.replace('"', "\"\""))),
+                None => std::borrow::Cow::Borrowed(name),
+            }
+        }
+        match self {
+            Self::DatabaseSetting(name) => write!(out, "database setting {name}"),
+            Self::Extension(name) => write!(out, "extension {name}"),
+            Self::LargeObjects => out.write_str("large objects"),
+            Self::Relation(schema, relation) => write!(out, "rows of {}.{}", identifier(schema), identifier(relation)),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [DUMP AND RESTORE]
+// --- [DUMP_AND_RESTORE]
 
 impl Snapshot<'_> {
     pub async fn hold<T, E>(endpoints: Endpoints<'_>, database: &str, read: impl for<'snapshot> AsyncFnOnce(Snapshot<'snapshot>) -> Result<T, E>) -> Result<T, E>
@@ -110,7 +135,7 @@ impl VerifiedRestore {
                 EitherOrBoth::Left((object, expected)) => (object, Some(expected), None),
                 EitherOrBoth::Right((object, actual)) => (object, None, Some(actual)),
             };
-            (expected != actual).then_some(InventoryDifference { object, expected, actual })
+            (expected != actual).then(|| InventoryDifference { object: object.to_string(), expected, actual })
         });
         NEVec::try_from_vec(differences.collect()).map_or(Ok(loaded.totals), |differences| Err(PostgresError::Restore(differences)))
     }
@@ -128,10 +153,10 @@ impl Inventory {
         let Catalog { large_objects, extensions, database } = decode(lines.next().unwrap_or_default())?;
         let relations = lines.map(decode::<(String, String, Option<u64>)>).collect::<Result<Vec<_>, _>>()?;
         let totals = VerifiedRestore { relations: relations.len(), rows: relations.iter().filter_map(|(.., rows)| rows.map(u128::from)).sum(), large_objects: large_objects[0] };
-        let objects = iter::once(("large objects".to_owned(), Value::from(large_objects.to_vec())))
-            .chain(extensions.into_iter().map(|(name, version)| (format!("extension {name}"), version.into())))
-            .chain(database.into_iter().map(|(name, value)| (format!("database setting {name}"), value)))
-            .chain(relations.into_iter().map(|(schema, relation, rows)| (format!("rows of {schema}.{relation}"), rows.into())))
+        let objects = iter::once((InventoryObject::LargeObjects, Value::from(large_objects.to_vec())))
+            .chain(extensions.into_iter().map(|(name, version)| (InventoryObject::Extension(name), version.into())))
+            .chain(database.into_iter().map(|(name, value)| (InventoryObject::DatabaseSetting(name), value)))
+            .chain(relations.into_iter().map(|(schema, relation, rows)| (InventoryObject::Relation(schema, relation), rows.into())))
             .collect();
         Ok(Self { objects, totals })
     }

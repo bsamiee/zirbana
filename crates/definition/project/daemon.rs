@@ -30,37 +30,36 @@ pub(crate) const PATH_LENGTH: usize = 1023;
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.")]
+#[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.")]
 #[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
 #[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default")]
 #[schemars(transform = Annotation::Builder { name: "daemon", module: "zirbana", positional: vec!["id"] })]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
-    #[schemars(description = "Identity of this daemon: `daemon:` and the name its writer chose.")]
+    #[schemars(description = "Unique daemon name within its environment. The serialized ID starts with `daemon:`.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Daemon }>,
-    #[schemars(description = "Program and its arguments.")]
+    #[schemars(description = "Executable and command arguments.")]
     #[schemars(with = "Vec<String>", length(min = 1))]
     pub command: CommandLine,
-    #[schemars(description = "Where its program comes from: present on its host unless stated.")]
+    #[schemars(description = "Executable source. Defaults to a program already installed on the host.")]
     #[serde(default)]
     pub binary: Binary = Binary::Present,
-    #[schemars(description = "Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a \
-        machine.")]
+    #[schemars(description = "Service manager scope. Defaults to the user scope locally and system scope in named environments.")]
     #[serde(default)]
     pub scope: S,
-    #[schemars(description = "Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces.")]
+    #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
-    #[schemars(description = "Folder it runs in: its scope's engine folder unless stated.")]
+    #[schemars(description = "Working directory. Defaults to the engine directory for the service's scope.")]
     pub cwd: Option<WorkingDirectory> = None,
-    #[schemars(description = "User it runs as, under system scope: root unless stated.")]
+    #[schemars(description = "Username for a system service. Defaults to `root`.")]
     pub user: Option<UserName> = None,
-    #[schemars(description = "Resources it may hold.")]
+    #[schemars(description = "Resource limits for the daemon.")]
     #[serde(default)]
     pub limits: Limits = Limits { .. },
-    #[schemars(description = "Daemons it starts after.")]
+    #[schemars(description = "Daemons that must start before this one.")]
     #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
     #[serde(default)]
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
@@ -68,52 +67,50 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[schemars(with = "Logs")]
     #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     pub logs: Option<Logs> = None,
-    #[schemars(description = "How it is kept running.")]
+    #[schemars(description = "Startup, restart, readiness, and shutdown settings.")]
     #[serde(default)]
     pub keep: K,
-    #[schemars(description = "Machine it runs on, which the resolver decides.")]
+    #[schemars(description = "Assigned machine, populated by the placement plan.")]
     #[serde(skip)]
     #[schemars(skip)]
     pub on: O,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "Whose supervisor runs a daemon.")]
+#[schemars(description = "User or system service manager scope.")]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Scope {
-    #[schemars(description = "Its user's, as that user.")]
+    #[schemars(description = "Run under the current user's service manager.")]
     User,
-    #[schemars(description = "The system's.")]
+    #[schemars(description = "Run under the system service manager.")]
     System,
 }
 
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Where a daemon's program comes from.")]
+#[schemars(description = "Source of the daemon executable.")]
 #[serde(rename_all = "lowercase")]
 pub enum Binary {
-    #[schemars(description = "Present on its host.")]
+    #[schemars(description = "Use an executable already installed on the host.")]
     #[default]
     Present,
-    #[schemars(description = "A file the engine uploads, by its path.")]
+    #[schemars(description = "Upload an executable from the specified file path.")]
     #[schemars(transform = Annotation::Builder { name: "file", module: "zirbana", positional: vec!["file"] })]
     File(#[serde_as(deserialize_as = "Text")] String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Resources a daemon may hold.")]
+#[schemars(description = "Resource limits for a native service.")]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    #[schemars(description = "Memory it may hold.")]
+    #[schemars(description = "Maximum memory usage.")]
     pub memory: Option<Size> = None,
-    #[schemars(description = "Processors it may use.")]
+    #[schemars(description = "Maximum CPU allocation.")]
     pub cpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "Files it may hold open.")]
+    #[schemars(description = "Maximum open file descriptors.")]
     pub files: Option<NonZero<u32>> = None,
 }
-
-// --- [COMMANDS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLine {

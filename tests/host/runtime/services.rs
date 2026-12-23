@@ -26,10 +26,10 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use zirbana::app::process::Ready;
-use zirbana::service::{Part, ServiceKind};
+use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana_deployment::DriverError;
 use zirbana_docker::DockerError;
-use zirbana_placement::catalog::{Generated, Member, REGION};
+use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
 use zirbana_valkey::ValkeyError;
 
 use crate::support::services::{LocalServices, credential, driver, recorded_port, secret, shared};
@@ -38,7 +38,7 @@ const REDIS: NonZero<u16> = NonZero::new(6379).unwrap();
 
 const S3: NonZero<u16> = NonZero::new(8333).unwrap();
 
-async fn restarted(case: &LocalServices, category: ServiceKind, member: Member, port: NonZero<u16>, password: &SecretString) -> Result<(), Box<dyn Error>> {
+async fn restarted(case: &LocalServices, category: ServiceKind, engine: ServiceEngine, port: NonZero<u16>, password: &SecretString) -> Result<(), Box<dyn Error>> {
     case.docker.api().restart_container(&case.container(category), None).await?;
     timeout(Ready::within().into(), async {
         while login(port, "default", password).await.is_err() {
@@ -46,7 +46,7 @@ async fn restarted(case: &LocalServices, category: ServiceKind, member: Member, 
         }
     })
     .await
-    .map_err(|_| format!("{member} did not answer after its restart"))?;
+    .map_err(|_| format!("{engine} did not answer after its restart"))?;
     Ok(())
 }
 
@@ -73,11 +73,13 @@ async fn logged(port: NonZero<u16>, user: &str, password: &SecretString) -> Resu
 }
 
 #[rstest]
+#[case::redis(ServiceEngine::Redis, Some(SelfHostedService::Redis))]
+#[case::valkey(ServiceEngine::Valkey, None)]
 #[tokio::test]
-async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Member::Redis, Member::Valkey)] member: Member) -> Result<(), Box<dyn Error>> {
+async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine: ServiceEngine, #[case] selection: Option<SelfHostedService>) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-cache").await?;
     let [owner, peer] = ["portfolio_cache", "shop_cache"];
-    let grant = async |apps: &[&str]| case.apply(apps.iter().map(|app| ((*app).to_owned(), json!({"cache": "cache"}))).collect(), shared(Part::Cache, &[member])).await;
+    let grant = async |apps: &[&str]| case.apply(apps.iter().map(|app| ((*app).to_owned(), json!({"cache": "cache"}))).collect(), shared(ResourceKind::Cache, selection.as_slice())).await;
     let both = ["portfolio", "shop"];
     grant(&both).await?;
     let held = case.stored(ServiceKind::Cache).await?;
@@ -103,7 +105,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         let mut listener = client(port, owner, password)?.get_async_pubsub().await?;
         listener.subscribe(&channel).await?;
         let rejected = listener.subscribe(&peer_channel).await;
-        assert_matches!(rejected, Err(error) if error.code() == Some("NOPERM"), "{member} refused the peer's subscription");
+        assert_matches!(rejected, Err(error) if error.code() == Some("NOPERM"), "{engine} refused the peer's subscription");
         let delivered = redis::cmd("PUBLISH").arg((&channel, "owner notice")).query_async::<u64>(&mut user).await?;
         assert_eq!(delivered, 1);
         let message = listener.on_message().next().await.ok_or_else(|| io::Error::other("the owner subscription closed without delivering its notice"))?;
@@ -119,17 +121,17 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         .for_each(async |(command, arguments)| {
             let mut connection = user.clone();
             let response = redis::cmd(command).arg(arguments).query_async::<redis::Value>(&mut connection).await;
-            assert_matches!(response, Err(error) if error.code() == Some("NOPERM"), "{member} refused {command} {arguments:?}");
+            assert_matches!(response, Err(error) if error.code() == Some("NOPERM"), "{engine} refused {command} {arguments:?}");
         })
         .await;
     assert_eq!(redis::cmd("GET").arg(&peer_key).query_async::<String>(&mut other).await?, "peer", "a denied write or flush preserves the peer's data");
 
-    let program = format!("{member}-cli");
-    let auth = if member == Member::Redis { "REDISCLI_AUTH" } else { "VALKEYCLI_AUTH" };
+    let program = format!("{engine}-cli");
+    let auth = if engine == ServiceEngine::Redis { "REDISCLI_AUTH" } else { "VALKEYCLI_AUTH" };
     let probe = [program.as_str(), "-e", "ping"];
     assert_matches!(command(&case, ServiceKind::Cache, &probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, stderr, .. }) if stderr.contains("WRONGPASS"));
     assert_eq!(str::from_utf8(&command(&case, ServiceKind::Cache, &probe, None).await?)?.trim(), "PONG");
-    if member == Member::Redis {
+    if engine == ServiceEngine::Redis {
         let mut administrator = login(port, "default", admin).await?;
         for (command, arguments) in [
             ("TS.QUERYINDEX", &["room=study"][..]),
@@ -151,7 +153,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         assert!(redis::cmd("BF.ADD").arg((&bloom, "item")).query_async::<bool>(&mut user).await?);
         assert!(redis::cmd("BF.EXISTS").arg((&bloom, "item")).query_async::<bool>(&mut user).await?);
     }
-    let restart = async || restarted(&case, ServiceKind::Cache, member, port, admin).await;
+    let restart = async || restarted(&case, ServiceKind::Cache, engine, port, admin).await;
     restart().await?;
     assert!(logged(port, owner, password).await?, "the native ACL file restores the grant after restart");
     let mut default = login(port, "default", admin).await?;
@@ -208,12 +210,14 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
 }
 
 #[rstest]
+#[case::valkey(ServiceEngine::Valkey, None)]
+#[case::redis(ServiceEngine::Redis, Some(SelfHostedService::Redis))]
 #[tokio::test]
-async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreation(#[values(Member::Valkey, Member::Redis)] member: Member) -> Result<(), Box<dyn Error>> {
+async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreation(#[case] engine: ServiceEngine, #[case] selection: Option<SelfHostedService>) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-key-value").await?;
     let user = "portfolio_sessions";
     let key = format!("{user}:lock");
-    let apply = async || case.apply(json!({"portfolio": {"sessions": "kv"}}), shared(Part::Kv, &[member])).await;
+    let apply = async || case.apply(json!({"portfolio": {"sessions": "kv"}}), shared(ResourceKind::Kv, selection.as_slice())).await;
     apply().await?;
     let held = case.stored(ServiceKind::KeyValue).await?;
     let port = recorded_port(&held, REDIS)?;
@@ -230,12 +234,12 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     let wait = u64::try_from((Duration::from(Ready::within()) / 2).as_millis())?;
     let acknowledge = async |connection: &mut MultiplexedConnection, value: &str| {
         assert_eq!(redis::cmd("SET").arg((&key, value)).query_async::<String>(connection).await?, "OK");
-        assert_eq!(redis::cmd("WAITAOF").arg((1, 0, wait)).query_async::<(u64, u64)>(connection).await?, (1, 0), "{member} acknowledges {value} on its local append-only file");
+        assert_eq!(redis::cmd("WAITAOF").arg((1, 0, wait)).query_async::<(u64, u64)>(connection).await?, (1, 0), "{engine} acknowledges {value} on its local append-only file");
         Ok::<_, RedisError>(())
     };
     acknowledge(&mut writer, "held").await?;
     drop(writer);
-    restarted(&case, ServiceKind::KeyValue, member, port, admin).await?;
+    restarted(&case, ServiceKind::KeyValue, engine, port, admin).await?;
     assert_eq!(inspect().await?, previous);
     let mut after = login(port, user, password).await?;
     assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut after).await?, "held");
@@ -281,7 +285,7 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     let apply = async |portfolio: Option<Value>| {
         let shop = json!({"files": {"bucket": {"lock": true}}});
         let needs = [("shop", Some(shop)), ("portfolio", portfolio.map(|bucket| json!({"files": {"bucket": bucket}})))];
-        case.apply(needs.into_iter().filter_map(|(app, needs)| Some((app.to_owned(), needs?))).collect(), shared(Part::Bucket, &[])).await
+        case.apply(needs.into_iter().filter_map(|(app, needs)| Some((app.to_owned(), needs?))).collect(), shared(ResourceKind::Bucket, &[])).await
     };
     apply(Some(json!({"lock": true}))).await?;
     let held = case.stored(ServiceKind::ObjectStorage).await?;

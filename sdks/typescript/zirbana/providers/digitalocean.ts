@@ -2,7 +2,7 @@
 
 import {named, written} from "../values.ts";
 
-/** A Droplet DigitalOcean rents, by its size and an optional region. */
+/** DigitalOcean Droplet size and optional region. */
 function server(options: import("../definition.ts").DigitaloceanServer): {
     readonly "digitalocean.server": import("../definition.ts").DigitaloceanServer;
 } {
@@ -56,7 +56,7 @@ function droplet(image: string, options: {
     return written({ "digitalocean.droplet": { ...options, image: image } });
 }
 
-/** A DNS domain in the DigitalOcean account authorized by the credential. */
+/** DigitalOcean DNS zone in the account selected by the credentials. */
 function zone(domain: string, options: Omit<import("../definition.ts").DigitaloceanZone, "id"> = {}): {
     readonly "digitalocean.zone": import("../definition.ts").DigitaloceanZone;
 } {

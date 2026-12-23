@@ -51,7 +51,8 @@ impl<T> Observation<T> {
         Observation { identity, owner, revision, ready, observed: describe(observed) }
     }
 
-    pub(crate) fn new(id: impl Into<String>, immutable: impl Into<String>, owner: Option<Uuid>, ready: bool, observed: T) -> Self {
+    #[must_use]
+    pub fn new(id: impl Into<String>, immutable: impl Into<String>, owner: Option<Uuid>, ready: bool, observed: T) -> Self {
         Self { identity: Identity { id: id.into(), immutable: immutable.into() }, owner, revision: None, ready, observed }
     }
 
@@ -75,7 +76,8 @@ pub struct Submission {
 }
 
 impl Submission {
-    pub(crate) fn new(id: impl Into<String>, operation: impl Into<Option<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.into() } }
+    #[must_use]
+    pub fn new(id: impl Into<String>, operation: impl Into<Option<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.into() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

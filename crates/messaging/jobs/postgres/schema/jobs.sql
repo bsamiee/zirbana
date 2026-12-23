@@ -49,12 +49,28 @@ begin
     end loop;
 end $$;
 
+create or replace function jobs.enqueue_outbox(id uuid, queue text, message json, headers jsonb, key text, signal text, delay interval) returns void language plpgsql as $$
+#variable_conflict use_column
+begin
+    insert into jobs.outbox as o (id, queue, message, headers, key, signal, delay, digest)
+        values (enqueue_outbox.id, enqueue_outbox.queue, enqueue_outbox.message, enqueue_outbox.headers, enqueue_outbox.key, enqueue_outbox.signal, enqueue_outbox.delay,
+                jobs.digest(enqueue_outbox.queue, enqueue_outbox.id, enqueue_outbox.signal, enqueue_outbox.key, enqueue_outbox.delay, enqueue_outbox.message, enqueue_outbox.headers))
+        on conflict (id) do update set digest = o.digest where o.digest = excluded.digest;
+    if not found then
+        raise exception 'outbox message % already holds a different send', enqueue_outbox.id using errcode = 'JB004';
+    end if;
+    perform jobs.notify_relay(enqueue_outbox.queue);
+end $$;
+
 create or replace function jobs.send(name text, message json, key text default null, delay interval default null, headers jsonb default '{}') returns uuid
     language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
     named jobs.queue := jobs.authorize_send(send.name);
     made uuid := jobs.operation_id();
 begin
+    if named.retired then
+        raise exception 'queue or stream % has retired', send.name using errcode = 'JB006';
+    end if;
     if send.delay < interval '0' then
         raise exception 'queue % takes no negative delay', send.name using errcode = 'JB003';
     end if;
@@ -62,10 +78,7 @@ begin
         raise exception 'stream % takes no delay', send.name using errcode = 'JB003';
     end if;
     if named.remote_app is not null then
-        insert into jobs.outbox (id, queue, message, headers, key, delay, digest)
-            values (made, send.name, send.message, send.headers, send.key, send.delay, jobs.digest(send.name, made, null, send.key, send.delay, send.message, send.headers))
-            on conflict do nothing;
-        perform jobs.notify_relay(send.name);
+        perform jobs.enqueue_outbox(made, send.name, send.message, send.headers, send.key, null, send.delay);
         return made;
     end if;
     if named.stream then
@@ -77,14 +90,19 @@ begin
 end $$;
 
 create or replace function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language plpgsql as $$
+declare
+    active boolean;
 begin
     perform jobs.require_local_queue(enqueue_scheduled.name, false);
     update jobs.queue q set last_scheduled_at = enqueue_scheduled.due
-        where q.name = enqueue_scheduled.name and (q.last_scheduled_at is null or not enqueue_scheduled.first and q.last_scheduled_at < enqueue_scheduled.due);
+        where q.name = enqueue_scheduled.name and (q.last_scheduled_at is null or not enqueue_scheduled.first and q.last_scheduled_at < enqueue_scheduled.due)
+        returning not q.retired into active;
     if not found then
         return (select q.last_scheduled_at from jobs.queue q where q.name = enqueue_scheduled.name);
     end if;
-    perform jobs.enqueue(uuidv7(), enqueue_scheduled.name, to_json(to_char(enqueue_scheduled.due at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', null, null, clock_timestamp());
+    if active then
+        perform jobs.enqueue(uuidv7(), enqueue_scheduled.name, to_json(to_char(enqueue_scheduled.due at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', null, null, clock_timestamp());
+    end if;
     return enqueue_scheduled.due;
 end $$;
 
@@ -300,6 +318,15 @@ begin
     update jobs.queue q set paused = pause.paused where q.name = pause.name and q.remote_app is null and q.paused is distinct from pause.paused;
     if found then
         perform jobs.notify_workers(pause.name);
+    end if;
+    return found;
+end $$;
+
+create or replace function jobs.retire_queue(name text) returns boolean language plpgsql as $$
+begin
+    update jobs.queue q set retired = true, paused = false where q.name = retire_queue.name and not q.retired;
+    if found then
+        perform jobs.notify_workers(retire_queue.name);
     end if;
     return found;
 end $$;

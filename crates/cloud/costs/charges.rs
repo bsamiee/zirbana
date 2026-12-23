@@ -24,7 +24,7 @@ pub mod hostinger;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait BillingProvider: Debug + Send + Sync {
     fn provider(&self) -> Provider;
 
@@ -61,13 +61,16 @@ pub struct Statement {
     pub balances: Vec<Balance>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subscriptions: Vec<Subscription>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_billing: Option<ProjectBilling>,
     pub warnings: Vec<String>,
 }
 
 impl Statement {
-    fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, (charges, warnings): (Vec<Charge>, Vec<String>)) -> Self {
+    #[must_use]
+    pub fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, (charges, warnings): (Vec<Charge>, Vec<String>)) -> Self {
         let charges = charges.into_iter().filter(|charge| billing_period.contains(&charge.period_start)).collect();
-        Self { provider, billing_account_id, billing_period, charges, balances: Vec::new(), subscriptions: Vec::new(), warnings }
+        Self { provider, billing_account_id, billing_period, charges, balances: Vec::new(), subscriptions: Vec::new(), project_billing: None, warnings }
     }
 }
 
@@ -82,6 +85,10 @@ pub struct Charge {
     pub region_id: Option<String>,
     pub sku_id: Option<String>,
     pub resource_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_account_id: Option<String>,
     #[serde(rename = "chargeDescription")]
     pub description: Option<String>,
     pub estimated: bool,
@@ -95,11 +102,34 @@ pub struct Balance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Subscription {
     pub id: String,
     pub name: Option<String>,
     pub status: Option<String>,
+    pub currency: Option<String>,
+    pub total_price: Option<Decimal>,
+    pub renewal_price: Option<Decimal>,
+    pub billing_period: Option<u32>,
+    pub billing_period_unit: Option<String>,
+    pub created: Option<Timestamp>,
     pub renews: Option<bool>,
     pub next_charge: Option<Timestamp>,
     pub ends: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub upgrade_prices: Vec<UpgradePrice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradePrice {
+    pub item_price_id: Option<String>,
+    pub price: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBilling {
+    pub project_id: String,
+    pub billing_enabled: bool,
 }

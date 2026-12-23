@@ -6,7 +6,9 @@ pub mod ecosystems;
 mod errors;
 mod source;
 
-pub use buildkit::{ImageBuild, build};
+pub use bollard_buildkit_proto::moby::buildkit::v1::{CacheOptions, CacheOptionsEntry, Exporter, SolveRequest, SolveResponse};
+pub use bollard_buildkit_proto::pb::Definition;
+pub use buildkit::{ImageBuild, build, solve};
 pub use definition::{ImageContent, ImageDefinition};
 pub use ecosystems::{Application, BuildInputs, Ecosystem, EcosystemError};
 pub use errors::BuildError;

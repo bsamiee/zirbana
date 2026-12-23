@@ -17,12 +17,12 @@ pub(crate) async fn locate<'app>(apps: impl IntoIterator<Item = &'app App>, host
     source_tree(host).locate_all(apps).await.map_err(DeploymentError::Resources)
 }
 
-pub(crate) async fn place(backend: &Name, located: &[(&App, GeneratedFile)], host: &Host) -> io::Result<Vec<PathBuf>> {
-    let files = source_tree(host).write(located).await?;
-    (!files.is_empty()).then(|| host.register(&checkout(backend, &host.root))).transpose()?;
-    Ok(files)
-}
+pub(crate) async fn place(located: &[(&App, GeneratedFile)], host: &Host) -> io::Result<Vec<PathBuf>> { source_tree(host).write(located).await }
 
 pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> {
-    Ok(place(backend, &locate(apps, host).await?, host).await?)
+    let files = place(&locate(apps, host).await?, host).await?;
+    if !files.is_empty() {
+        host.register(&checkout(backend, &host.root)).await?;
+    }
+    Ok(files)
 }

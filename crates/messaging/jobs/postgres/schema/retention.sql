@@ -14,8 +14,8 @@ create or replace function jobs.expired_partitions() returns table (stream text,
     from ranked r
     where r.detached or r.pending
        or (r.end_position <= r.next_position
-           and (coalesce((select l.sent_at from jobs.stream_record l where l.stream = r.stream and l.position >= r.first_position and l.position < r.end_position order by l.position desc limit 1), '-infinity')
-                    < clock_timestamp() - r.retention
+           and (not exists (select from jobs.stream_record l where l.stream = r.stream and l.position >= r.first_position and l.position < r.end_position
+                            and l.sent_at >= statement_timestamp() - r.retention)
                 or r.newer_bytes > r.max_bytes))
     order by r.stream, r.first_position
 $$;
@@ -62,7 +62,8 @@ declare
     unread int;
 begin
     for ended in select j.id, pg_column_size(j.*) as size from jobs.job j join jobs.queue q on q.name = j.queue
-                 where j.state <> 'waiting' and j.finished_at <= clock_timestamp() - q.retention order by j.finished_at loop
+                 where j.state <> 'waiting' and j.finished_at <= clock_timestamp() - q.retention
+                 order by j.finished_at for update of j skip locked loop
         exit when spent > 0 and spent + ended.size > budget;
         finished := finished || ended.id;
         spent := spent + ended.size;
@@ -84,7 +85,7 @@ begin
                     where e.sent_at < clock_timestamp() - q.retention
                       and not exists (select from jobs.workflow_step o join jobs.job j on j.id = o.job
                                       where j.queue = e.queue and j.state = 'waiting' and o.kind = 'wait' and o.status = 'pending' and o.name = e.name)
-                    order by e.sent_at loop
+                    order by e.sent_at for update of e skip locked loop
         exit when spent > 0 and spent + emission.size > budget;
         queues := queues || emission.queue;
         names := names || emission.name;
@@ -93,8 +94,13 @@ begin
     delete from jobs.signal e using unnest(queues, names) d (queue, name) where e.queue = d.queue and e.name = d.name;
     get diagnostics deleted_signals = row_count;
     spent := 0;
-    for acked in select o.id, pg_column_size(o.*) as size from jobs.outbox o join jobs.queue q on q.name = o.queue
-                 where o.acknowledged_at < clock_timestamp() - jobs.retention_horizon(q.remote_restore_window) order by o.acknowledged_at loop
+    for acked in with retiring as materialized (
+                     select q.name, q.remote_restore_window from jobs.queue q where exists (
+                         select from jobs.outbox o where o.queue = q.name and o.acknowledged_at < clock_timestamp() - jobs.retention_horizon(q.remote_restore_window)
+                     ) for no key update skip locked
+                 ) select o.id, pg_column_size(o.*) as size from jobs.outbox o join retiring q on q.name = o.queue
+                 where o.acknowledged_at < clock_timestamp() - jobs.retention_horizon(q.remote_restore_window)
+                 order by o.acknowledged_at for update of o skip locked loop
         exit when spent > 0 and spent + acked.size > budget;
         sends := sends || acked.id;
         spent := spent + acked.size;
@@ -102,7 +108,7 @@ begin
     with gone as (delete from jobs.outbox o where o.id = any(sends) returning o.queue, o.position)
     select coalesce(array_agg(g.queue), '{}'), coalesce(array_agg(g.position), '{}') into cleared, positions from gone g;
     deleted_messages := cardinality(positions);
-    update jobs.queue q set relayed_through = greatest(q.relayed_through, least(d.deleted, coalesce((select min(o.position) - 1 from jobs.outbox o where o.queue = q.name), d.deleted)))
+    update jobs.queue q set pruned_through = greatest(q.pruned_through, d.deleted)
         from (select u.queue, max(u.position) as deleted from unnest(cleared, positions) u (queue, position) group by u.queue) d where q.name = d.queue;
     deleted_records := 0;
     for logged in select h.name as stream, h.next_position, q.retention,

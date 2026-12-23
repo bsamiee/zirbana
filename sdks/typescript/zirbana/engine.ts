@@ -26,7 +26,7 @@ export class Engine {
     readonly #options: EngineOptions;
 
     constructor(options: EngineOptions = {}) {
-        this.#options = { ...options };
+        this.#options = { ...options, ...(options.environment === undefined ? {} : { environment: { ...options.environment } }) };
     }
 
     get executable(): string {
@@ -38,7 +38,12 @@ export class Engine {
     start(args: readonly string[], options: Streams<SpawnOptions>): ChildProcess;
     start(args: readonly string[], options: Streams<SpawnOptions> = {}): ChildProcess {
         const { directory, environment } = this.#options;
-        return spawn(this.executable, args, { ...options, cwd: directory, env: { ...process.env, ...environment }, shell: false });
+        return spawn(this.executable, args, {
+            ...options,
+            cwd: directory,
+            env: { ...process.env, ...environment, ZIRBANA_EVALUATOR: import.meta.resolve('zirbana/evaluation') },
+            shell: false,
+        });
     }
 
     async run(args: readonly string[], options: Pick<SpawnOptions, 'signal' | 'killSignal' | 'timeout'> = {}): Promise<Output> {

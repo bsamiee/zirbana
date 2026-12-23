@@ -26,6 +26,7 @@ use crate::host::{Host, processors};
 use crate::inventory::access_inputs;
 use crate::machines::connections::Connections;
 use crate::ownership::{WorkloadLabel, labelled, project};
+use crate::release::lineage;
 use crate::remote::{environment_store, server};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -51,6 +52,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
     let current = state.applied().ok_or(RestoreError::Unapplied)?.revision;
     let basis = state.basis()?;
     let backend = document.backend.clone();
+    let current_lineage = lineage(&state, current).collect::<BTreeSet<_>>();
     if let Some((from, to)) = history(&state, current).filter(|(_, to)| state.pending().is_none() && requested.is_none_or(|wanted| wanted == to.id || wanted == current.id)) {
         return Ok((
             Rollback { backend, environment: environment.clone(), current: from, active: from, ingress: from, target: to, revision: current, basis, changes: Vec::new(), completed: true },
@@ -65,7 +67,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
             .copied()
             .skip_while(|candidate| *candidate != current)
             .skip(1)
-            .find(|candidate| requested.is_none_or(|wanted| wanted == candidate.id))
+            .find(|candidate| requested.map_or_else(|| !current_lineage.contains(candidate), |wanted| wanted == candidate.id))
             .ok_or_else(|| requested.map_or(RestoreError::NoHistory, RestoreError::UnknownRevision))
     };
     let (active, target, revision) = match state.pending() {
@@ -93,12 +95,12 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
         (guard == evidence(&state, intervening)?).then_some(()).ok_or(RestoreError::Infrastructure(intervening))?;
     }
     (guard == evidence(&prior, target)?).then_some(()).ok_or(RestoreError::Infrastructure(target))?;
-    if let Some((id, _)) = state.journal().iter().find(|(id, entry)| {
-        (crossed.contains(&id.revision) || active != current && id.revision == active)
-            && matches!(id.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. })
-            && !entry.receipts().is_empty()
-    }) {
-        return Err(RestoreError::Work(Box::new(id.clone())).into());
+    let target_lineage = lineage(&state, target).collect::<BTreeSet<_>>();
+    let effects = crossed.iter().copied().chain([active]).flat_map(|intervening| lineage(&state, intervening)).filter(|source| !target_lineage.contains(source)).collect::<BTreeSet<_>>();
+    if let Some((id, _)) =
+        state.journal().iter().find(|(id, entry)| effects.contains(&id.revision) && matches!(id.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }) && !entry.receipts().is_empty())
+    {
+        return Err(RestoreError::UnresolvedEffects(Box::new(id.clone())).into());
     }
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| match (&id.target, id.action, entry.outcome()) {
         (OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }, _, None) => id.revision != revision,
@@ -143,6 +145,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
         let mut change = Change { slot: slot.clone(), current: running.get(slot).cloned(), retained: retained.get(slot).cloned(), stop_first: false };
         let (_, live, previous) = observe(&change, engine(&engines, machine)?, &project).await?;
         change.stop_first = stops_before(live.as_ref(), previous.as_ref());
+        change.current = live.and_then(|container| container.id);
         Ok(change)
     })
     .await?;
@@ -166,11 +169,15 @@ pub(super) async fn observe(change: &Change, docker: &Docker, project: &Project)
     {
         return Err(DockerError::from(Conflict { name, owner: ConflictOwner::Container(container.id) }).into());
     }
-    Ok((name, live.transpose()?, previous.transpose()?))
+    let previous = previous.transpose()?.flatten();
+    if let Some(id) = retained.as_ref().filter(|_| previous.is_none()) {
+        return Err(DockerError::Missing { subject: id.clone() }.into());
+    }
+    Ok((name, live.transpose()?.flatten(), previous))
 }
 
-async fn historical(docker: &Docker, project: &Project, name: &str, process: &str, id: &str) -> Result<ContainerInspectResponse, DockerError> {
-    let held = docker.container(id).await?.ok_or_else(|| DockerError::Missing { subject: id.to_owned() })?;
+async fn historical(docker: &Docker, project: &Project, name: &str, process: &str, id: &str) -> Result<Option<ContainerInspectResponse>, DockerError> {
+    let Some(held) = docker.container(id).await? else { return Ok(None) };
     let labels = labels(&held);
     let owned = held.id.as_deref() == Some(id)
         && project.owns(labels)
@@ -180,7 +187,7 @@ async fn historical(docker: &Docker, project: &Project, name: &str, process: &st
         && held.image.as_ref().is_some_and(|image| !image.is_empty())
         && held.host_config.as_ref().is_some_and(|host| host.auto_remove != Some(true));
     owned.ok_or_else(|| Conflict { name: name.to_owned(), owner: ConflictOwner::Container(held.id.clone()) })?;
-    Ok(held)
+    Ok(Some(held))
 }
 
 pub(super) async fn gathered<'name, T, U>(

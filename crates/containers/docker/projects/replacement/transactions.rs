@@ -104,7 +104,7 @@ impl<'held> Transaction<'held> {
         Some(Self { token, settlement, records })
     }
 
-    pub(super) fn predecessors(&self) -> impl Iterator<Item = &Record<'held>> { self.records.iter().filter(|record| !record.is_candidate()) }
+    pub(super) fn predecessors(&self) -> impl DoubleEndedIterator<Item = &Record<'held>> { self.records.iter().filter(|record| !record.is_candidate()) }
 
     pub(crate) fn holder(&self, name: &str) -> Option<(&'held str, bool)> {
         let restores = self.settlement == Settlement::Restore;

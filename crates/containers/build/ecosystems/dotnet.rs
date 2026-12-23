@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_with::{BorrowCow, DisplayFromStr, Map, serde_as};
 
-use crate::definition::{Steps, Workspace, cached, packaged, quote};
+use crate::definition::{Steps, Workspace, packaged};
 use crate::ecosystems::evaluation::Evaluation;
 use crate::ecosystems::{BuildInputs, EcosystemError, IMAGES, Images, Input, decode, in_repository, join, join_within, normalize};
 
@@ -153,7 +153,7 @@ where E: From<EcosystemError> {
     const PREPROCESS: &str = r#"tmp=$(mktemp -d) || exit
 trap 'rm -rf "$tmp"' EXIT
 jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
-printf '%s\0' "$@" | xargs -0 -n 1 -P "$jobs" sh -c 'dotnet msbuild "$2" -preprocess -nologo -nr:false > "$1/$.xml"' sh "$tmp" &&
+printf '%s\0' "$@" | xargs -0 -n 1 -P "$jobs" sh -c 'output=$(mktemp "$1/XXXXXXXX.xml") && dotnet msbuild "$2" -preprocess:"$output" -nologo -nr:false' sh "$tmp" >&2 &&
 sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp"/*.xml"#;
     fn held(repo: &str, text: &str) -> Option<String> {
         let within = Path::new(text).strip_prefix(repo).ok().and_then(Path::to_str)?;
@@ -204,19 +204,18 @@ sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp
     Ok(BuildInputs { root: root.to_owned(), files, manifests: projects, sources, placeholders: BTreeSet::new(), installed: true, images })
 }
 
-pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, custom: bool) -> Steps {
+pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, custom: bool) -> Result<Steps, shlex::QuoteError> {
     const OUT: &str = "/out";
-    const PACKAGES: &[&str] = &["/root/.nuget"];
     let output = if custom { in_repository(folder) } else { OUT.to_owned() };
-    let project = quote(member);
-    Steps {
+    let project = shlex::try_quote(member)?;
+    Ok(Steps {
         native: true,
         prelude: Some("ENV NUGET_SCRATCH=/root/.nuget/scratch".to_owned()),
-        install: Some(cached(PACKAGES, &format!("dotnet restore {project} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true" }))),
-        stores: PACKAGES,
+        install: Some(format!("dotnet restore {project} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true" })),
+        stores: &["/root/.nuget"],
         build: Some(format!("dotnet publish {project} -a $TARGETARCH --self-contained -o {OUT}")),
         output: output.clone(),
         runtime: packaged(&output),
         ..
-    }
+    })
 }

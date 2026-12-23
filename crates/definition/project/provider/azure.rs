@@ -11,7 +11,7 @@ use crate::schema::Annotation;
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AzureVirtualMachine", description = "An Azure virtual machine size in a subscription and location.")]
 pub struct VirtualMachine {
-    #[schemars(description = "The Azure subscription ID whose restrictions apply.")]
+    #[schemars(description = "Azure subscription used to discover available VM sizes.")]
     pub subscription: String,
     #[schemars(description = "The Azure location name to query.")]
     pub region: String,
@@ -19,7 +19,7 @@ pub struct VirtualMachine {
     pub size: String,
     #[schemars(description = "A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.")]
     pub zone: Option<String>,
-    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[schemars(description = "Credential variable prefix for Azure.")]
     pub credential: Option<VariableName>,
 }
 
@@ -48,7 +48,7 @@ pub enum Image {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "AzureFlexibleServer", description = "Azure Database for PostgreSQL Flexible Server in a subscription and region.")]
+#[schemars(rename = "AzureFlexibleServer", description = "Azure Database for PostgreSQL Flexible Server, available for planning.")]
 pub struct FlexibleServer {
     #[schemars(description = "The Azure subscription ID.")]
     pub subscription: String,
@@ -66,7 +66,7 @@ pub struct FlexibleServer {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AzureDnsZone")]
 pub struct DnsZone {
-    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
     pub id: ZoneId,
     pub subscription: String,
     pub resource_group: String,

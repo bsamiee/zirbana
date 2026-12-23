@@ -25,6 +25,7 @@ const allocations = {
     sibling: { handle: 43, values: values('ledger', '25322', 'false') },
     generated: { handle: 41, values: values('projects', '25321', 'false') },
     refused: { handle: 37, values: values('broken', '0', 'false') },
+    malformed: { handle: 47, values: { PORT: 5432 } },
     separate: { handle: 19, values: values('warehouse', '35323', 'false') },
 };
 let delayed, busy = true;
@@ -75,18 +76,24 @@ const projects = async (context: TestContext, ...names: readonly string[]) => {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-await test('a frozen generated reader keeps its fields and redaction, and a refusing reader frees its database', { timeout: 10_000 }, async (context) => {
+await test('a frozen generated reader keeps its fields and refused values release their database', { timeout: 10_000 }, async (context) => {
     const [{ directory, engine }] = await projects(context, 'primary');
     await using db = await fixture({ request: postgres({ structure: 'generated' }), read }, { engine });
     assert.deepEqual([db.name, db.password, JSON.stringify(db), Object.isFrozen(db)], ['projects', 'value', '{"name":"projects"}', true]);
     const refused = new RangeError('invalid port');
     await assert.rejects(fixture({ request: postgres({ structure: 'refused' }), read: () => { throw refused; } }, { engine }), refused);
+    await assert.rejects(fixture(postgres({ structure: 'refused' }), { engine }), /invalid database port/u);
+    await assert.rejects(fixture(postgres({ structure: 'malformed' }), { engine }), /invalid fixture values/u);
     await db[Symbol.asyncDispose]();
     assert.deepEqual(await requests(directory), [
         ['attached', 'internal', 'hold'],
         ['fixture', 'generated', null],
         ['fixture', 'refused', null],
         ['release', 37],
+        ['fixture', 'refused', null],
+        ['release', 37],
+        ['fixture', 'malformed', null],
+        ['release', 47],
         ['release', 41],
     ]);
 });

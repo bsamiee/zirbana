@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::path::Path;
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::tree::Core;
 use gix::diff::index::Action;
-use gix::index::entry::{Mode, Stage};
+use gix::index::entry::{Flags, Mode, Stage};
 use gix::object::tree::EntryKind;
 use gix::progress::Discard;
 use gix::status::UntrackedFiles;
@@ -16,8 +16,10 @@ use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 use gix::status::tree_index::TrackRenames;
 use gix::submodule::Status;
 use gix::submodule::config::Ignore;
+use gix::worktree::IndexPersistedOrInMemory;
 use gix::worktree::stack::state::attributes::Source;
 use gix::{ObjectId, Repository};
+use oci_spec::image::Sha256Digest;
 use tempfile::TempDir;
 
 use crate::source::{Captured, Refusal, SourceError, submodules};
@@ -90,16 +92,17 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
         let lfs = |matched: gix::attrs::search::Match<'_>| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into());
         Ok::<_, gix::Error>(attributes.at_entry(path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(lfs))
     };
-    let unreadable = index.entries().iter().map(|entry| {
+    let (mut refused, mut large_files) = (Vec::new(), BTreeMap::new());
+    for entry in index.entries() {
         let path = entry.path(&index);
-        let reason = match (pathspec.is_included(path, Some(entry.mode.is_submodule())), entry.stage()) {
-            (true, _) => is_lfs(path)?.then_some(Refusal::LfsPointer),
-            (false, Stage::Unconflicted) => None,
-            (false, Stage::Base | Stage::Ours | Stage::Theirs) => Some(Refusal::Unmerged),
-        };
-        Ok::<_, gix::Error>(reason.map(|reason| (path.to_owned(), reason)))
-    });
-    let mut refused = unreadable.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
+        match (pathspec.is_included(path, Some(entry.mode.is_submodule())), entry.stage()) {
+            (true, Stage::Base | Stage::Ours | Stage::Theirs) => refused.push((path.to_owned(), Refusal::Unmerged)),
+            (true, Stage::Unconflicted) if matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) && is_lfs(path)? => {
+                large_files.insert(path.to_owned(), (Some(entry.mode), entry.flags.contains(Flags::SKIP_WORKTREE).then_some(entry.id)));
+            }
+            _ => (),
+        }
+    }
     refused.dedup();
     let mut editor = repository.edit_tree(head)?;
     repository.tree_index_status(&head, &index, None, TrackRenames::Disabled, |change, _, _| {
@@ -121,9 +124,18 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
     let modules = submodules::declared(repository)?;
     let ignored = modules.iter().filter_map(|(path, module)| module.ignore().map(|ignore| matches!(ignore, Some(Ignore::All)).then_some(path)).transpose()).collect::<Result<BTreeSet<_>, _>>()?;
     let mut pipeline = gix::filter::Pipeline::new(repository, repository.attributes_only(&index, Source::WorktreeThenIdMapping)?.detach())?;
+    let scan = if large_files.is_empty() {
+        IndexPersistedOrInMemory::Persisted(index.clone())
+    } else {
+        let mut scan = (**index).clone();
+        for (entry, _) in scan.entries_mut_with_paths().filter(|(_, path)| large_files.contains_key(*path)) {
+            entry.flags.insert(Flags::SKIP_WORKTREE);
+        }
+        IndexPersistedOrInMemory::InMemory(scan)
+    };
     let status = repository
         .status(Discard)?
-        .index(gix::worktree::IndexPersistedOrInMemory::Persisted(index.clone()))
+        .index(scan)
         .untracked_files(UntrackedFiles::Files)
         .index_worktree_submodules(gix::status::Submodule::Given { ignore: Ignore::None, check_dirty: false })
         .index_worktree_rewrites(None)
@@ -140,18 +152,56 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
                 }
                 continue;
             }
-            Item::Modification { status: EntryStatus::NeedsUpdate(_), .. } => continue,
+            Item::Modification { status: EntryStatus::NeedsUpdate(_) | EntryStatus::Conflict { .. }, .. } => continue,
             Item::Modification { entry, rela_path, .. } => (rela_path, Some(entry.mode)),
             Item::DirectoryContents { entry, .. } if entry.status == gix::dir::entry::Status::Untracked => (entry.rela_path, None),
             Item::DirectoryContents { .. } | Item::Rewrite { .. } => continue,
         };
         if is_lfs(path.as_bstr())? {
-            refused.extend(entry.is_none().then_some((path, Refusal::LfsPointer)));
+            large_files.insert(path, (entry, None));
         } else if let Some((id, kind, _)) = pipeline.worktree_file_to_object(path.as_ref(), &index)? {
             editor.upsert(&path, kind_of(kind, entry), id)?;
         } else if editor.get(&path).is_none_or(|existing| !existing.mode().is_tree()) {
             editor.remove(&path)?;
         }
     }
+    for (path, (entry, sparse)) in large_files {
+        let worktree_path = repository.workdir_path(&path).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        let object = match fs_err::symlink_metadata(&worktree_path) {
+            Ok(metadata) if metadata.is_file() => {
+                let bytes = fs_err::read(&worktree_path)?;
+                if lfs_pointer(&bytes) {
+                    refused.push((path, Refusal::LfsPointer));
+                    continue;
+                }
+                let kind = if metadata.permissions().mode() & 0o100 == 0 { EntryKind::Blob } else { EntryKind::BlobExecutable };
+                Some((repository.write_blob(bytes)?.detach(), kind))
+            }
+            Ok(_) => pipeline.worktree_file_to_object(path.as_ref(), &index)?.map(|(id, kind, _)| (id, kind)),
+            Err(error) if error.kind() == ErrorKind::NotFound => match sparse {
+                Some(id) => {
+                    refused.extend(lfs_pointer(&repository.find_blob(id)?.data).then_some((path, Refusal::LfsPointer)));
+                    continue;
+                }
+                None => None,
+            },
+            Err(error) => return Err(error.into()),
+        };
+        match object {
+            Some((id, kind)) => drop(editor.upsert(&path, kind_of(kind, entry), id)?),
+            None if editor.get(&path).is_none_or(|existing| !existing.mode().is_tree()) => drop(editor.remove(&path)?),
+            None => (),
+        }
+    }
     Ok((editor.write()?.detach(), refused))
+}
+
+fn lfs_pointer(bytes: &[u8]) -> bool {
+    const POINTER_LIMIT: usize = 1024;
+    str::from_utf8(bytes).ok().filter(|text| text.len() < POINTER_LIMIT && text.ends_with('\n')).is_some_and(|text| {
+        let mut lines = text.lines();
+        matches!(lines.next(), Some("version https://git-lfs.github.com/spec/v1" | "version https://hawser.github.com/spec/v1"))
+            && lines.clone().filter_map(|line| line.strip_prefix("oid sha256:")).any(|value| value.parse::<Sha256Digest>().is_ok())
+            && lines.filter_map(|line| line.strip_prefix("size ")).any(|value| value.parse::<u64>().is_ok())
+    })
 }

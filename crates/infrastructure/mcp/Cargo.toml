@@ -20,7 +20,7 @@ stdio = ["rmcp/transport-io"]
 
 [dependencies]
 derive_more = { workspace = true, features = ["debug"] }
-fs-err.workspace = true
+fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }

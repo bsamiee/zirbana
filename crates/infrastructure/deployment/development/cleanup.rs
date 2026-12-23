@@ -97,19 +97,25 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
     let holding = task::spawn_blocking(move || {
         Lock::try_acquire(&path, Access::Exclusive).inspect(|held| {
             if held.is_none() {
-                tracing::info!(lock = %path.display(), "another sweep holds the lock");
+                tracing::info!(lock = %path.display(), "cleanup is running");
             }
         })
     });
     let Some(_holding) = holding.await.map_err(io::Error::from)?? else { return Ok(()) };
     let now = Timestamp::now();
     let oldest = now - SignedDuration::from_mins(INTERVAL_MINUTES.into());
-    let services = async {
-        let prunable = plan(home, &observe(home).await?);
-        let Prunable { engines, rotated, removed } = &prunable;
-        tracing::info!(engines = engines.len(), rotated = rotated.len(), removed = removed.len(), "removing engine files");
-        prune(home, prunable).await
-    };
+    let installation = home.path(Location::InstallLock);
+    let services = Machine::Local.while_locked(
+        &installation,
+        scope_of(home.scope()).into(),
+        async {
+            let prunable = plan(home, &observe(home).await?);
+            let Prunable { engines, rotated, removed } = &prunable;
+            tracing::info!(engines = engines.len(), rotated = rotated.len(), removed = removed.len(), "removing engine files");
+            prune(home, prunable).await
+        },
+        |failed| NEVec::new(ServiceError::from(failed)),
+    );
     let caches = async {
         let (snapshots, readings) =
             tokio::join!(WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest), async { evaluator(home).prune(now - SignedDuration::from_hours(30 * 24)).await });
@@ -127,7 +133,7 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
         let failures = collected.into_iter().chain([abandoned]).filter_map(Result::err).flatten().collect();
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)
     };
-    let (services, caches, docker) = tokio::join!(services, caches, objects);
+    let (services, caches, docker) = tokio::join!(services, caches, Box::pin(objects));
     let failures = services.err().into_iter().flatten().map(DriverError::from).chain(caches).chain(docker.err().into_iter().flatten()).collect();
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))
 }
@@ -143,11 +149,14 @@ async fn collect_checkouts(docker: Option<&Docker>, folder: &Path, bound: NonZer
 
 async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let home = EngineHome::User(folder);
-    let root = match fs_err::read(home.path(Location::CheckoutFolder { project: &project.name })) {
+    let path = home.path(Location::CheckoutLock { project: &project.name });
+    let locking = task::spawn_blocking(move || Lock::try_acquire(&path, Access::Exclusive)).await.map_err(|failure| DriverError::from(io::Error::from(failure)))?;
+    let Some(_holding) = locking.map_err(DriverError::from)? else { return Ok(()) };
+    let root = match fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(()),
         read => PathBuf::from(OsString::from_vec(read.map_err(DriverError::from)?)),
     };
-    if fs_err::exists(&root).map_err(DriverError::from)? {
+    if fs_err::tokio::try_exists(&root).await.map_err(DriverError::from)? {
         return Ok(());
     }
     let services = manager(Machine::Local, folder);

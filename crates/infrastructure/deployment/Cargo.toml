@@ -26,6 +26,7 @@ bollard.workspace = true
 bytesize.workspace = true
 clap.workspace = true
 derive_more = { workspace = true, features = ["add", "display", "from_str"] }
+enum_dispatch.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 gix.workspace = true

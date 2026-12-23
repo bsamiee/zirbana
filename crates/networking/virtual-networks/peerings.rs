@@ -1,3 +1,4 @@
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 use core::any::Any;
 use core::fmt::Debug;
 use std::sync::Arc;
@@ -38,11 +39,13 @@ pub struct PeeringLink {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 pub(crate) struct Pair<T> {
     pub sides: [(T, Network); 2],
     pub name: String,
 }
 
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 impl<T> Pair<T>
 where
     T: Clone + 'static,
@@ -84,7 +87,7 @@ impl Peerings {
         let mut ends = [local.id.as_str(), remote.id.as_str()];
         ends.sort_unstable();
         let name = format!("peer-{}", Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{}/{}", source.provider(), ends.join("/")).as_bytes()).simple());
-        let pair = source.0.peering(&name, local, (&*target.0, remote)).filter(|_| local.id != remote.id);
+        let pair = (source.provider() == target.provider() && local.id != remote.id).then(|| source.0.peering(&name, local, (&*target.0, remote))).flatten();
         let pair = pair.ok_or_else(|| ProviderError::configuration(source.provider(), &local.id, "a peering connects two distinct networks of one provider"))?;
         Ok(Self { pair, sides: [(source.clone(), local.clone()), (target.clone(), remote.clone())], name, recorded: Vec::new() })
     }
@@ -93,9 +96,9 @@ impl Peerings {
     pub fn with_recorded(self, peering: &Peering) -> Self { Self { recorded: peering.identities.clone(), ..self } }
 
     #[must_use]
-    pub fn matches_recorded(&self, observed: &Peering) -> bool { self.recorded == observed.identities }
+    pub fn matches_recorded(&self, observed: &Peering) -> bool { self.recorded.len() == observed.identities.len() && self.recorded.iter().all(|id| observed.identities.contains(id)) }
 
-    pub async fn read(&self) -> Result<Option<Peering>, ProviderError> { self.links().await.map(|links| combined(&links)) }
+    pub async fn read(&self) -> Result<Option<Peering>, ProviderError> { self.links().await.map(|links| combined(&links, &self.recorded)) }
 
     pub async fn create(&self, request: Uuid) -> Result<Outcome<Peering>, ProviderError> {
         let [(source, local), (target, remote)] = &self.sides;
@@ -105,13 +108,13 @@ impl Peerings {
         let mut links = self.links().await?;
         let side = match links.iter().position(|link| link.as_ref().is_none_or(|link| link.state == PeeringState::PendingAcceptance)) {
             Some(side) if links.iter().flatten().all(|link| !matches!(link.state, PeeringState::Deleting | PeeringState::Unknown)) => side,
-            _ => return combined(&links).map(Outcome::Ready).ok_or_else(|| ProviderError::incomplete(source.provider(), &self.name)),
+            _ => return combined(&links, &self.recorded).map(Outcome::Ready).ok_or_else(|| ProviderError::incomplete(source.provider(), &self.name)),
         };
         match self.pair.connect(side, links.get(side).and_then(Option::as_ref), request).await? {
             Outcome::Pending { resource, operation } => Ok(Outcome::Pending { resource, operation: self.of_side(side, &operation) }),
             Outcome::Ready(link) => {
                 links.splice(side..=side, [Some(link)]);
-                combined(&links).map(Outcome::Ready).ok_or_else(|| ProviderError::incomplete(source.provider(), &self.name).unconfirmed())
+                combined(&links, &self.recorded).map(Outcome::Ready).ok_or_else(|| ProviderError::incomplete(source.provider(), &self.name).unconfirmed())
             }
         }
     }
@@ -129,24 +132,30 @@ impl Peerings {
     }
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let [(source, _), (target, _)] = &self.sides;
-        let (side, held) = operation.receipt::<(usize, Operation)>(source.provider())?;
-        if side == 0 { source.status(&held).await } else { target.status(&held).await }
+        let (pair, side, held) = operation.receipt::<(String, String, Operation)>(self.sides[0].0.provider())?;
+        let endpoint = self.sides.iter().find(|(_, network)| network.id == side).filter(|_| self.name == pair);
+        let (networks, _) = endpoint.ok_or_else(|| self.refused("the operation belongs to another peering"))?;
+        networks.status(&held).await
     }
 
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> {
         let links = self.pair.links().await?;
+        (1..=self.sides.len()).contains(&links.len()).ok_or_else(|| ProviderError::incomplete(self.sides[0].0.provider(), &self.name))?;
         links.iter().flatten().all(|link| link.owned || self.recorded.contains(&link.identity)).then_some(links).ok_or_else(|| self.refused("the connection between these networks has another owner"))
     }
 
-    fn of_side(&self, side: usize, operation: &Operation) -> Operation { Operation::new(self.sides[0].0.provider(), json!((side, operation))) }
+    fn of_side(&self, side: usize, operation: &Operation) -> Operation {
+        let [left, right] = &self.sides;
+        let network = if side == 0 { &left.1 } else { &right.1 };
+        Operation::new(left.0.provider(), json!((&self.name, &network.id, operation)))
+    }
 
     fn refused(&self, reason: &'static str) -> ProviderError { ProviderError::configuration(self.sides[0].0.provider(), &self.name, reason) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn combined(links: &[Option<PeeringLink>]) -> Option<Peering> {
+fn combined(links: &[Option<PeeringLink>], recorded: &[String]) -> Option<Peering> {
     let present = links.iter().flatten().collect::<Vec<_>>();
     let has = |state| present.iter().any(|link| link.state == state);
     let state = match present.as_slice() {
@@ -157,5 +166,8 @@ fn combined(links: &[Option<PeeringLink>]) -> Option<Peering> {
         present if present.len() == links.len() && present.iter().all(|link| link.state == PeeringState::Active) => PeeringState::Active,
         _ => PeeringState::Provisioning,
     };
-    Some(Peering { identities: present.into_iter().map(|link| link.identity.clone()).collect(), state })
+    let mut identities = present.into_iter().map(|link| link.identity.clone()).collect::<Vec<_>>();
+    let priority = |id: &String| recorded.iter().position(|recorded| recorded == id).unwrap_or(recorded.len());
+    identities.sort_unstable_by(|left, right| priority(left).cmp(&priority(right)).then_with(|| left.cmp(right)));
+    Some(Peering { identities, state })
 }

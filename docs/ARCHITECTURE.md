@@ -1,157 +1,70 @@
 # [ARCHITECTURE]
 
-One Rust engine reads the definition, compares it with real systems and drives the system owning each effect. Capabilities live in packages usable without the engine.
+Projects describe resources by app key. Environments map those keys to services and machines. The Rust engine owns that mapping and the history of effects. Capability libraries also operate independently of a project.
 
-## [01]-[ROLES]
+## [01]-[ENTRY_POINTS]
 
-One binary runs in these roles:
+Cargo treats the [root manifest](../Cargo.toml) as a virtual workspace. Each library declares a `[lib]` target at `lib.rs`. Target roots declare modules, features and public exports. Related operations can share one target. For a subject with child modules, keep the parent file beside its directory as in `crates/containers/build/buildkit.rs` and `buildkit/`. [Cargo targets](https://doc.rust-lang.org/cargo/reference/cargo-targets.html)
 
-| [INDEX] | [ROLE]        | [RUNS_ON]                                       | [OWNS]                                                                       |
-| :-----: | :------------ | :---------------------------------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | Client        | Laptop, CI job, agent                           | Evaluating the definition, building, planning, showing results               |
-|  [02]   | Controller    | One machine or hosted process of an environment | Applying plans, schedules, drift, renewal, alerts, previews, provider events |
-|  [03]   | Machine agent | Every machine of an environment                 | Containers, probes, proxy routes, telemetry queue, local backups             |
+- [cli/main.rs](../cli/main.rs) starts the terminal runtime. [Commands](../cli/commands.rs) dispatch requests and deliver exit status
+- [MCP](../crates/infrastructure/mcp/) shares [requests](../crates/infrastructure/deployment/requests.rs) with the CLI
+- [xtask/main.rs](../xtask/main.rs) runs repository tasks. It has no role in the installed engine
+- [Language packages](../sdks/) provide definition builders, app helpers and access to the installed engine
 
-Clients perform every role for an environment with no controller. Work that must continue after a client exits (backups, certificate renewal, probes, alerts) belongs to the controller or the machine holding the data.
+## [02]-[FROM_DEFINITION_TO_EFFECT]
 
-## [02]-[OPERATION_GRAPH]
+For a request such as `api.db`, the declaration identifies a database. An instance selects the server. Databases on one server retain separate data, roles and connection limits.
 
-```mermaid
-flowchart LR
-    definition["Definition"] --> resolution["Resolution"]
-    evidence["Observed systems"] --> planning["Planning"]
-    records["Recorded state"] --> planning
-    resolution --> planning
-    planning --> plan["Plan: operations and edges"]
-    plan --> execution["Execution"]
-    execution --> records
-```
+[deployment/definition](../crates/infrastructure/deployment/definition.rs) evaluates the language entry point. [definition/project](../crates/definition/project/) decodes the versioned document and relates errors to the declaration.
 
-1. Language hosts evaluate the definition into one document with source positions
-2. Resolution turns the document and an environment into resources, services, workloads and routes, each with one address
-3. Planning reads recorded state and live systems in bulk and asks each owner for the difference
-4. Plans are arrays of operations. Each holds its target, cause, inputs, dependencies, interruption, data effect, cost and the evidence it relies on
-5. Execution starts operations with finished dependencies, limited by each account's or host's quota. A failure stops its dependents alone
-6. Each effect records its intent, the owner's receipt and the outcome, and any controller can resume it
+[placement/resources](../crates/infrastructure/placement/resources.rs) resolves local services. [placement/placement](../crates/infrastructure/placement/placement.rs) resolves a named environment. [services](../crates/infrastructure/placement/services.rs) assigns requests to instances. [scheduling](../crates/infrastructure/placement/scheduling.rs) accounts for capacity, constraints, quotas and price evidence.
 
-Plan and apply share one `Operation` type for local work, named environments, rollback, promotion, previews, moves and removal. An input produced by another operation names that operation and field.
+[deployment/plan](../crates/infrastructure/deployment/plan.rs) combines placement with native observations and stored ownership. The report distinguishes proposed effects from missing evidence. An offer can exist without an implementation that can provision it.
 
-## [03]-[CONTRACTS]
+[deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [remote](../crates/infrastructure/deployment/remote.rs) handles named machines. [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
 
-### [03.1]-[RESOURCE]
+[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
-`Resource` in `infrastructure/provisioning` is the lifecycle of anything a provider or host owns:
+Ordinary deployment plans again at apply time. Only rollback and removal support applying a saved plan. Local sessions, named deployment and retirement still have distinct execution paths.
 
-| [INDEX] | [OPERATION]                   | [RULE]                                                                                     |
-| :-----: | :---------------------------- | :----------------------------------------------------------------------------------------- |
-|  [01]   | Read, list                    | Return identity, owner, revision, readiness and dependents. Absent differs from unreadable |
-|  [02]   | Difference                    | Name changed fields and whether each updates or replaces                                   |
-|  [03]   | Create, update, adopt, delete | Return a receipt. The owner's mark and the request identity are sent with the call         |
-|  [04]   | Status                        | Resume a receipt after a lost reply                                                        |
-|  [05]   | Guarantee                     | State what a repeated request does: idempotency token, unique name, readable mark, nothing |
+## [03]-[INTERRUPTION_AND_OWNERSHIP]
 
-One convergence loop, one recovery and one removal order serve every resource kind. Providers implement the contract in their module and register it once.
+[State](../crates/infrastructure/state/) stores a snapshot, release history and ordered journal per environment. A local file lock or conditional write to a dedicated S3-compatible bucket grants one writer. A bucket claim can outlive its process. A saved plan compares its state basis to the complete snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
-### [03.2]-[SERVICE]
+[Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Each implementation determines which identifiers survive replacement, which requests can be retried and how a lost reply can be recovered.
 
-`Service` in `infrastructure/deployment` is a category's supplier: observe, plan, apply, connect, back up, restore, move and remove. PostgreSQL on a machine and RDS implement the same contract. A supplier declares the options it lacks, and planning refuses them before any effect.
+- Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
+- Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
+- Recheck the claim before another mutation. A claim cannot cancel a request already accepted by a supplier
+- Keep ownership and partial outcomes through failure. A replacement must distinguish the predecessor from the successor before retiring either
+- Register a checkout for SQL fixtures after publishing app files. Hold its lock during registration and cleanup
 
-### [03.3]-[STATE]
+## [04]-[LIBRARIES]
 
-- Records are stored per address and committed by one conditional write of a small head object per unit
-- Claims are exclusive for changed addresses and shared for dependencies, expire unless renewed, and carry a generation hosts enforce
-- Journal entries are separate objects. Checkpoints drop settled entries older than the retained releases
-- Records and saved plans are sealed to operators, CI and key services. Secrets are references in both
-- Local files, S3-compatible stores, Google Cloud Storage, Azure Blob and PostgreSQL implement one store
+Paths below start at [crates](../crates/). Each category groups packages. The public package name is `zirbana-<package>` except for `definition/project`, published as `zirbana`.
 
-## [04]-[PACKAGES]
+| [INDEX] | [CATEGORY]       | [PACKAGES]                                 | [RESPONSIBILITY]                       |
+| :-----: | :--------------- | :----------------------------------------- | :------------------------------------- |
+|  [01]   | `definition`     | `project`, `bindings`, `configuration`     | Model, builders and app access         |
+|  [02]   | `infrastructure` | `deployment`, `placement`, `state`, `mcp`  | Resolution, execution and records      |
+|  [03]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
+|  [04]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
+|  [05]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
+|  [06]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
+|  [07]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
+|  [08]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
+|  [09]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
+|  [10]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
+|  [11]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
+|  [12]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
+|  [13]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
 
-Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`. Each package is a product someone installs alone. Categories are fields holding more than one product, and carry no manifest or code.
+Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, state, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
 
-| [INDEX] | [CATEGORY]       | [PACKAGE]           | [OWNS]                                                                       |
-| :-----: | :--------------- | :------------------ | :--------------------------------------------------------------------------- |
-|  [01]   | `definition`     | `project`           | Definition model, checks, JSON Schema. Rust SDK published as `zirbana`       |
-|  [02]   | `definition`     | `bindings`          | Builders in other languages from the schema                                  |
-|  [03]   | `definition`     | `configuration`     | Typed access to an app's variables, written where its compiler reads it      |
-|  [04]   | `infrastructure` | `deployment`        | Resolution, planning, execution, releases, recovery, sessions                |
-|  [05]   | `infrastructure` | `placement`         | Assignment of workloads to hosts under capacity, quota and spread            |
-|  [06]   | `infrastructure` | `state`             | Locked, versioned, sealed records over files and object stores               |
-|  [07]   | `infrastructure` | `mcp`               | Engine operations as agent tools and resources                               |
-|  [08]   | `cloud`          | `accounts`          | Authenticated clients and operation polling shared by provider modules       |
-|  [09]   | `cloud`          | `compute`           | Machines, disks, images, addresses, offers and quotas                        |
-|  [10]   | `cloud`          | `costs`             | Prices and charges                                                           |
-|  [11]   | `networking`     | `dns`               | Zones, records, delegation and propagation                                   |
-|  [12]   | `networking`     | `virtual-networks`  | Networks, routes, peering, NAT, firewalls, load balancers                    |
-|  [13]   | `networking`     | `mesh-networks`     | Peers, enrollment, routes and policy of WireGuard meshes                     |
-|  [14]   | `networking`     | `reverse-proxy`     | Routes, publication, drain and certificates a proxy serves                   |
-|  [15]   | `networking`     | `edge`              | CDN, cache rules, tunnels and signed access                                  |
-|  [16]   | `databases`      | `postgres`          | Roles, schema, extensions, settings, pooler, statistics, backup, replication |
-|  [17]   | `databases`      | `valkey`            | Users, persistence, replication, statistics                                  |
-|  [18]   | `databases`      | `managed-databases` | Hosted servers, pools, replicas and offers                                   |
-|  [19]   | `storage`        | `object-storage`    | Buckets, access, lifecycle and transfers on any store                        |
-|  [20]   | `storage`        | `backup`            | Archives, retention, verification and copies                                 |
-|  [21]   | `messaging`      | `jobs`              | Queues, streams, schedules and workflows                                     |
-|  [22]   | `observability`  | `telemetry`         | Signals, export, receipt, storage and queries                                |
-|  [23]   | `observability`  | `monitoring`        | Probes, objectives, alerts, dashboards and status pages                      |
-|  [24]   | `security`       | `secret-stores`     | Read, write and rotate secrets in a store                                    |
-|  [25]   | `containers`     | `docker`            | Docker Engine client planning and applying containers, networks and images   |
-|  [26]   | `containers`     | `registry`          | References, platforms, manifests, credentials, layouts and signatures        |
-|  [27]   | `containers`     | `build`             | Application source to image through BuildKit                                 |
-|  [28]   | `hosts`          | `machine`           | Facts, commands, files and preparation of a host, local or over SSH          |
-|  [29]   | `hosts`          | `ssh`               | Connections, commands, subsystems, forwarding                                |
-|  [30]   | `hosts`          | `service-manager`   | Services and timers under systemd and launchd                                |
-|  [31]   | `hosts`          | `terminal`          | Streams, raw mode, pseudoterminals, processes                                |
-|  [32]   | `hosts`          | `filesystem`        | Atomic replacement, locks, verified downloads, caches                        |
-|  [33]   | `hosts`          | `leases`            | Resources held by connections or for a time, cleaned after the last holder   |
-|  [34]   | `hosts`          | `lima`              | Linux virtual machine on a Mac                                               |
+## [05]-[PLANNED_EXECUTION]
 
-Packages arriving with roadmap work, created with their first working operation:
+Saving a deployment operation will let another process apply a reviewed change. Its address, action, dependencies, typed inputs, live prerequisites, data effects, cost and artifact identities survive serialization. Inputs produced by earlier operations refer to the producer and its output. Values needed only during execution are resolved then. A stale prerequisite stops the affected work and its dependents.
 
-| [INDEX] | [PATH]                                                             | [OWNS]                                                         |
-| :-----: | :----------------------------------------------------------------- | :------------------------------------------------------------- |
-|  [01]   | `infrastructure/provisioning`                                      | Resource contract, graph, convergence, recovery and removal    |
-|  [02]   | `infrastructure/code-hosts`                                        | Commits, change requests, status and pipelines of code hosts   |
-|  [03]   | `networking/certificates`                                          | ACME orders, renewal, provider-managed certificates            |
-|  [04]   | `databases/clickhouse`, `databases/search`                         | Analytical database, text and vector indexes                   |
-|  [05]   | `messaging/brokers`                                                | MQTT, NATS and Kafka topics, access and consumers              |
-|  [06]   | `messaging/webhooks`, `messaging/notifications`                    | Signed events in and out. Mail, SMS and push                   |
-|  [07]   | `security/identity`, `security/authorization`, `security/api-keys` | Directories, relationship stores, customer keys and metering   |
-|  [08]   | `containers/kubernetes`, `containers/k3s`, `containers/sandboxes`  | Workloads on any cluster, K3s installation, isolated execution |
-|  [09]   | `networking/model-gateway`                                         | Model routing, budgets and serving                             |
+Keep scheduling and recovery in deployment until the common protocol works across a provider request and a host change. Extract the reusable operation model into `infrastructure/provisioning` when it can run with ordinary inputs. An address claim must cover every affected shared object, including a shared database server. Different apps can proceed independently only when their claims and dependencies permit it.
 
-`cli/` holds the binary, `sdks/<language>/` the published language packages, `xtask/` repository maintenance, `tests/crates/<category>/<package>` the suites and `images/` the container images built here. The workspace root holds no package.
-
-## [05]-[DEPENDENCIES]
-
-Arrows point from a category to those that depend on it:
-
-```mermaid
-flowchart BT
-    observability --> hosts
-    observability --> databases
-    hosts --> containers
-    cloud --> networking
-    cloud --> databases
-    cloud --> storage
-    cloud --> security
-    project["definition/project"] --> placement["infrastructure/placement"]
-    project --> state["infrastructure/state"]
-    placement --> deployment
-    state --> deployment
-    containers --> deployment
-    networking --> deployment
-    databases --> deployment
-    storage --> deployment
-    security --> deployment
-    messaging --> deployment
-    deployment --> mcp
-    mcp --> cli
-```
-
-- Capability packages take plain values and never read the definition. The engine converts
-- `definition/project` depends on no other package. `bindings`, `configuration`, `placement`, `state`, `deployment`, `mcp`, `cli` and `xtask` read it
-- `infrastructure/provisioning` arrives below `cloud`, `networking`, `databases` and `storage`
-- Provider SDKs sit behind one feature per provider in the package of their field. Clients shared by more than one field sit in `cloud/accounts`
-- Provider clients come from the provider's maintained SDK, else are generated from its published specification
-- Exit statuses, messages and next steps are rendered in `cli/`. Libraries return typed failures
-- Services Zirbana runs of its own are roles of the engine binary over their packages: event gateway, API key authorization, outbox relay, S3 gateway
+Controller responsibilities include schedules, drift, renewal and event delivery. A machine agent observes local workloads and applies host operations. A client can drive a one-off change without either role. A plan that requires continuing work must identify where the work runs after the client exits. [Roadmap](ROADMAP.md) specifies the remaining implementation and [releases](design/releases.md) defines the recovery contract.

@@ -1,4 +1,4 @@
-# zirbana-telemetry
+# [TELEMETRY]
 
 OpenTelemetry metrics, logs and traces for a Rust program: export, receipt, bounded storage and queries over one signal batch.
 
@@ -53,6 +53,9 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 |  [05]   | `prometheus` | `prometheus::scrape`                                                                                |
 
 - `TelemetryStore::search` answers any `QueryKind`. `batches`, `errors`, `latencies` and `compare` return one kind each
+- `fold_batches` reads all matching batches in one SQLite snapshot, starting before the cursor when supplied
 - `latencies` gives request counts, failures and percentiles for each route, within 1% of the exact duration
-- `compare` sets the routes of one deployment beside those of another
+- `compare` reports per-route changes in p50, p95, p99 and error rate between deployments
 - `errors` gives the newest exception groups, failed spans and error logs
+- Latency and error reports count repeated spans once per query and raw batches preserve the received records
+- Prometheus scrapes limit response bytes and report the HTTP status or deadline failure

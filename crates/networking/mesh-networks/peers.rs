@@ -20,14 +20,46 @@ pub struct Peer {
     pub id: String,
     pub addresses: BTreeSet<IpAddr>,
     pub connected: Option<bool>,
+    pub scope: Scope,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct EnrollmentKey {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub struct Scope {
+    pub provider: Provider,
+    pub network: String,
+}
+
+impl Scope {
+    #[cfg(any(feature = "netbird", feature = "tailscale"))]
+    pub(crate) fn resource<'identity>(&self, scope: &Self, id: &'identity str) -> Result<&'identity str, ProviderError> {
+        (scope == self).then_some(id).ok_or_else(|| ProviderError::configuration(self.provider, id, "the resource belongs to another mesh network"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EnrollmentId {
     pub id: String,
+    pub scope: Scope,
+}
+
+#[derive(Debug)]
+pub struct EnrollmentKey {
+    pub identity: EnrollmentId,
     pub expires: Timestamp,
-    #[serde(rename = "key")]
     pub secret: SecretString,
+}
+
+#[cfg(any(feature = "netbird", feature = "tailscale"))]
+#[derive(Deserialize)]
+pub(crate) struct IssuedKey {
+    id: String,
+    expires: Timestamp,
+    key: SecretString,
+}
+
+#[cfg(any(feature = "netbird", feature = "tailscale"))]
+impl IssuedKey {
+    pub(crate) fn issued(self, scope: &Scope) -> EnrollmentKey { EnrollmentKey { identity: EnrollmentId { id: self.id, scope: scope.clone() }, expires: self.expires, secret: self.key } }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,9 +80,9 @@ impl EnrollmentKeySpec<'_> {
 #[async_trait(?Send)]
 pub trait MeshProvider: Debug + Send + Sync {
     async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError>;
-    async fn delete(&self, peer: &str) -> Result<(), ProviderError>;
+    async fn delete(&self, peer: &Peer) -> Result<(), ProviderError>;
     async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError>;
-    async fn delete_enrollment_key(&self, key: &str) -> Result<(), ProviderError>;
+    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError>;
 }
 
 #[derive(Debug, Clone, Deref)]

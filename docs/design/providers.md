@@ -1,108 +1,65 @@
 # [PROVIDERS]
 
-Provider accounts, guarantees of each resource's lifecycle, resources outside the catalog, import, and cost.
+Provider resources use native identities, fields and lifecycle receipts. Account selection happens independently for each resource, including compute, state, backups and access.
+
+See [accounts](../../crates/cloud/accounts/README.md) and [compute](../../crates/cloud/compute/README.md) for published client operations. General raw resources, adoption and import use the target contract below.
 
 ## [01]-[ACCOUNTS]
 
-```ts
-const live = aws.account('live', { id: '222222222222', region: 'eu-central-1', role: 'zirbana-deploy' });
-const labs = digitalocean.account('labs', { region: 'fra1' });
+Environments can name accounts by supplier. Resources can override the account without changing the supplier. If omitted, resolve an unambiguous identity from the provider's SDK or environment. Account location scopes requests and sets the default location. Inventory and state retain native account, project, subscription or organization ID and cloud partition.
 
-environment('production', {
-    accounts: [live, labs],
-    machines: [digitalocean.droplet('worker', { size: 's-4vcpu-8gb', account: labs })],
-    services: { postgres: aws.rds({ class: 'db.m8g.large', properties: { MonitoringInterval: 60 } }) },
-    resources: [aws.resource('jobs', 'AWS::SQS::Queue', { VisibilityTimeout: 30 })],
-});
-```
+| [INDEX] | [SUPPLIER]   | [CREDENTIAL_SOURCES]                           |
+| :-----: | :----------- | :--------------------------------------------- |
+|  [01]   | AWS          | SDK chain, federated role or instance profile  |
+|  [02]   | Google Cloud | Application Default Credentials and federation |
+|  [03]   | Azure        | Workload identity, managed identity or secret  |
+|  [04]   | DigitalOcean | Scoped API token                               |
+|  [05]   | Cloudflare   | Scoped API token and selected account          |
+|  [06]   | Incus        | Unix socket or client certificate              |
 
-| [INDEX] | [PROVIDER]   | [CREDENTIAL]                                                 | [WITHOUT_A_STORED_KEY]            |
-| :-----: | :----------- | :----------------------------------------------------------- | :-------------------------------- |
-|  [01]   | AWS          | SDK credential chain                                         | OIDC role, instance profile       |
-|  [02]   | Google Cloud | Application Default Credentials                              | Workload Identity Federation      |
-|  [03]   | Azure        | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`                         | Federated token, managed identity |
-|  [04]   | DigitalOcean | `DIGITALOCEAN_ACCESS_TOKEN`                                  | None                              |
-|  [05]   | Cloudflare   | `CLOUDFLARE_API_TOKEN`                                       | None                              |
-|  [06]   | Tailscale    | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Workload identity federation      |
-|  [07]   | Incus        | Client certificate                                           | OIDC                              |
+Resolve credentials to the selected account before observing or changing resources. Retain removed accounts in state while they own resources. Keep access references and native IDs for recovery and removal.
 
-- Providers with one account need no entry. Their variables name it, and a token reaching more than one account is refused with the list
-- Second accounts at one provider read the same variables behind their name (`LABS_DIGITALOCEAN_ACCESS_TOKEN`)
-- Azure Government and China are selected by `AZURE_AUTHORITY_HOST` of each account, AWS partitions by the region
-- Credentials for a different account `id` stop the plan before any read of resources
-- Account credentials stay until every resource recorded under them is deleted
+## [02]-[OBSERVATION_AND_OWNERSHIP]
 
-## [02]-[LIFECYCLE]
+- Read native identity, effective fields, revision, owner and readiness. Distinguish missing, inaccessible and unsupported results
+- Compare declared fields and required invariants. Preserve foreign fields and leave native defaults unclaimed
+- Ownership joins the recorded immutable ID with a provider mark where supported. A name alone cannot establish ownership
+- Use `existing(id)` to read outputs without claiming ownership
+- Use `adopt(id)` to claim an observed resource and plan configuration changes separately
+- Apply native revisions or comparable preconditions to mutations. Report unresolved concurrency limits when unavailable
 
-1. Intent is recorded with a request identity, then its call is sent with the owner's mark
-2. Provider's receipt (operation URL, action ID, request token) is recorded before polling starts
-3. Polling follows the provider's status and `Retry-After` until a resource is ready, then a read records its identity and fields
-4. Timeouts leave the operation unresolved. Later runs finish it by the guarantee below
+## [03]-[REQUEST_RECOVERY]
 
-| [INDEX] | [PROVIDER]   | [REPEATED_REQUEST]                             | [AFTER_A_LOST_REPLY]                                    |
-| :-----: | :----------- | :--------------------------------------------- | :------------------------------------------------------ |
-|  [01]   | AWS          | `ClientToken`, 36 hours on Cloud Control       | Same request and token, then `GetResourceRequestStatus` |
-|  [02]   | Google Cloud | `requestId`, unique names                      | Same request, then a read by name                       |
-|  [03]   | Azure        | `PUT` at a chosen resource ID                  | Read of that ID, then the same `PUT`                    |
-|  [04]   | Kubernetes   | Server-side apply by name                      | Same apply                                              |
-|  [05]   | Incus        | Name unique in its project, 409 on a repeat    | Read by name and its `user.*` keys                      |
-|  [06]   | DigitalOcean | None, owner tag readable by list               | List by tag, create when absent                         |
-|  [07]   | Cloudflare   | None, `comment` or rule `ref` readable by list | List by mark, create when absent                        |
-|  [08]   | Hostinger    | None                                           | Stop, print the order and matching machines             |
+Record the request identity before submission, the native receipt before polling and the observed result before releasing dependents. After a lost reply, recover by operation receipt, by a still-valid request token or by a uniquely attributable owner mark. A timeout leaves the result unknown. Absence in an eventually consistent listing leaves it unknown too.
 
-- Marks hold project, environment and address as AWS and Azure tags, Google Cloud labels, DigitalOcean tags or Incus `user.*` keys
-- Kinds without marks (Route 53 records) are owned by their recorded ID. Names prove nothing
-- Azure subnets hold no tags, and a tag on their network names each owner
-- DigitalOcean reserved IPv4 addresses are created assigned to their Droplet, and its `address:<owner>` tag finds them after a lost reply
-- Secrets returned once are sealed by the operation receiving them. Losing one plans a replacement a person approves
-- Concurrency follows each account's quota. HTTP 429 holds every call of the scope that answered
+| [INDEX] | [NATIVE_MECHANISM]     | [EXAMPLE]                       | [REPEATED_REQUEST]                 |
+| :-----: | :--------------------- | :------------------------------ | :--------------------------------- |
+|  [01]   | Expiring request token | Cloud Control API `ClientToken` | Repeat inside its validity window  |
+|  [02]   | Chosen resource ID     | ARM resource `PUT`              | Read first and apply conditionally |
+|  [03]   | Unique scoped name     | Incus instance in its project   | Read and compare owner and fields  |
+|  [04]   | Owner mark only        | DigitalOcean Droplet tag        | Find the owned object if visible   |
 
-## [03]-[CHANGES]
+Once a request cannot safely be repeated, its recorded state blocks a second mutation until receipt, authoritative read or operator resolution establishes the first outcome. A single-use output lost with a reply needs a distinct credential replacement operation. The engine does not create another billable object to recover a missing response. Per-account work follows quota scope and native polling guidance, including `Retry-After`.
 
-| [INDEX] | [EVENT]                          | [ENGINE]                                                                                  |
-| :-----: | :------------------------------- | :---------------------------------------------------------------------------------------- |
-|  [01]   | Declared field differs           | Updates it under the provider's condition (`ETag`, `labelFingerprint`, `resourceVersion`) |
-|  [02]   | Create-only field differs        | Plans a replacement. Kinds holding data are refused, naming the move that keeps it        |
-|  [03]   | Field changed outside            | `drift` prints declared, last applied and observed values                                 |
-|  [04]   | Undeclared field changed         | Leaves it                                                                                 |
-|  [05]   | `adopt(id)`                      | Writes the owner's mark, records its fields, changes declared ones alone                  |
-|  [06]   | `existing(id)`                   | Reads outputs and never writes                                                            |
-|  [07]   | Declaration removed              | Deletes in reverse of recorded dependencies, after comparing owner and immutable ID       |
-|  [08]   | Removed resource holds data      | Keeps it until `destroy --delete` names it, and `inventory` lists its price               |
-|  [09]   | Resource missing at the provider | Plans a create. Unreadable differs from missing and stops dependents                      |
+Use [Cloud Control API](https://docs.aws.amazon.com/cloudcontrolapi/latest/APIReference/API_CreateResource.html) for token and receipt semantics.
 
-## [04]-[CLIENTS]
+## [04]-[RAW_RESOURCES]
 
-- AWS, Google Cloud, Fastly and Resend publish Rust SDKs, Azure for its data services alone. Other clients are generated from a pinned specification
-- Generation selects the operations a module calls, and a changed specification fails to compile where it is used
-- Generated calls return status, headers and typed body, since `Azure-AsyncOperation` and `ETag` arrive as headers
-- Providers with a protocol and no specification (APNs, ACME) have a client written from the protocol
+Supplier `properties` merge native fields into the provider request under its schema and ownership rules. Refuse conflicts with required identity, account, locality or data guarantees. `<provider>.resource` exposes the same lifecycle for supported native types.
 
-## [05]-[RAW_RESOURCES]
+| [INDEX] | [SUPPLIER]   | [TYPE_EXAMPLE]                    | [SCHEMA_AND_OPERATIONS]                   |
+| :-----: | :----------- | :-------------------------------- | :---------------------------------------- |
+|  [01]   | AWS          | `AWS::SQS::Queue`                 | CloudFormation registry and Cloud Control |
+|  [02]   | Google Cloud | `pubsub.v1.projects.topics`       | API Discovery and method bindings         |
+|  [03]   | Azure        | `Microsoft.ServiceBus/namespaces` | ARM resource schema and operations        |
+|  [04]   | Kubernetes   | `apps/v1/Deployment`              | Cluster OpenAPI and field management      |
 
-`properties` on a service value and `<provider>.resource` take the provider's own field names, checked against its schema:
+Provider modules implement creation, reads, updates, deletion and recovery for supported schema entries and report absent operations. Read-only outputs become typed references. Plan replacements for create-only fields and require a supported move for data. Compare write-only fields through native versions or sealed records. Plans name fields and sensitivity while withholding values.
 
-| [INDEX] | [PROVIDER]      | [TYPE]                            | [SCHEMA]                                                              |
-| :-----: | :-------------- | :-------------------------------- | :-------------------------------------------------------------------- |
-|  [01]   | AWS             | `AWS::SQS::Queue`                 | CloudFormation registry: create-only, read-only and write-only fields |
-|  [02]   | Google Cloud    | `pubsub.v1.projects.topics`       | Discovery document of the API                                         |
-|  [03]   | Azure           | `Microsoft.ServiceBus/namespaces` | ARM specification: `x-ms-mutability`, `x-ms-secret`                   |
-|  [04]   | Kubernetes      | `apps/v1/Deployment`              | Cluster's OpenAPI document, custom resources included                 |
-|  [05]   | Other providers | Path of its OpenAPI document      | Create, read, update and delete operations of that path               |
+Clients use maintained SDKs and pinned provider specifications. Generated API calls preserve response headers, status, pagination and operation URLs. An open protocol can supply the contract directly.
 
-- OpenAPI documents name no create-only fields. `replace: ['region']` on the resource states them
-- Write-only fields are compared by a keyed fingerprint, so rotation shows and the value does not
-- Outputs are fields of the read model (`jobs.QueueUrl`), usable wherever text is
+## [05]-[IMPORT_AND_COST]
 
-## [06]-[IMPORT]
+Inventory lists owned, foreign, unmanaged and retained resources, with scope and unreadable results. Import emits adoptable declarations and references for observed dependencies. It retains native distinctions that affect convergence and names fields an operator must supply from elsewhere. An import plan separates ownership changes from any proposed infrastructure update. Removal follows recorded dependency order and keeps data and prepaid commitments visible until their separate retirement.
 
-- `zirbana inventory live` lists an account's resources as owned here, owned by another project, unmanaged, or orphaned by a removed declaration
-- `zirbana import live` writes unmanaged resources as a definition of `adopt` values. Provider defaults are omitted and IDs become references
-- Plans of an imported definition change nothing but marks. Secrets a provider never returns are listed by variable name
-
-## [07]-[COST]
-
-- Every operation holds its monthly change with currency, meter and price date. Usage without a history shows its unit price
-- Prices come from AWS Price List, Google Cloud Billing Catalog, Azure Retail Prices and the size lists of other providers
-- Charges are stored in FOCUS columns, and a later plan prints how far the last estimate was from them
-- Free allowances and commitments count once per account. Stopped machines, idle addresses and kept disks stay in the total
+Prices specify meter, region, currency, term and observation date. Separate recurring cost, one-time purchases or transfers, usage rates and forecasts. The account owns shared allowances and commitments. Unknown quantity or rate stays unknown. Observed charges use FOCUS dimensions where available and retain unattributed amounts. A stopped machine, reserved address or retained disk remains in the estimate when the supplier bills it.

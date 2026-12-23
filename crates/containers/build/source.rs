@@ -31,13 +31,13 @@ use crate::ecosystems::is_manifest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-    #[error("is in Git LFS, and the checkout's filter stores its pointer")]
+    #[error("holds a Git LFS pointer in place of the file")]
     LfsPointer,
     #[error("is a submodule with uncommitted work, which its commit leaves out")]
     DirtySubmodule,
     #[error("is a submodule with no checkout to read")]
     Uninitialized,
-    #[error("is unmerged outside the project folder")]
+    #[error("is unmerged in the Git index")]
     Unmerged,
     #[error("is conflicted in Jujutsu's working-copy commit")]
     Conflicted,

@@ -1,4 +1,5 @@
 use core::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,6 +9,7 @@ use google_cloud_compute_v1::model::{self, Subnetwork};
 use google_cloud_gax::error::Error;
 use google_cloud_gax::options::RequestOptionsBuilder;
 use ipnet::IpNet;
+use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path, submitted};
 use zirbana_accounts::google::{Client, optional, write_error};
@@ -76,9 +78,19 @@ impl NetworkProvider for Networks {
 
     async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
         let subject = lookup.subject();
-        let region = location(spec)?;
+        let located = spec.location.or(match lookup {
+            Lookup::Id(id) => regional_subnet(id).map(|(region, _)| region),
+            Lookup::Owner(_) => None,
+        });
+        let region = match located {
+            Some(region) => Cow::Borrowed(region),
+            None => match self.subnet_region(spec.parent, subject).await? {
+                Some(region) => Cow::Owned(region),
+                None => return Ok(None),
+            },
+        };
         let name = self.name(subject, &format!("regions/{region}/subnetworks"))?;
-        let answer = self.subnetworks().await?.get().set_project(&self.project).set_region(region).set_subnetwork(name).send().await;
+        let answer = self.subnetworks().await?.get().set_project(&self.project).set_region(region.as_ref()).set_subnetwork(name).send().await;
         let Some(found) = optional(answer, "read the subnetwork")? else { return Ok(None) };
         check_owner(lookup, found.description.as_deref())?;
         found.network.as_deref().is_some_and(|link| resource_path(link) == spec.parent.id).ok_or_else(|| refused(subject, "the subnetwork belongs to another VPC"))?;
@@ -89,7 +101,7 @@ impl NetworkProvider for Networks {
     }
 
     async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        let region = location(spec)?;
+        let region = spec.location.ok_or_else(|| refused(owner, "a subnetwork needs a region"))?;
         matches!(spec.prefix, IpNet::V4(_)).ok_or_else(|| refused(owner, "a subnetwork needs an IPv4 range"))?;
         let body = Subnetwork::new().set_name(owner).set_description(format!("{owner}\n{request}")).set_network(&spec.parent.id).set_ip_cidr_range(spec.prefix.to_string());
         let call = self.subnetworks().await?.insert().set_project(&self.project).set_region(region).set_body(body);
@@ -97,8 +109,8 @@ impl NetworkProvider for Networks {
         Ok(Outcome::Pending { resource: owner.to_owned(), operation: self.submitted(&Location::Region(region.to_owned()), answer, "create the subnetwork")? })
     }
 
-    async fn delete_subnet(&self, spec: &SubnetSpec<'_>, subnet: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let region = location(spec)?;
+    async fn delete_subnet(&self, _: &SubnetSpec<'_>, subnet: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (region, _) = regional_subnet(&subnet.id).ok_or_else(|| missing(&subnet.id))?;
         let name = self.name(&subnet.id, &format!("regions/{region}/subnetworks"))?;
         let call = self.subnetworks().await?.delete().set_project(&self.project).set_region(region).set_subnetwork(name);
         let answer = call.set_request_id(request.to_string()).with_idempotency(true).send().await;
@@ -119,6 +131,17 @@ impl Networks {
 
     async fn subnetworks(&self) -> Result<client::Subnetworks, ProviderError> { self.client.open(async |credentials| client::Subnetworks::builder().with_credentials(credentials).build().await).await }
 
+    async fn subnet_region(&self, parent: &Network, name: &str) -> Result<Option<String>, ProviderError> {
+        let request = self.vpcs().await?.get().set_project(&self.project).set_network(self.name(&parent.id, "global/networks")?);
+        let Some(found) = optional(request.send().await, "read subnetwork locations")? else { return Ok(None) };
+        found.id.is_some_and(|id| id.to_string() == parent.identity).ok_or_else(|| refused(name, "the parent network has another identity"))?;
+        let locations = found.subnetworks.iter().filter_map(|subnet| {
+            let (region, held) = regional_subnet(subnet)?;
+            (held == name).then_some(region)
+        });
+        locations.at_most_one().map(|region| region.map(str::to_owned)).map_err(|_| ProviderError::ambiguous(PROVIDER, name))
+    }
+
     fn submitted(&self, location: &Location, answer: Result<model::Operation, Error>, action: &'static str) -> Result<Operation, ProviderError> {
         answer.map_err(write_error(action)).and_then(|answer| submitted(&self.project, location, answer))
     }
@@ -133,7 +156,10 @@ impl Networks {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn location<'network>(spec: &SubnetSpec<'network>) -> Result<&'network str, ProviderError> { spec.location.ok_or_else(|| refused(&spec.prefix.to_string(), "a subnetwork needs a region")) }
+fn regional_subnet(id: &str) -> Option<(&str, &str)> {
+    let (scope, name) = resource_path(id).rsplit_once("/subnetworks/")?;
+    Some((scope.rsplit_once("/regions/")?.1, name))
+}
 
 fn network(subject: &str, link: Option<String>, identity: Option<u64>, prefixes: impl IntoIterator<Item = String>, ready: bool) -> Result<Network, ProviderError> {
     let (link, identity) = link.zip(identity).ok_or_else(|| missing(subject))?;

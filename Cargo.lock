@@ -5279,6 +5279,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
+name = "negotiator"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f3527dd5f9e904b119418f5246d2701ba72ec5f8381223a455fa27a0c2df80d"
+
+[[package]]
 name = "new_zealand"
 version = "1.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9315,13 +9321,13 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "atomic-write-file",
  "cargo_metadata",
  "clap",
  "fs-err",
  "futures",
  "itertools 0.16.0",
  "jsonc-parser",
- "nonempty-collections",
  "oci-spec",
  "semver",
  "tokio",
@@ -9531,6 +9537,7 @@ name = "zirbana-backup"
 version = "0.0.0"
 dependencies = [
  "aws-sdk-s3",
+ "fs-err",
  "futures",
  "hex",
  "jiff 1.1.1",
@@ -9787,6 +9794,7 @@ dependencies = [
  "bytesize",
  "clap",
  "derive_more",
+ "enum_dispatch",
  "fs-err",
  "futures",
  "gix",
@@ -9968,6 +9976,7 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
+ "rustix",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -10481,6 +10490,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "jiff 1.1.1",
+ "negotiator",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",

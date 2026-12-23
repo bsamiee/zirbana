@@ -105,13 +105,18 @@ impl Configuration {
         let Some(Instance { status, cpus, memory, param }) = held else { return Ok(Change::Create) };
         let running = match status {
             Status::Running => true,
-            Status::Stopped | Status::Broken => false,
+            Status::Stopped | Status::Broken | Status::Uninitialized => false,
             Status::Installing => return Err(LimaError::Installing { instance: name.to_owned() }),
         };
         let sizes =
             [self.cpus.filter(|count| count.get() != *cpus).map(|count| format!(".cpus = {count}")), self.memory().filter(|bytes| bytes != memory).map(|bytes| format!(".memory = \"{bytes}\""))];
-        let parameters = self.parameters.iter().filter(|(key, value)| param.get(*key) != Some(value)).map(|(key, value)| format!(".param.{key} = \"{value}\""));
-        Ok(match (NEVec::try_from_vec(sizes.into_iter().flatten().chain(parameters).collect()), running) {
+        let parameters = self
+            .parameters
+            .iter()
+            .filter(|(key, value)| param.get(*key) != Some(value))
+            .map(|(key, value)| Ok::<_, serde_json::Error>(format!(".param[{}] = {}", serde_json::to_string(key)?, serde_json::to_string(value)?)));
+        let settings = sizes.into_iter().flatten().map(Ok).chain(parameters).collect::<Result<Vec<_>, _>>()?;
+        Ok(match (NEVec::try_from_vec(settings), running) {
             (Some(settings), running) => Change::Edit { running, settings },
             (None, false) => Change::Start,
             (None, true) => Change::Unchanged,

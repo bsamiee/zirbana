@@ -127,7 +127,7 @@ const fn signal_of(signal: Signal) -> zirbana_service_manager::Signal {
 pub(crate) fn refusals(failures: NEVec<ServiceError>, prefix: &str) -> Result<NEVec<Refusal>, NEVec<ServiceError>> {
     let translate = |failure: &ServiceError| {
         let ServiceError::Unsupported { service, field, manager, found } = failure else { return None };
-        let at = Site::from(Subject::Thing { kind: Kind::Daemon, name: service.strip_prefix(prefix)?.parse().ok()? });
+        let at = Site::from(Subject::Named { kind: Kind::Daemon, name: service.strip_prefix(prefix)?.parse().ok()? });
         let at = match field {
             zirbana_service_manager::Field::WorkingDirectory => at.key("cwd"),
             zirbana_service_manager::Field::OpenFiles => at.keys(&["limits", "files"]),

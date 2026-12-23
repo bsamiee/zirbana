@@ -25,7 +25,7 @@ const primary = machine('primary', aws.ec2({ instanceType: 'c8g.large', region: 
 
 export default backend('studio', {
     state: cloudflare.r2('studio-state'),
-    forms: [aws.objectStorage({ region: 'eu-west-1' })],
+    hosted: [aws.objectStorage({ region: 'eu-west-1' })],
     apps: [billing, shop],
     environments: [environment('production', {
         zone: cloudflare.zone('example.com'),

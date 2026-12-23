@@ -71,12 +71,16 @@ pub(super) async fn bootout(manager: &ServiceManager, scope: Scope, target: &str
     });
     let within = grace.unwrap_or(GRACE).saturating_add(GRACE);
     let leaving = async {
-        let arguments = ["bootout", "--wait", target];
-        let answer = run(manager, scope, &arguments).await?;
-        match answer.status {
-            0 => Ok(()),
-            status if ABSENT.contains(&status) => Ok(()),
-            36 => {
+        let waiting = ["bootout", "--wait", target];
+        let plain = ["bootout", target];
+        let (arguments, answer, waited) = match run(manager, scope, &waiting).await? {
+            answer if answer.status == 64 => (plain.as_slice(), run(manager, scope, &plain).await?, false),
+            answer => (waiting.as_slice(), answer, true),
+        };
+        match (answer.status, waited) {
+            (0, true) => Ok(()),
+            (status, _) if ABSENT.contains(&status) => Ok(()),
+            (0, false) | (36, _) => {
                 for delay in ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(within / 20).without_max_times().build() {
                     let printed = run(manager, scope, &["print", target]).await?;
                     match printed.status {
@@ -87,7 +91,7 @@ pub(super) async fn bootout(manager: &ServiceManager, scope: Scope, target: &str
                 }
                 Ok(())
             }
-            _ => success(manager, &arguments, answer).map(drop),
+            _ => success(manager, arguments, answer).map(drop),
         }
     };
     time::timeout(within, leaving).await.map_err(|_| ServiceError::Stalled { action: format!("launchctl bootout {target}"), within })?

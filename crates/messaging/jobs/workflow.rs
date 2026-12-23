@@ -4,6 +4,8 @@ use md5::{Digest, Md5};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
+#[cfg(feature = "postgres")]
+use sqlx::Acquire;
 use tokio::sync::{Mutex, watch};
 
 use crate::duration::PositiveDuration;
@@ -161,20 +163,24 @@ impl<T> Delivery<'_, T> {
     ) -> Result<R, StepError<E>> {
         let _turn = self.turn.lock().await;
         let schema = self.postgres()?.schema();
+        let mut step = transaction.begin().await.map_err(JobsError::from)?;
         let request = |result| {
             let Lease { id, delivery, .. } = self.envelope.lease.clone();
             HandlerRequest::Step { id, delivery, name: name.to_owned(), result }
         };
-        let recorded = self.reported(schema.handle(&mut **transaction, &request(None)).await).await?;
-        match recorded {
-            HandlerResponse::Step { result: Some(recorded) } => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?),
-            _ => {
-                let result = effect(transaction).await.map_err(StepError::Handler)?;
+        let recorded = self.reported(schema.handle(&mut *step, &request(None)).await).await?;
+        let result = match recorded {
+            HandlerResponse::Step { result: Some(recorded) } => serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?,
+            HandlerResponse::Step { result: None } => {
+                let result = effect(&mut step).await.map_err(StepError::Handler)?;
                 let written = to_raw_value(&result).map_err(JobsError::from)?;
-                self.reported(schema.handle(&mut **transaction, &request(Some(written))).await).await?;
-                Ok(result)
+                self.reported(schema.handle(&mut *step, &request(Some(written))).await).await?;
+                result
             }
-        }
+            _ => return Err(JobsError::UnexpectedReply.into()),
+        };
+        step.commit().await.map_err(JobsError::from)?;
+        Ok(result)
     }
 
     #[cfg(feature = "postgres")]

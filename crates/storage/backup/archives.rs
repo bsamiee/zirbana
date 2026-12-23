@@ -5,6 +5,7 @@ use aws_sdk_s3::primitives::DateTime;
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_path_to_error::Track;
 use uuid::Uuid;
 
 use crate::errors::RepositoryError;
@@ -63,7 +64,10 @@ impl Archive {
 impl ArchiveFormat {
     pub(crate) fn decode<M: DeserializeOwned>(&self, key: &str, content_type: Option<&str>, metadata: Option<&HashMap<String, String>>) -> Result<Option<M>, RepositoryError> {
         let Some(text) = metadata.filter(|_| content_type == Some(self.content_type)).and_then(|fields| fields.get(self.metadata_name)) else { return Ok(None) };
-        let decoded = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text));
-        decoded.map(Some).map_err(|source| RepositoryError::Metadata { key: key.to_owned(), source })
+        let failed = |source| RepositoryError::Metadata { key: key.to_owned(), source };
+        let mut json = serde_json::Deserializer::from_str(text);
+        let decoded = serde_path_to_error::deserialize(&mut json).map_err(failed)?;
+        json.end().map_err(|source| failed(serde_path_to_error::Error::new(Track::new().path(), source)))?;
+        Ok(Some(decoded))
     }
 }

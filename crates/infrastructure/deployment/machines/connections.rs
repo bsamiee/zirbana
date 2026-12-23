@@ -10,7 +10,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{Certificate, PublicKey};
 use russh::{Preferred, keys};
 use secrecy::SecretString;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use zirbana::environment::Environment;
 use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, Server, ServerConnection, Ssh};
 use zirbana::names::Name;
@@ -36,12 +36,12 @@ pub(crate) struct Connections<'environment> {
     pub(crate) environment: &'environment Environment,
     pub(crate) accounts: &'environment Accounts,
     names: &'environment BTreeMap<String, SecretString>,
-    jumps: BTreeMap<&'environment Name, OnceCell<Client>>,
+    jumps: BTreeMap<&'environment Name, Mutex<Option<Client>>>,
 }
 
 impl<'environment> Connections<'environment> {
     pub(crate) fn new(project: &'environment Project, environment: &'environment Environment, accounts: &'environment Accounts, names: &'environment BTreeMap<String, SecretString>) -> Self {
-        let jumps = environment.machines.iter().filter_map(|machine| Some((machine.connection.jump.as_ref()?.name(), OnceCell::new()))).collect();
+        let jumps = environment.machines.iter().filter_map(|machine| Some((machine.connection.jump.as_ref()?.name(), Mutex::new(None)))).collect();
         Self { project, environment, accounts, names, jumps }
     }
 
@@ -69,13 +69,15 @@ impl<'environment> Connections<'environment> {
     }
 
     async fn dial(&self, machine: &Machine, endpoint: (Arc<str>, NonZero<u16>, &str), state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
-        let host = endpoint.0.clone();
         let connect = || self.connect(machine, endpoint.clone(), state);
         match self.jumps.get(machine.id.name()) {
-            Some(shared) => match shared.get_or_try_init(connect).await? {
-                held if held.is_closed() || *held.host() != *host => connect().await,
-                held => Ok(held.clone()),
-            },
+            Some(shared) => {
+                let mut held = shared.lock().await;
+                match held.as_ref() {
+                    Some(client) if !client.is_closed() && client.host() == endpoint.0.as_ref() => Ok(client.clone()),
+                    _ => connect().await.inspect(|client| *held = Some(client.clone())),
+                }
+            }
             None => connect().await,
         }
     }
@@ -87,19 +89,22 @@ impl<'environment> Connections<'environment> {
             Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(public_key(machine, key)?),
             None => state.contents.hosts.get(machine.id.name()).map(|key| public_key(machine, key)).transpose()?.map_or(HostKeyPolicy::AcceptNew, HostKeyPolicy::Known),
         };
-        let jump = match jump {
-            Some(jump) => Some(Box::pin(self.through(jump, state)).await?),
-            None => None,
+        let opening = async {
+            let jump = match jump {
+                Some(jump) => Some(Box::pin(self.through(jump, state)).await?),
+                None => None,
+            };
+            let options = ClientConfig {
+                jump,
+                timeout: Some((*timeout).into()),
+                keepalive: Some(((*keepalive).into(), (*unanswered).into())),
+                max_sessions: sessions.map(Into::into),
+                preferred: preferred(machine, algorithms)?,
+                ..ClientConfig::new(host.clone(), port, user.into(), self.login(machine).await?, trusted)
+            };
+            Ok(Client::open(options).await?)
         };
-        let options = ClientConfig {
-            jump,
-            timeout: Some((*timeout).into()),
-            keepalive: Some(((*keepalive).into(), (*unanswered).into())),
-            max_sessions: sessions.map(Into::into),
-            preferred: preferred(machine, algorithms)?,
-            ..ClientConfig::new(host, port, user.into(), self.login(machine).await?, trusted)
-        };
-        Ok(Client::open(options).await?)
+        tokio::time::timeout((*timeout).into(), opening).await.map_err(|source| zirbana_ssh::SshError::Unreached { host: host.to_string(), port, source: source.into() })?
     }
 
     async fn through(&self, jump: &Id<{ Kind::Machine }>, state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {

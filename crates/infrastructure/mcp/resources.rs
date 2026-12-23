@@ -1,5 +1,4 @@
 use core::future::ready;
-use std::error::Report;
 
 use itertools::Itertools;
 use rmcp::ErrorData;
@@ -9,17 +8,17 @@ use rmcp::model::{
     ReadResourceResult, Reference, Resource, ResourceContents, ResourceTemplate,
 };
 use rmcp::service::{RequestContext, RoleServer};
+use serde_json::Value;
 use strum::VariantArray;
 use tokio_util::sync::CancellationToken;
-use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::{BackupList, History, Inspect, Metrics, Plan, Request, defined};
 
-use crate::server::{Server, internal};
-use crate::tools::{Scope, Values};
+use crate::server::{Session, internal};
+use crate::tools::{Failure, Scope, Values};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,7 +52,7 @@ impl EnvironmentResource {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Server {
+impl Session {
     pub(crate) fn resources(request: Option<&PaginatedRequestParams>) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> + use<> {
         ready(reject_cursor(request).map(|()| {
             ListResourcesResult::with_all_items(vec![Resource::new(SCHEMA, "schema").with_mime_type("application/schema+json"), Resource::new(DOCUMENT, "document").with_mime_type("application/json")])
@@ -80,7 +79,7 @@ impl Server {
             })
             .await
         });
-        let names = read.await.map_err(failed)?;
+        let names = read.await.map_err(|error| failed(&error, None))?;
         let total = names.len();
         let suggestions = names.into_iter().take(CompletionInfo::MAX_VALUES).collect();
         Ok(CompleteResult::new(CompletionInfo::with_pagination(suggestions, u32::try_from(total).ok(), total > CompletionInfo::MAX_VALUES).map_err(internal)?))
@@ -92,16 +91,16 @@ impl Server {
             SCHEMA => (serde_json::to_string(&Document::schema()).map_err(internal)?, "application/schema+json"),
             DOCUMENT => {
                 let read = self.run("read document", Scope::default(), context.ct, async |run, host| defined(run, host, async |_, definition| Ok(definition.bytes().to_vec())).await);
-                (String::from_utf8(read.await.map_err(failed)?).map_err(internal)?, "application/json")
+                (String::from_utf8(read.await.map_err(|error| failed(&error, None))?).map_err(internal)?, "application/json")
             }
             address if let Some((kind, selector)) = EnvironmentResource::of(address) => {
-                let named = || selector.parse::<Name>().map_err(invalid);
-                let target = || selector.parse::<Target>().map_err(invalid);
-                let text = match kind {
-                    EnvironmentResource::Plan => self.read(Plan { environment: target()? }, context.ct).await,
-                    EnvironmentResource::Metrics => self.read(Metrics { environment: target()?, otlp: false, retain: false, history: History::default() }, context.ct).await,
-                    EnvironmentResource::State => self.read(Inspect { environment: named()? }, context.ct).await,
-                    EnvironmentResource::Backups => self.read(BackupList { environment: named()?, database: None }, context.ct).await,
+                let environment = selector.parse::<Target>().map_err(invalid)?;
+                let text = match (kind, environment) {
+                    (EnvironmentResource::Plan, environment) => self.read(Plan { environment }, context.ct).await,
+                    (EnvironmentResource::Metrics, environment) => self.read(Metrics { environment, otlp: false, retain: false, history: History::default() }, context.ct).await,
+                    (EnvironmentResource::State, Target::Named(environment)) => self.read(Inspect { environment }, context.ct).await,
+                    (EnvironmentResource::Backups, Target::Named(environment)) => self.read(BackupList { environment, database: None }, context.ct).await,
+                    (EnvironmentResource::State | EnvironmentResource::Backups, Target::Local) => Err(invalid("a named environment is required")),
                 };
                 (text?, "application/json")
             }
@@ -113,15 +112,14 @@ impl Server {
     async fn read<R: Request>(&self, request: R, token: CancellationToken) -> Result<String, ErrorData> {
         let mut values = Values::default();
         let read = self.run(R::NAME, Scope::default(), token, async |run, host| request.answer(run, host, &mut values).await).await;
-        match (values.into_value(R::REPEATS), read) {
-            (Some(value), _) => Ok(value.to_string()),
-            (None, read) => Err(read.err().map_or_else(|| internal("the request gave no answer"), failed)),
+        match (values.into_value(R::REPEATS, read.is_ok()), read) {
+            (Some(value), Ok(())) => Ok(value.to_string()),
+            (partial, Err(error)) => Err(failed(&error, partial)),
+            (None, Ok(())) => Err(internal("the request gave no answer")),
         }
     }
 }
 
-// --- [ERRORS]
-
 fn invalid(error: impl core::fmt::Display) -> ErrorData { ErrorData::invalid_params(error.to_string(), None) }
 
-fn failed(error: DeploymentError) -> ErrorData { internal(Report::new(error)) }
+fn failed(error: &DeploymentError, partial: Option<Value>) -> ErrorData { Failure::new(error, partial).into_error_data() }

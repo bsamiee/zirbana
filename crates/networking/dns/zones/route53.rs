@@ -107,7 +107,7 @@ impl ZoneProvider for Zones {
             let records = || batch.iter().chain(group).filter_map(Change::resource_record_set).flat_map(ResourceRecordSet::resource_records);
             records().count() <= BATCH_RECORDS && records().map(|record| record.value().chars().count()).sum::<usize>() <= BATCH_CHARACTERS
         };
-        sequence(batched(rows, fits), async |batch| {
+        sequence(batched(rows, fits)?, async |batch| {
             let batch = ChangeBatch::builder().comment(owner).set_changes(Some(batch)).build().map_err(refused)?;
             let request = self.client.change_resource_record_sets().hosted_zone_id(&zone.id).change_batch(batch);
             let answer = (async || request.clone().send().await)
@@ -122,7 +122,10 @@ impl ZoneProvider for Zones {
 
     async fn status(&self, _: &Zone, operation: &Operation) -> Result<Progress, DnsError> {
         let id = operation.receipt::<String>(PROVIDER)?;
-        let answer = self.client.get_change().id(&id).send().await.map_err(read_error("read the Route 53 DNS change"))?;
+        let answer = match self.client.get_change().id(&id).send().await {
+            Err(source) if source.as_service_error().and_then(ProvideErrorMetadata::code) == Some("NoSuchChange") => return Ok(Progress::Expired),
+            answer => answer.map_err(read_error("read the Route 53 DNS change"))?,
+        };
         match answer.change_info().map(ChangeInfo::status) {
             Some(ChangeStatus::Insync) => Ok(Progress::Finished),
             Some(ChangeStatus::Pending) => Ok(Progress::Pending),
@@ -137,7 +140,7 @@ impl Zones {
         let zones = pages(PROVIDER, (domain.to_owned(), None::<String>), async |(name, id)| {
             let page = self.client.list_hosted_zones_by_name().dns_name(name).set_hosted_zone_id(id).send().await.map_err(read_error("find a public Route 53 hosted zone"))?;
             let next = page.next_dns_name.filter(|next| page.is_truncated && serves(next)).map(|next| (next, page.next_hosted_zone_id));
-            Ok((stream::iter(page.hosted_zones.into_iter().map(Ok)), next))
+            Ok((stream::iter(page.hosted_zones.into_iter().map(Ok)), Ok(next)))
         })
         .try_flatten()
         .try_collect::<Vec<_>>()
@@ -154,7 +157,7 @@ impl Zones {
             let page = request.send().await.map_err(read_error("list Route 53 record sets"))?;
             let next =
                 page.next_record_name.filter(|next| page.is_truncated && serves(next)).map(|next| (next, page.next_record_type.map(|kind| kind.as_str().to_owned()), page.next_record_identifier));
-            Ok((stream::iter(page.resource_record_sets.into_iter().map(Ok)), next))
+            Ok((stream::iter(page.resource_record_sets.into_iter().map(Ok)), Ok(next)))
         });
         rows.try_flatten().try_filter(|row| core::future::ready(serves(row.name()))).try_collect().await
     }

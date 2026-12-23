@@ -1,166 +1,103 @@
 # [SHAPE]
 
-What a team writes, runs and receives. Definitions are plain data: every builder returns a value, and four languages print one identical document.
+Teams describe what their apps use. An environment assigns each workload and service to its destination. Processes read connection values through ordinary variables or through generated files in the app's language.
 
-Today's definition has `app` with every source, `environment`, `container`, `daemon`, `route`, `ssh`, `postgres`, `bucket`, `cache`, `queue`, `receive`, `stream` and `identity`, under `backend` in place of `project`, and row [06] of FOUNDATION in the [roadmap](ROADMAP.md) brings every other form.
+## [01]-[DEFINITION]
 
-## [01]-[CONCEPTS]
-
-| [INDEX] | [CONCEPT]     | [IS]                                                                             |
-| :-----: | :------------ | :------------------------------------------------------------------------------- |
-|  [01]   | `project`     | Root value holding apps, environments and state                                  |
-|  [02]   | `app`         | One source with its processes, tasks, variables and resources                    |
-|  [03]   | Process, task | Runs until stopped, runs to completion                                           |
-|  [04]   | Resource      | What an app uses, named for the interface its code speaks (`postgres`, `bucket`) |
-|  [05]   | `environment` | Where the project runs                                                           |
-|  [06]   | Service       | Who supplies one kind of resource there, self-hosted or hosted                   |
-|  [07]   | Machine       | Computer the environment owns or rents                                           |
-|  [08]   | `container`   | Existing image run by itself, usable with no app                                 |
-|  [09]   | `daemon`      | Host program under systemd or launchd, usable with no app                        |
-|  [10]   | `route`       | Public or private address of a process, container or bucket                      |
-|  [11]   | Reference     | Output of a declared thing used as a value (`api.url`, `db.host`)                |
-
-## [02]-[RULES]
-
-- One value is one thing and separate calls are separate things. Values held by more than one app take a name (`postgres('orders')`)
-- `services` answers one question per kind. Omitted kinds run the catalog's own implementation on the environment's machines
-- Omitted services give each resource a server of its own
-- Stated service values are one server their resources share. Lists hold more than one, each stating what it `serves`
-- Named things have outputs. Any text field takes one, and the engine orders work by them
-- Environments state accounts and regions once. Values name another account to differ, and omitted accounts come from the provider's own variables
-- `existing(id)` uses a resource and `adopt(id)` takes it over. Neither creates
-- `properties` on a service value merges fields into the provider's request
-- `<provider>.resource(name, type, properties)` declares any resource the provider's API describes
-- Moves between suppliers speaking one interface change no app code. Suppliers of `search` and brokers state their interface
-- `aliases` keep identity and data through a rename. `protect` is recorded, and clearing it takes an applied change
-- `environment('local', {...})` changes what a laptop runs, and `localMachine({ cpus, memory })` sizes a Mac's virtual machine
-- Known regions and sizes complete in the editor. Other text is accepted and judged by the provider
-- Refusals name the file and line of the definition, and independent refusals are reported together
-
-## [03]-[APP]
+Zirbana evaluates a default export in `backend.ts` or a module value in `backend.py`. Rust callers can construct and compile a [document](../crates/definition/project/project.rs) directly. The [.NET package](../sdks/dotnet/Zirbana/) runs the engine. The [guestbook](../examples/guestbook/backend.ts) shows a complete TypeScript definition.
 
 ```ts
-// project.ts
-import { app, environment, node, postgres, project, ssh } from 'zirbana';
+import { app, backend, environment, instance, machine, node, postgres, ssh } from 'zirbana';
 
-const db = postgres({ schema: './sql' });
-
-const web = app('web', node('./apps/web'), {
-    resources: { db },
-    processes: { web: { port: 3000, ready: { http: '/health' } } },
-});
-
-export default project('studio', {
-    apps: [web],
-    environments: [
-        environment('production', {
-            domain: 'studio.dev',
-            machines: [ssh('box', { host: '203.0.113.7' })],
-        }),
-    ],
-});
-```
-
-`zirbana up` runs the project on a laptop. `zirbana apply production` serves `https://studio.dev`.
-
-| [INDEX] | [FIELD]     | [HOLDS]                                                                                                          |
-| :-----: | :---------- | :--------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Source      | `node`, `python`, `dotnet`, `rust`, `files` or `image`. No Dockerfile, and no build output                       |
-|  [02]   | `resources` | Resources under the key app code reads them by                                                                   |
-|  [03]   | `env`       | Exact variable names with text, a reference or `secret()`                                                        |
-|  [04]   | `processes` | `command`, `port`, `ready`, `restart`, `stop`, `dev`, `rollout`, `memory`, `cpus`, `gpus`, `volumes`, `replicas` |
-|  [05]   | `tasks`     | `command` with `schedule`, `on: 'release'` or `on: db` for a new database                                        |
-
-## [04]-[RESOURCES]
-
-| [INDEX] | [REQUEST]                                                                                   | [GIVES]                                                               |
-| :-----: | :------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------- |
-|  [01]   | `postgres({ schema, extensions })`                                                          | Database with owner, runtime and reader roles, direct and pooled URLs |
-|  [02]   | `clickhouse({ schema, from })`                                                              | Analytical database, fed by streams                                   |
-|  [03]   | `bucket({ public, expires, lock })`                                                         | Object storage with its own key                                       |
-|  [04]   | `cache()`, `keyValue()`                                                                     | Evictable cache, durable key-value store                              |
-|  [05]   | `queue()`, `receive(queue)`                                                                 | Leased jobs sent inside the app's transaction                         |
-|  [06]   | `stream({ retention, size })`, `changes(db)`                                                | Retained log, committed row changes                                   |
-|  [07]   | `search({ indexes })`                                                                       | Text and vector index with rebuild and swap                           |
-|  [08]   | `identity({ callback })`                                                                    | Sign-in client at the environment's directory                         |
-|  [09]   | `authorization({ model })`                                                                  | Relationship store and model                                          |
-|  [10]   | `mail({ from })`, `sms()`, `push()`                                                         | Sends joined to the app's transaction, with delivery events           |
-|  [11]   | `events(stripe.webhook([...]))`                                                             | Verified, deduplicated provider events in the app's queue             |
-|  [12]   | `webhooks()`                                                                                | Signed delivery to customers with retry and replay                    |
-|  [13]   | `apiKeys({ limit })`                                                                        | Customer keys, limits and metered usage                               |
-|  [14]   | `models({ allow, budget })`                                                                 | Model access with fallback and spend limits                           |
-|  [15]   | `mqtt()`, `devices({ group })`, `featureFlags({...})`, `sandboxes({ image })`, `auditLog()` | Device topics, flags, isolated execution, audit trail                 |
-
-Requests that need an outside party (mail, SMS, push, payments) are captured locally and refused in an environment that names no supplier.
-
-## [05]-[ENVIRONMENT]
-
-```ts
-const production = environment('production', {
-    domain: 'studio.dev',
-    accounts: [aws.account('live', { id: '222222222222', region: 'eu-central-1' })],
-    machines: [digitalocean.droplet('worker', { size: 's-4vcpu-8gb' })],
-    services: {
-        postgres: aws.rds({ class: 'db.m8g.large', standby: true }),
-        bucket: aws.s3(),
-        dns: aws.route53(),
-        mail: postmark(),
-        secrets: google.secretManager(),
+const api = app('api', node('./api'), {
+    needs: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
+    processes: {
+        web: { entry: ['node', 'server.ts'], port: 8080, keep: { ready: { http: '/' } } },
     },
-    overrides: [
-        override(api, {
-            env: { LOG_LEVEL: 'warn' },
-            processes: { web: { replicas: { min: 2, max: 8, cpu: 0.6 }, memory: '1GiB' } },
-        }),
-    ],
-    backup: { every: '6h', keep: '30d' },
-    trigger: github.release(),
+});
+
+const web = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }));
+
+export default backend('guestbook', {
+    apps: [api],
+    local: { instances: [instance(postgres, 'development', { serves: [api] })] },
+    environments: [environment('production', { machines: [web] })],
 });
 ```
 
-Moving the database is one value, and no app line changes:
+Put the Node project in the app folder. The schema directory resolves to `api/sql`. Local placement assigns the database to the development instance. Removing the local override gives each independent request its own instance. A shared server can host isolated databases for different apps. A shared resource gives its consumers access to the same data.
+
+Use `hosted` to select managed services for the backend or a named environment. Use `selfHosted` to choose the implementation of a service on a machine. An `instance` names the `service` it provides, and a `place` rule selects a `workload` and its destination. The TypeScript builders take the service and workload as their first arguments. Python uses `self_hosted` for the same setting.
+
+- Sources include Node, Python, .NET, Rust, files and existing images. A .NET source names its project file
+- Apps group processes, settings and requests. A process runs continuously, once per release or once for a database
+- Named queues connect their producers to consumers through `receive`. A process reference identifies an app that must be reachable
+- Environments can contain a standalone container or daemon. An app is optional
+- Provider offers describe what a supplier sells. Planning refuses a placement the engine cannot apply
+
+## [02]-[APP_ACCESS]
+
+`zirbana generate` writes the app interface without starting services. A TypeScript process can read the guestbook database with the following code.
 
 ```ts
-services: { postgres: google.cloudSql({ tier: 'db-custom-4-16384' }) }
-services: { postgres: selfHosted.postgres({ on: worker }) }
+import { resources } from './zirbana/resources.ts';
+
+const { db } = resources();
 ```
 
-| [INDEX] | [FIELD]                                                     | [HOLDS]                                                                                                                                                                  |
-| :-----: | :---------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `domain`                                                    | Name routes answer under                                                                                                                                                 |
-|  [02]   | `accounts`, `regions`                                       | Provider accounts with their region, regional copies with `replicaOf`                                                                                                    |
-|  [03]   | `machines`                                                  | `ssh` or a provider's machine (`aws.ec2`, `google.instance`, `azure.virtualMachine`)                                                                                     |
-|  [04]   | `services`                                                  | Supplier of `compute`, `builder`, each resource kind, `dns`, `certificates`, `ingress`, `edge`, `waf`, `probes`, `network`, `secrets`, `registry`, `telemetry`, `alerts` |
-|  [05]   | `overrides`                                                 | Variables, sizes, replicas and placement of an app here                                                                                                                  |
-|  [06]   | `containers`, `daemons`                                     | Images and host programs with no app                                                                                                                                     |
-|  [07]   | `routes`                                                    | Addresses beyond the one derived per app: `protocol`, `access`, `limit`, `authorize`, `clientCertificate`                                                                |
-|  [08]   | `resources`                                                 | Raw provider resources                                                                                                                                                   |
-|  [09]   | `backup`, `maintenance`                                     | Frequency, retention and destination. Hours for work that pauses writes                                                                                                  |
-|  [10]   | `trigger`                                                   | Push, release, change request or schedule of a code host                                                                                                                 |
-|  [11]   | `access`                                                    | People and teams operating it, and who can open its sealed state                                                                                                         |
-|  [12]   | `residency`, `objectives`, `notify`, `statusPage`, `budget` | Jurisdiction of stored data, service levels, alert destinations, public status, spend limit                                                                              |
+Processes can also read `DB_URL`. A change to the provider or address does not rename the app key. Generated access covers TypeScript, Python, C# and Rust. [Definition](design/definition.md) describes file placement and variable names.
 
-## [06]-[OPERATE]
+`zirbana/testing` starts an isolated PostgreSQL database for a TypeScript test. A generated fixture includes the declared schema, settings and extensions.
 
-| [INDEX] | [COMMAND]                                             | [EFFECT]                                                                     |
-| :-----: | :---------------------------------------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | `plan [environment] [--out <file>]`                   | List operations with cause, interruption, data effect and cost               |
-|  [02]   | `apply [environment] [--plan <file>] [--only <name>]` | Perform a plan                                                               |
-|  [03]   | `init`, `up [app]`, `exec <app> -- <command>`         | Start a project, hold a local session, run a command with an app's variables |
-|  [04]   | `drift`, `import`, `inventory`                        | Outside changes, existing resources as a definition, account contents        |
-|  [05]   | `rollback`, `promote <from> <to>`, `restore`          | Return to a release, advance one, recover data to a time                     |
-|  [06]   | `connect`, `logs`, `metrics`, `traces`                | Reach and observe a thing by name                                            |
-|  [07]   | `restart`, `stop`, `scale`, `run <operation>`         | Act on a running thing                                                       |
-|  [08]   | `secrets`, `rotate`, `state`                          | Set secrets, replace credentials, inspect and repair records                 |
-|  [09]   | `sandbox <resource or image>`                         | Start a service for a bounded time with no project                           |
-|  [10]   | `destroy [environment] [--delete <name>]`             | Remove what left the definition, and kept data that is named                 |
-|  [11]   | `mcp`                                                 | Offer the same operations to agents                                          |
+```ts
+import { fixture } from 'zirbana/testing';
+import { fixtures } from './zirbana/resources.ts';
 
-Commands, the MCP server and each language's automation client share one set of typed operations and results.
+await using db = await fixture(fixtures.db);
+```
 
-## [07]-[INSIDE_THE_APP]
+## [03]-[OPERATIONS]
 
-- Variables hold connection values as `<KEY>_<PROPERTY>` (`DB_URL`), and any language reads them with no library
-- Generated, ignored files type those variables in the app's language. Records print no credential
-- Worker libraries receive jobs, streams, schedules and workflows in every language over one Rust core
-- Fixtures give a test an isolated resource from the implementation production uses, released when its scope ends
+Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/) use the engine's request types. Reports preserve partial observations and the failures that prevented a complete answer.
+
+| [INDEX] | [OPERATION]                                      | [RESULT]                                                               |
+| :-----: | :----------------------------------------------- | :--------------------------------------------------------------------- |
+|  [01]   | `up`                                             | Start a local session and release its transient resources when it ends |
+|  [02]   | `apply`                                          | Reconcile persistent local services and daemons                        |
+|  [03]   | `plan production`                                | Observe resources and describe placement, changes and unresolved work  |
+|  [04]   | `apply production`                               | Plan from current inputs and deploy the definition                     |
+|  [05]   | `connect`, `exec`, `logs`                        | Reach a resource or run a command with app settings                    |
+|  [06]   | `state inspect`, `state history`, `state repair` | Inspect recorded ownership, releases and unfinished requests           |
+|  [07]   | `rollback`, `destroy`                            | Review a change, save it with `--out` or execute it with `--apply`     |
+|  [08]   | `backup create`, `backup list`, `backup test`    | Capture, list and rehearse recovery of supported databases             |
+|  [09]   | `cost`, `metrics`, `telemetry`                   | Read provider charges and runtime observations                         |
+
+Only rollback and removal accept saved plans. For example, an operator can run `zirbana rollback production --out release.json`, review the file and run `zirbana rollback --apply --plan release.json`. An ordinary `plan` report cannot be replayed. A rollback restores a release. Data recovery is a separate operation.
+
+## [04]-[TARGET_CONTRACT]
+
+This interface describes the [remaining work](ROADMAP.md). Change the builders, examples and readers together, keeping one spelling per language.
+
+| [INDEX] | [OWNER]     | [TARGET]                                                                          |
+| :-----: | :---------- | :-------------------------------------------------------------------------------- |
+|  [01]   | Project     | Apps, environments, state, accounts and defaults under one entry point            |
+|  [02]   | App         | Source, `resources` by app key, `env` by variable name, processes and tasks       |
+|  [03]   | Process     | Command, readiness, restart, drain, resource limits, volumes and rollout          |
+|  [04]   | Task        | Command and schedule, release, new database or explicit invocation                |
+|  [05]   | Environment | Machines or cluster, services, routes, overrides, access and operating policy     |
+|  [06]   | Service     | Supplier, account, region, size, capabilities and resources it serves             |
+|  [07]   | Reference   | Typed output, availability, sensitivity and dependency of the consuming operation |
+
+Named requests identify shared data. Repeating an unnamed request under another app key creates a distinct resource. A service can supply a whole category or name the requests it serves. The plan reports overlaps, missing suppliers and incompatible guarantees at their declarations.
+
+- Database moves show the copy, catch-up, final writer switch, last reversible step and disposition of the original data
+- Services handle schema changes, transfer, observation and recovery through the same logical address
+- Existing resources grant access. Adoption establishes management and records which fields the engine owns
+- Aliases move recorded addresses. Protection survives a missing declaration until an explicit change releases it
+- Provider-native resources expose typed input properties and outputs. The provider defines replacement, field ownership and replay behavior
+- Saved plans bind the document, engine, state, live identities, artifacts and inputs. A selection includes its dependencies
+- Automation clients receive typed progress, receipts, failures and an outcome for each operation
+- Fixtures, workers and generated access share the production resource contracts in all four languages
+- Local mail, SMS and payment requests use captures or test accounts. An environment sending real events names the supplier
+
+[Service designs](design/) cover data, jobs, networking, delivery, identity and communication. Each design states which effects a consumer can rely on and which conditions prevent them.

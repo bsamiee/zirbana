@@ -34,9 +34,10 @@ impl Client {
     where T: DeserializeOwned {
         http::pages(Provider::Cloudflare, 1_u64, async |page| {
             let (rows, pagination) = self.answered::<Vec<T>>(request()?.query(&[("page", page)])).await?;
-            let next = pagination.is_some_and(|info| info.has_more(page, rows.len())).then_some(page + 1);
-            Ok((stream::iter(rows.into_iter().map(Ok)), next))
+            let next = pagination.map_or(Ok(None), |info| info.next(page, rows.len()));
+            Ok((rows, next))
         })
+        .map_ok(|rows| stream::iter(rows.into_iter().map(Ok)))
         .try_flatten()
         .try_collect()
         .await
@@ -67,17 +68,22 @@ struct Envelope<T> {
 
 #[derive(Deserialize)]
 struct Pagination {
+    page: Option<u64>,
     total_pages: Option<u64>,
     per_page: Option<NonZero<u64>>,
     total_count: Option<u64>,
 }
 
 impl Pagination {
-    fn has_more(&self, page: u64, received: usize) -> bool {
-        self.total_pages.map_or_else(
-            || self.per_page.is_some_and(|size| size.get() <= received as u64 && self.total_count.is_none_or(|total| page < total.div_ceil(size.get()))),
-            |last| received > 0 && page < last,
-        )
+    fn next(&self, page: u64, received: usize) -> Result<Option<u64>, ProviderError> {
+        match self.page {
+            Some(actual) if actual != page => Err(ProviderError::sdk(Provider::Cloudflare, "read the next page")(format!("requested page {page}, received {actual}"))),
+            _ => {
+                let last = self.total_pages.or_else(|| self.total_count.zip(self.per_page).map(|(total, size)| total.div_ceil(size.get())));
+                let more = last.map_or_else(|| self.per_page.is_some_and(|size| size.get() <= received as u64), |last| page < last);
+                Ok(page.checked_add(1).filter(|_| more))
+            }
+        }
     }
 }
 

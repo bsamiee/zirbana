@@ -34,8 +34,8 @@ impl Client {
     {
         let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
         let first = self.request(Method::GET, path)?.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request"))?;
-        self.follow(first.url().clone(), |page: &mut Map<String, Value>| page.remove("links")?.pointer("/pages/next")?.as_str().map(str::to_owned))
-            .map(|page| serde_path_to_error::deserialize(Value::Object(page?)).map_err(ProviderError::sdk(PROVIDER, "decode a listing")))
+        self.follow(first.url().clone(), |page: &mut Listing| page.links.take()?.pages?.next)
+            .map(|page| serde_path_to_error::deserialize(Value::Object(page?.rows)).map_err(ProviderError::sdk(PROVIDER, "decode a listing")))
             .map_ok(|page| stream::iter(items(page).into_iter().map(Ok)))
             .try_flatten()
             .try_collect()
@@ -68,9 +68,10 @@ impl Client {
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
         let failed = ProviderError::sdk(PROVIDER, "complete the action");
-        match self.find::<ActionAnswer>(["actions", &id.to_string()]).await?.map(|started| started.action.status) {
+        match self.find::<ActionAnswer>(["actions", &id.to_string()]).await?.map(|found| found.action) {
             None => Ok(Progress::Expired),
-            Some(status) => match status.as_str() {
+            Some(action) if action.id != id => Err(failed(format!("requested action {id}, received {}", action.id))),
+            Some(action) => match action.status.as_str() {
                 "in-progress" => Ok(Progress::Pending),
                 "completed" => Ok(Progress::Finished),
                 status => Err(failed(format!("action {id} is {status}"))),
@@ -92,6 +93,23 @@ pub struct Account {
 impl Account {
     #[must_use]
     pub fn team(&self) -> Option<&str> { self.team.as_ref()?.uuid.as_deref().filter(|id| !id.is_empty()) }
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    links: Option<Links>,
+    #[serde(flatten)]
+    rows: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Links {
+    pages: Option<Pages>,
+}
+
+#[derive(Deserialize)]
+struct Pages {
+    next: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

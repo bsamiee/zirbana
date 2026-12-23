@@ -34,8 +34,6 @@ enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [FIXTURES]
-
 fn search(fields: &str) -> Result<Document, DocumentError> {
     decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:search","image":"busybox:1.37.0"{fields}}}]}}}}"#))
 }
@@ -46,7 +44,7 @@ fn sync(fields: &str) -> Result<Document, DocumentError> {
 
 fn machine(fields: &str) -> Result<Document, DocumentError> {
     decode(&format!(
-        r#"{{"schema":"<version>","backend":"studio","forms":["cloudflare.r2","doppler.project"],"environments":[{{"id":"environment:production",
+        r#"{{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","doppler.project"],"environments":[{{"id":"environment:production",
         "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}}]{fields}}}]}}"#
     ))
 }

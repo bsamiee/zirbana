@@ -1,13 +1,13 @@
 use core::num::NonZero;
 use std::error::Report;
 use std::io::{self, Cursor};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rmcp::ErrorData;
 use rmcp::handler::server::common::FromContextPart;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, ToolRouter};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{CallToolRequestParams, CallToolResult, EmptyObject, JsonObject, Tool, ToolAnnotations};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::task_manager::{TaskContext, TaskExit};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
@@ -21,14 +21,14 @@ use zirbana::quantities::Duration;
 use zirbana_deployment::development::sessions;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::requests::{
-    Adopt, Apply, BackupCreate, BackupList, BackupTest, Carry, Connect, Cost, Delivery, Destroy, Exec, Generate, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport, Repair, Reply,
-    Request, Revisions, Rollback, Unlock, defined,
+    Adopt, Apply, ApplyPlan, BackupCreate, BackupList, BackupTest, Connect, Cost, Delivery, Destroy, Exec, FailureClass, Generate, Inspect, Logs, Metrics, Objective, Plan, Probe, Query,
+    ReleaseImport, Repair, Reply, Request, Revisions, Rollback, Unlock, defined,
 };
 use zirbana_deployment::{Cancel, DeploymentError};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
 
-use crate::server::Server;
+use crate::server::Session;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,6 +43,7 @@ pub(crate) struct Scope {
 }
 
 #[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
 struct Arguments<R> {
     #[schemars(flatten)]
     scope: Scope,
@@ -50,8 +51,8 @@ struct Arguments<R> {
     request: R,
 }
 
-impl<R: DeserializeOwned> FromContextPart<ToolCallContext<'_, Server>> for Arguments<R> {
-    fn from_context_part(context: &mut ToolCallContext<'_, Server>) -> Result<Self, ErrorData> {
+impl<R: DeserializeOwned> FromContextPart<ToolCallContext<'_, Session>> for Arguments<R> {
+    fn from_context_part(context: &mut ToolCallContext<'_, Session>) -> Result<Self, ErrorData> {
         let mut supplied = context.arguments.take().unwrap_or_default();
         context.arguments = Some(["directory", "within"].into_iter().filter_map(|field| supplied.remove_entry(field)).collect());
         let Parameters(scope) = Parameters::from_context_part(context)?;
@@ -61,15 +62,9 @@ impl<R: DeserializeOwned> FromContextPart<ToolCallContext<'_, Server>> for Argum
     }
 }
 
-struct Owner(Server);
-
-impl FromContextPart<ToolCallContext<'_, Server>> for Owner {
-    fn from_context_part(context: &mut ToolCallContext<'_, Server>) -> Result<Self, ErrorData> { Ok(Self(context.service.clone())) }
+impl FromContextPart<ToolCallContext<'_, Self>> for Session {
+    fn from_context_part(context: &mut ToolCallContext<'_, Self>) -> Result<Self, ErrorData> { Ok(context.service.clone()) }
 }
-
-#[derive(Deserialize, JsonSchema)]
-#[expect(clippy::empty_structs_with_brackets, reason = "A request without arguments reads from an empty object")]
-struct Config {}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -91,10 +86,10 @@ impl Reply for Values {
 }
 
 impl Values {
-    pub(crate) fn into_value(mut self, repeats: bool) -> Option<Value> {
-        match self.0.len() {
-            0 => None,
-            1 if !repeats => self.0.pop(),
+    pub(crate) fn into_value(mut self, repeats: bool, complete: bool) -> Option<Value> {
+        match (self.0.len(), repeats, complete) {
+            (0, false, _) | (0, true, false) => None,
+            (1, false, _) => self.0.pop(),
             _ => Some(json!({ "results": self.0 })),
         }
     }
@@ -104,6 +99,10 @@ impl Values {
 struct Streams {
     stdout: Output,
     stderr: Output,
+}
+
+impl Streams {
+    fn captured((stdout, stderr): (Capture, Capture)) -> Self { Self { stdout: Output::text(stdout, None), stderr: Output::text(stderr, None) } }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -146,7 +145,7 @@ struct Execution {
     interruption: Option<Interruption>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Interruption {
     Cancelled,
@@ -165,7 +164,17 @@ impl From<Cancel> for Interruption {
 }
 
 impl Execution {
-    fn captured(output: zirbana_terminal::process::Output<Cancel>, (stdout, stderr): (Capture, Capture)) -> Result<Answer, DeploymentError> {
+    fn captured(output: Result<zirbana_terminal::process::Output<Cancel>, DeploymentError>, streams: (Capture, Capture)) -> Result<Answer, DeploymentError> {
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let streams = Streams::captured(streams);
+                let written = [&streams.stdout, &streams.stderr].into_iter().any(|stream| stream.value.as_str().is_none_or(|text| !text.is_empty()));
+                let partial = written.then(|| serde_json::to_value(streams)).transpose()?;
+                return Ok(Answer::failed(&error, partial));
+            }
+        };
+        let (stdout, stderr) = streams;
         let error = |source: io::Error| source.to_string();
         let (exit_code, signal) = match output.status {
             Some(ExitStatus::Exited(code)) => (Some(code), None),
@@ -185,17 +194,38 @@ impl Execution {
         let complete = execution.exit_code == Some(0) && execution.interruption.is_none() && !failed;
         let value = serde_json::to_value(&execution)?;
         let result = if complete { CallToolResult::structured(value) } else { CallToolResult::structured_error(value) };
-        Ok(Answer { result, cancelled: execution.interruption == Some(Interruption::Cancelled), has_evidence: true })
+        Ok(Answer::Complete(result))
     }
 }
 
 #[derive(Serialize)]
-struct Failure {
+pub(crate) struct Failure {
     message: String,
-    next: Option<String>,
+    class: FailureClass,
+    next: Option<CallToolRequestParams>,
     partial: Option<Value>,
     cancelled: bool,
     positions: Vec<Position>,
+}
+
+impl Failure {
+    pub(crate) fn new(error: &DeploymentError, partial: Option<Value>) -> Self {
+        let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
+        let next = error.recovery().map(|recovery| {
+            let (request, environment) = recovery.request();
+            let request = CallToolRequestParams::new(tool_name(request));
+            match environment {
+                Some(environment) => request.with_arguments(JsonObject::from_iter([("environment".to_owned(), json!(environment))])),
+                None => request,
+            }
+        });
+        Self { message: Report::new(error).to_string(), class: error.class(), next, partial, cancelled: error.is_cancelled(), positions }
+    }
+
+    pub(crate) fn into_error_data(self) -> ErrorData {
+        let data = json!(self);
+        ErrorData::internal_error(self.message, Some(data))
+    }
 }
 
 #[derive(Serialize)]
@@ -205,41 +235,53 @@ struct Position {
     related: bool,
 }
 
-pub(crate) struct Answer {
-    pub(crate) result: CallToolResult,
-    pub(crate) cancelled: bool,
-    has_evidence: bool,
+pub(crate) enum Answer {
+    Complete(CallToolResult),
+    Failed(Failure),
 }
 
 impl Answer {
     fn of(value: Option<Value>, answered: Result<(), DeploymentError>) -> Self {
         match answered {
-            Ok(()) => Self { result: CallToolResult::structured(value.unwrap_or_else(|| json!({}))), cancelled: false, has_evidence: true },
+            Ok(()) => Self::Complete(CallToolResult::structured(value.unwrap_or_else(|| json!({})))),
             Err(error) => Self::failed(&error, value),
         }
     }
 
-    pub(crate) fn failed(error: &DeploymentError, partial: Option<Value>) -> Self {
-        let cancelled = error.is_cancelled();
-        let has_evidence = partial.is_some();
-        let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
-        let next = error.recovery().map(|recovery| {
-            let (request, environment) = recovery.request();
-            environment.map_or_else(|| tool_name(request), |environment| format!("{} {environment}", tool_name(request)))
-        });
-        let failure = Failure { message: Report::new(error).to_string(), next, partial, cancelled, positions };
-        Self { result: CallToolResult::structured_error(json!(failure)), cancelled, has_evidence }
+    pub(crate) fn failed(error: &DeploymentError, partial: Option<Value>) -> Self { Self::Failed(Failure::new(error, partial)) }
+
+    pub(crate) fn in_directory(mut self, directory: Option<&Path>) -> Self {
+        if let (Self::Failed(Failure { next: Some(request), .. }), Some(directory)) = (&mut self, directory) {
+            request.arguments.get_or_insert_with(JsonObject::new).insert("directory".to_owned(), json!(directory));
+        }
+        self
+    }
+
+    pub(crate) fn into_result(self) -> CallToolResult {
+        match self {
+            Self::Complete(result) => result,
+            Self::Failed(failure) => CallToolResult::structured_error(json!(failure)),
+        }
     }
 
     pub(crate) fn finish(self, task: &TaskContext) -> Result<CallToolResult, TaskExit> {
-        task.set_status_message(match (self.cancelled, self.has_evidence) {
-            (true, true) => "Cancelled with results",
-            (true, false) => "Cancelled",
-            (false, _) => "Finished",
-        });
-        match (task.is_cancel_requested(), self.cancelled, self.has_evidence) {
-            (true, true, false) => Err(TaskExit::Cancelled),
-            _ => Ok(self.result),
+        match self {
+            Self::Failed(Failure { cancelled: true, partial: None, .. }) if task.is_cancel_requested() => {
+                task.set_status_message("Cancelled");
+                Err(TaskExit::Cancelled)
+            }
+            Self::Failed(failure) => {
+                task.set_status_message(match (failure.cancelled, failure.partial.is_some()) {
+                    (true, true) => "Cancelled with results",
+                    (true, false) => "Cancelled",
+                    (false, _) => "Failed",
+                });
+                Err(TaskExit::Error(failure.into_error_data()))
+            }
+            Self::Complete(result) => {
+                task.set_status_message("Finished");
+                Ok(result)
+            }
         }
     }
 }
@@ -248,21 +290,23 @@ impl Answer {
 
 // --- [ROUTES]
 
-pub(crate) fn router() -> ToolRouter<Server> {
+pub(crate) fn router() -> ToolRouter<Session> {
     let inspect = || annotations(true, false, true);
     let change = || annotations(false, false, true);
     let replace = || annotations(false, true, true);
     let command = || annotations(false, true, false);
     let create = || annotations(false, false, false);
     ToolRouter::new()
-        .with_route(route(tool::<Config>("config", "Evaluate the definition and return its document", inspect()).with_output_schema::<Document>(), ("config", false), config))
-        .with_route(request::<Generate>(change(), false))
+        .with_route(route(tool::<EmptyObject>("config", "Evaluate the definition and return its document", inspect()).with_output_schema::<Document>(), ("config", false), config))
+        .with_route(route(tool::<EmptyObject>(Generate::NAME, Generate::ABOUT, change()), (Generate::NAME, false), async |_: EmptyObject, run: &mut Run, host: &Host| {
+            answer(Generate, run, host).await
+        }))
         .with_route(request::<Plan>(inspect(), false))
         .with_route(request::<Apply>(replace(), true))
         .with_route(request::<Destroy>(inspect(), false))
-        .with_route(request::<Carry<Destroy>>(replace(), true))
+        .with_route(request::<ApplyPlan<Destroy>>(replace(), true))
         .with_route(request::<Rollback>(inspect(), false))
-        .with_route(request::<Carry<Rollback>>(replace(), true))
+        .with_route(request::<ApplyPlan<Rollback>>(replace(), true))
         .with_route(request::<Delivery>(replace(), true))
         .with_route(request::<Inspect>(inspect(), false))
         .with_route(request::<Revisions>(inspect(), false))
@@ -281,11 +325,11 @@ pub(crate) fn router() -> ToolRouter<Server> {
         .with_route(route(tool::<Logs>(Logs::NAME, Logs::ABOUT, inspect()).with_output_schema::<Streams>(), (Logs::NAME, false), logs))
         .with_route(route(tool::<Exec>(Exec::NAME, Exec::ABOUT, command()).with_output_schema::<Execution>(), (Exec::NAME, false), async |exec: Exec, run: &mut Run, host: &Host| {
             let mut streams = (capture(), capture());
-            Execution::captured(exec.capture(run, host, (&mut streams.0, &mut streams.1)).await?, streams)
+            Execution::captured(exec.capture(run, host, (&mut streams.0, &mut streams.1)).await, streams)
         }))
         .with_route(route(tool::<Connect>(Connect::NAME, Connect::ABOUT, command()).with_output_schema::<Execution>(), (Connect::NAME, false), async |connect: Connect, run: &mut Run, host: &Host| {
             let mut streams = (capture(), capture());
-            Execution::captured(connect.capture(run, host, (&mut streams.0, &mut streams.1)).await?, streams)
+            Execution::captured(connect.capture(run, host, (&mut streams.0, &mut streams.1)).await, streams)
         }))
         .with_route(route(
             tool::<Fixtures>("session-attach", "Exchange fixture requests over a local session held for the input", command()).with_output_schema::<Output>(),
@@ -294,21 +338,23 @@ pub(crate) fn router() -> ToolRouter<Server> {
         ))
 }
 
-fn request<R: Request + DeserializeOwned + JsonSchema + 'static>(annotations: ToolAnnotations, background: bool) -> ToolRoute<Server> {
-    route(tool::<R>(R::NAME, R::ABOUT, annotations), (R::NAME, background), async |request: R, run: &mut Run, host: &Host| {
-        let mut values = Values::default();
-        let answered = request.answer(run, host, &mut values).await;
-        Ok(Answer::of(values.into_value(R::REPEATS), answered))
-    })
+fn request<R: Request + DeserializeOwned + JsonSchema + 'static>(annotations: ToolAnnotations, background: bool) -> ToolRoute<Session> {
+    route(tool::<R>(R::NAME, R::ABOUT, annotations), (R::NAME, background), answer::<R>)
+}
+
+async fn answer<R: Request>(request: R, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
+    let mut values = Values::default();
+    let answered = request.answer(run, host, &mut values).await;
+    Ok(Answer::of(values.into_value(R::REPEATS, answered.is_ok()), answered))
 }
 
 fn route<R: DeserializeOwned + 'static>(
     tool: Tool,
     command: (&'static str, bool),
     work: impl AsyncFnOnce(R, &mut Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static,
-) -> ToolRoute<Server> {
-    ToolRoute::new(tool, async move |Owner(server): Owner, context: RequestContext<RoleServer>, Arguments { scope, request }: Arguments<R>| {
-        server.call(context, command, scope, async move |run: &mut Run, host: &Host| work(request, run, host).await).await
+) -> ToolRoute<Session> {
+    ToolRoute::new(tool, async move |session: Session, context: RequestContext<RoleServer>, Arguments { scope, request }: Arguments<R>| {
+        session.call(context, command, scope, async move |run: &mut Run, host: &Host| work(request, run, host).await).await
     })
 }
 
@@ -328,13 +374,13 @@ const fn capture() -> Capture {
     Capture::new(LIMIT)
 }
 
-async fn config(_: Config, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> { defined(run, host, async |_, definition| Ok(Answer::of(Some(definition.value()?), Ok(())))).await }
+async fn config(_: EmptyObject, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> { defined(run, host, async |_, definition| Ok(Answer::of(Some(definition.value()?), Ok(())))).await }
 
 async fn logs(request: Logs, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
     const LINES: usize = 100;
     let (mut stdout, mut stderr) = (capture(), capture());
     let read = Logs { tail: request.tail.or(Some(LINES)), ..request }.read(run, host, (&mut stdout, &mut stderr)).await;
-    let streams = Streams { stdout: Output::text(stdout, None), stderr: Output::text(stderr, None) };
+    let streams = Streams::captured((stdout, stderr));
     Ok(Answer::of(Some(serde_json::to_value(streams)?), read))
 }
 

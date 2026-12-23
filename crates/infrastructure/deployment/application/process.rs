@@ -81,6 +81,7 @@ pub(super) struct Launcher<'launch> {
     pub(super) probe: OnceCell<()>,
     pub(super) starting: Semaphore,
     pub(super) desired: BTreeSet<String>,
+    pub(super) protected: Option<&'launch BTreeSet<String>>,
     pub(super) retains_previous: bool,
 }
 
@@ -124,16 +125,24 @@ impl Launcher<'_> {
             Ok::<_, DockerError>((held, change))
         };
         let (mut held, mut change) = observe().await?;
-        if change.is_none() && !docker.predecessors(project, name).await?.is_empty() {
-            if held.as_ref().is_some_and(|held| is_running(held) || is_completed(held)) {
-                docker.complete_handover(project, name).await?;
-            } else {
-                docker.roll_back_handover(project, name).await?;
-                (held, change) = observe().await?;
+        if change.is_none() {
+            let predecessors = docker.predecessors(project, name).await?;
+            if !predecessors.is_empty() {
+                let protected = |id: &str| self.protected.is_some_and(|ids| ids.contains(id));
+                match (self.retains_previous, held.as_ref().and_then(|held| held.id.as_deref()).is_some_and(protected)) {
+                    (true, true) if predecessors.iter().any(|id| protected(id)) =>
+                        return Err(DeploymentError::Destination { name: name.to_owned(), reason: "ingress still needs both the running container and its predecessor".to_owned() }),
+                    (true, true) => docker.archive_handover(project, name).await?,
+                    (false, _) if held.as_ref().is_some_and(|held| is_running(held) || is_completed(held)) => docker.complete_handover(project, name).await?,
+                    _ => {
+                        docker.roll_back_handover(project, name).await?;
+                        (held, change) = observe().await?;
+                    }
+                }
             }
         }
         if let (Some(held), Some(change)) = (&held, change) {
-            let started = matches!(change, Change::Start { .. });
+            let started = matches!(change, Change::Start { .. } | Change::Probe { .. });
             Box::pin(docker.apply_change(project, change, Retention::Remove)).await?;
             return Ok((id_of(held)?.to_owned(), started));
         }

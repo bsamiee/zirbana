@@ -1,20 +1,19 @@
 {
     // --- [DOTNET] ----------------------------------------------------------------------
 
-    "dotnet.defaultSolution": "disable",
+    "dotnet.projects.loadOnDemand": true,
 
     // --- [EXPLORER] --------------------------------------------------------------------
 
+    "explorer.fileNesting.enabled": true,
     "explorer.fileNesting.patterns": {
         "*.rs": "${capture}.sql",
         ".gitignore": ".gitattributes",
         "Cargo.toml": ".rustfmt.toml, Cargo.lock, rust-toolchain.toml",
         "CLAUDE.md": "AGENTS.md",
-        "clippy.toml": "nextest.toml",
-        "flake.nix": "flake.lock, global.json",
+        "flake.nix": "flake.lock",
         "package.json": "pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json",
-        "pyproject.toml": "uv.lock",
-        "README.md": "LICENSE"
+        "pyproject.toml": "uv.lock"
     },
 
     // --- [FILES] -----------------------------------------------------------------------
@@ -56,7 +55,6 @@
     // --- [FORMATTING] ------------------------------------------------------------------
 
     "[csharp]": { "editor.defaultFormatter": "ms-dotnettools.csharp" },
-    "[javascript][json][jsonc][typescript]": { "editor.defaultFormatter": "oxc.oxc-vscode" },
     "[nix]": { "editor.defaultFormatter": "jnoortheen.nix-ide" },
     "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
     "[rust]": { "editor.defaultFormatter": "rust-lang.rust-analyzer" },
@@ -76,10 +74,15 @@
     // --- [OXC] -------------------------------------------------------------------------
 
     "oxc.configPath": ".config/oxlint.json",
+    "oxc.enable.oxfmt": false,
 
     // --- [RUFF] ------------------------------------------------------------------------
 
     "ruff.path": ["${workspaceFolder}/.cache/editor-tools/bin/ruff"],
+
+    // --- [RUST_ANALYZER] ---------------------------------------------------------------
+
+    "rust-analyzer.check.workspace": false,
 
     // --- [SEARCH] ----------------------------------------------------------------------
 

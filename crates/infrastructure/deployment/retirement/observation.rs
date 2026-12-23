@@ -17,7 +17,7 @@ use super::report::{Asset, Kept, Reason, Removal, Stage};
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::record::Deployed;
 
-// --- [MODELS] ---------------------------------------------------------------------------
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
 pub(super) struct Desired {
@@ -62,7 +62,7 @@ pub(super) struct Impact {
     pub(super) settle: Vec<OperationId>,
 }
 
-// --- [OBSERVATION] ----------------------------------------------------------------------
+// --- [OBSERVATION] ---------------------------------------------------------------------
 
 pub(super) fn present(view: &Observation, id: &str) -> bool {
     view.containers.iter().any(|container| container.id.as_deref() == Some(id))
@@ -135,9 +135,9 @@ pub(super) fn observed(
                     Ok(slot) => {
                         let canonical = project.container_name(slot.name());
                         let (held, stage, instance) = match (primary.get(&canonical).copied(), secondary.get(&canonical).copied()) {
-                            (Some(instance), _) if labelled(labels, WorkloadLabel::Member).is_some() => (current(instance), Stage::Service, Some(instance)),
+                            (Some(instance), _) if labelled(labels, WorkloadLabel::ServiceEngine).is_some() => (current(instance), Stage::Service, Some(instance)),
                             (_, Some(instance)) => (current(instance), Stage::ServiceFrontend, Some(instance)),
-                            _ if labelled(labels, WorkloadLabel::Member).is_some() => (false, Stage::Service, None),
+                            _ if labelled(labels, WorkloadLabel::ServiceEngine).is_some() => (false, Stage::Service, None),
                             _ => (obsolete && desired.containers.contains(&slot), Stage::Workload, None),
                         };
                         classify(held, obsolete && canonical != asset.name, stage).map(|stage| (stage, instance))

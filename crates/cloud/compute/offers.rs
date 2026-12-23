@@ -51,7 +51,8 @@ pub struct Offer {
 }
 
 impl Offer {
-    fn new(provider: Provider, name: String) -> Self {
+    #[must_use]
+    pub fn new(provider: Provider, name: String) -> Self {
         Self {
             provider,
             name,

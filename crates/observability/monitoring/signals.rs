@@ -9,9 +9,12 @@ use opentelemetry_semantic_conventions::attribute::{
 };
 use reqwest::Response;
 use zirbana_telemetry::Batch;
-use zirbana_telemetry::signals::{resource_logs, unix_nanos};
+use zirbana_telemetry::signals::{resource_logs, text, timestamp, unix_nanos};
 
-use crate::probes::Check;
+use crate::probes::{Check, CheckResult};
+
+const EVENT: &str = "probe.http";
+const LOCATION: &str = "probe.location";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -26,7 +29,7 @@ impl Check<'_> {
         let attributes = [
             KeyValue::new(HTTP_REQUEST_METHOD, self.method.to_string()),
             KeyValue::new(URL_FULL, self.endpoint.clone()),
-            KeyValue::new("probe.location", self.probe.location.to_owned()),
+            KeyValue::new(LOCATION, self.probe.location.to_owned()),
             KeyValue::new("probe.duration", self.elapsed.as_secs_f64()),
         ]
         .into_iter()
@@ -40,11 +43,22 @@ impl Check<'_> {
             severity_text: text.to_owned(),
             body: Some(AnyValue { value: Some(Value::StringValue(self.to_string())) }),
             attributes: Attributes::from(attributes).0,
-            event_name: "probe.http".to_owned(),
+            event_name: EVENT.to_owned(),
             ..LogRecord::default()
         };
         let identity = [(SERVICE_NAMESPACE, self.probe.namespace), (DEPLOYMENT_ENVIRONMENT_NAME, self.probe.environment), (SERVICE_NAME, self.probe.name)];
         let identity = identity.map(|(key, value)| KeyValue::new(key, value.to_owned()));
         Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(identity, vec![record])] })
+    }
+}
+
+impl CheckResult {
+    #[must_use]
+    pub fn from_log(record: &LogRecord, location: &str) -> Option<Self> {
+        let value = |attribute| text(&record.attributes, attribute);
+        match record.event_name.as_str() {
+            EVENT if value(LOCATION) == Some(location) => Some(Self { started: timestamp(record.time_unix_nano)?, failure: value(ERROR_TYPE).map(str::to_owned) }),
+            _ => None,
+        }
     }
 }

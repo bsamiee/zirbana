@@ -3,7 +3,6 @@ use std::path::PathBuf;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use hmac_sha256::Hash;
-use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::image::Platform;
@@ -15,8 +14,7 @@ use zirbana_docker::{Docker, Namespace, Project};
 use zirbana_filesystem::Cache;
 use zirbana_registry::{PinnedImage, platforms};
 
-use crate::definition::quote;
-use crate::ecosystems::REPOSITORY;
+use crate::ecosystems::{EcosystemError, REPOSITORY};
 use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -57,11 +55,12 @@ impl Evaluator {
     }
 
     async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command }: Evaluation<'_>) -> Result<Vec<u8>, NEVec<BuildError>> {
+        let invocation = shlex::try_join(command.iter().map(String::as_str)).map_err(EcosystemError::from)?;
         let image = PinnedImage::parse(image).map_err(BuildError::from)?;
         let id = docker.acquire(&image, Some(platform)).await.map_err(BuildError::from)?.id;
         let body = ContainerCreateBody {
             image: Some(id.to_string()),
-            cmd: Some(command.clone()),
+            cmd: Some(command),
             working_dir: Some(folder),
             labels: Some(Project::helper(self.namespace.clone()).labels()),
             host_config: Some(HostConfig { network_mode: Some("none".to_owned()), ..HostConfig::default() }),
@@ -71,7 +70,7 @@ impl Evaluator {
         let evaluated = async {
             let paths = files.into_iter().map(|(path, content)| (format!("{REPOSITORY}/{path}"), content)).collect::<Vec<_>>();
             docker.put_files(container.id(), "/", paths.iter().map(|(path, content)| File { path, content, mode: 0o644, .. })).await?;
-            container.run(Limits { .. }).await?.success(container.id(), command.iter().map(String::as_str).map(quote).join(" "))
+            container.run(Limits { .. }).await?.success(container.id(), invocation)
         }
         .await;
         let closed = container.close().await;

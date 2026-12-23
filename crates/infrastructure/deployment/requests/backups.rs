@@ -1,7 +1,9 @@
 use clap::ArgGroup;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
 use zirbana::names::Name;
+use zirbana::reference::LOCAL;
 
 use super::{ArchiveId, Reply, Request, defined};
 use crate::DeploymentError;
@@ -26,7 +28,10 @@ impl Request for BackupCreate {
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| match Box::pin(continuity::backup(run, definition.document(), &self.environment, host, self.database.as_ref())).await {
-            Err(DeploymentError::Backup(BackupError::Independent(backups))) => reply.send_partial(&backups, [DeploymentError::Unresolved("database backups")]),
+            Err(DeploymentError::Backup(BackupError::Independent(backups))) => {
+                let sent = reply.send(&backups).err();
+                DeploymentError::all(sent.into_iter().chain([BackupError::Independent(backups).into()]))
+            }
             backups => reply.send(&backups?),
         })
         .await
@@ -54,23 +59,43 @@ impl Request for BackupList {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[command(group(ArgGroup::new("source").required(true).args(["instance", "live"])))]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = json!([
+    {
+        "required": ["live"],
+        "properties": {
+            "live": { "type": "string" },
+            "instance": { "type": "null" },
+            "database": { "type": "null" },
+            "archive": { "type": "null" },
+            "machine": { "type": "null" }
+        }
+    },
+    {
+        "required": ["environment", "instance", "database"],
+        "properties": {
+            "environment": { "not": { "const": LOCAL } },
+            "instance": { "type": "string" },
+            "database": { "type": "string" },
+            "live": { "type": "null" }
+        }
+    }
+])))]
 pub struct BackupTest {
-    #[arg(help = "The environment")]
+    #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
-    #[arg(requires = "database", help = "The PostgreSQL service the archive came from")]
+    #[arg(requires_all = ["environment", "database"], help = "The PostgreSQL service the archive came from")]
     #[schemars(description = "The PostgreSQL service the archive came from")]
     pub instance: Option<Name>,
-    #[arg(help = "The database the archive holds")]
+    #[arg(requires = "instance", help = "The database the archive holds")]
     #[schemars(description = "The database the archive holds")]
     pub database: Option<String>,
-    #[arg(default_value = ArchiveId::LATEST, help = "Archive UUID, or latest for the newest retained archive of this database")]
-    #[serde(default)]
-    pub archive: ArchiveId,
+    #[arg(requires = "instance", help = "Archive UUID. Use latest or omit it for the newest retained archive")]
+    pub archive: Option<ArchiveId>,
     #[arg(long, value_name = "APP.REQUEST", help = "Capture this live database request instead of reading an archive")]
     #[schemars(description = "Capture this live database request, as app.request, instead of reading an archive")]
     pub live: Option<String>,
-    #[arg(long, conflicts_with = "live", help = "Use a named machine's Docker engine instead of the local engine")]
+    #[arg(long, requires = "instance", help = "Use a named machine's Docker engine instead of the local engine")]
     #[schemars(description = "Use a named machine's Docker engine instead of the local engine")]
     pub machine: Option<Name>,
 }
@@ -81,15 +106,19 @@ impl Request for BackupTest {
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
         let Self { environment, instance, database, archive, live, machine } = self;
-        defined(lifetime, host, async |run, definition| {
-            let document = definition.document();
-            let recovered = match (live, environment, instance.zip(database)) {
-                (Some(request), environment, None) => continuity::recover(run, document, &environment, host, &request).await?,
-                (None, Target::Named(environment), Some((instance, name))) => continuity::verify(run, document, &environment, host, &Database { instance, name }, archive, machine.as_ref()).await?,
-                _ => return Err(DeploymentError::Destination { name: "archive".to_owned(), reason: "name a live request, or a deployed environment with its service and database".to_owned() }),
-            };
-            reply.send(&recovered)
-        })
-        .await
+        match (environment, live, instance, database, archive, machine) {
+            (environment, Some(request), None, None, None, None) =>
+                defined(lifetime, host, async |run, definition| reply.send(&continuity::recover(run, definition.document(), &environment, host, &request).await?)).await,
+            (Target::Named(environment), None, Some(instance), Some(name), archive, machine) =>
+                defined(lifetime, host, async |run, definition| {
+                    let recovered = continuity::verify(run, definition.document(), &environment, host, &Database { instance, name }, archive.unwrap_or_default(), machine.as_ref()).await?;
+                    reply.send(&recovered)
+                })
+                .await,
+            _ => Err(DeploymentError::Destination {
+                name: "backup source".to_owned(),
+                reason: "select a live database request or name the deployed environment, PostgreSQL service and database for an archive".to_owned(),
+            }),
+        }
     }
 }

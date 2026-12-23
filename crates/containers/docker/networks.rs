@@ -7,12 +7,14 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
+use tokio::sync::RwLock;
 use validated::Validated;
 
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
 use crate::containers::{ContainerSpec, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
+use crate::projects::plan::{Inputs, Resource};
 use crate::projects::{Label, Namespace, Project, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -58,8 +60,12 @@ pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectRespon
             wanted.len() == attached.len()
                 && wanted.into_iter().all(|(name, endpoint)| {
                     attached.get(name).is_some_and(|current| {
+                        let stated = endpoint.network_id.as_deref().filter(|id| !id.is_empty());
+                        let observed = network_id(name);
                         let joined = current.network_id.as_deref().filter(|id| !id.is_empty());
-                        network_id(name).is_some_and(|id| joined.map_or(!running, |joined| joined == id)) && aliases(endpoint) == aliases(current)
+                        stated.zip(observed).is_none_or(|(stated, observed)| stated == observed)
+                            && observed.or(stated).is_some_and(|id| joined.map_or(!running, |joined| joined == id))
+                            && aliases(endpoint) == aliases(current)
                     })
                 }),
     }
@@ -69,6 +75,16 @@ pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectRespon
 
 impl Docker {
     pub async fn network(&self, name: &str) -> Result<Option<NetworkInspect>, DockerError> { found(self.api().inspect_network(name, None).await) }
+
+    pub(crate) async fn network_pin(&self, name: &str, stated: Option<&str>, inputs: &RwLock<Inputs>) -> Result<String, DockerError> {
+        let planned = inputs.read().await.network(name).map(str::to_owned);
+        match (planned, stated.filter(|id| !id.is_empty())) {
+            (Some(planned), Some(stated)) if planned != stated => Err(DockerError::InputChanged { resource: Resource::Network(name.to_owned()) }),
+            (Some(id), _) => Ok(id),
+            (None, Some(id)) => Ok(id.to_owned()),
+            (None, None) => self.network(name).await?.and_then(|network| network.id).filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(name)),
+        }
+    }
 
     pub async fn ensure_network(&self, namespace: &Namespace, request: NetworkCreateRequest) -> Result<String, DockerError> {
         let name = &request.name;
@@ -115,6 +131,7 @@ impl Docker {
 
     pub(crate) async fn attach_aliases(&self, container: &str, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
         for (network, endpoint) in networks {
+            let network = endpoint.network_id.as_ref().unwrap_or(network);
             self.api().disconnect_network(network, NetworkDisconnectRequest { container: container.to_owned(), force: None }).await?;
             self.api().connect_network(network, NetworkConnectRequest { container: container.to_owned(), endpoint_config: Some(endpoint.clone()) }).await?;
         }

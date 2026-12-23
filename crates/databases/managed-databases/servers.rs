@@ -45,6 +45,13 @@ pub struct ServerSpec<'input> {
 
 impl ServerSpec<'_> {
     #[must_use]
+    pub fn matches_engine(&self, server: &Server) -> bool { self.name == server.name && self.engine == server.engine && self.matches_version(server.version.as_deref()) }
+
+    pub(crate) fn matches_version(&self, actual: Option<&str>) -> bool {
+        self.version.is_none_or(|version| actual.is_some_and(|actual| actual == version || actual.strip_prefix(version).is_some_and(|suffix| suffix.starts_with('.'))))
+    }
+
+    #[must_use]
     pub fn matches_capacity(&self, server: &Server) -> bool {
         server.size.as_deref() == Some(self.size) && server.nodes == Some(self.nodes) && self.storage_bytes.is_none_or(|wanted| server.storage_bytes.is_some_and(|present| present >= wanted))
     }

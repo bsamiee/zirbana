@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::Itertools;
+use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
+use zirbana_compute::Identity;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::networks;
@@ -14,8 +16,22 @@ use zirbana_virtual_networks::routes::NextHop;
 use super::provider_network::ProviderNetwork;
 use super::{Topology, allocated, keep, refuse, settled};
 use crate::DeploymentError;
-use crate::provisioning::{Provisioning, Steps, recorded, refused, sent, submission};
+use crate::provisioning::{Provisioning, Resource, Steps, allocation, recorded, refused, sent, submission};
 use crate::record::Deployed;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(transparent)]
+struct PeeringRemoval {
+    #[serde(skip)]
+    identity: Identity,
+    peering: Peering,
+}
+
+impl Resource for PeeringRemoval {
+    fn identity(&self) -> Identity { self.identity.clone() }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -104,18 +120,30 @@ pub(super) async fn connect(topology: &Topology<'_>, run: &mut Provisioning<'_, 
     Ok(run.ensure((target, OperationAction::Create, false), Steps { repeats: true, ..steps }).await?.is_some())
 }
 
+pub(super) async fn find(topology: &Topology<'_>, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
+    let (peering, held) = opened(topology, state, target).await?;
+    Ok(current(&peering, held.as_ref(), target).await?.and_then(|found| found.identities.into_iter().next()))
+}
+
 pub(super) async fn disconnect(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>, target: &OperationTarget) -> Result<OperationId, DeploymentError> {
     let (peering, held) = opened(topology, run.state(), target).await?;
+    let identity = allocation(run.state(), target)?.and_then(|allocation| allocation.identity);
     let steps = Steps::of(
-        async |_| Ok(peering.read().await?),
+        async |_| Ok(current(&peering, held.as_ref(), target).await?.map(|found| PeeringRemoval { identity: identity.clone().unwrap_or_else(|| found.identity()), peering: found })),
         |found, _| found.is_none(),
-        async |found, request| match held.as_ref().or(found) {
+        async |found, request| match held.as_ref().or_else(|| found.map(|found| &found.peering)) {
             Some(expected) => Ok(submission(None, peering.delete(expected, request).await?)),
             None => Ok(submission(None, None)),
         },
         async |operation| peering.status(operation).await,
     );
     run.retire(target, Steps { repeats: true, ..steps }).await
+}
+
+async fn current(peering: &Peerings, held: Option<&Peering>, target: &OperationTarget) -> Result<Option<Peering>, DeploymentError> {
+    let found = peering.read().await?;
+    let unchanged = held.zip(found.as_ref()).is_none_or(|(held, found)| found.identities.iter().all(|identity| held.identities.contains(identity)));
+    unchanged.then_some(found).ok_or_else(|| refused(target, "has a different native peering identity"))
 }
 
 async fn opened(topology: &Topology<'_>, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<(Peerings, Option<Peering>), DeploymentError> {

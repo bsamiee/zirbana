@@ -15,7 +15,7 @@ use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, Member};
+use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT};
 use zirbana_postgres::pgbouncer::{self, PoolerSample};
 use zirbana_postgres::statistics::ServerSample as PostgresSample;
@@ -126,11 +126,12 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     let running = container.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING);
     let labels = container.labels.as_ref();
     let application = labelled(labels, WorkloadLabel::Application).map(ProcessReference::from_hostname).transpose().map_err(|invalid| failure("application label of", PlanError::from(invalid).into()));
-    let member = [Member::Postgres, Member::Redis, Member::Valkey].into_iter().find(|&candidate| running && labelled(labels, WorkloadLabel::Member) == Some(candidate.into()));
-    let server = OptionFuture::from(member.map(async |engine| {
+    let selected =
+        [ServiceEngine::Postgres, ServiceEngine::Redis, ServiceEngine::Valkey].into_iter().find(|&candidate| running && labelled(labels, WorkloadLabel::ServiceEngine) == Some(candidate.into()));
+    let server = OptionFuture::from(selected.map(async |engine| {
         let sampled = async {
             match engine {
-                Member::Postgres => postgres(docker, id).await.map(Either::Left),
+                ServiceEngine::Postgres => postgres(docker, id).await.map(Either::Left),
                 _ => valkey(docker, id, engine).await.map(Either::Right),
             }
         };
@@ -168,8 +169,8 @@ async fn postgres(docker: &Docker, id: &str) -> Result<PostgresSample, DriverErr
     Ok(PostgresSample::from_json(&output.success(id, command.iter().join(" "))?).map_err(io::Error::other)?)
 }
 
-async fn valkey(docker: &Docker, id: &str, member: Member) -> Result<ValkeySample, DriverError> {
-    let command = [format!("{member}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
+async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DriverError> {
+    let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
     let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
     Ok(ValkeySample::from_info(core::str::from_utf8(&output).map_err(io::Error::other)?, Timestamp::now()))
 }

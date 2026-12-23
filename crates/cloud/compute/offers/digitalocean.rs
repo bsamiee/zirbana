@@ -202,7 +202,7 @@ async fn prices(client: &Client, size: &Size, v5: Option<&str>) -> Result<(Vec<P
                 })
             })
             .collect::<Vec<_>>();
-        Ok((quotes, page.next_page_token.filter(|next| !next.is_empty()).map(Some)))
+        Ok((quotes, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
     });
     Ok(http::gather(pages).await)
 }

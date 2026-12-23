@@ -19,8 +19,6 @@ use crate::workflow::{HandlerRequest, HandlerResponse, SignalResult, idempotency
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [SENDS]
-
 impl Schema {
     pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, NewJob { payload, key, delay, headers }: &NewJob) -> Result<String, JobsError> {
         let send = sqlx::query_scalar::<_, Uuid>(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5)")).bind(queue).bind(payload.get()).bind(key.as_deref());
@@ -179,7 +177,8 @@ impl Schema {
             ConflictResolution::Requeue =>
                 "WITH requeued AS (UPDATE jobs.outbox SET conflicted_at = NULL, accepted_position = NULL WHERE queue = $1 AND id = $2 AND conflicted_at IS NOT NULL RETURNING queue)
                  SELECT jobs.notify_relay(queue) FROM requeued",
-            ConflictResolution::Discard => "DELETE FROM jobs.outbox WHERE queue = $1 AND id = $2 AND conflicted_at IS NOT NULL",
+            ConflictResolution::Discard =>
+                "UPDATE jobs.outbox SET acknowledged_at = clock_timestamp(), conflicted_at = NULL, accepted_position = NULL WHERE queue = $1 AND id = $2 AND conflicted_at IS NOT NULL",
         });
         Ok(sqlx::query(resolve).bind(queue).bind(id).execute(executor).await?.rows_affected() != 0)
     }

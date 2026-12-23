@@ -50,24 +50,24 @@ impl Port for NonZero<u16> {
 
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits.")]
+#[schemars(description = "Application process or one-time task. Continuous processes restart after exit.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Process {
-    #[schemars(description = "Arguments it runs, the first a program or a file of app code inside the built app: its base's entry unless stated.")]
+    #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
     pub entry: Option<NEVec<String>> = None,
-    #[schemars(description = "Port it listens on, which a route reaches: none unless stated, so no route reaches it.")]
+    #[schemars(description = "Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port.")]
     pub port: Option<NonZero<u16>> = None,
-    #[schemars(description = "Memory one copy needs, and may hold: no limit unless stated.")]
+    #[schemars(description = "Memory requested and limited per replica. Omit for no limit.")]
     pub memory: Option<Size> = None,
-    #[schemars(description = "Processors one copy needs, and may use: no limit unless stated.")]
+    #[schemars(description = "CPUs requested and limited per replica. Omit for no limit.")]
     pub cpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "GPUs one copy needs: none unless stated.")]
+    #[schemars(description = "Number of GPUs required per replica. Omit to request none.")]
     pub gpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "Run continuously, once per release, or once for the database named by an app-local PostgreSQL request.")]
+    #[schemars(description = "Choose continuous execution, a task that runs once per release, or a seed task for an app-local PostgreSQL request.")]
     pub once: Once = Once::Continuous,
-    #[schemars(description = "When a copy counts as ready, and how it stops: ready once started unless stated.")]
+    #[schemars(description = "Readiness criteria and shutdown behavior.")]
     pub keep: Lifecycle = Lifecycle { .. },
 }
 
@@ -127,14 +127,13 @@ impl Serialize for Once {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "How an app process is kept, as its writer departs from no probe and a stop's own defaults.\n\nIt states when a copy \
-    counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.")]
+#[schemars(description = "Readiness and shutdown settings for an application process.")]
 #[serde(default, deny_unknown_fields)]
 #[schemars(rename = "Steady")]
 pub struct Lifecycle {
-    #[schemars(description = "When a started copy counts as ready, where none makes it ready once started.")]
+    #[schemars(description = "Readiness probe. A running process is ready by default unless its source supplies a probe.")]
     pub ready: Option<Ready> = None,
-    #[schemars(description = "How it is stopped.")]
+    #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
 }
 
@@ -230,7 +229,7 @@ impl JsonSchema for Ready {
         let (http, tcp) = (generator.subschema_for::<Http>(), generator.subschema_for::<NonZero<u16>>());
         let exec = json_schema!({ "type": "array", "items": { "type": "string" }, "minItems": 1 });
         json_schema!({
-            "description": "When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers.",
+            "description": "When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers.",
             "anyOf": [
                 { "description": "The program tells systemd itself.", "type": "string", "const": "notify" },
                 probe("http", "Ready once an HTTP request answers.", http, "Where the request goes."),
@@ -285,7 +284,7 @@ pub enum Probe<P = Option<NonZero<u16>>> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema)]
-#[schemars(description = "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.")]
+#[schemars(description = "HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`.")]
 #[schemars(with = "String", rename = "Http")]
 pub struct Http<P = Option<NonZero<u16>>> {
     pub port: P,
@@ -362,59 +361,57 @@ impl Ord for HttpPath {
 // --- [SUPERVISION]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts \
-    as ready, and how it stops.")]
+#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon or container.")]
 #[serde(default, deny_unknown_fields)]
 #[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Supervision<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
 #[schemars(rename = "Keep", bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
-    #[schemars(description = "When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or \
-        expiring container, and at a stated act alone for an ephemeral one, unless stated.")]
+    #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request.")]
     pub start: S,
-    #[schemars(description = "Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and \
-        never for an ephemeral one, unless stated.")]
+    #[schemars(description = "Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run \
+        once by default.")]
     pub restart: R,
-    #[schemars(description = "How many starts its supervisor tries: no limit unless stated.")]
+    #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
     pub attempts: Attempts = Attempts::Unlimited,
-    #[schemars(description = "When a started thing counts as ready, where none makes it ready once started.")]
+    #[schemars(description = "Readiness probe. A daemon or container is ready at startup by default.")]
     pub ready: Option<Ready<P>> = None,
-    #[schemars(description = "How it is stopped.")]
+    #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "When a kept thing starts.")]
+#[schemars(description = "When a daemon or container starts.")]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Start {
-    #[schemars(description = "With its computer.")]
+    #[schemars(description = "Start at system boot.")]
     Boot,
-    #[schemars(description = "With its user's login.")]
+    #[schemars(description = "Start when the user signs in.")]
     Login,
-    #[schemars(description = "At a stated act alone.")]
+    #[schemars(description = "Start on request.")]
     Manual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "Whether a kept thing starts again after it exits.")]
+#[schemars(description = "Restart policy after a daemon or container exits.")]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Restart {
-    #[schemars(description = "Not after any exit.")]
+    #[schemars(description = "Leave it stopped after exit.")]
     Never,
-    #[schemars(description = "After it exits with a failure.")]
+    #[schemars(description = "Restart after a failed exit.")]
     OnFailure,
-    #[schemars(description = "After any exit.")]
+    #[schemars(description = "Restart after every exit.")]
     Always,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, strum::EnumString, strum::AsRefStr)]
-#[schemars(description = "How many starts a supervisor tries: a count, or no limit.")]
+#[schemars(description = "Maximum start attempts. Accepts a positive count or `unlimited`.")]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Attempts {
-    #[schemars(description = "No limit.")]
+    #[schemars(description = "Retry without an attempt limit.")]
     Unlimited,
     #[serde(untagged)]
     #[strum(disabled)]
@@ -450,12 +447,12 @@ impl<'de> Deserialize<'de> for Attempts {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "How a kept thing is stopped.")]
+#[schemars(description = "Shutdown signal and time before forced termination.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Stop {
-    #[schemars(description = "Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated.")]
+    #[schemars(description = "Initial shutdown signal. Defaults to `TERM` or the container image's stop signal.")]
     pub signal: Option<Signal> = None,
-    #[schemars(description = "How long it may take to exit before it is killed: 10 seconds unless stated.")]
+    #[schemars(description = "Grace period before forced termination. Defaults to 10 seconds.")]
     pub within: Duration = Self::within(),
 }
 
@@ -465,7 +462,7 @@ impl Stop {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "A signal that asks a program to stop, by its name without `SIG`.")]
+#[schemars(description = "Shutdown signal name without the `SIG` prefix.")]
 #[serde(rename_all = "UPPERCASE")]
 #[display(rename_all = "UPPERCASE")]
 pub enum Signal {

@@ -1,6 +1,7 @@
 use std::io::{self, ErrorKind};
 
 use http::StatusCode;
+use serde::Serialize;
 use zirbana::names::Name;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
@@ -22,11 +23,13 @@ use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
 use crate::observation::Failure;
+use crate::retirement::RemovalError;
 use crate::{DefinitionError, DeploymentError, DriverError, Exchange, Recovery};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum FailureClass {
     Unavailable,
     Retry,
@@ -82,7 +85,6 @@ impl DeploymentError {
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
-            _ if matches!(self.recovery(), Some(Recovery::Unlock(_) | Recovery::Replan | Recovery::ResumeRetirement)) => FailureClass::Retry,
             Self::Io { source, .. } | Self::File(source) | Self::Terminal(TerminalError { source, .. }) => source.into(),
             Self::Observations(errors) => most(errors.iter().map(Self::class)),
             Self::Machines(errors) => most(errors.iter().map(|(_, error)| error.class())),
@@ -106,19 +108,39 @@ impl DeploymentError {
             },
             Self::Store(error) => state(error),
             Self::Backup(BackupError::Repository(RepositoryError::Storage(source))) => storage(source),
-            Self::Account(AccountError::MissingCredential { .. } | AccountError::Unavailable { .. }) => FailureClass::Refused,
-            Self::Account(error) => error.status().into(),
+            Self::Account(error) => account(error),
+            Self::Retirement(error) => match error.as_ref() {
+                RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+                RemovalError::Account(source) => account(source),
+                RemovalError::Docker(source) => docker(source),
+                _ => FailureClass::Refused,
+            },
             Self::Ssh(error) => ssh(error),
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
-            Self::Metrics(_) | Self::NoDocker { .. } | Self::PartialMetrics | Self::PartialPlan(_) | Self::Private(_) | Self::Regroup | Self::Session { .. } | Self::Unresolved(_) =>
-                FailureClass::Unavailable,
+            Self::Backup(BackupError::Independent(_) | BackupError::Repository(_))
+            | Self::Metrics(_)
+            | Self::NoDocker { .. }
+            | Self::PartialMetrics
+            | Self::PartialPlan(_)
+            | Self::Private(_)
+            | Self::Regroup
+            | Self::Session { .. }
+            | Self::Unresolved(_) => FailureClass::Unavailable,
             _ => FailureClass::Refused,
         }
     }
 }
 
 fn most(classes: impl Iterator<Item = FailureClass>) -> FailureClass { classes.max().unwrap_or(FailureClass::Unavailable) }
+
+fn account(error: &AccountError) -> FailureClass {
+    match error {
+        AccountError::MissingCredential { .. } => FailureClass::Forbidden,
+        AccountError::Unavailable { .. } => FailureClass::Refused,
+        _ => error.status().into(),
+    }
+}
 
 fn delivery(error: &DeliveryError) -> FailureClass {
     match error {
@@ -175,20 +197,31 @@ fn registry(error: &RegistryError) -> FailureClass {
     }
 }
 
+fn docker(error: &DockerError) -> FailureClass {
+    match error {
+        DockerError::Cleanup { failure, .. } => docker(failure),
+        DockerError::Io(source) | DockerError::Unreachable { source, .. } => source.into(),
+        DockerError::Registry(source) => registry(source),
+        DockerError::Ssh(source) => ssh(source),
+        DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
+        DockerError::Conflict(_) | DockerError::DependencyCycle { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
+        DockerError::Encode(_) => FailureClass::Defect,
+        _ => FailureClass::Unavailable,
+    }
+}
+
 fn driver(error: &DriverError) -> FailureClass {
     match error {
         DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => driver(source),
         DriverError::Io(source)
-        | DriverError::Docker(DockerError::Io(source) | DockerError::Unreachable { source, .. })
         | DriverError::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
         | DriverError::Machine(MachineError::Io(source))
         | DriverError::Postgres(PostgresError::Io(source)) => source.into(),
-        DriverError::Docker(DockerError::Registry(source)) | DriverError::Registry(source) => registry(source),
-        DriverError::Docker(DockerError::Ssh(source)) | DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
-        DriverError::Docker(DockerError::ImageChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. }) | DriverError::Machine(MachineError::Timeout { .. }) =>
-            FailureClass::Retry,
-        DriverError::Docker(DockerError::Conflict(_) | DockerError::DependencyCycle { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. })
-        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
+        DriverError::Docker(source) => docker(source),
+        DriverError::Registry(source) => registry(source),
+        DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
+        DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
+        DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
         | DriverError::Plan(_)
         | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
         | DriverError::Record(_)

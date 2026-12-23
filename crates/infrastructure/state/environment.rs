@@ -87,16 +87,17 @@ impl<Contents: Serialize> Snapshot<Contents> {
 
     pub const fn journal_mut(&mut self) -> &mut Journal { &mut self.journal }
 
-    pub fn basis(&self) -> Result<StateBasis, StateFailure> { Ok(StateBasis(Hash::hash(encode(self)?.expose_secret()))) }
+    pub fn basis(&self) -> Result<StateBasis, StateFailure> {
+        let mut contents = serde_json::to_value(self).map_err(io::Error::from)?;
+        contents.sort_all_objects();
+        Ok(StateBasis(Hash::hash(encode(&contents)?.expose_secret())))
+    }
 
     pub fn release_fingerprint(&mut self, public: &impl Serialize, secret_context: &impl Serialize) -> Result<String, StateFailure> {
         self.signed(&serde_json::to_vec(&(public, secret_context)).map_err(io::Error::from)?.into())
     }
 
-    pub fn release_guard(&mut self, public: &impl Serialize) -> Result<Digest, StateFailure> {
-        let inputs = serde_json::to_vec(&(public, &self.contents)).map_err(io::Error::from)?;
-        Ok(self.signed(&inputs.into())?.parse::<Sha256Digest>().map_err(io::Error::other)?.into())
-    }
+    pub fn release_guard(&mut self, inputs: &SecretSlice<u8>) -> Result<Digest, StateFailure> { Ok(self.signed(inputs)?.parse::<Sha256Digest>().map_err(io::Error::other)?.into()) }
 
     fn signed(&mut self, inputs: &SecretSlice<u8>) -> Result<String, StateFailure> {
         let key = match &mut self.release_key {
@@ -125,19 +126,35 @@ impl<Contents: Serialize> Snapshot<Contents> {
 
     pub fn begin_release(&mut self, identity: DeploymentIdentity, action: OperationAction, receipt: Option<NativeReceipt>, at: Timestamp) -> Result<OperationId, StateFailure> {
         let revision = identity.revision;
-        let reused = self.releases().any(|held| held.revision.id == revision.id && held != &identity);
-        (!reused && matches!(action, OperationAction::Apply | OperationAction::Rollback)).ok_or(StateFailure::Release { revision, reason: UNMATCHED })?;
-        let recorded = self.applied.as_ref() != Some(&identity) && self.history.iter().any(|prior| prior.id == revision.id);
-        (!recorded).ok_or(StateFailure::Release { revision, reason: "is already in the state history" })?;
         let id = OperationId { revision, target: OperationTarget::Release, action };
-        self.journal.replace_releases(Some(revision), at);
+        let previous = self.journal.for_revision(revision).find(|(prior, _)| prior.target == OperationTarget::Release);
+        let reused = self.releases().any(|held| held.revision.id == revision.id && held != &identity);
+        let replay = previous.is_none_or(|(prior, held)| {
+            prior == &id
+                && match held.outcome() {
+                    None => self.pending.as_ref() == Some(&identity),
+                    Some(OperationOutcome::Applied) => self.applied.as_ref() == Some(&identity),
+                    Some(OperationOutcome::Rejected { .. }) => false,
+                }
+        });
+        (id.is_release() && !reused && replay).ok_or(StateFailure::Release { revision, reason: UNMATCHED })?;
+        (self.applied.as_ref() == Some(&identity) || self.history.iter().all(|prior| prior.id != revision.id)).ok_or_else(|| StateFailure::recorded(revision))?;
+        if let Some(repair @ NativeReceipt::ReleaseRepair { source }) = &receipt
+            && !previous.is_some_and(|(_, held)| held.receipts().contains(repair))
+        {
+            self.releases()
+                .any(|prior| prior.revision == *source && prior.fingerprint == identity.fingerprint && prior.revision.id != revision.id)
+                .ok_or(StateFailure::Release { revision, reason: "requires the matching release being repaired" })?;
+        }
         self.journal.begin(&id, at, None, receipt)?;
+        self.journal.replace_releases(Some(revision), at);
         self.pending = Some(identity);
         Ok(id)
     }
 
     pub fn commit_release(&mut self, id: &OperationId, digest: Digest, at: Timestamp) -> Result<DeploymentIdentity, StateFailure> {
-        let identity = self.releases().next().filter(|current| current.revision == id.revision).cloned().ok_or(StateFailure::Release { revision: id.revision, reason: UNMATCHED })?;
+        let identity =
+            self.releases().next().filter(|current| id.is_release() && current.revision == id.revision).cloned().ok_or(StateFailure::Release { revision: id.revision, reason: UNMATCHED })?;
         self.journal.complete(id, NativeReceipt::ReleaseGuard { digest }, at)?;
         self.pending = None;
         self.applied = Some(identity.clone());
@@ -326,16 +343,17 @@ impl<Contents: Clone + DeserializeOwned + Default + Serialize> Claim<'_, Content
         let confirmed = self.reconcile().await?;
         let mut draft = self.state.clone();
         let output = change(&mut draft)?;
-        match draft.basis()? {
-            basis if basis == confirmed => self.held.current().await?,
-            _ => Box::pin(self.publish(draft)).await?,
+        if draft.basis()? == confirmed {
+            self.held.current().await?;
+        } else {
+            Box::pin(self.publish(draft)).await?;
         }
         Ok(output)
     }
 
     async fn publish(&mut self, mut draft: Snapshot<Contents>) -> Result<(), StateFailure> {
         let applied = draft.applied.as_ref().filter(|&applied| self.state.applied.as_ref() != Some(applied)).map(|applied| applied.revision);
-        applied.map(|revision| self.state.revisions().all(|prior| prior.id != revision.id).ok_or(StateFailure::Release { revision, reason: "is already in the state history" })).transpose()?;
+        applied.map(|revision| self.state.revisions().all(|prior| prior.id != revision.id).ok_or_else(|| StateFailure::recorded(revision))).transpose()?;
         let archives = match self.held {
             Held::File(_) => [self.state.unarchived(), applied],
             Held::Bucket { .. } => [None, None],

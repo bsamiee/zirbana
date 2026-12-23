@@ -30,7 +30,8 @@ impl IngressProvider for Networks {
         let internal = internal_name(owner);
         let is_internal = |rule: &Firewall| rule.name.as_ref() == Some(&internal);
         let (managed, unmanaged): (Vec<_>, Vec<_>) = held.iter().filter(|rule| !is_internal(rule)).partition(|rule| is_owned(rule, owner));
-        let ready = held.iter().any(|rule| is_internal(rule) && traffic(rule) == Some(within(spec))) && managed.iter().all(|rule| admitted(rule).is_some());
+        let private = within(spec);
+        let ready = held.iter().any(|rule| is_internal(rule) && is_owned(rule, owner) && traffic(rule).as_ref() == Some(&private)) && managed.iter().all(|rule| admitted(rule).is_some());
         let ingress = |rules: Vec<&Firewall>| rules.into_iter().filter_map(admitted).flatten().collect();
         Ok(InternetAccess { ready, ingress: ingress(managed), unmanaged: ingress(unmanaged) })
     }
@@ -89,7 +90,11 @@ fn is_owned(rule: &Firewall, owner: &str) -> bool { rule.description.as_deref() 
 fn within(spec: &NetworkSpec) -> Traffic { (spec.prefixes.iter().filter(|prefix| prefix.addr().is_ipv4()).map(ToString::to_string).collect(), BTreeMap::from([("all".to_owned(), BTreeSet::new())])) }
 
 fn traffic(rule: &Firewall) -> Option<Traffic> {
-    let applies = rule.disabled != Some(true) && rule.direction.as_ref().is_none_or(|direction| *direction == Direction::Ingress) && rule.denied.is_empty() && rule.target_tags.is_empty();
+    let applies = rule.disabled != Some(true)
+        && rule.direction.as_ref().is_none_or(|direction| *direction == Direction::Ingress)
+        && rule.denied.is_empty()
+        && rule.target_tags.is_empty()
+        && rule.target_service_accounts.is_empty();
     let allowed = rule.allowed.iter().map(|allowed| (allowed.ip_protocol.clone().unwrap_or_default(), allowed.ports.iter().cloned().collect()));
     applies.then(|| (rule.source_ranges.iter().cloned().collect(), allowed.collect()))
 }

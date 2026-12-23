@@ -8,6 +8,8 @@ npm install zirbana
 
 Node 26 or later runs the definition. Services run in Docker containers, on macOS or Linux.
 
+Apps with a `tsconfig.json` or `jsconfig.json` use the TypeScript 7 compiler API to place their generated files. Install TypeScript 7 in the app or project workspace.
+
 ## [01]-[DECLARE]
 
 Write `backend.ts` in your project directory. Its default export is the backend.

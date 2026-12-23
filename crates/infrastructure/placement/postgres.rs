@@ -9,7 +9,7 @@ use zirbana::app::source::ImageDigest;
 use zirbana::errors::grouped;
 use zirbana::resource::postgres::{Extension, InvalidSetting, InvalidSettings, Setting, check_settings};
 
-use crate::catalog::{IMAGES, Member};
+use crate::catalog::{IMAGES, ServiceEngine};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -113,7 +113,7 @@ impl Installation {
 
     #[must_use]
     #[expect(clippy::expect_used, reason = "The bundled catalog declares every release image")]
-    pub fn image(&self) -> ImageDigest { if self.spatial { IMAGES.get("postgres_spatial").expect("a published OCI image") } else { Member::Postgres.image() }.clone() }
+    pub fn image(&self) -> ImageDigest { if self.spatial { IMAGES.get("postgres_spatial").expect("a published OCI image") } else { ServiceEngine::Postgres.image() }.clone() }
 
     pub fn parameters(&self, settings: &BTreeMap<String, Setting>) -> Result<BTreeMap<String, String>, InvalidSettings> {
         let mut values = settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect::<BTreeMap<_, _>>();
@@ -153,7 +153,7 @@ impl Installation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn engine_role(spelling: &str, role: EngineRole) -> String { format!("{spelling}{}", suffix(role)) }
+pub fn engine_role(native_name: &str, role: EngineRole) -> String { format!("{native_name}{}", suffix(role)) }
 
 const fn suffix(role: EngineRole) -> &'static str {
     match role {

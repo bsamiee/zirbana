@@ -61,7 +61,7 @@ impl DiskProvider for ResourceGroup {
         self.command(&machine.identity.id, "attachDetachDataDisks", request, Some(&json!({ "dataDisksToAttach": [settings] }))).await
     }
 
-    async fn detach(&self, disk: &Observation<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn detach(&self, disk: &Observation<Disk>, _: &Observation<Instance>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.command(&held.machine, "attachDetachDataDisks", request, Some(&json!({ "dataDisksToDetach": [{ "diskId": disk.identity.id }] }))).await
     }
 

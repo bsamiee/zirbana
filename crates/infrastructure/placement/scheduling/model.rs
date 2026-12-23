@@ -8,10 +8,10 @@ use microlp::{SolveOptions, TerminationReason};
 use nonempty_collections::NEVec;
 use petgraph::unionfind::UnionFind;
 use zirbana::errors::grouped;
+use zirbana::hosting::Move;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind};
-use zirbana::service::Move;
 
 use super::evidence::{Compute, Evidence, Limits, Resource, Workload};
 use super::{Connectivity, Prerequisite};

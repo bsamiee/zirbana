@@ -30,28 +30,27 @@ use crate::{DeploymentError, application, ingress, network, retirement, storage}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Adoption {
-    environment: Name,
-    machine: Id<{ Kind::Machine }>,
-    ssh_host_key: String,
-    allocation: Option<String>,
-    changed: bool,
+pub struct Adoption {
+    pub environment: Name,
+    pub machine: Id<{ Kind::Machine }>,
+    pub ssh_host_key: String,
+    pub allocation: Option<String>,
+    pub changed: bool,
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct RepairReport {
-    environment: Name,
-    machine: Option<Name>,
-    pending: Option<DeploymentIdentity>,
-    committed: Option<DeploymentIdentity>,
-    machines: BTreeMap<Name, Result<bool, String>>,
-    operations: Vec<(OperationId, Result<OperationOutcome, String>)>,
+pub struct RepairReport {
+    pub environment: Name,
+    pub machine: Option<Name>,
+    pub pending: Option<DeploymentIdentity>,
+    pub committed: Option<DeploymentIdentity>,
+    pub machines: BTreeMap<Name, Result<bool, String>>,
+    pub operations: Vec<(OperationId, Result<OperationOutcome, String>)>,
 }
 
 impl RepairReport {
-    pub(crate) fn partial(&self) -> bool {
-        (self.machine.is_none() && self.pending.is_some()) || self.machines.values().any(Result::is_err) || self.operations.iter().any(|(_, result)| result.is_err())
-    }
+    #[must_use]
+    pub fn partial(&self) -> bool { (self.machine.is_none() && self.pending.is_some()) || self.machines.values().any(Result::is_err) || self.operations.iter().any(|(_, result)| result.is_err()) }
 }
 
 impl fmt::Display for RepairReport {
@@ -95,7 +94,7 @@ struct Recovery<'context> {
 
 // --- [REPAIR]
 
-pub(crate) async fn repair(run: &mut Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
+pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let targets = match selected {
         Some(name) if named.retire_machines.iter().any(|retired| retired.machine.name() == name) => Vec::new(),
@@ -299,7 +298,7 @@ fn responsible<'entry>(id: &'entry OperationId, entry: &'entry Operation) -> Opt
 
 // --- [ADOPTION]
 
-pub(crate) async fn adopt(run: &mut Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
+pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let machine = declared_machine(named, machine)?;
     let owner = host.claimant(format_args!("state adopt {environment} {}", machine.id.name()))?;

@@ -7,17 +7,18 @@ use std::io;
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use oci_client::client::ClientConfig;
+use oci_client::client::{ClientConfig, LayerDescriptor};
 use oci_client::errors::OciDistributionError;
-use oci_client::manifest::{OciDescriptor, OciImageIndex, OciManifest};
+use oci_client::manifest::{IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciImageIndex};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Arch, Digest, Os, Platform};
+use oci_spec::image::{Arch, Descriptor, Digest, Os, Platform};
 use tokio::sync::Semaphore;
 
 use crate::credentials::{AuthConfig, CredentialError, Host, HostCredential};
 use crate::errors::{RegistryError, digest, is_rate_limited};
-use crate::index::{Manifests, Variant, variants};
+use crate::index::{Manifest, Manifests, Variant, decode, embedded, variants};
+use crate::layout::Layout;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -121,12 +122,15 @@ impl Client {
     }
 
     pub async fn publish_index(&self, reference: &Reference, index: OciImageIndex) -> Result<Digest, RegistryError> {
-        let (client, auth) = match self.credential(reference)? {
-            Some(held) => (&self.authenticated, held.credential.auth()),
-            None => (&self.anonymous, RegistryAuth::Anonymous),
-        };
+        let (client, auth) = self.writer(reference)?;
         let published = client.push_manifest_list(reference, &auth, index).await.map_err(|source| RegistryError::request(reference, source))?;
         digest(&reference.whole(), &published.digest)
+    }
+
+    pub async fn publish(&self, reference: &Reference, layout: &Layout) -> Result<Digest, RegistryError> {
+        let (client, auth) = self.writer(reference)?;
+        client.store_auth_if_needed(reference.resolve_registry(), &auth).await;
+        layout.publish(client, reference, &auth).await
     }
 
     pub fn credential(&self, reference: &Reference) -> Result<Option<HostCredential>, RegistryError> {
@@ -135,6 +139,13 @@ impl Client {
             Ok(config) => Ok(config.auths.get(&host).cloned().map(|credential| HostCredential { host, credential })),
             Err(invalid) => Err(RegistryError::Credential { reference: reference.whole(), host, source: Box::new(invalid.clone()) }),
         }
+    }
+
+    fn writer(&self, reference: &Reference) -> Result<(&oci_client::Client, RegistryAuth), RegistryError> {
+        Ok(match self.credential(reference)? {
+            Some(held) => (&self.authenticated, held.credential.auth()),
+            None => (&self.anonymous, RegistryAuth::Anonymous),
+        })
     }
 
     async fn read<T>(&self, reference: &Reference, operation: impl AsyncFn(&oci_client::Client, &RegistryAuth) -> Result<T, OciDistributionError>) -> Result<T, RegistryError> {
@@ -186,21 +197,31 @@ struct Repository<'client> {
 }
 
 impl Repository<'_> {
-    async fn pull(&self, target: &Reference) -> Result<(OciManifest, String), RegistryError> {
+    async fn pull(&self, target: &Reference) -> Result<(Manifest, String), RegistryError> {
+        const MEDIA_TYPES: &[&str] = &[IMAGE_MANIFEST_MEDIA_TYPE, IMAGE_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE];
         let _permit = self.requests.acquire().await.map_err(io::Error::other)?;
-        (|| self.client.pull_manifest(target, self.auth)).retry(ExponentialBuilder::default().with_jitter()).when(is_rate_limited).await.map_err(|source| RegistryError::request(target, source))
+        let (bytes, reported) = (|| self.client.pull_manifest_raw(target, self.auth, MEDIA_TYPES))
+            .retry(ExponentialBuilder::default().with_jitter())
+            .when(is_rate_limited)
+            .await
+            .map_err(|source| RegistryError::request(target, source))?;
+        Ok((decode(&target.whole(), &bytes)?, reported))
     }
 }
 
 impl Manifests for Repository<'_> {
-    fn subject(&self) -> String { self.reference.whole() }
+    async fn manifest(&self, descriptor: &Descriptor) -> Result<Manifest, RegistryError> {
+        match embedded(descriptor)? {
+            Some(bytes) => decode(descriptor.digest().as_ref(), &bytes),
+            None => self.pull(&self.reference.clone_with_digest(descriptor.digest().to_string())).await.map(|(manifest, _)| manifest),
+        }
+    }
 
-    async fn manifest(&self, digest: &Digest, _size: i64) -> Result<OciManifest, RegistryError> { self.pull(&self.reference.clone_with_digest(digest.to_string())).await.map(|(manifest, _)| manifest) }
-
-    async fn configuration(&self, descriptor: &OciDescriptor) -> Result<Vec<u8>, RegistryError> {
+    async fn configuration(&self, descriptor: &Descriptor) -> Result<Vec<u8>, RegistryError> {
         let _permit = self.requests.acquire().await.map_err(io::Error::other)?;
         let mut bytes = Vec::new();
-        self.client.pull_blob(self.reference, descriptor, &mut bytes).await.map_err(|source| RegistryError::request(self.reference, source))?;
+        let layer = LayerDescriptor { digest: descriptor.digest().as_ref(), urls: descriptor.urls() };
+        self.client.pull_blob(self.reference, &layer, &mut bytes).await.map_err(|source| RegistryError::request(self.reference, source))?;
         Ok(bytes)
     }
 }

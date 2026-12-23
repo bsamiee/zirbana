@@ -10,6 +10,7 @@ use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
+use zirbana_compute::Observation;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
@@ -93,8 +94,11 @@ async fn public_address(network: &Name) -> Result<IpNet, DeploymentError> {
 
 pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
     let target = OperationTarget::InternetAccess(vpc.declared.name.clone());
-    let read = async || Ok::<_, DeploymentError>(Some(vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?));
-    let is_open = |found: Option<&internet_access::InternetAccess>| found.is_some_and(|found| found.matches(desired));
+    let read = async || {
+        let access = vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?;
+        Ok::<_, DeploymentError>(Some(Observation::new(&instance.id, &instance.identity, None, access.ready, access)))
+    };
+    let is_open = |found: Option<&Observation<internet_access::InternetAccess>>| found.is_some_and(|found| found.observed.matches(desired));
     if run.state().journal().unsettled_for(&target, OperationAction::Apply).is_none() && is_open(read().await?.as_ref()) {
         return Ok(true);
     }

@@ -6,7 +6,7 @@ use clap::{ArgGroup, ValueHint};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -33,12 +33,11 @@ pub trait Proposal: Request {
     #[must_use]
     fn unresolved(_: &Self::Plan) -> Option<DeploymentError> { None }
 
-    fn carry(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> impl Future<Output = Result<(), DeploymentError>>;
+    fn apply_plan(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> impl Future<Output = Result<(), DeploymentError>>;
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[expect(clippy::empty_structs_with_brackets, reason = "A request without arguments reads from an empty object")]
-pub struct Generate {}
+#[derive(Debug, clap::Args)]
+pub struct Generate;
 
 #[derive(Debug, Serialize)]
 struct GeneratedFiles {
@@ -113,9 +112,9 @@ impl Request for Apply {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Rollback {
-    #[arg(help = "The named environment")]
+    #[arg(required = false, help = "The named environment")]
     pub environment: Name,
-    #[arg(long, value_name = "UUID", help = "Select a revision instead of the last applied predecessor")]
+    #[arg(long, requires = "environment", value_name = "UUID", help = "Select a revision instead of the last applied predecessor")]
     #[schemars(description = "Select a revision instead of the last applied predecessor")]
     pub to: Option<Uuid>,
 }
@@ -129,19 +128,25 @@ impl Proposal for Rollback {
 
     async fn propose(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> { rollback::plan(run, document, &self.environment, host, self.to).await }
 
-    async fn carry(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> { reply.send(&plan.restore(run, document, host).await?) }
+    async fn apply_plan(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        reply.send(&plan.restore(run, document, host).await?)
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = json!({ "required": ["workloads"], "properties": { "workloads": { "const": true } } }),
+    "then" = json!({ "properties": { "delete": { "maxItems": 0 } } })
+))]
 pub struct Destroy {
-    #[arg(help = "The named environment")]
+    #[arg(required = false, help = "The named environment")]
     pub environment: Name,
-    #[arg(long, help = "Select all workloads instead of obsolete resources")]
+    #[arg(long, requires = "environment", help = "Select all workloads instead of obsolete resources")]
     #[schemars(description = "Select all workloads instead of obsolete resources")]
     #[serde(default)]
     pub workloads: bool,
-    #[arg(long, value_name = "RESOURCE", conflicts_with = "workloads", help = "Delete the data of an undeclared resource the plan keeps, named as it prints it")]
+    #[arg(long, requires = "environment", value_name = "RESOURCE", conflicts_with = "workloads", help = "Delete the data of an undeclared resource the plan keeps, named as it prints it")]
     #[schemars(description = "Undeclared resources whose data is deleted, named as the plan prints them")]
     #[serde(default)]
     pub delete: Vec<String>,
@@ -155,13 +160,17 @@ impl Proposal for Destroy {
     const APPLY_ABOUT: &'static str = "Apply a reviewed removal plan against its recorded state basis";
 
     async fn propose(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> {
-        let selection = if self.workloads { Selection::Workloads } else { Selection::Obsolete { data: self.delete.into_iter().collect() } };
+        let selection = match (self.workloads, self.delete) {
+            (false, data) => Selection::Obsolete { data: data.into_iter().collect() },
+            (true, data) if data.is_empty() => Selection::Workloads,
+            (true, _) => return Err(DeploymentError::Destination { name: self.environment.to_string(), reason: "choose all workloads or name obsolete data to delete".to_owned() }),
+        };
         run.bounded(async || crate::retirement::plan(document, &self.environment, host, selection).await).await
     }
 
     fn unresolved(plan: &Self::Plan) -> Option<DeploymentError> { plan.partial().then_some(DeploymentError::Unresolved("removal observations")) }
 
-    async fn carry(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn apply_plan(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
         let applied = plan.apply(run, document, host).await?;
         reply.send_partial(&applied, applied.partial().then_some(DeploymentError::Unresolved("removals")))
     }
@@ -189,13 +198,13 @@ proposals! {
 #[command(group(ArgGroup::new("reviewed").required(true).args(["environment", "plan"])))]
 pub struct Review<P: Proposal + clap::Args> {
     #[command(flatten)]
-    pub selection: Option<P>,
-    #[arg(long, help = "Carry out the plan")]
-    pub apply: bool,
+    selection: Option<P>,
+    #[arg(long, help = "Apply the reviewed plan")]
+    apply: bool,
     #[arg(long, conflicts_with_all = ["apply", "plan"], value_hint = ValueHint::FilePath, help = "Save the plan for review")]
-    pub out: Option<PathBuf>,
+    out: Option<PathBuf>,
     #[arg(long, requires = "apply", value_hint = ValueHint::FilePath, help = "Use a saved plan")]
-    pub plan: Option<PathBuf>,
+    plan: Option<PathBuf>,
 }
 
 impl<P: Proposal + clap::Args> Request for Review<P> {
@@ -204,39 +213,43 @@ impl<P: Proposal + clap::Args> Request for Review<P> {
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
         let Self { selection, apply, out, plan } = self;
-        defined(lifetime, host, async |run, definition| {
-            let document = definition.document();
-            let plan = match (plan, selection) {
-                (Some(path), _) => zirbana::decoding::read(&run.bounded(async || Ok::<_, DeploymentError>(fs_err::tokio::read(host.root.join(path)).await?)).await?)?,
-                (None, Some(selection)) => Box::pin(selection.propose(run, document, host)).await?,
-                (None, None) => return Err(DeploymentError::Destination { name: "plan".to_owned(), reason: "name an environment or a saved plan".to_owned() }),
-            };
-            if apply {
-                Box::pin(P::carry(plan, run, document, host, reply)).await
-            } else {
-                let save = |path| Ok::<_, DeploymentError>(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(&plan)?.as_slice())?);
-                let saved = out.map(save).transpose().err();
-                reply.send_partial(&plan, saved.into_iter().chain(P::unresolved(&plan)))
+        match (selection, plan) {
+            (None, Some(path)) => {
+                let bytes = lifetime.bounded(async || fs_err::tokio::read(host.root.join(path)).await.map_err(DeploymentError::from)).await?;
+                Box::pin(ApplyPlan::<P> { plan: zirbana::decoding::read(&bytes)? }.answer(lifetime, host, reply)).await
             }
-        })
-        .await
+            (Some(selection), None) =>
+                defined(lifetime, host, async |run, definition| {
+                    let document = definition.document();
+                    let reviewed = Box::pin(selection.propose(run, document, host)).await?;
+                    if apply {
+                        Box::pin(P::apply_plan(reviewed, run, document, host, reply)).await
+                    } else {
+                        let save = |path| Ok::<_, DeploymentError>(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(&reviewed)?.as_slice())?);
+                        let saved = out.map(save).transpose().err();
+                        reply.send_partial(&reviewed, saved.into_iter().chain(P::unresolved(&reviewed)))
+                    }
+                })
+                .await,
+            _ => Err(DeploymentError::Destination { name: "plan".to_owned(), reason: "name one environment or one saved plan".to_owned() }),
+        }
     }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, bound = "")]
 #[schemars(bound = "")]
-pub struct Carry<P: Proposal> {
-    #[schemars(with = "Map<String, Value>")]
+pub struct ApplyPlan<P: Proposal> {
+    #[schemars(with = "Map<String, Value>", description = "Plan returned by the corresponding review operation")]
     pub plan: P::Plan,
 }
 
-impl<P: Proposal> Request for Carry<P> {
+impl<P: Proposal> Request for ApplyPlan<P> {
     const NAME: &'static str = P::APPLY;
     const ABOUT: &'static str = P::APPLY_ABOUT;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
-        defined(lifetime, host, async |run, definition| P::carry(self.plan, run, definition.document(), host, reply).await).await
+        defined(lifetime, host, async |run, definition| Box::pin(P::apply_plan(self.plan, run, definition.document(), host, reply)).await).await
     }
 }
 

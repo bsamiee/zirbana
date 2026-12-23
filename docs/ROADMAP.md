@@ -1,138 +1,109 @@
 # [ROADMAP]
 
-Unfinished work, by phase. Each row names the outcome, the package or folder holding it and the behavior that finishes it. The commit finishing a row deletes it.
+Make a reviewed deployment portable between machines and recoverable after interruption. Today `plan` describes a deployment and `apply` recomputes it. Rollback and removal already accept saved plans. The [current architecture](ARCHITECTURE.md) explains which parts can be reused.
 
-Rows are finished when they run on a real system through create, change, interruption, recovery and removal. Foundation precedes production, and both precede the rest. Rows of the last four phases run side by side.
+Start with one PostgreSQL instance and one process that consumes its connection. Carry the same addresses through a new deployment, a resize, a release with no changes and removal of the app while retaining its data. This exercises shared ownership, native operations, data safety and traffic in one deployable example.
 
-Paths opening with `deployment` sit under `crates/infrastructure`.
+Paths start at `crates/` unless they name a repository root. `deployment/` means `crates/infrastructure/deployment/`. A future package starts with its first independently useful operation. The [contracts](design/) describe behavior in detail.
 
-## [01]-[CORRECTIONS]
+## [01]-[EXECUTABLE_CHANGES]
 
-Wrong behavior of present code. Rows need no other row and precede new capability in their package.
+In `deployment/plan`, capture a database operation with its account, region, selected version, observed native ID, expected owner and requested size. Bind the document, state basis, release artifacts and engine version. Expose it through `deployment/requests`, `cli/` and `infrastructure/mcp`. A plan with unresolved observations can explain the missing information. Only an executable plan can authorize a change.
 
-| [INDEX] | [BEHAVIOR]                                                                                      | [HOME]                         | [CORRECT_BEHAVIOR]                                    |
-| :-----: | :---------------------------------------------------------------------------------------------- | :----------------------------- | :---------------------------------------------------- |
-|  [01]   | Plans lack prices of shared-core, C2, M1, M2 and custom N1 machines on Compute Engine           | `cloud/compute`                | Each size the plan orders has a price                 |
+Apply and resume that operation in `deployment/hosted` and `deployment/provisioning`. Reopen the same account and compare the relevant live properties before mutation. Recover a lost reply by request ID or immutable resource identity. Preserve a pending outcome when the supplier cannot establish what happened. Stop a stale resize before dispatch and explain which observation changed.
 
-## [02]-[FOUNDATION]
+Connect the process in `deployment/application`. Consume the database output by reference, resolve credentials during execution and select the image by digest. A database failure leaves the old process reachable. A retry skips completed effects and starts the remaining work. An app selection includes its required dependencies and identifies other users of shared resources.
 
-Every provider and service added before this phase is written twice.
+Generalize from those operations. Move shared scheduling, typed outputs, event reporting and dependency selection to `infrastructure/provisioning`. Use it for local apply, deployment, promotion, previews, rollback, moves and removal. Preserve capability-specific observation and recovery. A provider SDK stays in its capability package. Each effect reports its reason, interruption, costs, data impact and result.
 
-| [INDEX] | [WORK]                                                                                | [HOME]                                              | [FINISHED_WHEN]                                                                 |
-| :-----: | :------------------------------------------------------------------------------------ | :-------------------------------------------------- | :------------------------------------------------------------------------------ |
-|  [01]   | `Resource` contract, convergence, recovery and removal                                | `infrastructure/provisioning`                       | Killing a client between intent and request leaves one resource on the next run |
-|  [02]   | Every provider resource on that contract                                              | `cloud`, `networking`, `databases`                  | No provider name appears in `deployment`                                        |
-|  [03]   | Operation graph shared by plan and apply, saved plans, partial apply                  | `deployment`                                        | Saved plans applied elsewhere perform the listed operations                     |
-|  [04]   | Records per address, shared and exclusive claims, expiry and generation               | `infrastructure/state`                              | Separate apps deploy at once and a displaced controller cannot act              |
-|  [05]   | `Service` contract with one file per category                                         | `deployment/services`                               | New suppliers add one module and edit no match                                  |
-|  [06]   | Definition in the finished [shape](SHAPE.md), `lockTimeout` and `stop.drain` included | `definition/project`, `definition/bindings`         | Moving a database to a provider changes one value                               |
-|  [07]   | Raw provider resources and `properties`                                               | `cloud/accounts`, `definition/project`              | Resources outside the catalog have plan, ownership, drift and removal           |
-|  [08]   | One container replacement, native health checks, exit status from events, LLB builds  | `containers/docker`, `containers/build`             | Services, processes and proxies share one recovery                              |
-|  [09]   | Library packages free of the definition model, typed failures                         | Capability packages                                 | Outside projects compile each package with plain inputs                         |
-|  [10]   | One request type per operation for commands, MCP and automation clients               | `deployment`, `infrastructure/mcp`, `cli`           | Operations are declared once and reachable from each                            |
-|  [11]   | `aliases`, `protect`, `adopt` and `existing` on every kind                            | `infrastructure/provisioning`, `definition/project` | Renaming a database changes records alone                                       |
+State and concurrency. In `infrastructure/state`, replace the environment-wide writer with claims for affected addresses, ordered journal entries and checkpoints. Include shared parents, readers and dependencies. A takeover fences later writes from the previous holder and reconciles in-flight effects. Unrelated apps can deploy concurrently. Add store transfer, reader changes, encryption for saved artifacts and native stores for Google Cloud Storage, Azure Blob and PostgreSQL. A transfer leaves one writer.
 
-## [03]-[PRODUCTION]
+Ownership. In `definition/project`, `infrastructure/placement` and `deployment/retirement`, distinguish `existing`, `adopt`, `aliases` and `protect`. Discover objects in bulk and show managed fields and conflicts before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
-Outside companies install Zirbana and run a public app with recovery and delivery.
+## [02]-[OPERABLE_RELEASES]
 
-| [INDEX] | [WORK]                                                                                     | [HOME]                                             | [FINISHED_WHEN]                                                       |
-| :-----: | :----------------------------------------------------------------------------------------- | :------------------------------------------------- | :-------------------------------------------------------------------- |
-|  [01]   | Released engine, npm, PyPI, NuGet and crates.io packages, `init`                           | `sdks`, `cli`, `.github/workflows`                 | One command installs it on each platform                              |
-|  [02]   | Controller and machine agent                                                               | `deployment`                                       | Closing the client changes nothing that runs                          |
-|  [03]   | Certificates ordered by the engine through DNS, renewed by the controller                  | `networking/certificates`                          | New hostnames answer over TLS on the first apply, on every proxy      |
-|  [04]   | Firewall rules derived from every route, `allow` and access, in each host's `nftables` too | `networking/virtual-networks`, `hosts/machine`     | Ports without a route answer no address outside the network           |
-|  [05]   | WAL archive and physical backup on the data's host, restore into service                   | `databases/postgres`, `storage/backup`             | Databases return to a chosen second and the app continues             |
-|  [06]   | Safe schema apply: lock limits, hazards per change, renames, backfills                     | `databases/postgres/schema`                        | Blocked changes yield to traffic, and hosted databases take a schema  |
-|  [07]   | Shared proxy per machine, more than one public machine, health, drain                      | `networking/reverse-proxy`, `deployment/ingress`   | Losing a machine loses no route                                       |
-|  [08]   | Rolling, weighted, blue-green releases with analysis, promotion                            | `deployment`                                       | One artifact set advances between environments and returns on failure |
-|  [09]   | Rollback across release tasks and compatible schemas                                       | `deployment`                                       | Older releases serve again, or the plan names what blocks them        |
-|  [10]   | Pipelines with a pinned engine, workload identity, status and previews                     | `infrastructure/code-hosts`, `deployment/delivery` | Merges deliver from a clean runner on GitHub, GitLab and Forgejo      |
-|  [11]   | Telemetry, dashboards, objectives and alerts with the first machine                        | `observability/{telemetry,monitoring}`             | Failures reach a person with no client running                        |
-|  [12]   | Encrypted secret store, cloud secret managers, rotation                                    | `security/secret-stores`                           | Rotating a credential interrupts no app                               |
-|  [13]   | Drift per field, import, inventory, cost per operation, policy                             | `deployment`, `cloud/costs`                        | Existing accounts become a definition with an empty plan              |
-|  [14]   | Local session: per-process start, file sync, copied volumes, dashboard                     | `deployment/development`                           | New checkouts start with data and an edit restarts one process        |
-|  [15]   | Reachable buckets: public, signed and browser uploads, real object lock                    | `storage/object-storage`, `deployment/ingress`     | Browsers upload files and a locked object survives an overwrite       |
-|  [16]   | Scheduled tasks on every compute supplier, daemon schedules                                | `deployment`, `hosts/service-manager`              | Each due time runs once and its result is recorded                    |
-|  [17]   | Hung replicas leave traffic and restart                                                    | `deployment`, `containers/docker`                  | Requests avoid a hung replica within its probe interval               |
-|  [18]   | Hosted registries, promotion by digest, retention, missing layers over SSH                 | `containers/registry`                              | Machines receive the layers they lack and no others                   |
-|  [19]   | Builders per platform, hosted builders, remote build caches                                | `containers/build`                                 | Clean runners reuse the last build of each platform                   |
-|  [20]   | Limits, order and restart counts under launchd                                             | `hosts/service-manager`                            | Daemons behave alike on macOS and Linux                               |
-|  [21]   | State moved between stores, readers added and removed                                      | `infrastructure/state`                             | Former readers open no later record                                   |
-|  [22]   | Verified restores on a schedule, destinations with retention locks                         | `storage/backup`, `deployment/continuity`          | Unrestorable backups raise an alert before they are needed            |
-|  [23]   | Zones created, delegated and moved, RFC 2136 servers                                       | `networking/dns`                                   | Domains move between DNS suppliers with no failed lookup              |
-|  [24]   | Public gateway for machines with no public address                                         | `networking/reverse-proxy`, `deployment/ingress`   | Machines behind NAT serve a public route                              |
+These changes use the operation and recovery contracts above. Work on isolated client libraries and native operations can proceed in parallel.
 
-## [04]-[LANGUAGES]
+Install a matching engine and create a project. Finish the npm, PyPI, NuGet and crates.io distributions in `sdks/` and `.github/workflows/`. Add `init` in `cli/` with working local and deployment definitions.
 
-| [INDEX] | [WORK]                                                           | [HOME]                               | [FINISHED_WHEN]                                           |
-| :-----: | :--------------------------------------------------------------- | :----------------------------------- | :-------------------------------------------------------- |
-|  [01]   | Worker libraries in TypeScript, Python and C# over the Rust core | `messaging/jobs`, `sdks`             | Jobs commit with the app's transaction in each language   |
-|  [02]   | Definitions in C# and Rust                                       | `definition/bindings`, `sdks/dotnet` | Four languages print one document with source positions   |
-|  [03]   | Fixtures for every resource kind in four languages               | `deployment/development`, `sdks`     | Tests take an isolated bucket, cache or queue in one line |
-|  [04]   | Typed automation clients                                         | `sdks`                               | Programs plan and apply with typed results                |
-|  [05]   | Concurrency and rate per key, priority, batches, child workflows | `messaging/jobs`                     | One customer's backlog delays no other customer           |
-|  [06]   | Remaining package managers: npm, Yarn, Bun, pip, Poetry          | `containers/build/ecosystems`        | Projects build from their own lockfile                    |
+Continue deployment after the laptop disconnects. Run a controller and machine agent through `deployment/worker` and `hosts/service-manager`. Persist schedules, event cursors, deadlines and missed occurrences. Select a hosted controller when there is no machine.
 
-## [05]-[PROVIDERS_AND_DATA]
+Replace a replica while serving traffic. Share replacement and recovery in `containers/docker`. Use native health and exit events, readiness, restart limits and separate traffic drain and termination budgets. Honor ordering and limits under launchd and systemd.
 
-| [INDEX] | [WORK]                                                                      | [HOME]                                            | [FINISHED_WHEN]                                                      |
-| :-----: | :-------------------------------------------------------------------------- | :------------------------------------------------ | :------------------------------------------------------------------- |
-|  [01]   | Hosted PostgreSQL on AWS, Google Cloud, Azure, DigitalOcean, Neon, Supabase | `databases/managed-databases`                     | Schema, extensions, roles, settings and queues work on each          |
-|  [02]   | Hosted caches and key-value stores                                          | `databases/managed-databases`, `databases/valkey` | Caches move to a provider with one value                             |
-|  [03]   | Buckets on S3, R2, Google Cloud Storage, Azure Blob, Spaces, B2             | `storage/object-storage`                          | Contents, keys and metadata survive a move                           |
-|  [04]   | Moves between machines, versions and suppliers                              | `deployment/services`                             | Plans state the last reversible point and the cutover loses no write |
-|  [05]   | Standbys, failover, read routing, logical replication, change capture       | `databases/postgres`                              | Losing the primary loses no acknowledged commit                      |
-|  [06]   | Major upgrades, repacking, reindexing, partition retention                  | `databases/postgres`                              | Upgrades follow a tested restore and return on failure               |
-|  [07]   | Persistence, replication, cluster and backup of Valkey                      | `databases/valkey`                                | Lost servers return with their keys                                  |
-|  [08]   | Analytical database, ingestion, rollups, exports                            | `databases/clickhouse`                            | Streams land once in a declared table                                |
-|  [09]   | Text and vector search with rebuild and swap                                | `databases/search`                                | Indexes rebuild with no failed query                                 |
-|  [10]   | Machines, disks and networks on OVHcloud, Scaleway, Vultr, Linode           | `cloud/compute`, `networking/virtual-networks`    | Each passes the contract AWS passes                                  |
-|  [11]   | Clients generated from provider specifications                              | `cloud/accounts`                                  | No request or response type is written by hand                       |
-|  [12]   | Mesh enrollment, plain WireGuard, private names, fixed egress               | `networking/mesh-networks`, `deployment/network`  | Services keep their names across machines and providers              |
-|  [13]   | Load balancers, CDN, tunnels and signed playback across providers           | `networking/edge`, `networking/virtual-networks`  | Changing the edge supplier fails no request                          |
-|  [14]   | S3 interface over Google Cloud Storage and Azure Blob                       | `storage/object-storage`                          | App code keeps its S3 client on every supplier                       |
-|  [15]   | Queues on SQS, Pub/Sub, Service Bus, Cloudflare Queues and NATS             | `messaging/jobs`, `messaging/brokers`             | Sends still commit with app data                                     |
-|  [16]   | Streams on NATS, Kafka, Kinesis and Event Hubs, ordered per key             | `messaging/brokers`                               | Consumers scale with replicas and keep order per key                 |
-|  [17]   | Hosted ClickHouse, OpenSearch, Meilisearch and Qdrant                       | `databases/managed-databases`                     | Each serves the request its self-hosted form serves                  |
-|  [18]   | Time series tables with retention and rollups                               | `databases/clickhouse`, `databases/postgres`      | Late and repeated points land once                                   |
-|  [19]   | Hosted telemetry, outside probes, status page                               | `observability/telemetry`                         | Changing the supplier loses no alert                                 |
-|  [20]   | Embedded databases on durable volumes                                       | `deployment/services`, `storage/backup`           | SQLite files restore to a chosen backup                              |
-|  [21]   | Backup and restore of every store                                           | `storage/backup`                                  | Each stateful kind has a verified restore                            |
-|  [22]   | Private endpoints, peering across accounts                                  | `networking/virtual-networks`                     | Hosted databases answer on a private address                         |
-|  [23]   | Prepaid machines: renewal, cancellation, end of term                        | `cloud/compute`                                   | Plans state the term and no machine renews by surprise               |
+Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback.
 
-## [06]-[COMPANY_SERVICES]
+Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement.
 
-| [INDEX] | [WORK]                                                                    | [HOME]                                            | [FINISHED_WHEN]                                                 |
-| :-----: | :------------------------------------------------------------------------ | :------------------------------------------------ | :-------------------------------------------------------------- |
-|  [01]   | Event gateway: verified events in, signed webhooks out, replay            | `messaging/webhooks`                              | Repeated and missed events reach the app once                   |
-|  [02]   | Mail with domain records, suppression and events. SMS and push            | `messaging/notifications`                         | Sends commit with app data and report their delivery            |
-|  [03]   | Payment events, meters and catalog                                        | `messaging/webhooks`, `cloud/accounts`            | Billing agrees with recorded usage after a restore              |
-|  [04]   | Directory with SSO, SCIM, organizations, machine and device identity      | `security/identity`                               | Tenants connect their identity provider with no app change      |
-|  [05]   | Relationship store and model rollout                                      | `security/authorization`                          | Model changes that strand a relation are refused                |
-|  [06]   | API keys, limits and metering beside every proxy                          | `security/api-keys`                               | Revoked keys fail on every machine within a stated bound        |
-|  [07]   | Route limits, WAF, bans, image scanning and signatures                    | `networking/reverse-proxy`, `containers/registry` | Flagged images never start and abusive clients are refused      |
-|  [08]   | Audit of operators, directory and apps                                    | `deployment/access`, `storage/object-storage`     | Every access and change has an actor and cannot be altered      |
-|  [09]   | Model routing, budgets and self-hosted serving                            | `networking/model-gateway`                        | Failing providers fall back within their budget                 |
-|  [10]   | Feature flags served over OpenFeature                                     | `deployment/services`                             | Flags change with no release                                    |
-|  [11]   | Operator grants from a company directory, expiring, over SSH certificates | `security/identity`, `hosts/ssh`                  | Leaving the directory ends access everywhere                    |
-|  [12]   | Private certificate authority, partner client certificates                | `networking/certificates`, `security/identity`    | Partners call a route with a certificate and others are refused |
-|  [13]   | Moves between directories, mail suppliers and secret stores               | `deployment/services`                             | Users, suppression lists and secrets survive the move           |
-|  [14]   | Hosted flag, API key and payment suppliers                                | `deployment/services`, `security/api-keys`        | Each serves the request its self-hosted form serves             |
+Issue and renew certificates. In `networking/dns` and `networking/certificates`, create, delegate and transfer zones, support RFC 2136 and provider records, perform ACME DNS challenges, publish the certificate and renew before expiry.
 
-## [07]-[SCALE]
+Apply network access grants. Derive cloud firewalls and host nftables rules in `networking/virtual-networks` and `hosts/machine`. Preserve operator access during changes. Make ingress, private links, fixed egress and provider charges visible.
 
-| [INDEX] | [WORK]                                                           | [HOME]                                            | [FINISHED_WHEN]                                               |
-| :-----: | :--------------------------------------------------------------- | :------------------------------------------------ | :------------------------------------------------------------ |
-|  [01]   | Workloads on Kubernetes, K3s installed over SSH, hosted clusters | `containers/kubernetes`, `containers/k3s`         | Environments move from Docker to a cluster with one value     |
-|  [02]   | Hosted compute: Fargate, Cloud Run, Container Apps, App Platform | `cloud/compute`                                   | Apps run with no machine declared                             |
-|  [03]   | Autoscaling of replicas and machines, wake on request            | `infrastructure/placement`, `deployment/machines` | Spikes add capacity and their end removes it                  |
-|  [04]   | Regions, replicas, routing, cells and residency                  | `deployment`                                      | Lost regions are evacuated and data stays in its jurisdiction |
-|  [05]   | GPU drivers, partitioning, handover and quotas                   | `hosts/machine`, `infrastructure/placement`       | Workloads share a device within declared limits               |
-|  [06]   | Sandboxes for untrusted code with pause and pools                | `containers/sandboxes`                            | Hostile code reaches neither host nor network                 |
-|  [07]   | MQTT, device certificates, staged updates                        | `messaging/brokers`, `security/identity`          | Failed updates stop their rollout                             |
-|  [08]   | Transcoding, renditions and cost per output                      | `messaging/jobs`, `networking/edge`               | Rendition costs are attributed to their upload                |
-|  [09]   | Host patching, evacuation and planned reboots                    | `hosts/machine`, `deployment/machines`            | Fleets are patched with every service answering               |
-|  [10]   | Controller for environments with no machine                      | `deployment`                                      | Backups and renewal run on hosted compute                     |
-|  [11]   | Existing Kubernetes clusters used and adopted                    | `containers/kubernetes`                           | Objects of other owners stay unchanged                        |
+Change a busy database safely. In `databases/postgres/schema`, add explicit renames, per-change hazards, resumable backfills and hosted execution. Carry the current `structure.lockTimeout` into the final schema API. Reobserve interrupted DDL and explain incompatible application versions.
+
+Recover to a selected time. Add physical backup and WAL archiving in `databases/postgres`, restore into a separate destination in `deployment/continuity`, verify recovery against declared targets and switch writers explicitly. Schedule rehearsals and retention locks in `storage/backup`.
+
+Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo.
+
+Diagnose an outage without an attached client. In `observability/telemetry` and `observability/monitoring`, connect persistent collection, external probes, objectives, dashboards, alert delivery, silencing and status pages. Show missing series and delayed samples.
+
+Rotate credentials while preserving service. Add an encrypted local store and cloud managers to `security/secret-stores`. Stage a new version, refresh dependent processes, record acknowledgments and retire the prior credential when the supplier permits.
+
+Reconcile existing accounts. In `deployment/inventory` and `cloud/costs`, show field drift, observed ownership, resource imports, usage and incremental spend. Refresh independently of deployment. Mark a quantity or rate unknown when native evidence is missing.
+
+Evaluate a declared operating policy. In `deployment/plan` and `deployment/inventory`, apply the same regional, cost and retention rules to discovered resources, proposed changes and the objects left after removal. Explain which objects lack evidence. Refresh the observations on which a selected change depends and show the age of all others.
+
+## [03]-[DEFINITION_AND_DEVELOPMENT]
+
+Definition and native extensions. Implement the [target interface](SHAPE.md) in `definition/project` and `definition/bindings`. Preserve typed app keys, source positions, omission and provider outputs. Add native resources with typed properties, import, replacement and drift. Give an explicit action a request identity and result. Keep transient values out of plans, reports and journals.
+
+Four languages. Add C# and Rust definition discovery in `deployment/definition`. Complete builders, fixtures, workers and automation clients under `sdks/` and `messaging/jobs`. A worker can enqueue through its app transaction. A client can resume an operation by ID and read partial results. Each fixture receives isolated data and releases it with the owning session.
+
+Development. In `deployment/development`, start one process and its dependencies, sync changed files, distinguish rebuilds from restarts and clone durable volumes for a new checkout. Show live resources and ownership in the dashboard. Work from the app directory and keep concurrent checkouts isolated.
+
+Build and distribution. In `containers/build/ecosystems`, cover npm, Yarn, Bun, pip and Poetry using their native lockfiles. Translate application inputs to BuildKit LLB. The library already accepts a native solve request. Add per-platform builders and portable caches. In `containers/registry`, promote indexes by digest across hosted registries, retain references and transfer missing layers over SSH.
+
+Scheduled and durable work. In `messaging/jobs` and `deployment/worker`, share occurrence identity across restarts. Support priority, batches, child workflows, per-key rate and concurrency, cancellation and fair scheduling. Expose delayed or exhausted work and the effect of replay.
+
+## [04]-[SUPPLIERS_AND_DATA]
+
+New suppliers need a selectable account, capabilities, observed native state and a recoverable change path. Record which guarantees differ before moving data. The [provider](design/providers.md) and [movement](design/backup-and-movement.md) contracts apply to each implementation.
+
+Compute. In `cloud/compute`, resolve regional billing meters for Google shared-core, C2, M1, M2 and custom N1, including memory and bundled disks. Keep unsupported shapes unpriced. Expose prepaid terms, renewal and cancellation. Add OVHcloud, Scaleway, Vultr and Linode with disks and networking.
+
+Native clients. In `cloud/accounts` and the owning capability, use maintained SDKs and generate missing clients from published specifications. Keep pagination, asynchronous operations and error classification with the provider. Route account selection independently for each service.
+
+PostgreSQL. Extend the DigitalOcean path to AWS RDS, Cloud SQL, Azure Flexible Server, Neon and Supabase in `databases/managed-databases`. Support offers, provisioning, settings, private connectivity, roles, schema, extensions, queues and recovery. Surface unavailable features before ordering.
+
+Database continuity. In `databases/postgres` and `deployment/services`, coordinate standbys, read routing, failover, logical replication and change capture. Support major upgrades, repacking, reindexing and partition retention. Report the acknowledged writes at risk for each replication mode.
+
+Caches and key-value storage. In `databases/valkey` and `databases/managed-databases`, keep eviction policy separate from durable storage. Complete persistence, replication, clusters, hosted selection, transfer and recovery. Preserve key expiration and isolation.
+
+Buckets. Extend `storage/object-storage` across S3, R2, Google Cloud Storage, Azure Blob, Spaces and B2. Add browser upload, signed access, lifecycle, object lock and an S3 interface for other protocols. Preserve version history and metadata or identify the loss before copying.
+
+Data movement. In `deployment/services` and `storage/backup`, capture, copy, catch up, quiesce writers and switch connections. Include embedded databases on durable volumes. Set a recoverable destination and retirement policy for every store. Show the last reversible point.
+
+Analytics and search. Add `databases/clickhouse` and `databases/search` for columnar ingestion, time series, retention, rollups, exports, text and vector indexes. Support hosted ClickHouse, OpenSearch, Meilisearch and Qdrant. Rebuild from checkpoints, catch up and swap indexes.
+
+Messaging. In `messaging/brokers` and `messaging/jobs`, relay committed work to SQS, Pub/Sub, Service Bus, Cloudflare Queues and NATS. Support ordered streams on NATS, Kafka, Kinesis and Event Hubs. Persist offsets, deduplicate redelivery by event identity and show lag per consumer.
+
+Networks and edge. Extend `networking/mesh-networks`, `virtual-networks` and `edge` for enrollment, plain WireGuard, private DNS, cross-account peering, private endpoints, load balancing, tunnels, CDN, signed playback and fixed egress. Reconcile routes before retiring the old path.
+
+## [05]-[COMPANY_SERVICES]
+
+Events and money. In `messaging/webhooks` and `messaging/notifications`, verify incoming events, record delivery attempts and support signed replay, suppression, domain records, mail, SMS and push. Commit the intent with app data. On an unknown payment outcome, reconcile by supplier receipt before retrying. Connect catalog, meters, purchases and payouts in `billing/payments`. Keep local effects in captures or supplier test accounts.
+
+Identity and access. Add directory, organization, SSO, SCIM, device credentials and expiring operator access in `security/identity` and `hosts/ssh`. Coordinate relationship changes in `security/authorization`, API keys, limits and metering in `security/api-keys`, and private issuers and partner mTLS in `networking/certificates`. Make revocation delay observable. Preserve account links, access history and suppression lists through supplier changes.
+
+Traffic and policy. In `networking/reverse-proxy`, enforce limits, WAF rules and bans. Verify image signatures and scan results in `containers/registry`. Export operator, directory and application events with actor and retention policy in `deployment/access`. Route model requests within provider, residency and cost limits in `networking/model-gateway`. Serve OpenFeature flags in `deployment/services` with measured propagation. Cover hosted and self-hosted choices where the service permits them.
+
+## [06]-[FLEETS_AND_REGIONS]
+
+Execution. Add `containers/kubernetes` for existing and managed clusters and `containers/k3s` for installation over SSH. Adopt selected objects without taking ownership of their neighbors. Add Fargate, Cloud Run, Container Apps and App Platform in `cloud/compute`. Report the workload features each target can preserve.
+
+Capacity. Use `infrastructure/placement` and `deployment/machines` for autoscaling, wake on request, evacuation, host patching and reboot budgets. Include GPU drivers, partitioning, quota and handover through `hosts/machine`. Charge retained and idle capacity to its owner.
+
+Isolation. In `deployment` and `containers/sandboxes`, place cells and replicas within residency boundaries, route around lost regions and isolate untrusted code with controlled networking, pausing and pool reuse. State the failure and recovery limits for each data service.
+
+Devices and media. In `messaging/brokers` and `security/identity`, support MQTT, certificate rotation and staged fleet updates that halt on failure. In `messaging/jobs` and `networking/edge`, account for each upload, transcode, rendition and signed playback.
+
+Use the [company scenarios](BRIEF.md) to connect these capabilities. A marketplace needs payment recovery and live connections together. A ledger needs a replayable outbox, regional isolation and a recoverable database. A team should be able to read its definition and plan to identify which guarantees its selected suppliers actually provide.

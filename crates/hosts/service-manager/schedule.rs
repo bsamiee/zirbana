@@ -68,6 +68,7 @@ impl ScheduledService {
                     refused => Err(manager.unsupported(&self.id.name, Field::Schedule, refused.join(", "))),
                 }
             }
+            Schedule::Interval(every) if every.is_zero() => Err(manager.unsupported(&self.id.name, Field::Schedule, crate::errors::duration(*every).to_string())),
             Schedule::Interval(every) => {
                 let calendar = Recurrence::every(&self.id.name, *every).and_then(lowered);
                 Ok(calendar.map_or(Either::Right(*every), |rows| Either::Left(rows.into_iter().flatten().collect())))
@@ -148,7 +149,7 @@ impl ServiceManager {
 
     pub async fn plan_schedule(&self, scheduled: &ScheduledService) -> Result<Change, ServiceError> {
         let files = self.schedule_files(scheduled)?;
-        let paths = self.manager.native().native_paths(self, &scheduled.id, true);
+        let paths = self.associated_paths(&scheduled.id, true).collect::<Vec<_>>();
         let (held, status) = self.observe_schedule(&scheduled.id, files.keys().chain(&paths).map(PathBuf::as_path)).await?;
         let stale = held.keys().any(|path| !files.contains_key(path) && FileKind::of(path) == Some(FileKind::Environment));
         let changed = stale || files.iter().any(|(path, file)| held.get(path) != Some(&file.bytes));
@@ -156,7 +157,7 @@ impl ServiceManager {
     }
 
     pub async fn plan_schedule_removal(&self, id: ServiceId) -> Result<Change, ServiceError> {
-        let paths = BTreeSet::from_iter(self.manager.native().native_paths(self, &id, true));
+        let paths = self.associated_paths(&id, true).collect::<BTreeSet<_>>();
         let (held, status) = self.observe_schedule(&id, paths.iter().map(PathBuf::as_path)).await?;
         let present = !held.is_empty() || status.is_some_and(|status| status.active || status.enabled == Some(true) || status.last_run != ProcessState::NotLoaded);
         Ok(Change { service: id, action: if present { Action::Remove(paths) } else { Action::Unchanged }, upload: None, readiness: None })
@@ -165,9 +166,7 @@ impl ServiceManager {
     pub async fn schedule_status(&self, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError> { self.manager.native().schedule_status(self, scope, name).await }
 
     #[must_use]
-    pub fn schedule_paths(&self, id: &ServiceId) -> Vec<PathBuf> {
-        self.manager.native().native_paths(self, id, true).into_iter().filter(|path| FileKind::of(path) != Some(FileKind::Environment)).collect()
-    }
+    pub fn schedule_paths(&self, id: &ServiceId) -> Vec<PathBuf> { self.associated_paths(id, true).filter(|path| FileKind::of(path) != Some(FileKind::Environment)).collect() }
 
     async fn observe_schedule(&self, id: &ServiceId, paths: impl IntoIterator<Item = &Path>) -> Result<(BTreeMap<PathBuf, Vec<u8>>, Option<ScheduleStatus>), ServiceError> {
         let (held, status) = future::join(self.machine.read_all(paths, id.scope.into()), self.schedule_status(id.scope, &id.name)).await;

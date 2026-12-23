@@ -17,7 +17,7 @@ use crate::assert_refused_at;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn backend(local: Option<&str>, environments: &str) -> String {
-    const ROOT: &str = r#""forms":["cloudflare.r2"]"#;
+    const ROOT: &str = r#""hosted":["cloudflare.r2"]"#;
     const APPS: &str = r#"[
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}},
          "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000},"work":{}}},
@@ -62,21 +62,21 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
 #[case::empty_apps(r#""apps":[]"#, "environments[0].apps", "Given collection was empty")]
 #[case::scheduling_as_a_record(r#""scheduling":{"machine":null}"#, "environments[0].scheduling.machine", "invalid type: map, expected a bare word")]
 #[case::label_of_two_hyphens(r#""label":"pr--7""#, "environments[0].label", "`pr--7` is not a name")]
-#[case::part_of_a_queue(r#""instances":[{"part":"queue","id":"instance:main"}]"#, "environments[0].instances[0].part", "unknown variant `queue`")]
-#[case::move_outside_its_words(r#""instances":[{"part":"postgres","id":"instance:main","move":"dump"}]"#, "environments[0].instances[0].move", "unknown variant `dump`")]
-#[case::serves_empty(r#""instances":[{"part":"postgres","id":"instance:main","serves":[]}]"#, "environments[0].instances[0].serves", "Given collection was empty")]
+#[case::part_of_a_queue(r#""instances":[{"service":"queue","id":"instance:main"}]"#, "environments[0].instances[0].service", "unknown variant `queue`")]
+#[case::move_outside_its_words(r#""instances":[{"service":"postgres","id":"instance:main","move":"dump"}]"#, "environments[0].instances[0].move", "unknown variant `dump`")]
+#[case::serves_empty(r#""instances":[{"service":"postgres","id":"instance:main","serves":[]}]"#, "environments[0].instances[0].serves", "Given collection was empty")]
 #[case::serves_a_queue_of_no_name(
-    r#""instances":[{"part":"postgres","id":"instance:main","serves":[{"queue":{"retention":"1d"}}]}]"#,
+    r#""instances":[{"service":"postgres","id":"instance:main","serves":[{"queue":{"retention":"1d"}}]}]"#,
     "environments[0].instances[0].serves[0]",
     "missing field `name`"
 )]
 #[case::serves_a_second_key(
-    r#""instances":[{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads"},"cache":{}}]}]"#,
+    r#""instances":[{"service":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads"},"cache":{}}]}]"#,
     "environments[0].instances[0].serves[0]",
     "invalid length 2, expected an app's identity"
 )]
-#[case::on_of_no_machine(r#""place":[{"thing":"bucket","on":[]}]"#, "environments[0].place[0].on", "Given collection was empty")]
-#[case::on_a_whole_machine(r#""place":[{"thing":"bucket","on":@web}]"#, "environments[0].place[0].on.id", "unknown variant `id`")]
+#[case::on_of_no_machine(r#""place":[{"workload":"bucket","on":[]}]"#, "environments[0].place[0].on", "Given collection was empty")]
+#[case::on_a_whole_machine(r#""place":[{"workload":"bucket","on":@web}]"#, "environments[0].place[0].on.id", "unknown variant `id`")]
 #[case::set_value_holding_a_nul(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"wa\u0000rn"}}]"#, "environments[0].settings[0].values.logLevel", "`wa\0rn` is not text")]
 #[case::ssh_user_holding_a_nul(
     r#""machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"de\u0000ploy"}}}]"#,
@@ -94,13 +94,13 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
 #[case::window_without_a_weekday(r#""window":{"weekdays":[],"start":23,"end":4}"#, "environments[0].window", "`[]` is not a window")]
 #[case::window_weekday_repeated(r#""window":{"weekdays":["sat","sat"],"start":2,"end":4}"#, "environments[0].window.weekdays", "invalid entry: found duplicate value")]
 #[case::repeated_machine(
-    r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:far"]}]"#,
+    r#""machines":[@web],"place":[{"workload":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:far"]}]"#,
     "environments[0].place[0].on",
     "invalid entry: found duplicate value"
 )]
 #[case::repeated_app(r#""apps":["app:shop","app:portfolio","app:shop"]"#, "environments[0].apps", "invalid entry: found duplicate value")]
 #[case::repeated_queue(
-    r#""instances":[{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}},{"queue":{"name":"thumbs"}}]}]"#,
+    r#""instances":[{"service":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}},{"queue":{"name":"thumbs"}}]}]"#,
     "environments[0].instances[0].serves",
     "invalid entry: found duplicate value"
 )]
@@ -173,7 +173,7 @@ fn maintenance_windows_open_on_the_declared_utc_weekday() -> Result<(), Box<dyn 
 
 #[rstest]
 #[case::machine_outside_the_environment(
-    r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:web"]}]"#,
+    r#""machines":[@web],"place":[{"workload":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:web"]}]"#,
     &["`environment:production` place[0].on"]
 )]
 #[case::jump_through_a_machine_outside_the_environment(
@@ -186,54 +186,54 @@ fn maintenance_windows_open_on_the_declared_utc_weekday() -> Result<(), Box<dyn 
     &["`machine:near` connection.jump", "`machine:far` connection.jump"]
 )]
 #[case::container_the_environment_lacks(
-    r#""place":[{"thing":"container:search"}]"#,
-    &["`environment:production` place[0].thing"]
+    r#""place":[{"workload":"container:search"}]"#,
+    &["`environment:production` place[0].workload"]
 )]
 #[case::undeclared_process_next_to_the_implied_web(
-    r#""place":[{"thing":{"app":"app:docs","process":"web"}},{"thing":{"app":"app:docs","process":"worker"}}]"#,
-    &["`environment:production` place[1].thing"]
+    r#""place":[{"workload":{"app":"app:docs","process":"web"}},{"workload":{"app":"app:docs","process":"worker"}}]"#,
+    &["`environment:production` place[1].workload"]
 )]
 #[case::process_of_an_app_apps_leaves_out(
-    r#""apps":["app:docs"],"place":[{"thing":{"app":"app:portfolio","process":"work"}}]"#,
-    &["`environment:production` place[0].thing"]
+    r#""apps":["app:docs"],"place":[{"workload":{"app":"app:portfolio","process":"work"}}]"#,
+    &["`environment:production` place[0].workload"]
 )]
 #[case::postgres_at_object_storage(
-    r#""place":[{"thing":"postgres","on":{"aws.objectStorage":{"region":"us-east-2"}}}]"#,
+    r#""place":[{"workload":"postgres","on":{"aws.objectStorage":{"region":"us-east-2"}}}]"#,
     &["`environment:production` place[0].on"]
 )]
 #[case::cache_instance_at_object_storage(
-    r#""instances":[{"part":"cache","id":"instance:sessions"}],"place":[{"thing":"instance:sessions","on":"cloudflare.r2"}]"#,
+    r#""instances":[{"service":"cache","id":"instance:sessions"}],"place":[{"workload":"instance:sessions","on":"cloudflare.r2"}]"#,
     &["`environment:production` place[0].on"]
 )]
 #[case::bucket_at_the_secret_store(
-    r#""place":[{"thing":"bucket","on":"doppler.project"}]"#,
+    r#""place":[{"workload":"bucket","on":"doppler.project"}]"#,
     &["`environment:production` place[0].on"]
 )]
 #[case::one_thing_of_two_rows(
-    r#""machines":[@web,@box],"place":[{"thing":"postgres","on":"machine:web"},{"thing":"bucket"},{"thing":"postgres","on":"machine:box"}]"#,
+    r#""machines":[@web,@box],"place":[{"workload":"postgres","on":"machine:web"},{"workload":"bucket"},{"workload":"postgres","on":"machine:box"}]"#,
     &["`environment:production` place[2] <- `environment:production` place[0]"]
 )]
 fn place_row_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case] want: &[&str]) -> Result<(), DocumentError> {
-    assert_refused(checked(&production(fields))?, want, "a place row, named by its thing");
+    assert_refused(checked(&production(fields))?, want, "a place row, named by its workload");
     Ok(())
 }
 
 #[rstest]
 #[case::app_apps_names_and_the_backend_lacks(r#""apps":["app:shop","app:portfolio"]"#, &["`environment:production` apps[0]"])]
 #[case::app_serves_names_and_the_backend_lacks(
-    r#""instances":[{"part":"postgres","id":"instance:jobs","serves":["app:shop"]}]"#,
+    r#""instances":[{"service":"postgres","id":"instance:jobs","serves":["app:shop"]}]"#,
     &["`environment:production` instances[0].serves[0]"]
 )]
 #[case::app_serves_names_and_apps_leaves_out(
-    r#""apps":["app:docs"],"instances":[{"part":"postgres","id":"instance:jobs","serves":["app:portfolio"]}]"#,
+    r#""apps":["app:docs"],"instances":[{"service":"postgres","id":"instance:jobs","serves":["app:portfolio"]}]"#,
     &["`environment:production` instances[0].serves[0]"]
 )]
 #[case::queue_no_app_requests(
-    r#""instances":[{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}}]}]"#,
+    r#""instances":[{"service":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}}]}]"#,
     &["`environment:production` instances[0].serves[0]"]
 )]
 #[case::instance_twice_of_two_parts(
-    r#""instances":[{"part":"postgres","id":"instance:main"},{"part":"cache","id":"instance:main"}]"#,
+    r#""instances":[{"service":"postgres","id":"instance:main"},{"service":"cache","id":"instance:main"}]"#,
     &["`environment:production` instances[1] <- `environment:production` instances[0]"]
 )]
 #[case::override_of_an_app_the_backend_lacks(
@@ -385,12 +385,12 @@ fn route_addresses_respect_the_total_dns_name_limit() -> Result<(), Box<dyn core
 fn labeled_and_unlabeled_environments_keep_their_routes_on_one_zone() -> Result<(), Box<dyn core::error::Error>> {
     let environments = r#"[
         {"id":"environment:production","zone":@com,"machines":[@web,@box],
-         "instances":[{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:jobs","serves":["app:portfolio",{"queue":{"name":"uploads","retention":"3d"}}]}],
+         "instances":[{"service":"postgres","id":"instance:main"},{"service":"postgres","id":"instance:jobs","serves":["app:portfolio",{"queue":{"name":"uploads","retention":"3d"}}]}],
          "containers":[{"id":"container:search","image":"busybox:1.37.0","port":7700},{"id":"container:scratch","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"never"}}],
          "daemons":[{"id":"daemon:net","command":["net"]},{"id":"daemon:sync","command":["sync"],"after":["daemon:net"]},
                     {"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/exporter"}}],
-         "place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:web","machine:box"],"replicas":3},{"thing":"instance:main","on":"machine:box"},
-                  {"thing":"container:search","on":"machine:web"},{"thing":"daemon:net"},{"thing":"bucket","on":"cloudflare.r2"},{"thing":"identity"}],
+         "place":[{"workload":{"app":"app:portfolio","process":"work"},"on":["machine:web","machine:box"],"replicas":3},{"workload":"instance:main","on":"machine:box"},
+                  {"workload":"container:search","on":"machine:web"},{"workload":"daemon:net"},{"workload":"bucket","on":"cloudflare.r2"},{"workload":"identity"}],
          "routes":[{"target":{"app":"app:portfolio","process":"web"}},{"target":{"app":"app:portfolio","process":"web"},"path":"/shop"},
                    {"target":"container:search","subdomain":"www","path":"/blog"},{"target":{"app":"app:portfolio","process":"web"},"subdomain":"www"},
                    {"target":"identity","subdomain":"login"},{"target":"container:search","subdomain":"auth"}],

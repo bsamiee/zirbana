@@ -24,6 +24,8 @@ pub enum RegistryError {
     Credential { reference: String, host: Host, source: Box<CredentialError> },
     #[error("`{subject}` states `{found}` where a digest belongs")]
     Digest { subject: String, found: String, source: oci_spec::OciSpecError },
+    #[error("content for `{expected}` has digest `{found}`")]
+    Content { expected: Digest, found: Digest },
     #[error("`{subject}` holds JSON of another shape")]
     Decode { subject: String, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("the OCI layout {} has no complete runnable image", path.as_ref().map_or_else(|| "archive".to_owned(), |path| format!("at `{}`", path.display())))]

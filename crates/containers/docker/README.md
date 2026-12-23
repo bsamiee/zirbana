@@ -1,4 +1,4 @@
-# Docker projects from Rust
+# [DOCKER]
 
 `zirbana-docker` plans and applies the containers, networks and volumes of a project on one Docker Engine, reached over a Unix socket, a Linux virtual machine's socket or SSH.
 
@@ -22,9 +22,11 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 }
 ```
 
-`ContainerSpec` holds a native Engine request beside its image, readiness probe and uploaded files. Each container's labels record a digest of every field it was created from, so a plan names the fields a change touches, and the fields another tool changed by recreating the container.
+`ContainerSpec` holds a native Engine request, image, readiness probe and uploaded files. The plan compares the requested configuration with the container's recorded fields and live settings. Creation uses the daemon's image ID and the network IDs from the plan.
 
-Replacement starts the new container beside the old one when their ports, storage, devices and addresses allow it, and stops the old one first otherwise. `Docker::replace` accepts one container or a set that changes together. `Retention` states whether the old containers go at once or stay until `complete_handover` or `roll_back_handover`. Each step is recorded in container names, and `recover_replacements` finishes or reverses whatever a stopped process left.
+`UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement.
+
+Replacement can start one candidate beside its predecessor when their ports, storage, devices and addresses allow it. `Docker::replace` also accepts a set that changes together. `Retention` keeps predecessors for `complete_handover`, `archive_handover` or `roll_back_handover`. Container names record each step so `recover_replacements` can resume after interruption.
 
 Requests wait for the engine to answer. A deadline of the caller ends them, or `Docker::with_request_timeout` where each request has its own.
 

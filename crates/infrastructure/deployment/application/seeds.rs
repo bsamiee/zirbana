@@ -10,7 +10,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL, ProcessReference};
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::Instance;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
@@ -37,11 +37,11 @@ pub(crate) async fn intend(
     let bindings = Bindings::new(instances);
     let mut operations = BTreeMap::<_, Vec<_>>::new();
     for (app, process, _, database) in requests(document).filter(|(app, ..)| assigned.is_none_or(|(apps, _)| apps.contains(&app.id))) {
-        if let Some((owner, spelling)) = binding(app, &bindings, database)?
+        if let Some((owner, native_name)) = binding(app, &bindings, database)?
             && owner == instance
-            && created.contains(spelling)
+            && created.contains(native_name)
         {
-            operations.entry(spelling.to_owned()).or_default().push(ProcessReference { app: app.id.clone(), process });
+            operations.entry(native_name.to_owned()).or_default().push(ProcessReference { app: app.id.clone(), process });
         }
     }
     if operations.is_empty() {
@@ -142,17 +142,17 @@ pub(crate) async fn acknowledge(
 }
 
 pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
-    let OperationTarget::DatabaseSeed { instance, database: spelling } = &id.target else { return Ok(false) };
+    let OperationTarget::DatabaseSeed { instance, database: native_name } = &id.target else { return Ok(false) };
     let Some(operation) = claim.state().journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
     let Some(tasks) = latest_tasks(operation, instance)? else { return Ok(false) };
     let machine = operation.machine().cloned();
-    let database = database_identity(docker, project, instance, spelling).await?;
+    let database = database_identity(docker, project, instance, native_name).await?;
     claim
         .update(|state| {
             if state.journal().get(id).is_none_or(|current| current.outcome().is_some()) {
                 return Ok(false);
             }
-            check_cluster(&state.contents.record, instance, spelling, database)?;
+            check_cluster(&state.contents.record, instance, native_name, database)?;
             let now = Timestamp::now();
             let intents = tasks
                 .into_iter()
@@ -186,7 +186,7 @@ pub(super) async fn run(
     claimed((document, project), host, async |claim| {
         let bindings = Bindings::new(instances);
         let values = serving(record);
-        let proxy = instances.iter().find(|instance| instance.category == zirbana::service::ServiceKind::ReverseProxy).map(Instance::name);
+        let proxy = instances.iter().find(|instance| instance.category == zirbana::hosting::ServiceKind::ReverseProxy).map(Instance::name);
         let mut blocked = BTreeSet::new();
         let mut failures = Vec::new();
         for (app, name, process, request) in seeds {
@@ -195,11 +195,12 @@ pub(super) async fn run(
             }
             let outcome = async {
                 let failure = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
-                let (instance, spelling) = binding(app, &bindings, request)?.ok_or_else(|| failure(format!("{name} has no bound database request {request}")))?;
-                let database = database_identity(docker, project, instance, spelling).await?;
-                check_cluster(record, instance, spelling, database)?;
+                let (instance, native_name) = binding(app, &bindings, request)?.ok_or_else(|| failure(format!("{name} has no bound database request {request}")))?;
+                let database = database_identity(docker, project, instance, native_name).await?;
+                check_cluster(record, instance, native_name, database)?;
                 let seed = OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database };
-                let operation = recorded(claim.state(), &seed).ok_or_else(|| failure(format!("{name} has no recorded intent for a newly created database")))?.0.clone();
+                let Some((operation, _)) = recorded(claim.state(), &seed) else { return Ok(()) };
+                let operation = operation.clone();
                 let prepare = async {
                     let image = image(app).await?;
                     let configuration = super::configuration::local(document, app, instances, &values, proxy)?;
@@ -240,10 +241,10 @@ pub(crate) async fn database_identity(docker: &Docker, project: &Project, instan
     Ok(tools::database_identity(docker, &unit, database).await?)
 }
 
-pub(crate) fn check_cluster(record: &Record, instance: &Name, spelling: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {
+pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {
     match record.instances.get(instance).and_then(|held| held.system_identifier) {
         Some(expected) if database.cluster != expected =>
-            Err(DeploymentError::Unsupported { target: instance.clone(), reason: format!("database `{spelling}` reports cluster {}, expected recorded cluster {expected}", database.cluster) }),
+            Err(DeploymentError::Unsupported { target: instance.clone(), reason: format!("database `{native_name}` reports cluster {}, expected recorded cluster {expected}", database.cluster) }),
         _ => Ok(()),
     }
 }
@@ -257,9 +258,9 @@ fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Process, 
     })
 }
 
-pub(crate) fn binding<'instance>(app: &'instance App, bindings: &Bindings<'instance, Member>, database: &Key) -> Result<Option<(&'instance Name, &'instance str)>, DeploymentError> {
+pub(crate) fn binding<'instance>(app: &'instance App, bindings: &Bindings<'instance, ServiceEngine>, database: &Key) -> Result<Option<(&'instance Name, &'instance str)>, DeploymentError> {
     match bindings.get(app, database) {
-        Ok(Some(Binding::Service(bound))) => Ok(Some((bound.instance.name(), &bound.share.spelling))),
+        Ok(Some(Binding::Service(bound))) => Ok(Some((bound.instance.name(), &bound.share.native_name))),
         Err(PlanError::Unbound { .. }) | Ok(Some(Binding::Process(_)) | None) => Ok(None),
         Err(error) => Err(error.into()),
     }

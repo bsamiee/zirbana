@@ -1,6 +1,6 @@
-# Placement of workloads on machines
+# [PLACEMENT]
 
-`zirbana-placement` assigns the processes, containers and services of a backend to machines under capacity, quota, spread and location of existing data. It reads no system: the caller passes what each machine has.
+`zirbana-placement` assigns processes, containers and services to machines using caller-supplied capacity, quotas, spread and data locations.
 
 ```rust
 use microlp::SolveOptions;
@@ -22,4 +22,6 @@ fn assignments(document: &Document, environment: &Environment, evidence: Evidenc
 - `Placement::termination` is set where the solver stopped before it proved the best assignment
 - `Placement::admit` compares a placement with newer evidence and returns its private paths
 
-`resources::resolved` returns what one computer runs, with no machine to choose. `connection::Bindings` answers the connection values an app receives for each request, over self-hosted and hosted services alike. `catalog` holds each self-hosted service's pinned image, ports, generated secrets, volume and memory limit.
+`resources::resolved` computes what one computer runs from `local`. Named environments and `local` use the same instance grouping. An instance with `serves` selects requests from listed apps and stand-alone named queues. An instance without `serves` receives all remaining requests in its category. Other requests get their own instance. A bucket shared by apps uses one instance for all of them.
+
+Each self-hosted instance uses the pinned major version of the selected service engine. Hosted placement passes an explicit `major` to the selected provider. AWS bucket name reservations apply to the Amazon S3 global namespace. `connection::Bindings` resolves each app request to its connection values.

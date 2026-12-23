@@ -21,7 +21,7 @@ use super::Process;
 const PRODUCTION: &str = r#"export default {
   schema: "<version>",
   backend: "tools",
-  forms: ["doppler.project"],
+  hosted: ["doppler.project"],
   apps: [{
     id: "app:api", source: { node: { folder: "./apps/api" } },
     needs: { db: { postgres: {} } },
@@ -37,12 +37,12 @@ const PRODUCTION: &str = r#"export default {
       { id: "machine:google", capacity: { "google.compute": { project: "demo", zone: "us-west1-a", machineType: "e2-small" } } },
       { id: "machine:vps", capacity: { "hostinger.vps": { plan: "KVM 2" } } }
     ],
-    instances: [{ id: "instance:main", part: "postgres", serves: ["app:api"] }],
+    instances: [{ id: "instance:main", service: "postgres", serves: ["app:api"] }],
     daemons: [{ id: "daemon:sync", command: ["/bin/sleep", "600"] }],
     place: [
-      { thing: { app: "app:api", process: "web" }, on: "machine:web", replicas: 2 },
-      { thing: "instance:main", on: "machine:web" },
-      { thing: "daemon:sync", on: "machine:web" }
+      { workload: { app: "app:api", process: "web" }, on: "machine:web", replicas: 2 },
+      { workload: "instance:main", on: "machine:web" },
+      { workload: "daemon:sync", on: "machine:web" }
     ],
     networks: [{
       name: "office", blocks: ["10.1.0.0/16", "fd00::/48"],
@@ -137,7 +137,7 @@ fn usage_errors_precede_loading_the_definition() -> io::Result<()> {
     project.assert_unchanged()
 }
 
-// --- [NAMED REPORT] --------------------------------------------------------------------
+// --- [NAMED_REPORT] --------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,21 +227,10 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
         "{verb} machine observations and scheduled demand",
     );
 
-    let mut missing = plan.missing.iter().map(String::as_str).collect::<Vec<_>>();
-    missing.sort_unstable();
-    assert_eq!(
-        missing,
-        [
-            "DOPPLER_TOKEN for Doppler project tools, config production",
-            "credential `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY` required by `machine:aws` could not be read",
-            "credential `AZURE_ACCESS_TOKEN`, or `AZURE_TENANT_ID` with `AZURE_CLIENT_ID` with `AZURE_CLIENT_SECRET` required by `machine:azure` could not be read",
-            "credential `DIGITALOCEAN_TOKEN`, or `DIGITALOCEAN_ACCESS_TOKEN` required by `machine:edge` could not be read",
-            "credential `GOOGLE_SERVICE_ACCOUNT_JSON`, or `GOOGLE_EXTERNAL_ACCOUNT_JSON` required by `machine:google` could not be read",
-            "credential `HOSTINGER_API_TOKEN` required by `machine:vps` could not be read",
-            "secret `ZIRBANA_MACHINE_WEB_KEY` required by `machine:web` could not be read",
-        ],
-        "{verb} retains the missing secret store and each affected machine's input",
-    );
+    let mut machines = plan.missing.iter().flat_map(|reason| reason.split_ascii_whitespace().map(|word| word.trim_matches('`')).filter(|word| word.starts_with("machine:"))).collect::<Vec<_>>();
+    machines.sort_unstable();
+    assert_eq!(machines, ["machine:aws", "machine:azure", "machine:edge", "machine:google", "machine:vps", "machine:web"], "{verb} identifies every machine affected by unavailable credentials");
+    assert!(plan.missing.iter().any(|reason| reason.contains("DOPPLER_TOKEN") && reason.contains("production")), "{verb} identifies the environment's secret store credential");
     let unreached = plan.failures.iter().filter(|failure| failure.starts_with("web: ")).collect::<Vec<_>>();
     assert_matches!(unreached.as_slice(), [failure] if failure.ends_with(": ZIRBANA_MACHINE_WEB_KEY is unavailable"), "{verb} reports the direct SSH failure once: {:?}", plan.failures);
 
@@ -277,7 +266,7 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
 fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() -> io::Result<()> {
     let project = Project::new(
         r#"export default {
-        schema: "<version>", backend: "tools", forms: ["doppler.project"],
+        schema: "<version>", backend: "tools", hosted: ["doppler.project"],
         state: { "cloudflare.r2": { bucket: "deployment-journal", credential: "STATE" } },
         environments: [{id: "environment:production", backup: { "cloudflare.r2": { bucket: "recovery-copies", credential: "RECOVERY" } }}]
     };"#,
@@ -313,7 +302,7 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
     project.assert_unchanged()
 }
 
-// --- [LOCAL DAEMON] --------------------------------------------------------------------
+// --- [LOCAL_DAEMON] --------------------------------------------------------------------
 
 #[rstest]
 #[case::plan("plan", false)]

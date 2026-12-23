@@ -67,6 +67,7 @@ clap-verbosity-flag = { version = "3.0.4", default-features = false, features = 
 # --- [DERIVES]
 
 derive_more = { version = "2.1.1", default-features = false, features = ["display"] }
+enum_dispatch = { version = "0.3.13", default-features = false }
 heck = { version = "0.5.0", default-features = false }
 strum = { version = "0.28.0", default-features = false, features = ["derive"] }
 
@@ -167,6 +168,7 @@ http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 md-5 = { version = "0.11.0", default-features = false }
+negotiator = { version = "0.1.0", default-features = false }
 percent-encoding = { version = "2.3.2", default-features = false, features = ["alloc"] }
 reqwest = { version = "0.13.5", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["std"] }
@@ -256,7 +258,7 @@ tokio-util = { version = "0.7.20", default-features = false, features = ["codec"
 # --- [SESSION]
 
 jsonrpsee-types = { version = "0.26.2", default-features = false }
-rmcp = { version = "=3.17.0", default-features = false, features = ["local", "server", "transport-io"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["local", "server", "transport-async-rw"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 
 # --- [EVENTS]

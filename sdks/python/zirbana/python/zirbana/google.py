@@ -9,7 +9,7 @@ __all__ = ["cloud_sql", "compute", "dns", "instance", "vpc"]
 def compute(*, credential: str | None | EllipsisType = ..., machine_type: str, project: str, zone: str) -> zirbana.CapacityGoogleCompute:
     return zirbana._values.written({"google.compute": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "machineType": machine_type, "project": project, "zone": zone}})
 
-def cloud_sql(*, credential: str | None | EllipsisType = ..., project: str, region: str, tier: str) -> zirbana.FormGoogleCloudSql:
+def cloud_sql(*, credential: str | None | EllipsisType = ..., project: str, region: str, tier: str) -> zirbana.HostedServiceGoogleCloudSql:
     return zirbana._values.written({"google.cloudSql": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "project": project, "region": region, "tier": tier}})
 
 def vpc(project: str, /, *, credential: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ...) -> zirbana.NetworkProviderGoogleVpc:
@@ -22,7 +22,7 @@ def dns(domain: str, /, *, credential: str | None | EllipsisType = ..., managed_
     """A Cloud DNS managed zone in its Google Cloud project.
 
     Args:
-        domain: The identity of the zone, including its domain.
+        domain: Zone domain, serialized as `zone:<domain>`.
         managed_zone: The managed zone name or ID inside the project.
     """
     return zirbana._values.written({"google.dns": {"id": zirbana.ZoneId(zirbana._values.named("zone", domain, "google.dns", "domain")), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "managedZone": managed_zone, "project": project}})

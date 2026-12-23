@@ -14,15 +14,23 @@ use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
 #[async_trait(?Send)]
 impl PeeringProvider for Pair<Networks> {
-    async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> { self.find().await?.map(|(native, _)| self.link(&native)).transpose().map(|link| vec![link]) }
+    async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> { self.find().await?.map(|(native, ..)| self.link(&native)).transpose().map(|link| vec![link]) }
 
     async fn connect(&self, _: usize, pending: Option<&PeeringLink>, request: Uuid) -> Result<Outcome<PeeringLink>, ProviderError> {
-        let native = match (pending, self.find().await?) {
-            (Some(link), Some((_, accepter))) => {
-                let acceptance = accepter.client.accept_vpc_peering_connection().vpc_peering_connection_id(&link.identity);
-                acceptance.send().await.map_err(write_error("accept the VPC peering"))?.vpc_peering_connection
+        let native = match self.find().await? {
+            Some((native, _, accepter)) => {
+                let current = self.link(&native)?;
+                match pending {
+                    Some(held) if held.identity != current.identity => return Err(refused(&self.name, "the VPC peering changed before it could be accepted")),
+                    Some(_) if current.state == PeeringState::PendingAcceptance =>
+                        accepter.client.accept_vpc_peering_connection().vpc_peering_connection_id(&current.identity).send().await.map_err(write_error("accept VPC peering"))?.vpc_peering_connection,
+                    Some(_) => return Ok(Outcome::Ready(current)),
+                    None if current.owned => return Ok(Outcome::Ready(current)),
+                    None => return Err(refused(&self.name, "the VPC peering has another owner")),
+                }
             }
-            _ => {
+            None if pending.is_some() => return Err(refused(&self.name, "the VPC peering disappeared before it could be accepted")),
+            None => {
                 let [(requester, local), (accepter, remote)] = &self.sides;
                 let creation = requester.once.create_vpc_peering_connection().vpc_id(&local.id).peer_vpc_id(&remote.id).peer_region(self.region(accepter)?);
                 let creation = creation.peer_owner_id(account_id(&accepter.config).await?).tag_specifications(owner_tags(&self.name, ResourceType::VpcPeeringConnection, request));
@@ -33,8 +41,12 @@ impl PeeringProvider for Pair<Networks> {
     }
 
     async fn disconnect(&self, _: usize, link: &PeeringLink, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let [(requester, _), _] = &self.sides;
-        requester.client.delete_vpc_peering_connection().vpc_peering_connection_id(&link.identity).send().await.map(|_| None).map_err(write_error("delete the VPC peering"))
+        match self.find().await? {
+            Some((native, requester, _)) if native.vpc_peering_connection_id() == Some(&link.identity) =>
+                requester.client.delete_vpc_peering_connection().vpc_peering_connection_id(&link.identity).send().await.map(|_| None).map_err(write_error("delete the VPC peering")),
+            Some(_) => Err(refused(&self.name, "the VPC peering changed before it could be deleted")),
+            None => Ok(None),
+        }
     }
 }
 
@@ -51,10 +63,10 @@ impl Pair<Networks> {
         Ok(PeeringLink { identity, state, owned: is_owned(native.tags(), &self.name) })
     }
 
-    async fn find(&self) -> Result<Option<(VpcPeeringConnection, &Networks)>, ProviderError> {
+    async fn find(&self) -> Result<Option<(VpcPeeringConnection, &Networks, &Networks)>, ProviderError> {
         let [left, right] = &self.sides;
         let (forward, reverse) = join(self.requested(left, right), self.requested(right, left)).await;
-        let found = forward?.into_iter().map(|native| (native, &right.0)).chain(reverse?.into_iter().map(|native| (native, &left.0)));
+        let found = forward?.into_iter().map(|native| (native, &left.0, &right.0)).chain(reverse?.into_iter().map(|native| (native, &right.0, &left.0)));
         found.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, &self.name))
     }
 

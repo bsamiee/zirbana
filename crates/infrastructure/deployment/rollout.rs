@@ -15,8 +15,7 @@ use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
-use zirbana_docker::{Daemon, Docker, Label, Project};
-use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_docker::{Daemon, Docker, Label};
 use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
 use zirbana_state::environment::{DeploymentIdentity, StateBasis};
@@ -27,8 +26,8 @@ use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::application::seeds;
 use crate::development::guest;
-use crate::host::paths::{EngineHome, Location};
-use crate::host::{Host, Run, lock, processors};
+use crate::host::paths::EngineHome;
+use crate::host::{Host, Run, processors};
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
@@ -129,10 +128,6 @@ impl fmt::Display for Applied {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn holding_project(home: EngineHome<'_>, project: &Project) -> Result<Lock, DeploymentError> {
-    lock(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await
-}
-
 pub(crate) async fn applied_services(
     (docker, daemon): (&Docker, &Daemon),
     (document, host): (&Document, &Host),
@@ -167,7 +162,7 @@ pub(crate) async fn applied_services(
         };
         let durable = observed.containers.iter().filter_map(|container| {
             let labels = labels(container);
-            (labelled(labels, WorkloadLabel::Member).is_some() && labelled(labels, Label::Session).is_none()).then(|| name_of(container).map(str::to_owned)).flatten()
+            (labelled(labels, WorkloadLabel::ServiceEngine).is_some() && labelled(labels, Label::Session).is_none()).then(|| name_of(container).map(str::to_owned)).flatten()
         });
         let durable = durable.collect();
         let lifetime = match plan {
@@ -207,14 +202,12 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         let services = Services::resolve(&host.root, &project, &resources.instances, &document.local.postgres, bound).await?;
         let (mut report, reached) = Box::pin(local(document, host, &resources, bound, Mode::Apply)).await?;
         report.services = services.names().cloned().collect();
-        let holding = match reached {
-            Some(_) => Some(holding_project(EngineHome::User(&host.home), &project).await?),
-            None if resources.containers.is_empty() && resources.instances.is_empty() => None,
-            None => return Err(guest::stopped(EngineHome::User(&host.home)).into()),
-        };
+        if reached.is_none() && !(resources.containers.is_empty() && resources.instances.is_empty()) {
+            return Err(guest::stopped(EngineHome::User(&host.home)).into());
+        }
         let mut plan = Plan::local(document, &resources, &report, None);
         let Local { install, daemons, .. } = report;
-        host.register(&project)?;
+        let holding = host.register(&project).await?;
         install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
         let services = async {
             match reached {

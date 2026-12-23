@@ -16,9 +16,9 @@ use zirbana_accounts::Progress;
 use zirbana_compute::Lookup;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_docker::{Daemon, Docker, Project};
-use zirbana_edge::tunnels::{Status, Tunnel};
-use zirbana_edge::{CacheRules, Tunnels};
-use zirbana_placement::catalog::Member;
+use zirbana_edge::cloudflare::{CacheRules, Tunnels};
+use zirbana_edge::{Status, Tunnel};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
@@ -34,7 +34,7 @@ use crate::record::Deployed;
 #[derive(Debug)]
 struct Connector {
     token: SecretString,
-    tunnel: Tunnel,
+    tunnel: Tunnel<Uuid>,
     routes: Vec<Route>,
 }
 
@@ -61,7 +61,7 @@ pub(super) async fn published(
             env: Some(vec![format!("TUNNEL_TOKEN={}", connector.token.expose_secret())]),
             ..ContainerCreateBody::default()
         };
-        gateway.converge(daemon, &connector_name(&gateway.name, connector.tunnel.id), Member::Cloudflared, body).await?;
+        gateway.converge(daemon, &connector_name(&gateway.name, connector.tunnel.id), ServiceEngine::Cloudflared, body).await?;
         serve(gateway, &connector, claim, revision, accounts, deadline).await?;
     }
     Ok(())
@@ -108,7 +108,7 @@ async fn serve(gateway: &Gateway<'_>, connector: &Connector, claim: &mut Claim<'
     Ok(())
 }
 
-async fn allocate(tunnels: &Tunnels, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<Option<Tunnel>, DeploymentError> {
+async fn allocate(tunnels: &Tunnels, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<Option<Tunnel<Uuid>>, DeploymentError> {
     let steps = Steps::of(
         async |lookup| read(tunnels, lookup).await,
         |found, _| found.is_some(),
@@ -118,7 +118,7 @@ async fn allocate(tunnels: &Tunnels, target: &OperationTarget, run: &mut Provisi
     run.ensure((target, OperationAction::Create, false), steps).await
 }
 
-async fn read(tunnels: &Tunnels, lookup: Option<Lookup<'_>>) -> Result<Option<Tunnel>, DeploymentError> {
+async fn read(tunnels: &Tunnels, lookup: Option<Lookup<'_>>) -> Result<Option<Tunnel<Uuid>>, DeploymentError> {
     Ok(match lookup {
         None => None,
         Some(Lookup::Id(id)) => tunnels.read(id.parse().map_err(io::Error::other)?).await?,
@@ -126,7 +126,7 @@ async fn read(tunnels: &Tunnels, lookup: Option<Lookup<'_>>) -> Result<Option<Tu
     })
 }
 
-pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<(Tunnels, Tunnel)>, DeploymentError> {
+pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<(Tunnels, Tunnel<Uuid>)>, DeploymentError> {
     let (OperationTarget::Tunnel { account, .. }, Some(held)) = (target, allocation(state, target)?) else { return Ok(None) };
     let client = account_client(named, accounts, *account).await?.ok_or_else(|| refused(target, "has no recorded declaration"))?;
     Ok(read(&client, Some(held.lookup())).await?.map(|tunnel| (client, tunnel)))
@@ -163,7 +163,7 @@ pub(crate) async fn remove<'docker>(
 
 fn connector_name(gateway: &str, tunnel: Uuid) -> String { format!("{gateway}-{tunnel}") }
 
-async fn account_client(named: &Environment, accounts: &Accounts, account: Uuid) -> Result<Option<Tunnels>, DeploymentError> {
+pub(crate) async fn account_client(named: &Environment, accounts: &Accounts, account: Uuid) -> Result<Option<Tunnels>, DeploymentError> {
     let routes = named.routes.iter().filter_map(|route| match (&route.edge, route.zone.as_ref().or(named.zone.as_ref())) {
         (Some(Edge::Tunnel(tunnel)), Some(zone)) => Some((zone, tunnel)),
         _ => None,

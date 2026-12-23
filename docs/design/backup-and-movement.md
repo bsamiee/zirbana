@@ -1,119 +1,60 @@
 # [BACKUP_AND_MOVEMENT]
 
-Copies of stored data, recovery to a time, and moves between machines, versions and suppliers.
+Retained copies and transfers preserve data, service identity and access. The [archive](../../crates/storage/backup/README.md) and [deployment](../../crates/infrastructure/deployment/README.md) packages describe current archive and restore operations. All-store recovery and cutover follow the target contract below.
 
-## [01]-[REQUEST]
+## [01]-[BACKUP_POLICY]
 
-```ts
-environment('production', {
-    services: { postgres: selfHosted.postgres({ on: [db1, db2] }) },
-    backup: { every: '6h', keep: '30d', to: backblaze.b2({ bucket: 'studio-backup' }) },
-    maintenance: { days: ['sun'], start: '02:00', end: '05:00', zone: 'Europe/Berlin' },
-});
-```
+`backup` sets the schedule, retention, destination and recovery requirements. A service can override it. Durable production data gets a backup by default. Use independently owned local storage when no destination is stated. Prefer another eligible machine if available and report any shared disk, host or site failure domain. A requirement for an independent copy or locked retention needs an eligible destination. Local sessions and previews can use ephemeral data. Their disposition remains explicit.
 
-- Every environment with stored data has backups. Omitted fields give `every: '1d'` and `keep: '7d'`
-- Omitted `to` uses self-hosted object storage on a machine that holds none of the sources, and plans name a failure domain they share
-- Local sessions and previews keep no backup
-- `to` takes any supplier of `bucket` and is independent of the ones used for uploads and state
-- Service values take `backup` to differ from their environment
+Application buckets, deployment state and backup repositories have separate owners, credentials and retention policies. Repositories record format, native source identity, completed copy, timeline or snapshot point and dependencies. A partial copy cannot evict a recoverable one. Schedules run with the data or the hosted controller, independently of the initiating connection.
 
-## [02]-[COPIES]
+## [02]-[METHODS]
 
-| [INDEX] | [STORE]                | [METHOD]                                                           | [RECOVERS_TO]               |
-| :-----: | :--------------------- | :----------------------------------------------------------------- | :-------------------------- |
-|  [01]   | Self-hosted PostgreSQL | Archived WAL, weekly full, incremental each `every`, by pgBackRest | Any archived commit         |
-|  [02]   | Hosted PostgreSQL      | Supplier's own archive, and `pg_dump -Fc` each `every`             | Supplier's window, dumps    |
-|  [03]   | Key-value store        | `valkey-cli --rdb`, or the supplier's snapshot export              | Each copy                   |
-|  [04]   | ClickHouse             | `BACKUP DATABASE` with `base_backup`, weekly full                  | Each copy                   |
-|  [05]   | Bucket                 | Changed objects, then a dated listing of every key                 | Each listing                |
-|  [06]   | Volume of a container  | Freeze, reflink clone, thaw, upload                                | Each copy, as after a crash |
-|  [07]   | Cache, search index    | None                                                               | Rebuilt                     |
+| [INDEX] | [STORE]                 | [COPY_AND_RECOVERY_BOUNDARY]                                   |
+| :-----: | :---------------------- | :------------------------------------------------------------- |
+|  [01]   | Self-hosted PostgreSQL  | Physical base and continuous WAL, with logical export option   |
+|  [02]   | Hosted PostgreSQL       | Native recovery window and independent logical export          |
+|  [03]   | Durable key-value       | RDB, AOF-compatible image or provider snapshot                 |
+|  [04]   | ClickHouse              | Native backups with table and shard consistency boundaries     |
+|  [05]   | Bucket                  | Manifest of selected keys and versions at a consistent point   |
+|  [06]   | Mounted filesystem      | Snapshot with an explicit application consistency level        |
+|  [07]   | Embedded database       | Native online backup or application quiesce and file copy      |
+|  [08]   | Cache or derived index  | Rebuild from its recorded input                                |
+|  [09]   | Work and retained log   | Native store copy with job state, receipts and cursors         |
+|  [10]   | Directory and relations | Native export with principals, group and relationship mappings |
 
-Timers on the machine holding the data run copies and write straight to the destination, with the computer that applied switched off. Controllers run them for hosted suppliers.
+SQLite uses its online backup API or an equivalent consistent copy. A filesystem snapshot can capture an intermediate application state. Paginated object listings can observe different states under concurrent writes. Use native versions, a consistent inventory with a change log, or a write fence. ClickHouse exports record source cutoff and position per shard. Read PostgreSQL native recovery windows from the supplier. Retained dumps provide discrete restore points.
 
-- `apply` writes the timer and the destination's key, in a file `root` alone reads. Without a stated key a machine uses its cloud identity
-- Copies have until the next one is due. An interrupted copy is discarded by the next, and changes to the environment never wait for one
-- Timers leave with their policy, their last database or `destroy --workloads`
+Self-hosted PostgreSQL archives WAL with pgBackRest where selected. A continuous recovery interval needs every segment and unexpired base. Report archive lag and gaps, with the most recent confirmed recoverable position. A gap changes the recovery window until a newer recoverable base completes. Retention follows dependency chains through incrementals, archived WAL and timelines. [pgBackRest user guide](https://pgbackrest.org/user-guide.html)
 
-### [02.1]-[POSTGRESQL_ARCHIVE]
+## [03]-[RETENTION_AND_RESTORE]
 
-- `archive_command` pushes each segment, and `archive_timeout` closes one at least each 60 seconds
-- `archive-push-queue-max` equals the volume's spare room. Past it pgBackRest drops WAL, recovery to a time stops at the gap, and a full backup starts
-- `repo1-block` and `repo1-bundle` are on, and `repo1-cipher-type=aes-256-cbc` takes a passphrase kept in state
-- `verify` runs after each backup, and `expire` runs only after it passes
-- Standbys take the copy where one streams
+Write credentials can create archives under their scope. Separate credentials manage retention and recovery. A lock protects the completed archive and dependencies for the requested interval. A mutable backup index needs a format or storage area compatible with the destination policy. Observed lock, archive age, size and checksum are separate facts. Calculate expiration against the final archive that depends on an object.
 
-Recovery windows of hosted suppliers, read from their API at plan:
+Restore verification starts on isolated capacity, reads only the destination and disables outbound work and publication. Compare the content the backup format guarantees, including native catalog, role and extension state, object versions and source position. Report skipped, failed and successful restores separately. Schedule them under the recovery policy and alert when its evidence expires. Report an unverified restore when the destination or machine cannot hold a trial copy.
 
-| [INDEX] | [SUPPLIER]            | [WINDOW]                                         | [RESTORES_INTO]           |
-| :-----: | :-------------------- | :----------------------------------------------- | :------------------------ |
-|  [01]   | RDS                   | 0 to 35 days, 1 when the API request states none | New instance              |
-|  [02]   | Cloud SQL             | 7 days, 35 on Enterprise Plus                    | New instance              |
-|  [03]   | Azure Flexible Server | 7 to 35 days                                     | New server                |
-|  [04]   | DigitalOcean          | 7 days                                           | New cluster               |
-|  [05]   | Neon                  | 6 hours Free, 7 days Launch, 30 days Scale       | Branch                    |
-|  [06]   | Supabase              | By add-on, daily copies otherwise                | Same project, new project |
+Operator restores plan a new target and recovered position before replacing a live service. Preserve former data through its retention period. Stop writers, reconcile replays and publish the recovered target after observing its result. Report recovered time and position per store. List later commits in independent stores and external effects such as mail, payments and queued work for reconciliation.
 
-`keep` sets the supplier's window up to its limit, and dumps in the destination cover the rest.
+## [04]-[CUTOVER]
 
-### [02.2]-[PROTECTION]
+| [INDEX] | [STEP]  | [EFFECT]                                                |
+| :-----: | :------ | :------------------------------------------------------ |
+|  [01]   | Prepare | Create target with compatible API, schema and access    |
+|  [02]   | Copy    | Capture a consistent position and follow later writes   |
+|  [03]   | Fence   | Pause source writers and obtain the final position      |
+|  [04]   | Compare | Bring target to that position and reconcile differences |
+|  [05]   | Switch  | Change bindings and allow writes at the target          |
+|  [06]   | Retain  | Keep source recoverable until its declared retirement   |
 
-Production credentials can add copies and destroy none:
-- S3 and B2 use versioning with governance-mode Object Lock, Cloud Storage a retention policy, Azure version-level immutability
-- R2 takes a lock rule for each finished prefix, since a rule over the bucket refuses pgBackRest's rewrite of `backup.info`
-- Locks last `keep` and one full-backup interval, since an incremental needs its base
-- Destinations without a lock are named in the plan with what a stolen key could delete
+Plans state transfer size, catch-up evidence, target headroom, transfer charge, expected write pause and coverage gaps. Lossless moves preserve all data and metadata required by their contract. Keep the original usable until a supported move is ready. Resume interrupted moves from observed positions and fence receipts. If comparison fails before target writes begin, lift the source fence. After target writes begin, reversal requires a reverse transfer or restore.
 
-## [03]-[VERIFIED_RESTORES]
+## [05]-[POSTGRESQL_TRANSFER]
 
-Controllers restore the newest copy of each store daily, from the destination alone, on a machine that holds no source:
+| [INDEX] | [PAIR]                              | [METHOD]                               |
+| :-----: | :---------------------------------- | :------------------------------------- |
+|  [01]   | Compatible physical targets         | Base copy and WAL follow               |
+|  [02]   | Different suppliers or versions     | Logical publication and subscription   |
+|  [03]   | Objects outside logical replication | Separate copy under the final fence    |
+|  [04]   | Target without logical access       | Consistent dump and restore with pause |
 
-| [INDEX] | [STORE]    | [COMPARES]                                                                    |
-| :-----: | :--------- | :---------------------------------------------------------------------------- |
-|  [01]   | PostgreSQL | Row counts, extensions, roles and settings, and `pg_amcheck --heapallindexed` |
-|  [02]   | Key-value  | `DBSIZE` against the snapshot                                                 |
-|  [03]   | ClickHouse | `CHECK TABLE` for each table                                                  |
-|  [04]   | Bucket     | Size and `ETag` of a sample and the full key list                             |
-
-Restored servers run `--archive-mode=off` and never write to the repository they read. Copies overdue by more than their longest measured run, or a day without a verified restore, raise a page. Environments with one machine run the comparison there at low priority, and a store larger than free disk is named unverified.
-
-## [04]-[RESTORES]
-
-`zirbana restore production orders --to 2027-03-01T09:15:00Z` plans first and lists what the past cannot hold: jobs other databases completed, charges and mail sent, users added since.
-
-1. Create a new server or database beside the live one and recover it to the time
-2. Compare its schema with the definition
-3. Stop writers and swap names, the live database becoming `orders_before_<time>`. Hosted instances swap endpoints
-4. Start writers, and let queues repeat sends the recovered database lacks
-5. Keep the former database until an operator deletes it
-
-One database of a shared server is recovered through a side server and `pg_dump`. Buckets are recovered into a new bucket. Restoring an environment restores each store to its nearest point at or before the time, and prints every point, since separate stores share no instant.
-
-## [05]-[MOVES]
-
-Changed suppliers, regions, machines or majors produce a move with no further declaration:
-
-| [INDEX] | [STEP]  | [ENGINE]                                                         | [WRITES]  | [REVERSAL]                  |
-| :-----: | :------ | :--------------------------------------------------------------- | :-------- | :-------------------------- |
-|  [01]   | Prepare | Creates the target, its roles, extensions and schema             | Continue  | Delete target               |
-|  [02]   | Copy    | Transfers data, then follows changes until lag is seconds        | Continue  | Delete target               |
-|  [03]   | Fence   | Revokes writes at the source and ends sessions, in `maintenance` | Stopped   | Lift fence                  |
-|  [04]   | Compare | Drains the last changes and compares both sides                  | Stopped   | Lift fence, source is whole |
-|  [05]   | Switch  | Replaces variables, restarts processes, opens the target         | At target | Reverse move                |
-|  [06]   | Retain  | Keeps the source closed and backed up                            | At target | Operator deletes the source |
-
-Plans print method, bytes, predicted pause and step 4 as the last point of free return. PostgreSQL methods follow the pair:
-
-| [INDEX] | [PAIR]                                    | [METHOD]                                                             |
-| :-----: | :---------------------------------------- | :------------------------------------------------------------------- |
-|  [01]   | Self-hosted servers of one major          | Standby on the target, promoted at the switch                        |
-|  [02]   | Different suppliers or majors             | Publication for all tables, subscription at the target               |
-|  [03]   | Large objects, unlogged or keyless tables | `pg_dump` and `pg_restore` inside the fence, with the pause it takes |
-
-- Sequences copy by `REFRESH SEQUENCES` where both servers run 19 or later, else by `last_value` and `is_called` with `setval`
-- Schema changes to the source wait until the move ends
-- Failed comparisons lift the fence and name each difference
-- Interrupted moves continue at the first step without an outcome
-- Moves whose every method loses something are refused with what would be lost
-- Targets missing an extension, a setting or a major refuse the plan before anything is created
+Logical moves coordinate schema, roles, extensions, collations, large objects, unlogged tables, replica identity, sequences and job state. Refresh published sequences at cutover where supported. Otherwise transfer their exact final values under the write fence. Compatible SQL alone cannot prove that both providers support the required replication mode. Apply final schema and privilege changes before enabling the target. [PostgreSQL logical replication restrictions](https://www.postgresql.org/docs/19/logical-replication-restrictions.html)

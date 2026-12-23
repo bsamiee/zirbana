@@ -8,7 +8,7 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start
 use zirbana::container::{Container, Lifetime};
 use zirbana::daemon::{Daemon, Limits, Scope};
 use zirbana::errors::{Refusal, Site, grouped};
-use zirbana::service::Thing;
+use zirbana::hosting::WorkloadSelector;
 
 use crate::resources::Os;
 
@@ -56,7 +56,7 @@ pub(crate) fn kept<On>(
     daemons: &[Daemon],
     os: Os,
     scope: Scope,
-    land: impl Fn(Thing) -> Result<On, Refusal>,
+    place: impl Fn(WorkloadSelector) -> Result<On, Refusal>,
 ) -> (Vec<Container<Supervision<Start, Restart, NonZero<u16>>, On>>, Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, On>>, Vec<Refusal>) {
     let filled = |stated: Supervision, start: Start, restart: Restart| Supervision { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
     let containers = containers.iter().cloned().map(|stated| {
@@ -65,7 +65,7 @@ pub(crate) fn kept<On>(
             Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable => (Start::Boot, Restart::Always),
         };
         let keep = Supervisor::Docker.keeps(&Site::from(&stated.id), filled(stated.keep, start, restart), stated.port);
-        settled(keep, land(Thing::Container(stated.id.clone())), None).map(|(keep, on)| Container { keep, on, ..stated })
+        settled(keep, place(WorkloadSelector::Container(stated.id.clone())), None).map(|(keep, on)| Container { keep, on, ..stated })
     });
     let scopes = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| (&daemon.id, [daemon.scope.unwrap_or(scope)])));
     let daemons = daemons.iter().cloned().map(|stated| {
@@ -92,7 +92,7 @@ pub(crate) fn kept<On>(
         let owned = [misstarted.then_some(&["keep", "start"][..]), (user && stated.user.is_some()).then_some(&["user"])];
         let at = Site::from(&stated.id);
         let refused = owned.into_iter().chain(hosted).flatten().map(|field| supervisor.refuse(&at, field));
-        settled(supervisor.keeps(&at, kept, None), land(Thing::Daemon(stated.id.clone())), refused).map(|(keep, on)| Daemon { keep, scope, on, ..stated })
+        settled(supervisor.keeps(&at, kept, None), place(WorkloadSelector::Daemon(stated.id.clone())), refused).map(|(keep, on)| Daemon { keep, scope, on, ..stated })
     });
     let (containers, held): (Vec<_>, Vec<_>) = containers.partition_result();
     let (daemons, refused): (Vec<_>, Vec<_>) = daemons.partition_result();

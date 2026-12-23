@@ -8,6 +8,7 @@ use zirbana::app::App;
 use zirbana::app::process::{Attempts, Once, Ready, Restart, Start, Stop, Supervision};
 use zirbana::app::source::Source;
 use zirbana::environment::{BackupPolicy, Environment, Scheduling};
+use zirbana::hosting::{HostedService, Move, ServiceKind};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::provider::ExistingBucket;
@@ -15,15 +16,14 @@ use zirbana::quantities::{Days, Duration};
 use zirbana::reference::{Id, Kind, Owner, ProcessReference};
 use zirbana::resource::postgres::{Extension, Setting, Structure};
 use zirbana::route::{Edge, Target, Visibility};
-use zirbana::service::{Form, Move, ServiceKind};
 use zirbana_docker::projects::Observation;
 use zirbana_lima::Change;
-use zirbana_placement::catalog::{Member, Routing, interface, major, ports};
+use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{AddressedRoute, Candidates, Placement};
 use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
-use zirbana_placement::services::{Home, Hosting, Instance, Share, ShareKind, Work};
+use zirbana_placement::services::{DeliveryMode, Hosting, Instance, MessageBinding, Share, ShareKind};
 use zirbana_registry::PinnedImage;
 use zirbana_state::environment::StateBasis;
 
@@ -179,8 +179,8 @@ pub struct Service {
     pub name: Name,
     pub category: ServiceKind,
     pub on: Option<Name>,
-    pub form: Option<Form>,
-    pub member: Option<Member>,
+    pub offering: Option<HostedService>,
+    pub engine: Option<ServiceEngine>,
     pub major: Option<NonZero<u16>>,
     pub r#move: Option<Move>,
     pub bridge: BTreeMap<NonZero<u16>, String>,
@@ -207,8 +207,8 @@ pub enum SharePolicy {
         settings: BTreeMap<String, Setting>,
         structure: Option<Structure>,
         limits: zirbana::resource::postgres::Limits,
-        queues: Vec<WorkHome>,
-        streams: Vec<WorkHome>,
+        queues: Vec<MessageRoute>,
+        streams: Vec<MessageRoute>,
     },
     Bucket {
         public: bool,
@@ -220,10 +220,10 @@ pub enum SharePolicy {
 }
 
 #[derive(Debug, Serialize)]
-pub struct WorkHome {
+pub struct MessageRoute {
     pub name: String,
     #[serde(flatten)]
-    pub home: Destination,
+    pub destination: Destination,
 }
 
 #[derive(Debug, Serialize)]
@@ -348,20 +348,20 @@ impl Plan {
             .iter()
             .map(|app| {
                 let selected = bindings.needed(app);
-                (app.id.name().clone(), selected.into_iter().map(Instance::<Member>::name).cloned().collect())
+                (app.id.name().clone(), selected.into_iter().map(Instance::<ServiceEngine>::name).cloned().collect())
             })
             .collect();
-        let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::<Member>::name).cloned();
+        let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::<ServiceEngine>::name).cloned();
         let instances = resources
             .instances
             .iter()
             .map(|instance| {
-                let (name, member) = (instance.name(), instance.placed);
+                let (name, engine) = (instance.name(), instance.placed);
                 let (bridge, proxy) = match interface(instance.category).routing {
-                    Routing::Direct => (bridge(name, member), None),
+                    Routing::Direct => (bridge(name, engine), None),
                     Routing::Proxied => (BTreeMap::new(), proxy.clone()),
                 };
-                Service { bridge, proxy, ..service(instance, Some(member), None, None, Some(major(member))) }
+                Service { bridge, proxy, ..service(instance, Some(engine), None, None, Some(major(engine))) }
             })
             .collect();
         let (containers, daemons) = units(resources, |()| None);
@@ -427,11 +427,11 @@ impl Plan {
             .instances
             .iter()
             .map(|instance| {
-                let (member, on, form) = match &instance.placed.form {
-                    Hosting::Machine { member, on } => (Some(*member), machine(on), None),
-                    Hosting::Provider(form) => (None, None, Some(form.clone())),
+                let (engine, on, offering) = match &instance.placed.hosting {
+                    Hosting::Machine { engine, on } => (Some(*engine), machine(on), None),
+                    Hosting::Provider(offering) => (None, None, Some(offering.clone())),
                 };
-                Service { r#move: instance.placed.r#move, ..service(instance, member, on, form, instance.placed.major.or_else(|| member.map(major))) }
+                Service { r#move: instance.placed.r#move, ..service(instance, engine, on, offering, instance.placed.major.or_else(|| engine.map(major))) }
             })
             .collect();
         let (containers, daemons) = units(&placement.resources, machine);
@@ -548,31 +548,31 @@ fn units<M, P>(resources: &Resources<M, P>, machine: impl Fn(&M) -> Option<Name>
     (containers, daemons)
 }
 
-fn service<P>(instance: &Instance<P>, member: Option<Member>, on: Option<Name>, form: Option<Form>, major: Option<NonZero<u16>>) -> Service {
-    let ready = member.map_or_else(Default::default, readiness);
+fn service<P>(instance: &Instance<P>, engine: Option<ServiceEngine>, on: Option<Name>, offering: Option<HostedService>, major: Option<NonZero<u16>>) -> Service {
+    let ready = engine.map_or_else(Default::default, readiness);
     Service {
         id: instance.declared().cloned(),
         name: instance.name().clone(),
         category: instance.category,
         on,
-        form,
-        member,
+        offering,
+        engine,
         major,
         r#move: None,
         bridge: BTreeMap::new(),
         proxy: None,
         ready,
-        shares: instance.shares.iter().map(|share| owned(share, member == Some(Member::Postgres))).collect(),
+        shares: instance.shares.iter().map(|share| owned(share, engine == Some(ServiceEngine::Postgres))).collect(),
     }
 }
 
-fn bridge(name: &Name, member: Member) -> BTreeMap<NonZero<u16>, String> {
-    ports(member)
+fn bridge(name: &Name, engine: ServiceEngine) -> BTreeMap<NonZero<u16>, String> {
+    ports(engine)
         .iter()
         .enumerate()
         .map(|(index, &port)| {
-            let host = match (member, index) {
-                (Member::Postgres, 1) => format!("{name}-{POOLER}"),
+            let host = match (engine, index) {
+                (ServiceEngine::Postgres, 1) => format!("{name}-{POOLER}"),
                 _ => name.to_string(),
             };
             (port, host)
@@ -580,26 +580,26 @@ fn bridge(name: &Name, member: Member) -> BTreeMap<NonZero<u16>, String> {
         .collect()
 }
 fn owned(share: &Share, postgres: bool) -> Owned {
-    let Share { owner, kind, spelling, replicas } = share;
+    let Share { owner, kind, native_name, replicas } = share;
     let mut roles_by_use = BTreeMap::new();
     let kind = match kind {
         ShareKind::Database { extensions, settings, structure, limits, queues, streams } => {
             if postgres {
-                let read = engine_role(spelling, EngineRole::Reader);
-                let migration = structure.as_ref().map(|_| vec![engine_role(spelling, EngineRole::Migrator)]);
+                let read = engine_role(native_name, EngineRole::Reader);
+                let migration = structure.as_ref().map(|_| vec![engine_role(native_name, EngineRole::Migrator)]);
                 let (queues, _) = queue_definitions(queues, streams);
-                roles_by_use.extend([Some(("writer", vec![spelling.clone()])), Some(("reader", vec![read])), migration.map(|roles| ("migration", roles))].into_iter().flatten());
-                let mut roles = roles(spelling, &queues);
+                roles_by_use.extend([Some(("writer", vec![native_name.clone()])), Some(("reader", vec![read])), migration.map(|roles| ("migration", roles))].into_iter().flatten());
+                let mut roles = roles(native_name, &queues);
                 roles_by_use.extend(roles.next().map(|mover| ("mover", vec![mover])));
                 let senders = roles.collect::<Vec<_>>();
                 roles_by_use.extend((!senders.is_empty()).then_some(("senders", senders)));
             }
-            let work = |Work { name, home }: &Work| {
-                let home = match home {
-                    Home::Here { retention, partition: _, size: _, senders } => Destination::Stored { retention: *retention, senders: senders.keys().map(ToString::to_string).collect() },
-                    Home::There(app) => Destination::Forwarded { receiver: app.name().clone() },
+            let work = |MessageBinding { name, delivery }: &MessageBinding| {
+                let destination = match delivery {
+                    DeliveryMode::Stored { retention, partition: _, size: _, senders } => Destination::Stored { retention: *retention, senders: senders.keys().map(ToString::to_string).collect() },
+                    DeliveryMode::Forwarded(app) => Destination::Forwarded { receiver: app.name().clone() },
                 };
-                WorkHome { name: name.to_string(), home }
+                MessageRoute { name: name.to_string(), destination }
             };
             SharePolicy::Database {
                 extensions: extensions.clone(),
@@ -614,7 +614,7 @@ fn owned(share: &Share, postgres: bool) -> Owned {
         ShareKind::Prefix => SharePolicy::Prefix,
         ShareKind::Identity(_) => SharePolicy::Project,
     };
-    Owned { owner: owner.to_string(), name: spelling.clone(), replicas: *replicas, roles: roles_by_use, kind }
+    Owned { owner: owner.to_string(), name: native_name.clone(), replicas: *replicas, roles: roles_by_use, kind }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

@@ -82,7 +82,7 @@ impl RouteProvider for SubnetRoutes {
     async fn attachment(&self, _: &RouteTable, machines: &[Machine<'_>]) -> Result<Option<TableAttachment>, ProviderError> {
         let tagged = join_all(machines.iter().map(async |machine| self.member(*machine).await.map(|(instance, _)| instance.tags.is_some_and(|tags| tags.items.contains(&self.tag))))).await;
         let tagged = tagged.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(tagged.contains(&true).then(|| self.tagged(!tagged.contains(&false))))
+        Ok((tagged.is_empty() || tagged.contains(&true)).then(|| self.tagged(!tagged.contains(&false))))
     }
 
     async fn attach(&self, _: Option<&TableIdentity>, machines: &[Machine<'_>], request: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {

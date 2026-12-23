@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::{AddressFamily, AddressSource, Asset, AssetKey, Capacity, DiskPlacement, DiskSlot, DiskSnapshot, DiskSource, Machine, ProviderScope, Server, SnapshotSource};
 use zirbana::names::VariableName;
+use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Operation, Progress, ProviderError};
 use zirbana_compute::addresses::{self, Addresses};
 use zirbana_compute::disks::{Disk, Disks};
@@ -40,10 +41,16 @@ struct Host {
 impl Host {
     const fn machine(&self) -> MachineIdentity<'_> { MachineIdentity { id: self.identity.id.as_str(), immutable: self.identity.immutable.as_str(), owner: self.owner } }
 
-    fn recorded(machine: &Machine, state: &Snapshot<Deployed>) -> Option<Self> {
-        let held = state.contents.servers.get(machine.id.name())?;
-        let operation = held.operation.as_ref().and_then(|id| state.journal().get(id))?;
-        Some(Self { identity: Identity { id: held.id.clone()?, immutable: held.immutable_id.clone()? }, owner: Some(operation.request()) })
+    fn recorded(machine: &Id<{ Kind::Machine }>, state: &Snapshot<Deployed>) -> Option<Self> {
+        let held = state.contents.servers.get(machine.name())?;
+        let owner = match &held.operation {
+            Some(id) => {
+                let entry = state.journal().get(id)?;
+                (entry.outcome() == Some(&OperationOutcome::Applied)).then_some(Some(entry.request()))?
+            }
+            None => None,
+        };
+        Some(Self { identity: Identity { id: held.id.clone()?, immutable: held.immutable_id.clone()? }, owner })
     }
 }
 
@@ -106,9 +113,9 @@ impl<'definition> AssetWork<'definition> {
             Asset::Disk(_) => Provider::Disks(accounts.storage(capacity, group).await?),
             Asset::Snapshot(_) => Provider::Snapshots(accounts.storage(capacity, group).await?, source.clone()),
             Asset::Address(_) => Provider::Addresses(accounts.addresses(capacity, group).await?),
-            Asset::Image(_) => Provider::Images(accounts.storage(capacity, group).await?, Host::recorded(scope, state)),
+            Asset::Image(_) => Provider::Images(accounts.storage(capacity, group).await?, Host::recorded(&scope.id, state)),
         };
-        let holder = asset.attachment().and_then(|wanted| environment.machines.iter().find(|machine| machine.id == *wanted)).and_then(|machine| Host::recorded(machine, state));
+        let holder = asset.attachment().and_then(|machine| Host::recorded(machine, state));
         Ok(Self { asset, scope, accounts, placement, provider, source, holder, environment })
     }
 
@@ -136,7 +143,7 @@ impl<'definition> AssetWork<'definition> {
         }
     }
 
-    fn birth(&self) -> OperationAction {
+    fn acquisition(&self) -> OperationAction {
         match self.asset {
             Asset::Snapshot(DiskSnapshot { source: SnapshotSource::CopyDisk { .. }, .. }) | Asset::Image(_) => OperationAction::Capture,
             _ if self.native_id().is_some() => OperationAction::Adopt,
@@ -197,6 +204,11 @@ impl<'definition> AssetWork<'definition> {
                 };
                 addresses.create(family, self.holder.as_ref().map(Host::machine), owner).await
             }
+            (Asset::Address(_), Provider::Addresses(addresses)) => match found {
+                Some(found) if addresses.supports_adoption() => addresses.adopt(&found.identity, owner).await,
+                Some(_) => return Err(self.refuse("the address is already marked by another owner")),
+                None => return Err(self.refuse("the declared address was not found")),
+            },
             (Asset::Image(_), Provider::Images(images, machine)) => {
                 let machine = machine.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
                 self.stopped(self.scope, machine, "capture requires the recorded source machine to be stopped").await?;
@@ -207,14 +219,25 @@ impl<'definition> AssetWork<'definition> {
     }
 
     async fn delete(&self, found: &Observation<AssetDetails>, owner: Uuid, request: Uuid) -> Result<Submission, DeploymentError> {
-        let plain = Observation { owner: found.owner.or(Some(owner)), observed: (), identity: found.identity.clone(), revision: found.revision.clone(), ready: found.ready };
+        let plain = Observation { owner: self.provider_owner(owner), observed: (), identity: found.identity.clone(), revision: found.revision.clone(), ready: found.ready };
         Ok(match (&self.provider, found.observed.clone()) {
             (Provider::Disks(disks), AssetDetails::Disk(disk)) => disks.delete(&plain.map(|()| disk), request).await,
             (Provider::Snapshots(disks, source), _) => disks.delete_snapshot(source.as_ref().map(|(disk, _)| disk), &plain, request).await,
-            (Provider::Addresses(addresses), AssetDetails::Address(address)) => addresses.delete(&plain.map(|()| address), request).await,
+            (Provider::Addresses(addresses), AssetDetails::Address(address)) if plain.owner.is_some() || self.acquisition() == OperationAction::Create =>
+                addresses.delete(&plain.map(|()| address), request).await,
+            (Provider::Addresses(_), AssetDetails::Address(_)) => return Err(self.refuse("the provider cannot release an address borrowed by ID")),
             (Provider::Images(images, _), _) => images.delete(&plain, request).await,
             _ => return Err(self.refuse("the provider returned another kind of resource")),
         }?)
+    }
+
+    fn provider_owner(&self, owner: Uuid) -> Option<Uuid> {
+        match (&self.provider, self.acquisition()) {
+            (Provider::Addresses(addresses), OperationAction::Adopt) => addresses.supports_adoption().then_some(owner),
+            (Provider::Addresses(addresses), _) => addresses.marks_owners().then_some(owner),
+            (Provider::Snapshots(..), OperationAction::Adopt) => None,
+            _ => Some(owner),
+        }
     }
 
     fn steps<Reached, Send>(
@@ -238,10 +261,9 @@ impl<'definition> AssetWork<'definition> {
     // --- [CHANGES]
 
     async fn ensure(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
-        let is_marked = matches!(self.asset, Asset::Disk(_));
-        let ready = |found: Option<&Observation<AssetDetails>>, owner: Uuid| found.is_some_and(|found| found.ready && (!is_marked || found.owner == Some(owner)));
-        let steps = self.steps(self.birth(), ready, async |found: Option<&Observation<AssetDetails>>, owner: Uuid| self.create(found, owner).await)?;
-        run.ensure((&self.target(), self.birth(), false), steps).await
+        let ready = |found: Option<&Observation<AssetDetails>>, owner: Uuid| found.is_some_and(|found| found.ready && found.owner == self.provider_owner(owner));
+        let steps = self.steps(self.acquisition(), ready, async |found: Option<&Observation<AssetDetails>>, owner: Uuid| self.create(found, owner).await)?;
+        run.ensure((&self.target(), self.acquisition(), false), steps).await
     }
 
     async fn grow(&self, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
@@ -270,7 +292,8 @@ impl<'definition> AssetWork<'definition> {
         let action = self.attaches()?;
         let send = async |found: Option<&Observation<AssetDetails>>, request: Uuid| match (&self.provider, found) {
             (Provider::Disks(disks), Some(found)) => Ok(disks.attach(&found.identity, holder.machine(), slot.as_deref(), owner, request).await?),
-            (Provider::Addresses(addresses), Some(found)) => Ok(addresses.assign(&found.identity, holder.machine(), slot.as_deref(), request).await?),
+            (Provider::Addresses(addresses), Some(found)) =>
+                Ok(addresses.assign(&found.identity, holder.machine(), slot.as_deref(), owner.and_then(|owner| self.provider_owner(owner)), request).await?),
             _ => Err(self.refuse("the requested attachment has no observed asset")),
         };
         let steps = self.steps(action, |found: Option<&Observation<AssetDetails>>, _| found.is_some_and(|found| self.is_attached(found, &holder.identity.id)), send)?;
@@ -288,7 +311,14 @@ impl<'definition> AssetWork<'definition> {
 
     fn is_attached(&self, found: &Observation<AssetDetails>, machine: &str) -> bool {
         let wanted = interface(self.asset);
-        let at = |held: Option<&str>| wanted.as_deref().is_none_or(|wanted| held.is_some_and(|held| self.is_same(held, wanted)));
+        let at = |held: Option<&str>| {
+            wanted.as_deref().is_none_or(|wanted| {
+                held.is_some_and(|held| match &self.provider {
+                    Provider::Addresses(addresses) => addresses.matches_interface(wanted, held),
+                    _ => self.is_same(wanted, held),
+                })
+            })
+        };
         found.ready && found.observed.attachments().iter().any(|held| self.is_same(&held.machine, machine) && at(held.interface.as_deref()))
     }
 
@@ -308,14 +338,15 @@ impl<'definition> AssetWork<'definition> {
             _ => return Err(self.refuse("the resource has multiple provider attachments")),
         };
         let attached = journal.latest_where(&target, |id, entry| matches!(id.action, OperationAction::Attach | OperationAction::Assign) && entry.outcome() == Some(&OperationOutcome::Applied));
-        let previous = attached.and_then(|(_, entry)| entry.machine()).and_then(|id| self.environment.machines.iter().find(|machine| machine.id == *id));
+        let previous = attached.and_then(|(_, entry)| entry.machine());
         let Some(previous) = previous else {
             let unowned = self.asset.attachment().is_some().then(|| self.refuse("the resource is attached to a different machine whose attachment was never recorded"));
             return unowned.map_or(Ok(Some(found)), Err);
         };
         let host = Host::recorded(previous, run.state()).filter(|host| self.is_same(&host.identity.id, &writer.machine));
         let host = host.ok_or_else(|| self.refuse("the current machine differs from the recorded attachment"))?;
-        self.stopped(previous, &host, "the recorded machine must be stopped before moving its attachment").await?;
+        let location = self.environment.machines.iter().find(|machine| machine.id == *previous).unwrap_or(self.scope);
+        self.stopped(location, &host, "the recorded machine must be stopped before moving its attachment").await?;
         self.detach(run, Some((host, writer.interface))).await
     }
 
@@ -324,7 +355,8 @@ impl<'definition> AssetWork<'definition> {
         let owner = allocation(run.state(), &target)?.map(|held| held.owner);
         let send = async |found: Option<&Observation<AssetDetails>>, request: Uuid| match (&self.provider, found, &writer) {
             (Provider::Disks(disks), Some(found), Some((host, interface))) => Ok(disks.detach(&found.identity, host.machine(), interface.as_deref(), owner, request).await?),
-            (Provider::Addresses(addresses), Some(found), Some((host, interface))) => Ok(addresses.unassign(&found.identity, host.machine(), interface.as_deref(), request).await?),
+            (Provider::Addresses(addresses), Some(found), Some((host, interface))) =>
+                Ok(addresses.unassign(&found.identity, host.machine(), interface.as_deref(), owner.and_then(|owner| self.provider_owner(owner)), request).await?),
             _ => Err(self.refuse("its attachment changed during the request")),
         };
         let free = |found: Option<&Observation<AssetDetails>>, _| found.is_some_and(|found| found.ready && found.observed.attachments().is_empty());
@@ -463,7 +495,7 @@ pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim
         OperationAction::Grow => work.grow(&mut run).await,
         OperationAction::Attach | OperationAction::Assign => work.attach(&mut run).await,
         OperationAction::Detach => Ok(work.detach(&mut run, None).await?.is_some()),
-        action if action == work.birth() => Ok(work.ensure(&mut run).await?.is_some()),
+        action if action == work.acquisition() => Ok(work.ensure(&mut run).await?.is_some()),
         _ => Ok(false),
     }
 }

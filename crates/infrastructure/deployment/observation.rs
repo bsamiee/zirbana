@@ -69,16 +69,8 @@ pub async fn open(path: &Path, retention: Retention) -> Result<TelemetryStore, F
 
 pub async fn open_read_only(path: &Path) -> Result<TelemetryStore, Failure> { Ok(TelemetryStore::open_read_only(path).await?) }
 
-pub async fn open_checks(history: &Path) -> Result<MonitoringStore, Failure> { Ok(MonitoringStore::open(&checks_file(history)).await?) }
-
-pub async fn open_checks_read_only(history: &Path) -> Result<MonitoringStore, Failure> { Ok(MonitoringStore::open_read_only(&checks_file(history)).await?) }
-
-fn checks_file(history: &Path) -> PathBuf { history.with_extension("checks.sqlite3") }
-
 #[must_use]
 pub const fn retention() -> Retention { const { Retention { age: Duration::from_hours(168), batches: NonZero::new(20_000).unwrap(), bytes: NonZero::new(512 * 1024 * 1024).unwrap() } } }
-
-// --- [REPORTS]
 
 #[must_use]
 pub fn history_path(host: &Host, stated: Option<PathBuf>) -> PathBuf {
@@ -86,7 +78,7 @@ pub fn history_path(host: &Host, stated: Option<PathBuf>) -> PathBuf {
 }
 
 pub async fn objective<'identity>(
-    checks: &MonitoringStore,
+    history: &TelemetryStore,
     identity: &'identity ProbeArguments,
     target: f64,
     window: zirbana::quantities::Duration,
@@ -95,7 +87,7 @@ pub async fn objective<'identity>(
 ) -> Result<availability::Report<'identity>, Failure> {
     let objective = ServiceLevelObjective::new(target, window.into(), identity.every.into(), rules.iter().copied())?;
     let now = Timestamp::now();
-    availability::objective(checks, identity.identity(), &objective, until.unwrap_or(now), now).await
+    availability::objective(history, identity.identity(), &objective, until.unwrap_or(now), now).await
 }
 
 pub async fn notify(checks: &MonitoringStore, endpoint: Url, timeout: Duration, rules: Vec<AlertRule>, report: &availability::Report<'_>) -> Result<(), DeploymentError> {

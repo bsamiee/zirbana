@@ -1,137 +1,76 @@
 # [PROCESSES]
 
-Processes run until stopped, tasks run to completion, containers run an existing image and daemons run a host program. Fields mean the same on every supplier.
+Processes run continuously, tasks end with a result and daemons run under a host supervisor. Docker, Kubernetes and hosted compute supply the workload operations they can honor.
 
-## [01]-[FIELDS]
+Use the [definition model](../../crates/definition/project/README.md), [Docker package](../../crates/containers/docker/README.md) and [supervisor package](../../crates/hosts/service-manager/README.md) for current fields and operations. The [current stop policy](../../crates/definition/project/app/process.rs) takes `signal` and `within`. A separate drain budget, scheduling and sandbox behavior follow the target contract below.
 
-```ts
-const api = app('api', node('./apps/api'), {
-    resources: { db, jobs: receive(jobs) },
-    processes: {
-        web: {
-            command: ['node', 'dist/server.js'],
-            port: 8080,
-            ready: { http: '/health' },
-            stop: { drain: '30s', timeout: '20s' },
-            memory: '512MiB',
-        },
-        worker: { command: ['node', 'dist/worker.js'], replicas: 2 },
-    },
-    tasks: {
-        migrate: { command: ['node', 'dist/migrate.js'], on: 'release' },
-        seed: { command: ['node', 'dist/seed.js'], on: db },
-        reconcile: { command: ['node', 'dist/reconcile.js'], schedule: '0 3 * * *' },
-    },
-});
-```
+## [01]-[DECLARATIONS]
 
-| [INDEX] | [FIELD]                  | [DEFAULT]                        | [MEANING]                                            |
-| :-----: | :----------------------- | :------------------------------- | :--------------------------------------------------- |
-|  [01]   | `command`                | Start command of its source      | Argument list, run with no shell                     |
-|  [02]   | `port`                   | None, and no route               | `PORT` holds it. App code listens on every interface |
-|  [03]   | `ready`                  | Ready once started               | `{ http }`, `{ tcp }` or `{ command }`               |
-|  [04]   | `restart`                | `'always'`                       | `'on-failure'` with an optional count, or `'never'`  |
-|  [05]   | `stop`                   | Image's signal, `timeout: '10s'` | `drain` before the signal, `timeout` after it        |
-|  [06]   | `replicas`               | 1                                | Count, or `{ min, max, cpu }`                        |
-|  [07]   | `memory`, `cpus`, `gpus` | Unlimited, and named in the plan | Hard limits. Swap equals memory                      |
-|  [08]   | `volumes`                | None                             | Name to path. One replica holds each volume          |
+| [INDEX] | [FIELD]    | [DEFAULT]              | [EFFECT]                                 |
+| :-----: | :--------- | :--------------------- | :--------------------------------------- |
+|  [01]   | `command`  | Image or source entry  | Argument vector with executable and args |
+|  [02]   | `port`     | Source default or none | Listener exposed as `PORT`, if present   |
+|  [03]   | `ready`    | Process starts         | HTTP, TCP or command readiness           |
+|  [04]   | `restart`  | Always                 | Restart policy and applicable attempts   |
+|  [05]   | `stop`     | Runtime stop defaults  | Drain and signal budgets                 |
+|  [06]   | `replicas` | One                    | Fixed count or autoscaling configuration |
+|  [07]   | Limits     | Unspecified            | CPU, memory and accelerator requirements |
+|  [08]   | `volumes`  | None                   | Named mounts with explicit access        |
 
-## [02]-[SUPPLIERS]
+Containers use an existing image under the process lifecycle. Daemons specify program, path, supervisor scope, start and restart policies. Tasks specify a command and trigger: release, database creation or schedule. Record output and exit status with workload identity.
 
-`services.compute` chooses who runs them. Omitted, Docker Engine on the environment's machines does.
+## [02]-[COMPUTE]
 
-| [INDEX] | [COMPUTE]                        | [PROCESS]   | [NO_PORT]           | [TASK]               | [STOP_LIMIT]                    |
-| :-----: | :------------------------------- | :---------- | :------------------ | :------------------- | :------------------------------ |
-|  [01]   | Docker on machines               | Container   | Container           | Container            | None                            |
-|  [02]   | K3s, EKS, GKE, AKS, DigitalOcean | Deployment  | Deployment          | Job, CronJob         | None                            |
-|  [03]   | `aws.fargate()`                  | ECS service | ECS service         | `RunTask`, Scheduler | 120 seconds                     |
-|  [04]   | `google.cloudRun()`              | Service     | Worker pool         | Job, Cloud Scheduler | 10 seconds, fixed               |
-|  [05]   | `azure.containerApps()`          | App         | App with no ingress | Job                  | `terminationGracePeriodSeconds` |
-|  [06]   | `digitalocean.appPlatform()`     | Service     | Worker              | Job                  | 600 seconds                     |
+| [INDEX] | [COMPUTE]            | [PROCESS]                 | [TASK]                           |
+| :-----: | :------------------- | :------------------------ | :------------------------------- |
+|  [01]   | Docker Engine        | Container                 | Container                        |
+|  [02]   | Kubernetes           | Deployment or StatefulSet | Job, or CronJob under its policy |
+|  [03]   | ECS on Fargate       | ECS service               | ECS task                         |
+|  [04]   | Cloud Run            | Service or worker pool    | Job                              |
+|  [05]   | Azure Container Apps | Container app             | Job                              |
+|  [06]   | App Platform         | Service or worker         | Job                              |
 
-Planning refuses a field its supplier lacks, naming both: `gpus` on Fargate and App Platform, `volumes` on App Platform, a longer `stop.timeout` than its limit.
+Planning maps the declared command, replica count, ports, probes, stop budgets, limits, volumes and runtime credentials to the supplier's operations. A processor count can be both a placement request and a limit. Omitted limits stay visible as unbounded where supported. A setting the supplier cannot enforce is reported with its value and supplier. Host programs and their supervisors need explicit host access.
 
-## [03]-[READINESS]
+## [03]-[READINESS_AND_HANDOVER]
 
-- HTTP checks pass on a status below 400 without following a redirect. TCP checks pass on an accepted connection, commands on exit status 0
-- Checks dial the address other containers use. A server bound to loopback inside its container never passes
-- On Docker each check is a native health check (`HEALTHCHECK` fields of the create request) running a static prober mounted read-only
-- Machine agents read `health_status`, `die` and `exec_die` events, with no polling
-- Failing before `within` keeps the container for its logs, blocks its dependents alone and reports the last output and exit status
-- Exiting with no restart due fails readiness at once
-- `within` (60 seconds) bounds a start. Later checks take `every` (10 seconds), `timeout` (1 second) and `failures` (3), Kubernetes' defaults
-- Replicas failing `failures` checks in a row leave every proxy and restart
-- Hosted compute receives the check as its own probe: target group check, Cloud Run startup and liveness probe, Kubernetes readiness probe
+Observe the new replica's readiness at the address intended for its callers. A process can be started, ready, unready or terminal. Startup gives a separate budget from periodic readiness and liveness. Readiness controls traffic. Liveness can trigger a restart. The exact object and observed result survive an interrupted controller. Use native status and events where the runtime exposes them.
 
-## [04]-[STOP]
+- New replicas start before old ones stop when port, device and volume ownership allows concurrent service
+- Apply supported in-place updates to a running replica. A change of image, command, mounts or effective startup environment prepares a replacement
+- With an exclusive attachment, the plan names the required stop and interruption before start
+- Proxies stop sending new requests to a leaving replica and allow existing requests to finish during `stop.drain`
+- Send the configured or image-defined stop signal, wait up to `stop.timeout` and terminate any process left running
+- Recover candidate, predecessor and live route identities after an interrupted switch before removing either workload
+- Count consumers still receiving traffic until the dataplane or endpoint applies the route change
 
-1. Every proxy drops the replica, and open requests finish for `drain`
-2. Process receives its stop signal and closes its long connections itself
-3. Process is killed after `timeout`
+Ready processes can consume jobs. Worker shutdown stops leasing and reconciles outstanding deliveries. Applications own protocol-specific reconnects and resumable reads. [Job delivery](jobs-and-streams.md) · [Route behavior](routes.md)
 
-Images keep their own signal. A stated `SIGTERM` would turn PostgreSQL's fast shutdown into one waiting on every client.
+## [04]-[TASKS]
 
-## [05]-[TASKS]
+Release task identity joins release and task. Seed identity joins the task and new database generation. Schedules identify each due time and retain missed-run and overlap policy. Each invocation receives an attempt identity. Record a result or native handle before deleting a completed workload.
 
-- Runs receive `RELEASE_ID` and `TASK_ATTEMPT`, happen at least once and are never reversed by a rollback
-- Release tasks (`on: 'release'`) run before processes are replaced and suit Prisma, Drizzle, Alembic, EF Core and Django migrations
-- Database tasks (`on: db`) run once per database the engine creates, recorded under that database's identity
-- Schedules are five-field cron expressions in UTC, or `{ cron, zone }` under daylight saving rules. One run is active at a time
-- Exit status and output are recorded before the container is removed. A failed release task ends the release with old processes serving
+Tasks with uncertain exit can repeat only under a defined repeat guarantee. A lost seed container does not establish a failed transaction. Failed release tasks leave predecessor workloads serving where still compatible. Rollback does not reverse release task side effects. Desired schema belongs to the [database contract](postgresql.md). Seeds and release tasks own application data changes separately.
 
-## [06]-[CONTAINERS_AND_DAEMONS]
+## [05]-[HOST_SUPERVISORS]
 
-```ts
-environment('production', {
-    machines: [box],
-    containers: [container('metabase', { image: 'metabase/metabase:v1', port: 3000, volumes: { data: '/data' } })],
-    daemons: [daemon('exporter', { command: ['node_exporter'], file: './bin/node_exporter', on: box, limits: { memory: '128MiB' } })],
-});
-```
+| [INDEX] | [CONCERN]   | [SYSTEMD]                        | [LAUNCHD]                          |
+| :-----: | :---------- | :------------------------------- | :--------------------------------- |
+|  [01]   | Arguments   | `ExecStart` with native escaping | `ProgramArguments`                 |
+|  [02]   | Scope       | User or system units             | LaunchAgents or LaunchDaemons      |
+|  [03]   | Restart     | `Restart` and start limits       | `KeepAlive` and supervisor support |
+|  [04]   | Schedule    | Service and timer                | Calendar interval or owned timer   |
+|  [05]   | Observation | Journal and service properties   | Job status and output files        |
 
-Containers take process fields. Daemons default to `restart: 'on-failure'`, system scope on a machine and user scope on a laptop.
+Supervisors own installed definitions, start policies and process state independently. Report which changed and name the native limits and scheduling rules. Resolve commands using the target supervisor's program search path. User scope follows the target session model. Inventory programs installed by the engine for update or removal.
 
-| [INDEX] | [FIELD]    | [SYSTEMD]                                       | [LAUNCHD]                                          |
-| :-----: | :--------- | :---------------------------------------------- | :------------------------------------------------- |
-|  [01]   | `command`  | `ExecStart=:`, `%` doubled                      | `ProgramArguments`                                 |
-|  [02]   | `scope`    | `/etc/systemd/system`, `~/.config/systemd/user` | `/Library/LaunchDaemons`, `~/Library/LaunchAgents` |
-|  [03]   | `env`      | `EnvironmentFile=`, mode 0600                   | `EnvironmentVariables`, file mode 0600             |
-|  [04]   | `restart`  | `Restart=`, `StartLimitBurst=`                  | `KeepAlive`                                        |
-|  [05]   | `schedule` | Timer, `Persistent=true`                        | `StartCalendarInterval`                            |
-|  [06]   | `limits`   | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=`       | Engine's `supervise` parent process                |
-|  [07]   | `after`    | `After=`, `Wants=`                              | Engine's `supervise` parent process                |
-|  [08]   | Output     | Journal                                         | File truncated in place                            |
+## [06]-[SANDBOXES]
 
-- Programs resolve along the supervisor's search path while planning. Uploads go to `/usr/local/sbin`, which SELinux lets systemd run
-- Lingering is never enabled, as it turns each login daemon into a boot daemon
-- Daemons in user scope run while their user has a session, on a machine as on a laptop
-- Working folders in Documents, Desktop and Downloads are refused on a Mac, which closes them to daemons
-- Replacement under launchd waits for the old job to end through `launchctl bootout --wait`
+Sandbox requests state image, isolation, limits, lifetime and outbound access. Self-hosted gVisor and Kata and hosted E2B, Modal and Daytona implement supported operations. Suppliers describe execution, network and snapshot boundaries. Untrusted workloads requiring stronger isolation need a compatible sandbox.
 
-## [07]-[SANDBOXES]
-
-```ts
-resources: { runs: sandboxes({ image: 'python:3.15-slim', expires: '1h', egress: ['pypi.org'], warm: 5 }) }
-```
-
-| [INDEX] | [SUPPLIER]            | [ISOLATION]                                   | [LIMIT]                                  |
-| :-----: | :-------------------- | :-------------------------------------------- | :--------------------------------------- |
-|  [01]   | `selfHosted.gvisor()` | User-space kernel `runsc`, no `/dev/kvm`      | Checkpoints restore into a new container |
-|  [02]   | `selfHosted.kata()`   | Virtual machine per sandbox, needs `/dev/kvm` | Nested virtualization on rented machines |
-|  [03]   | `e2b.sandboxes()`     | Virtual machine                               | 24 hours running, longer through a pause |
-|  [04]   | `modal.sandboxes()`   | Virtual machine or gVisor                     | 24 hours                                 |
-|  [05]   | `daytona.sandboxes()` | Container or virtual machine                  | Pause on virtual machines alone          |
-
-Sandboxes have no outgoing network beyond `egress`, no engine socket and no credential. Accepted connections and `exec` renew `expires`. At its deadline a sandbox pauses with memory and files where its supplier can, else it is removed. `warm` keeps that many paused ones ready.
-
-## [08]-[CHANGES]
-
-| [INDEX] | [EVENT]                                   | [EFFECT]                                                                          |
-| :-----: | :---------------------------------------- | :-------------------------------------------------------------------------------- |
-|  [01]   | Limit, restart rule changed               | Updated in place. Docker clears no limit, and removing one replaces the container |
-|  [02]   | Image, command, variable or mount changed | New container is started and ready before the old one stops                       |
-|  [03]   | Host port or single volume held           | Old container stops first. Plan prints the interruption                           |
-|  [04]   | Compute supplier changed                  | New supplier serves before routes move, then the old one is removed               |
-|  [05]   | Client lost during replacement            | Labels name the predecessor. Next run finishes or restores it                     |
-|  [06]   | Unit file edited by hand                  | Bytes on disk differ, `drift` reports the file, `apply` rewrites it               |
-|  [07]   | Declaration removed                       | Drain, stop, remove. Volumes stay listed until their removal is approved          |
+- Start, execute, inspect, renew and stop a sandbox by its logical identity and native handle
+- Keep host credentials, privileged sockets and other sandboxes outside its filesystem and network
+- Preserve state on pause, snapshot and resume where supported
+- Report configured expiry and the supplier's latest possible expiry
+- Warm capacity provides isolated sandboxes for one request each. Reuse begins with a fresh instance or a known clean snapshot
+- At expiry release compute and retain or remove snapshots under their own data policy

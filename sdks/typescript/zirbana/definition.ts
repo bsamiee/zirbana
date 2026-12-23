@@ -2,11 +2,11 @@
 
 import {attach, distinct, keyed, named, project, refer, reference, version, written} from "./values.ts";
 
-/** An existing bucket its provider finds by name in the credential's account. */
+/** Existing bucket located by name in the provider account. */
 export type AccountBucket = {
-    /** Name of the bucket, held as written for its provider to refuse. */
+    /** Provider-assigned bucket name. */
     readonly bucket: string;
-    /** Prefix of the credential variables for this account. */
+    /** Credential variable prefix for the bucket's account. */
     readonly credential?: string | null;
 };
 
@@ -18,7 +18,7 @@ export type Acme = {
 };
 
 export type AddressAttachment = {
-    /** Provider interface identity when the machine has no unique primary interface. */
+    /** Provider network interface ID. Specify it when the machine has no unique primary interface. */
     readonly interface?: string | null;
     readonly machine: `machine:${string}`;
 };
@@ -35,17 +35,17 @@ export type AddressSource = {
     };
 };
 
-/** An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs. */
+/** Deployable application with a source, processes, resource requests, and settings. */
 export type App = {
-    /** Identity of this app: `app:` and the name its writer chose. */
+    /** Unique app name within the backend. The serialized ID starts with `app:`. */
     readonly id: `app:${string}`;
-    /** Each share of a part this app requests, under the key its code reads it by. */
+    /** Resource and process requests keyed by the names the app uses to access them. */
     readonly needs?: { readonly [key: string]: Request };
-    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print. */
+    /** Processes keyed by name. Use a process reference in placement and route definitions. */
     readonly processes?: { readonly [key: string]: Process };
-    /** Each setting this app reads, under its key. */
+    /** Application settings keyed by name. Plain values can be overridden per environment. */
     readonly settings?: { readonly [key: string]: Setting };
-    /** What the engine builds this app's image from. */
+    /** Application build input, static files, or prebuilt image. */
     readonly source: Source;
 };
 
@@ -59,12 +59,12 @@ export type Asset = {
     readonly machineImage: MachineImage;
 };
 
-/** How many starts a supervisor tries: a count, or no limit. */
+/** Maximum start attempts. Accepts a positive count or `unlimited`. */
 export type Attempts = "unlimited" | number;
 
 /** An EC2 instance type in an AWS region. */
 export type AwsEc2 = {
-    /** Prefix of the credential variables for this account. */
+    /** Credential variable prefix for the AWS account. */
     readonly credential?: string | null;
     /** The EC2 instance type, such as `c8g.large`. */
     readonly instanceType: string;
@@ -88,7 +88,7 @@ export type AwsLaunch = {
     readonly user: UserName;
 };
 
-/** Amazon RDS for PostgreSQL in an AWS region. */
+/** Amazon RDS for PostgreSQL in an AWS region, available for planning. */
 export type AwsRds = {
     /** The RDS database instance class. */
     readonly class: string;
@@ -107,13 +107,13 @@ export type AwsS3 = {
 
 export type AzureDnsZone = {
     readonly credential?: string | null;
-    /** The identity of the zone, including its domain. */
+    /** Zone domain, serialized as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     readonly resourceGroup: string;
     readonly subscription: string;
 };
 
-/** Azure Database for PostgreSQL Flexible Server in a subscription and region. */
+/** Azure Database for PostgreSQL Flexible Server, available for planning. */
 export type AzureFlexibleServer = {
     readonly credential?: string | null;
     /** The Azure location name. */
@@ -139,13 +139,13 @@ export type AzureLaunch = {
 
 /** An Azure virtual machine size in a subscription and location. */
 export type AzureVirtualMachine = {
-    /** Prefix of the credential variables for this account. */
+    /** Credential variable prefix for Azure. */
     readonly credential?: string | null;
     /** The Azure location name to query. */
     readonly region: string;
     /** The virtual machine SKU name. */
     readonly size: string;
-    /** The Azure subscription ID whose restrictions apply. */
+    /** Azure subscription used to discover available VM sizes. */
     readonly subscription: string;
     /** A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings. */
     readonly zone?: string | null;
@@ -171,23 +171,23 @@ export type BackupPolicy = {
     readonly keep: number;
 };
 
-/** A project folder on a named base, which the engine builds by its package manager's own recipe. */
+/** Source project built with its language toolchain and package manager. */
 export type Base = {
     readonly node: Package;
 } | {
     readonly python: Package;
 } | {
-    readonly dotnet: Package;
+    readonly dotnet: Dotnet;
 } | {
     readonly rust: Crate;
 };
 
-/** Where a daemon's program comes from. */
+/** Source of the daemon executable. */
 export type Binary = "present" | {
     readonly file: string;
 };
 
-/** An existing bucket at the named provider. */
+/** Existing object storage bucket for remote state or backups. */
 export type Bucket = {
     readonly "backblaze.b2": AccountBucket;
 } | {
@@ -198,7 +198,7 @@ export type Bucket = {
     readonly "s3.compatible": S3Compatible;
 };
 
-/** What a machine runs on: a server a provider rents, or a machine a project owns. */
+/** Provider offering or existing machine reached over SSH. */
 export type Capacity = {
     readonly ssh: Ssh;
 } | {
@@ -219,77 +219,77 @@ export type CloudflareZone = {
     /** The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain. */
     readonly account?: string | null;
     readonly credential?: string | null;
-    /** The identity of the zone, including its domain. */
+    /** Zone domain, serialized as `zone:<domain>`. */
     readonly id: `zone:${string}`;
 };
 
-/** A Docker container for any purpose, with a lifetime. */
+/** Standalone Docker container with its own lifetime and restart policy. */
 export type Container = {
-    /** Arguments that replace its image's command, run through its image's entrypoint. */
+    /** Command arguments replacing the image's default command. The image entry point still runs. */
     readonly command?: readonly [string, ...ReadonlyArray<string>] | null;
-    /** Each variable its image reads, with its value. */
+    /** Environment variables passed to the container. */
     readonly env?: { readonly [key: string]: string };
-    /** Identity of this container: `container:` and the name its writer chose. */
+    /** Unique container name within its environment. The serialized ID starts with `container:`. */
     readonly id: `container:${string}`;
-    /** Image it runs. */
+    /** Container image reference. */
     readonly image: string;
-    /** How it is kept running. */
+    /** Startup, restart, readiness, and shutdown settings. */
     readonly keep?: Keep;
-    /** When it stops existing: stable unless stated. */
+    /** Container removal policy. Defaults to `stable`. */
     readonly lifetime?: Lifetime;
-    /** Its output, which Docker's `json-file` driver writes and rotates. */
+    /** Rotation policy for Docker's `json-file` logging driver. */
     readonly logs?: Logs;
-    /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
+    /** Listening port used by routes and readiness probes that omit a port. */
     readonly port?: number | null;
 };
 
-/** A crate folder and the binary its image runs, and how its build departs from building that binary. */
+/** Build settings for a Rust crate and its executable. */
 export type Crate = {
-    /** Binary the image runs. */
+    /** Name of the executable to run in the image. */
     readonly bin?: string | null;
-    /** Argument list run after the fetch, in place of building the binary. */
+    /** Custom build command run after fetching dependencies. Replaces the default binary build. */
     readonly build?: readonly [string, ...ReadonlyArray<string>] | null;
-    /** Folders kept between builds, each from the repository's root. */
+    /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
-    /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
+    /** Build environment variables mapped to plain app settings by setting key. */
     readonly env?: { readonly [key: string]: string | Setting };
-    /** Crate folder, from the repository's root. */
+    /** Crate directory relative to the repository root. */
     readonly folder: string;
 };
 
 /** A five-field GitHub Actions cron expression. */
 export type Cron5 = string;
 
-/** A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux. */
+/** Native service managed by launchd on macOS or systemd on Linux. */
 export type Daemon = {
-    /** Daemons it starts after. */
+    /** Daemons that must start before this one. */
     readonly after?: ReadonlyArray<`daemon:${string}`>;
-    /** Where its program comes from: present on its host unless stated. */
+    /** Executable source. Defaults to a program already installed on the host. */
     readonly binary?: Binary;
-    /** Program and its arguments. */
+    /** Executable and command arguments. */
     readonly command: readonly [string, ...ReadonlyArray<string>];
-    /** Folder it runs in: its scope's engine folder unless stated. */
+    /** Working directory. Defaults to the engine directory for the service's scope. */
     readonly cwd?: WorkingDirectory | null;
-    /** Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces. */
+    /** Process environment. The default `PATH` is used unless overridden here. */
     readonly env?: { readonly [key: string]: string };
-    /** Identity of this daemon: `daemon:` and the name its writer chose. */
+    /** Unique daemon name within its environment. The serialized ID starts with `daemon:`. */
     readonly id: `daemon:${string}`;
-    /** How it is kept running. */
+    /** Startup, restart, readiness, and shutdown settings. */
     readonly keep?: Keep;
-    /** Resources it may hold. */
+    /** Resource limits for the daemon. */
     readonly limits?: Limits;
     /** File limits for launchd on macOS. Omit on Linux, where the journal controls retention. */
     readonly logs?: Logs;
-    /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
+    /** Service manager scope. Defaults to the user scope locally and system scope in named environments. */
     readonly scope?: Scope | null;
-    /** User it runs as, under system scope: root unless stated. */
+    /** Username for a system service. Defaults to `root`. */
     readonly user?: UserName | null;
 };
 
-/** A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it. */
+/** Positive duration in whole 24-hour days, for policies such as bucket expiration. */
 export type Days = string;
 
-/** DigitalOcean Managed PostgreSQL in a DigitalOcean region. */
+/** DigitalOcean Managed PostgreSQL. The engine can provision databases without schema, queue, or stream reconciliation. */
 export type DigitaloceanPostgres = {
     readonly credential?: string | null;
     /** The DigitalOcean region slug. */
@@ -300,7 +300,7 @@ export type DigitaloceanPostgres = {
 
 /** A Droplet size and its optional region, resolved from DigitalOcean's current offerings. */
 export type DigitaloceanServer = {
-    /** Prefix of the credential variables for this account. */
+    /** Credential variable prefix for DigitalOcean. */
     readonly credential?: string | null;
     /** A region slug. Omit it to discover the size in every offered region. */
     readonly region?: string | null;
@@ -314,13 +314,13 @@ export type DigitaloceanZone = {
 };
 
 export type Disk = {
-    /** Attach the disk to this machine after verifying native ownership and locality. */
+    /** Machine attachment for the disk. The machine and disk must have compatible provider accounts and locations. */
     readonly attachment?: DiskAttachment | null;
-    /** Credential prefix for this disk. Omit to use the account selected by its scope. */
+    /** Credential variable prefix for the disk. Omit to use the account selected by `scope`. */
     readonly credential?: string | null;
     readonly name: string;
     readonly placement?: DiskPlacement | null;
-    /** Machine capacity declaration identifying this disk's provider and location. The disk can outlive the machine. */
+    /** Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine. */
     readonly scope: `machine:${string}`;
     readonly source: DiskSource;
 };
@@ -363,109 +363,113 @@ export type DiskSource = {
     };
 };
 
-/** Docker of this computer, as a writer departs from the engine's own choices. */
+/** Configuration for Docker on the development computer. */
 export type Docker = {
-    /** Processors for the Linux guest on macOS. Lima chooses the initial count when omitted. */
+    /** Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default. */
     readonly cpus?: number | null;
-    /** Memory for the Linux guest on macOS. Lima chooses the initial size when omitted. */
+    /** Memory for the Linux guest on macOS. Omit to use Lima's default. */
     readonly memory?: Size | null;
-    /** When Docker starts, where the engine starts it on first use otherwise. */
+    /** Automatic Docker startup policy. Omit to start Docker on first use. */
     readonly start?: DockerStart | null;
 };
 
-/** When Docker of this computer starts, as a writer departs from its start on first use. */
+/** Automatic Docker startup policy for the development computer. */
 export type DockerStart = "login";
 
-/** One backend as its definition printed it, holding what its writer stated and nothing else. */
+/** Backend definition containing apps, environments, and defaults shared across deployments. */
 export type Document = {
-    /** Apps of the backend, each of which every environment runs unless it narrows its apps. */
+    /** Apps defined in this backend. Named environments run every app by default. */
     readonly apps?: ReadonlyArray<App>;
-    /** Name of the backend, which marks everything made for it. */
+    /** Backend name used to identify its deployments and resources. */
     readonly backend: string;
     /** How a code host promotes revisions and manages previews for this backend. */
     readonly delivery?: import("./providers/github.ts").Delivery | null;
-    /** Environments of the backend beside `local`. */
+    /** Named deployment environments, such as staging and production. */
     readonly environments?: ReadonlyArray<Environment>;
-    /** Default hosted services for environments. Each environment may override a category. */
-    readonly forms?: ReadonlyArray<Form>;
-    /** This computer, an environment every backend has whether or not it is stated. */
+    /** Default hosted services by resource category. Named environments can override individual categories. */
+    readonly hosted?: ReadonlyArray<HostedService>;
+    /** Configuration for running the backend on the development computer. */
     readonly local?: Local;
     /** Private connectivity shared across machines and CI. */
     readonly network?: Network | null;
-    /** Release that printed this document. */
+    /** Definition schema version emitted by the SDK. */
     readonly schema: string;
-    /** An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host. */
+    /** Existing dedicated bucket for remote state. It must support conditional object writes and be separate from the backup bucket. */
     readonly state?: Bucket | null;
     /** Default OpenTelemetry export destination for application processes. */
     readonly telemetry?: Telemetry | null;
-    /**
-     * How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
-     *
-     * Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
-     */
+    /** Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation. */
     readonly timeout?: Duration | null;
 };
 
-/**
- * A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
- *
- * A day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.
- */
+/** Build settings for a .NET project. */
+export type Dotnet = {
+    /** Custom build command run after restore. Replaces `dotnet publish`. */
+    readonly build?: readonly [string, ...ReadonlyArray<string>] | null;
+    /** Cache directories relative to the repository root, preserved between builds. */
+    readonly cache?: ReadonlyArray<string>;
+    /** Build environment variables mapped to plain app settings by setting key. */
+    readonly env?: { readonly [key: string]: string | Setting };
+    /** Project file path relative to the repository root. */
+    readonly project: string;
+};
+
+/** Positive duration with microsecond precision. Accepts compact values such as `2d`, `30s`, and `1h 30m`, as well as ISO 8601 values such as `PT30S`. A day is 24 hours. Use fixed units such as days or hours. */
 export type Duration = string;
 
 export type Endpoint = string;
 
-/** An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives. */
+/** Deployment environment with its own machines, services, application settings, and routes. */
 export type Environment = {
-    /** Apps of the backend that run here, at least one: every app unless stated. */
+    /** Nonempty list of apps to run in this environment. Omit to run every app in the backend. */
     readonly apps?: readonly [`app:${string}`, ...ReadonlyArray<`app:${string}`>] | null;
-    /** Bucket every stateful part of this environment backs up into, where the plan warns of none. */
+    /** Existing bucket for database recovery copies. Required when `backupPolicy` is set. */
     readonly backup?: Bucket | null;
     /** Scheduled backup frequency and retained copies. */
     readonly backupPolicy?: BackupPolicy | null;
-    /** Containers of this environment. */
+    /** Containers deployed in this environment. */
     readonly containers?: ReadonlyArray<Container>;
-    /** Programs a host's supervisor runs here. */
+    /** Programs to run under the host service manager. */
     readonly daemons?: ReadonlyArray<Daemon>;
-    /** Form of each category where it differs here from the backend's `forms`. */
-    readonly forms?: ReadonlyArray<Form>;
-    /** Identity of this environment: `environment:` and the name its writer chose, which is never `local`. */
+    /** Hosted service overrides by resource category. Categories omitted here inherit the backend defaults. */
+    readonly hosted?: ReadonlyArray<HostedService>;
+    /** Environment name. The serialized ID starts with `environment:`. `local` is reserved for development. */
     readonly id: `environment:${string}`;
     /** Stable entry point for routes in this environment. */
     readonly ingress?: Ingress | null;
-    /** Instances that need their own values, each replacing the instance its member derives here. */
+    /** Named service instances that can serve requests from more than one app. */
     readonly instances?: ReadonlyArray<Instance>;
-    /** Name prefixing each of its names, so it shares a zone and a list of routes with another environment. */
+    /** Label added to route subdomains so environments can share a DNS zone. */
     readonly label?: string | null;
     /** Disks, snapshots, addresses, and images owned independently of any machine. */
     readonly machineAssets?: ReadonlyArray<Asset>;
-    /** Machines this environment places things on, each stated whole here and in no other environment. */
+    /** Machines available to this environment. Each machine belongs to one environment. */
     readonly machines?: ReadonlyArray<Machine>;
-    /** Member serving each category in place of the catalog's default. */
-    readonly members?: ReadonlyArray<Member>;
     /** Private address spaces, subnet membership and static routes. Each network has its own routing table. */
     readonly networks?: ReadonlyArray<VirtualNetwork>;
-    /** Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records. */
+    /** Explicit workload and service placement rules. Omit a rule to let the engine choose placement. */
     readonly place?: ReadonlyArray<Place>;
-    /** Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute unless stated. */
+    /** Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default. */
     readonly postgres?: { readonly [key: string]: PostgresSetting };
     /** Prometheus endpoints to scrape while observing the environment. */
     readonly prometheus?: ReadonlyArray<Scrape>;
-    /** Recorded machines to retire. Omitting a machine from the deployment never retires it. */
+    /** Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place. */
     readonly retireMachines?: ReadonlyArray<RetireMachine>;
-    /** Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives. */
+    /** Explicit hostname and path mappings for app processes, containers, and identity endpoints. */
     readonly routes?: ReadonlyArray<Route>;
-    /** Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated. */
+    /** Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine. */
     readonly scheduling?: Scheduling;
-    /** Name of the selected secrets configuration. When omitted the environment's own name is used. */
+    /** Secrets configuration name. Defaults to the environment name. */
     readonly secretConfig?: string | null;
-    /** Values of an app's plain settings here, one row per app. */
+    /** Overrides for default self-hosted service implementations. */
+    readonly selfHosted?: ReadonlyArray<SelfHostedService>;
+    /** Plain setting overrides, grouped by app. Secret settings come from the secret store. */
     readonly settings?: ReadonlyArray<Override>;
     /** Override the telemetry collector for this environment. */
     readonly telemetry?: Telemetry | null;
-    /** Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated. */
+    /** UTC maintenance window for operations that pause writes. */
     readonly window?: Window | null;
-    /** Zone its routes, its directory, and its mail answer under, where a route names no zone of its own. */
+    /** Default DNS zone for routes that omit their own zone. */
     readonly zone?: Zone | null;
 };
 
@@ -484,38 +488,23 @@ export type Extension = string | {
     readonly version: string;
 };
 
-/** A folder of files a file server serves: one that needs no build, or the output folder of a base's build. */
+/** Static files served from the repository or from a build output directory. */
 export type Files = {
-    /** Folder served, from the repository's root, or inside the output of `from`. */
+    /** Directory to serve, relative to the repository root or the project built by `from`. */
     readonly folder: string;
-    /** Base whose build writes the folder. */
+    /** Source project that builds the files to serve. */
     readonly from?: Base | null;
 };
 
-/** A hosted service selected for an app resource or the backend. Each regional service names the scope of its own provider. */
-export type Form = {
-    readonly "aws.rds": AwsRds;
-} | {
-    readonly "azure.flexibleServer": AzureFlexibleServer;
-} | {
-    readonly "google.cloudSql": GoogleCloudSql;
-} | {
-    readonly "digitalocean.postgres": DigitaloceanPostgres;
-} | {
-    readonly "aws.objectStorage": ObjectStorage;
-} | {
-    readonly "digitalocean.spaces": ObjectStorage;
-} | "cloudflare.r2" | "doppler.project";
-
-/** GitHub delivery settings. An omitted repository and branch use the repository origin and its default branch. */
+/** GitHub delivery settings. By default, use the Git repository's origin and default branch. */
 export type GitHubDelivery = {
     /** Production branch, using the repository's default when omitted. */
     readonly branch?: string | null;
     /** Cron schedule for GitHub Actions to inspect drift and expire previews. */
     readonly drift?: Cron5 | null;
-    /** Isolated deployments for open pull requests and when to retire them. */
+    /** Preview deployments for open pull requests and their expiration policy. */
     readonly preview?: PreviewPolicy | null;
-    /** Environment to promote after a revision reaches the production branch. */
+    /** Environment deployed when a revision reaches the production branch. */
     readonly production: `environment:${string}`;
     /** Repository owned by the named GitHub user or organization. */
     readonly repository?: Repository | null;
@@ -523,7 +512,7 @@ export type GitHubDelivery = {
     readonly runner?: string | null;
 };
 
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. */
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region, available for planning. */
 export type GoogleCloudSql = {
     readonly credential?: string | null;
     /** The Google Cloud project ID. */
@@ -536,7 +525,7 @@ export type GoogleCloudSql = {
 
 /** A Compute Engine machine type in a Google Cloud project and zone. */
 export type GoogleCompute = {
-    /** Prefix of the credential variables for this account. */
+    /** Credential variable prefix for Google Cloud. */
     readonly credential?: string | null;
     /** The Compute Engine machine type name. */
     readonly machineType: string;
@@ -548,7 +537,7 @@ export type GoogleCompute = {
 
 export type GoogleDnsZone = {
     readonly credential?: string | null;
-    /** The identity of the zone, including its domain. */
+    /** Zone domain, serialized as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     /** The managed zone name or ID inside the project. */
     readonly managedZone: string;
@@ -568,12 +557,27 @@ export type GoogleLaunch = {
     readonly user: UserName;
 };
 
-/** What a machine proves its identity by, in OpenSSH form. */
+/** OpenSSH host verification by pinned key or certificate authority. */
 export type HostIdentity = {
     readonly hostKey: string;
 } | {
     readonly hostAuthority: string;
 };
+
+/** Hosted service for a resource category. Regional offerings specify their own provider and region. */
+export type HostedService = {
+    readonly "aws.rds": AwsRds;
+} | {
+    readonly "azure.flexibleServer": AzureFlexibleServer;
+} | {
+    readonly "google.cloudSql": GoogleCloudSql;
+} | {
+    readonly "digitalocean.postgres": DigitaloceanPostgres;
+} | {
+    readonly "aws.objectStorage": ObjectStorage;
+} | {
+    readonly "digitalocean.spaces": ObjectStorage;
+} | "cloudflare.r2" | "doppler.project";
 
 /** Order and set up a prepaid VPS in the selected data center. */
 export type HostingerLaunch = {
@@ -587,7 +591,7 @@ export type HostingerLaunch = {
 
 /** A VPS plan in the Hostinger billing catalog. */
 export type HostingerVps = {
-    /** Prefix of the credential variables for this account. */
+    /** Credential variable prefix for Hostinger. */
     readonly credential?: string | null;
     /** The VPS data center ID. Omit it to discover every VPS data center the account can see. */
     readonly dataCenter?: number | null;
@@ -595,20 +599,20 @@ export type HostingerVps = {
     readonly plan: string;
 };
 
-/** Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`. */
+/** HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`. */
 export type Http = string;
 
-/** The roles an app holds at its environment's directory beside a resource server's, each stated by its field. */
+/** Identity provider registration for an app or native client. */
 export type Identity = {
-    /** Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app. */
+    /** Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE. */
     readonly callback?: string | null;
-    /** Redirects of a native client, given a client of its own where it lists one: none unless stated. */
+    /** Redirect URIs for an optional separate native client. */
     readonly native?: ReadonlyArray<Redirect>;
 };
 
-/** An image a consumer builds by its own means, the one escape from the bases. */
+/** Prebuilt container image. */
 export type Image = {
-    /** The image, named by digest. */
+    /** Container image reference pinned by digest. */
     readonly reference: string;
 };
 
@@ -631,7 +635,7 @@ export type IncusLaunch = {
     readonly user?: UserName;
 };
 
-/** Capacity borrowed from an Incus project. */
+/** Virtual machine capacity in an Incus project. */
 export type IncusMachine = {
     readonly cpus?: number | null;
     readonly credential?: string | null;
@@ -651,22 +655,22 @@ export type Ingress = {
     readonly ttl?: number | null;
 };
 
-/** An instance a writer names, for a part that needs its own values. */
+/** Named service instance. Assign resources to it with `serves` and select its location with a placement rule. */
 export type Instance = {
-    /** Identity of this instance: `instance:` and the name its writer chose, its part no part of it. */
+    /** Unique instance name within its environment. The serialized ID starts with `instance:`. */
     readonly id: `instance:${string}`;
-    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its provider serves it. */
+    /** Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider. */
     readonly major?: number | null;
-    /** Method of the move a change of its machine or form takes, in place of the method the plan derives. */
+    /** Data-transfer method when changing the instance's machine or provider. Available only in named environments. */
     readonly move?: Move | null;
-    /** Part it runs, by the word of its request's builder. */
-    readonly part: Part;
-    /** Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated. */
+    /** Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL. */
     readonly serves?: readonly [{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`, ...ReadonlyArray<{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`>] | null;
+    /** Resource category this instance serves, such as `postgres` or `bucket`. */
+    readonly service: ResourceKind;
 };
 
 /** An IPv4 or IPv6 address with prefix length */
@@ -678,104 +682,103 @@ export type Ipv4Net = string;
 /** An IPv6 address with prefix length */
 export type Ipv6Net = string;
 
-/** How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts as ready, and how it stops. */
+/** Startup, restart, readiness, and shutdown settings for a daemon or container. */
 export type Keep = {
-    /** How many starts its supervisor tries: no limit unless stated. */
+    /** Maximum number of start attempts. Unlimited by default. */
     readonly attempts?: Attempts;
-    /** When a started thing counts as ready, where none makes it ready once started. */
+    /** Readiness probe. A daemon or container is ready at startup by default. */
     readonly ready?: Ready | null;
-    /** Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and never for an ephemeral one, unless stated. */
+    /** Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run once by default. */
     readonly restart?: Restart | null;
-    /** When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or expiring container, and at a stated act alone for an ephemeral one, unless stated. */
+    /** Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request. */
     readonly start?: Start | null;
-    /** How it is stopped. */
+    /** Shutdown signal and grace period. */
     readonly stop?: Stop;
 };
 
-/** When a container stops existing. */
+/** When the engine removes a container. */
 export type Lifetime = "ephemeral" | {
     readonly expiring: {
-        /** What renews that time. */
+        /** Event that renews the container's lifetime. */
         readonly renew?: Renew | null;
-        /** Time until it is removed. */
+        /** Lifetime before automatic removal. */
         readonly time: Duration;
     };
 } | "stable";
 
-/** Resources a daemon may hold. */
+/** Resource limits for a native service. */
 export type Limits = {
-    /** Processors it may use. */
+    /** Maximum CPU allocation. */
     readonly cpus?: number | null;
-    /** Files it may hold open. */
+    /** Maximum open file descriptors. */
     readonly files?: number | null;
-    /** Memory it may hold. */
+    /** Maximum memory usage. */
     readonly memory?: Size | null;
 };
 
-/** What runs on this computer, the one implied machine of the environment every backend has. */
+/** Development configuration for the computer running the engine. */
 export type Local = {
-    /** Containers this computer runs. */
+    /** Containers to run on the development computer. */
     readonly containers?: ReadonlyArray<Container>;
-    /** Programs the supervisor of this computer runs directly. */
+    /** Programs to run under the development computer's service manager. */
     readonly daemons?: ReadonlyArray<Daemon>;
-    /** Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts. */
+    /** Docker startup and macOS Linux guest settings. */
     readonly docker?: Docker;
-    /** Service engines to use on this computer in place of catalog defaults. */
-    readonly members?: ReadonlyArray<Member>;
-    /** Server-start settings for PostgreSQL instances on this computer, `idle_in_transaction_session_timeout` one minute unless stated. */
+    /** Named local service instances. Individual requests without an assignment get their own instance. */
+    readonly instances?: ReadonlyArray<Instance>;
+    /** Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default. */
     readonly postgres?: { readonly [key: string]: PostgresSetting };
+    /** Overrides for default self-hosted service implementations on the development computer. */
+    readonly selfHosted?: ReadonlyArray<SelfHostedService>;
 };
 
 /** Log file limits for a Docker container or a launchd job. */
 export type Logs = {
     /** Maximum number of files including the active log. By default only the active log remains. */
     readonly maxFiles?: number;
-    /** Size at which a file rotates: 50 MB unless stated. */
+    /** Log size before rotation. Defaults to 50 MB. */
     readonly maxSize?: Size;
 };
 
-/** A machine of an environment, and what it runs on. */
+/** Machine available for deployment in an environment. */
 export type Machine = {
-    /** What it runs on: a server a provider rents, or a machine a project owns. */
+    /** Provider offering or existing machine reached over SSH. */
     readonly capacity: Capacity;
-    /** How SSH to it opens, where it departs from the key of the secret store and a direct route. */
+    /** SSH authentication, host verification, routing, and connection settings. */
     readonly connection?: MachineConnection;
-    /** Identity of this machine: `machine:` and the name its writer chose. */
+    /** Unique machine name within the backend. The serialized ID starts with `machine:`. */
     readonly id: `machine:${string}`;
-    /** An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering. */
+    /** Provider server to create or use. Without this field, provider capacity describes an offering for planning only. */
     readonly server?: Server | null;
 };
 
-/** How SSH to a machine opens. */
+/** SSH authentication, host verification, and connection settings. */
 export type MachineConnection = {
-    /** Algorithms offered to the machine, by their SSH names and most preferred first. */
+    /** SSH algorithm preferences, ordered from most preferred to least preferred. */
     readonly algorithms?: SshAlgorithms;
-    /** What the machine proves itself by. Unless stated, the first `apply` learns its host key and later ones require it. */
+    /** Expected SSH host key or certificate authority. Omit to record the host key on the first apply and require it on later connections. */
     readonly host?: HostIdentity | null;
-    /** What signs the login. Unless stated, it is the private key the secret store holds by machine name. */
+    /** SSH login identity. Defaults to the private key stored under the machine name. */
     readonly identity?: SshIdentity | null;
-    /** Machine of this environment to connect through. */
+    /** Machine in this environment to use as an SSH jump host. */
     readonly jump?: `machine:${string}` | null;
-    /** Silence after which the machine is asked whether it still answers: 15 seconds unless stated. */
+    /** Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds. */
     readonly keepalive?: Duration;
-    /** Commands and streams open on it at once: as many as the work needs unless stated. OpenSSH accepts 10 by its own `MaxSessions`. */
+    /** Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit. */
     readonly sessions?: number | null;
-    /** Longest wait for one connection to open and log in: 30 seconds unless stated. */
+    /** Timeout for connecting and authenticating. Defaults to 30 seconds. */
     readonly timeout?: Duration;
-    /** Unanswered questions that end the connection: 3 unless stated. */
+    /** Consecutive unanswered keepalives before disconnecting. Defaults to 3. */
     readonly unanswered?: number;
 };
 
 export type MachineImage = {
-    /** A stopped machine whose boot image is captured. */
+    /** Stopped machine whose boot disk becomes the image. */
     readonly machine: `machine:${string}`;
     readonly name: string;
 };
 
-/** A member of the catalog that serves its category in place of the category's default. */
-export type Member = "redis" | "rustfs";
-
-/** How a stateful instance moves to another machine or form, from the closed set a writer states one from. */
+/** Data-transfer method for a stateful service changing machines or providers. */
 export type Move = "physical" | "logical" | "copy" | "import";
 
 export type Nat = {
@@ -783,13 +786,13 @@ export type Nat = {
     readonly address?: string | null;
     /** Native identity of an existing NAT gateway to adopt. */
     readonly existing?: string | null;
-    /** Provider plan capacity, for providers that require a sized gateway. */
+    /** DigitalOcean NAT gateway size. Required when creating a gateway. */
     readonly size?: number | null;
-    /** A separate provider subnet with public egress when the gateway must live outside this private subnet. */
+    /** Separate public subnet for providers that place NAT gateways outside the private subnet. Leave unset for DigitalOcean. */
     readonly uplink?: Ipv4Net | null;
 };
 
-/** Private access over an existing overlay. Independent of cloud and container networking. */
+/** Private connectivity over an existing overlay network. */
 export type Network = {
     readonly "tailscale.tailnet": {
         readonly credential?: string | null;
@@ -803,7 +806,7 @@ export type Network = {
     };
 };
 
-/** The provider, account and location of a private network. Supply an existing network ID to adopt it. */
+/** Cloud provider, account, and location of the private network. Supply an existing ID to adopt a network. */
 export type NetworkProvider = {
     readonly "aws.vpc": {
         readonly credential?: string | null;
@@ -832,23 +835,23 @@ export type NetworkProvider = {
     };
 };
 
-/** Object storage a provider hosts for apps in one region. */
+/** Regional hosted object storage configuration for app buckets. */
 export type ObjectStorage = {
-    /** Prefix of the credential variables for this account. */
+    /** Credential variable prefix for the provider account. */
     readonly credential?: string | null;
-    /** The provider's name of the region. */
+    /** Provider region for the bucket. */
     readonly region: string;
 };
 
-/** A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin key and held by every form of object storage. */
+/** Object storage bucket with optional sharing, public reads, expiration, and object locks. */
 export type Objects = {
-    /** Time in whole days after which an object expires: never unless stated. */
+    /** Expire objects after this many whole days. Omit to keep objects until deleted. */
     readonly expire?: Days | null;
-    /** Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated. */
+    /** Prevent app credentials from deleting or replacing stored objects. Defaults to `false`. */
     readonly lock?: boolean;
-    /** Name of the bucket, under which the backend owns it. */
+    /** Shared bucket name. Omit to create a bucket private to the app. */
     readonly name?: string;
-    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated. */
+    /** Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`. */
     readonly public?: boolean;
 };
 
@@ -862,60 +865,53 @@ export type Once = boolean | {
 
 export type OtlpProtocol = "grpc" | "http/protobuf" | "http/json";
 
-/** Values of one app's plain settings in an environment. */
+/** Overrides for one app's plain settings in an environment. */
 export type Override = {
-    /** The app whose settings it overrides. */
+    /** App receiving the overrides. */
     readonly app: `app:${string}`;
-    /** Text of each plain setting it overrides, by the setting's key. */
+    /** Replacement values keyed by the app's declared setting names. */
     readonly values: { readonly [key: string]: string };
 };
 
-/** A package of a Node or Python workspace, or a .NET project, and how its build departs from its base's own. */
+/** Build settings for a package in a Node.js or Python workspace. */
 export type Package = {
-    /** Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build. */
+    /** Custom build command run after installing workspace dependencies. Replaces the default build command. */
     readonly build?: readonly [string, ...ReadonlyArray<string>] | null;
-    /** Folders kept between builds, each from the repository's root. */
+    /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
-    /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
+    /** Build environment variables mapped to plain app settings by setting key. */
     readonly env?: { readonly [key: string]: string | Setting };
-    /** Folder, from the repository's root, or for .NET its project file. */
+    /** Package directory relative to the repository root. */
     readonly folder: string;
 };
 
-/**
- * Part a request names by its builder's word, passed uncalled.
- *
- * An instance runs one, and a place row places the instance its requests derive. A queue is none, since its share sits on PostgreSQL.
- */
-export type Part = "postgres" | "bucket" | "cache" | "kv" | "stream" | "identity";
-
-/** Where a thing of an environment runs, and how many copies run. */
+/** Placement rule for a workload or service instance, including its eligible destinations and replica count. */
 export type Place = {
-    /** Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated. */
-    readonly on?: `machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form | null;
-    /** How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated. */
+    /** Eligible machines or a hosted service in the same category. Omit to use the configured hosted service or all machines in the environment. */
+    readonly on?: `machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | HostedService | null;
+    /** Total copies of a continuous process. Omit to run one per eligible machine. Other workloads support one copy. Hosted services manage their own replicas. */
     readonly replicas?: number | null;
-    /** What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance. */
-    readonly thing: ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part;
+    /** Process, container, daemon, named instance, or resource category to place. */
+    readonly workload: ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | ResourceKind;
 };
 
-/** A request of a PostgreSQL database. */
+/** PostgreSQL database with its own connection settings, schema, and limits. */
 export type Postgres = {
-    /** Extensions the database creates, each named once. */
+    /** PostgreSQL extensions to install. List each extension once. */
     readonly extensions?: ReadonlyArray<Extension>;
-    /** Share of its server the database may hold. */
+    /** Limits for this database's use of its PostgreSQL server. */
     readonly limits?: PostgresLimits;
     /** Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration. */
     readonly settings?: { readonly [key: string]: PostgresSetting };
-    /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
+    /** Desired schema, specified by a SQL folder path or a schema configuration with allowed changes. */
     readonly structure?: string | Structure | null;
 };
 
-/** Share of a PostgreSQL server one database may hold. */
+/** Connection and temporary disk space limits for one PostgreSQL database. */
 export type PostgresLimits = {
-    /** Connections to the server kept for direct sessions beyond one for each replica of its app, one unless stated. */
+    /** Extra direct connections reserved beyond one per app replica. Defaults to one. */
     readonly reservedConnections?: number;
-    /** Percent of the disk's free space its queries may fill with temporary files, divided among its sessions. Unless stated, the sessions of every database share half of the free space. */
+    /** Percentage of free disk space available for temporary query files, divided among sessions. By default, all databases share half of the free space. */
     readonly tempFilePercent?: number | null;
 };
 
@@ -929,49 +925,49 @@ export type PreviewPolicy = {
     readonly lifetime: Duration;
 };
 
-/** A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits. */
+/** Application process or one-time task. Continuous processes restart after exit. */
 export type Process = {
-    /** Processors one copy needs, and may use: no limit unless stated. */
+    /** CPUs requested and limited per replica. Omit for no limit. */
     readonly cpus?: number | null;
-    /** Arguments it runs, the first a program or a file of app code inside the built app: its base's entry unless stated. */
+    /** Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command. */
     readonly entry?: readonly [string, ...ReadonlyArray<string>] | null;
-    /** GPUs one copy needs: none unless stated. */
+    /** Number of GPUs required per replica. Omit to request none. */
     readonly gpus?: number | null;
-    /** When a copy counts as ready, and how it stops: ready once started unless stated. */
+    /** Readiness criteria and shutdown behavior. */
     readonly keep?: Steady;
-    /** Memory one copy needs, and may hold: no limit unless stated. */
+    /** Memory requested and limited per replica. Omit for no limit. */
     readonly memory?: Size | null;
-    /** Run continuously, once per release, or once for the database named by an app-local PostgreSQL request. */
+    /** Choose continuous execution, a task that runs once per release, or a seed task for an app-local PostgreSQL request. */
     readonly once?: Once;
-    /** Port it listens on, which a route reaches: none unless stated, so no route reaches it. */
+    /** Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port. */
     readonly port?: number | null;
 };
 
-/** A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns. */
+/** Reference to a process by app and process name. Use it in route and placement definitions. */
 export type ProcessReference = {
-    /** The app that declares it. */
+    /** App that declares the process. */
     readonly app: `app:${string}`;
-    /** Its name under that app's `processes`. */
+    /** Process name as declared in the app's `processes` map. */
     readonly process: string;
 };
 
-/** A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where it states a name, and its app's alone otherwise. */
+/** Job queue options, including identity, retention, and transactional database selection. */
 export type Queue = {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
+    /** PostgreSQL request used by a private queue. For a named queue, configure the receiving database on `receive`. */
     readonly database?: string | {
         readonly postgres: Postgres;
     };
-    /** The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently. */
+    /** PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request. The receiver chooses its database separately. */
     readonly from?: string | {
         readonly postgres: Postgres;
     };
-    /** Name of the queue, under which the backend owns it. */
+    /** Name shared by sending and receiving apps. Omit for an app-private queue. */
     readonly name?: string;
-    /** How long finished and dead work is kept: 7 days unless stated. */
+    /** Retention of completed and dead-letter jobs. Defaults to 7 days. */
     readonly retention?: Duration;
 };
 
-/** When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
+/** When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
 export type Ready = "notify" | {
     /** Where the request goes. */
     readonly http: Http;
@@ -989,13 +985,13 @@ export type Ready = "notify" | {
     readonly within?: Duration;
 };
 
-/** A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in. */
+/** Receiver for a named queue. Jobs run in the app's chosen PostgreSQL database. */
 export type Receive = {
-    /** The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key. */
+    /** This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request. */
     readonly database?: string | {
         readonly postgres: Postgres;
     } | null;
-    /** The queue, as `needs` prints its value. */
+    /** Named queue this app receives from. */
     readonly queue: {
         readonly queue: Queue & Required<Pick<Queue, "name">>;
     };
@@ -1004,7 +1000,7 @@ export type Receive = {
 /** A redirect of a native client: an absolute URI of its own scheme or of `https`, or of `http` to `localhost` or a loopback address. */
 export type Redirect = string;
 
-/** What renews an expiring container's time. */
+/** Events that renew the lifetime of an expiring container. */
 export type Renew = "activity";
 
 export type Repository = {
@@ -1012,7 +1008,7 @@ export type Repository = {
     readonly owner: string;
 };
 
-/** A service share or process reference. An unnamed share is private to its app. A named bucket or queue belongs to the backend. */
+/** Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend. */
 export type Request = {
     readonly postgres: Postgres;
 } | {
@@ -1033,36 +1029,39 @@ export type ReservedAddress = {
     readonly name: string;
     /** Azure resource group for the public address. Omit elsewhere. */
     readonly resourceGroup?: string | null;
-    /** Machine capacity identifying the provider and location of this address. */
+    /** Machine declaration identifying the reserved address's provider and location. */
     readonly scope: `machine:${string}`;
     readonly source: AddressSource;
 };
 
-/** Whether a kept thing starts again after it exits. */
+/** Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category. */
+export type ResourceKind = "postgres" | "bucket" | "cache" | "kv" | "stream" | "identity";
+
+/** Restart policy after a daemon or container exits. */
 export type Restart = "never" | "on-failure" | "always";
 
 export type RetireMachine = {
-    /** The account and location of the recorded machine. */
+    /** Account and location of the server to retire. */
     readonly capacity: Capacity;
     readonly machine: `machine:${string}`;
-    /** The native resource identity to retire. It must be recorded under this environment's ownership. */
+    /** Provider-assigned ID of the server to retire. The environment must already manage it. */
     readonly providerId: string;
     readonly storage?: StorageDisposition;
 };
 
-/** A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory. */
+/** Map a hostname and path to an app process, container, or identity endpoint. */
 export type Route = {
     readonly edge?: import("./providers/cloudflare.ts").Edge | null;
-    /** Path from `/` it answers under, every path below it included: `/` unless stated. */
+    /** URL path prefix that matches the path and its descendants. Defaults to `/`. */
     readonly path?: string | null;
-    /** Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`. */
+    /** Subdomain within the DNS zone. Defaults to the zone apex for workloads and `auth` for identity. */
     readonly subdomain?: string | null;
-    /** What it reaches, at that thing's `port`. */
+    /** Process, container, or identity endpoint that receives matching requests. */
     readonly target: ProcessReference | `container:${string}` | "identity";
-    /** How long the reverse proxy waits for an answer: its member's own unless stated. */
+    /** Time the reverse proxy waits for an upstream response. Omit to use the proxy's default. */
     readonly timeout?: Duration | null;
     readonly visibility?: Visibility;
-    /** Zone it answers under, where it is another than its environment's. */
+    /** DNS zone override for this route. Defaults to the environment's zone. */
     readonly zone?: Zone | null;
 };
 
@@ -1070,7 +1069,7 @@ export type Route53Zone = {
     readonly credential?: string | null;
     /** The Route 53 hosted zone ID, which distinguishes zones with the same domain. */
     readonly hostedZone: string;
-    /** The identity of the zone, including its domain. */
+    /** Zone domain, serialized as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     /** The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint. */
     readonly region?: string | null;
@@ -1078,18 +1077,18 @@ export type Route53Zone = {
 
 export type S3Compatible = {
     readonly bucket: string;
-    /** Prefix for this bucket's S3 credentials. */
+    /** Credential variable prefix for the S3-compatible store. */
     readonly credential?: string | null;
     readonly endpoint: Endpoint;
     readonly region: string;
 };
 
-/** How an environment places what runs on its machines. */
+/** Scheduling mode for environment workloads. */
 export type Scheduling = "machine" | "cluster";
 
 export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence";
 
-/** Whose supervisor runs a daemon. */
+/** User or system service manager scope. */
 export type Scope = "user" | "system";
 
 /** An application or service endpoint that publishes Prometheus metrics in this environment. */
@@ -1104,10 +1103,13 @@ export type Scrape = {
     readonly timeout?: Duration | null;
 };
 
-/** A server that supplies a machine's declared provider capacity. */
+/** Self-hosted service implementation that replaces the default for its category. */
+export type SelfHostedService = "redis" | "rustfs";
+
+/** Provider server to create or use for a machine. */
 export type Server = {
     readonly existing: {
-        /** The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID. */
+        /** Provider-assigned server ID, name, or resource path in the selected account. */
         readonly id: string;
         readonly policy?: ExistingPolicy;
         readonly port?: number;
@@ -1137,15 +1139,15 @@ export type Server = {
     readonly "incus.instance": IncusLaunch;
 };
 
-/** A setting an app reads: a plain value with its default, or a secret the secret store holds. */
+/** Application setting supplied as a plain value or retrieved from the secret store. */
 export type Setting = {
     readonly setting: string;
 } | import("./values.ts").Distinct<"secret">;
 
-/** A signal that asks a program to stop, by its name without `SIG`. */
+/** Shutdown signal name without the `SIG` prefix. */
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
 
-/** A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`). */
+/** Positive byte count. Accepts bytes or SI and IEC units such as `50 MB` and `8GiB`. */
 export type Size = string;
 
 export type SnapshotSource = {
@@ -1160,24 +1162,24 @@ export type SnapshotSource = {
     };
 };
 
-/** What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest. */
+/** Application source to build, static files to serve, or an existing container image. */
 export type Source = {
     readonly files: Files;
 } | {
     readonly image: Image;
 } | Base;
 
-/** A machine a project owns, reached over SSH by a user who holds passwordless sudo there, its key held in the secret store by machine name. */
+/** Existing machine reached over SSH. The login user must have passwordless sudo. By default, use the private key stored under the machine name. */
 export type Ssh = {
-    /** Its IP address or host name. */
+    /** Hostname or IP address of the SSH server. */
     readonly host: string;
-    /** TCP port of its SSH server: 22 unless stated. */
+    /** SSH port. Defaults to 22. */
     readonly port?: number;
-    /** User it is reached as: `root` unless stated. */
+    /** SSH username. Defaults to `root`. */
     readonly user?: UserName;
 };
 
-/** SSH algorithms by kind. Those of an empty list are the engine's own choice. */
+/** SSH algorithm preferences by category. Empty lists use the engine defaults. */
 export type SshAlgorithms = {
     readonly cipher?: ReadonlyArray<string>;
     readonly compression?: ReadonlyArray<string>;
@@ -1186,22 +1188,22 @@ export type SshAlgorithms = {
     readonly mac?: ReadonlyArray<string>;
 };
 
-/** What signs an SSH login in place of the secret store's private key alone. */
+/** Alternative SSH credentials for signing in to the machine. */
 export type SshIdentity = {
     readonly sshAgent: {
-        /** Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred. */
+        /** OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent. */
         readonly key?: string | null;
-        /** Socket of the agent: `SSH_AUTH_SOCK` unless stated. */
+        /** SSH agent socket path. Defaults to `SSH_AUTH_SOCK`. */
         readonly socket?: string | null;
     };
 } | {
     readonly sshCertificate: {
-        /** The certificate, as its `-cert.pub` file holds it. */
+        /** Contents of the OpenSSH user certificate file, usually named `-cert.pub`. */
         readonly certificate: string;
     };
 };
 
-/** When a kept thing starts. */
+/** When a daemon or container starts. */
 export type Start = "boot" | "login" | "manual";
 
 export type StaticRoute = {
@@ -1210,23 +1212,19 @@ export type StaticRoute = {
     readonly via: `machine:${string}`;
 };
 
-/**
- * How an app process is kept, as its writer departs from no probe and a stop's own defaults.
- *
- * It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.
- */
+/** Readiness and shutdown settings for an application process. */
 export type Steady = {
-    /** When a started copy counts as ready, where none makes it ready once started. */
+    /** Readiness probe. A running process is ready by default unless its source supplies a probe. */
     readonly ready?: Ready | null;
-    /** How it is stopped. */
+    /** Shutdown signal and grace period. */
     readonly stop?: Stop;
 };
 
-/** How a kept thing is stopped. */
+/** Shutdown signal and time before forced termination. */
 export type Stop = {
-    /** Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated. */
+    /** Initial shutdown signal. Defaults to `TERM` or the container image's stop signal. */
     readonly signal?: Signal | null;
-    /** How long it may take to exit before it is killed: 10 seconds unless stated. */
+    /** Grace period before forced termination. Defaults to 10 seconds. */
     readonly within?: Duration;
 };
 
@@ -1234,25 +1232,25 @@ export type StorageDisposition = "retain" | "delete";
 
 /** A stream with separate retained history and an optional transactional publishing database. */
 export type Stream = {
-    /** The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted. */
+    /** PostgreSQL request for transactional publishing through its outbox. Omit to use the app's sole PostgreSQL request when one exists. */
     readonly from?: string | {
         readonly postgres: Postgres;
     };
-    /** Entries of one partition, which retention drops whole: 200,000 unless stated. */
+    /** Entries per partition. Retention removes whole partitions. Defaults to 200,000. */
     readonly partition?: number;
-    /** How long an entry no group read is kept: 7 days unless stated. */
+    /** Retention for unread entries. Defaults to 7 days. */
     readonly retention?: Duration;
-    /** Bytes the stream keeps, past which its oldest partitions are dropped whole: no limit unless stated. */
+    /** Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit. */
     readonly size?: Size;
 };
 
-/** Wanted structure of a database: a folder of SQL in its app's folder, the hazards a change of it may carry and how long it waits for a lock. */
+/** SQL schema directory and reconciliation options. */
 export type Structure = {
     /** Kinds of potentially destructive changes permitted when reconciling this database. */
     readonly allow?: ReadonlyArray<SchemaRisk>;
-    /** Folder of SQL. */
+    /** SQL directory relative to the application source. */
     readonly folder: string;
-    /** How long a statement waits for a lock before it leaves the queue and tries again: 3 seconds unless stated. */
+    /** Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds. */
     readonly lockTimeout?: Duration;
 };
 
@@ -1263,7 +1261,7 @@ export type Subnet = {
     /** Provider availability zone or region for this subnet. */
     readonly location?: string | null;
     readonly machines?: ReadonlyArray<`machine:${string}`>;
-    /** Managed IPv4 outbound translation for this subnet, with an optional fixed address. */
+    /** DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet. */
     readonly nat?: Nat | null;
     readonly routes?: ReadonlyArray<StaticRoute>;
 };
@@ -1275,9 +1273,9 @@ export type Telemetry = {
     readonly metrics?: Exporter | null;
     /** Export transport. Defaults to OTLP over HTTP with binary protobuf. */
     readonly protocol?: OtlpProtocol | null;
-    /** Largest batch the engine sends in one request: 64 MiB unless stated. */
+    /** Maximum export request size. Defaults to 64 MiB. */
     readonly request?: Size | null;
-    /** Largest reply the engine reads: 4 MiB unless stated. */
+    /** Maximum collector response size. Defaults to 4 MiB. */
     readonly response?: Size | null;
     readonly traces?: Exporter | null;
 };
@@ -1293,12 +1291,12 @@ export type Tunnel = {
 export type UserName = string;
 
 export type VirtualNetwork = {
-    /** Disjoint IPv4 or IPv6 CIDR blocks in this routing domain. */
+    /** Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. */
     readonly blocks: readonly [IpNet, ...ReadonlyArray<IpNet>];
     readonly name: string;
-    /** Ranges that reach SSH on machines of a network this environment creates: the address of the computer applying unless stated. */
+    /** CIDR ranges allowed to reach SSH on a new AWS, Azure, or Google Cloud network. Defaults to the computer running apply. */
     readonly operators?: ReadonlyArray<IpNet>;
-    /** Other networks in this environment with an explicit peering relationship. One declaration owns each pair. */
+    /** Other networks in this environment to peer with. Declare each peering once. */
     readonly peers?: ReadonlyArray<string>;
     readonly provider?: NetworkProvider | null;
     readonly subnets?: ReadonlyArray<Subnet>;
@@ -1309,20 +1307,20 @@ export type Visibility = "public" | "private";
 /** A day of the week, by its first three letters. */
 export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 
-/** Whole hours in UTC, on each of its weekdays, inside which a step that pauses an instance's writes runs. */
+/** Weekly UTC maintenance window for operations that pause writes. */
 export type Window = {
-    /** Whole UTC hour it closes at, excluded, from 0 to 23 and other than `start`, below `start` where it closes past midnight. */
+    /** Exclusive end hour in UTC, from 0 through 23. An earlier end crosses midnight. Start and end must differ. */
     readonly end: number;
-    /** Whole UTC hour it opens at, from 0 to 23. */
+    /** Inclusive start hour in UTC, from 0 through 23. */
     readonly start: number;
-    /** Weekdays it opens on, at least one. */
+    /** Weekdays on which the window starts. Specify at least one. */
     readonly weekdays: readonly [Weekday, ...ReadonlyArray<Weekday>];
 };
 
 /** A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end. */
 export type WorkingDirectory = string;
 
-/** An existing DNS zone named by its domain and the provider locator that owns it. */
+/** Existing DNS zone and the information needed to locate it at its provider. */
 export type Zone = {
     readonly "cloudflare.zone": CloudflareZone;
 } | {
@@ -1335,7 +1333,7 @@ export type Zone = {
     readonly "azure.dns": AzureDnsZone;
 } | {
     readonly externalZone: {
-        /** The identity of the zone, including its domain. */
+        /** Zone domain, serialized as `zone:<domain>`. */
         readonly id: `zone:${string}`;
     };
 };
@@ -1362,26 +1360,26 @@ export function adoptAddress(id: string): {
 }
 
 /**
- * An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
+ * Deployable application with a source, processes, resource requests, and settings.
  *
- * @param name Identity of this app: `app:` and the name its writer chose.
- * @param source What the engine builds this app's image from.
+ * @param name Unique app name within the backend. The serialized ID starts with `app:`.
+ * @param source Application build input, static files, or prebuilt image.
  */
 export function app<_Processes extends Readonly<Record<string, Process>> | undefined = undefined>(name: string, source: Source, options?: Omit<App, "id" | "source" | "needs" | "processes"> & {
-    /** Each share of a part this app requests, under the key its code reads it by. */
+    /** Resource and process requests keyed by the names the app uses to access them. */
     readonly needs?: { readonly [key: string]: Request | (Process & { readonly [reference]: ProcessReference }) };
-    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print. */
+    /** Processes keyed by name. Use a process reference in placement and route definitions. */
     readonly processes?: _Processes;
 }): Omit<App, "processes"> & (_Processes extends Readonly<Record<string, object>> ? { readonly processes: import("./values.ts").Attached<_Processes, ProcessReference> } : Pick<App, "processes">);
 export function app(name: string, source: Source, options: Omit<App, "id" | "source" | "needs"> & {
-    /** Each share of a part this app requests, under the key its code reads it by. */
+    /** Resource and process requests keyed by the names the app uses to access them. */
     readonly needs?: { readonly [key: string]: Request | (Process & { readonly [reference]: ProcessReference }) };
 } = {}): App {
     const { needs: _0, processes: _1, ..._options } = options;
     return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: keyed(project(_0), options.needs, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"], [null, "receive", "queue", "queue", "from"]]) }), ...(_1 !== undefined && { processes: attach(keyed(_1, options.needs, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }) });
 }
 
-/** @param scope Machine capacity declaration identifying this disk's provider and location. The disk can outlive the machine. */
+/** @param scope Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine. */
 export function disk(name: string, scope: Machine, source: DiskSource, options: Omit<Disk, "name" | "scope" | "source"> = {}): {
     readonly disk: Disk;
 } {
@@ -1394,14 +1392,14 @@ export function diskSnapshot(name: string, source: SnapshotSource): {
     return written({ diskSnapshot: { name: name, source: source } });
 }
 
-/** @param scope Machine capacity identifying the provider and location of this address. */
+/** @param scope Machine declaration identifying the reserved address's provider and location. */
 export function reservedAddress(name: string, scope: Machine, source: AddressSource, options: Omit<ReservedAddress, "name" | "scope" | "source"> = {}): {
     readonly reservedAddress: ReservedAddress;
 } {
     return written({ reservedAddress: { ...options, name: name, scope: refer<`machine:${string}`>(scope, { kinds: ["machine"] }, "reservedAddress", "scope"), source: source } });
 }
 
-/** @param machine A stopped machine whose boot image is captured. */
+/** @param machine Stopped machine whose boot disk becomes the image. */
 export function machineImage(name: string, machine: Machine): {
     readonly machineImage: MachineImage;
 } {
@@ -1411,10 +1409,10 @@ export function machineImage(name: string, machine: Machine): {
 /**
  * A package folder of a pnpm workspace.
  *
- * @param folder Folder, from the repository's root, or for .NET its project file.
+ * @param folder Package directory relative to the repository root.
  */
 export function node(folder: string, options: Omit<Package, "folder" | "env"> & {
-    /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
+    /** Build environment variables mapped to plain app settings by setting key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
     readonly node: Package;
@@ -1425,10 +1423,10 @@ export function node(folder: string, options: Omit<Package, "folder" | "env"> & 
 /**
  * A project folder of a uv workspace.
  *
- * @param folder Folder, from the repository's root, or for .NET its project file.
+ * @param folder Package directory relative to the repository root.
  */
 export function python(folder: string, options: Omit<Package, "folder" | "env"> & {
-    /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
+    /** Build environment variables mapped to plain app settings by setting key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
     readonly python: Package;
@@ -1439,24 +1437,24 @@ export function python(folder: string, options: Omit<Package, "folder" | "env"> 
 /**
  * A .NET project file.
  *
- * @param folder Folder, from the repository's root, or for .NET its project file.
+ * @param project Project file path relative to the repository root.
  */
-export function dotnet(folder: string, options: Omit<Package, "folder" | "env"> & {
-    /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
+export function dotnet(project: string, options: Omit<Dotnet, "project" | "env"> & {
+    /** Build environment variables mapped to plain app settings by setting key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
-    readonly dotnet: Package;
+    readonly dotnet: Dotnet;
 } {
-    return written({ dotnet: { ...options, folder: folder } });
+    return written({ dotnet: { ...options, project: project } });
 }
 
 /**
  * A crate folder of a Cargo workspace.
  *
- * @param folder Crate folder, from the repository's root.
+ * @param folder Crate directory relative to the repository root.
  */
 export function rust(folder: string, options: Omit<Crate, "folder" | "env"> & {
-    /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
+    /** Build environment variables mapped to plain app settings by setting key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
     readonly rust: Crate;
@@ -1464,21 +1462,21 @@ export function rust(folder: string, options: Omit<Crate, "folder" | "env"> & {
     return written({ rust: { ...options, folder: folder } });
 }
 
-/** A file the engine uploads, by its path. */
+/** Upload an executable from the specified file path. */
 export function file(file: string): {
     readonly file: string;
 } {
     return written({ file: file });
 }
 
-/** An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match. */
+/** Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`. */
 export function s3Compatible(bucket: string, options: Omit<S3Compatible, "bucket">): {
     readonly "s3.compatible": S3Compatible;
 } {
     return written({ "s3.compatible": { ...options, bucket: bucket } });
 }
 
-/** A machine a project owns, reached over SSH. */
+/** Existing machine reached over SSH. */
 export function ssh(options: Ssh): {
     readonly ssh: Ssh;
 } {
@@ -1486,21 +1484,21 @@ export function ssh(options: Ssh): {
 }
 
 /**
- * A Docker container for any purpose, with a lifetime.
+ * Standalone Docker container with its own lifetime and restart policy.
  *
- * @param name Identity of this container: `container:` and the name its writer chose.
+ * @param name Unique container name within its environment. The serialized ID starts with `container:`.
  */
 export function container(name: string, options: Omit<Container, "id">): Container {
     return written({ ...options, id: named("container", name, "container", "name") });
 }
 
 /**
- * A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
+ * Native service managed by launchd on macOS or systemd on Linux.
  *
- * @param name Identity of this daemon: `daemon:` and the name its writer chose.
+ * @param name Unique daemon name within its environment. The serialized ID starts with `daemon:`.
  */
 export function daemon(name: string, options: Omit<Daemon, "id" | "after"> & {
-    /** Daemons it starts after. */
+    /** Daemons that must start before this one. */
     readonly after?: ReadonlyArray<Daemon>;
 }): Daemon {
     const { after: _0, ..._options } = options;
@@ -1536,21 +1534,21 @@ export function restoreDisk(snapshot: string, size: Size): {
 }
 
 /**
- * One backend as its definition printed it, holding what its writer stated and nothing else.
+ * Backend definition containing apps, environments, and defaults shared across deployments.
  *
- * @param backend Name of the backend, which marks everything made for it.
+ * @param backend Backend name used to identify its deployments and resources.
  */
 export function backend(backend: string, options: Omit<Document, "backend" | "schema"> = {}): Document {
     return written({ ...options, backend: backend, schema: version });
 }
 
 /**
- * An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.
+ * Deployment environment with its own machines, services, application settings, and routes.
  *
- * @param name Identity of this environment: `environment:` and the name its writer chose, which is never `local`.
+ * @param name Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.
  */
 export function environment(name: string, options: Omit<Environment, "id" | "apps"> & {
-    /** Apps of the backend that run here, at least one: every app unless stated. */
+    /** Nonempty list of apps to run in this environment. Omit to run every app in the backend. */
     readonly apps?: readonly [App, ...ReadonlyArray<App>] | null;
 } = {}): Environment {
     const { apps: _0, ..._options } = options;
@@ -1568,13 +1566,13 @@ export function ingress(machine: Machine, options: Omit<Ingress, "machine"> = {}
 }
 
 /**
- * An instance a writer names, for a part that needs its own values.
+ * Named service instance. Assign resources to it with `serves` and select its location with a placement rule.
  *
- * @param part Part it runs, by the word of its request's builder.
- * @param name Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
+ * @param service Resource category this instance serves, such as `postgres` or `bucket`.
+ * @param name Unique instance name within its environment. The serialized ID starts with `instance:`.
  */
-export function instance(part: typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, name: string, options: Omit<Instance, "part" | "id" | "serves"> & {
-    /** Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated. */
+export function instance(service: typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, name: string, options: Omit<Instance, "service" | "id" | "serves"> & {
+    /** Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL. */
     readonly serves?: readonly [{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | App, ...ReadonlyArray<{
@@ -1582,60 +1580,50 @@ export function instance(part: typeof postgres | typeof bucket | typeof cache | 
     } | App>] | null;
 } = {}): Instance {
     const { serves: _0, ..._options } = options;
-    return written({ ..._options, part: refer<Part>(part, { builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "instance", "part"), id: named("instance", name, "instance", "name"), ...(_0 !== undefined && { serves: _0 === null ? null : refer<readonly [{
+    return written({ ..._options, service: refer<ResourceKind>(service, { builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "instance", "service"), id: named("instance", name, "instance", "name"), ...(_0 !== undefined && { serves: _0 === null ? null : refer<readonly [{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`, ...ReadonlyArray<{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`>]>(_0, { each: { kinds: ["app"], tags: ["queue"] } }, "instance", "serves") }) });
 }
 
-/** Removed when it stops, or when its session's last connection closes. */
+/** Remove when the container stops or the last session connection closes. */
 export function ephemeral(): "ephemeral" {
     return "ephemeral";
 }
 
 /**
- * Removed once a time passes, which a stated condition renews.
+ * Remove when the lifetime expires. The renewal rule can extend it.
  *
- * @param time Time until it is removed.
+ * @param time Lifetime before automatic removal.
  */
 export function expiring(time: Duration, options: {
-    /** What renews that time. */
+    /** Event that renews the container's lifetime. */
     readonly renew?: Renew | null;
 } = {}): {
     readonly expiring: {
-        /** What renews that time. */
+        /** Event that renews the container's lifetime. */
         readonly renew?: Renew | null;
-        /** Time until it is removed. */
+        /** Lifetime before automatic removal. */
         readonly time: Duration;
     };
 } {
     return written({ expiring: { ...options, time: time } });
 }
 
-/** Removed by a stated act of a person alone. */
+/** Keep until explicitly removed. */
 export function stable(): "stable" {
     return "stable";
 }
 
 /**
- * A machine of an environment, and what it runs on.
+ * Machine available for deployment in an environment.
  *
- * @param name Identity of this machine: `machine:` and the name its writer chose.
- * @param capacity What it runs on: a server a provider rents, or a machine a project owns.
+ * @param name Unique machine name within the backend. The serialized ID starts with `machine:`.
+ * @param capacity Provider offering or existing machine reached over SSH.
  */
 export function machine(name: string, capacity: Capacity, options: Omit<Machine, "id" | "capacity"> = {}): Machine {
     return written({ ...options, id: named("machine", name, "machine", "name"), capacity: capacity });
-}
-
-/** Use Redis for cache and durable key-value storage. */
-export function redis(): "redis" {
-    return "redis";
-}
-
-/** The member `rustfs`, for object storage. */
-export function rustfs(): "rustfs" {
-    return "rustfs";
 }
 
 export function nat(options: Nat = {}): Nat {
@@ -1643,26 +1631,26 @@ export function nat(options: Nat = {}): Nat {
 }
 
 /**
- * Values of one app's plain settings in an environment.
+ * Overrides for one app's plain settings in an environment.
  *
- * @param app The app whose settings it overrides.
- * @param values Text of each plain setting it overrides, by the setting's key.
+ * @param app App receiving the overrides.
+ * @param values Replacement values keyed by the app's declared setting names.
  */
 export function override(app: App, values: { readonly [key: string]: string }): Override {
     return written({ app: refer<`app:${string}`>(app, { kinds: ["app"] }, "override", "app"), values: values });
 }
 
 /**
- * Where a thing of an environment runs, and how many copies run.
+ * Placement rule for a workload or service instance, including its eligible destinations and replica count.
  *
- * @param thing What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
+ * @param workload Process, container, daemon, named instance, or resource category to place.
  */
-export function place(thing: Process & { readonly [reference]: ProcessReference } | Container | Daemon | Instance | typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, options: Omit<Place, "thing" | "on"> & {
-    /** Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated. */
-    readonly on?: Machine | readonly [Machine, ...ReadonlyArray<Machine>] | Form | null;
+export function place(workload: Process & { readonly [reference]: ProcessReference } | Container | Daemon | Instance | typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, options: Omit<Place, "workload" | "on"> & {
+    /** Eligible machines or a hosted service in the same category. Omit to use the configured hosted service or all machines in the environment. */
+    readonly on?: Machine | readonly [Machine, ...ReadonlyArray<Machine>] | HostedService | null;
 } = {}): Place {
     const { on: _0, ..._options } = options;
-    return written({ ..._options, thing: refer<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, { kinds: ["container", "daemon", "instance"], rows: true, builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "place", "thing"), ...(_0 !== undefined && { on: _0 === null ? null : refer<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, { kinds: ["machine"], words: ["cloudflare.r2", "doppler.project"], tags: ["aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"], each: { kinds: ["machine"] } }, "place", "on") }) });
+    return written({ ..._options, workload: refer<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | ResourceKind>(workload, { kinds: ["container", "daemon", "instance"], rows: true, builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "place", "workload"), ...(_0 !== undefined && { on: _0 === null ? null : refer<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | HostedService>(_0, { kinds: ["machine"], words: ["cloudflare.r2", "doppler.project"], tags: ["aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"], each: { kinds: ["machine"] } }, "place", "on") }) });
 }
 
 /** A PostgreSQL database. */
@@ -1675,9 +1663,9 @@ export function postgres(options: Postgres = {}): {
 type BucketOptions = Omit<Objects, "name">;
 
 /**
- * A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
+ * Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app.
  *
- * @param name Name of the bucket, under which the backend owns it.
+ * @param name Shared bucket name. Omit to create a bucket private to the app.
  */
 export function bucket(name?: string, options?: BucketOptions): {
     readonly bucket: Objects;
@@ -1692,19 +1680,19 @@ export function bucket(name?: string | BucketOptions, options: BucketOptions = {
     return written({ bucket: { ...options, ...(name !== undefined && { name: name }) } });
 }
 
-/** Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels. */
+/** Cache with isolated keys and pub/sub channels. The server can evict cached keys. */
 export function cache(): "cache" {
     return "cache";
 }
 
-/** Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it. */
+/** Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired. */
 export function kv(): "kv" {
     return "kv";
 }
 
-/** A stream, with how long it keeps an entry no group read. */
+/** Append-only event stream with configurable retention. */
 export function stream(options: Omit<Stream, "from"> & {
-    /** The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted. */
+    /** PostgreSQL request for transactional publishing through its outbox. Omit to use the app's sole PostgreSQL request when one exists. */
     readonly from?: {
         readonly postgres: Postgres;
     };
@@ -1715,11 +1703,11 @@ export function stream(options: Omit<Stream, "from"> & {
 }
 
 type QueueOptions = Omit<Queue, "name" | "database" | "from"> & {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
+    /** PostgreSQL request used by a private queue. For a named queue, configure the receiving database on `receive`. */
     readonly database?: {
         readonly postgres: Postgres;
     };
-    /** The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently. */
+    /** PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request. The receiver chooses its database separately. */
     readonly from?: {
         readonly postgres: Postgres;
     };
@@ -1728,9 +1716,9 @@ type QueueOptions = Omit<Queue, "name" | "database" | "from"> & {
 /** A queue its app alone holds, kept at its default retention. */
 export function queue(): "queue";
 /**
- * A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
+ * Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.
  *
- * @param name Name of the queue, under which the backend owns it.
+ * @param name Name shared by sending and receiving apps. Omit for an app-private queue.
  */
 export function queue(name: string, options?: QueueOptions & { readonly database?: never }): { readonly queue: Queue & Required<Pick<Queue, "name">> };
 export function queue(options: QueueOptions & { readonly from?: never; } & (Required<Pick<QueueOptions, "database">> | Required<Pick<QueueOptions, "retention">>)): {
@@ -1747,14 +1735,14 @@ export function queue(name?: string | QueueOptions, options: QueueOptions = {}):
 }
 
 /**
- * A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
+ * Receive and process jobs from a named queue. Exactly one app can receive from each named queue.
  *
- * @param queue The queue, as `needs` prints its value.
+ * @param queue Named queue this app receives from.
  */
 export function receive(queue: {
     readonly queue: Queue & Required<Pick<Queue, "name">>;
 }, options: {
-    /** The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key. */
+    /** This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request. */
     readonly database?: {
         readonly postgres: Postgres;
     } | null;
@@ -1764,7 +1752,7 @@ export function receive(queue: {
     return written({ receive: { ...options, queue: queue } });
 }
 
-/** The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one. */
+/** Access to the environment's identity provider. An app can validate tokens and register a client for sign-in. */
 export function identity(options: Identity = {}): {
     readonly identity: Identity;
 } {
@@ -1772,17 +1760,17 @@ export function identity(options: Identity = {}): {
 }
 
 /**
- * @param capacity The account and location of the recorded machine.
- * @param providerId The native resource identity to retire. It must be recorded under this environment's ownership.
+ * @param capacity Account and location of the server to retire.
+ * @param providerId Provider-assigned ID of the server to retire. The environment must already manage it.
  */
 export function retireMachine(machine: Machine, capacity: Capacity, providerId: string, options: Omit<RetireMachine, "machine" | "capacity" | "providerId"> = {}): RetireMachine {
     return written({ ...options, machine: refer<`machine:${string}`>(machine, { kinds: ["machine"] }, "retireMachine", "machine"), capacity: capacity, providerId: providerId });
 }
 
 /**
- * A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.
+ * Map a hostname and path to an app process, container, or identity endpoint.
  *
- * @param target What it reaches, at that thing's `port`.
+ * @param target Process, container, or identity endpoint that receives matching requests.
  */
 export function route(target: Process & { readonly [reference]: ProcessReference } | Container | typeof identity, options: Omit<Route, "target"> = {}): Route {
     return written({ ...options, target: refer<ProcessReference | `container:${string}` | "identity">(target, { kinds: ["container"], rows: true, builders: [[identity, "identity"]] }, "route", "target") });
@@ -1798,7 +1786,17 @@ export function scrape(endpoint: Endpoint, service: string, options: Omit<Scrape
     return written({ ...options, endpoint: endpoint, service: service });
 }
 
-/** @param id The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID. */
+/** Use Redis for cache and durable key-value storage. */
+export function redis(): "redis" {
+    return "redis";
+}
+
+/** RustFS object storage. Self-hosted deployment with RustFS is unavailable. */
+export function rustfs(): "rustfs" {
+    return "rustfs";
+}
+
+/** @param id Provider-assigned server ID, name, or resource path in the selected account. */
 export function existing(id: string, options: {
     readonly policy?: ExistingPolicy;
     readonly port?: number;
@@ -1807,7 +1805,7 @@ export function existing(id: string, options: {
     readonly user?: UserName;
 } = {}): {
     readonly existing: {
-        /** The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID. */
+        /** Provider-assigned server ID, name, or resource path in the selected account. */
         readonly id: string;
         readonly policy?: ExistingPolicy;
         readonly port?: number;
@@ -1819,14 +1817,14 @@ export function existing(id: string, options: {
     return written({ existing: { ...options, id: id } });
 }
 
-/** A plain value, with its default. */
+/** Plain default value that an environment can override. */
 export function setting(setting: string): {
     readonly setting: string;
 } {
     return written({ setting: setting });
 }
 
-/** A value never written in code. */
+/** Value resolved from the environment's secret store. */
 export function secret(): import("./values.ts").Distinct<"secret"> {
     return distinct("secret");
 }
@@ -1852,10 +1850,10 @@ export function adoptSnapshot(scope: Machine, id: string, options: {
 }
 
 /**
- * A folder served as it is.
+ * Static files served directly or produced by an app build.
  *
- * @param folder Folder served, from the repository's root, or inside the output of `from`.
- * @param from Base whose build writes the folder.
+ * @param folder Directory to serve, relative to the repository root or the project built by `from`.
+ * @param from Source project that builds the files to serve.
  */
 export function files(folder: string, from?: Base | null): {
     readonly files: Files;
@@ -1864,9 +1862,9 @@ export function files(folder: string, from?: Base | null): {
 }
 
 /**
- * An image built by a consumer's own means.
+ * Existing container image pinned by digest.
  *
- * @param reference The image, named by digest.
+ * @param reference Container image reference pinned by digest.
  */
 export function image(reference: string): {
     readonly image: Image;
@@ -1874,17 +1872,17 @@ export function image(reference: string): {
     return written({ image: { reference: reference } });
 }
 
-/** An identity an SSH agent holds. No private key is asked for. */
+/** Authenticate through a local SSH agent. */
 export function sshAgent(options: {
-    /** Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred. */
+    /** OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent. */
     readonly key?: string | null;
-    /** Socket of the agent: `SSH_AUTH_SOCK` unless stated. */
+    /** SSH agent socket path. Defaults to `SSH_AUTH_SOCK`. */
     readonly socket?: string | null;
 } = {}): {
     readonly sshAgent: {
-        /** Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred. */
+        /** OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent. */
         readonly key?: string | null;
-        /** Socket of the agent: `SSH_AUTH_SOCK` unless stated. */
+        /** SSH agent socket path. Defaults to `SSH_AUTH_SOCK`. */
         readonly socket?: string | null;
     };
 } {
@@ -1892,13 +1890,13 @@ export function sshAgent(options: {
 }
 
 /**
- * An OpenSSH certificate of the secret store's private key.
+ * OpenSSH user certificate for the private key stored under the machine name.
  *
- * @param certificate The certificate, as its `-cert.pub` file holds it.
+ * @param certificate Contents of the OpenSSH user certificate file, usually named `-cert.pub`.
  */
 export function sshCertificate(certificate: string): {
     readonly sshCertificate: {
-        /** The certificate, as its `-cert.pub` file holds it. */
+        /** Contents of the OpenSSH user certificate file, usually named `-cert.pub`. */
         readonly certificate: string;
     };
 } {
@@ -1922,19 +1920,19 @@ export function telemetry(endpoint: Endpoint, options: Omit<Telemetry, "endpoint
     return written({ ...options, endpoint: endpoint });
 }
 
-/** @param blocks Disjoint IPv4 or IPv6 CIDR blocks in this routing domain. */
+/** @param blocks Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. */
 export function vpc(name: string, blocks: readonly [IpNet, ...ReadonlyArray<IpNet>], options: Omit<VirtualNetwork, "name" | "blocks"> = {}): VirtualNetwork {
     return written({ ...options, name: name, blocks: blocks });
 }
 
 /**
- * An externally managed domain, observed through DNS without a provider credential.
+ * Domain managed outside the engine. DNS records are observed through DNS queries.
  *
- * @param domain The identity of the zone, including its domain.
+ * @param domain Zone domain, serialized as `zone:<domain>`.
  */
 export function externalZone(domain: string): {
     readonly externalZone: {
-        /** The identity of the zone, including its domain. */
+        /** Zone domain, serialized as `zone:<domain>`. */
         readonly id: `zone:${string}`;
     };
 } {

@@ -1,3 +1,5 @@
+use std::io;
+
 use uuid::Uuid;
 use zirbana_object_storage::StorageError;
 
@@ -11,6 +13,8 @@ pub enum RepositoryError {
     Missing { subject: Subject, id: Uuid },
     #[error("cannot read or write the metadata of archive `{key}`")]
     Metadata { key: String, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error(transparent)]
+    Source(#[from] io::Error),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

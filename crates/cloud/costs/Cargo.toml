@@ -17,7 +17,7 @@ bench = false
 [features]
 aws = ["dep:aws-sdk-costexplorer", "dep:aws-types", "zirbana-accounts/aws"]
 azure = ["dep:azure_core", "dep:serde_json", "zirbana-accounts/azure"]
-digitalocean = ["dep:futures", "zirbana-accounts/digitalocean"]
+digitalocean = ["dep:futures", "dep:serde_json", "zirbana-accounts/digitalocean"]
 google = ["dep:futures", "dep:google-cloud-billing-v1", "dep:google-cloud-gax", "zirbana-accounts/google"]
 hostinger = ["dep:reqwest", "zirbana-accounts/hostinger"]
 
@@ -34,7 +34,7 @@ jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, optional = true }
 rust_decimal = { workspace = true, features = ["std"] }
 serde.workspace = true
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"], optional = true }
 zirbana-accounts.workspace = true
 
 [lints]

@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Client, NETWORK_API, Reference, Resource, Revision, is_pending, resource_url};
+use zirbana_accounts::azure::{Client, NETWORK_API, Reference, Revision, is_pending, resource_url};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use self::routes::SubnetRoutes;
@@ -75,8 +75,7 @@ impl NetworkProvider for Networks {
         let url = self.subnet_url(&spec.parent.id, subject)?;
         let Some(found) = self.client.resource::<Subnet>(&url).await? else { return Ok(None) };
         if let Lookup::Owner(owner) = lookup {
-            let network = self.client.get::<Resource<VirtualNetwork>>(self.network_url(&spec.parent.id)?).await?;
-            network.tag(owner).ok_or_else(|| refused(owner, "the subnet with the matching name has another owner"))?;
+            self.subnet_metadata(spec, owner).await?.ok_or_else(|| refused(owner, "the subnet with the matching name has another owner"))?;
         }
         let properties = found.properties.ok_or_else(|| missing(subject))?;
         let ready = is_ready(subject, properties.provisioning_state.as_ref())?;
@@ -95,8 +94,25 @@ impl NetworkProvider for Networks {
         self.submit(&self.subnet_url(&spec.parent.id, &subnet.id)?, None, matching(subnet)?, request).await
     }
 
+    async fn subnet_metadata(&self, spec: &SubnetSpec<'_>, owner: &str) -> Result<Option<String>, ProviderError> {
+        let url = self.network_url(&spec.parent.id)?;
+        let Some(network) = self.client.resource::<VirtualNetwork>(&url).await? else { return Ok(None) };
+        if network.tag(owner) != Some("subnet") {
+            return Ok(None);
+        }
+        let identity = network.properties.as_ref().and_then(|properties| properties.resource_guid.as_deref()).ok_or_else(|| missing(owner))?;
+        identity.eq_ignore_ascii_case(&spec.parent.identity).ok_or_else(|| refused(owner, "the parent network has another identity"))?;
+        self.subnet_url(&spec.parent.id, owner).map(|subnet| Some(canonical(&subnet)))
+    }
+
     async fn forget_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<(), ProviderError> {
-        match self.client.tag(&self.network_url(&spec.parent.id)?, "Delete", &json!({ owner: "subnet" }), request).await {
+        if self.subnet_metadata(spec, owner).await?.is_none() {
+            return Ok(());
+        }
+        let url = self.network_url(&spec.parent.id)?;
+        let subnet = self.subnet_url(&spec.parent.id, owner)?;
+        self.client.resource::<Subnet>(&subnet).await?.is_none().ok_or_else(|| refused(owner, "the subnet still exists"))?;
+        match self.client.tag(&url, "Delete", &json!({ owner: "subnet" }), request).await {
             Err(error) if error.status().is_some_and(|status| status.as_u16() == 404) => Ok(()),
             outcome => outcome,
         }
@@ -130,11 +146,27 @@ impl Networks {
         self.client.change("change the network resource", body.map_or(Method::Delete, |_| Method::Put), url, Some(revision), request, body).await
     }
 
-    async fn edit(&self, url: &Url, request: Uuid, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<Option<Operation>, ProviderError> {
+    async fn subnet_reference(&self, url: &Url, field: &'static str, previous: Option<&str>, desired: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let mut body = self.client.get::<Value>(url.clone()).await?;
         let etag = body.get("etag").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| missing(url.path()))?;
-        change(body.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(url.path()))?);
-        self.submit(url, Some(&body), Revision::Match(&etag), request).await
+        let properties = body.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(url.path()))?;
+        let current = properties.get(field).and_then(|reference| reference.get("id")).and_then(Value::as_str);
+        let matches = |expected: Option<&str>| match (current, expected) {
+            (Some(current), Some(expected)) => current.eq_ignore_ascii_case(expected),
+            (None, None) => true,
+            _ => false,
+        };
+        match () {
+            () if matches(desired) => Ok(None),
+            () if matches(previous) => {
+                match desired {
+                    Some(id) => drop(properties.insert(field.to_owned(), json!({ "id": id }))),
+                    None => drop(properties.remove(field)),
+                }
+                self.submit(url, Some(&body), Revision::Match(&etag), request).await
+            }
+            () => Err(refused(url.path(), "the subnet association changed before the request")),
+        }
     }
 }
 
@@ -161,6 +193,7 @@ struct Subnet {
     #[serde(default)]
     address_prefixes: Vec<IpNet>,
     route_table: Option<Reference>,
+    network_security_group: Option<Reference>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

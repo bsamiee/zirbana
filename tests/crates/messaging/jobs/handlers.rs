@@ -215,7 +215,7 @@ async fn shutdown_signals_cooperative_handlers_before_releasing_an_unresponsive_
     let resumed = work(&replacement).await?;
     assert_matches!(
         former.into_inner(),
-        Some(lease) if lease.id == blocked && resumed.lease.id == blocked && lease.delivery != resumed.lease.delivery && resumed.lease.attempt.get() == 2,
+        Some(lease) if lease.id == blocked && resumed.lease.id == blocked && lease.delivery != resumed.lease.delivery && resumed.lease.attempt == lease.attempt,
         "the unresponsive handler's job is available again with a fresh lease, after job {cooperative} settled",
     );
     assert_eq!(resumed.decode::<u32>()?, 74, "only the unresponsive job returns");

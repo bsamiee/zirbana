@@ -1,7 +1,7 @@
 use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, Network, NetworkCreateRequest, PortMap, VolumeCreateRequest};
+use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, Network, NetworkCreateRequest, PortMap, Volume, VolumeCreateRequest};
 use futures::future;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
@@ -88,6 +88,35 @@ pub struct Plan {
     pub levels: Vec<Vec<Change>>,
     pub remove: Vec<Change>,
     pub dependencies: Dependencies,
+    pub inputs: Inputs,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Inputs {
+    pub(super) networks: BTreeMap<String, String>,
+    pub(super) volumes: BTreeMap<String, Volume>,
+}
+
+impl Inputs {
+    fn for_changes(index: &Index<'_>, changes: &[Change]) -> Self {
+        let installs = changes.iter().flat_map(Change::members).filter_map(Change::installs);
+        let networks = installs.clone().flat_map(ContainerSpec::networks).filter_map(|(name, _)| Some((name.clone(), index.networks.get(name.as_str())?.id.clone()?))).collect();
+        let sources = installs.flat_map(|spec| volume_mounts(&spec.body)).filter_map(|mount| mount.source.as_deref()).collect::<BTreeSet<_>>();
+        let volumes = index.observed.volumes.iter().filter(|volume| sources.contains(volume.name.as_str())).map(|volume| (volume.name.clone(), volume.clone())).collect();
+        Self { networks, volumes }
+    }
+
+    pub(crate) fn network(&self, name: &str) -> Option<&str> { self.networks.get(name).map(String::as_str) }
+
+    pub(crate) fn preserves(&self, actual: &Volume) -> bool {
+        self.volumes.get(&actual.name).is_none_or(|expected| {
+            expected.driver == actual.driver
+                && expected.created_at == actual.created_at
+                && expected.labels == actual.labels
+                && expected.options == actual.options
+                && expected.mountpoint == actual.mountpoint
+        })
+    }
 }
 
 impl Plan {
@@ -131,7 +160,8 @@ impl Plan {
             .collect();
         let dependencies = Dependencies { previous, ports: index.port_holders(&changes, &departing), networks };
         let create = index.missing_networks().chain(index.missing_volumes()).chain(orphans).collect();
-        Ok(Self { create, levels: levels(changes, &dependencies)?, remove, dependencies })
+        let inputs = Inputs::for_changes(&index, &changes);
+        Ok(Self { create, levels: levels(changes, &dependencies)?, remove, dependencies, inputs })
     }
 
     pub fn images<'image>(&self, images: impl IntoIterator<Item = &'image PinnedImage>) -> Result<Vec<PinnedImage>, RegistryError> {
@@ -238,10 +268,15 @@ impl<'plan> Index<'plan> {
     }
 
     fn actions(&self, set: &NEVec<&ContainerSpec>, together: bool) -> Result<Vec<Change>, DockerError> {
-        let interrupted = self.transactions.interrupted(&set.first().name)?;
-        let holder = |spec: &ContainerSpec| match &interrupted {
-            Some(transaction) => transaction.holder(&spec.name).and_then(|(address, running)| Some((*self.ours.get(address)?, running))),
-            None => self.ours.get(spec.name.as_str()).map(|held| (*held, false)),
+        let name = &set.first().name;
+        let interrupted = self.transactions.interrupted(name)?;
+        let holder = |spec: &ContainerSpec| {
+            let settled = interrupted.and_then(|transaction| transaction.holder(&spec.name)).and_then(|(address, running)| Some((*self.ours.get(address)?, running)));
+            settled.or_else(|| {
+                let held = *self.ours.get(spec.name.as_str())?;
+                let removing = interrupted.is_some() && held.id.as_deref().is_some_and(|id| self.transactions.replaced(name).any(|removed| removed == id));
+                (!removing).then_some((held, false))
+            })
         };
         let mut replaced = false;
         set.iter()
@@ -356,16 +391,26 @@ impl<'plan> Index<'plan> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub async fn plan_container(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<Change, DockerError> {
-        spec.project.matches(labels(held)).ok_or_else(|| Conflict { name: spec.name.clone(), owner: ConflictOwner::Container(held.id.clone()) })?;
-        let networks = future::join_all(spec.networks().map(async |(name, _)| match self.network(name).await? {
-            Some(network) if spec.project.shares(network.labels.as_ref()) => Ok(Some((name.as_str(), network.id.ok_or_else(|| DockerError::missing(name))?))),
+    pub async fn plan_container(&self, desired: &ContainerSpec, held: &ContainerInspectResponse) -> Result<Change, DockerError> {
+        desired.project.matches(labels(held)).ok_or_else(|| Conflict { name: desired.name.clone(), owner: ConflictOwner::Container(held.id.clone()) })?;
+        let networks = future::join_all(desired.networks().map(async |(name, _)| match self.network(name).await? {
+            Some(network) if desired.project.shares(network.labels.as_ref()) => Ok(Some((name.as_str(), network.id.ok_or_else(|| DockerError::missing(name))?))),
             Some(network) => Err(DockerError::from(Conflict { name: name.clone(), owner: ConflictOwner::Network(network.id) })),
             None => Ok(None),
         }));
         let networks = networks.await.into_iter().flatten_ok().collect::<Result<BTreeMap<_, _>, _>>()?;
-        let connected = networks::connected(spec, held, |name| networks.get(name).map(String::as_str));
-        change(spec, held, (!connected).then_some(Difference::NETWORKS), false)
+        let connected = networks::connected(desired, held, |name| networks.get(name).map(String::as_str));
+        let mut planned = change(desired, held, (!connected).then_some(Difference::NETWORKS), false)?;
+        if let Change::Recreate { spec, .. } = &mut planned {
+            let endpoints = spec.body.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flatten());
+            for (name, endpoint) in endpoints {
+                let observed = networks.get(name.as_str()).cloned();
+                let stated = endpoint.network_id.take().filter(|id| !id.is_empty());
+                stated.as_ref().zip(observed.as_ref()).is_none_or(|(stated, observed)| stated == observed).ok_or_else(|| DockerError::InputChanged { resource: Resource::Network(name.clone()) })?;
+                endpoint.network_id = stated.or(observed);
+            }
+        }
+        Ok(planned)
     }
 }
 

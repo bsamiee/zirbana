@@ -2,13 +2,13 @@ mod occupancy;
 mod recovery;
 mod transactions;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use bollard::container::StartContainerResult;
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, Mount, MountPoint, MountType, MountVolumeOptions, RestartPolicy, RestartPolicyNameEnum};
-use bollard::query_parameters::InspectImageOptions;
 use nonempty_collections::{NEVec, nev};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 pub use self::occupancy::must_stop_before;
@@ -18,7 +18,7 @@ use self::transactions::{Mark, Phase, address, key};
 use crate::client::Docker;
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError};
-use crate::projects::plan::Change;
+use crate::projects::plan::{Change, Inputs, Resource};
 use crate::projects::{Label, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -66,6 +66,7 @@ struct Replacement<'run> {
     name: &'run str,
     token: String,
     retention: Retention,
+    inputs: &'run RwLock<Inputs>,
     members: Vec<(&'run ContainerSpec, Option<ContainerInspectResponse>)>,
 }
 
@@ -103,18 +104,19 @@ impl Replacement<'_> {
         prepare: &impl AsyncFn(&ContainerSpec, &str) -> Result<(), E>,
         ready: &mut impl AsyncFnMut(&ContainerSpec, &str) -> Result<(), E>,
     ) -> Result<Candidate<'spec>, E> {
-        let Self { docker, project, name, token, retention, members } = self;
+        let Self { docker, project, name, token, retention, members, inputs } = self;
         let same_name = predecessor.filter(|held| name_of(held) == Some(&spec.name));
-        let (mut body, inherited) = docker.inherit_storage(spec, same_name.and_then(|held| held.mounts.as_deref()).unwrap_or_default()).await?;
+        let (mut body, volumes) = docker.container_body(spec, inputs).await?;
+        let inherited = inherit_storage(spec, &mut body, &volumes, same_name.and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
         let key = key(name);
         let mark = Mark { position, total: members.len(), started: spec.started, kept: *retention != Retention::Remove };
-        body.labels = Some(spec.labels()?.into_iter().chain([(project.namespace.key(Label::Replacement), format!("{key}.{token}.{mark}"))]).collect());
-        let beside = position == 0 && predecessor.is_some() && members.iter().filter_map(|(_, held)| held.as_ref()).all(|held| Occupancy::from(&body).can_run_beside(held));
+        body.labels.get_or_insert_default().insert(project.namespace.key(Label::Replacement), format!("{key}.{token}.{mark}"));
+        let beside = members.len() == 1 && predecessor.is_some_and(|held| Occupancy::from(&body).can_run_beside(held));
         let early = beside && spec.started;
         (*retention != Retention::KeepRunning || early || !predecessor.is_some_and(is_active)).ok_or_else(|| DockerError::Unretainable { name: spec.name.clone() })?;
         let detached = early.then(|| detach_aliases(&mut body));
         let is_inherited = |mount: &Mount| inherited.iter().any(|(source, target)| mount.source.as_ref() == Some(source) && mount.target.as_ref() == Some(target));
-        let id = docker.create_named(spec, &address(project, (&key, token), Phase::Incoming, position, &spec.name), body, is_inherited).await?;
+        let id = docker.create_named(spec, &address(project, (&key, token), Phase::Incoming, position, &spec.name), body, is_inherited, inputs).await?;
         prepare(spec, &id).await?;
         docker.upload(&id, &spec.uploads).await?;
         let Some((aliases, restart_policy)) = detached else { return Ok(Candidate { spec, id, beside, restart_policy: None }) };
@@ -183,6 +185,18 @@ impl Docker {
         prepare: impl AsyncFn(&ContainerSpec, &str) -> Result<(), E>,
         ready: impl AsyncFnMut(&ContainerSpec, &str) -> Result<(), E>,
     ) -> Result<Vec<String>, Failure<E>> {
+        self.replace_with_inputs(project, name, members, (retention, &RwLock::default()), prepare, ready).await
+    }
+
+    async fn replace_with_inputs<E: From<DockerError> + From<NEVec<DockerError>>>(
+        &self,
+        project: &Project,
+        name: &str,
+        members: NEVec<Member<'_>>,
+        (retention, inputs): (Retention, &RwLock<Inputs>),
+        prepare: impl AsyncFn(&ContainerSpec, &str) -> Result<(), E>,
+        ready: impl AsyncFnMut(&ContainerSpec, &str) -> Result<(), E>,
+    ) -> Result<Vec<String>, Failure<E>> {
         let refused = |failure: DockerError| Failure { cause: E::from(failure), recovery: Ok(()) };
         let mut resolved = Vec::new();
         for member in members {
@@ -192,7 +206,7 @@ impl Docker {
             Some(held) => id_of(held).map_err(refused)?.to_owned(),
             None => Uuid::new_v4().simple().to_string(),
         };
-        let replacement = Replacement { docker: self, project, name, token, retention, members: resolved };
+        let replacement = Replacement { docker: self, project, name, token, retention, inputs, members: resolved };
         let containers = match Box::pin(replacement.run(prepare, ready)).await {
             Ok(containers) => containers,
             Err(cause) => return Err(Failure { cause, recovery: Box::pin(self.recover_replacements(project, Some(name))).await }),
@@ -222,16 +236,16 @@ impl Docker {
         Ok(previous)
     }
 
-    async fn replace_ready(&self, project: &Project, name: &str, members: NEVec<Member<'_>>, retention: Retention) -> Result<(), NEVec<DockerError>> {
+    async fn replace_ready(&self, project: &Project, name: &str, members: NEVec<Member<'_>>, retention: Retention, inputs: &RwLock<Inputs>) -> Result<(), NEVec<DockerError>> {
         let ready = async |member: &ContainerSpec, candidate: &str| self.wait_ready(member, candidate).await;
-        Ok(self.replace(project, name, members, retention, async |_, _| Ok(()), ready).await.map(drop)?)
+        Ok(self.replace_with_inputs(project, name, members, (retention, inputs), async |_, _| Ok(()), ready).await.map(drop)?)
     }
 
-    pub(crate) async fn replace_set(&self, project: &Project, name: &str, changes: NEVec<Change>) -> Result<(), NEVec<DockerError>> {
+    pub(super) async fn replace_set(&self, project: &Project, name: &str, changes: NEVec<Change>, inputs: &RwLock<Inputs>) -> Result<(), NEVec<DockerError>> {
         self.recover_replacements(project, Some(name)).await?;
         let (installs, others): (Vec<_>, Vec<_>) = changes.into_iter().partition(|change| change.installs().is_some());
         for change in others {
-            Box::pin(self.apply_change(project, change, Retention::Remove)).await?;
+            Box::pin(self.apply_change_with_inputs(project, change, Retention::Remove, inputs)).await?;
         }
         let members = installs.iter().filter_map(|change| match change {
             Change::Create(spec) => Some(Member { spec, predecessor: None }),
@@ -239,26 +253,41 @@ impl Docker {
             _ => None,
         });
         match NEVec::try_from_vec(members.collect()) {
-            Some(members) => self.replace_ready(project, name, members, Retention::Remove).await,
+            Some(members) => self.replace_ready(project, name, members, Retention::Remove, inputs).await,
             None => Ok(()),
         }
     }
 
-    pub(crate) async fn recreate(&self, spec: &ContainerSpec, id: &str, retention: Retention) -> Result<(), NEVec<DockerError>> {
+    pub(super) async fn recreate(&self, spec: &ContainerSpec, id: &str, retention: Retention, inputs: &RwLock<Inputs>) -> Result<(), NEVec<DockerError>> {
         self.recover_replacements(&spec.project, Some(&spec.name)).await?;
         match self.container(&spec.name).await? {
-            Some(held) if held.id.as_deref() != Some(id) && spec.project.matches(labels(&held)) && spec.differences(&held)?.is_empty() => self.start(spec, id_of(&held)?).await,
-            None if auto_removes(spec.body.host_config.as_ref()) && self.container(id).await?.is_none() => self.install(spec).await,
-            _ => self.replace_ready(&spec.project, &spec.name, nev![Member { spec, predecessor: Some(id.to_owned()) }], retention).await,
+            Some(held) if held.id.as_deref() != Some(id) && spec.project.matches(labels(&held)) => {
+                let pinned = inputs.read().await;
+                let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
+                let same = spec.networks().all(|(name, _)| {
+                    pinned.network(name).is_none_or(|expected| attached.and_then(|networks| networks.get(name)).and_then(|endpoint| endpoint.network_id.as_deref()) == Some(expected))
+                });
+                drop(pinned);
+                let plan = self.plan_container(spec, &held).await?;
+                (same && !matches!(plan, Change::Recreate { .. })).ok_or_else(|| DockerError::InputChanged { resource: Resource::Container(spec.name.clone()) })?;
+                match plan {
+                    Change::Start { update: Some(body), .. } | Change::Update { body, .. } => self.update(id_of(&held)?, *body).await?,
+                    _ => (),
+                }
+                self.start(spec, id_of(&held)?).await
+            }
+            None if auto_removes(spec.body.host_config.as_ref()) && self.container(id).await?.is_none() => self.install(spec, inputs).await,
+            _ => self.replace_ready(&spec.project, &spec.name, nev![Member { spec, predecessor: Some(id.to_owned()) }], retention, inputs).await,
         }
     }
 
-    pub(crate) async fn install(&self, spec: &ContainerSpec) -> Result<(), NEVec<DockerError>> {
+    pub(super) async fn install(&self, spec: &ContainerSpec, inputs: &RwLock<Inputs>) -> Result<(), NEVec<DockerError>> {
+        let (body, _) = self.container_body(spec, inputs).await?;
         if spec.uploads.is_empty() {
-            return self.start(spec, &self.create(spec).await?).await;
+            return self.start(spec, &self.create_named(spec, &spec.name, body, |_| false, inputs).await?).await;
         }
         let staged = address(&spec.project, (&key(&spec.name), &Uuid::new_v4().simple().to_string()), Phase::Incoming, 0, &spec.name);
-        let id = self.create_named(spec, &staged, ContainerCreateBody { labels: Some(spec.labels()?), ..spec.configuration() }, |_| false).await?;
+        let id = self.create_named(spec, &staged, body, |_| false, inputs).await?;
         let prepared = async {
             self.upload(&id, &spec.uploads).await?;
             self.rename(&id, &spec.name).await
@@ -282,36 +311,29 @@ impl Docker {
             outcome => outcome,
         }
     }
+}
 
-    async fn inherit_storage(&self, spec: &ContainerSpec, previous: &[MountPoint]) -> Result<(ContainerCreateBody, Vec<(String, String)>), DockerError> {
-        let mut body = spec.configuration();
-        let volumes =
-            previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| Some((mount.name.as_deref()?, mount.destination.as_deref()?, mount.rw))).collect::<Vec<_>>();
-        if volumes.is_empty() {
-            return Ok((body, Vec::new()));
-        }
-        let mounts = body.host_config.get_or_insert_default().mounts.get_or_insert_default();
-        let populated = mounts.iter_mut().filter(|mount| mount.typ == Some(MountType::VOLUME) && volumes.iter().any(|(source, ..)| mount.source.as_deref() == Some(source)));
-        populated.for_each(|mount| mount.volume_options.get_or_insert_default().no_copy = Some(true));
-        let unstated = volumes.into_iter().filter(|(_, target, _)| !mounts.iter().any(|mount| mount.target.as_deref() == Some(target))).collect::<Vec<_>>();
-        let declared = if unstated.is_empty() {
-            BTreeSet::new()
-        } else {
-            let image = self.api().inspect_image(&spec.image.name, Some(InspectImageOptions { manifests: true, ..InspectImageOptions::default() })).await?;
-            image.config.and_then(|config| config.volumes).into_iter().flatten().collect()
-        };
-        let inherited = unstated.into_iter().filter(|(_, target, _)| declared.contains(*target)).collect::<Vec<_>>();
-        mounts.extend(inherited.iter().map(|&(source, target, writable)| Mount {
-            typ: Some(MountType::VOLUME),
-            source: Some(source.to_owned()),
-            target: Some(target.to_owned()),
-            read_only: writable.map(|writable| !writable),
-            volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
-            ..Mount::default()
-        }));
-        let shared = mounts.iter().filter(|mount| previous.iter().any(|held| is_same_storage(mount.typ, mount.source.as_deref(), held))).filter_map(|mount| mount.target.as_deref());
-        let overwritten = shared.flat_map(|target| spec.uploads.iter().filter(move |upload| Path::new(&upload.path).starts_with(target))).next();
-        overwritten.map_or(Ok(()), |upload| Err(DockerError::SharedUpload { name: spec.name.clone(), path: upload.path.clone() }))?;
-        Ok((body, inherited.into_iter().map(|(source, target, _)| (source.to_owned(), target.to_owned())).collect()))
+fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Result<Vec<(String, String)>, DockerError> {
+    if previous.is_empty() {
+        return Ok(Vec::new());
     }
+    let volumes =
+        previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| Some((mount.name.as_deref()?, mount.destination.as_deref()?, mount.rw))).collect::<Vec<_>>();
+    let mounts = body.host_config.get_or_insert_default().mounts.get_or_insert_default();
+    let populated = mounts.iter_mut().filter(|mount| mount.typ == Some(MountType::VOLUME) && volumes.iter().any(|(source, ..)| mount.source.as_deref() == Some(source)));
+    populated.for_each(|mount| mount.volume_options.get_or_insert_default().no_copy = Some(true));
+    let inherited =
+        volumes.into_iter().filter(|(_, target, _)| declared.iter().any(|declared| declared == *target) && !mounts.iter().any(|mount| mount.target.as_deref() == Some(target))).collect::<Vec<_>>();
+    mounts.extend(inherited.iter().map(|&(source, target, writable)| Mount {
+        typ: Some(MountType::VOLUME),
+        source: Some(source.to_owned()),
+        target: Some(target.to_owned()),
+        read_only: writable.map(|writable| !writable),
+        volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
+        ..Mount::default()
+    }));
+    let shared = mounts.iter().filter(|mount| previous.iter().any(|held| is_same_storage(mount.typ, mount.source.as_deref(), held))).filter_map(|mount| mount.target.as_deref());
+    let overwritten = shared.flat_map(|target| spec.uploads.iter().filter(move |upload| Path::new(&upload.path).starts_with(target))).next();
+    overwritten.map_or(Ok(()), |upload| Err(DockerError::SharedUpload { name: spec.name.clone(), path: upload.path.clone() }))?;
+    Ok(inherited.into_iter().map(|(source, target, _)| (source.to_owned(), target.to_owned())).collect())
 }

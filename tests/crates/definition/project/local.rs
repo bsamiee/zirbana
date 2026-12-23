@@ -11,12 +11,12 @@ use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
 use zirbana::environment::Local;
 use zirbana::errors::InvalidValue;
+use zirbana::hosting::SelfHostedService;
 use zirbana::machine::{Docker, DockerStart};
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project};
 use zirbana::quantities::Size;
 use zirbana::reference::Id;
-use zirbana::service::SelfHosted;
 use zirbana_project_tests::{assert_refused, checked, decode};
 
 use crate::assert_refused_at;
@@ -27,7 +27,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
 
 #[rstest]
 #[case::every_field_stated(
-    r#"{"members":["redis"],"docker":{"cpus":2,"memory":"18446744073709551615 B","start":"login"},
+    r#"{"selfHosted":["redis"],"docker":{"cpus":2,"memory":"18446744073709551615 B","start":"login"},
         "containers":[{"id":"container:search","image":"getmeili/meilisearch:v1.13","command":["serve","--port","8080"],"env":{"MODE":"a"},"lifetime":"ephemeral",
                        "keep":{"start":"manual","restart":"never","attempts":"unlimited","ready":{"tcp":8080},"stop":{"signal":"QUIT","within":"1m"}},
                        "port":8080,"logs":{"maxSize":"20 MB","maxFiles":3}}],
@@ -36,7 +36,8 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                     "keep":{"start":"boot","restart":"always","attempts":3,"ready":"notify"}},
                    {"id":"daemon:net","command":["/usr/sbin/net"]}]}"#,
     || Ok(Local {
-        members: vec![SelfHosted::Redis],
+        self_hosted: vec![SelfHostedService::Redis],
+        instances: Vec::new(),
         postgres: BTreeMap::new(),
         docker: Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(NonZero::<u64>::MAX)), start: Some(DockerStart::Login) },
         containers: vec![Container {
@@ -91,7 +92,8 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
 #[case::every_field_left_out(
     r#"{"containers":[{"id":"container:search","image":"busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6"}],"daemons":[{"id":"daemon:sync","command":["sync"]}]}"#,
     || Ok(Local {
-        members: Vec::new(),
+        self_hosted: Vec::new(),
+        instances: Vec::new(),
         postgres: BTreeMap::new(),
         docker: Docker { cpus: None, memory: None, start: None },
         containers: vec![Container {

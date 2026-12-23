@@ -56,6 +56,7 @@ impl From<sqlx::Error> for JobsError {
                 Some(b"JB003") => ErrorCode::InvalidArgument,
                 Some(b"JB004") => ErrorCode::NonDeterministic,
                 Some(b"JB005") => ErrorCode::WrongQueueKind,
+                Some(b"JB006") => ErrorCode::QueueRetired,
                 Some(b"25P03" | b"25P04" | [b'0', b'8', ..] | [b'4', b'0', ..] | [b'5', b'3' | b'5' | b'7' | b'8', ..]) => ErrorCode::Unavailable,
                 Some(_) | None => ErrorCode::Refused,
             },

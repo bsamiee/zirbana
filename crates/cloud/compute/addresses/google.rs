@@ -11,7 +11,7 @@ use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
 use crate::machines::Instance;
 use crate::machines::google::{PROVIDER, Zone, found_as, name_of, refused, submit};
-use crate::resource::{Lookup, Observation, Submission};
+use crate::resource::{Lookup, Observation, Submission, recorded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -21,13 +21,12 @@ impl AddressProvider for Zone {
         let Some(held) = self.native_address(lookup).await? else { return Ok(None) };
         let ip = held.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the reserved address"))?;
         let holds = |instance: &model::Instance| {
-            let mut interfaces = instance.network_interfaces.iter();
-            interfaces.find(|interface| interface.access_configs.iter().any(|config| config.nat_ip == held.address)).and_then(|interface| interface.name.clone())
+            instance.network_interfaces.iter().find(|interface| interface.access_configs.iter().any(|config| config.nat_ip == held.address)).and_then(|interface| interface.name.clone())
         };
         let assigned = self.attachments(&held.users, holds).await?;
         let ready = matches!(held.status, Some(address::Status::Reserved | address::Status::InUse));
-        let owner = held.name.as_deref().and_then(|name| name.strip_prefix("resource-")?.parse().ok());
-        found_as(held.name, held.id, owner, ready, Address { ip, assigned }).map(Some)
+        let owner = address_owner(held.name.as_deref());
+        found_as(held.name, held.id, owner, ready, Address { ip, assigned, release_supported: true }).map(Some)
     }
 
     async fn create(&self, family: AddressFamily, _: Option<&Observation<Instance>>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -42,16 +41,20 @@ impl AddressProvider for Zone {
 
     async fn assign(&self, address: &Observation<Address>, machine: &Observation<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (ip, interface) = address.observed.ip.zip(interface).ok_or_else(|| ProviderError::incomplete(PROVIDER, &address.identity.id))?;
-        let tier = self.native_address(Lookup::Id(&address.identity.id)).await?.and_then(|held| held.network_tier).as_ref().and_then(address::NetworkTier::name).map(access_config::NetworkTier::from);
+        let native = self.native_address(Lookup::Id(&address.identity.id)).await?.ok_or_else(|| refused(&address.identity.id, "it does not exist"))?;
+        let identity = found_as(native.name.clone(), native.id, address_owner(native.name.as_deref()), true, ())?;
+        recorded(PROVIDER, Some(identity), (&address.identity.id, &address.identity.immutable), address.owner)?;
+        native.users.is_empty().ok_or_else(|| refused(&address.identity.id, "it is already attached"))?;
+        let tier = native.network_tier.as_ref().and_then(address::NetworkTier::name).map(access_config::NetworkTier::from);
         let config = AccessConfig::new().set_type(access_config::Type::OneToOneNat).set_nat_ip(ip.to_string()).set_or_clear_network_tier(tier);
         let call = self.instances().await?.add_access_config().set_zone(&self.name).set_instance(&machine.identity.id).set_network_interface(interface).set_body(config);
         submit!(self, self.location(), call, request, "assign the Compute Engine address").map(Some)
     }
 
-    async fn unassign(&self, address: &Observation<Address>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn unassign(&self, address: &Observation<Address>, machine: &Observation<Instance>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let ip = address.observed.ip.map(|ip| ip.to_string());
-        let native = self.native(Lookup::Id(&held.machine)).await?;
-        let configs = native.iter().flat_map(|native| &native.network_interfaces).filter(|interface| interface.name == held.interface).flat_map(|interface| &interface.access_configs);
+        let native = self.identified(machine).await?;
+        let configs = native.network_interfaces.iter().filter(|interface| interface.name == held.interface).flat_map(|interface| &interface.access_configs);
         let config = configs.filter(|config| config.nat_ip == ip).find_map(|config| config.name.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &held.machine))?;
         let call = self.instances().await?.delete_access_config().set_zone(&self.name).set_instance(&held.machine).set_access_config(config);
         submit!(self, self.location(), call.set_network_interface(held.interface.as_deref().unwrap_or_default()), request, "unassign the Compute Engine address").map(Some)
@@ -63,6 +66,8 @@ impl AddressProvider for Zone {
         submit!(self, Location::Region(region), call, request, "release the Compute Engine address").map(Some)
     }
 }
+
+fn address_owner(name: Option<&str>) -> Option<Uuid> { name?.strip_prefix("resource-")?.parse().ok() }
 
 impl Zone {
     async fn native_address(&self, lookup: Lookup<'_>) -> Result<Option<model::Address>, ProviderError> {

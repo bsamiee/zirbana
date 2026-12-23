@@ -19,7 +19,6 @@ pub enum Directory {
     Snapshots,
     Checkouts,
     Lima,
-    Bin,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -87,6 +86,7 @@ pub enum Location<'name> {
     Snapshot { key: &'name str },
     Guest,
     GuestLock,
+    LimaRelease,
     Limactl,
 }
 
@@ -127,12 +127,13 @@ impl EngineHome<'_> {
             Location::Completion { container } => joined(Directory::Store).join(format!("{container}.completed")),
             Location::Checkout { project } => joined(Directory::Checkouts).join(project),
             Location::CheckoutFolder { project } => joined(Directory::Checkouts).join(project).join("folder"),
-            Location::CheckoutLock { project } => joined(Directory::Checkouts).join(project).join("lock"),
+            Location::CheckoutLock { project } => joined(Directory::Checkouts).with_added_extension("locks").join(project),
             Location::Reading { key } => joined(Directory::Readings).join(key),
             Location::Snapshot { key } => joined(Directory::Snapshots).join(key),
             Location::Guest => joined(Directory::Lima).join(LIMA_INSTANCE),
             Location::GuestLock => joined(Directory::Lima).join("start.lock"),
-            Location::Limactl => joined(Directory::Bin).join("limactl"),
+            Location::LimaRelease => data().join("tools/lima"),
+            Location::Limactl => self.path(Location::LimaRelease).join(zirbana_lima::Lima::PROGRAM),
         }
     }
 }

@@ -3,6 +3,8 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
+use jiff::SignedDuration;
+
 use self::configuration::{Http, LoadBalancer, Router, Server, Service, Timeouts, Tls, Transport, literal, segment_rule};
 use self::runtime::LoadedConfiguration;
 use crate::routes::{Listener, Route, RouteError};
@@ -59,7 +61,10 @@ impl Routes {
                 path => format!(" && ({})", segment_rule(path)),
             };
             let id = format!("{}{}", router_prefix(entry_point, host), hex::encode(hmac_sha256::Hash::hash(path.as_bytes())));
-            let limit = response_timeout.and_then(|timeout| i64::try_from(timeout.as_nanos()).ok()).map(|nanos| format!("{nanos}ns"));
+            let limit = response_timeout
+                .filter(|timeout| !timeout.is_zero())
+                .map(|timeout| i64::try_from(timeout.as_nanos()).map(|nanos| format!("{nanos}ns")).map_err(|_| RouteError::Timeout { host: host.to_owned(), path: path.to_owned(), timeout }))
+                .transpose()?;
             let transport = format!("response-{}", limit.as_deref().unwrap_or("unlimited"));
             let rule = Router {
                 entry_points: BTreeSet::from([entry_point.to_owned()]),
@@ -93,7 +98,7 @@ impl Routes {
     #[must_use]
     pub fn response_timeout(&self) -> Option<Duration> {
         let timeouts = self.0.transports.values().filter_map(|transport| transport.forwarding_timeouts.as_ref());
-        timeouts.filter_map(|timeouts| timeouts.response_header_timeout.strip_suffix("ns")?.parse().ok()).map(Duration::from_nanos).max()
+        timeouts.filter_map(|timeouts| Duration::try_from(timeouts.response_header_timeout.parse::<SignedDuration>().ok()?).ok()).filter(|timeout| !timeout.is_zero()).max()
     }
 
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.0.services.values().flat_map(|service| service.load_balancer.upstreams()) }

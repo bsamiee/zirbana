@@ -74,7 +74,7 @@ struct StoredJob {
 }
 
 impl StoredJob {
-    fn is_unread(&self, horizon: Instant) -> bool { self.origin.is_some() && self.attempt == 0 && matches!(self.state, JobState::Waiting { visible, delivery: None } if visible <= horizon) }
+    const fn is_unread(&self) -> bool { self.origin.is_some() && self.attempt == 0 && self.steps.is_empty() && matches!(self.state, JobState::Waiting { delivery: None, .. }) }
 }
 
 #[derive(Debug)]
@@ -103,8 +103,14 @@ pub struct MemoryStream {
 #[derive(Debug, Default)]
 struct Log {
     records: VecDeque<Record>,
-    groups: BTreeMap<String, MemoryQueue>,
+    groups: BTreeMap<String, Group>,
     next_position: i64,
+}
+
+#[derive(Debug)]
+struct Group {
+    queue: MemoryQueue,
+    start: i64,
 }
 
 #[derive(Debug)]
@@ -118,8 +124,10 @@ struct Record {
 
 impl Record {
     fn feed(&self, group: &str, queue: &mut QueueState) {
+        let id = idempotency_key(&self.id, group).to_string();
+        queue.jobs.contains_key(&id).then(|| queue.replay(&id, Instant::now()));
         let origin = StreamOrigin { group: group.to_owned(), position: self.position };
-        queue.insert(idempotency_key(&self.id, group).to_string(), self.job.clone(), Some(origin), self.at, self.created);
+        (!queue.jobs.contains_key(&id)).then(|| queue.insert(id, self.job.clone(), Some(origin), self.at, self.created));
     }
 }
 
@@ -230,9 +238,9 @@ impl MemoryStream {
         self.change(|log| {
             let record = Record { position: log.next_position, id: id.clone(), job: NewJob { delay: None, ..job }, at: Timestamp::now(), created: Instant::now() };
             log.next_position += 1;
-            log.groups.iter().for_each(|(name, group)| {
-                group.change(|queue| record.feed(name, queue));
-                group.changed.send_replace(());
+            log.groups.iter().filter(|(_, group)| record.position >= group.start).for_each(|(name, group)| {
+                group.queue.change(|queue| record.feed(name, queue));
+                group.queue.changed.send_replace(());
             });
             log.records.push_back(record);
         });
@@ -242,19 +250,19 @@ impl MemoryStream {
     #[must_use]
     pub fn worker(&self, group: String, from: InitialPosition, config: WorkerConfig) -> Worker {
         self.change(|log| {
-            let queue = log.groups.get(&group).cloned().unwrap_or_else(|| {
+            let start = log.position(from);
+            let consumer = log.groups.entry(group).or_insert_with_key(|name| {
                 let queue = MemoryQueue::new(self.retention);
-                queue.change(|held| log.replay(&group, from, held));
-                log.groups.insert(group, queue.clone());
-                queue
+                queue.change(|held| Log::replay(&log.records, log.next_position, name, start, held));
+                Group { queue, start }
             });
-            queue.worker(config)
+            consumer.queue.worker(config)
         })
     }
 
     #[must_use]
     pub fn dead_letters(&self, limit: NonZero<u16>) -> Vec<DeadLetter> {
-        let mut letters = self.change(|log| log.groups.values().flat_map(|group| group.dead_letters(limit)).collect::<Vec<_>>());
+        let mut letters = self.change(|log| log.groups.values().flat_map(|group| group.queue.dead_letters(limit)).collect::<Vec<_>>());
         letters.sort_by_key(|letter| letter.finished);
         letters.truncate(NonZero::<usize>::from(limit).get());
         letters
@@ -263,27 +271,56 @@ impl MemoryStream {
     #[must_use]
     pub fn seek(&self, name: &str, target: InitialPosition) -> bool {
         self.change(|log| {
-            let Some(group) = log.groups.get(name).filter(|group| !group.is_leased()) else { return false };
-            group.change(|queue| {
-                *queue = QueueState { dropped: queue.dropped, ..QueueState::new(self.retention) };
-                log.replay(name, target, queue);
+            let start = log.position(target);
+            let Some(group) = log.groups.get_mut(name) else { return false };
+            let moved = group.queue.change(|queue| {
+                (!queue.is_leased(Instant::now())).then(|| {
+                    mem::take(&mut queue.visible).into_values().for_each(|id| drop(queue.jobs.remove(&id)));
+                    queue.keys.clear();
+                    queue.ordered.clear();
+                    Log::replay(&log.records, log.next_position, name, start, queue);
+                })
             });
-            group.changed.send_replace(());
-            true
+            moved.is_some_and(|()| {
+                group.start = start;
+                group.queue.changed.send_replace(());
+                true
+            })
         })
     }
 
     #[must_use]
-    pub fn delete_group(&self, name: &str) -> bool { self.change(|log| log.groups.get(name).is_some_and(|group| !group.is_leased()) && log.groups.remove(name).is_some()) }
+    pub fn delete_group(&self, name: &str) -> bool {
+        self.change(|log| {
+            let removed = log
+                .groups
+                .get(name)
+                .is_some_and(|group| group.queue.change(|queue| (!queue.is_leased(Instant::now())).then(|| *queue = QueueState { paused: true, ..QueueState::new(self.retention) })).is_some());
+            removed
+                && log.groups.remove(name).is_some_and(|group| {
+                    group.queue.changed.send_replace(());
+                    true
+                })
+        })
+    }
 
     #[must_use]
     pub fn statistics(&self) -> Snapshot {
         let consumer_groups = self.change(|log| {
-            let group = |(name, queue): (&String, &MemoryQueue)| {
-                let (waiting, dropped) = queue.change(|held| (held.statistics(Instant::now()), held.dropped));
-                let first = queue.change(|held| held.jobs.values().filter(|job| job.state.visible().is_some()).filter_map(|job| Some(job.origin.as_ref()?.position)).min());
-                let lag = waiting.ready + waiting.delayed + waiting.leased + waiting.suspended;
-                ConsumerGroup { stream: self.name.to_string(), name: name.clone(), position: first.unwrap_or(log.next_position), lag, dropped, leased: waiting.leased }
+            let group = |(name, group): (&String, &Group)| {
+                group.queue.change(|held| {
+                    let waiting = held.statistics(Instant::now());
+                    let first = held.jobs.values().filter(|job| job.state.visible().is_some()).filter_map(|job| Some(job.origin.as_ref()?.position)).min();
+                    let lag = waiting.ready + waiting.delayed + waiting.leased + waiting.suspended;
+                    ConsumerGroup {
+                        stream: self.name.to_string(),
+                        name: name.clone(),
+                        position: first.unwrap_or(log.next_position.max(group.start)),
+                        lag,
+                        dropped: held.dropped,
+                        leased: waiting.leased,
+                    }
+                })
             };
             log.groups.iter().map(group).collect()
         });
@@ -299,18 +336,19 @@ impl MemoryStream {
 }
 
 impl Log {
-    fn replay(&self, group: &str, from: InitialPosition, queue: &mut QueueState) {
-        let first = match from {
-            InitialPosition::Start => 0,
+    fn position(&self, from: InitialPosition) -> i64 {
+        match from {
+            InitialPosition::Start => self.records.front().map_or(self.next_position, |record| record.position),
             InitialPosition::End => self.next_position,
             InitialPosition::At(position) => i64::try_from(position).unwrap_or(i64::MAX),
-        };
-        self.records.iter().filter(|record| record.position >= first).for_each(|record| record.feed(group, queue));
+        }
     }
-}
 
-impl MemoryQueue {
-    fn is_leased(&self) -> bool { self.statistics().queues.iter().any(|queue| queue.leased > 0) }
+    fn replay(records: &VecDeque<Record>, next: i64, group: &str, start: i64, queue: &mut QueueState) {
+        let oldest = records.front().map_or(next, |record| record.position);
+        queue.dropped += u64::try_from(oldest - start).unwrap_or_default();
+        records.iter().filter(|record| record.position >= start).for_each(|record| record.feed(group, queue));
+    }
 }
 
 // --- [STATE]
@@ -544,13 +582,16 @@ impl QueueState {
             Entry::Vacant(entry) => {
                 let event = entry.key();
                 let waiting = self.jobs.iter().filter(|(_, job)| {
-                    let suspended = matches!(job.state, JobState::Waiting { visible: _, delivery: None });
-                    suspended && job.steps.iter().any(|step| step.operation.kind == OperationKind::Wait && &step.operation.name == event && matches!(step.status, StepStatus::Pending { .. }))
+                    matches!(job.state, JobState::Waiting { visible, delivery: None } if visible > now)
+                        && job
+                            .steps
+                            .iter()
+                            .any(|step| step.operation.kind == OperationKind::Wait && &step.operation.name == event && matches!(step.status, StepStatus::Pending { deadline: Some(due) } if due >= now))
                 });
-                let woken = waiting.filter_map(|(id, job)| Some((id.clone(), job.state.visible()?.min(now)))).collect::<Vec<_>>();
+                let woken = waiting.map(|(id, _)| id.clone()).collect::<Vec<_>>();
                 let count = woken.len();
                 entry.insert((now, payload));
-                woken.into_iter().for_each(|(id, at)| self.make_visible(&id, at));
+                woken.into_iter().for_each(|id| self.make_visible(&id, now));
                 count
             }
         }
@@ -671,6 +712,8 @@ impl QueueState {
 
     // --- [TRANSITIONS]
 
+    fn is_leased(&self, now: Instant) -> bool { self.jobs.values().any(|job| matches!(job.state, JobState::Waiting { visible, delivery: Some(_) } if visible > now)) }
+
     fn leased_job(&mut self, id: &str, delivery: &str, now: Instant) -> Option<&mut StoredJob> {
         self.jobs.get_mut(id).filter(|job| matches!(&job.state, JobState::Waiting { visible, delivery: Some(held) } if held == delivery && *visible > now))
     }
@@ -684,20 +727,30 @@ impl QueueState {
     }
 
     fn finish(&mut self, id: &str, status: JobStatus, now: Instant) {
-        self.jobs.get_mut(id).into_iter().for_each(|job| {
+        let retired = self.jobs.get_mut(id).is_some_and(|job| {
             job.state.visible().into_iter().for_each(|previous| drop(self.visible.remove(&(previous, job.issued))));
             job.state = JobState::Finished { at: now, status };
             job.key.iter().for_each(|key| match &job.origin {
                 None => drop(self.keys.remove(key)),
-                Some(origin) => self.ordered.get_mut(key).into_iter().for_each(|positions| positions.retain(|position| *position != origin.position)),
+                Some(origin) => {
+                    let empty = self.ordered.get_mut(key).is_some_and(|positions| {
+                        positions.remove(&origin.position);
+                        positions.is_empty()
+                    });
+                    drop(empty.then(|| self.ordered.remove(key)));
+                }
             });
-            self.finished.insert((now, job.issued), id.to_owned());
+            let retained = job.origin.is_none() || matches!(status, JobStatus::Failed { .. });
+            retained.then(|| self.finished.insert((now, job.issued), id.to_owned()));
+            !retained
         });
+        drop(retired.then(|| self.jobs.remove(id)));
     }
 
     fn delete_expired(&mut self, now: Instant) {
         now.checked_sub(self.retention).into_iter().for_each(|horizon| {
-            while let Some(id) = self.visible.first_key_value().map(|(_, id)| id.clone()).filter(|id| self.jobs.get(id).is_some_and(|job| job.is_unread(horizon))) {
+            let expired = self.visible.range(..=(horizon, u64::MAX)).map(|(_, id)| id).filter(|id| self.jobs.get(*id).is_some_and(StoredJob::is_unread)).cloned().collect::<Vec<_>>();
+            for id in expired {
                 self.finish(&id, JobStatus::Cancelled { at: Timestamp::MIN }, horizon);
                 self.dropped += 1;
             }

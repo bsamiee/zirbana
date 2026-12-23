@@ -4,12 +4,12 @@ use async_trait::async_trait;
 use azure_core::http::Url;
 use azure_core::http::poller::PollerStatus;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, Revision};
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Networks, is_ready, missing, refused};
+use super::{Networks, Subnet, canonical, is_ready, missing, refused};
 use crate::internet_access::{IngressProvider, IngressRule, InternetAccess};
 use crate::networks::{Network, NetworkSpec, prefix_name};
 
@@ -18,7 +18,7 @@ use crate::networks::{Network, NetworkSpec, prefix_name};
 #[derive(Deserialize)]
 struct Subnets {
     #[serde(default)]
-    subnets: Vec<Value>,
+    subnets: Vec<Resource<Subnet>>,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +36,8 @@ struct SecurityRule {
     access: String,
     protocol: String,
     source_address_prefix: Option<String>,
+    source_port_range: Option<String>,
+    destination_address_prefix: Option<String>,
     destination_port_range: Option<String>,
 }
 
@@ -45,13 +47,17 @@ struct SecurityRule {
 impl IngressProvider for Networks {
     async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let Some(group) = self.security_group(&self.security_group_url(owner)?, owner).await? else { return Ok(InternetAccess::default()) };
+        let id = group.id.as_deref().ok_or_else(|| missing(owner))?;
         let ingress = ingress(&group, owner)?;
-        let ready = ingress.is_some() && self.subnets(network).await?.iter().all(is_secured);
+        let ready = ingress.is_some() && self.subnets(network).await?.iter().all(|subnet| group_of(subnet).is_some_and(|held| held.eq_ignore_ascii_case(id)));
         Ok(InternetAccess { ready, ingress: ingress.unwrap_or_default(), unmanaged: BTreeSet::new() })
     }
 
     async fn open(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let url = self.security_group_url(owner)?;
+        let expected = canonical(&url);
+        let subnets = self.subnets(network).await?;
+        subnets.iter().all(|subnet| group_of(subnet).is_none_or(|group| group.eq_ignore_ascii_case(&expected))).ok_or_else(|| refused(owner, "a subnet has another network security group"))?;
         let held = self.security_group(&url, owner).await?;
         let group = match &held {
             Some(group) if self::ingress(group, owner)?.as_ref() == Some(ingress) => group.id.clone(),
@@ -77,19 +83,27 @@ impl IngressProvider for Networks {
             }
         }
         .ok_or_else(|| missing(owner))?;
-        for subnet in self.subnets(network).await?.iter().filter(|subnet| !is_secured(subnet)) {
-            let id = subnet.get("id").and_then(Value::as_str).ok_or_else(|| missing(&network.id))?;
-            let secured = |properties: &mut serde_json::Map<String, Value>| drop(properties.insert("networkSecurityGroup".to_owned(), json!({ "id": group })));
-            if let Some(operation) = self.edit(&self.subnet_url(&network.id, id)?, Uuid::new_v5(&request, id.as_bytes()), secured).await? {
-                return Ok(Some(operation));
+        for subnet in subnets.iter().filter(|subnet| group_of(subnet).is_none()) {
+            let id = subnet.id.as_deref().ok_or_else(|| missing(&network.id))?;
+            let operation = self.subnet_reference(&self.subnet_url(&network.id, id)?, "networkSecurityGroup", None, Some(&group), Uuid::new_v5(&request, id.as_bytes())).await?;
+            if operation.is_some() {
+                return Ok(operation);
             }
         }
         Ok(None)
     }
 
-    async fn close(&self, _: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn close(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let url = self.security_group_url(owner)?;
         let Some(group) = self.security_group(&url, owner).await? else { return Ok(None) };
+        let group_id = group.id.as_deref().ok_or_else(|| missing(owner))?;
+        for subnet in self.subnets(network).await?.iter().filter(|subnet| group_of(subnet).is_some_and(|held| held.eq_ignore_ascii_case(group_id))) {
+            let id = subnet.id.as_deref().ok_or_else(|| missing(&network.id))?;
+            let operation = self.subnet_reference(&self.subnet_url(&network.id, id)?, "networkSecurityGroup", Some(group_id), None, Uuid::new_v5(&request, id.as_bytes())).await?;
+            if operation.is_some() {
+                return Ok(operation);
+            }
+        }
         self.submit(&url, None, Revision::Match(group.etag.as_deref().ok_or_else(|| missing(owner))?), request).await
     }
 }
@@ -103,13 +117,13 @@ impl Networks {
 
     fn security_group_url(&self, owner: &str) -> Result<Url, ProviderError> { self.url("networkSecurityGroups", owner, None) }
 
-    async fn subnets(&self, network: &Network) -> Result<Vec<Value>, ProviderError> {
+    async fn subnets(&self, network: &Network) -> Result<Vec<Resource<Subnet>>, ProviderError> {
         let found = self.client.get::<Resource<Subnets>>(self.network_url(&network.id)?).await?;
         found.properties.map(|properties| properties.subnets).ok_or_else(|| missing(&network.id))
     }
 }
 
-fn is_secured(subnet: &Value) -> bool { subnet.pointer("/properties/networkSecurityGroup").is_some_and(|group| !group.is_null()) }
+fn group_of(subnet: &Resource<Subnet>) -> Option<&str> { subnet.properties.as_ref()?.network_security_group.as_ref()?.id.as_deref() }
 
 fn ingress(group: &Resource<SecurityGroup>, owner: &str) -> Result<Option<BTreeSet<IngressRule>>, ProviderError> {
     let properties = group.properties.as_ref().ok_or_else(|| missing(owner))?;
@@ -118,7 +132,10 @@ fn ingress(group: &Resource<SecurityGroup>, owner: &str) -> Result<Option<BTreeS
 }
 
 fn admitted(native: &SecurityRule) -> Option<IngressRule> {
-    let admits = native.direction.eq_ignore_ascii_case("Inbound") && native.access.eq_ignore_ascii_case("Allow");
+    let admits = native.direction.eq_ignore_ascii_case("Inbound")
+        && native.access.eq_ignore_ascii_case("Allow")
+        && native.source_port_range.as_deref() == Some("*")
+        && native.destination_address_prefix.as_deref() == Some("*");
     let source = native.source_address_prefix.as_deref().filter(|_| admits)?.parse().ok()?;
     Some(IngressRule { protocol: native.protocol.parse().ok()?, port: native.destination_port_range.as_deref()?.parse().ok()?, source })
 }

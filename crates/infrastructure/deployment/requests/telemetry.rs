@@ -15,6 +15,7 @@ use url::Url;
 use zirbana::names::Name;
 use zirbana::quantities::{Duration, Size};
 use zirbana::reference::LOCAL;
+use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::probes::Check;
 use zirbana_telemetry::TelemetryStore;
@@ -104,10 +105,10 @@ pub struct Cost {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct BillingPeriod {
-    #[arg(long = "billed-from", help = "Read account billing for a date range starting on this UTC date")]
+    #[arg(long = "billed-from", required = false, requires = "until", help = "Read account billing for a date range starting on this UTC date")]
     #[schemars(with = "String", extend("format" = "date"), description = "First UTC date of the account billing to read")]
     pub from: Date,
-    #[arg(long = "billed-until", help = "End date excluded from account billing reads")]
+    #[arg(long = "billed-until", required = false, requires = "from", help = "End date excluded from account billing reads")]
     #[schemars(with = "String", extend("format" = "date"), description = "End date excluded from account billing reads")]
     pub until: Date,
 }
@@ -255,10 +256,9 @@ impl Request for Probe {
             expected,
             ..declared
         };
-        let (store, checks) = run.bounded(async || Ok::<_, DeploymentError>((history.open(host).await?, observation::open_checks(&history.path(host)).await?))).await?;
-        let age = history.retention().age;
+        let store = run.bounded(async || history.open(host).await).await?;
         let mut record = async |check: Check<'_>| {
-            let measured = availability::record(&store, &checks, check, age).await?;
+            let measured = availability::record(&store, check).await?;
             reply.send(&measured)?;
             Ok::<_, DeploymentError>(measured.check.failure.is_none())
         };
@@ -319,17 +319,19 @@ impl Request for Objective {
         let rules = alerts.into_iter().map(|AlertArgument(rule)| rule).collect::<Vec<AlertRule>>();
         let path = history.path(host);
         run.bounded(async || {
-            let checks = match &webhook {
-                Some(_) => {
-                    history.open(host).await?;
-                    observation::open_checks(&path).await?
-                }
-                None => observation::open_checks_read_only(&path).await?,
+            let store = match &webhook {
+                Some(_) => history.open(host).await?,
+                None => observation::open_read_only(&path).await?,
             };
-            let evaluated = observation::objective(&checks, &identity, target, window, until.map(|moment| moment.0), &rules).await?;
+            let evaluated = observation::objective(&store, &identity, target, window, until.map(|moment| moment.0), &rules).await?;
             let sent = reply.send(&evaluated).err();
             let notified = match webhook {
-                Some(endpoint) => observation::notify(&checks, endpoint, webhook_timeout.into(), rules, &evaluated).await.err(),
+                Some(endpoint) => async {
+                    let notifications = MonitoringStore::open(&path).await.map_err(Failure::from)?;
+                    observation::notify(&notifications, endpoint, webhook_timeout.into(), rules, &evaluated).await
+                }
+                .await
+                .err(),
                 None => None,
             };
             DeploymentError::all(sent.into_iter().chain(notified))

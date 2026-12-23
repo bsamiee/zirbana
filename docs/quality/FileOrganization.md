@@ -1,89 +1,50 @@
 # [FILE_ORGANIZATION]
 
-Organize packages by the capabilities callers use, files by subject and declarations by their role in that subject.
+Group packages by field, modules by subject and declarations by their role in that subject.
 
-## [01]-[BOUNDARIES]
+## [01]-[PACKAGES]
 
-| [INDEX] | [BOUNDARY] | [DECISION]                                    |
-| :-----: | :--------- | :-------------------------------------------- |
-|  [01]   | Category   | Field of work                                 |
-|  [02]   | Package    | What a consumer installs and depends on       |
-|  [03]   | Target     | What a build compiles or distributes together |
-|  [04]   | Folder     | Which subjects readers look for together      |
-|  [05]   | File       | Which declarations readers need together      |
-|  [06]   | Section    | Which role a group of declarations serves     |
-|  [07]   | Subsection | Which members of that group belong together   |
+- Put Rust libraries in `crates/<category>/<package>`, the engine executable in `cli/` and language packages under `sdks/<language>/`
+- Use categories to group related packages. Keep each package's manifest, README and Cargo target roots at its root
+- Set target paths in `Cargo.toml`. Use `lib.rs` for module declarations and public paths, and `main.rs` for executable entry and composition
+- Mirror library and SDK paths under `tests/crates/` and `tests/sdks/`. Keep fixtures with the suites that use them
 
-## [02]-[FOLDERS]
+## [02]-[MODULES]
 
-Keep a sparse package flat. Put the manifest, roots and the package's primary concept at its root. Open a folder when related modules share a narrower subject.
+- Put the model, its invariants and its operations in one module. Keep a private step with its caller unless it owns a separate operation
+- Use `name.rs` for a module and `name/child.rs` for its child. Lift a sole child that shares its parent's subject
+- Keep sparse packages flat. Add a directory when sibling modules share a distinct subject or public path
+- Keep an implementation beside its contract or in its child module. DNS providers sit in `zones/` beside the `ZoneProvider` trait in `zones.rs`
+- Put embedded assets beside their reader. Keep variants of one operation in its module when a parameter expresses the choice
+- Give each Rust file one declaring module or target. A binary that uses its package library imports the library by crate name
 
-- Category folders hold packages alone. Manifests and source sit in packages
-- Divide each level by one distinction. Use a plural for kinds of one concept and a noun for parts of a subsystem
-- Name folders by subject. Vendors, formats and stages sit inside the domain they serve
-- Nest a subdomain with siblings of its own. Lift a lone remaining module into its parent
-- Declare a concept shared by implementations one level above them
-- Keep assets beside their reader
-- Match test paths to the code they exercise. Keep shared fixtures with the suites that use them
-- No `src`, `utils`, `helpers`, `common`, `types` or `internal` folder or file
+[Cargo targets](https://doc.rust-lang.org/nightly/cargo/reference/cargo-targets.html) · [Rust modules](https://doc.rust-lang.org/nightly/reference/items/modules.html)
 
-## [03]-[MODULES]
+## [03]-[DECLARATIONS]
 
-Keep a concept whole. A record, its cases, constructors, operations and private dependencies belong together.
+Put the preamble, imports and prerequisites before their consumers. Preserve language requirements, initialization order, field layout and the order of generated output. Keep attributes and decorators with the declaration they govern.
 
-- Put a private step beside its caller. An algorithm, codec or resource lifetime with an independent contract takes its own module
-- Combine modules that differ in a parameter, an input count or a single case
-- Name each operation for its result and keep it with the subject it acts on
-- Expose size, format and policy as parameters. Keep variants of one operation behind one signature
+Use each applicable section in this order.
 
-## [04]-[DECLARATION_ORDER]
+| [INDEX] | [LABEL]          | [CONTENTS]                                                 |
+| :-----: | :--------------- | :--------------------------------------------------------- |
+|  [01]   | `[MODULES]`      | Module declarations                                        |
+|  [02]   | `[VALUES]`       | Independent data and settings                              |
+|  [03]   | `[TYPES]`        | Traits, schemas, types and their implementations           |
+|  [04]   | `[OPERATIONS]`   | Functions and implementations for types declared elsewhere |
+|  [05]   | `[FIXTURES]`     | Inputs and resources shared by cases                       |
+|  [06]   | `[TESTS]`        | Cases grouped by behavior                                  |
+|  [07]   | `[COMPOSITION]`  | Registrations and dependency assembly                      |
+|  [08]   | `[ENTRY_POINTS]` | Executable and host entry points                           |
+|  [09]   | `[EXPORTS]`      | Separate lists of public names                             |
 
-Language rules, dependencies and observable order take precedence over layout. Keep shebangs, file metadata, imports and file attributes first. Files holding a preamble alone need no divider.
+- Keep errors with their operation or under `[TYPES]` when modules share an error. Keep each dependent value with the operation that defines it
+- Order operations by lifecycle. Place constructors and derived properties before their users. Alphabetize interchangeable names
+- Fill section dividers to column 90 and end subsection dividers at the closing bracket. Leave a blank line on both sides
+- Give subsections subject names that distinguish sibling groups. Keep generated code and literal inputs in their producer's format
 
-[SECTIONS]: Use each applicable role once per file in this order.
+## [04]-[CONFIGURATION]
 
-| [INDEX] | [LABEL]          | [CONTENTS]                                                       |
-| :-----: | :--------------- | :--------------------------------------------------------------- |
-|  [01]   | `[MODULES]`      | Module tree                                                      |
-|  [02]   | `[VALUES]`       | Independent data, shared settings and lookup tables              |
-|  [03]   | `[TYPES]`        | Type declarations, traits, schemas and their implementations     |
-|  [04]   | `[OPERATIONS]`   | Functions and implementations for types declared elsewhere       |
-|  [05]   | `[FIXTURES]`     | Case inputs, builders, setup, teardown and test doubles          |
-|  [06]   | `[TESTS]`        | Suites and cases grouped by behavior                             |
-|  [07]   | `[COMPOSITION]`  | Dependency assembly, registrations and application configuration |
-|  [08]   | `[ENTRY_POINTS]` | Program execution and functions a host discovers                 |
-|  [09]   | `[EXPORTS]`      | Separate lists of public names                                   |
-
-- Open `[TYPES]` with aliases and traits, then concrete types with their implementations. Errors are types
-- Keep a dependent value with the operations defining it and a private helper with its caller
-- Within a type, order cases, stored state, construction, derived properties, operations and cleanup
-- Order operations by lifecycle. Lead with the public operation and follow with its private steps
-- Alphabetize interchangeable names. Preserve precedence, stages and iteration order
-
-## [05]-[SUBSECTIONS]
-
-Subsections separate groups a reader looks for separately, named by subject (`[ENCODING]`, `[DECODING]`). A label restating the next name adds nothing.
-
-- Choose one level of subdivision per section and cover all siblings
-- Leave opening declarations unlabeled and place shared prerequisites before the first group
-- Use the same label for the same purpose across files
-
-## [06]-[DIVIDERS]
-
-Open every populated section with a divider filled to column 90. Subsections stop at the closing bracket. Leave one blank line above and below each.
-
-```text
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [ENCODING]
-```
-
-Generated files, patches, snapshots and literal inputs keep their producer's format.
-
-## [07]-[CONFIGURATION]
-
-- Group related tables under their shared purpose. Put identity and defaults first, then inputs and dependencies, then work and outputs
-- Keep repeated records in one field order. Preserve match priority and overrides
-- Alphabetize independent groups by label and rows by package identifier
-- Group editor settings by tool or key prefix and order each group by key
-- Keep YAML anchors, block scalars and dependent steps in order. Group workflow jobs by dependency
+- Put identity and defaults before inputs and dependencies, and outputs after their producing steps
+- Keep related settings under their tool's own tables. Preserve overrides, match priority, YAML anchors and other evaluation dependencies
+- Group editor settings by tool and keep workspace paths relative to the checkout

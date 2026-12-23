@@ -12,10 +12,10 @@ use zirbana::app::process::Ready;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
+use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
-use zirbana::service::ServiceKind;
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_docker::containers::health::probe_image;
 use zirbana_docker::projects::Observation;
@@ -168,7 +168,7 @@ impl Connectivity {
             .resources
             .instances
             .iter()
-            .filter_map(|source| match &source.placed.form {
+            .filter_map(|source| match &source.placed.hosting {
                 Hosting::Machine { on, .. } => Some((source.name().clone(), on.clone())),
                 Hosting::Provider(_) => None,
             })
@@ -229,7 +229,7 @@ impl Connectivity {
         bound: NonZero<usize>,
     ) -> Bindings {
         let assigned = placement.processes.iter().filter(|run| run.on.iter().any(|(host, _)| host == machine)).map(|run| &run.process.app).collect::<BTreeSet<_>>();
-        let proxy = placement.resources.instances.iter().find_map(|instance| match &instance.placed.form {
+        let proxy = placement.resources.instances.iter().find_map(|instance| match &instance.placed.hosting {
             Hosting::Machine { on, .. } if on == machine && instance.category == ServiceKind::ReverseProxy => Some(instance.name()),
             _ => None,
         });
@@ -284,8 +284,8 @@ impl Connectivity {
             let service = binding.instance.name();
             let unrecorded = || PlanError::unrecorded(service);
             let endpoint = stored.get(service).map(|serving| &serving.endpoint);
-            let member = match (&binding.instance.placed.form, endpoint) {
-                (Hosting::Machine { member, .. }, _) => *member,
+            let engine = match (&binding.instance.placed.hosting, endpoint) {
+                (Hosting::Machine { engine, .. }, _) => *engine,
                 (Hosting::Provider(_), Some(ServiceEndpoint::Hosted(_))) => continue,
                 (Hosting::Provider(_), _) => return Err(unrecorded().into()),
             };
@@ -297,7 +297,7 @@ impl Connectivity {
             let link = self.links.get(&(machine.clone(), target.clone())).ok_or_else(missing)?.as_ref().map_err(Arc::clone)?;
             ready.contains(target.name()).ok_or_else(|| Arc::new(PathError::Unavailable { machine: target.clone() }))?;
             let Some(ServiceEndpoint::Machine(published)) = endpoint else { return Err(unrecorded().into()) };
-            let published = ports(member).iter().map(|&port| published.get(&port).copied().ok_or_else(|| PlanError::unpublished(service, &[port])));
+            let published = ports(engine).iter().map(|&port| published.get(&port).copied().ok_or_else(|| PlanError::unpublished(service, &[port])));
             let published = published.collect::<Result<Vec<_>, _>>()?;
             hosts.insert(service.clone(), link.iter().map(|&address| (address, published.iter().map(|port| SocketAddr::new(address, port.get())).collect())).collect());
         }

@@ -1,4 +1,3 @@
-use itertools::Itertools;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use super::RoleNames;
@@ -28,18 +27,23 @@ impl SchemaGrant<'_> {
             "WITH objects(phrase) AS (
                  SELECT format('CONNECT ON DATABASE %I', $1::text)
                  UNION ALL SELECT format('USAGE ON SCHEMA %I', $3::text)
-                 UNION ALL SELECT format('%s ON ALL TABLES IN SCHEMA %I', $4::text, $3::text) WHERE $4::text <> ''
-                 UNION ALL SELECT format('%s ON ALL SEQUENCES IN SCHEMA %I', $5::text, $3::text) WHERE $5::text <> ''
-                 UNION ALL SELECT format('EXECUTE ON ALL FUNCTIONS IN SCHEMA %I', $3::text) WHERE $6::text[] IS NULL
-                 UNION ALL SELECT format('EXECUTE ON FUNCTION %I.%I', $3::text, routine) FROM unnest($6::text[]) routine
+                 UNION ALL SELECT format('%s ON ALL TABLES IN SCHEMA %I', string_agg(format('%I', lower(privilege)), ', '), $3::text)
+                     FROM unnest($4::text[]) privilege HAVING count(*) > 0
+                 UNION ALL SELECT format('%s ON ALL SEQUENCES IN SCHEMA %I', string_agg(format('%I', lower(privilege)), ', '), $3::text)
+                     FROM unnest($5::text[]) privilege HAVING count(*) > 0
+                 UNION ALL SELECT format('EXECUTE ON ALL ROUTINES IN SCHEMA %I', $3::text) WHERE $6::text[] IS NULL
+                 UNION ALL SELECT 'EXECUTE ON ROUTINE ' || coalesce((pg_identify_object('pg_proc'::regclass, p.oid, 0)).identity, format('%I.%I', $3::text, routine.name))
+                     FROM unnest($6::text[]) routine(name) LEFT JOIN pg_namespace n ON n.nspname = $3::text
+                     LEFT JOIN pg_proc p ON p.proname = routine.name AND p.pronamespace = n.oid
+                     WHERE p.oid IS NOT NULL OR $7::text = 'GRANT'
              )
              SELECT string_agg(format('%s %s %s %I', $7::text, phrase, $8::text, $2::text), '; ') FROM objects",
         )
         .bind(database)
         .bind(role)
         .bind(self.schema)
-        .bind(self.tables.iter().format(", ").to_string())
-        .bind(self.sequences.iter().format(", ").to_string())
+        .bind(self.tables)
+        .bind(self.sequences)
         .bind(self.routines)
         .bind(verb)
         .bind(relation);
@@ -53,7 +57,7 @@ impl SchemaGrant<'_> {
     pub async fn grantees(&self, connection: &mut PgConnection, owner: &str) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT DISTINCT r.rolname::text FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
-             WHERE n.nspname = $1 AND r.oid <> n.nspowner AND shobj_description(r.oid, 'pg_authid') = $2 ORDER BY 1",
+             WHERE n.nspname = $1 AND a.privilege_type = 'USAGE' AND r.oid <> n.nspowner AND shobj_description(r.oid, 'pg_authid') = $2 ORDER BY 1",
         )
         .bind(self.schema)
         .bind(role_mark(owner))

@@ -6,6 +6,7 @@ pub mod docker;
 mod errors;
 pub mod facts;
 pub mod files;
+mod locks;
 mod machine;
 mod packages;
 #[cfg(feature = "opentelemetry")]

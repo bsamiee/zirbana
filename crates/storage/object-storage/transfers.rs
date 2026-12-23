@@ -6,7 +6,6 @@ use aws_s3_transfer::io::InputStream;
 use aws_s3_transfer::types::{ChecksumMode, ChecksumStrategy, ChecksumValidation, NotValidatedReason};
 use aws_sdk_s3::config::{RequestChecksumCalculation, ResponseChecksumValidation};
 use aws_sdk_s3::operation::abort_multipart_upload::AbortMultipartUploadError;
-use aws_sdk_s3::types::MultipartUpload;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::client::ObjectStorage;
@@ -30,9 +29,9 @@ pub struct DownloadedObject {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ObjectStorage {
-    pub async fn upload(&self, bucket: &str, key: &str, file: &Path, size: u64, upload: Upload<'_>) -> Result<(), StorageError> {
+    pub async fn upload(&self, bucket: &str, key: &str, file: &Path, upload: Upload<'_>) -> Result<(), StorageError> {
         const OPERATION: &str = "upload";
-        let body = InputStream::read_from().path(file).length(size).build().map_err(input_error(OPERATION, key))?;
+        let body = InputStream::from_path(file).map_err(input_error(OPERATION, key))?;
         let request = self.transfer_client(key).await?.upload().bucket(bucket).key(key).content_type(upload.content_type);
         let checksums = (self.s3.config().request_checksum_calculation() != Some(&RequestChecksumCalculation::WhenRequired)).then(ChecksumStrategy::default);
         let transfer = upload
@@ -49,27 +48,33 @@ impl ObjectStorage {
         transfer.join().await.map(drop).map_err(failed)
     }
 
-    pub async fn abort_uploads(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+    pub async fn abort_uploads(&self, bucket: &str, prefix: &str, select: impl Fn(&str) -> bool) -> Result<(), StorageError> {
         const OPERATION: &str = "ListMultipartUploads";
         let mut cursor: (Option<String>, Option<String>) = (None, None);
+        let mut uploads = Vec::new();
         loop {
-            let request = self.s3.list_multipart_uploads().bucket(bucket).prefix(key);
-            let found = request.set_key_marker(cursor.0.clone()).set_upload_id_marker(cursor.1.clone()).send().await.map_err(read_error(OPERATION, key))?;
-            for upload in found.uploads().iter().filter(|upload| upload.key() == Some(key)).filter_map(MultipartUpload::upload_id) {
-                match self.s3.abort_multipart_upload().bucket(bucket).key(key).upload_id(upload).send().await {
-                    Ok(_) => (),
-                    Err(error) if error.as_service_error().is_some_and(AbortMultipartUploadError::is_no_such_upload) || has_code(&error, "NoSuchUpload") => (),
-                    Err(error) => return Err(write_error("AbortMultipartUpload", key)(error)),
+            let request = self.s3.list_multipart_uploads().bucket(bucket).prefix(prefix);
+            let found = request.set_key_marker(cursor.0.clone()).set_upload_id_marker(cursor.1.clone()).send().await.map_err(read_error(OPERATION, prefix))?;
+            let truncated = found.is_truncated();
+            uploads.extend(found.uploads.into_iter().flatten().filter_map(|upload| upload.key.zip(upload.upload_id)).filter(|(key, _)| key.starts_with(prefix) && select(key)));
+            match truncated {
+                Some(true) => {
+                    let next = (found.next_key_marker, found.next_upload_id_marker);
+                    let advances = next.0.as_deref().is_some_and(|marker| !marker.is_empty()) && next != cursor;
+                    advances.ok_or_else(|| StorageError::unreadable(OPERATION, prefix, "a truncated page with no advancing `NextKeyMarker`"))?;
+                    cursor = next;
                 }
+                _ => break,
             }
-            if found.is_truncated() != Some(true) {
-                break Ok(());
-            }
-            let next = (found.next_key_marker, found.next_upload_id_marker);
-            let advances = next.0.as_deref().is_some_and(|marker| !marker.is_empty()) && next != cursor;
-            advances.ok_or_else(|| StorageError::unreadable(OPERATION, key, "a truncated page with no advancing `NextKeyMarker`"))?;
-            cursor = next;
         }
+        for (key, upload) in uploads {
+            match self.s3.abort_multipart_upload().bucket(bucket).key(&key).upload_id(upload).send().await {
+                Ok(_) => (),
+                Err(error) if error.as_service_error().is_some_and(AbortMultipartUploadError::is_no_such_upload) || has_code(&error, "NoSuchUpload") => (),
+                Err(error) => return Err(write_error("AbortMultipartUpload", &key)(error)),
+            }
+        }
+        Ok(())
     }
 
     pub async fn download(&self, bucket: &str, key: &str, file: std::fs::File) -> Result<Option<DownloadedObject>, StorageError> {

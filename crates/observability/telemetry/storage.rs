@@ -2,13 +2,14 @@ mod exceptions;
 mod latency;
 mod records;
 
+use core::future::ready;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
 use core::time::Duration;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry::trace::TraceId;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
@@ -21,7 +22,7 @@ use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 pub use self::exceptions::{ErrorEvent, ExceptionGroup, ExceptionOrigin};
-pub use self::latency::{Latency, Route, RouteComparison, RouteStatistics};
+pub use self::latency::{Latency, Route, RouteChange, RouteComparison, RouteStatistics};
 pub(crate) use self::records::{Record, retain};
 use crate::signals::{Batch, Encoding, Signal, text};
 
@@ -246,20 +247,42 @@ impl TelemetryStore {
     pub async fn batches(&self, query: &Query, signal: Option<Signal>, now: Timestamp) -> Result<Page<StoredBatch>, StoreError> {
         let selection = query.selection(now)?;
         let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
+        let mut select = selection.batch_query(query.before, signal);
+        let size = selection.limit.get() as usize;
+        let mut records = selection.read_batches(&mut select, readers).take(size.saturating_add(1)).try_collect::<Vec<_>>().await?;
+        let has_more = records.len() > size;
+        records.truncate(size);
+        let before = records.last().filter(|_| has_more).map(|record| record.sequence);
+        Ok(Page { before, ..selection.page(records) })
+    }
+
+    pub async fn fold_batches<A>(&self, query: &Query, signal: Option<Signal>, now: Timestamp, initial: A, mut fold: impl FnMut(A, StoredBatch) -> A) -> Result<A, StoreError> {
+        let selection = query.selection(now)?;
+        let Some(readers) = &self.readers else { return Ok(initial) };
+        let mut select = selection.batch_query(query.before, signal);
+        Ok(selection.read_batches(&mut select, readers).try_fold(initial, |state, record| ready(Ok(fold(state, record)))).await?)
+    }
+}
+
+impl Selection {
+    fn batch_query(&self, before: Option<i64>, signal: Option<Signal>) -> QueryBuilder<Sqlite> {
         let mut select = QueryBuilder::new("SELECT sequence, received, signal, payload FROM telemetry_batch WHERE sequence < ");
-        select.push_bind(query.before.unwrap_or(i64::MAX)).push(" AND received <= ").push_bind(nanoseconds(now));
-        select.push(" AND first_measurement <= ").push_bind(nanoseconds(*selection.range.end())).push(" AND last_measurement >= ").push_bind(nanoseconds(*selection.range.start()));
+        select.push_bind(before.unwrap_or(i64::MAX)).push(" AND received <= ").push_bind(nanoseconds(self.received));
+        select.push(" AND first_measurement <= ").push_bind(nanoseconds(*self.range.end())).push(" AND last_measurement >= ").push_bind(nanoseconds(*self.range.start()));
         if let Some(signal) = signal {
             select.push(" AND signal = ").push_bind(Text(signal));
         }
-        if let Some(trace) = selection.trace {
+        if let Some(trace) = self.trace {
             select.push(" AND EXISTS (SELECT 1 FROM telemetry_trace WHERE batch = sequence AND trace = ").push_bind(trace.to_string()).push(")");
         }
         select.push(" AND EXISTS (SELECT 1 FROM telemetry_resource AS resource WHERE batch = sequence");
-        selection.push_resource(&mut select);
-        let size = selection.limit.get() as usize;
-        let mut records = select
-            .push(") ORDER BY sequence DESC")
+        self.push_resource(&mut select);
+        select.push(") ORDER BY sequence DESC");
+        select
+    }
+
+    fn read_batches<'query>(&'query self, select: &'query mut QueryBuilder<Sqlite>, readers: &'query SqlitePool) -> impl Stream<Item = Result<StoredBatch, sqlx::Error>> + 'query {
+        select
             .build_query_as::<(i64, i64, Text<Signal>, Vec<u8>)>()
             .fetch(readers)
             .map(|row| {
@@ -267,14 +290,7 @@ impl TelemetryStore {
                 let decoded = try bikeshed Result<_, BoxDynError> { StoredBatch { sequence, received: from_nanoseconds(received)?, batch: Batch::decode(kind, Encoding::Protobuf, &payload)? } };
                 decoded.map_err(|source| sqlx::Error::ColumnDecode { index: format!("values of batch {sequence}"), source })
             })
-            .try_filter_map(async |mut record| Ok(selection.narrow(&mut record.batch, record.received).then_some(record)))
-            .take(size.saturating_add(1))
-            .try_collect::<Vec<_>>()
-            .await?;
-        let has_more = records.len() > size;
-        records.truncate(size);
-        let before = records.last().filter(|_| has_more).map(|record| record.sequence);
-        Ok(Page { before, ..selection.page(records) })
+            .try_filter_map(async |mut record| Ok(self.narrow(&mut record.batch, record.received).then_some(record)))
     }
 }
 

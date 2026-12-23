@@ -37,15 +37,24 @@ pub struct Upload {
     pub uid: u32 = 0,
     pub gid: u32 = 0,
     pub bytes: SecretSlice<u8>,
+    pub on_change: UploadChange = UploadChange::Recreate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadChange {
+    Recreate,
+    Keep,
 }
 
 impl PartialEq for Upload {
-    fn eq(&self, other: &Self) -> bool { (&self.path, self.mode, self.uid, self.gid, self.bytes.expose_secret()) == (&other.path, other.mode, other.uid, other.gid, other.bytes.expose_secret()) }
+    fn eq(&self, other: &Self) -> bool {
+        (&self.path, self.mode, self.uid, self.gid, self.bytes.expose_secret(), self.on_change) == (&other.path, other.mode, other.uid, other.gid, other.bytes.expose_secret(), other.on_change)
+    }
 }
 
 impl Upload {
     pub(crate) fn file(&self) -> File<'_> {
-        let Self { path, mode, uid, gid, bytes } = self;
+        let Self { path, mode, uid, gid, bytes, .. } = self;
         File { path, mode: *mode, uid: *uid, gid: *gid, content: bytes.expose_secret() }
     }
 }

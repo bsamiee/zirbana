@@ -30,28 +30,30 @@ impl Client {
         let found = match location {
             Location::Zone(zone) => {
                 let operations = self.open(async |credentials| ZoneOperations::builder().with_credentials(credentials).build().await).await?;
-                operations.get().set_project(project).set_zone(zone).set_operation(name).send().await
+                operations.get().set_project(project).set_zone(zone).set_operation(name.as_str()).send().await
             }
             Location::Region(region) => {
                 let operations = self.open(async |credentials| RegionOperations::builder().with_credentials(credentials).build().await).await?;
-                operations.get().set_project(project).set_region(region).set_operation(name).send().await
+                operations.get().set_project(project).set_region(region).set_operation(name.as_str()).send().await
             }
             Location::Global => {
                 let operations = self.open(async |credentials| GlobalOperations::builder().with_credentials(credentials).build().await).await?;
-                operations.get().set_project(project).set_operation(name).send().await
+                operations.get().set_project(project).set_operation(name.as_str()).send().await
             }
         };
         match optional(found, "read the Compute Engine operation")? {
-            Some(answer) => progress(answer),
             None => Ok(Progress::Expired),
+            Some(answer) if answer.name.as_deref() == Some(name.as_str()) => progress(answer),
+            Some(answer) => Err(ProviderError::sdk(PROVIDER, "identify the Compute Engine operation")(format!("requested {name}, received {:?}", answer.name))),
         }
     }
 }
 
 pub fn submitted(project: &str, location: &Location, answer: model::Operation) -> Result<Operation, ProviderError> {
-    let named = answer.name.clone().filter(|name| !name.is_empty());
+    let answer = answer.to_result().map_err(ProviderError::sdk(PROVIDER, "complete the Compute Engine operation"))?;
+    let named = answer.name.filter(|name| !name.is_empty());
     let name = named.ok_or_else(|| ProviderError::sdk(PROVIDER, "read the Compute Engine operation")("the answer omitted its name").unconfirmed())?;
-    progress(answer).map(|_| Operation::new(PROVIDER, json!((project, location, name))))
+    Ok(Operation::new(PROVIDER, json!((project, location, name))))
 }
 
 fn progress(answer: model::Operation) -> Result<Progress, ProviderError> {

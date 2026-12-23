@@ -2,7 +2,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::client::ObjectStorage;
-use crate::errors::{StorageError, has_code, read_error, write_error};
+#[cfg(feature = "seaweedfs")]
+use crate::errors::write_error;
+use crate::errors::{StorageError, has_code, read_error};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

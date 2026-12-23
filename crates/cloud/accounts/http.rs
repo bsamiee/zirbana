@@ -93,13 +93,20 @@ impl Client {
         }
     }
 
-    pub fn follow<T>(&self, first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, ProviderError>> + '_
+    pub fn follow<T>(&self, mut first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, ProviderError>> + '_
     where T: DeserializeOwned + 'static {
-        pages(self.provider, first, async move |url| {
-            let mut page = read(self.provider, self.at(Method::GET, url.clone())).await?;
-            let next = next(&mut page).map(|link| continuation(self.provider, &url, &link)).transpose()?.flatten();
-            Ok((page, next))
-        })
+        first.set_fragment(None);
+        let origin = first.origin() == self.endpoint.origin() && first.username().is_empty() && first.password().is_none();
+        let first = origin.then_some(first).ok_or_else(|| ProviderError::configuration(self.provider, &self.endpoint, "the first page is outside the API endpoint"));
+        stream::iter([first]).map_ok(move |first| pages(self.provider, first, move |url| self.read_page(url, next))).try_flatten()
+    }
+
+    async fn read_page<T>(&self, url: Url, next: fn(&mut T) -> Option<String>) -> Result<(T, Result<Option<Url>, ProviderError>), ProviderError>
+    where T: DeserializeOwned {
+        let address = url.clone();
+        let mut page = read(self.provider, self.at(Method::GET, url)).await?;
+        let next = next(&mut page).map(|link| continuation(self.provider, &address, &link, str::eq)).transpose().map(Option::flatten);
+        Ok((page, next))
     }
 }
 
@@ -151,7 +158,7 @@ async fn send(provider: Provider, request: RequestBuilder) -> Result<Response, P
     let built = built.map_err(ProviderError::sdk(provider, "build the request"))?;
     let call = Call { provider, endpoint: Box::new(built.url().clone()) };
     match *built.method() {
-        Method::GET | Method::HEAD if built.body().is_none() => retried(&client, &built, &call).await,
+        Method::GET | Method::HEAD if built.body().is_none() => retried(&client, built, &call).await,
         _ => received(&client, built, &call).await,
     }
     .map_err(|source| ProviderError::Exchange { call, source })
@@ -165,16 +172,16 @@ async fn received(client: &reqwest::Client, request: Request, call: &Call) -> Re
     Ok(Response { call: call.clone(), status, headers, body })
 }
 
-async fn retried(client: &reqwest::Client, request: &Request, call: &Call) -> Result<Response, reqwest::Error> {
+async fn retried(client: &reqwest::Client, request: Request, call: &Call) -> Result<Response, reqwest::Error> {
     enum Failure {
         Response(Response),
         Exchange(reqwest::Error),
+        Uncloneable,
     }
 
     let answered = (async || {
-        let mut repeated = Request::new(request.method().clone(), request.url().clone());
-        repeated.headers_mut().clone_from(request.headers());
-        match received(client, repeated, call).await.map_err(Failure::Exchange)? {
+        let request = request.try_clone().ok_or(Failure::Uncloneable)?;
+        match received(client, request, call).await.map_err(Failure::Exchange)? {
             response if response.status.is_server_error() || matches!(response.status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => Err(Failure::Response(response)),
             response => Ok(response),
         }
@@ -183,15 +190,17 @@ async fn retried(client: &reqwest::Client, request: &Request, call: &Call) -> Re
     .when(|failure| match failure {
         Failure::Response(response) => response.status != StatusCode::NOT_IMPLEMENTED,
         Failure::Exchange(error) => error.is_connect() || error.is_timeout() || error.is_body(),
+        Failure::Uncloneable => false,
     })
     .adjust(|failure, proposed| match failure {
         Failure::Response(response) => proposed.and_then(|delay| retry_after(&response.headers).map_or(Some(delay), |wait| (wait <= Duration::from_mins(1)).then_some(wait))),
-        Failure::Exchange(_) => proposed,
+        Failure::Exchange(_) | Failure::Uncloneable => proposed,
     })
     .await;
     match answered {
         Ok(response) | Err(Failure::Response(response)) => Ok(response),
         Err(Failure::Exchange(error)) => Err(error),
+        Err(Failure::Uncloneable) => received(client, request, call).await,
     }
 }
 
@@ -206,21 +215,19 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 // --- [PAGES]
 
-pub fn pages<'read, Cursor, Page>(
-    provider: Provider,
-    first: Cursor,
-    request: impl AsyncFn(Cursor) -> Result<(Page, Option<Cursor>), ProviderError> + 'read,
-) -> impl Stream<Item = Result<Page, ProviderError>> + 'read
+pub fn pages<'read, Cursor, Page, Fetch>(provider: Provider, first: Cursor, request: impl FnMut(Cursor) -> Fetch + 'read) -> impl Stream<Item = Result<Page, ProviderError>> + 'read
 where
     Cursor: Clone + Ord + 'read,
     Page: 'read,
+    Fetch: Future<Output = Result<(Page, Result<Option<Cursor>, ProviderError>), ProviderError>> + 'read,
 {
-    stream::try_unfold((Some(first), BTreeSet::new(), (provider, request)), async |(cursor, mut seen, (target, read))| {
-        let Some(cursor) = cursor else { return Ok(None) };
-        let (page, next) = read(cursor.clone()).await?;
-        seen.insert(cursor);
-        next.as_ref().is_none_or(|next| !seen.contains(next)).ok_or_else(|| ProviderError::sdk(target, "read the next page")("the provider repeated a page"))?;
-        Ok(Some((page, (next, seen, (target, read)))))
+    stream::try_unfold((Ok(Some(first)), BTreeSet::new(), (provider, request)), async |(cursor, mut seen, (target, mut read))| match cursor? {
+        None => Ok(None),
+        Some(cursor) => {
+            seen.insert(cursor.clone()).then_some(()).ok_or_else(|| ProviderError::sdk(target, "read the next page")("the provider repeated a page"))?;
+            let (page, next) = read(cursor).await?;
+            Ok(Some((page, (next, seen, (target, read)))))
+        }
     })
 }
 
@@ -231,14 +238,16 @@ where Rows: IntoIterator<Item = Result<T, String>> {
     rows.into_iter().chain(read.err().map(|error| Err(error.to_string()))).partition_result()
 }
 
-pub fn continuation(provider: Provider, current: &Url, link: &str) -> Result<Option<Url>, ProviderError> {
+pub fn continuation(provider: Provider, current: &Url, link: &str, same_path: impl FnOnce(&str, &str) -> bool) -> Result<Option<Url>, ProviderError> {
     let refused = ProviderError::sdk(provider, "follow a pagination link");
     match link.trim() {
         "" => Ok(None),
         link => {
             let mut next = current.join(link).map_err(|error| refused(error.to_string()))?;
             next.set_fragment(None);
-            (next.origin() == current.origin() && next.path().eq_ignore_ascii_case(current.path())).then_some(Some(next)).ok_or_else(|| refused(format!("{link} leaves {current}")))
+            (next.origin() == current.origin() && next.username().is_empty() && next.password().is_none() && same_path(current.path(), next.path()))
+                .then_some(Some(next))
+                .ok_or_else(|| refused(format!("{link} leaves {current}")))
         }
     }
 }

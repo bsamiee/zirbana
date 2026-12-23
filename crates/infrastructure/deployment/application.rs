@@ -13,10 +13,10 @@ use zirbana::app::App;
 use zirbana::app::process::{Once, Process};
 use zirbana::app::source::Source;
 use zirbana::environment::Environment;
+use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
-use zirbana::service::ServiceKind;
 use zirbana_configuration::GeneratedFile;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::placement::Placement;
@@ -63,6 +63,7 @@ pub(crate) struct Runtime<'deployment> {
     pub blocked: &'deployment BTreeSet<Id<{ Kind::App }>>,
     pub selected: &'deployment [Id<{ Kind::App }>],
     pub routed: &'deployment BTreeSet<ProcessReference>,
+    pub protected: Option<&'deployment BTreeSet<String>>,
     pub origin: Option<IpAddr>,
     pub devices: &'deployment BTreeMap<(ProcessReference, NonZero<usize>), bollard::models::DeviceRequest>,
     pub release: Revision,
@@ -103,7 +104,7 @@ pub(crate) async fn launched(
             Source::Image(_) => None,
             Source::Base(_) | Source::Files(_) => Some(input.get_or_try_init(|| image::input(host, ready(Ok(located.to_vec())))).await?),
         };
-        Box::pin(image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound))).await
+        Box::pin(image::image((docker, daemon), host, (&document.backend, project), app, input, &plain(app, None), (None, bound))).await
     };
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in schedule.waves {
@@ -125,7 +126,7 @@ pub(crate) async fn launched(
     if let Some(rejected) = NEVec::try_from_vec(rejected) {
         return Err(DeploymentError::Applications(rejected));
     }
-    retire(docker, project, &started, bound).await?;
+    retire(docker, project, &started, false, bound).await?;
     Ok(started)
 }
 
@@ -184,7 +185,11 @@ async fn reconciled(
     bound: NonZero<usize>,
 ) -> Result<(Vec<Launch>, Vec<LaunchFailure>), DeploymentError> {
     let desired = requested.iter().flat_map(|AppRequest { app, rows, .. }| rows.iter().map(move |(name, _, replica)| process_name(project, app.id.name(), name, *replica))).collect();
-    let launcher = Launcher { docker, home: &host.home, probe: OnceCell::new(), starting: Semaphore::new(bound.get()), desired, retains_previous: matches!(mode, Mode::Release { .. }) };
+    let protected = match mode {
+        Mode::Release { runtime, .. } => runtime.protected,
+        _ => None,
+    };
+    let launcher = Launcher { docker, home: &host.home, probe: OnceCell::new(), starting: Semaphore::new(bound.get()), desired, protected, retains_previous: matches!(mode, Mode::Release { .. }) };
     let launching = requested.into_iter().map(async |AppRequest { app, rows, configuration }| {
         let attempt = async {
             let rows = rows.into_iter().map(|(name, row, replica)| ProcessSettings::new(app, (name, row)).map(|settings| ((name, row, settings), replica))).collect::<Result<Vec<_>, _>>()?;
@@ -211,13 +216,13 @@ async fn reconciled(
 }
 
 pub(crate) async fn promote(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let handovers = stream::iter(launched.iter().filter(|launch| launch.continuous())).map(async |launch| docker.complete_handover(project, &launch.name).await);
+    let handovers = stream::iter(launched.iter().filter(|launch| launch.continuous())).map(async |launch| docker.archive_handover(project, &launch.name).await);
     let failures = handovers.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await;
     NEVec::try_from_vec(failures.into_iter().flatten().collect()).map_or(Ok(()), |failures: NEVec<DockerError>| Err(DeploymentError::from(failures)))?;
-    retire(docker, project, launched, bound).await
+    retire(docker, project, launched, true, bound).await
 }
 
-async fn retire(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
+async fn retire(docker: &Docker, project: &Project, launched: &[Launch], retain: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let wanted = launched.iter().filter(|launch| launch.continuous()).map(|launch| launch.name.as_str()).collect::<BTreeSet<_>>();
     let owner = project.labels();
     let obsolete = docker.project_containers(project).await?.into_iter().filter(|held| {
@@ -228,12 +233,21 @@ async fn retire(docker: &Docker, project: &Project, launched: &[Launch], bound: 
             && !held.names.iter().flatten().any(|name| wanted.contains(name.trim_start_matches('/')))
     });
     let removed = stream::iter(obsolete)
-        .map(async |held| docker.stop_and_remove(&held.id.ok_or_else(|| DockerError::Missing { subject: project.to_string() })?).await)
+        .map(async |held| {
+            let id = held.id.ok_or_else(|| DockerError::Missing { subject: project.to_string() })?;
+            if retain {
+                let name = labelled(held.labels.as_ref(), zirbana_docker::Label::Name).ok_or_else(|| DockerError::Missing { subject: id.clone() })?;
+                docker.archive_handover(project, name).await?;
+                Ok::<_, NEVec<DockerError>>(docker.retain(project, &id).await?)
+            } else {
+                Ok(docker.stop_and_remove(&id).await?)
+            }
+        })
         .buffer_unordered(bound.get())
         .filter_map(async |result| result.err())
         .collect::<Vec<_>>()
         .await;
-    NEVec::try_from_vec(removed).map_or(Ok(()), |failures| Err(failures.into()))
+    NEVec::try_from_vec(removed.into_iter().flatten().collect()).map_or(Ok(()), |failures: NEVec<DockerError>| Err(failures.into()))
 }
 
 pub(crate) fn fingerprint(value: &impl serde::Serialize) -> Result<String, DeploymentError> { Ok(hex::encode(hmac_sha256::Hash::hash(&serde_jcs::to_vec(value)?))) }

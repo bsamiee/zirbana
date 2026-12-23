@@ -22,17 +22,15 @@ pub mod incus;
 // --- [BUCKETS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "An existing bucket at the named provider.")]
+#[schemars(description = "Existing object storage bucket for remote state or backups.")]
 #[schemars(rename = "Bucket")]
 pub enum ExistingBucket {
     #[serde(rename = "backblaze.b2")]
-    #[schemars(description = "A bucket of Backblaze B2, in the region its key's account fixes, which holds a backup alone and serves no app's object storage. \
-        Its name takes 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.")]
+    #[schemars(description = "Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials.")]
     #[schemars(transform = Annotation::Builder { name: "b2", module: "zirbana/backblaze", positional: vec!["bucket"] })]
     Backblaze(AccountBucket),
     #[serde(rename = "cloudflare.r2")]
-    #[schemars(description = "A bucket of Cloudflare R2, reached with native S3 credentials. \
-        Its name takes 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.")]
+    #[schemars(description = "Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.")]
     #[schemars(transform = Annotation::Builder { name: "r2", module: "zirbana/cloudflare", positional: vec!["bucket"] })]
     Cloudflare(AccountBucket),
     #[serde(rename = "aws.s3")]
@@ -40,7 +38,7 @@ pub enum ExistingBucket {
     #[schemars(transform = Annotation::Builder { name: "s3", module: "zirbana/aws", positional: vec!["bucket"] })]
     Aws(aws::S3),
     #[serde(rename = "s3.compatible")]
-    #[schemars(description = "An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match.")]
+    #[schemars(description = "Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.")]
     #[schemars(transform = Annotation::Builder { name: "s3Compatible", module: "zirbana", positional: vec!["bucket"] })]
     Compatible(CompatibleBucket),
 }
@@ -97,27 +95,27 @@ pub struct CompatibleBucket {
     pub bucket: String,
     pub endpoint: Endpoint,
     pub region: String,
-    #[schemars(description = "Prefix for this bucket's S3 credentials.")]
+    #[schemars(description = "Credential variable prefix for the S3-compatible store.")]
     pub credential: Option<VariableName> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "An existing bucket its provider finds by name in the credential's account.")]
+#[schemars(description = "Existing bucket located by name in the provider account.")]
 pub struct AccountBucket {
-    #[schemars(description = "Name of the bucket, held as written for its provider to refuse.")]
+    #[schemars(description = "Provider-assigned bucket name.")]
     pub bucket: String,
-    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[schemars(description = "Credential variable prefix for the bucket's account.")]
     pub credential: Option<VariableName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "Object storage a provider hosts for apps in one region.")]
+#[schemars(description = "Regional hosted object storage configuration for app buckets.")]
 pub struct ObjectStorage {
-    #[schemars(description = "The provider's name of the region.")]
+    #[schemars(description = "Provider region for the bucket.")]
     pub region: String,
-    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[schemars(description = "Credential variable prefix for the provider account.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<VariableName>,
 }
@@ -126,17 +124,17 @@ pub struct ObjectStorage {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "An existing DNS zone named by its domain and the provider locator that owns it.")]
+#[schemars(description = "Existing DNS zone and the information needed to locate it at its provider.")]
 #[schemars(rename = "Zone")]
 pub enum DnsZone {
     #[serde(rename = "cloudflare.zone")]
-    #[schemars(description = "A Cloudflare zone, resolved by exact domain and optional account.", transform = builder(&["id"]))]
+    #[schemars(description = "Cloudflare zone located by exact domain and optional account.", transform = builder(&["id"]))]
     Cloudflare(cloudflare::Zone),
     #[serde(rename = "digitalocean.zone")]
-    #[schemars(description = "A DNS domain in the DigitalOcean account authorized by the credential.", transform = builder(&["id"]))]
+    #[schemars(description = "DigitalOcean DNS zone in the account selected by the credentials.", transform = builder(&["id"]))]
     Digitalocean(digitalocean::Zone),
     #[serde(rename = "aws.route53")]
-    #[schemars(description = "A Route 53 hosted zone, read by hosted zone ID with the AWS credential.", transform = builder(&["id"]))]
+    #[schemars(description = "Amazon Route 53 hosted zone located by its hosted zone ID.", transform = builder(&["id"]))]
     Aws(aws::Route53Zone),
     #[serde(rename = "google.dns")]
     #[schemars(description = "A Cloud DNS managed zone in its Google Cloud project.", transform = builder(&["id"]))]
@@ -145,9 +143,9 @@ pub enum DnsZone {
     #[schemars(description = "A public Azure DNS zone in its subscription and resource group.", transform = builder(&["id"]))]
     Azure(azure::DnsZone),
     #[serde(rename = "externalZone")]
-    #[schemars(description = "An externally managed domain, observed through DNS without a provider credential.", transform = builder(&["id"]))]
+    #[schemars(description = "Domain managed outside the engine. DNS records are observed through DNS queries.", transform = builder(&["id"]))]
     External {
-        #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+        #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
         id: ZoneId,
     },
 }

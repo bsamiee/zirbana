@@ -49,6 +49,7 @@ impl program::Failure for CliError {
         let class = match self {
             Self::MissingHome | Self::Log(_) => return ExitCode::Usage,
             Self::Io { source, .. } => source.into(),
+            Self::Transport(TransportError::Serve(source)) if source.is_panic() => FailureClass::Defect,
             Self::Transport(_) => FailureClass::Unavailable,
             Self::Deployment(error) => error.class(),
         };

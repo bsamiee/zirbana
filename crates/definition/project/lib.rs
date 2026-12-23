@@ -7,6 +7,7 @@ pub mod decoding;
 pub mod diagnostics;
 pub mod environment;
 pub mod errors;
+pub mod hosting;
 pub mod machine;
 pub mod names;
 pub mod network;
@@ -17,7 +18,6 @@ pub mod reference;
 pub mod resource;
 pub mod route;
 pub mod schema;
-pub mod service;
 pub mod telemetry;
 
 pub use app::App;

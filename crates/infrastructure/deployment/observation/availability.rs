@@ -8,8 +8,8 @@ use serde::Serialize;
 use zirbana_monitoring::objectives::{AlertRule, ObjectiveReport};
 use zirbana_monitoring::probes::{Check, CheckResult, ProbeIdentity};
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
-use zirbana_telemetry::TelemetryStore;
-use zirbana_telemetry::storage::WriteResult;
+use zirbana_telemetry::storage::{Query, WriteResult};
+use zirbana_telemetry::{Signal, TelemetryStore};
 
 use super::Failure;
 
@@ -58,7 +58,7 @@ impl fmt::Display for Report<'_> {
             100.0 * evidence.target,
             duration(evidence.window)
         )?;
-        writeln!(out, "{} available, {} failed, {} unobserved", measured.available, measured.failed, measured.expected.saturating_sub(measured.available.saturating_add(measured.failed)))?;
+        writeln!(out, "{} available, {} failed, {} unobserved", measured.available, measured.failed, measured.unobserved())?;
         evidence.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", 100.0 * availability))?;
         evidence.outages.iter().try_for_each(|outage| {
             write!(out, "Outage from {}", outage.began)?;
@@ -77,22 +77,34 @@ impl fmt::Display for Report<'_> {
     }
 }
 
-pub async fn record<'probe>(store: &TelemetryStore, checks: &MonitoringStore, check: Check<'probe>, retention: Duration) -> Result<Measurement<'probe>, Failure> {
-    checks.record_result(check.probe, &CheckResult::from(&check)).await?;
-    checks.delete_results_before(check.observed.checked_sub(retention).unwrap_or(Timestamp::MIN)).await?;
+pub async fn record<'probe>(store: &TelemetryStore, check: Check<'probe>) -> Result<Measurement<'probe>, Failure> {
     let stored = store.record(&check.to_batch(), check.observed, None).await?;
     Ok(Measurement { check, stored })
 }
 
 pub async fn objective<'probe>(
-    checks: &MonitoringStore,
+    store: &TelemetryStore,
     probe: ProbeIdentity<'probe>,
     objective: &ServiceLevelObjective,
     through: Timestamp,
     evaluated_at: Timestamp,
 ) -> Result<Report<'probe>, Failure> {
     (through <= evaluated_at).then_some(()).ok_or(Failure::Period { through, evaluated_at })?;
-    let results = checks.check_results(probe, objective.range(through)).await?;
+    let range = objective.range(through);
+    let query = Query {
+        since: Some(*range.start()),
+        until: Some(*range.end()),
+        namespace: Some(probe.namespace.to_owned()),
+        environment: Some(probe.environment.to_owned()),
+        service: Some(probe.name.to_owned()),
+        ..Query::default()
+    };
+    let results = store
+        .fold_batches(&query, Some(Signal::Logs), evaluated_at, Vec::new(), |mut results, record| {
+            results.extend(record.batch.log_records().filter_map(|(_, log)| CheckResult::from_log(log, probe.location)));
+            results
+        })
+        .await?;
     Ok(Report { probe, evaluated_at, through, evidence: objective.evaluate(results, through) })
 }
 

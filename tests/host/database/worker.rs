@@ -30,7 +30,7 @@ use zirbana_jobs::{
     Worker, WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::PORT;
 use zirbana_registry::PinnedImage;
 
@@ -38,6 +38,8 @@ use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
 use crate::support::unique;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Failed {
@@ -136,7 +138,7 @@ impl Served {
 
 pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) -> Result<T, Failed> {
     let docker = local_docker().await?;
-    let image = Member::Postgres.image();
+    let image = ServiceEngine::Postgres.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     let name = unique(&format!("host-pg-{case}"));
     let cleanup = Cleanup::containers(&docker, vec![name.clone()]);
@@ -231,6 +233,8 @@ pub(super) async fn stored<T>(server: &Served, case: &str, run: impl AsyncFnOnce
     pool.close().await;
     output
 }
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [SHARED_CASES]
 

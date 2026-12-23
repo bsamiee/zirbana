@@ -13,18 +13,18 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
+use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
-use zirbana::service::{Form, ServiceKind};
 use zirbana_compute::offers::Offer;
 use zirbana_compute::{Observation, machines};
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::BucketState;
 use zirbana_placement::placement::{Candidates, Placement, Replicas};
-use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, form};
+use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_service};
 use zirbana_state::journal::OperationTarget;
 
 use crate::DeploymentError;
@@ -63,7 +63,7 @@ pub struct Inventory {
 
 #[derive(Debug, Serialize)]
 pub struct BucketEvidence {
-    pub form: Form,
+    pub offering: HostedService,
     pub name: String,
     #[serde(flatten)]
     pub bucket: BucketState,
@@ -150,7 +150,7 @@ impl fmt::Display for Inventory {
             }
         }
         self.databases.iter().try_for_each(|(name, offer)| writeln!(f, "database {name}: {offer}"))?;
-        self.buckets.iter().try_for_each(|BucketEvidence { form, name, bucket }| writeln!(f, "bucket {name} in {form}: {bucket}"))?;
+        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket }| writeln!(f, "bucket {name} in {offering}: {bucket}"))?;
         self.platforms.iter().try_for_each(|(image, arches)| writeln!(f, "{image} runs on Linux {}", arches.iter().format(", ")))?;
         self.networks.iter().try_for_each(|network| {
             writeln!(f, "declared network {}: {}", network.name, network.blocks.iter().format(", "))?;
@@ -185,7 +185,7 @@ pub(crate) async fn access_inputs(document: &Document, named: &Environment, host
 }
 
 pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<String>, bool) {
-    let managed = matches!(form(document, named, ServiceKind::SecretStore), Some(Form::DopplerProject));
+    let managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject));
     let (project, config) = (&document.backend, named.secret_configuration());
     let empty = || Secrets::default();
     let mut missing = Vec::new();
@@ -240,27 +240,28 @@ pub(crate) async fn inventory<Machines, Processes>(
         .collect::<Vec<_>>();
     let overlay = document.network.as_ref();
     let access = OptionFuture::from(overlay.map(async |network| Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)));
-    let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
-        Hosting::Provider(form) => Some((instance, form)),
+    let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
+        Hosting::Provider(offering) => Some((instance, offering)),
         Hosting::Machine { .. } => None,
     });
-    let relational = hosted.clone().filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase).map(|(instance, form)| ((form, instance.placed.major), [instance.name().clone()]));
+    let relational =
+        hosted.clone().filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase).map(|(instance, offering)| ((offering, instance.placed.major), [instance.name().clone()]));
     let catalogs = stream::iter(zirbana::errors::grouped::<_, _, Vec<_>>(relational))
-        .map(async |((form, major), names)| (names, accounts.database_offer(form, major, at).await))
+        .map(async |((offering, major), names)| (names, accounts.database_offer(offering, major, at).await))
         .buffered(bound.get())
         .collect::<Vec<_>>();
-    let bucket_requests = hosted.flat_map(|(instance, form)| {
+    let bucket_requests = hosted.flat_map(|(instance, offering)| {
         instance.shares.iter().filter_map(move |share| {
             let ShareKind::Bucket(policy) = &share.kind else { return None };
-            Some(((form, &share.spelling), [policy]))
+            Some(((offering, &share.native_name), [policy]))
         })
     });
     let objects = stream::iter(zirbana::errors::grouped::<_, _, Vec<&BucketPolicy>>(bucket_requests))
-        .map(async |((form, name), policies)| {
+        .map(async |((offering, name), policies)| {
             (
-                (form, name),
+                (offering, name),
                 async {
-                    let Some(storage) = accounts.service_storage(form).await? else { return Ok(None) };
+                    let Some(storage) = accounts.service_storage(offering).await? else { return Ok(None) };
                     let mut observed = Box::pin(storage.observe_bucket(name)).await?;
                     if policies.iter().any(|policy| policy.lock) {
                         observed.unresolved.push("Version retention alone cannot prevent a new upload or delete marker from hiding an object".to_owned());
@@ -306,10 +307,10 @@ pub(crate) async fn inventory<Machines, Processes>(
     }
     let (buckets, buckets_unread): (Vec<_>, Vec<_>) = objects
         .into_iter()
-        .filter_map(|((form, name), observation)| match observation {
-            Ok(Some(bucket)) => Some(Ok(BucketEvidence { form: form.clone(), name: name.clone(), bucket })),
+        .filter_map(|((offering, name), observation)| match observation {
+            Ok(Some(bucket)) => Some(Ok(BucketEvidence { offering: offering.clone(), name: name.clone(), bucket })),
             Ok(None) | Err(DeploymentError::Account(AccountError::MissingCredential { .. })) => None,
-            Err(error) => Some(Err(format!("bucket {name} in {form}: {}", Report::new(error)))),
+            Err(error) => Some(Err(format!("bucket {name} in {offering}: {}", Report::new(error)))),
         })
         .partition_result();
     failures.extend(buckets_unread);

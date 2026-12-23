@@ -5,7 +5,7 @@ use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
 use itertools::Itertools;
 use jiff::Timestamp;
 use zirbana::app::App;
-use zirbana::app::process::{Once, Process, Ready};
+use zirbana::app::process::{Process, Ready};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::containers::exec::Exit;
@@ -75,8 +75,7 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
         Some(found) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.differences(&found)?.is_empty() =>
             (found.id.ok_or_else(missing)?, found.state.ok_or_else(missing)?),
         Some(found) => return Err(DockerError::from(Conflict { name: unique, owner: ConflictOwner::Container(found.id) }).into()),
-        None if prior.is_some() && matches!(process.once, Once::Seed { .. }) =>
-            return Err(failed(format!("{reference} was started, and its container is gone. Whether it changed the new database is unknown"))),
+        None if prior.is_some() => return Err(failed(format!("{reference} was dispatched, and its container is gone. Its effects are unknown"))),
         None => (docker.create(&spec).await?, ContainerState { status: Some(ContainerStateStatusEnum::CREATED), ..ContainerState::default() }),
     };
     claim.receive(operation, NativeReceipt::Task { container: id.clone(), exit: None }).await?;
@@ -116,8 +115,6 @@ async fn settle(
         }
     }
 }
-
-// --- [EXITS]
 
 pub(super) fn exit_reason(state: &ContainerState) -> Option<String> {
     (state.oom_killed == Some(true)).then(|| "Docker killed the process after it ran out of memory".to_owned()).or_else(|| state.error.clone().filter(|error| !error.is_empty()))

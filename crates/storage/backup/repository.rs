@@ -53,7 +53,16 @@ impl<M> Repository<M> {
         Ok(archives)
     }
 
-    pub async fn discard_unfinished(&self, subject: &Subject, id: Uuid) -> Result<(), RepositoryError> { Ok(self.storage.abort_uploads(&self.bucket, &self.key(subject, id)).await?) }
+    pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid) -> bool) -> Result<(), RepositoryError> {
+        let prefix = format!("{}{}", self.prefix, subject.path());
+        Ok(self
+            .storage
+            .abort_uploads(&self.bucket, &prefix, |key| {
+                let pending = key.strip_prefix(&self.prefix).and_then(Subject::from_key);
+                pending.is_some_and(|(source, id)| source == *subject && select(id))
+            })
+            .await?)
+    }
 }
 
 impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
@@ -62,13 +71,14 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         found.map(|(archive, metadata, _)| metadata.map(|_| archive).ok_or_else(|| missing(subject, id))).transpose()
     }
 
-    pub async fn save(&self, subject: &Subject, id: Uuid, metadata: &M, file: &Path, bytes: u64) -> Result<Archive, RepositoryError> {
+    pub async fn save(&self, subject: &Subject, id: Uuid, metadata: &M, file: &Path) -> Result<Archive, RepositoryError> {
         let key = self.key(subject, id);
-        let mut text = Vec::new();
-        serde_path_to_error::serialize(metadata, &mut serde_json::Serializer::new(&mut text)).map_err(|source| RepositoryError::Metadata { key: key.clone(), source })?;
-        let fields = [(self.format.metadata_name, String::from_utf8_lossy(&text).into_owned())];
+        let bytes = fs_err::metadata(file)?.len();
+        let mut json = serde_json::Serializer::new(Vec::new());
+        serde_path_to_error::serialize(metadata, &mut json).map_err(|source| RepositoryError::Metadata { key: key.clone(), source })?;
+        let fields = [(self.format.metadata_name, String::from_utf8_lossy(&json.into_inner()).into_owned())];
         let upload = Upload { content_type: self.format.content_type, metadata: &fields, create_only: true };
-        let written = self.storage.upload(&self.bucket, &key, file, bytes, upload).await;
+        let written = self.storage.upload(&self.bucket, &key, file, upload).await;
         let stored = self.read(subject, id).await.and_then(|found| {
             let (archive, held, _) = found.ok_or_else(|| missing(subject, id))?;
             (archive.bytes == bytes && held.as_ref() == Some(metadata)).then_some(archive).ok_or_else(|| missing(subject, id))
@@ -82,17 +92,17 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         self.format.decode(&key, object.content_type.as_deref(), Some(&object.metadata))?.ok_or_else(|| missing(subject, id))
     }
 
-    pub async fn retain(&self, current: &Archive, keep: NonZero<usize>, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
-        let earlier = self.list(Some(&current.subject)).await?.into_iter().filter(|archive| archive.id != current.id);
-        let complete = stream::iter(earlier)
-            .map(async |Archive { subject, id, .. }| {
-                let found = self.read(&subject, id).await?;
-                Ok::<_, RepositoryError>(found.and_then(|(_, metadata, version)| metadata.map(|_| ObjectVersion { key: self.key(&subject, id), version })))
+    pub async fn retain(&self, subject: &Subject, keep: NonZero<usize>, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
+        let archives = self.list(Some(subject)).await?;
+        let complete = stream::iter(archives)
+            .map(async |Archive { id, .. }| {
+                let found = self.read(subject, id).await?;
+                Ok::<_, RepositoryError>(found.and_then(|(_, metadata, version)| metadata.map(|_| ObjectVersion { key: self.key(subject, id), version })))
             })
             .buffered(concurrency.get())
             .try_collect::<Vec<_>>()
             .await?;
-        let expired = complete.into_iter().flatten().skip(keep.get() - 1).collect::<Vec<_>>();
+        let expired = complete.into_iter().flatten().skip(keep.get()).collect::<Vec<_>>();
         self.storage.delete_objects(&self.bucket, &expired, concurrency).await.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
     }
 

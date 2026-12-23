@@ -69,7 +69,8 @@ pub enum Lookup<'network> {
 }
 
 impl<'network> Lookup<'network> {
-    pub(crate) const fn subject(self) -> &'network str {
+    #[must_use]
+    pub const fn subject(self) -> &'network str {
         let (Self::Id(subject) | Self::Owner(subject)) = self;
         subject
     }
@@ -103,13 +104,15 @@ pub trait NetworkProvider: IngressProvider + Any + Debug + Send + Sync {
 
     async fn delete_subnet(&self, spec: &SubnetSpec<'_>, subnet: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 
+    async fn subnet_metadata(&self, _: &SubnetSpec<'_>, _: &str) -> Result<Option<String>, ProviderError> { Ok(None) }
+
     async fn forget_subnet(&self, _: &SubnetSpec<'_>, _: &str, _: Uuid) -> Result<(), ProviderError> { Ok(()) }
 
     fn nat_gateways(&self) -> Option<NatGateways> { None }
 
     fn routes(&self, network: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider>;
 
-    fn peering(&self, name: &str, local: &Network, remote: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>>;
+    fn peering(&self, _: &str, _: &Network, _: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { None }
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +150,10 @@ impl Networks {
     pub async fn delete(&self, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let Some(current) = self.unchanged(self.read(Lookup::Owner(owner)).await?, expected, owner)? else { return Ok(None) };
         match self.0.close(&current, owner, request).await? {
+            None if current.revision.is_some() => match self.unchanged(self.read(Lookup::Owner(owner)).await?, &Network { revision: None, ..current }, owner)? {
+                Some(current) => self.0.delete(&current, request).await,
+                None => Ok(None),
+            },
             None => self.0.delete(&current, request).await,
             closing => Ok(closing),
         }
@@ -166,11 +173,19 @@ impl Networks {
 
     pub async fn delete_subnet(&self, spec: &SubnetSpec<'_>, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         (!self.is_default_subnet(spec)).ok_or_else(|| ProviderError::configuration(self.provider(), owner, "the network's default subnet is deleted with it"))?;
-        match self.unchanged(self.read_subnet(spec, Lookup::Owner(owner)).await?, expected, owner)? {
-            Some(current) => self.0.delete_subnet(spec, &current, request).await,
-            None => self.0.forget_subnet(spec, owner, request).await.map(|()| None),
+        let operation = match self.unchanged(self.read_subnet(spec, Lookup::Owner(owner)).await?, expected, owner)? {
+            Some(current) => self.0.delete_subnet(spec, &current, request).await?,
+            None => None,
+        };
+        match operation {
+            Some(operation) => Ok(Some(operation)),
+            None => self.forget_subnet(spec, owner, request).await.map(|()| None),
         }
     }
+
+    pub async fn subnet_metadata(&self, spec: &SubnetSpec<'_>, owner: &str) -> Result<Option<String>, ProviderError> { self.0.subnet_metadata(spec, owner).await }
+
+    pub async fn forget_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<(), ProviderError> { self.0.forget_subnet(spec, owner, request).await }
 
     fn unchanged(&self, current: Option<Network>, expected: &Network, owner: &str) -> Result<Option<Network>, ProviderError> {
         unchanged(self.provider(), owner, current, |current| current.is_same(expected) && (expected.revision.is_none() || current.revision == expected.revision))

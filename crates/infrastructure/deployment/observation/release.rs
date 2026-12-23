@@ -144,7 +144,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
                     | NativeReceipt::Task { container: identity, .. }
                     | NativeReceipt::Backup { key: identity } => identity.clone(),
                     NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(zirbana_state::journal::ReleaseSource { commit, .. }) => commit.to_string(),
-                    NativeReceipt::Rollback { to, .. } => to.id.to_string(),
+                    NativeReceipt::Rollback { to, .. } | NativeReceipt::ReleaseRepair { source: to } => to.id.to_string(),
                     NativeReceipt::Route { .. } | NativeReceipt::Removed => return None,
                 }
                 .into(),

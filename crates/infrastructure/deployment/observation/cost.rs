@@ -62,7 +62,10 @@ pub struct Account<'document> {
 
 impl Report<'_> {
     #[must_use]
-    pub fn partial(&self) -> bool { self.quotes.iter().any(|quote| quote.evidence.is_err()) || self.billing.iter().flat_map(|billing| &billing.accounts).any(|account| account.evidence.is_err()) }
+    pub fn partial(&self) -> bool {
+        self.quotes.iter().any(|quote| quote.evidence.is_err())
+            || self.billing.iter().flat_map(|billing| &billing.accounts).any(|account| account.evidence.as_ref().map_or(true, |statement| !statement.warnings.is_empty()))
+    }
 }
 
 impl fmt::Display for Report<'_> {
@@ -98,6 +101,10 @@ impl fmt::Display for Report<'_> {
 fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::Result {
     write!(out, "{}", statement.provider)?;
     statement.billing_account_id.iter().try_for_each(|account| write!(out, " account {account}"))?;
+    statement.project_billing.iter().try_for_each(|billing| {
+        let status = if billing.billing_enabled { "billing enabled" } else { "billing disabled" };
+        write!(out, " · project {} · {status}", billing.project_id)
+    })?;
     writeln!(out)?;
     statement.balances.iter().try_for_each(|balance| {
         write!(out, "    balance · {} {}", balance.name, balance.amount)?;
@@ -107,6 +114,10 @@ fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::
     statement.subscriptions.iter().try_for_each(|subscription| {
         write!(out, "    subscription · {}", subscription.id)?;
         [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
+        [("total", subscription.total_price), ("renewal", subscription.renewal_price)].into_iter().filter_map(|(kind, amount)| Some((kind, amount?))).try_for_each(|(kind, amount)| {
+            write!(out, " · {kind} {amount}")?;
+            subscription.currency.iter().try_for_each(|currency| write!(out, " {currency}"))
+        })?;
         subscription.next_charge.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
         subscription.ends.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
         subscription.renews.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
@@ -114,10 +125,19 @@ fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::
     })?;
     statement.charges.iter().try_for_each(|charge| {
         write!(out, "    {} · {} {}", charge.period_start, charge.billed_cost, charge.billing_currency)?;
-        [charge.region_id.as_deref(), charge.service_name.as_deref(), charge.sku_id.as_deref(), charge.resource_id.as_deref(), charge.description.as_deref(), charge.estimated.then_some("estimated")]
-            .into_iter()
-            .flatten()
-            .try_for_each(|part| write!(out, " · {part}"))?;
+        [
+            charge.region_id.as_deref(),
+            charge.service_name.as_deref(),
+            charge.sku_id.as_deref(),
+            charge.resource_id.as_deref(),
+            charge.resource_group.as_deref(),
+            charge.sub_account_id.as_deref(),
+            charge.description.as_deref(),
+            charge.estimated.then_some("estimated"),
+        ]
+        .into_iter()
+        .flatten()
+        .try_for_each(|part| write!(out, " · {part}"))?;
         writeln!(out)
     })?;
     statement.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))

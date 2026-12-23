@@ -26,7 +26,7 @@ mod telemetry;
 pub use access::{Connect, Exec, Logs};
 pub use backups::{BackupCreate, BackupList, BackupTest};
 pub use failures::FailureClass;
-pub use releases::{Apply, Carry, Delivery, Destroy, Generate, Plan, Proposal, Review, Rollback};
+pub use releases::{Apply, ApplyPlan, Delivery, Destroy, Generate, Plan, Proposal, Review, Rollback};
 pub use state::{Adopt, Inspect, Repair, Revisions, Unlock};
 pub use telemetry::{BillingPeriod, Cost, History, Metrics, Objective, Probe, Query, ReleaseImport};
 

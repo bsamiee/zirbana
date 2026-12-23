@@ -39,7 +39,7 @@ function vm(resourceGroup: string, image: import("../definition.ts").AzureVmImag
 /**
  * A public Azure DNS zone in its subscription and resource group.
  *
- * @param domain The identity of the zone, including its domain.
+ * @param domain Zone domain, serialized as `zone:<domain>`.
  */
 function dns(domain: string, options: Omit<import("../definition.ts").AzureDnsZone, "id">): {
     readonly "azure.dns": import("../definition.ts").AzureDnsZone;

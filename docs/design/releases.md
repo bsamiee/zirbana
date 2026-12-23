@@ -1,157 +1,80 @@
 # [RELEASES]
 
-Every change is a plan of operations applied against recorded state. Releases, rollbacks, previews and removals are plans with different inputs.
+Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes local apply, named releases, rollback, promotion, previews and removal.
 
-## [01]-[DEFINITION]
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. The operation graph and per-address claims below define the target.
 
-```ts
-const staging = environment('staging', {
-    domain: 'staging.studio.dev',
-    machines: [box],
-    trigger: github.push({ branch: 'main' }),
-});
-const production = environment('production', {
-    domain: 'studio.dev',
-    accounts: [live],
-    overrides: [
-        override(api, {
-            processes: { web: { rollout: weighted([{ weight: 5, watch: '10m' }, { weight: 50, watch: '10m' }]) } },
-        }),
-    ],
-    trigger: github.release(),
-});
-const preview = environment('preview', {
-    domain: 'preview.studio.dev',
-    machines: [box],
-    trigger: github.pullRequest({ expires: '3d' }),
-});
+## [01]-[PLANS]
 
-export default project('studio', {
-    apps: [api],
-    environments: [staging, production, preview],
-    state: aws.s3({ account: core, bucket: 'studio-state' }),
-});
-```
+Saved plans freeze source trees, supplier identities, inputs, artifact references, revisions and live evidence. Dependencies can supply unresolved outputs with known producers and types. Apply observes the plan's basis under its claims. Changed evidence for required work calls for a new plan. Apply records effects already observed and performs only listed effects.
 
-## [02]-[PLAN]
+Planning a selected change refreshes its targets, shared parents and any live dependency that could alter the action. Reports date the remaining observations and identify omissions. When a team declares a rule for cost, retention or residency, inventory evaluates the live objects and the plan evaluates the proposed result, including retained objects. A missing price leaves a budget comparison unknown. An unpriced resource never counts as free.
 
-```text
-postgres orders       update   size s-2vcpu-4gb -> s-4vcpu-8gb   connections close once   +$60.00/month
-schema orders         update   add column orders.note            none
-process api.web       replace  image                             none                     after schema orders
-container old-search  remove   left the definition               volume kept
-```
+- `--only` selects a dependency closure. The planner lists all included changes and refuses a removal that would strand a retained consumer
+- Report unreadable suppliers or hosts as unknown. Dependent work waits and independent results remain available
+- Record completed effects before releasing dependents. Failures report both completed and unresolved work
+- Report costs remaining after removal, including retained data, outstanding orders and reserved capacity
 
-- Saved plans hold operations, their inputs and the version of each record and live revision they rely on
-- `apply --plan` compares those versions after taking its claims. A changed one ends it before any effect, naming the address
-- Values known while planning must stay equal while applying. An update can become nothing, never a replacement
-- `--only <name>` takes a thing with everything it depends on
-- Unreadable systems appear as unknown, never as absent. Operations depending on them wait and the rest applies
-- `plan` exits 0 with or without changes
+## [02]-[STATE]
 
-## [03]-[STATE]
+Address records hold native identity, owner, dependencies, effective fields and protection. Release records hold per-platform artifacts, configuration and schema references, and rollback receipts. Journals record request intent, native receipt and result. Conditional writes advance unit heads to immutable records. Checkpoints retain dependencies of open requests and retained releases.
 
-```text
-<project>/<unit>/head                        claims, generation, address to record version
-<project>/<unit>/records/<address>/<version> identity, fields as applied, dependencies, protection
-<project>/<unit>/journal/<generation>/<id>   intent, receipt or outcome
-<project>/<unit>/releases/<id>               artifacts, schema digest, settings, secret names
-```
+| [INDEX] | [STORE]              | [CONDITIONAL_UPDATE]                |
+| :-----: | :------------------- | :---------------------------------- |
+|  [01]   | Local files          | File lock and atomic replacement    |
+|  [02]   | S3-compatible bucket | Conditional request on current ETag |
+|  [03]   | Google Cloud Storage | Generation precondition             |
+|  [04]   | Azure Blob Storage   | Conditional request on current ETag |
+|  [05]   | PostgreSQL           | Transaction under current revision  |
 
-Units are `account`, `machine/<name>`, `environment/<name>` and `environment/<name>/app/<name>`. Records and entries are written once under new keys, then `head` is replaced on its condition.
+Stores support create-if-absent and compare-and-swap. Writer rate and request limits bound concurrent claims. File state belongs to one computer. Remote state credentials come from outside the store. Plans and records hold references and seal private state to authorized readers. Moving state stops new claims, copies reachable records and establishes one active destination before writes resume.
 
-| [INDEX] | [STORE]                        | [CREATE_ONCE]         | [REPLACE]              | [LIMIT]                           |
-| :-----: | :----------------------------- | :-------------------- | :--------------------- | :-------------------------------- |
-|  [01]   | Files, the default             | Exclusive create      | Rename under `flock`   | One computer                      |
-|  [02]   | `aws.s3`                       | `If-None-Match: *`    | `If-Match` on the ETag | None                              |
-|  [03]   | `cloudflare.r2`, S3-compatible | Same                  | Same                   | R2 takes 1 write a second per key |
-|  [04]   | `google.cloudStorage`          | `ifGenerationMatch=0` | `ifGenerationMatch`    | 1 write a second per object       |
-|  [05]   | `azure.blobStorage`            | `If-None-Match: *`    | `If-Match` on the ETag | None                              |
-|  [06]   | `postgres`                     | Primary key           | Row version            | None                              |
+## [03]-[CLAIMS_AND_RECOVERY]
 
-- First use proves the store: create, repeated create, stale replace, current replace, delete. A store failing a step is refused, naming the step
-- Its credential and the reader's key come from outside state
-- Objects are sealed with age to each operator and CI identity, or to a key in AWS KMS, Google Cloud KMS or Azure Key Vault
-- Removing a recipient seals every object of the unit again
-- State moves by a fence, a copy and a pointer left at the source
+Claims protect changed addresses exclusively and their dependencies against incompatible changes. Shared records and provider scopes are claimed in a consistent order. A controller records the expiry and generation, renews through the store's clock and stops dispatching when the claim is lost. Agents reject a stale generation. Provider operations use native preconditions where supported. Outstanding requests remain unresolved across generations until their receipts or the provider's repeat guarantees settle them.
 
-## [04]-[CLAIMS]
+| [INDEX] | [INTERRUPTION]        | [RECOVERY_EVIDENCE]                          |
+| :-----: | :-------------------- | :------------------------------------------- |
+|  [01]   | Create or change      | Provider receipt, token, owner and native ID |
+|  [02]   | Container replacement | Candidate, predecessor and serving routes    |
+|  [03]   | Schema reconciliation | Live catalog and committed SQL groups        |
+|  [04]   | Task completion       | Attempt, output and exit before disposal     |
+|  [05]   | Traffic shift         | Loaded route revisions and drain progress    |
 
-- Claims last 15 seconds, are renewed every 2 and stop starting operations after 10 with no renewal, as in Kubernetes leader election
-- Expiry is read against the store's clock. A taker raises the generation, and machine agents refuse calls holding an older one
-- Units are claimed in name order after `account`, which keeps runs from waiting on each other
-- Provider calls carry an ETag, unique name or idempotency token, as no claim stops a request already sent
+Subsequent applies recover open effects before submitting incompatible operations. They keep effect identities and report unresolved evidence. Manual state recovery records the outcome with its original request identity. If the current record is missing but native assets or history exist, recover recorded ownership or adopt the assets before creating resources.
 
-## [05]-[RECOVERY]
+## [04]-[ROLLOUT]
 
-Intent is stored before a call, its receipt before polling and its outcome before dependents start. Timeouts are unresolved, never failed.
+1. Resolve one artifact per platform or use the digests of an accepted release
+2. Apply schema additions compatible with running and retained releases
+3. Run release tasks and record their outcomes
+4. Start candidates, observe readiness and shift traffic by the selected strategy
+5. Observe release health, finish the shift and drain predecessors
+6. Retain the predecessor's artifact, configuration and rollback compatibility until its retention ends
 
-| [INDEX] | [INTERRUPTED]         | [NEXT_RUN_READS]                                      | [THEN]                                         |
-| :-----: | :-------------------- | :---------------------------------------------------- | :--------------------------------------------- |
-|  [01]   | Provider call         | Receipt, else the provider's repeat guarantee         | Resends, looks up or stops at that address     |
-|  [02]   | Container replacement | Labels naming candidate and predecessor               | Finishes with a ready candidate, else restores |
-|  [03]   | Schema change         | Live catalog and the digest stored in its transaction | Applies the remaining difference               |
-|  [04]   | Release task          | Exit status of the kept container                     | Runs again only where the container is gone    |
-|  [05]   | Route change          | Routes each proxy serves                              | Finishes the drain, or returns the old routes  |
+| [INDEX] | [STRATEGY] | [TRANSITION]                                     |
+| :-----: | :--------- | :----------------------------------------------- |
+|  [01]   | Rolling    | Replace a batch while preserving ready capacity  |
+|  [02]   | Weighted   | Advance shares after each observation window     |
+|  [03]   | Blue-green | Switch together after the candidate set is ready |
+|  [04]   | Recreate   | Stop the old set before bringing up the new one  |
 
-Each new release settles the unfinished work of the one it replaces. Provider requests stay open until their own evidence settles them, and the next `apply` sends again what its provider does not hold.
+Required ports, writable volumes and devices can prevent concurrent versions. The plan states the interruption and refuses an incompatible strategy. Weighted rollout uses the selected ingress or compute supplier's traffic controls and reports the behavior for existing connections, sessions and clients with no cookie. Failures return traffic to a compatible predecessor. Inconclusive measurements hold at the currently applied share. Destructive schema operations wait until no running or retained release requires the removed objects.
 
-`state` shows records, settles an unresolved request by its evidence and releases a lapsed claim, naming its holder.
+## [05]-[ROLLBACK_AND_PROMOTION]
 
-## [06]-[ROLLOUT]
+Rollback selects a recorded compatible release and plans the same workload and traffic operations without rebuilding. It leaves committed database writes and external effects in place. Superseded task outcomes remain visible. If an older release requires removed objects, incompatible credentials or data a later release already transformed, the plan names the incompatibility. Restoring data uses the [restore contract](backup-and-movement.md).
 
-1. Build once per platform, or take the digests an earlier environment accepted
-2. Add schema objects the release needs
-3. Run release tasks
-4. Start new replicas beside old ones and wait for readiness
-5. Shift traffic by the strategy, watching alerts and objectives of the new replicas
-6. Drain and stop old replicas, keeping them startable for the longest alert window
-7. Remove schema objects no retained release reads
+Promotion reuses an accepted artifact set and resolves the destination's settings and service bindings. A build that embeds destination values cannot be promoted as the same artifact. Environment order follows the source ref and release ancestry. An explicit rollback or promotion provides a new desired release. A delayed event cannot replace it merely by arriving later.
 
-Rolling releases repeat starting, shifting and draining for each batch. Replicas holding a host port or single volume stop first.
+## [06]-[DELIVERY]
 
-| [INDEX] | [STRATEGY]                        | [TRAFFIC]                                               |
-| :-----: | :-------------------------------- | :------------------------------------------------------ |
-|  [01]   | `rolling({ batch })`, the default | One replica at a time                                   |
-|  [02]   | `weighted([...])`                 | Listed shares, one client keeping one version by cookie |
-|  [03]   | `blueGreen()`                     | All at once after every new replica is ready            |
-|  [04]   | `recreate()`                      | Old stops first                                         |
+GitHub, GitLab and Forgejo adapters read source refs, changes and release events, publish deployment outcomes and write the pipeline from the project's declaration. Each runner uses a pinned engine. The identity is scoped to the repository and environment, with federation where supplied. Plans and runtime credentials stay out of runs from untrusted forks. Controllers can apply a saved plan from a separate runner with the same project basis.
 
-| [INDEX] | [SPLIT_BY]                | [WEIGHTS]                     |
-| :-----: | :------------------------ | :---------------------------- |
-|  [01]   | Traefik, Caddy, Envoy     | Weighted services             |
-|  [02]   | Kubernetes Gateway API    | `backendRefs` weight          |
-|  [03]   | AWS load balancer         | Target group weight, 0 to 999 |
-|  [04]   | Cloud Run, Container Apps | Percent per revision          |
-|  [05]   | App Platform              | None. `weighted` is refused   |
+Previews use isolated data, credentials and routes and capture outgoing communications locally. Creation accounts for quotas and resources needed by production. Closure or expiration drains routes and retires compute. Any intentionally retained data remains listed under its preview owner.
 
-Measurements are passing, failing or inconclusive. Failing ones return traffic and stop the release, inconclusive ones hold it.
+## [07]-[DRIFT_AND_REMOVAL]
 
-## [07]-[RETURN_AND_PROMOTION]
+Drift compares declared, last applied and observed values by owned field. A definition edit and an external mutation produce different reasons. An unreadable observation remains unknown. The same reconciliation can run from a client or an unattended controller. Import and adoption use the [provider contract](providers.md).
 
-- `rollback production [--to <release>]` applies a retained release with no build and no task, and pins the environment to it
-- Schema is never reversed. A rollback is refused naming each object the older release reads that is gone
-- `promote staging production` applies staging's accepted digests with production's own settings and secrets
-- Older commits than the running release change nothing. Order is commit ancestry, never queue order
-
-## [08]-[DELIVERY]
-
-Commands write the pipeline file (`.github/workflows/zirbana.yml`, `.gitlab-ci.yml`, `.forgejo/workflows/zirbana.yml`) with a pinned engine. A runner evaluates, builds and saves the plan. The controller applies it, or the runner does where none exists.
-
-| [INDEX] | [CODE_HOST] | [IDENTITY]              | [ORDER]                                      | [REPORT]               |
-| :-----: | :---------- | :---------------------- | :------------------------------------------- | :--------------------- |
-|  [01]   | GitHub      | `id-token: write`       | `concurrency` with `queue: max`, 100 pending | Deployment, comment    |
-|  [02]   | GitLab      | `id_tokens`             | `resource_group`                             | Environment, note      |
-|  [03]   | Forgejo     | `enable-openid-connect` | `concurrency`                                | Commit status, comment |
-
-- Clouds trust the runner's OpenID token for the repository and environment, and no provider key is stored at the code host
-- Change requests receive the plan of each environment. Requests from forks receive no secret and no plan holding one
-- Previews are whole environments with their own data from schema and seeds, a name per request, no backup and mail captured
-- Closing the request or its `expires` without traffic removes a preview. One its machines cannot hold is refused with the shortage
-
-## [09]-[DRIFT]
-
-- Hand edits show as drift, apart from edits of the definition waiting to be applied
-- Controllers compare daily by default and keep one report per environment, closed by the first clean comparison
-- `apply` returns drifted fields to the definition. `import` writes the observed ones into it
-- Environments leaving the definition are planned as removals, and their stored data is listed until its removal is approved
+Removal resolves from recorded dependencies, verifies ownership and drains consumers before stopping suppliers. Protection is recorded and cleared by a distinct applied change. Retained volumes, archives, buckets and prepaid commitments have their own policy and disposition. Deleting retained data requires the target to be named separately.

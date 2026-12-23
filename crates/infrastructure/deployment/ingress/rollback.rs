@@ -31,7 +31,7 @@ fn release(state: &Snapshot<Deployed>, revision: Revision) -> Result<Option<(&Id
 
 fn history(state: &Snapshot<Deployed>, current: Revision, prior: Revision) -> Result<Option<(&Id<{ Kind::Machine }>, Publication, Publication)>, DeploymentError> {
     match (release(state, current)?, release(state, prior)?) {
-        (Some((owner, current)), Some((previous, prior))) if owner == previous && current.proxy == prior.proxy => Ok(Some((owner, current, prior))),
+        (Some((owner, current)), Some((previous, prior))) if owner == previous => Ok(Some((owner, current, prior))),
         (None, None) => Ok(None),
         (Some((owner, _)), _) | (_, Some((owner, _))) => Err(refused(owner.name(), "the selected releases have different ingress ownership")),
     }
@@ -92,7 +92,7 @@ pub(crate) async fn rollback(
     let backends = backend_locations(owner.name(), resolved.iter().map(|(_, live)| live))?;
     let addresses = resolved.into_iter().map(|(archived, (live, _))| (archived, live)).collect();
     let routes = prior.release.routes()?.with_upstreams(&addresses)?;
-    let release = Release { configuration: routes.render()?, backends, names: prior.release.names };
+    let release = Release { configuration: routes.render()?, backends, names: prior.release.names, domains: BTreeSet::new() };
     let id = OperationId { revision: transition, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
     gateway.switch(proxy, release, Some(&current.release.routes()?), (claim, id), (within, bound), async |_, _, _| Ok(())).await
 }

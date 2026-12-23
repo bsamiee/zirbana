@@ -31,6 +31,6 @@ fn unlock_names_the_missing_configuration_for_the_declared_store() -> io::Result
     let root = Project::new(&format!(r#"export default {{ schema: "<version>", backend: "tools", state: {{ {state} }} }};"#))?;
     let output = Process::captured(root.command().args(["state", "unlock", "production"]).env_remove("S3_ACCESS_KEY_ID"))?;
     let cause = "error: deployment-journal needs credential `S3_ACCESS_KEY_ID` with `S3_SECRET_ACCESS_KEY`\n";
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()), (Ok(ExitCode::DataErr), b"".as_slice(), cause.as_bytes()));
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()), (Ok(ExitCode::NoPerm), b"".as_slice(), cause.as_bytes()));
     Ok(())
 }

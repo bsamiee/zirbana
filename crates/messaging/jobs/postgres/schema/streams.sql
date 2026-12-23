@@ -60,6 +60,8 @@ begin
     if taken = lease_records.wanted then
         return;
     end if;
+    perform from jobs.queue q where q.name = lease_records.stream for share;
+    perform jobs.require_local_queue(lease_records.stream, true);
     insert into jobs.consumer_group (stream, name, position)
         values (lease_records.stream, lease_records.group_name, jobs.resolve_position(lease_records.stream, lease_records.from_start, lease_records.at_position)) on conflict do nothing;
     select * into held from jobs.consumer_group g where g.stream = lease_records.stream and g.name = lease_records.group_name for update;
@@ -77,7 +79,8 @@ begin
             where j.state <> 'waiting'
     )
     update jobs.consumer_group g
-        set position = coalesce((select max(r.position) + 1 from unread r), first_retained), dropped_records = g.dropped_records + first_retained - held.position
+        set position = advanced.position, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)
+        from (select coalesce(max(r.position) + 1, first_retained) as position, count(*) as retained from unread r) advanced
         where g.stream = lease_records.stream and g.name = lease_records.group_name;
     return query select * from jobs.lease(lease_records.stream, lease_records.attempts, lease_records.wanted - taken, lease_records.lease, lease_records.version, lease_records.group_name);
 end $$;

@@ -29,8 +29,10 @@ impl ServerProvider for Servers {
 
 impl Servers {
     pub async fn list(&self) -> Result<Vec<Server>, ProviderError> {
-        self.clusters().await.map(|clusters| clusters.into_iter().filter(|cluster| cluster.region == self.region).filter_map(|cluster| self.server(cluster).ok()).collect())
+        self.clusters().await?.into_iter().filter(|cluster| cluster.region == self.region && cluster.engine().is_some()).map(|cluster| self.server(cluster)).collect()
     }
+
+    pub async fn read_owned(&self, id: &str, request: Uuid) -> Result<Option<Server>, ProviderError> { self.owned(id, request).await?.map(|cluster| self.server(cluster)).transpose() }
 
     pub async fn find(&self, spec: &ServerSpec<'_>, request: Uuid) -> Result<Option<Server>, ProviderError> {
         self.clusters()
@@ -61,7 +63,9 @@ impl Servers {
 
     pub async fn update(&self, id: &str, spec: &ServerSpec<'_>, request: Uuid) -> Result<(), ProviderError> {
         let resize = Resize::new(spec)?;
-        let current = self.server(self.owned(id, request).await?.ok_or_else(|| refused(spec.name, "the recorded cluster is absent"))?)?;
+        let cluster = self.owned(id, request).await?.ok_or_else(|| refused(spec.name, "the recorded cluster is absent"))?;
+        self.fulfils(&cluster, spec).ok_or_else(|| refused(spec.name, "the recorded cluster differs in name, network or engine"))?;
+        let current = self.server(cluster)?;
         if spec.matches_capacity(&current) {
             Ok(())
         } else {
@@ -114,7 +118,7 @@ impl Servers {
 
     fn server(&self, cluster: Cluster) -> Result<Server, ProviderError> {
         let id = cluster.id.to_string();
-        let engine = [Engine::Postgres, Engine::Valkey].into_iter().find(|engine| slug(*engine) == cluster.engine).ok_or_else(|| mismatch(Provider::Digitalocean, &id, &self.region))?;
+        let engine = cluster.engine().ok_or_else(|| mismatch(Provider::Digitalocean, &id, &self.region))?;
         let endpoints = [
             (&cluster.connection, Role::Primary, false),
             (&cluster.private_connection, Role::Primary, true),
@@ -150,6 +154,7 @@ impl Servers {
         cluster.name == spec.name
             && cluster.region == self.region
             && cluster.engine == slug(spec.engine)
+            && spec.matches_version(cluster.version.as_deref())
             && spec.network.is_none_or(|expected| cluster.private_network_uuid.as_deref().is_some_and(|network| network.eq_ignore_ascii_case(expected)))
     }
 }
@@ -180,6 +185,8 @@ struct Cluster {
 }
 
 impl Cluster {
+    fn engine(&self) -> Option<Engine> { [Engine::Postgres, Engine::Valkey].into_iter().find(|engine| slug(*engine) == self.engine) }
+
     fn has_pools(&self) -> bool { self.engine == slug(Engine::Postgres) }
 
     fn is_owned(&self, request: Uuid) -> bool { self.tags.iter().flatten().any(|tag| *tag == owner_tag(request)) }

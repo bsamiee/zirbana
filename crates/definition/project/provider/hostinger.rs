@@ -15,7 +15,7 @@ pub struct Vps {
     pub plan: String,
     #[schemars(description = "The VPS data center ID. Omit it to discover every VPS data center the account can see.")]
     pub data_center: Option<NonZero<u64>>,
-    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[schemars(description = "Credential variable prefix for Hostinger.")]
     pub credential: Option<VariableName>,
 }
 

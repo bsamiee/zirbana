@@ -5,7 +5,7 @@ use zirbana::provider::azure::Image;
 use zirbana_accounts::Provider;
 use zirbana_compute::addresses::{Address, Addresses};
 use zirbana_compute::disks::{Attachment, Disk};
-use zirbana_compute::machines::{DiskRetention, Machines, aws, azure, digitalocean, google, hostinger, incus};
+use zirbana_compute::machines::{DiskDisposition, DiskRetention, Machines, aws, azure, digitalocean, google, hostinger, incus};
 use zirbana_compute::offers::Offer;
 
 use super::{AccountError, Accounts};
@@ -95,7 +95,7 @@ impl Accounts {
                     image: settings.image.clone(),
                     remote: settings.remote.as_ref().map(|address| address.as_ref().clone()),
                     network: settings.network.clone(),
-                    profiles: settings.profiles.clone(),
+                    profiles: (!settings.profiles.is_empty()).then(|| settings.profiles.clone()),
                     user: settings.user.to_string(),
                 });
                 let project = incus::Project { client: account.incus(spec)?, pool: settings.and_then(|settings| settings.pool.clone()) };
@@ -167,9 +167,9 @@ pub(crate) const fn is_ordered(capacity: &Capacity) -> bool { matches!(capacity,
 
 pub(crate) const fn deletes_boot_disk(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Digitalocean(_) | Capacity::Incus(_)) }
 
-pub(crate) const fn retention(storage: StorageDisposition) -> DiskRetention {
-    match storage {
+pub(crate) const fn retention(storage: StorageDisposition) -> DiskDisposition {
+    DiskDisposition::uniform(match storage {
         StorageDisposition::Retain => DiskRetention::Retain,
         StorageDisposition::Delete => DiskRetention::Delete,
-    }
+    })
 }

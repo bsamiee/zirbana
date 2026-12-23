@@ -1,5 +1,5 @@
 use uuid::Uuid;
-use zirbana_compute::machines::{Change, DiskRetention, MachineIdentity};
+use zirbana_compute::machines::{Change, DiskDisposition, DiskRetention, MachineIdentity};
 
 use crate::cloud::{Cloud, Outcome, SIZE, finished};
 
@@ -22,15 +22,16 @@ async fn an_adopted_machine_changes_for_its_owner_and_leaves_with_its_disk() -> 
 
     assert!(machines.update(stranger, Change::Power(false), Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "another owner changes nothing");
     assert!(larger.update(held, Change::Resize, Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "a running machine keeps its size");
-    assert!(machines.delete(held, DiskRetention::Retain, Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "a running machine stays");
+    assert!(machines.delete(held, DiskDisposition::uniform(DiskRetention::Retain), Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "a running machine stays");
 
     finished(machines.update(held, Change::Power(false), Uuid::new_v4()).await?.operation, status).await?;
     finished(larger.update(held, Change::Resize, Uuid::new_v4()).await?.operation, status).await?;
     let resized = machines.read(&machine.id).await?.ok_or("the machine is gone")?;
     assert_eq!((resized.is_stopped(), larger.matches_size(&resized)), (true, true));
 
-    finished(machines.update(held, Change::DiskRetention(DiskRetention::Delete), Uuid::new_v4()).await?.operation, status).await?;
-    finished(machines.delete(held, DiskRetention::Delete, Uuid::new_v4()).await?.operation, status).await?;
+    let disposition = DiskDisposition::uniform(DiskRetention::Delete);
+    finished(machines.update(held, Change::DiskRetention(disposition), Uuid::new_v4()).await?.operation, status).await?;
+    finished(machines.delete(held, disposition, Uuid::new_v4()).await?.operation, status).await?;
     assert_eq!((machines.is_deleted(held).await?, machines.recover(owner, None).await?), (true, None));
     Ok(())
 }

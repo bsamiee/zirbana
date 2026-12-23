@@ -14,9 +14,11 @@ create table jobs.queue (
     remote_restore_window interval not null default '0',
     visible_from          timestamptz not null default '-infinity',
     senders               text[] not null default '{}',
-    relayed_through       bigint not null default 0,
+    pruned_through        bigint not null default 0,
+    receipts_pruned_through bigint not null default 0,
     last_scheduled_at     timestamptz,
     paused                boolean not null default false,
+    retired               boolean not null default false,
     check (remote_app is null or senders = '{}')
 );
 
@@ -103,19 +105,20 @@ create table jobs.outbox (
 );
 
 create table jobs.inbox_position (
-    one      boolean primary key default true check (one),
+    origin   uuid primary key,
     position bigint not null default 0
 );
 
 create table jobs.inbox (
-    id              uuid primary key,
+    id              uuid not null,
     origin          uuid not null,
     queue           text not null,
     outbox_position bigint not null,
     digest          bytea not null,
     job             uuid,
     outcome         jobs.relay_outcome not null,
-    position        bigint not null
+    position        bigint not null,
+    primary key (id, origin)
 );
 
 create table jobs.stream (

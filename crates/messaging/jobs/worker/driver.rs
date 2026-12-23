@@ -42,7 +42,8 @@ impl Worker {
             let mut input = Input::Tick;
             loop {
                 let (now, wall) = (Instant::now(), Timestamp::now());
-                for command in state.step(input, now, wall) {
+                let can_deliver = delivered.capacity() > 0;
+                for command in state.step(input, now, wall, can_deliver) {
                     match command {
                         Command::Deliver(event) => drop(delivered.try_send(event)),
                         Command::Complete { reply, result } => drop(reply.send(result)),
@@ -72,6 +73,7 @@ impl Worker {
                         None => return,
                     },
                     Ok(()) = polls.changed() => Input::Polled(*polls.borrow_and_update()),
+                    Ok(_permit) = delivered.reserve(), if !can_deliver => Input::Tick,
                     Ok(()) = changed.changed() => Input::Changed,
                     () = time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => Input::Tick,
                 };

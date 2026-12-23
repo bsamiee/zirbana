@@ -27,6 +27,10 @@ pub struct IngressRule {
     pub source: IpNet,
 }
 
+impl IngressRule {
+    fn canonical(self) -> Self { Self { source: self.source.trunc(), ..self } }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::FromStr)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
@@ -45,7 +49,8 @@ pub struct InternetAccess {
 impl InternetAccess {
     #[must_use]
     pub fn matches(&self, ingress: &BTreeSet<IngressRule>) -> bool {
-        self.ready && self.ingress.is_subset(ingress) && ingress.iter().all(|rule| self.ingress.contains(rule) || self.unmanaged.contains(rule))
+        let desired = ingress.iter().copied().map(IngressRule::canonical).collect();
+        self.ready && self.ingress.is_subset(&desired) && desired.iter().all(|rule| self.ingress.contains(rule) || self.unmanaged.contains(rule))
     }
 }
 
@@ -60,6 +65,7 @@ impl Networks {
     }
 
     pub async fn enable_internet_access(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.0.open(network, spec, ingress, owner, request).await
+        let ingress = ingress.iter().copied().map(IngressRule::canonical).collect();
+        self.0.open(network, spec, &ingress, owner, request).await
     }
 }

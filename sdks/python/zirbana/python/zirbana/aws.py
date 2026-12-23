@@ -19,15 +19,15 @@ def s3(bucket: str, /, *, credential: str | None | EllipsisType = ..., region: s
 def ec2(*, credential: str | None | EllipsisType = ..., instance_type: str, region: str, zone: str | None | EllipsisType = ...) -> zirbana.CapacityAwsEc2:
     return zirbana._values.written({"aws.ec2": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "instanceType": instance_type, "region": region, **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})}})
 
-def rds(*, class_: str, credential: str | None | EllipsisType = ..., region: str) -> zirbana.FormAwsRds:
+def rds(*, class_: str, credential: str | None | EllipsisType = ..., region: str) -> zirbana.HostedServiceAwsRds:
     return zirbana._values.written({"aws.rds": {"class": class_, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "region": region}})
 
-def object_storage(*, credential: str | None | EllipsisType = ..., region: str) -> zirbana.FormAwsObjectStorage:
+def object_storage(*, credential: str | None | EllipsisType = ..., region: str) -> zirbana.HostedServiceAwsObjectStorage:
     """Amazon S3 for app object storage in an AWS region.
 
     Args:
-        credential: Prefix of the credential variables for this account.
-        region: The provider's name of the region.
+        credential: Credential variable prefix for the provider account.
+        region: Provider region for the bucket.
     """
     return zirbana._values.written({"aws.objectStorage": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "region": region}})
 
@@ -38,10 +38,10 @@ def instance(ami: str, user: zirbana.UserName, /, *, private: bool | None = None
     return zirbana._values.written({"aws.instance": {"ami": ami, "user": user, **({"private": private} if not (private is None) else {}), **({"publicIp": public_ip} if not (isinstance(public_ip, EllipsisType)) else {}), **({"securityGroups": security_groups} if not (security_groups is None) else {}), **({"sshKey": ssh_key} if not (isinstance(ssh_key, EllipsisType)) else {}), **({"subnet": subnet} if not (isinstance(subnet, EllipsisType)) else {})}})
 
 def route53(domain: str, /, *, credential: str | None | EllipsisType = ..., hosted_zone: str, region: str | None | EllipsisType = ...) -> zirbana.ZoneAwsRoute53:
-    """A Route 53 hosted zone, read by hosted zone ID with the AWS credential.
+    """Amazon Route 53 hosted zone located by its hosted zone ID.
 
     Args:
-        domain: The identity of the zone, including its domain.
+        domain: Zone domain, serialized as `zone:<domain>`.
         hosted_zone: The Route 53 hosted zone ID, which distinguishes zones with the same domain.
         region: The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.
     """

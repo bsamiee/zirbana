@@ -81,6 +81,8 @@ pub enum DockerError {
     Conflict(NEVec<Conflict>),
     #[error("Docker changes have a dependency cycle among {resources:?}")]
     DependencyCycle { resources: Vec<Resource> },
+    #[error("Docker resource {resource:?} changed since it was observed")]
+    InputChanged { resource: Resource },
     #[error("Docker still reports `{subject}` after removal")]
     NotRemoved { subject: String },
     #[error("Docker could not publish host port {port} because it is already allocated")]
@@ -105,6 +107,8 @@ pub enum DockerError {
     SharedNetwork { container: String },
     #[error("a deadline falls outside the range of a timestamp")]
     Deadline(#[from] jiff::Error),
+    #[error("a container lifetime must be positive, got {time}")]
+    Lifetime { time: jiff::SignedDuration },
     #[error("`{image}` is not the image {digest}")]
     ImageChanged { image: String, digest: Digest },
     #[error("Docker has no runnable image {digest}")]

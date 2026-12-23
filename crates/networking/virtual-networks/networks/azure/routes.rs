@@ -72,18 +72,19 @@ impl RouteProvider for SubnetRoutes {
     }
 
     async fn attach(&self, table: Option<&TableIdentity>, _: &[Machine<'_>], request: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {
-        let (table, _, native) = self.table().await?.filter(|(held, ..)| held.ready).zip(table).map(|(held, _)| held).ok_or_else(|| missing(&self.owner))?;
+        let (table, _, native) = self.table().await?.filter(|(held, ..)| held.ready && Some(held) == table).ok_or_else(|| missing(&self.owner))?;
         native.subnets.is_empty().ok_or_else(|| self.refused("the route table is associated with another subnet"))?;
-        let operation = self.networks.edit(&self.subnet_url()?, request, |properties| drop(properties.insert("routeTable".to_owned(), json!({ "id": table.id })))).await?;
+        let operation = self.networks.subnet_reference(&self.subnet_url()?, "routeTable", None, Some(&table.id), request).await?;
         outcome(&self.subnet, operation, async || self.read().await.map(|observed| observed.attached)).await
     }
 
-    async fn detach_table(&self, _: &TableAttachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.networks.edit(&self.subnet_url()?, request, |properties| drop(properties.remove("routeTable"))).await
+    async fn detach_table(&self, attachment: &TableAttachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.networks.subnet_reference(&self.subnet_url()?, "routeTable", Some(&attachment.table), None, request).await
     }
 
-    async fn delete_table(&self, _: &TableIdentity, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let Some((_, etag, table)) = self.table().await? else { return Ok(None) };
+    async fn delete_table(&self, expected: &TableIdentity, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let Some((current, etag, table)) = self.table().await? else { return Ok(None) };
+        (current.identity == expected.identity).ok_or_else(|| self.refused("the managed route table changed before it could be deleted"))?;
         table.subnets.is_empty().ok_or_else(|| self.refused("the managed route table remains attached to a subnet"))?;
         self.networks.submit(&self.networks.url("routeTables", &self.owner, None)?, None, Revision::Match(&etag.ok_or_else(|| missing(&self.owner))?), request).await
     }

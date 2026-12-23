@@ -9,10 +9,14 @@ begin
     return named;
 end $$;
 
-create or replace function jobs.authorize_send(name text) returns jobs.queue language plpgsql stable as $$
+create or replace function jobs.authorize_send(name text) returns jobs.queue language plpgsql as $$
 declare
-    named jobs.queue := jobs.find_queue(authorize_send.name);
+    named jobs.queue;
 begin
+    select * into named from jobs.queue q where q.name = authorize_send.name for share;
+    if not found then
+        raise exception 'queue or stream % is not known in this database', authorize_send.name using errcode = 'JB002';
+    end if;
     if not (session_user = any(named.senders) or has_table_privilege(session_user, 'jobs.job', 'INSERT')) then
         raise exception 'role % sends to no % %', session_user, case when named.stream then 'stream' else 'queue' end, authorize_send.name using errcode = '42501';
     end if;
@@ -61,15 +65,35 @@ create or replace function jobs.notify_relay(remote_queue text) returns void lan
     select pg_notify(jobs.channel(null), notify_relay.remote_queue)
 $$;
 
-create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null, partition_size bigint default 200000, max_bytes bigint default null) returns void language sql as $$
+create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null, partition_size bigint default 200000, max_bytes bigint default null) returns void language plpgsql as $$
+#variable_conflict use_column
+declare
+    held jobs.queue;
+begin
     insert into jobs.queue (name, stream, retention, senders, remote_app)
         values (define_queue.name, define_queue.stream, coalesce(define_queue.retention, '7 days'), define_queue.senders, define_queue.remote_app)
-        on conflict (name) do update set stream = excluded.stream, retention = coalesce(define_queue.retention, queue.retention), senders = excluded.senders, remote_app = excluded.remote_app;
+        on conflict (name) do nothing;
+    if not found then
+        select * into held from jobs.queue q where q.name = define_queue.name for no key update;
+        if (held.stream, held.remote_app) is distinct from (define_queue.stream, define_queue.remote_app)
+           and (held.pruned_through > held.receipts_pruned_through
+                or exists (select from jobs.job j where j.queue = held.name)
+                or exists (select from jobs.outbox o where o.queue = held.name)
+                or exists (select from jobs.inbox r where r.queue = held.name)
+                or exists (select from jobs.signal s where s.queue = held.name)
+                or exists (select from jobs.stream_buffer b where b.stream = held.name)
+                or exists (select from jobs.stream_record r where r.stream = held.name)
+                or exists (select from jobs.consumer_group g where g.stream = held.name)) then
+            raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
+        end if;
+        update jobs.queue q set stream = define_queue.stream, retention = coalesce(define_queue.retention, q.retention), senders = define_queue.senders,
+                                remote_app = define_queue.remote_app, retired = false where q.name = held.name;
+    end if;
     insert into jobs.stream (name, partition_size, max_bytes)
         select define_queue.name, define_queue.partition_size, define_queue.max_bytes where define_queue.stream and define_queue.remote_app is null
         on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
-    select jobs.notify_workers('');
-$$;
+    perform jobs.notify_workers('');
+end $$;
 
 create or replace function jobs.finished_through(held jobs.consumer_group) returns bigint language sql stable as $$
     select coalesce(min(j.stream_position), held.position) from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.state = 'waiting'

@@ -112,6 +112,10 @@ impl Rollback {
                 }
                 for (change, docker, name, _, _) in observed {
                     let previous = change.current.as_ref().filter(|id| Some(*id) != change.retained.as_ref());
+                    let staged = docker.predecessors(&prepared.project, &name).await?;
+                    for id in staged.iter().filter(|id| Some(*id) != change.retained.as_ref()) {
+                        docker.retain(&prepared.project, id).await?;
+                    }
                     if let Some(previous) = previous {
                         docker.retain(&prepared.project, previous).await?;
                     }
@@ -190,7 +194,7 @@ pub enum RestoreError {
     #[error("release {0} changed infrastructure or has no evidence that it stayed compatible")]
     Infrastructure(Revision),
     #[error("{0} may have changed data or produced external effects that require recovery")]
-    Work(Box<OperationId>),
+    UnresolvedEffects(Box<OperationId>),
     #[error("release {0} has unfinished work")]
     Pending(Revision),
     #[error("rollback to {0} is unfinished")]

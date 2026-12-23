@@ -1,132 +1,64 @@
 # [POSTGRESQL]
 
-Relational databases: servers, roles, pooling, extensions, schema, replication and major upgrades. Use [backup and movement](backup-and-movement.md) for archives, restores and moves.
+PostgreSQL requests provide an isolated database and roles, with selectable server, publication, pooling and recovery policies. Archive, restore and transfer operations follow [backup and movement](backup-and-movement.md).
 
-## [01]-[REQUEST]
+[Definition model](../../crates/definition/project/resource/postgres.rs) accepts `structure` as a folder or an object with `folder`, `allow` and `lockTimeout`. The lock timeout defaults to 3 seconds. Reconciliation uses pgschema. Managed database offer, observation and lifecycle operations have separate contracts. Schema and replication below specify the target. [PostgreSQL package](../../crates/databases/postgres/README.md) · [Managed database package](../../crates/databases/managed-databases/README.md)
 
-```ts
-const db = postgres({
-    schema: './sql',
-    extensions: ['pg_trgm', { name: 'vector', version: '1.0.0' }],
-    settings: { statement_timeout: '3s', idle_in_transaction_session_timeout: '30s' },
-});
+## [01]-[SERVER_AND_CONNECTIONS]
 
-environment('production', {
-    services: { postgres: selfHosted.postgres({ on: [db1, db2, db3], memory: '16GiB' }) },
-});
-```
+Bare requests get their own pinned server. Named services can serve databases with separate roles, settings and resource accounting. Self-hosted instances own storage and PgBouncer. Managed candidates include RDS, Cloud SQL, Azure Flexible Server, DigitalOcean Managed Databases, Neon and Supabase. Select version and settings from the installed catalog and observed support. Resolve required extensions and workload compatibility independently.
 
-Apps read `DB_URL` for sessions, `DB_POOL_URL` for transactions and `DB_READ_URL` for reads that can lag. `settings` are database defaults, and service values take `major`, `memory` and server-wide `settings`. Servers end a session idle in a transaction after one minute, unless either states `idle_in_transaction_session_timeout`.
+| [INDEX] | [CONNECTION]  | [USE]                                                     |
+| :-----: | :------------ | :-------------------------------------------------------- |
+|  [01]   | `DB_URL`      | Session state, schema, direct clients and listen sessions |
+|  [02]   | `DB_POOL_URL` | Short transactions under declared pooler semantics        |
+|  [03]   | `DB_READ_URL` | Read-only requests accepting the declared replica lag     |
 
-`limits.reservedConnections` keeps direct connections beyond one for each replica, one unless stated. `limits.tempFilePercent` is the percent of the free disk the database's sessions may fill with temporary files. Without it the sessions of every database share half of the free disk.
+Poolers can be self-hosted or supplied by the provider. Use a compatible pool where supported and report any difference in prepared statements, session features, authentication or connection budgets. The read endpoint can resolve to the primary when the policy allows it. Role budgets include direct sessions, pooled backends, administrative slots, pooler file descriptors, waiters and workload replicas. Connections and queueing capacity are separate.
 
-## [02]-[SUPPLIERS]
+Observe cluster identity alongside volume identity and server configuration before changing startup settings. Reuse initialized storage after failed first boot. Refuse a foreign or missing cluster under an existing address. PostgreSQL catalog context determines reload or restart. Compare the accepted settings and reconnect affected pooled sessions where database defaults change. An invalid change retains the previous working configuration.
 
-| [INDEX] | [VALUE]                   | [CREATES]                              | [POOLED_ENDPOINT]                   | [STANDBY]                    |
-| :-----: | :------------------------ | :------------------------------------- | :---------------------------------- | :--------------------------- |
-|  [01]   | `selfHosted.postgres()`   | Server and PgBouncer, or a StatefulSet | PgBouncer beside the server, 6432   | One per further machine      |
-|  [02]   | `aws.rds()`               | `CreateDBInstance`                     | PgBouncer, or RDS Proxy             | `MultiAZ`                    |
-|  [03]   | `google.cloudSql()`       | `instances.insert`                     | PgBouncer, or its pooling           | `availabilityType: REGIONAL` |
-|  [04]   | `azure.flexibleServer()`  | `Microsoft.DBforPostgreSQL` server     | Built in on 6432, none on Burstable | `highAvailability.mode`      |
-|  [05]   | `digitalocean.postgres()` | `POST /v2/databases`                   | Its connection pools                | `num_nodes` above 1          |
-|  [06]   | `neon.postgres()`         | Project                                | Its `-pooler` host                  | Storage spans zones          |
-|  [07]   | `supabase.postgres()`     | Project                                | Supavisor                           | Read replicas                |
+## [02]-[ROLES_AND_EXTENSIONS]
 
-- PgBouncer for RDS and Cloud SQL runs on each machine. Environments without machines use RDS Proxy, or Cloud SQL's own pooling on Enterprise Plus
-- New databases take the newest major the supplier's API lists for production. `major` states another, and an unserved one is refused
-- Hosted servers take the plan self-hosted ones take. Roles and the supplier's pools divide the connections the server leaves
-- Removed databases keep their data while their logins and pool end
-- Roles, grants, extensions and schema are SQL on every supplier. Server settings are `ALTER SYSTEM`, a parameter group, flags or server parameters
+- Apply structure as schema owner. Grant runtime, reader, relay and replication roles only the privileges each needs
+- Reconcile each database's login, grants and defaults. Retiring access disables login and drains sessions before reclaiming the role
+- Extensions resolve from actual availability, dependency and upgrade catalogs. Preload requirements and native libraries belong to their server
+- Extensions needing a designated database (`pg_cron`, `pg_net`) report conflicting requests on a shared server
+- Preserve extension-owned objects during schema comparison. Removing a declaration alone leaves previously installed extensions and retained data
+- Spatial or other native libraries remain associated with a volume's requirements through image changes and restores
 
-## [03]-[SERVER]
+## [03]-[DECLARATIVE_SCHEMA]
 
-Self-hosted servers run one image with PostgreSQL, PgBouncer, pgBackRest and every catalog extension, data at `/var/lib/postgresql`:
-- Readiness queries the Unix socket and fails while `listen_addresses` is empty, the state of the image's first-start server
-- `max_connections` is `LEAST(<memory> / 9531392, 5000)`, the formula Amazon RDS documents, equal on every copy
-- `shared_preload_libraries` starts with `pg_stat_statements` and `auto_explain` and adds what requested extensions need
-- Settings of context `postmaster` restart the server inside the `maintenance` hours, others reload
-- Volumes are bound to the server's system identifier, and an empty or foreign volume stops the apply
+`schema` describes the wanted SQL objects. Evaluate the definition in a scratch database with matching engine, extensions, encoding, collation and relevant settings. Compare native catalogs with the live database. Model dependent views, functions, roles, grants and extension members before ordering DDL. For a hosted target, verify the API and SQL role support the same required features.
 
-## [04]-[ROLES]
+| [INDEX] | [CHANGE]             | [PLAN]                                                 |
+| :-----: | :------------------- | :----------------------------------------------------- |
+|  [01]   | Compatible addition  | Apply before deploying consumers                       |
+|  [02]   | Long index build     | Use concurrent build on eligible indexes               |
+|  [03]   | Constraint on rows   | Add and validate separately where SQL allows           |
+|  [04]   | Rename or data fill  | Explicit mapping or expression with a resumable order  |
+|  [05]   | Lock or rewrite      | Name lock, anticipated wait, disk and maintenance need |
+|  [06]   | Drop or lossy change | Refuse loss without a retained copy and explicit scope |
 
-| [INDEX] | [ROLE]    | [HOLDS]                                                             | [EXISTS]         |
-| :-----: | :-------- | :------------------------------------------------------------------ | :--------------- |
-|  [01]   | `<db>`    | Reads and writes data. Owns the database where no `schema` is given | Always           |
-|  [02]   | `_owner`  | Owns the schema and applies it                                      | With `schema`    |
-|  [03]   | `_reader` | `SELECT`, with `default_transaction_read_only`                      | Always           |
-|  [04]   | `_relay`  | Moves outbox rows                                                   | With queues used |
+`schema.aliases` identifies previous names. A rename preserves database object identity when native SQL permits. Consumers of the old name need compatible expansion and later contraction, or the declared release interruption. `schema.backfill` records key ranges and restarts from committed progress. `schema.allow` names the object and permitted hazard. Drops wait for all active and retained releases referencing the objects. Rollback evaluates compatibility against the resulting schema and data.
 
-- `CONNECT` and `TEMPORARY` are revoked from `PUBLIC`, and default privileges run inside the new database
-- Connection limits divide `max_connections`, less reserved slots and engine sessions, by the replicas that reach each database
-- Fewer connections than replicas refuse the plan, which names the memory needed
-- Removed requests set their roles `NOLOGIN` and end their sessions. Database, volume and backups stay
+`schema.lockTimeout` limits DDL lock waits. Omission uses the applying role's effective PostgreSQL setting within the operation deadline. The plan reports the applicable bound. Apply reads the live catalog under the operation's database claim. Each native transaction records the resulting state. A non-transactional statement uses the catalog to establish whether it finished. A retry recomputes the pending difference from native observations. A cancelled concurrent build can leave an invalid index, which is reported and retired or rebuilt as its own operation. The same definition can reconcile a database after a retained partial apply. [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html) · [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) · [Lock timeout](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT)
 
-PgBouncer runs `pool_mode = transaction` with `auth_query` against one database and a fallback `*` entry that routes new databases. Limits sit in an included file with no section header, applied by `RELOAD`.
+## [04]-[REPLICATION_AND_FAILOVER]
 
-## [05]-[EXTENSIONS]
+Physical standbys preserve a base backup and stream WAL with named slot and timeline ownership. Placement states failure domains, synchronous policy and promotion candidates. An asynchronous policy accepts loss up to the observable replication position. Synchronous acknowledgement depends on actual commit settings and which surviving standby can prove it holds the commit. A promotion needs a current authority and a fenced old primary. A disconnected controller or expired claim alone establishes neither.
 
-- Available names and versions come from the target's `pg_available_extension_versions`, or the provider's list before the server exists
-- Azure lists allowed names in `azure.extensions`, and preloads are a flag or parameter that restarts the server
-- Extensions the supplier lacks refuse the plan by name
-- `pg_cron` and `pg_net` run in one database per server, and a second request for either is refused with both owners
-- `ALTER EXTENSION UPDATE` is followed by the reindex or restart its release requires. Extensions absent from the request stay
+- Freeze acknowledgements or refuse a no-loss switch when surviving positions and fencing cannot provide the stated durability
+- Route readers by replay position and locality
+- For read-your-writes, use the primary or wait for a compatible replica to replay the source WAL position on the matching timeline
+- Rejoin a former primary through `pg_rewind` when eligible, otherwise take a new base copy
+- Bound WAL retained by a failed slot and report when restoring continuity will require reseeding or resnapshotting
+- Hosted failover uses the provider's own mechanism and records observed endpoint, lag, durability and required client reconnect behavior
 
-## [06]-[SCHEMA]
+`changes(db)` reads the declared tables by a consistent snapshot followed by committed changes. Use `pgoutput` and a logical slot with source identity, replica identity, offsets and known schema. Acknowledge a commit only after its durable consumer receipt. Slot loss requires a resumable resnapshot or a new stream generation. A failover slot is useful only once the eligible standby has synchronized it.
 
-```ts
-const db = postgres({
-    schema: {
-        folder: './sql',
-        aliases: { 'public.account.full_name': 'public.account.name' },
-        backfill: { 'public.account.email_key': 'lower(email)' },
-        allow: { 'public.account.fax': 'drop-column' },
-        lockTimeout: '3s',
-    },
-});
-```
+Use [standby servers](https://www.postgresql.org/docs/19/warm-standby.html) and [logical replication failover](https://www.postgresql.org/docs/19/logical-replication-failover.html) for native acknowledgement and slot rules.
 
-Files state every wanted object. Plans load them into a scratch database of the same major and extensions and compare its catalog with the live one. Scratch databases run in a temporary container, or on the instance itself at a hosted supplier.
+## [05]-[MAINTENANCE_AND_UPGRADE]
 
-| [INDEX] | [HAZARD]                      | [PLAN]                                                                 |
-| :-----: | :---------------------------- | :--------------------------------------------------------------------- |
-|  [01]   | Data loss                     | Refused unless `allow` names the object                                |
-|  [02]   | Blocking lock                 | Lock level, table size, wait limit                                     |
-|  [03]   | Table rewrite                 | Free disk needed, length of the exclusive lock, `maintenance` hours    |
-|  [04]   | Index build                   | `CREATE INDEX CONCURRENTLY`, no time limit                             |
-|  [05]   | Constraint over existing rows | `NOT VALID`, then `VALIDATE` in its own transaction                    |
-|  [06]   | Rename                        | `ALTER … RENAME` between releases, with its pause, named by `aliases`  |
-|  [07]   | Filled column                 | Nullable column, keyed batches, then `SET NOT NULL` in a later release |
-
-- Statements that lock take `lockTimeout`, release their place in the lock queue when it passes, and retry with backoff
-- Additions run before a release starts, and removals run once no session of the previous release remains
-- Plans run first against a scratch copy of the live schema, and a remaining difference refuses them
-- Live catalogs are read again under an advisory lock before the first statement, and a changed one needs a new plan
-- Interrupted applies continue from the catalog, and invalid indexes are dropped first
-- Projects that keep Prisma, Alembic, Drizzle or EF Core omit `schema` and run that tool as a task `on: 'release'`
-
-## [07]-[REPLICATION]
-
-Self-hosted standbys stream through one physical slot each, on separate machines and locations before shared ones:
-- `synchronous_standby_names = 'ANY 1 (…)'` holds each commit on the primary and one standby
-- Machine agents hold the primary's lease of 15 seconds in the state store, or a Kubernetes `Lease` on a cluster
-- Primaries that fail to renew for half a lease stop their server, unless every standby still answers them
-- Standbys promote after a full lease, highest received position first, and only with answers from a set that must hold every commit
-- Former primaries return through `pg_rewind`, else a new base copy
-- Standbys absent past a lease leave the synchronous list, and `max_slot_wal_keep_size` bounds the WAL kept for them
-- Hosted suppliers run their own failover behind an endpoint that stays the same
-- `DB_READ_URL` reaches the least-lagged ready standby in the caller's location, else the primary
-- Reads that follow a write pass its position to `WAIT FOR LSN` before their transaction
-
-`changes(db)` decodes `pgoutput` from a slot with `failover = true`, writes a snapshot and then each commit, and stores its position in the same transaction as its entries. Tables without a key take `REPLICA IDENTITY FULL`.
-
-## [08]-[MAINTENANCE]
-
-Bloated tables take `REPACK (CONCURRENTLY)` in `maintenance` hours. It needs a key and free disk for a second copy of the table and its indexes.
-
-Raising `major` is planned for the `maintenance` hours and refused without a verified restore of a recent backup:
-1. `pg_upgrade --check` runs against the live server before the pause
-2. PgBouncer pauses, the server stops, and `pg_upgrade --clone` writes new files on XFS or Btrfs, `--copy` elsewhere
-3. Full-text, `pg_trgm` and `fuzzystrmatch` indexes are rebuilt, and standbys are copied again
-4. Failure at any step starts the old major on its untouched files
-
-RDS, Cloud SQL, Azure and DigitalOcean upgrade in place through their API. Neon and Supabase upgrades, and any upgrade that cannot pause, are moves by logical replication.
+Maintenance applies the declared write-pause window. Concurrent index, vacuum and `REPACK` decisions follow the live object's version support, keys, available disk, locks and blocked work. Report progress and the affected targets. A major upgrade records extension builds, data format changes, replica rebuilds and index compatibility. Use the provider's native upgrade, `pg_upgrade` with a recoverable source, or a logical transfer. Reversal after writes at the new major needs a supported reverse transfer or restore. [PostgreSQL REPACK](https://www.postgresql.org/docs/19/sql-repack.html) and [pg_upgrade](https://www.postgresql.org/docs/current/pgupgrade.html)

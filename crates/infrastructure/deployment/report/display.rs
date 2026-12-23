@@ -190,8 +190,8 @@ impl fmt::Display for Process {
 impl fmt::Display for Service {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "instance {} ({})", self.name, self.category)?;
-        if let Some(member) = &self.member {
-            write!(f, " {member}")?;
+        if let Some(engine) = &self.engine {
+            write!(f, " {engine}")?;
         }
         if let Some(major) = self.major {
             write!(f, " {major}")?;
@@ -199,8 +199,8 @@ impl fmt::Display for Service {
         if let Some(on) = &self.on {
             write!(f, " on {on}")?;
         }
-        if let Some(form) = &self.form {
-            write!(f, " at {form}")?;
+        if let Some(offering) = &self.offering {
+            write!(f, " at {offering}")?;
         }
         if let Some(movement) = self.r#move {
             write!(f, ", {movement} move")?;
@@ -252,7 +252,7 @@ impl fmt::Display for Owned {
                     writeln!(f)?;
                 }
                 for (kind, work) in queues.iter().map(|work| ("queue", work)).chain(streams.iter().map(|work| ("stream", work))) {
-                    match &work.home {
+                    match &work.destination {
                         Destination::Stored { retention, senders } => writeln!(f, "    {kind} {} stays here for {retention}, senders [{}]", work.name, senders.iter().format(", "))?,
                         Destination::Forwarded { receiver } => writeln!(f, "    {kind} {} lives with {receiver}", work.name)?,
                     }

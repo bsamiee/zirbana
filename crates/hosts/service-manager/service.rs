@@ -44,6 +44,8 @@ pub struct ServiceId {
 impl ServiceId {
     #[must_use]
     pub const fn new(name: String, scope: Scope) -> Self { Self { name, scope } }
+
+    pub(crate) fn is_label(name: &str) -> bool { name.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@' | b':'))) }
 }
 
 // --- [DEFINITION]
@@ -113,6 +115,17 @@ pub enum Signal {
 }
 
 // --- [FILES]
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(crate) enum ServicePath {
+    Unit,
+    ManualUnit,
+    Enablement,
+    Timer,
+    TimerEnablement,
+    Environment,
+    Uploads,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 pub enum FileKind {

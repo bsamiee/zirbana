@@ -12,7 +12,7 @@ use crate::manager::{Control, InitSystem, ServiceManager};
 use crate::plan::{Action, Change};
 use crate::readiness::Readiness;
 use crate::schedule::{ScheduleStatus, ScheduledService};
-use crate::service::{File, FileKind, Scope, Service, ServiceId, Start, has_timer};
+use crate::service::{File, FileKind, Scope, Service, ServiceId, ServicePath, Start, has_timer};
 use crate::status::{Observation, ServiceStatus};
 
 mod calendar;
@@ -44,8 +44,13 @@ impl InitSystem for Systemd {
 
     fn unit_path(&self, manager: &ServiceManager, ServiceId { name, scope }: &ServiceId, _: Start) -> PathBuf { manager.units(*scope).join(format!("{name}.service")) }
 
-    fn native_paths(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Vec<PathBuf> {
-        if scheduled { timer_paths(manager, id).into_iter().chain([manager.environment_path(id)]).collect() } else { vec![enabled_link(manager, id)] }
+    fn associated_paths(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Vec<(ServicePath, PathBuf)> {
+        if scheduled {
+            let [timer, service, enabled] = timer_paths(manager, id);
+            vec![(ServicePath::Timer, timer), (ServicePath::Unit, service), (ServicePath::TimerEnablement, enabled), (ServicePath::Environment, manager.environment_path(id))]
+        } else {
+            vec![(ServicePath::Enablement, enabled_link(manager, id))]
+        }
     }
 
     fn files(&self, manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> { unit_file::service(manager, service) }
@@ -160,8 +165,8 @@ impl InitSystem for Systemd {
         call(manager, *scope, &["daemon-reload"], &[0]).await?;
         if active {
             let unit = format!("{name}.{}", if has_timer(paths) { "timer" } else { "service" });
-            reset(manager, *scope, &unit, true).await?;
-            call(manager, *scope, &["start", "--", &unit], &[0, 5]).await?;
+            reset(manager, *scope, &unit, false).await?;
+            call(manager, *scope, &["start", "--", &unit], &[0]).await?;
         }
         Ok(())
     }

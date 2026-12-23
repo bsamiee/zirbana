@@ -1,9 +1,8 @@
-#![cfg(feature = "cloudflare")]
+#[cfg(feature = "cloudflare")]
+pub mod cloudflare;
 
-// --- [MODULES] -------------------------------------------------------------------------
+mod cache_rules;
+mod tunnels;
 
-pub mod cache_rules;
-pub mod tunnels;
-
-pub use cache_rules::CacheRules;
-pub use tunnels::Tunnels;
+pub use cache_rules::CacheRule;
+pub use tunnels::{Status, Tunnel};

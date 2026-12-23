@@ -17,6 +17,7 @@ bench = false
 [[test]]
 name = "object_storage"
 path = "../../../tests/crates/storage/object-storage/main.rs"
+required-features = ["seaweedfs"]
 
 [features]
 backblaze = ["dep:reqwest", "dep:url", "dep:zirbana-accounts"]

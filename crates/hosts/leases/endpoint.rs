@@ -6,14 +6,13 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::thread;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use rustix::process::{Resource, getrlimit};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
-use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::UnixListenerStream;
 use zirbana_filesystem::locks::{Access, Lock};
 
@@ -142,19 +141,23 @@ pub struct Listener {
 
 impl Listener {
     pub async fn serve<C: core::error::Error>(self, policy: Policy, clean: impl AsyncFn(&LeaseKey) -> Result<(), C>, shutdown: impl Future<Output = ()>) -> (Outcome<C>, Result<Locks, LeaseError>) {
-        let Self { socket: listener, file: socket, claim: Claim { endpoint, session } } = self;
+        let Self { socket: listener, file, claim } = self;
+        let claim = (file, claim);
+        let socket_lock = &claim.1.endpoint.socket_lock;
         let policy = Policy { max_connections: policy.max_connections.or_else(connections), connection_timeout: policy.connection_timeout.or(policy.idle), ..policy };
-        let (outcome, idle) = server::drive(UnixListenerStream::new(listener), policy, clean, async || lock(&endpoint.socket_lock, Access::Exclusive).await, shutdown).await;
-        let guard = async {
-            let held = match idle {
-                Some(file) => file,
-                None => lock(&endpoint.socket_lock, Access::Exclusive).await?,
-            };
-            let (path, device, inode) = DropGuard::dismiss(socket);
-            unlink(&path, Some((device, inode)))?;
-            Ok(Locks { _socket: held, _session: session })
-        }
-        .await;
+        let (outcome, idle) = server::drive(UnixListenerStream::new(listener), policy, clean, async || lock(socket_lock, Access::Exclusive).await, shutdown).await;
+        let stopping = match idle {
+            Some(held) => Ok(held),
+            None => lock(socket_lock, Access::Exclusive).await,
+        };
+        let guard = match stopping {
+            Ok(held) => {
+                let (bound, Claim { session, .. }) = claim;
+                let (path, device, inode) = DropGuard::dismiss(bound);
+                unlink(&path, Some((device, inode))).map(|()| Locks { _socket: held, _session: session })
+            }
+            Err(error) => Err(error),
+        };
         (outcome, guard)
     }
 }
@@ -170,13 +173,13 @@ pub struct Locks {
 fn try_lock(path: &Path, access: Access) -> Result<Option<Lock>, LeaseError> { Lock::try_acquire(path, access).map_err(at(path)) }
 
 async fn lock(path: &Path, access: Access) -> Result<Lock, LeaseError> {
-    if let Some(held) = try_lock(path, access)? {
-        return Ok(held);
+    let mut delay = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().build();
+    loop {
+        match try_lock(path, access)? {
+            Some(held) => return Ok(held),
+            None => sleep(delay.next().unwrap_or_default()).await,
+        }
     }
-    let (granted, waiting) = oneshot::channel();
-    let file = path.to_owned();
-    thread::Builder::new().name("lease-lock".to_owned()).spawn(move || drop(granted.send(Lock::acquire(&file, access))))?;
-    waiting.await.map_err(|_| LeaseError::Closed)?.map_err(at(path))
 }
 
 fn unlink(path: &Path, identity: Option<(u64, u64)>) -> Result<(), LeaseError> {

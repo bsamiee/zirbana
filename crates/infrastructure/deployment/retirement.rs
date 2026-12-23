@@ -13,7 +13,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::DockerError;
 use zirbana_state::environment::{Claim, Snapshot, StateBasis};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, Revision};
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
 
 use self::discovery::{Discovery, Inputs, operation};
 use self::observation::present;
@@ -106,7 +106,7 @@ impl Retirement {
                 }
                 let project = project(&self.backend, &self.environment);
                 let recorded = recorded(claim.state(), inputs.named);
-                let accounts = resources::accounts(document, &recorded, claim.state(), host).await;
+                let accounts = resources::accounts(document, inputs.named, &recorded, claim.state(), host).await?;
                 let removal = Resources { project: &project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
                 let live = inputs.discover(&removal, claim.state(), &self.selection, self.revision, processors()?).await?;
                 self.execute(&inputs, &removal, live, &mut claim, deadline).await
@@ -201,6 +201,13 @@ impl Retirement {
                         let same = matches!(current, Some(Effect::Resource { resource: found }) if found == resource || found.is_none());
                         same.ok_or(RemovalError::Drift)?;
                         let run = &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) };
+                        if matches!(current, Some(Effect::Resource { resource: None }))
+                            && matches!(target, OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::ManagedDatabase(_) | OperationTarget::Address(_))
+                        {
+                            let id = run.operation(target, OperationAction::Retire);
+                            run.forget(target).await?;
+                            return Ok(Outcome::Recovered(id));
+                        }
                         Ok(Outcome::Removed(removal.remove(target, machines.values().map(|runtime| &runtime.docker), run).await?))
                     }
                     _ => Err(RemovalError::Drift.into()),
@@ -236,12 +243,14 @@ impl Retirement {
                     crate::continuity::schedule::unschedule((connection, machine.name()), project).await?;
                 }
             }
-        }
-        if matches!(self.selection, Selection::Workloads) && !applied.partial() && claim.state().pending().is_some() {
+            let retired = OperationId { revision: self.revision, target: OperationTarget::Release, action: OperationAction::Retire };
             claim
                 .update(|state| {
-                    state.abandon_release(Timestamp::now());
-                    Ok::<_, DeploymentError>(())
+                    let at = Timestamp::now();
+                    state.abandon_release(at);
+                    let journal = state.journal_mut();
+                    journal.intend(&retired, at, None)?;
+                    journal.complete(&retired, NativeReceipt::Removed, at)
                 })
                 .await?;
         }
@@ -278,7 +287,7 @@ pub async fn plan(document: &Document, environment: &Name, host: &Host, selectio
     let revision = Revision::new(host.started);
     let project = project(&document.backend, environment);
     let recorded = recorded(&state, inputs.named);
-    let accounts = resources::accounts(document, &recorded, &state, host).await;
+    let accounts = resources::accounts(document, inputs.named, &recorded, &state, host).await?;
     let removal = Resources { project: &project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
     let Discovery { machines, actions, outcomes, .. } = inputs.discover(&removal, &state, &selection, revision, processors()?).await?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();

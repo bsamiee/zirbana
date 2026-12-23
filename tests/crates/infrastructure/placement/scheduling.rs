@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use rstest::rstest;
 use zirbana::errors::InvalidValue;
+use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::{digitalocean, google};
 use zirbana::reference::{Id, Kind};
-use zirbana::service::{Form, ServiceKind};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
 use zirbana_placement::scheduling::{Evidence, Limits, Resource, Workload};
@@ -33,7 +33,7 @@ const DAEMON: &str = r#","daemons":[{"id":"daemon:sync","command":["sync"]}]"#;
 
 fn document(apps: &str, fields: &str) -> String {
     format!(
-        r#"{{"schema":"<version>","backend":"studio","forms":["cloudflare.r2","doppler.project"],"apps":[{apps}],
+        r#"{{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","doppler.project"],"apps":[{apps}],
         "environments":[{{"id":"environment:production"{fields}}}]}}"#
     )
 }
@@ -43,23 +43,23 @@ fn document(apps: &str, fields: &str) -> String {
 // --- [LANDING]
 
 #[test]
-fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() -> Result<(), Failure> {
+fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
     let apps = [
         app("portfolio", r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions":"cache"},"processes":{"web":{"port":3000},"work":{}}"#),
         r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{}}},"processes":{"work":{}}}"#.to_owned(),
         r#"{"id":"app:docs","source":{"node":{"folder":"./apps/docs"}},"needs":{"sessions":"kv"},"processes":{"web":{}}}"#.to_owned(),
     ];
     let rows = [
-        r#"{"thing":{"app":"app:portfolio","process":"web"}}"#,
-        r#"{"thing":{"app":"app:portfolio","process":"work"},"on":"machine:box"}"#,
-        r#"{"thing":{"app":"app:resize","process":"work"},"on":"machine:web","replicas":2}"#,
-        r#"{"thing":"container:search","on":"machine:box"}"#,
-        r#"{"thing":"daemon:sync","on":"machine:box"}"#,
-        r#"{"thing":"instance:main","on":"machine:box"}"#,
-        r#"{"thing":"instance:jobs","on":"machine:web"}"#,
-        r#"{"thing":"cache","on":"machine:web"}"#,
+        r#"{"workload":{"app":"app:portfolio","process":"web"}}"#,
+        r#"{"workload":{"app":"app:portfolio","process":"work"},"on":"machine:box"}"#,
+        r#"{"workload":{"app":"app:resize","process":"work"},"on":"machine:web","replicas":2}"#,
+        r#"{"workload":"container:search","on":"machine:box"}"#,
+        r#"{"workload":"daemon:sync","on":"machine:box"}"#,
+        r#"{"workload":"instance:main","on":"machine:box"}"#,
+        r#"{"workload":"instance:jobs","on":"machine:web"}"#,
+        r#"{"workload":"cache","on":"machine:web"}"#,
     ];
-    let instances = r#","instances":[{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:jobs","serves":["app:resize"]}]"#;
+    let instances = r#","instances":[{"service":"postgres","id":"instance:main"},{"service":"postgres","id":"instance:jobs","serves":["app:resize"]}]"#;
     let network = r#","networks":[{"name":"office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}]"#;
     let fields = format!(r#"{TWO},"apps":["app:portfolio","app:resize"]{network}{instances}{CONTAINER}{DAEMON},"place":[{}]"#, rows.join(","));
     let definition = decode(&document(&apps.join(","), &fields))?;
@@ -85,12 +85,12 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
         .resources
         .instances
         .iter()
-        .filter_map(|instance| match &instance.placed.form {
-            Hosting::Provider(form) => Some((instance.category, form)),
+        .filter_map(|instance| match &instance.placed.hosting {
+            Hosting::Provider(offering) => Some((instance.category, offering)),
             Hosting::Machine { .. } => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(hosted, [(ServiceKind::ObjectStorage, &Form::CloudflareR2)]);
+    assert_eq!(hosted, [(ServiceKind::ObjectStorage, &HostedService::CloudflareR2)]);
     for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
         let paths = placement
             .paths()
@@ -113,13 +113,13 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
 #[case::container_of_no_machine("", CONTAINER, &["`environment:production` machines"])]
 #[case::container_everywhere_would_create_two_copies(
     "",
-    &format!(r#"{TWO}{CONTAINER},"place":[{{"thing":"container:search","on":["machine:web","machine:box"]}}]"#),
+    &format!(r#"{TWO}{CONTAINER},"place":[{{"workload":"container:search","on":["machine:web","machine:box"]}}]"#),
     &["`environment:production` place[0].replicas"]
 )]
-#[case::daemon_everywhere_would_create_two_copies("", &format!(r#"{TWO}{DAEMON},"place":[{{"thing":"daemon:sync"}}]"#), &["`environment:production` place[0].replicas"])]
+#[case::daemon_everywhere_would_create_two_copies("", &format!(r#"{TWO}{DAEMON},"place":[{{"workload":"daemon:sync"}}]"#), &["`environment:production` place[0].replicas"])]
 #[case::instance_of_two_copies_on_one_machine(
     "",
-    &format!(r#"{ONE},"instances":[{{"part":"cache","id":"instance:sessions"}}],"place":[{{"thing":"instance:sessions","on":"machine:web","replicas":2}}]"#),
+    &format!(r#"{ONE},"instances":[{{"service":"cache","id":"instance:sessions"}}],"place":[{{"workload":"instance:sessions","on":"machine:web","replicas":2}}]"#),
     &["`environment:production` place[0].replicas"]
 )]
 fn invalid_declarations_keep_each_workload_and_cause(#[case] apps: &str, #[case] fields: &str, #[case] want: &[&str]) -> Result<(), Failure> {
@@ -129,7 +129,7 @@ fn invalid_declarations_keep_each_workload_and_cause(#[case] apps: &str, #[case]
 
 #[test]
 fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes() -> Result<(), Failure> {
-    let fields = format!(r#"{TWO}{CONTAINER},"place":[{{"thing":"container:search","on":["machine:box","machine:web"],"replicas":1}}]"#);
+    let fields = format!(r#"{TWO}{CONTAINER},"place":[{{"workload":"container:search","on":["machine:box","machine:web"],"replicas":1}}]"#);
     let definition = decode(&document("", &fields))?;
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
     let workload = Workload::Container("container:search".parse()?);
@@ -158,8 +158,8 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
 fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Result<(), Failure> {
     let source = app("portfolio", r#","needs":{"db":{"postgres":{}}},"processes":{"web":{"port":3000,"cpus":2},"work":{"once":true,"gpus":1}}"#);
     let network = r#","networks":[{"name":"office","blocks":["10.20.0.0/16"],"subnets":[{"cidr":"10.20.1.0/24","machines":["machine:web"]},{"cidr":"10.20.2.0/24","machines":["machine:box"]}]}]"#;
-    let rows = r#","place":[{"thing":{"app":"app:portfolio","process":"web"},"on":["machine:web","machine:box"],"replicas":3},
-        {"thing":{"app":"app:portfolio","process":"work"},"on":"machine:box"},{"thing":"postgres","on":"machine:box"}]"#;
+    let rows = r#","place":[{"workload":{"app":"app:portfolio","process":"web"},"on":["machine:web","machine:box"],"replicas":3},
+        {"workload":{"app":"app:portfolio","process":"work"},"on":"machine:box"},{"workload":"postgres","on":"machine:box"}]"#;
     let definition = decode(&document(&source, &format!("{TWO}{network}{rows}")))?;
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
     let (web, storage) = (Name::try_new("web")?, Name::try_new("box")?);
@@ -189,24 +189,27 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
     Ok(())
 }
 
-// --- [FORMS]
+// --- [HOSTING]
 
 #[rstest]
-#[case::bucket_at_the_backends_form(r#""files":{"bucket":{}}"#, "", ServiceKind::ObjectStorage, || Ok(Hosting::Provider(Form::CloudflareR2)))]
+#[case::bucket_uses_the_backend_provider(r#""files":{"bucket":{}}"#, "", ServiceKind::ObjectStorage, || Ok(Hosting::Provider(HostedService::CloudflareR2)))]
 #[case::bucket_self_hosted_where_its_row_names_a_machine(
     r#""files":{"bucket":{}}"#,
-    r#","place":[{"thing":"bucket","on":"machine:web"}]"#,
+    r#","place":[{"workload":"bucket","on":"machine:web"}]"#,
     ServiceKind::ObjectStorage,
-    || Ok(Hosting::Machine { member: Member::Seaweedfs, on: "machine:web".parse()? })
+    || Ok(Hosting::Machine { engine: ServiceEngine::Seaweedfs, on: "machine:web".parse()? })
 )]
 #[case::database_at_an_environment_default(
     r#""db":{"postgres":{}}"#,
-    r#","forms":[{"google.cloudSql":{"project":"storage-team","region":"us-central1","tier":"db-custom-2-7680"}}]"#,
+    r#","hosted":[{"google.cloudSql":{"project":"storage-team","region":"us-central1","tier":"db-custom-2-7680"}}]"#,
     ServiceKind::RelationalDatabase,
-    || Ok(Hosting::Provider(Form::GoogleCloudSql(google::CloudSql { project: "storage-team".to_owned(), region: "us-central1".to_owned(), tier: "db-custom-2-7680".to_owned(), credential: None })))
+    || {
+        let database = google::CloudSql { project: "storage-team".to_owned(), region: "us-central1".to_owned(), tier: "db-custom-2-7680".to_owned(), credential: None };
+        Ok(Hosting::Provider(HostedService::GoogleCloudSql(database)))
+    }
 )]
-#[case::redis_database(r#""sessions":"kv""#, r#","members":["redis"]"#, ServiceKind::KeyValue, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
-fn request_derives_the_form_and_member_its_environment_gives(
+#[case::redis_database(r#""sessions":"kv""#, r#","selfHosted":["redis"]"#, ServiceKind::KeyValue, || Ok(Hosting::Machine { engine: ServiceEngine::Redis, on: "machine:web".parse()? }))]
+fn environment_selects_the_host_or_service_engine(
     #[case] needs: &str,
     #[case] fields: &str,
     #[case] category: ServiceKind,
@@ -214,7 +217,7 @@ fn request_derives_the_form_and_member_its_environment_gives(
 ) -> Result<(), Failure> {
     let text = document(&app("portfolio", &format!(r#","needs":{{{needs}}}"#)), &format!("{ONE}{fields}"));
     let placement = realized(&text)?;
-    let got = placement.resources.instances.iter().filter(|instance| !instance.shares.is_empty()).map(|instance| (instance.category, &instance.placed.form)).collect::<Vec<_>>();
+    let got = placement.resources.instances.iter().filter(|instance| !instance.shares.is_empty()).map(|instance| (instance.category, &instance.placed.hosting)).collect::<Vec<_>>();
     assert_eq!(got, [(category, &want()?)], "needs {needs} with {fields}");
     Ok(())
 }
@@ -222,24 +225,26 @@ fn request_derives_the_form_and_member_its_environment_gives(
 #[test]
 fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(), Failure> {
     let source = app("portfolio", r#","needs":{"db":{"postgres":{}},"events":{"stream":{"from":"db"}}}"#);
-    let text =
-        document(&source, &format!(r#"{ONE},"place":[{{"thing":"postgres","on":"machine:web"}},{{"thing":"stream","on":{{"digitalocean.postgres":{{"region":"fra1","size":"db-s-2vcpu-4gb"}}}}}}]"#));
+    let text = document(
+        &source,
+        &format!(r#"{ONE},"place":[{{"workload":"postgres","on":"machine:web"}},{{"workload":"stream","on":{{"digitalocean.postgres":{{"region":"fra1","size":"db-s-2vcpu-4gb"}}}}}}]"#),
+    );
     let placement = realized(&text)?;
     let got = placement
         .resources
         .instances
         .iter()
-        .flat_map(|instance| instance.shares.iter().map(move |share| (share.spelling.as_str(), instance.category, &instance.placed.form)))
+        .flat_map(|instance| instance.shares.iter().map(move |share| (share.native_name.as_str(), instance.category, &instance.placed.hosting)))
         .sorted_unstable_by_key(|(share, ..)| *share)
         .collect::<Vec<_>>();
     assert_eq!(
         got,
         [
-            ("portfolio_db", ServiceKind::RelationalDatabase, &Hosting::Machine { member: Member::Postgres, on: "machine:web".parse()? }),
+            ("portfolio_db", ServiceKind::RelationalDatabase, &Hosting::Machine { engine: ServiceEngine::Postgres, on: "machine:web".parse()? }),
             (
                 "portfolio_events",
                 ServiceKind::RelationalDatabase,
-                &Hosting::Provider(Form::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".to_owned(), size: "db-s-2vcpu-4gb".to_owned(), credential: None }))
+                &Hosting::Provider(HostedService::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".to_owned(), size: "db-s-2vcpu-4gb".to_owned(), credential: None }))
             ),
         ]
     );
@@ -247,21 +252,21 @@ fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(),
 }
 
 #[rstest]
-#[case::environment_forms_of_one_category(
-    &document("", &format!(r#"{ONE},"forms":["cloudflare.r2",{{"digitalocean.spaces":{{"region":"fra1"}}}}]"#)),
-    &["`environment:production` forms[1] <- `environment:production` forms[0]"]
+#[case::environment_providers_for_one_category(
+    &document("", &format!(r#"{ONE},"hosted":["cloudflare.r2",{{"digitalocean.spaces":{{"region":"fra1"}}}}]"#)),
+    &["`environment:production` hosted[1] <- `environment:production` hosted[0]"]
 )]
-#[case::backend_forms_of_one_category(
-    r#"{"schema":"<version>","backend":"studio","forms":["cloudflare.r2","cloudflare.r2"],
+#[case::backend_providers_for_one_category(
+    r#"{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","cloudflare.r2"],
     "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]}]}"#,
-    &["the backend forms[1] <- the backend forms[0]"]
+    &["the backend hosted[1] <- the backend hosted[0]"]
 )]
 #[case::members_of_one_category(
-    &document(&app("portfolio", r#","needs":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"members":["rustfs","rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#)),
-    &["`environment:production` members[1] <- `environment:production` members[0]", "`portfolio.files`"]
+    &document(&app("portfolio", r#","needs":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"selfHosted":["rustfs","rustfs"],"place":[{{"workload":"bucket","on":"machine:web"}}]"#)),
+    &["`environment:production` selfHosted[1] <- `environment:production` selfHosted[0]", "`portfolio.files`"]
 )]
-fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    assert_refused(planned(text)?, want, "two forms or members of one category");
+fn conflicting_hosting_choices_for_one_category_are_refused(#[case] text: &str, #[case] want: &[&str]) -> Result<(), Failure> {
+    assert_refused(planned(text)?, want, "two hosted or members of one category");
     Ok(())
 }
 

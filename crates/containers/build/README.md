@@ -1,4 +1,4 @@
-# Application images without a Dockerfile
+# [APPLICATION_IMAGES]
 
 `zirbana-build` builds images of Node, Python, Rust and .NET applications from a working tree. It reads what an application needs from its lock files and submits the build to the BuildKit inside a Docker Engine, local or remote.
 
@@ -22,8 +22,8 @@ async fn publish(docker: &Docker) -> Result<Digest, NEVec<BuildError>> {
 }
 ```
 
-`WorkingTree` captures a Git or Jujutsu checkout, uncommitted changes and submodules included, without touching its index. For an application, `Application::inputs` lists the files its build reads. Python and .NET ask their own package managers, which an `Evaluator` runs in a pinned image and caches by input. `ImageDefinition::identity` is equal for equal inputs, so a caller can skip a build whose image exists.
+`WorkingTree` captures a Git or Jujutsu checkout, including uncommitted changes and submodules, without touching its index. Git capture takes the content of Git LFS files present in the checkout and reports paths that still contain pointers. `Application::inputs` lists the files its build reads. Python and .NET use an `Evaluator` to run their package managers in a pinned image and reuse results. `ImageDefinition::identity` lets callers reuse images built from the same inputs.
 
-Every `Application` names the project it belongs to. Builds of one project share compiled output between runs and take turns writing it, and projects never read each other's.
+`Application.project` scopes writable build output caches along with workspace, build command, arguments and platform. Builds on a daemon share package stores within each toolchain and platform pair.
 
-Source files travel over the same connection as the build, so a remote engine needs no Git, registry or route back.
+Source files use the BuildKit connection. Use `solve` over a connected Docker Engine or standalone BuildKit stream to submit a native `SolveRequest` with an LLB definition, frontend, exporter or external cache.

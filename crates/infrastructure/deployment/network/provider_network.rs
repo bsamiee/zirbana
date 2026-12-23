@@ -53,8 +53,8 @@ impl<'definition> ProviderNetwork<'definition> {
             },
             async |operation| self.status(operation).await,
         );
-        let birth = if self.existing().is_some() { OperationAction::Adopt } else { OperationAction::Create };
-        run.ensure((&target, birth, false), steps).await
+        let acquisition = if self.existing().is_some() { OperationAction::Adopt } else { OperationAction::Create };
+        run.ensure((&target, acquisition, false), steps).await
     }
 
     pub(super) fn subnet<'network>(&'network self, parent: &'network networks::Network, declared: &'network Subnet) -> ProviderSubnet<'network> {
@@ -94,13 +94,17 @@ impl ProviderSubnet<'_> {
             },
             async |operation| self.network.status(operation).await,
         );
-        let birth = if self.existing.is_some() || networks.is_default_subnet(&self.spec) { OperationAction::Adopt } else { OperationAction::Create };
-        run.ensure((&target, birth, false), steps).await
+        let acquisition = if self.existing.is_some() || networks.is_default_subnet(&self.spec) { OperationAction::Adopt } else { OperationAction::Create };
+        run.ensure((&target, acquisition, false), steps).await
     }
 
     pub(super) async fn delete(&self, expected: &networks::Network, request: uuid::Uuid) -> Result<Option<Operation>, ProviderError> {
         self.network.networks.delete_subnet(&self.spec, expected, &self.owner, request).await
     }
+
+    pub(super) async fn metadata(&self) -> Result<Option<String>, ProviderError> { self.network.networks.subnet_metadata(&self.spec, &self.owner).await }
+
+    pub(super) async fn forget(&self, request: uuid::Uuid) -> Result<(), ProviderError> { self.network.networks.forget_subnet(&self.spec, &self.owner, request).await }
 
     pub(super) fn routes(&self, subnet: &networks::Network) -> Routes { Routes::of(&self.network.networks, self.spec.parent, subnet, &self.owner) }
 }

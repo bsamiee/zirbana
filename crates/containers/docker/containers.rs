@@ -15,19 +15,21 @@ use bollard::models::{
     ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountType,
     RestartPolicyNameEnum,
 };
-use bollard::query_parameters::{CreateContainerOptions, InspectImageOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use secrecy::ExposeSecret;
 use serde::Serialize;
+use tokio::sync::RwLock;
 
 use self::comparison::{digests, inherited};
-use self::files::Upload;
+use self::files::{Upload, UploadChange};
 use self::health::Probe;
 use crate::client::Docker;
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::images::ImageReference;
+use crate::projects::plan::{Inputs, Resource};
 use crate::projects::{Label, Project, warn};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -67,7 +69,14 @@ impl ContainerSpec {
 
     pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
         let namespace = &self.project.namespace;
-        let uploads = self.uploads.iter().map(|Upload { path, mode, uid, gid, bytes }| (path, mode, uid, gid, hex::encode(Hash::hash(bytes.expose_secret())))).collect::<Vec<_>>();
+        let uploads = self
+            .uploads
+            .iter()
+            .map(|Upload { path, mode, uid, gid, bytes, on_change }| {
+                let contents = (*on_change == UploadChange::Recreate).then(|| hex::encode(Hash::hash(bytes.expose_secret())));
+                (path, mode, uid, gid, contents)
+            })
+            .collect::<Vec<_>>();
         let derived = [
             (Label::Name, self.identity.clone()),
             (Label::ConfigHash, serde_json::to_string(&digests(&self.configuration())?)?),
@@ -94,17 +103,39 @@ impl Docker {
     pub async fn container(&self, name: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { found(self.api().inspect_container(name, None).await) }
 
     pub async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
-        self.create_named(spec, &spec.name, ContainerCreateBody { labels: Some(spec.labels()?), ..spec.configuration() }, |_| false).await
+        let inputs = RwLock::default();
+        let (body, _) = self.container_body(spec, &inputs).await?;
+        self.create_named(spec, &spec.name, body, |_| false, &inputs).await
     }
 
-    pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, mut body: ContainerCreateBody, is_inherited: impl Fn(&Mount) -> bool) -> Result<String, DockerError> {
-        for (volume, inherited) in volume_mounts(&body).filter_map(|mount| Some((mount.source.as_deref()?, is_inherited(mount)))).unique() {
-            let held = self.api().inspect_volume(volume).await?;
-            (inherited || owns_volume(spec, &held.labels)).ok_or_else(|| Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })?;
+    pub(crate) async fn container_body(&self, spec: &ContainerSpec, inputs: &RwLock<Inputs>) -> Result<(ContainerCreateBody, Vec<String>), DockerError> {
+        let image = self.image_for(&spec.image).await?;
+        let (environment, volumes) = image.config.map_or_default(|config| (config.env, config.volumes.unwrap_or_default()));
+        let id = image.id.to_string();
+        let extra = [(Label::ImageId, id.clone()), (Label::Inherited, fingerprint(&inherited(environment.as_deref(), spec.body.env.as_deref()))?)];
+        let labels = spec.labels()?.into_iter().chain(extra.map(|(label, value)| (spec.project.namespace.key(label), value))).collect();
+        let mut body = ContainerCreateBody { image: Some(id), labels: Some(labels), ..spec.body.clone() };
+        let networks = body.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::iter_mut));
+        for (network, endpoint) in networks {
+            endpoint.network_id = Some(self.network_pin(network, endpoint.network_id.as_deref(), inputs).await?);
         }
-        let image = self.api().inspect_image(&spec.image.name, None::<InspectImageOptions>).await?;
-        let environment = image.config.and_then(|config| config.env);
-        body.labels.get_or_insert_default().insert(spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(environment.as_deref(), body.env.as_deref()))?);
+        Ok((body, volumes))
+    }
+
+    pub(crate) async fn create_named(
+        &self,
+        spec: &ContainerSpec,
+        name: &str,
+        body: ContainerCreateBody,
+        is_inherited: impl Fn(&Mount) -> bool,
+        inputs: &RwLock<Inputs>,
+    ) -> Result<String, DockerError> {
+        for (volume, inherited) in volume_mounts(&body).filter_map(|mount| Some((mount.source.as_deref()?, is_inherited(mount)))).unique() {
+            let missing = || DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) };
+            let held = self.volume(volume).await?.ok_or_else(missing)?;
+            (inherited || owns_volume(spec, &held.labels)).ok_or_else(|| Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })?;
+            inputs.read().await.preserves(&held).ok_or_else(missing)?;
+        }
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
         let ContainerCreateResponse { id, warnings } = self.api().create_container(Some(options), body).await?;
         warn(name, warnings);

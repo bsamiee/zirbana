@@ -90,16 +90,20 @@ end $$;
 
 create or replace function jobs.deliver_signal(queue text, name text, payload jsonb) returns int language plpgsql as $$
 declare
+    arrived timestamptz;
+    ready timestamptz;
     woken int;
 begin
     perform pg_advisory_xact_lock(hashtextextended(jsonb_build_array(deliver_signal.queue, deliver_signal.name)::text, 0));
-    insert into jobs.signal (queue, name, payload) values (deliver_signal.queue, deliver_signal.name, deliver_signal.payload) on conflict do nothing;
+    arrived := clock_timestamp();
+    insert into jobs.signal (queue, name, payload, sent_at) values (deliver_signal.queue, deliver_signal.name, deliver_signal.payload, arrived) on conflict do nothing;
     if not found then
         return 0;
     end if;
-    update jobs.job j set visible_at = least(j.visible_at, jobs.visible_after(null)) from jobs.workflow_step o
+    ready := jobs.visible_after(null);
+    update jobs.job j set visible_at = ready from jobs.workflow_step o
         where o.job = j.id and o.kind = 'wait' and o.status = 'pending' and o.name = deliver_signal.name
-          and j.queue = deliver_signal.queue and j.state = 'waiting' and j.delivery is null;
+          and o.deadline >= arrived and j.queue = deliver_signal.queue and j.state = 'waiting' and j.delivery is null and j.visible_at > ready;
     get diagnostics woken = row_count;
     if woken > 0 then
         perform jobs.notify_workers(deliver_signal.queue);
@@ -110,7 +114,6 @@ end $$;
 create or replace function jobs.signal(queue text, name text, payload json) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
     named jobs.queue := jobs.authorize_send(signal.queue);
-    operation uuid;
 begin
     if named.stream then
         raise exception 'stream % takes no signal', signal.queue using errcode = 'JB003';
@@ -118,10 +121,6 @@ begin
     if named.remote_app is null then
         return jobs.deliver_signal(signal.queue, signal.name, signal.payload::jsonb);
     end if;
-    operation := jobs.operation_id();
-    insert into jobs.outbox (id, queue, message, signal, digest)
-        values (operation, signal.queue, signal.payload, signal.name, jobs.digest(signal.queue, operation, signal.name, null, null, signal.payload, '{}'))
-        on conflict do nothing;
-    perform jobs.notify_relay(signal.queue);
+    perform jobs.enqueue_outbox(jobs.operation_id(), signal.queue, signal.payload, '{}', null, signal.name, null);
     return 0;
 end $$;

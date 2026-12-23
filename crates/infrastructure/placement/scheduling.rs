@@ -9,14 +9,14 @@ use nonempty_collections::{NEBTreeMap, NEVec};
 use zirbana::app::process::Once;
 use zirbana::environment::Environment;
 use zirbana::errors::{Site, Subject, grouped};
+use zirbana::hosting::{Move, ServiceKind};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::Target;
-use zirbana::service::{Move, ServiceKind};
 
 use self::model::{Demand, Model, Proxy};
 use crate::PlanError;
-use crate::catalog::{Member, Routing, interface};
+use crate::catalog::{Routing, ServiceEngine, interface};
 use crate::connection::{Binding, Bindings};
 use crate::errors::{PlacementConflict, conflicts, refused, service};
 use crate::network::Routes;
@@ -121,16 +121,16 @@ impl Schedule {
             .into_iter()
             .map(|instance| {
                 let name = instance.name().clone();
-                let form = match instance.placed.form {
-                    Hosting::Provider(form) => Hosting::Provider(form),
-                    Hosting::Machine { member, .. } => Hosting::Machine { member, on: machine(Workload::Instance(name))? },
+                let hosting = match instance.placed.hosting {
+                    Hosting::Provider(offering) => Hosting::Provider(offering),
+                    Hosting::Machine { engine, .. } => Hosting::Machine { engine, on: machine(Workload::Instance(name))? },
                 };
-                Ok(Instance { placed: InstancePlacement { form, ..instance.placed }, ..instance })
+                Ok(Instance { placed: InstancePlacement { hosting, ..instance.placed }, ..instance })
             })
             .collect::<Result<Vec<_>, PlanError>>()?;
         let storage_hosts = instances
             .iter()
-            .filter_map(|instance| match (&instance.placed.form, interface(instance.category).routing) {
+            .filter_map(|instance| match (&instance.placed.hosting, interface(instance.category).routing) {
                 (Hosting::Machine { on, .. }, Routing::Proxied) => Some(on.clone()),
                 _ => None,
             })
@@ -163,12 +163,12 @@ impl Placement<Candidates, Candidates> {
         refused(installations.collect())?;
         let paths = Routes::new(document, environment, &evidence);
         let retained = self.resources.instances.iter().filter_map(|instance| {
-            let Hosting::Provider(form) = &instance.placed.form else { return None };
+            let Hosting::Provider(offering) = &instance.placed.hosting else { return None };
             let machine = evidence.retained.get(instance.name())?.clone();
             Some(PlacementConflict::Unsuitable {
                 workload: Workload::Instance(instance.name().clone()),
                 machine,
-                reason: format!("its retained data cannot move to {form} without a supported transfer"),
+                reason: format!("its retained data cannot move to {offering} without a supported transfer"),
             })
         });
         conflicts(retained)?;
@@ -176,7 +176,7 @@ impl Placement<Candidates, Candidates> {
         let candidates = requests.values().filter(|request| request.proxy).flat_map(|request| request.machines.keys()).collect::<BTreeSet<_>>();
         let names = self.resources.instances.iter().map(Instance::name).collect::<BTreeSet<_>>();
         let proxies = candidates.into_iter().filter_map(|id| {
-            let template = front(Some(id.name()), |member| InstancePlacement { form: Hosting::Machine { member, on: id.clone() }, major: None, r#move: None }).transpose()?;
+            let template = front(Some(id.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: id.clone() }, major: None, r#move: None }).transpose()?;
             Some(template.and_then(|instance| {
                 let name = instance.name();
                 (!names.contains(name)).ok_or_else(|| Site::from(service(name)).refuse(format!("the reverse proxy of `{id}` takes this name")))?;
@@ -225,9 +225,9 @@ impl<Machines, Processes> Placement<Machines, Processes> {
             proxy: false,
         });
         let instances = self.resources.instances.iter().filter_map(|instance| {
-            let Hosting::Machine { member, on } = &instance.placed.form else { return None };
-            let memory = match member {
-                Member::Redis | Member::Valkey => crate::catalog::memory_limit(instance.category),
+            let Hosting::Machine { engine, on } = &instance.placed.hosting else { return None };
+            let memory = match engine {
+                ServiceEngine::Redis | ServiceEngine::Valkey => crate::catalog::memory_limit(instance.category),
                 _ => None,
             };
             Some(Assignment {
@@ -283,7 +283,7 @@ impl<Machines, Processes> Placement<Machines, Processes> {
                         (
                             key,
                             match binding {
-                                Binding::Service(binding) => match &binding.instance.placed.form {
+                                Binding::Service(binding) => match &binding.instance.placed.hosting {
                                     Hosting::Machine { .. } => {
                                         let private = matches!(
                                             binding.instance.category,
@@ -314,7 +314,7 @@ impl<Machines, Processes> Placement<Machines, Processes> {
         let daemons = self.resources.daemons.iter().flat_map(|daemon| {
             daemon.after.iter().map(|prior| Prerequisite { workload: Workload::Daemon(daemon.id.clone()), target: Workload::Daemon(prior.clone()), connectivity: Connectivity::Colocated })
         });
-        let transfers = bindings.transfers().filter_map(|(from, _, _, target, _)| match (&from.placed.form, &target.placed.form) {
+        let transfers = bindings.transfers().filter_map(|(from, _, _, target, _)| match (&from.placed.hosting, &target.placed.hosting) {
             (Hosting::Machine { .. }, Hosting::Machine { .. }) =>
                 Some(Prerequisite { workload: Workload::Instance(from.name().clone()), target: Workload::Instance(target.name().clone()), connectivity: Connectivity::Colocated }),
             _ => None,

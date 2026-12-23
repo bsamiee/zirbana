@@ -69,7 +69,7 @@ impl Service for Seaweedfs {
         let wanted = shares.requests.iter().filter_map(|request| {
             let ShareKind::Bucket(BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
             let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
-            Some((request.share.spelling.as_str(), BucketSpec { public, expiration_days, append_only: lock }))
+            Some((request.share.native_name.as_str(), BucketSpec { public, expiration_days, append_only: lock }))
         });
         Ok((BTreeSet::new(), reconcile_buckets(target, &wanted.collect()).await.unwrap_or_else(|failure| vec![failure])))
     }

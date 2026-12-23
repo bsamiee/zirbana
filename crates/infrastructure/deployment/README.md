@@ -1,6 +1,6 @@
-# Deployment operations
+# [DEPLOYMENT]
 
-`zirbana-deployment` plans and applies a company's backend from one definition, on this computer or on named machines. It builds images, places workloads, runs services and routes, keeps state, and rolls back, backs up and observes what it deployed.
+`zirbana-deployment` inspects a local or named environment and applies a backend definition. A caller can preview a change without starting a deployment.
 
 ```rust
 use zirbana_deployment::host::{Host, Run};
@@ -15,13 +15,12 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 }
 ```
 
-`Host` names the definition's folder, the caller's home, the engine executable and the program search path. The engine executable starts sessions, timers and backups. `Run` holds one request's start, signals and timeout. `Target::Local` is this computer, `Target::Named` an environment of the definition.
+`Host` identifies the project directory, user home, engine executable and program search path. `Run` owns cancellation and deadlines for one request. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
 
-- `Definition::load` evaluates a project in its own language, and every operation takes the resulting document
-- `Plan::partial` is true where a system could not be read
-- `rollout::apply` applies an environment. `plan::Proposal` holds the plan of a named one for review and applies it afterwards
-- `rollback`, `retirement` and `continuity` return to a release, remove what left the definition, and archive and restore databases
-- `access` opens a shell, a service client or a container's output. `metrics` samples machines, containers and services
-- `DeploymentError::recovery` names the operation that continues after a failure
+- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations
+- `rollout::apply` plans and applies a change from the document
+- `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
+- `rollback` and `retirement` support saved plans. `continuity` archives and restores data separately
+- `access` opens a shell or service client. `metrics` samples machines, containers and services
 
-State keeps each request before it is sent, so the next `apply` continues an interrupted one. Release another controller's claim only after it stopped.
+After an interruption, inspect `DeploymentError::recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.

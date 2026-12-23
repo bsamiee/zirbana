@@ -1,4 +1,4 @@
-# Files that survive a crash
+# [FILESYSTEM]
 
 `zirbana-filesystem` creates directories durably, replaces files atomically, holds advisory locks, installs verified downloads and keeps expiring caches on Linux and macOS.
 
@@ -13,9 +13,11 @@ fn publish(plan: &[u8]) -> std::io::Result<()> {
 }
 ```
 
-`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them. An exclusive lock deletes its file when its value is dropped, and a waiter then locks a new one.
+`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them. The lock file stays in place so waiters and other processes lock the same file.
 
-| [INDEX] | [FEATURE]   | [ADDS]                                                                                                                   |
-| :-----: | :---------- | :----------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `downloads` | `Download` checks a SHA-256 while streaming, installs a file or unpacks a gzip tar, and skips a digest its receipt names |
-|  [02]   | `cache`     | `Cache` runs one producer per key. `cache::prune` removes orphaned entries and entries past their age                    |
+| [INDEX] | [FEATURE]   | [ADDS]                                                                                                          |
+| :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `downloads` | `Download` verifies a SHA-256 while streaming and installs a file or replaces the whole directory of a gzip tar |
+|  [02]   | `cache`     | `Cache` runs one producer per key. `cache::prune` removes orphaned entries and entries past their age           |
+
+Archives own their installation directories. Each receipt is published with its archive contents. Keep configuration and runtime data outside that directory.

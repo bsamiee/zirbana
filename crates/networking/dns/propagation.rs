@@ -11,6 +11,7 @@ use hickory_resolver::proto::op::{DnsResponse, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
+use zirbana_accounts::Provider;
 
 use crate::delegation::{delegation, exchange, resolver};
 use crate::errors::DnsError;
@@ -80,7 +81,7 @@ impl ZoneClient {
         let apex = zone.holding(key)?;
         let unresolved = "resolve a private DNS record";
         (zone.visibility == Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "a private resolver answers for a private zone"))?;
-        let deadline = Instant::now() + limit;
+        let deadline = deadline(limit)?;
         let query = Query::query(key.name.clone(), key.kind);
         let response = timeout_at(deadline, exchange(resolver, query, true, deadline)).await.map_err(DnsError::protocol(unresolved))?.map_err(DnsError::protocol(unresolved))?;
         Ok(answer(&apex, records, false, false, vec![response]))
@@ -93,12 +94,12 @@ pub async fn propagation(zone: &Zone, records: &RecordSet, limit: Duration) -> R
     (zone.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "public name servers do not serve a private zone"))?;
     let resolver = resolver()?;
     let names = zone.name_servers.iter().map(|name| absolute(name)).collect::<Result<BTreeSet<_>, _>>()?;
-    let deadline = Instant::now() + limit;
+    let deadline = deadline(limit)?;
     let (delegated, glue) = match delegation(resolver, &apex, deadline).await {
         Ok((delegated, glue)) => (Ok(delegated), glue),
         Err(reason) => (Err(reason), HashMap::new()),
     };
-    let synthesized = key.kind == RecordType::CNAME && (records.is_proxied() || key.name == apex);
+    let synthesized = zone.provider == Some(Provider::Cloudflare) && (records.is_proxied() || key.kind == RecordType::CNAME && key.name == apex);
     let concurrent = resolver.options().num_concurrent_reqs.max(1);
     let name_servers = stream::iter(names.into_iter().map(|server| {
         let addresses = glue.get(&server);
@@ -133,9 +134,9 @@ async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, synthesized: bool, 
     let address = SocketAddr::new(ip, 53);
     let query = |kind| exchange(address, Query::query(key.name.clone(), kind), false, deadline);
     let result = timeout_at(deadline, async {
-        let kinds = if synthesized { &[RecordType::A, RecordType::AAAA, RecordType::CNAME] } else { slice::from_ref(&key.kind) };
+        let kinds = if synthesized && key.kind == RecordType::CNAME { &[RecordType::A, RecordType::AAAA, RecordType::CNAME] } else { slice::from_ref(&key.kind) };
         let replies = join_all(kinds.iter().copied().map(query)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, NetError>(answer(apex, records, synthesized || records.is_proxied(), true, replies))
+        Ok::<_, NetError>(answer(apex, records, synthesized, true, replies))
     })
     .await;
     match result {
@@ -144,6 +145,8 @@ async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, synthesized: bool, 
         Err(source) => Answer::Unavailable(source.to_string()),
     }
 }
+
+fn deadline(limit: Duration) -> Result<Instant, DnsError> { Instant::now().checked_add(limit).ok_or_else(|| DnsError::refused("the DNS query deadline", "it exceeds the host clock range")) }
 
 fn answer(apex: &Name, records: &RecordSet, synthesized: bool, require_authority: bool, responses: Vec<DnsResponse>) -> Answer {
     let declined = responses.iter().find_map(|answer| {

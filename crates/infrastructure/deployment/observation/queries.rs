@@ -22,22 +22,41 @@ impl fmt::Display for QueryReport {
             QueryResult::Comparison(page) => table(out, page, |out, row| {
                 let latency = |side: Option<Latency>| {
                     fmt::from_fn(move |text| match side {
-                        Some(side) => write!(text, "{} p95", elapsed(side.p95_ns)),
+                        Some(side) => write!(text, "{} of {} requests failed · {}", side.failed, side.requests, percentiles(side)),
                         None => text.write_str("no requests"),
                     })
                 };
-                writeln!(out, "  {} · {}, baseline {}", row.route.endpoint.as_deref().unwrap_or_default(), latency(row.current), latency(row.baseline))
+                write!(
+                    out,
+                    "  {} {} {} · {}, baseline {}",
+                    row.route.identity.name.as_deref().unwrap_or_default(),
+                    row.route.method.as_deref().unwrap_or_default(),
+                    row.route.endpoint.as_deref().unwrap_or_default(),
+                    latency(row.current),
+                    latency(row.baseline),
+                )?;
+                row.change.iter().try_for_each(|change| {
+                    write!(
+                        out,
+                        " · p50 change {}, p95 change {}, p99 change {} · error rate change {:+.2} points",
+                        elapsed(change.p50_ns),
+                        elapsed(change.p95_ns),
+                        elapsed(change.p99_ns),
+                        100.0 * change.error_rate
+                    )
+                })?;
+                writeln!(out)
             }),
             QueryResult::Services(page) => table(out, page, |out, row| {
                 writeln!(
                     out,
-                    "  {} {} {} · {} requests, {} failed, {} p95",
+                    "  {} {} {} · {} of {} requests failed · {}",
                     row.route.identity.name.as_deref().unwrap_or_default(),
                     row.route.method.as_deref().unwrap_or_default(),
                     row.route.endpoint.as_deref().unwrap_or_default(),
-                    row.latency.requests,
                     row.latency.failed,
-                    elapsed(row.latency.p95_ns),
+                    row.latency.requests,
+                    percentiles(row.latency),
                 )
             }),
             QueryResult::Errors(page) => table(out, page, |out, row| writeln!(out, "  {row}")),
@@ -62,11 +81,19 @@ impl fmt::Display for QueryReport {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn search(file: &Path, kind: QueryKind, query: Query, baseline: Option<String>, now: Timestamp) -> Result<QueryReport, DeploymentError> {
-    let kind = if baseline.is_some() { QueryKind::Services } else { kind };
+    let kind = match (kind, &baseline) {
+        (QueryKind::All, Some(_)) => QueryKind::Services,
+        _ => kind,
+    };
     Ok(QueryReport(open_read_only(file).await?.search(kind, &query, baseline, now).await.map_err(Failure::from)?))
 }
 
-fn elapsed(nanos: u64) -> impl fmt::Display { fmt::from_fn(move |out| write!(out, "{:#}", SignedDuration::from_nanos_i128(nanos.into()))) }
+fn elapsed(nanos: impl Into<i128>) -> impl fmt::Display {
+    let duration = SignedDuration::from_nanos_i128(nanos.into());
+    fmt::from_fn(move |out| write!(out, "{duration:#}"))
+}
+
+fn percentiles(latency: Latency) -> impl fmt::Display { fmt::from_fn(move |out| write!(out, "p50 {}, p95 {}, p99 {}", elapsed(latency.p50_ns), elapsed(latency.p95_ns), elapsed(latency.p99_ns))) }
 
 fn table<T>(out: &mut fmt::Formatter<'_>, page: &Page<T>, row: impl Fn(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {
     writeln!(out, "{} records from {} to {}", page.records.len(), page.since, page.until)?;

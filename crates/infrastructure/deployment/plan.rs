@@ -243,7 +243,7 @@ async fn observe<'project>(
     deadline: Option<std::time::Instant>,
 ) -> Result<Proposal<'project>, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
-    let placement = zirbana_placement::placement::placed(document, named).map_err(refused)?;
+    let mut placement = zirbana_placement::placement::placed(document, named).map_err(refused)?;
     let (held, missing, native) = inputs(document, named, &placement, host).await;
     let accounts = crate::accounts::Accounts::new(&held.names, native);
     let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
@@ -287,6 +287,10 @@ async fn observe<'project>(
             (BTreeMap::new(), None)
         }
     };
+    if let Some(state) = &state {
+        let versions = placement.resources.instances.iter_mut().filter_map(|instance| crate::hosted::select_version(instance, &inventory.databases, state).err());
+        inventory.failures.extend(versions.map(|error| std::error::Report::new(error).to_string()));
+    }
     let project = project(&document.backend, named.id.name());
     let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
     let (machines, assets, networks) = tokio::join!(
@@ -330,8 +334,11 @@ async fn observe<'project>(
         }
     }
     if let Some(state) = &state {
-        let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
-        inventory.undeclared = crate::retirement::resources::undeclared(state, named, &hosted).into_iter().cloned().collect();
+        let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
+        match crate::retirement::resources::undeclared(state, named, &hosted, &accounts, &project).await {
+            Ok(undeclared) => inventory.undeclared = undeclared,
+            Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
+        }
     }
     let basis = state.as_ref().and_then(|state| match state.basis() {
         Ok(basis) => Some(basis),
@@ -362,7 +369,7 @@ async fn observe<'project>(
     Ok(Proposal { plan, deployment, opening })
 }
 
-pub(crate) async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
+pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
     match environment {
         Target::Local => {
             let bound = processors()?;
@@ -431,8 +438,10 @@ pub(crate) async fn container_plan(
     let folder = home.path(Location::Directory(Directory::Deadlines));
     let expired = containers
         .iter()
-        .filter_map(|container| expiry(container.lifetime).map(|expiring| (project.container_name(container.id.name()), expiring.record(project, &container.id.to_string(), &folder))))
-        .collect::<BTreeMap<_, _>>();
+        .filter_map(|container| {
+            expiry(container.lifetime).map(|expiry| expiry.map(|expiring| (project.container_name(container.id.name()), expiring.record(project, &container.id.to_string(), &folder)))).transpose()
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
     let current = held
         .iter()
         .filter(|container| name_of(container).is_some_and(|name| expired.contains_key(name)))

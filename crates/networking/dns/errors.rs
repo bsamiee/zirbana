@@ -1,7 +1,7 @@
 use core::{error, fmt};
 
 use reqwest::StatusCode;
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Operation, ProviderError};
 
 use crate::records::RecordKey;
 
@@ -18,7 +18,7 @@ pub enum DnsError {
     #[error("{0} changed after planning")]
     Stale(String),
     #[error("the provider made {completed} requests of the plan before an error: {source}")]
-    Partial { completed: usize, source: Box<Self> },
+    Partial { completed: usize, operations: Vec<Operation>, source: Box<Self> },
 }
 
 impl DnsError {

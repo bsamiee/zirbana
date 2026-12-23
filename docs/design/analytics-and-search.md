@@ -1,116 +1,56 @@
 # [ANALYTICS_AND_SEARCH]
 
-Columnar tables, time series, text search and vector search.
+Analytical databases own their tables and ingestion. Search indexes can live beside the source rows or follow them into a dedicated service.
+
+PostgreSQL deployments can install text and vector extensions when available on the target. ClickHouse, time-series management and external indexes follow the target contract below. [PostgreSQL service](postgresql.md)
 
 ## [01]-[ANALYTICS]
 
-```ts
-const clicks = stream({ retention: '7d' });
+`clickhouse({ schema, from })` gives an app a ClickHouse database. The owner applies the named schema. Runtime access supplies the endpoint, database and credentials as separate values. Each stream in `from` has a named destination table and an independent ingestion position. BigQuery, Redshift and Snowflake remain native provider resources with their own query interfaces.
 
-const api = app('api', node('./apps/api'), {
-    resources: { clicks, reports: clickhouse({ schema: './clickhouse', from: { clicks } }) },
-});
+| [INDEX] | [SUPPLIER]       | [DATA_AND_METADATA]                                        |
+| :-----: | :--------------- | :--------------------------------------------------------- |
+|  [01]   | Self-hosted      | Local or replicated tables with a declared Keeper topology |
+|  [02]   | ClickHouse Cloud | Shared storage and provider-managed replicas               |
+|  [03]   | Aiven            | Storage, replicas and recovery according to the plan       |
 
-environment('production', {
-    services: { clickhouse: selfHosted.clickhouse({ on: [box1, box2, box3], memory: '16GiB' }) },
-});
-```
+Replication keeps copies of one shard. Sharding divides data and makes a query or export account for every assigned shard. A plan states the copy count, write acknowledgement and read freshness separately. Self-hosted replication uses the declared table engine and observed Keeper quorum. ClickHouse Cloud uses its native shared engines and consistency settings. A server becomes eligible when it can serve the required table state. Size queries and ingestion by available memory, concurrency, disk and replication backlog. [Replicated MergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/replication) · [SharedMergeTree](https://clickhouse.com/docs/products/cloud/features/infrastructure/shared-merge-tree)
 
-| [INDEX] | [VALUE]                     | [CREATES]                            | [COPIES]                     | [LIMIT]                           |
-| :-----: | :-------------------------- | :----------------------------------- | :--------------------------- | :-------------------------------- |
-|  [01]   | `selfHosted.clickhouse()`   | Server per machine, or a StatefulSet | Whole tables on every server | Pairs stop inserts when one fails |
-|  [02]   | `clickhouseCloud.service()` | Service, databases by SQL on 8443    | Shared storage               | Restores into a new service       |
-|  [03]   | `aiven.clickhouse()`        | Service, databases by SQL            | By plan                      | Provider backups each 24 hours    |
+## [02]-[SCHEMA_AND_RETENTION]
 
-BigQuery, Redshift and Snowflake speak their own SQL. Teams declare them as provider resources, and `clickhouse` requests do not move to them.
+Compare the declared schema with native tables, columns, projections, indexes and views. Apply compatible changes in place where the engine supports them. A partition or sorting key change may require a staged copy. Record mutation progress and the object identity of each completed change. A materialized view query change affects later inserts. Historical results need a separate backfill. The plan lists affected rows, required space, incompatible consumers and any explicit retirement of data.
 
-Apps read `REPORTS_URL` for HTTPS, `REPORTS_DATABASE`, `REPORTS_USER` and `REPORTS_PASSWORD`. Credentials stay outside the URL, since the official JavaScript client reads them separately:
-- Runtime users read and write rows, and an owner applies `schema`
-- `max_memory_usage_for_user` divides server memory by the replicas that reach each request, which fails one app's query alone
-- Containers take `nofile` 262144, and readiness is `/ping` on 8123
-- Databases use the `Replicated` engine and embedded Keeper from the first server, and adding a server changes no statement
-- `MergeTree` is refused in favor of `ReplicatedMergeTree`, which ClickHouse Cloud accepts as its shared engine
-- Inserts wait for `insert_quorum = 'auto'`, a majority of servers
+Time-series definitions specify event time, series identity, retention and rollup windows. Use ClickHouse ordering and partitioning suited to queries, or PostgreSQL range partitions for data kept with the app. TimescaleDB can supply PostgreSQL-compatible time-series operations where the extension and required features are available, including Tiger Cloud. Apply late events to their event-time window. A late event outside retention is counted and follows the declared discard or archive policy. Rollups and raw rows have independent retention. A retried input must leave the same visible measurement and rollup contribution for its declared identity.
 
-### [01.1]-[SCHEMA]
+## [03]-[INGESTION_AND_EXPORT]
 
-Plans compare the folder with `system.tables`, `system.columns`, `system.data_skipping_indices` and `system.projections`:
+- Record source generation, partition and position for each input. Numeric positions can repeat across partitions
+- Acknowledge source positions only after the target confirms a durable result. Retry an identical batch within its native deduplication window
+- Resolve older replays and ambiguous receipts against durable position records before inserting gaps
+- Suppress duplicate contributions where the table or query promises to count each input once
+- Distinguish rejected inputs from transient failures. Keep each source identity and provider error for replay
+- Report lag and surface a retention gap before advancing past it
+- Publish an immutable export manifest after every object is available. Record each object, checksum and source cutoff per shard or partition
 
-| [INDEX] | [CHANGE]                                 | [ENGINE]                                                         |
-| :-----: | :--------------------------------------- | :--------------------------------------------------------------- |
-|  [01]   | Column, codec, `TTL`, index, projection  | `ALTER TABLE` in place                                           |
-|  [02]   | Materialized view query, equal columns   | `MODIFY QUERY`, for later rows alone                             |
-|  [03]   | Table engine, partition key, sorting key | Copy into a new table, then `EXCHANGE TABLES`, listed in `allow` |
-|  [04]   | Dropped table or column                  | Refused unless `allow` names it                                  |
+ClickHouse insert tokens deduplicate a batch within the native retention window. MergeTree sorting keys allow duplicate inputs. [ClickHouse deduplication](https://clickhouse.com/docs/concepts/features/operations/insert/deduplication)
 
-### [01.2]-[INGESTION]
+## [04]-[SEARCH]
 
-Each stream under `from` fills the table of its key with one row per entry:
-- Generated tables hold `position UInt64`, `at DateTime64(6, 'UTC')` and `payload JSON`, as must a table of that name in `schema`
-- Relays insert windows of up to 200,000 entries each second, with a deduplication token made of stream and positions
-- Replays first read which positions the table holds, since ClickHouse keeps tokens for a limited window
-- Refused windows are halved until each bad entry stands alone, then kept as a dead letter with ClickHouse's error
-- `bucket` requests take `from` too and receive `<first>-<last>.jsonl.zst` objects, each created once
+`search({ indexes })` declares source tables, text columns and language, vector dimensions and distance, and filter fields. Runtime access identifies the selected query interface. Moves within an interface preserve app calls. A change of query language or unsupported filtering, ranking or dimensions is reported before a move.
 
-## [02]-[TIME_SERIES]
+| [INDEX] | [INTERFACE] | [SELF_HOSTED] | [HOSTED]                                       |
+| :-----: | :---------- | :------------ | :--------------------------------------------- |
+|  [01]   | SQL         | PostgreSQL    | PostgreSQL with the required extensions        |
+|  [02]   | OpenSearch  | OpenSearch    | Amazon OpenSearch Service, Aiven, DigitalOcean |
+|  [03]   | Meilisearch | Meilisearch   | Meilisearch Cloud                              |
+|  [04]   | Qdrant      | Qdrant        | Qdrant Cloud                                   |
 
-| [INDEX] | [HOLDS]             | [FORM]                                                                                         |
-| :-----: | :------------------ | :--------------------------------------------------------------------------------------------- |
-|  [01]   | Readings of a fleet | ClickHouse table, `ORDER BY (series, at)`, `CODEC(DoubleDelta)` times, `CODEC(Gorilla)` gauges |
-|  [02]   | Readings of one app | PostgreSQL table partitioned by range of `at`                                                  |
-|  [03]   | TimescaleDB         | `tigerCloud.postgres()`, whose license reserves hosted compression to its vendor               |
+For SQL, native full-text indexes or `pg_textsearch` supply text ranking, and pgvector supplies vector operators and eligible index types. Index changes commit under PostgreSQL's own concurrency and visibility rules. Model limits come from the target's enabled extensions and operator classes.
 
-ClickHouse deletes old readings by `TTL at + INTERVAL <n> DAY` with a monthly partition key, and rollups are materialized views into `AggregatingMergeTree` tables with their own `TTL`. PostgreSQL partitions are created ahead and dropped by `DETACH PARTITION CONCURRENTLY`. Late readings enter the partition of their own `at`, and readings older than retention are counted and dropped.
+External indexes consume a consistent snapshot and then committed changes, including deletes. Each index version records source position and document identities. Build a replacement alongside the active index. Match position, document identities and contents before switching the alias or collection. For SQL, build compatible indexes in parallel and let the catalog choose among them. Deploy query-interface changes with their release. [OpenSearch aliases](https://docs.opensearch.org/latest/im-plugin/index-alias/)
 
-## [03]-[SEARCH]
+## [05]-[RECOVERY_AND_RETIREMENT]
 
-```ts
-const catalog = search({
-    indexes: {
-        products: {
-            from: db,
-            table: 'public.product',
-            text: { columns: ['title', 'body'], language: 'english' },
-            vectors: { embedding: { dimensions: 1024, distance: 'cosine' } },
-            filters: ['tenant_id', 'price'],
-        },
-    },
-});
-```
+Analytical backups record table and shard snapshot boundaries. Aiven restores daily backups into a new service. Online moves follow inserts and mutations before fencing writers and comparing final positions. Switch connections after the target catches up. If the target cannot follow writes, plan a copy under a write pause. [Aiven backup restoration](https://aiven.io/docs/products/clickhouse/howto/restore-backup)
 
-| [INDEX] | [QUERY_INTERFACE] | [SELF_HOSTED]                    | [HOSTED]                                                              |
-| :-----: | :---------------- | :------------------------------- | :-------------------------------------------------------------------- |
-|  [01]   | SQL               | `selfHosted.postgres()`, default | Hosted PostgreSQL that offers `pg_textsearch` or `vector`             |
-|  [02]   | OpenSearch        | `selfHosted.opensearch()`        | `aws.openSearch()`, `digitalocean.opensearch()`, `aiven.opensearch()` |
-|  [03]   | Meilisearch       | `selfHosted.meilisearch()`       | `meilisearch.cloud()`                                                 |
-|  [04]   | Qdrant            | `selfHosted.qdrant()`            | `qdrant.cloud()`                                                      |
-
-`CATALOG_URL` speaks the supplier's interface. Moves inside a row change no app line, and plans name a change of row as a change to query code. SQL serves both kinds in the app's own database:
-- Text takes a `bm25` index of `pg_textsearch`, ranked by `ORDER BY body <@> 'query' LIMIT 10`. `language` is a text search configuration
-- Vectors take an `hnsw` index of `vector`, at most 2,000 dimensions for `vector` and 4,000 for `halfvec`
-- `hnsw.iterative_scan` continues a filtered scan until enough rows match
-- Rows and index commit together, share one backup and never disagree
-
-Other suppliers are filled from `changes(db)`: one snapshot, then each commit by its position. Deletes are applied as deletes, and lag is a metric with an alert.
-
-### [03.1]-[REBUILDS]
-
-Changed columns, language, dimensions or distance need a new index:
-1. Build `<index>_<hash>` beside the serving one, with `CREATE INDEX CONCURRENTLY` or a second collection
-2. Follow changes until lag is below one second
-3. Compare document counts
-4. Switch the alias in one request, or rename both PostgreSQL indexes in one transaction
-5. Delete the former index after the release's recovery window
-
-Plans print disk for both copies and build memory. Queries reach one complete index throughout, and a failed build is deleted with no effect on the serving one.
-
-## [04]-[OPERATIONS]
-
-| [INDEX] | [EVENT]               | [ENGINE]                                                                                          |
-| :-----: | :-------------------- | :------------------------------------------------------------------------------------------------ |
-|  [01]   | Added server          | `CREATE DATABASE` replays the DDL log, and queries reach it once `system.replicas` shows no queue |
-|  [02]   | Removed server        | `SYSTEM DROP REPLICA` after it stops, volume kept                                                 |
-|  [03]   | Raised major          | New image over the same volume after a backup, one server at a time. No return to an older year   |
-|  [04]   | Move between clusters | `INSERT … SELECT` through `remoteSecure` table by table, views last, count and hash compared      |
-|  [05]   | Lost search store     | Rebuilt from PostgreSQL, since an index holds no source data                                      |
-|  [06]   | Removed request       | Users lose access, tables stay. Search indexes are deleted                                        |
+Derived indexes can rebuild from their recorded source and replay position. Source stores need their own recoverable copy. Budget space for both copies or index versions. Retire superseded artifacts after their recovery window. Removing the database request ends access and retains its data.

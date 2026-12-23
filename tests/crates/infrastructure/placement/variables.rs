@@ -7,12 +7,12 @@ use itertools::Itertools;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::errors::{InvalidValue, Subject};
+use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::resource::connection::Property;
-use zirbana::service::ServiceKind;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Access, Bindings, Connection, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls, outputs};
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement_tests::{observed, solved};
@@ -35,14 +35,14 @@ struct Held {
 
 fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|&(container, published)| Some((NonZero::new(container)?, NonZero::new(published)?))).collect() }
 
-fn named(instance: &Name) -> Subject { Subject::Thing { kind: Kind::Instance, name: instance.clone() } }
+fn named(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, name: instance.clone() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::prefix(
-    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Prefix { spelling: "shop_cache", password: &held.password } },
-    Member::Valkey,
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Prefix { native_name: "shop_cache", password: &held.password } },
+    ServiceEngine::Valkey,
     ServiceKind::Cache,
     &[(6379, 50004)],
     &[
@@ -56,8 +56,8 @@ fn named(instance: &Name) -> Subject { Subject::Thing { kind: Kind::Instance, na
     ]
 )]
 #[case::bucket(
-    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Bucket { spelling: "shop-files", id: &held.password, secret: &held.secret } },
-    Member::Seaweedfs,
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Bucket { native_name: "shop-files", id: &held.password, secret: &held.secret } },
+    ServiceEngine::Seaweedfs,
     ServiceKind::ObjectStorage,
     &[(8333, 50003)],
     &[
@@ -73,14 +73,14 @@ fn named(instance: &Name) -> Subject { Subject::Thing { kind: Kind::Instance, na
 )]
 #[case::queue(
     for<'held> |held: &'held Held| -> Connection<'held> { Connection::Queue { name: &held.queue, role: &held.sender, database: &held.home, password: &held.password } },
-    Member::Postgres,
+    ServiceEngine::Postgres,
     ServiceKind::Queue,
     &[(5432, 50001), (6432, 50002)],
     &[(Property::Store, "postgres"), (Property::Url, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50002/billing_db?sslmode=disable"), (Property::Name, "mail"), (Property::Tls, "false")]
 )]
 #[case::stream(
-    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Stream { spelling: "shop_events", app: &held.app, password: &held.password } },
-    Member::Postgres,
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Stream { native_name: "shop_events", app: &held.app, password: &held.password } },
+    ServiceEngine::Postgres,
     ServiceKind::Stream,
     &[(5432, 50001), (6432, 50002)],
     &[
@@ -93,7 +93,7 @@ fn named(instance: &Name) -> Subject { Subject::Thing { kind: Kind::Instance, na
 )]
 fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
     #[case] connection: for<'held> fn(&'held Held) -> Connection<'held>,
-    #[case] member: Member,
+    #[case] engine: ServiceEngine,
     #[case] category: ServiceKind,
     #[case] ports: &[(u16, u16)],
     #[case] want: &[(Property, &str)],
@@ -107,9 +107,9 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
         sender: Owner::App { app: shop, key: "mailer".parse()? },
         home: Owner::App { app: billing, key: "db".parse()? },
     };
-    let values = outputs(connection(&held), category, &Name::try_new("main")?, member, &loopback(ports))?;
+    let values = outputs(connection(&held), category, &Name::try_new("main")?, engine, &loopback(ports))?;
     let given = values.iter().map(|(property, value)| (*property, value.expose_secret())).sorted_unstable().collect::<Vec<_>>();
-    assert_eq!(given, want.iter().copied().sorted_unstable().collect::<Vec<_>>(), "{member} at {ports:?}");
+    assert_eq!(given, want.iter().copied().sorted_unstable().collect::<Vec<_>>(), "{engine} at {ports:?}");
     Ok(())
 }
 
@@ -122,7 +122,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
     ],"environments":[{
         "id":"environment:production",
         "machines":[{"id":"machine:app","capacity":{"ssh":{"host":"192.0.2.10"}}}],
-        "forms":["cloudflare.r2"]
+        "hosted":["cloudflare.r2"]
     }]}"#,
     )?;
     let (shop, billing) = (document.apps.first().ok_or(Failure::App)?, document.apps.get(1).ok_or(Failure::App)?);
@@ -263,7 +263,8 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
 #[case::both_units_missing(&[], "5432, 6432")]
 fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &str) -> Result<(), InvalidValue> {
     let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);
-    let unported = outputs(Connection::Database { spelling: "shop_db", password: &password, reader: &password }, ServiceKind::RelationalDatabase, &instance, Member::Postgres, &loopback(kept));
+    let unported =
+        outputs(Connection::Database { native_name: "shop_db", password: &password, reader: &password }, ServiceKind::RelationalDatabase, &instance, ServiceEngine::Postgres, &loopback(kept));
     assert_matches!(&unported, Err(PlanError::Unconnected { subject, reason }) if **subject == named(&instance) && reason.ends_with(missing), "a database whose record keeps {kept:?}");
     Ok(())
 }

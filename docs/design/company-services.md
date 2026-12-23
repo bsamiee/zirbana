@@ -1,110 +1,57 @@
 # [COMPANY_SERVICES]
 
-Services between a company and its vendors or customers: events, webhooks, mail, SMS, push, payments, models, devices and flags.
+Events, payments, communications, models, devices, media and flags use the same resource and operation model as stores. Apps declare the interfaces they use. Environments choose suppliers and account scopes.
 
-## [01]-[DEFINITION]
+Company integrations follow the target contract below. Current deployments offer release triggers, a job store and a relay. In the target contract, local sessions capture communications and payment effects or use a selected supplier's sandbox. Production effects involving outside parties require an explicit supplier. [Delivery triggers](releases.md) · [Jobs and relay](jobs-and-streams.md)
 
-```ts
-const billing = events(stripe.webhook(['v1.invoice.paid', 'v1.invoice.payment_failed']));
-const api = app('api', node('./api'), {
-    resources: {
-        billing,
-        hooks: webhooks({ events: ['order.paid'] }),
-        mail: mail({ from: 'receipts', events: ['bounced', 'complained'] }),
-        texts: sms(),
-        alerts: push({ apple: 'dev.studio.app', google: 'studio-mobile', web: true }),
-        models: models({ allow: ['anthropic/<model>', 'openai/<model>'], budget: { usd: 50, per: '1d' } }),
-        fleet: devices({ group: 'field', update: './gateway.mender' }),
-        flags: featureFlags({ newCheckout: false }),
-    },
-});
+## [01]-[EVENTS_AND_WEBHOOKS]
 
-environment('production', {
-    services: { mail: aws.ses(), sms: telnyx(), models: selfHosted.modelGateway(), flags: launchDarkly() },
-});
-```
+`events(stripe.webhook([...]))` names events for one account and app subscription. The receiving gateway owns the route, subscription position and signing configuration. It verifies original request bytes under the supplier's signature and replay rules for that account and mode. Before acknowledgement, it records the scoped event identity and subscriber deliveries durably. A repeated ID with equivalent content returns the recorded acceptance. Conflicting content requires reconciliation. Apps use a business operation identity when distinct supplier events represent the same action.
 
-`up` captures mail, SMS, push and outgoing webhooks for reading. Named environments without a supplier for one are refused by name.
+- Deliver from the gateway's outbox to each subscribed app with independent backlog, retry and terminal states
+- Backfill available event history under the original scoped identity and report any interval beyond supplier retention
+- Self-host the gateway or use a selected hosted receiver, such as Hookdeck or EventBridge, when its native acceptance and replay semantics fit
+- Give customers independent endpoints, filters, signing identities and retry policy through `webhooks()`
+- Keep one event ID across delivery attempts and sign each attempt with its own timestamp
+- Deliver over HTTPS under gateway egress policy, endpoint rate limits and eligible retry advice
+- Retain delivery history and replay options for suspended or expired endpoints
 
-## [02]-[EVENT_GATEWAY]
+Outgoing relays retain vendor receipts where available. Record recipient acknowledgement, relay observation and app commit separately. On a move to Svix or Hookdeck Outpost, preserve endpoints, delivery identities and compatible signing configuration. Rotate keys with overlapping signatures or list recipients that must change at cutover. [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) · [Stripe webhooks](https://docs.stripe.com/webhooks)
 
-One role of the engine binary receives, delivers and sends, with its own database. Its parts run apart where load asks for it.
+## [02]-[MAIL_SMS_AND_PUSH]
 
-| [INDEX] | [SCHEME]          | [SIGNED_CONTENT]                     | [HEADER]                | [TOLERANCE] |
-| :-----: | :---------------- | :----------------------------------- | :---------------------- | :---------- |
-|  [01]   | Standard Webhooks | `id.timestamp.body`, HMAC or Ed25519 | `webhook-signature`     | 5 minutes   |
-|  [02]   | Stripe            | `timestamp.body`                     | `Stripe-Signature`      | 5 minutes   |
-|  [03]   | GitHub            | Body                                 | `X-Hub-Signature-256`   | None        |
-|  [04]   | Shopify           | Body, base64                         | `X-Shopify-Hmac-SHA256` | None        |
-|  [05]   | Slack             | `v0:timestamp:body`                  | `X-Slack-Signature`     | 5 minutes   |
-|  [06]   | Paddle            | `timestamp:body`                     | `Paddle-Signature`      | 5 seconds   |
+| [INDEX] | [CHANNEL] | [SUPPLIERS]                          | [OWNED_STATE]                    |
+| :-----: | :-------- | :----------------------------------- | :------------------------------- |
+|  [01]   | Mail      | Stalwart, SES, Postmark, Resend      | Domain, suppressions, receipts   |
+|  [02]   | SMS       | Company gateway, Telnyx, Twilio, AWS | Numbers, registrations, receipts |
+|  [03]   | Push      | Company gateway or hosted relay      | Subscriptions, app IDs, receipts |
 
-1. Original bytes are verified. Any one of a header's signatures passes, since rotations send both
-2. Event and one row per subscribed queue commit under vendor, account, mode and delivery ID. Known IDs answer 200 and commit nothing
-3. Vendor receives its answer, and a mover takes rows to each app's queue
+App sends can commit with app work through an outbox. Repeat sends within the supplier's idempotency scope and window where supported. A reply without a safe repeat or readback stays unresolved. Distinguish accepted, delivered, bounced, suppressed and expired recipients where supported. Company SMS gateways connect to carriers. AWS supplies End User Messaging. Company push gateways connect to APNs, FCM or Web Push services. [Outbox](jobs-and-streams.md)
 
-- Engine creates each vendor's endpoint at `hooks.<domain>/<vendor>` and seals its signing secret
-- After an outage or restore, gateways read each vendor's event list from their last position. Stripe keeps 30 days
-- Partners use `events(webhook({ scheme: 'standard', clientCertificate }))`. Hookdeck and Amazon EventBridge serve as hosted receivers
-- `up` receives events through the vendor's own forwarder (`stripe listen`) or a tunnel
+Configure owned domain records and observe their effective verification before sending. Mail may receive inbound messages into an app queue and put attachments in a bucket. SMS ordering and registration are independent operations, with their own recovery and pending send state. Push records expired subscriptions by provider response. For subscriptions restricted to a Web Push application key, keep the previous key while its subscriptions remain or re-enroll them. [Web Push application-server identification](https://www.rfc-editor.org/rfc/rfc8292.html)
 
-## [03]-[OUTGOING_WEBHOOKS]
+Supplier moves preserve domains and suppressions, reconcile active attempts and observe new outbound routes before switching. Remove the retired supplier's records and credentials once pending deliveries release them.
 
-- Sends join the app's transaction. Endpoints belong to customers and are created through `HOOKS_URL`, with event filter and rate
-- Requests are signed by Standard Webhooks, over HTTPS, without following redirects or reaching private addresses
-- Retries follow that specification: 5 s, 5 m, 30 m, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h. `Retry-After` is honored, and 410 disables the endpoint
-- Rotated secrets both sign for 24 hours. Each endpoint has its own backlog, attempt log and replay
-- Svix and Hookdeck Outpost supply hosted delivery. Moving to one hands every customer a new signing secret
+## [03]-[PAYMENTS_AND_METERING]
 
-## [04]-[MAIL_SMS_PUSH]
+Stripe, Adyen, Paddle and Polar keep their own event names, APIs and merchant accounts. A product, price or usage meter has a provider identity and a change records the resulting billing behavior. A price replacement keeps the old price visible for contracts that still refer to it. Marketplace payouts and payment retries use the provider's own action and reconciliation APIs.
 
-| [INDEX] | [SUPPLIER]                       | [CHANNEL] | [REPEATED_SEND]                            |
-| :-----: | :------------------------------- | :-------- | :----------------------------------------- |
-|  [01]   | `selfHosted.stalwart`            | Mail      | `Message-ID`, port 25 open at the provider |
-|  [02]   | `resend`                         | Mail      | `Idempotency-Key`, 24 hours                |
-|  [03]   | `aws.ses`, `postmark`            | Mail      | None                                       |
-|  [04]   | `telnyx`                         | SMS       | `Idempotency-Key`, 24 hours                |
-|  [05]   | `twilio`, `aws.endUserMessaging` | SMS       | None                                       |
-|  [06]   | APNs, FCM, Web Push              | Push      | `apns-id`, none, `Topic`                   |
+Companies retain authoritative usage rows by customer, meter, time window and event. Relays can submit them to Stripe, OpenMeter or Lago. Compare recorded usage and native receipts by billing period. Restore from the last outcome within the supplier's late-event and deduplication windows. Ambiguous reports or finalized invoices can require a separate correction. [Stripe usage reporting](https://docs.stripe.com/billing/subscriptions/usage-based/recording-usage-api)
 
-- Lost replies with no key to repeat under end as `unresolved` with an alert, and are never sent again
-- Mail leaves `mail.<domain>`. Engine registers it, writes SPF, DKIM, DMARC `p=reject` and return path records, and waits for verification
-- Domain, suppression list and limits belong to one environment. Bounces and complaints suppress an address and reach the app as events
-- Incoming mail for a stated `from` arrives in the app's queue, with attachments in a bucket
-- SMS numbers are ordered once under the environment's reference. Sends wait in their queue while a country's registration is pending
-- Push goes straight to Apple, Google and browsers. Tokens answered 404 or 410 are reported gone
-- Web Push keys never rotate, since subscriptions bind to them
-- Changing a mail supplier verifies the domain at both, then copies suppressions before any send
+## [04]-[MODELS]
 
-## [05]-[PAYMENTS]
+`models({ allow, budget })` gives an app a gateway endpoint and its own access identity. A company-operated gateway can use vLLM or hosted models. OpenRouter, Cloudflare AI Gateway and Portkey are hosted alternatives. The selected supplier states its API compatibility, modality, context, tool, streaming and residency capabilities.
 
-- `stripe`, `adyen`, `paddle` and `polar` keep their own models, SDKs and event names. Each environment has its own sandbox or merchant account
-- `stripe.product` and `stripe.price` are resources. Changing an amount creates a price and archives the old one
-- `usage: stripe.meter('api_requests')` sends rows of `apiKeys` as `<key>/<minute>`, an identifier Stripe keeps unique for 24 hours
-- Usage rows in the company's own database are authoritative. Daily comparison finds missing hours, and a restore sends rows again
-- Metronome, OpenMeter and Lago accept the same rows
+Choose among compatible models within the declared budget and limits. Charge or reserve capacity using the model's input, output and tool pricing, then reconcile provider usage. A hard spend ceiling requires a bounded charge per request, atomic reservations and retention of ambiguous charges until resolved. Model fallback ends once a response or external tool effect becomes visible. Cancellation records any usage the supplier still bills. Self-hosted placement accounts for model weights, context cache, device memory and declared concurrency.
 
-## [06]-[MODELS]
+## [05]-[DEVICES_AND_MEDIA]
 
-- Apps call each provider's own API through `MODELS_URL` with a key of their own. Provider credentials stay at the gateway
-- `selfHosted.modelGateway`, OpenRouter, Cloudflare AI Gateway and Portkey route calls
-- Providers include Amazon Bedrock, Gemini Enterprise Agent Platform and Microsoft Foundry
-- Fallbacks stay among models of one API, skip a model lacking a needed modality, and stop at the first byte of an answer
-- Each call reserves its highest price in a database row, then records reported usage. Calls past `budget` answer 429
-- `selfHosted.vllm({ model, on: trainer })` serves open weights over OpenAI's API, downloaded once per machine
-- GPU memory must hold those weights and one full sequence of cache. Planning refuses a machine with less
+`devices({ group })` gives the enrolling app its device group, certificate authority or supplier registry and an update policy. Each device uses its own credential and topic rights under the [broker contract](jobs-and-streams.md). Support company-operated authorities such as step-ca and OpenBao, or hosted services such as AWS IoT Core and Smallstep. Revocation reports both new connections and existing sessions according to broker capabilities.
 
-## [07]-[DEVICES]
+Company-operated Mender or hawkBit and hosted Mender or AWS IoT Jobs supply update operations under their own device protocols. Stage signed artifacts by device group, track installed, failed and unknown versions and stop progression at the declared failure threshold. A return to the previous artifact requires a supported device and boot layout. Retain group and artifact identity through provider changes. [Mender device and deployment concepts](https://docs.mender.io/overview/introduction)
 
-- `devices` makes an app the enrolling service. Each device exchanges a one-time token for a certificate, then renews with it
-- Certificates come from step-ca, OpenBao, AWS IoT Core or Smallstep, and the environment's MQTT broker trusts that authority alone
-- Revoking a serial regenerates the revocation list. Brokers reload it, then refuse the device's next connection
-- `update` runs through Mender, hawkBit or AWS IoT Jobs. Artifacts are signed, groups advance in stages, and a failure rate stops the rollout
-- Devices joining a group later take its wanted artifact. Failed boots return to the previous image
-- Plans name each artifact type that cannot return
+Media pipelines keep upload identity through jobs, GPU placement, stored renditions and signed playback. Repeated renditions keep their logical inputs and output identity. Record storage, compute usage and app metering before completing a rendition. [Signed playback](routes.md)
 
-## [08]-[FLAGS]
+## [06]-[FLAGS]
 
-- Apps read flags through OpenFeature. `featureFlags` types each one with its default, and `overrides` set values per environment
-- `selfHosted.flagd` answers OpenFeature's remote evaluation protocol. LaunchDarkly, ConfigCat and Unleash have their own providers
-- Changing a value updates the flag service, and no process restarts. Unreachable services leave the declared default
+`featureFlags` declares typed defaults and environment values. Apps evaluate through OpenFeature. Self-hosted flagd or Unleash and hosted LaunchDarkly or ConfigCat provide the selected evaluation backend. Apply changed values without a release. An unavailable provider yields the declared fallback under the client's evaluation policy and records the reason. A move transfers supported flag types and targeting rules, then switches consumers with a recorded effective revision. Removing a flag retires it after dependent releases stop reading it. [OpenFeature evaluation](https://openfeature.dev/specification/sections/flag-evaluation/)

@@ -1,106 +1,51 @@
 # [CACHES_AND_KEY_VALUE]
 
-Stores that speak the Redis protocol. `cache()` holds what an app can rebuild, `keyValue()` holds sessions, locks and counters it cannot.
+`cache()` holds disposable values under an eviction policy. `keyValue()` keeps values under a declared persistence and failover policy. Both use the Redis protocol.
 
-## [01]-[REQUEST]
+[Valkey package](../../crates/databases/valkey/README.md) operations administer ACLs and read statistics. Deployment runs self-hosted Valkey or Redis with distinct cache and key-value settings. Hosted suppliers, replication and live moves follow the target contract below.
 
-```ts
-const web = app('web', node('./apps/web'), {
-    resources: { pages: cache(), sessions: keyValue() },
-});
+## [01]-[REQUESTS]
 
-environment('production', {
-    services: {
-        cache: aws.elastiCache({ nodeType: 'cache.m7g.large' }),
-        keyValue: selfHosted.valkey({ on: [box1, box2], memory: '4GiB', durability: 'replicated' }),
-    },
-});
-```
+Omitting a service gives each request its own server. An explicit service can share one server among requests of the same kind. A cache and a durable request use separate servers because eviction and persistence apply server-wide. Plans show shared memory limits, latency and failure domains within each namespace arrangement.
 
-- Apps read `PAGES_URL` and `PAGES_PREFIX`, and every key and channel starts with that prefix on every supplier
-- `PAGES_URL` uses `redis://` locally and `rediss://` where the supplier offers TLS
-- Requests without a service value each run their own server. One service value is one shared server
-- `cache` and `keyValue` never share a server, since a server has one `maxmemory-policy` and `volatile-*` evicts sessions that carry a TTL
+Apps read `<KEY>_URL` and `<KEY>_PREFIX`. The URL supplies a reachable Redis endpoint and the authentication and TLS settings the client needs. Keys and channels begin with the supplied prefix and delimiter. Shared services give each request a user scoped to its commands, keys and channels. Suppliers offering one unrestricted credential per server need dedicated instances for independent requests. Expiring tokens require compatible client refresh or a declared gateway. [Valkey ACLs](https://valkey.io/topics/acl/)
 
-## [02]-[SUPPLIERS]
+## [02]-[SUPPLIERS_AND_LIMITS]
 
-| [INDEX] | [VALUE]                 | [CACHE] | [KEY_VALUE]                                       | [ACCESS]                    |
-| :-----: | :---------------------- | :------ | :------------------------------------------------ | :-------------------------- |
-|  [01]   | `selfHosted.valkey()`   | Yes     | Append-only file, replicas                        | ACL user                    |
-|  [02]   | `selfHosted.redis()`    | Yes     | Append-only file, replicas                        | ACL user                    |
-|  [03]   | `aws.elastiCache()`     | Yes     | Node-based Valkey with its multi-zone log         | RBAC user and user group    |
-|  [04]   | `aws.memoryDb()`        | No      | Multi-zone log                                    | ACL user                    |
-|  [05]   | `google.memorystore()`  | Yes     | AOF persistence                                   | IAM token                   |
-|  [06]   | `azure.managedRedis()`  | Yes     | AOF each second on the replica, high availability | Access key, one per request |
-|  [07]   | `digitalocean.valkey()` | Yes     | Refused, no append-only file                      | ACL user                    |
-|  [08]   | `upstash.redis()`       | Yes     | Persistent storage                                | Password, one per request   |
+| [INDEX] | [SUPPLIER]                  | [DISTINGUISHING_CHOICE]                                     |
+| :-----: | :-------------------------- | :---------------------------------------------------------- |
+|  [01]   | Valkey or Redis             | Explicit eviction, append-only files and replicas           |
+|  [02]   | Amazon ElastiCache          | Engine, topology and supported durability mode              |
+|  [03]   | Amazon MemoryDB             | Native durable log for compatible key-value use             |
+|  [04]   | Google Memorystore          | Engine, persistence, topology and authentication            |
+|  [05]   | Azure Managed Redis         | Clustering policy, persistence and authentication           |
+|  [06]   | DigitalOcean Managed Valkey | Plan-specific command and persistence support               |
+|  [07]   | Upstash Redis               | Selected client protocol, capacity and regional replication |
 
-- Suppliers with one credential per server take one server for each request
-- Machine agents hold the login where a supplier's token expires, and `PAGES_URL` names the agent
-- Azure databases use `clusteringPolicy: NoCluster` up to 25 GB, since `OSSCluster` refuses commands that span shards
-- Plans check the commands an app's request can use against the supplier's engine and version, and name each absent one
+Each supplier reports command and client features, namespaces, ACLs, capacity, persistence, snapshot and failure behavior for its selected configuration. A requested feature needs that supplier's actual implementation. Cluster mode uses a cluster-capable client and hash slots. Multi-key commands and scripts require supported placement, including a common hash tag for related keys where applicable. Resharding reports transient redirects, incompatible operations and the resumable slot movement.
 
-## [03]-[SERVER]
+Self-hosted caches default to `allkeys-lru` without persistence. Durable servers use `noeviction` and an append-only file. A full durable server refuses growing writes. Size data below the runtime limit to allow for fragmentation, client buffers, replication and copy-on-write during snapshots or rewrites. Distinguish inaccessible servers from empty stores. [Valkey persistence](https://valkey.io/topics/persistence/)
 
-| [INDEX] | [SETTING]          | [CACHE]       | [KEY_VALUE]   |
-| :-----: | :----------------- | :------------ | :------------ |
-|  [01]   | `maxmemory`        | 75% of memory | 75% of memory |
-|  [02]   | `maxmemory-policy` | `allkeys-lru` | `noeviction`  |
-|  [03]   | `appendonly`       | `no`          | `yes`         |
-|  [04]   | `appendfsync`      | None          | `everysec`    |
-|  [05]   | `save`             | `""`          | `""`          |
+## [03]-[DURABILITY]
 
-- `memory` is the container's limit, and placement supplies it where the service value states none
-- Placement reserves a key-value server's dataset a second time, since an append-only rewrite copies pages under write load
-- Full key-value servers answer `-OOM`, and no acknowledged key is evicted
-- Readiness is `valkey-cli -e ping` with the password. `ping` without `-e` exits 0 while the server loads or refuses the login
+| [INDEX] | [POLICY]       | [MEANING]                                                                    |
+| :-----: | :------------- | :--------------------------------------------------------------------------- |
+|  [01]   | `'second'`     | Default local AOF flush interval. Recent writes can be lost in a crash       |
+|  [02]   | `'always'`     | Local flush per write. Recovery still depends on the survival of the storage |
+|  [03]   | `'replicated'` | Replicas in specified failure domains and an explicit acknowledgement policy |
 
-`durability` states which acknowledged writes a failure can lose:
+Admission based on the presence of replicas does not establish that they hold a particular write. Read and record replication generation, positions and actual persistence before a controlled failover. Fence the old writer before a successor accepts writes, and promote only a candidate eligible under the declared policy. An unreachable primary or missing acknowledgement evidence can require waiting or a recovery with a stated possible loss. A replica shortage leaves the selected durability requirement in force. [Valkey replication](https://valkey.io/topics/replication/)
 
-| [INDEX] | [VALUE]        | [SELF_HOSTED]                          | [LOSS]                                    |
-| :-----: | :------------- | :------------------------------------- | :---------------------------------------- |
-|  [01]   | `'second'`     | `appendfsync everysec`, the default    | Last second on a host crash               |
-|  [02]   | `'always'`     | `appendfsync always`                   | Nothing while the disk survives           |
-|  [03]   | `'replicated'` | Replica, and `min-replicas-to-write 1` | Writes of the last second before failover |
+## [04]-[CHANGES_AND_RECOVERY]
 
-ElastiCache maps `'second'` to asynchronous durability, which can lose 10 seconds, and `'replicated'` to synchronous writes. Plans print the supplier's own bound beside the stated value.
+- Reconcile and persist ACLs on every serving node before exposing the service
+- Rotate credentials by moving consumers to the successor, then drain or end sessions before revoking the old credential
+- Apply dynamic settings where supported and report the interruption for restarts
+- Refuse durable capacity reductions that would strand existing data
+- Restore a compatible snapshot or AOF and observe key types, expirations and module data before enabling writes
+- Prefer native replication or snapshot and replay for a compatible pair. Report source format, module and provider restrictions before moving
+- For protocol copies, preserve absolute expiry and supported values. Reconcile deletes and observe final state under a write fence
+- Start moved caches empty unless retention is explicit and report warm-up load
+- Removing a cache releases disposable storage. Removing a durable store revokes access and lists retained data and recovery copies
 
-## [04]-[ACCESS]
-
-Each request is a user limited to `~<prefix>:* &<prefix>:*`:
-- `:` ends the prefix, which keeps `orders` from matching `orders2`
-- Users hold reads, writes, connections, transactions, scripts and pub/sub without `@dangerous`
-- Commands naming keys of other users are refused: `SCAN`, `RANDOMKEY`, `DBSIZE`, `PUBSUB` and tracking
-- `INFO` stays granted, since Valkey GLIDE refuses to connect and `ioredis` warns without it
-- Plans compare `ACL LIST` with the wanted rules, and one transaction of `ACL SETUSER` ends in `ACL SAVE`
-- Replication copies no ACL command, and each replica receives the same transaction
-- `ACL DELUSER` removes a user and closes its connections
-- Rotation gives the user both passwords, replaces the variable in every process and removes the older password
-
-## [05]-[OPERATIONS]
-
-| [INDEX] | [EVENT]           | [ENGINE]                                                                                        |
-| :-----: | :---------------- | :---------------------------------------------------------------------------------------------- |
-|  [01]   | Create            | Generates the default user's password before first start, then starts, then adds users          |
-|  [02]   | Changed setting   | `CONFIG SET` where the server accepts it, else a restart in `maintenance` hours                 |
-|  [03]   | Smaller `memory`  | Refused for key-value data larger than the new `maxmemory`                                      |
-|  [04]   | Added replica     | `REPLICAOF` with `primaryuser`, full copy, own append-only file                                 |
-|  [05]   | Lost primary      | Replica with the highest offset promotes under the lease that PostgreSQL standbys use           |
-|  [06]   | Lost replica      | After one lease `min-replicas-to-write` becomes 0, and 1 again when a replica streams           |
-|  [07]   | Raised major      | New image over the same volume after a backup. Older majors refuse its files, which plans state |
-|  [08]   | Removed cache     | Deletes server and volume                                                                       |
-|  [09]   | Removed key-value | Stops the server and keeps its volume and backups                                               |
-
-Methods of a key-value move follow the pair:
-
-| [INDEX] | [PAIR]                                        | [METHOD]                                                                 |
-| :-----: | :-------------------------------------------- | :----------------------------------------------------------------------- |
-|  [01]   | Self-hosted Valkey to Valkey                  | `REPLICAOF`, then `FAILOVER` and `CLIENT KILL TYPE normal` on the source |
-|  [02]   | Self-hosted Valkey to ElastiCache or MemoryDB | Write fence, snapshot into S3, new server from that file                 |
-|  [03]   | Any other pair                                | `SCAN` copy by type with `PEXPIREAT`, repeated behind a write fence      |
-
-Valkey refuses RDB versions 12 to 79 under `rdb-version-check strict`, which excludes files from Redis 7.4 and later. Caches move by starting empty, and plans state the cold start.
-
-## [06]-[CLUSTER]
-
-`shards` on a service value splits keys over primaries by hash slot. Apps then need a cluster client and one hash tag (`{tenant}`) for keys used together, and the plan states both. Changing `shards` moves slots with Valkey's atomic slot migration while requests continue.
+Durable stores use the [backup policy](backup-and-movement.md).

@@ -214,7 +214,7 @@ async fn csharp_namespaces_allow_an_app_to_reference_the_binding(#[case] filenam
     let root = fs_err::canonicalize(temp.path())?;
     let project = root.join(filename);
     write_csproj(&project, "Exe", configuration)?;
-    let (path, source) = generated(&root, json!({"dotnet": {"folder": filename}})).await?;
+    let (path, source) = generated(&root, json!({"dotnet": {"project": filename}})).await?;
     assert_eq!(path, Path::new("zirbana/Zirbana.g.cs"), "{filename}");
     let path = root.join(path);
     fs_err::create_dir_all(path.with_file_name(""))?;
@@ -235,7 +235,7 @@ async fn csharp_refuses_to_place_a_binding_when_msbuild_excludes_it(#[case] conf
     let project = root.join("Api.csproj");
     let target = root.join("zirbana/Zirbana.g.cs");
     write_csproj(&project, "Library", configuration)?;
-    let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"folder": "Api.csproj"}}))?;
+    let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"project": "Api.csproj"}}))?;
     assert_matches!(
         source_tree(&root).locate(&source).await,
         Err(ProjectError::Refused { project: refused, reason })

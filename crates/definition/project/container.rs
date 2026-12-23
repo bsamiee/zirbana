@@ -20,72 +20,72 @@ use crate::schema::Annotation;
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A Docker container for any purpose, with a lifetime.")]
+#[schemars(description = "Standalone Docker container with its own lifetime and restart policy.")]
 #[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, I: fmt::Display"))]
 #[schemars(rename = "Container", bound = "K: JsonSchema + Default")]
 #[schemars(transform = Annotation::Builder { name: "container", module: "zirbana", positional: vec!["id"] })]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Container<K = Supervision, O = (), I = Reference> {
-    #[schemars(description = "Identity of this container: `container:` and the name its writer chose.")]
+    #[schemars(description = "Unique container name within its environment. The serialized ID starts with `container:`.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Container }>,
-    #[schemars(description = "Image it runs.")]
+    #[schemars(description = "Container image reference.")]
     #[schemars(with = "String")]
     #[serde_as(deserialize_as = "Pulled", serialize_as = "serde_with::DisplayFromStr")]
     pub image: I,
-    #[schemars(description = "Arguments that replace its image's command, run through its image's entrypoint.")]
+    #[schemars(description = "Command arguments replacing the image's default command. The image entry point still runs.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
     pub command: Option<NEVec<String>> = None,
-    #[schemars(description = "Each variable its image reads, with its value.")]
+    #[schemars(description = "Environment variables passed to the container.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
     pub env: BTreeMap<ContainerVariable, String> = BTreeMap::new(),
-    #[schemars(description = "When it stops existing: stable unless stated.")]
+    #[schemars(description = "Container removal policy. Defaults to `stable`.")]
     #[serde(default)]
     pub lifetime: Lifetime = Lifetime::Stable,
-    #[schemars(description = "How it is kept running.")]
+    #[schemars(description = "Startup, restart, readiness, and shutdown settings.")]
     #[serde(default)]
     pub keep: K,
-    #[schemars(description = "Port it listens on, which a route to it and a `ready` probe naming no port reach.")]
+    #[schemars(description = "Listening port used by routes and readiness probes that omit a port.")]
     pub port: Option<NonZero<u16>> = None,
-    #[schemars(description = "Its output, which Docker's `json-file` driver writes and rotates.")]
+    #[schemars(description = "Rotation policy for Docker's `json-file` logging driver.")]
     #[serde(default)]
     pub logs: Logs = Logs { .. },
-    #[schemars(description = "Machine it runs on, which the resolver decides.")]
+    #[schemars(description = "Assigned machine, populated by the placement plan.")]
     #[serde(skip)]
     #[schemars(skip)]
     pub on: O,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, strum::EnumDiscriminants)]
-#[schemars(description = "When a container stops existing.")]
+#[schemars(description = "When the engine removes a container.")]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 #[strum_discriminants(derive(Deserialize, derive_more::Display), serde(rename_all = "lowercase"), display(rename_all = "lowercase"))]
 pub enum Lifetime {
-    #[schemars(description = "Removed when it stops, or when its session's last connection closes.")]
+    #[schemars(description = "Remove when the container stops or the last session connection closes.")]
     #[schemars(transform = Annotation::Builder { name: "ephemeral", module: "zirbana", positional: vec![] })]
     Ephemeral,
-    #[schemars(description = "Removed once a time passes, which a stated condition renews.")]
+    #[schemars(description = "Remove when the lifetime expires. The renewal rule can extend it.")]
     #[schemars(transform = Annotation::Builder { name: "expiring", module: "zirbana", positional: vec!["time"] })]
     Expiring {
-        #[schemars(description = "Time until it is removed.")]
+        #[schemars(description = "Lifetime before automatic removal.")]
         time: Duration,
-        #[schemars(description = "What renews that time.")]
+        #[schemars(description = "Event that renews the container's lifetime.")]
         renew: Option<Renew>,
     },
-    #[schemars(description = "Removed by a stated act of a person alone.")]
+    #[schemars(description = "Keep until explicitly removed.")]
     #[schemars(transform = Annotation::Builder { name: "stable", module: "zirbana", positional: vec![] })]
     #[default]
     Stable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "What renews an expiring container's time.")]
+#[schemars(description = "Events that renew the lifetime of an expiring container.")]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Renew {
-    #[schemars(description = "An act through the engine, or traffic of the container.")]
+    #[schemars(description = "Renew on an engine operation or container traffic.")]
     Activity,
 }
 
@@ -94,7 +94,7 @@ pub enum Renew {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 #[expect(clippy::struct_field_names, reason = "Each field is the key of the `json-file` option it sets, `max-size` and `max-file`")]
 pub struct Logs {
-    #[schemars(description = "Size at which a file rotates: 50 MB unless stated.")]
+    #[schemars(description = "Log size before rotation. Defaults to 50 MB.")]
     pub max_size: Size = Size(NonZero::new(50_000_000).unwrap()),
     #[schemars(description = "Maximum number of files including the active log. By default only the active log remains.")]
     pub max_files: NonZero<u32> = NonZero::<u32>::MIN,

@@ -7,13 +7,13 @@ use nonempty_collections::{NEBTreeMap, nev};
 use rstest::rstest;
 use zirbana::app::process::{HttpPath, Once, Probe, Ready, Restart, Start, Supervision};
 use zirbana::errors::InvalidValue;
+use zirbana::hosting::ServiceKind;
 use zirbana::names::{Domain, Name};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, ZoneId};
 use zirbana::route::{Address, Route, Target};
-use zirbana::service::ServiceKind;
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::{AddressedRoute, placed};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::Hosting;
@@ -32,7 +32,7 @@ const SEARCH: &str = r#","containers":[{"id":"container:search","image":"busybox
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn backend(apps: &[String], environments: &[String]) -> Result<Document, DocumentError> {
-    decode(&format!(r#"{{"schema":"<version>","backend":"studio","forms":["cloudflare.r2","doppler.project"],"apps":[{}],"environments":[{}]}}"#, apps.join(","), environments.join(",")))
+    decode(&format!(r#"{{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","doppler.project"],"apps":[{}],"environments":[{}]}}"#, apps.join(","), environments.join(",")))
 }
 
 fn environment(name: &str, fields: &str) -> String { format!(r#"{{"id":"environment:{name}"{fields}}}"#) }
@@ -150,7 +150,7 @@ fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
 #[case::seven_using_all_observed_cpu_slots("", r#", "replicas":7"#, [3, 2, 2], [3, 2, 2])]
 #[case::two_when_another_host_has_no_capacity("", r#", "replicas":2"#, [1, 1, 0], [1, 1, 0])]
 fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &str, #[case] replicas: &str, #[case] capacity: [u32; 3], #[case] want: [usize; 3]) -> Result<(), Failure> {
-    let row = format!(r#","place":[{{"thing":{{"app":"app:portfolio","process":"work"}}{on}{replicas}}}]"#);
+    let row = format!(r#","place":[{{"workload":{{"app":"app:portfolio","process":"work"}}{on}{replicas}}}]"#);
     let document = backend(&[app("portfolio", r#","processes":{"work":{"cpus":1}}"#)], &[environment("production", &format!("{}{row}", machines(&["web", "edge", "box"])))])?;
     let environment = document.environments.first().ok_or(Failure::Environment)?;
     let mut evidence = observed(environment);
@@ -226,11 +226,11 @@ fn process_runs_as_its_writer_states_each_copy(#[case] source: &str, #[case] pro
 #[case::only_public_routes("", "", &[])]
 #[case::self_hosted_storage_on_a_different_machine(
     r#","needs":{"files":{"bucket":{}}}"#,
-    r#",{"thing":"bucket","on":"machine:box"}"#,
+    r#",{"workload":"bucket","on":"machine:box"}"#,
     &["box"]
 )]
 fn storage_proxy_follows_the_bucket_home(#[case] needs: &str, #[case] placement: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let rows = format!(r#","place":[{{"thing":{{"app":"app:portfolio","process":"web"}},"on":"machine:web"}},{{"thing":"container:search","on":"machine:box"}}{placement}]"#);
+    let rows = format!(r#","place":[{{"workload":{{"app":"app:portfolio","process":"web"}},"on":"machine:web"}},{{"workload":"container:search","on":"machine:box"}}{placement}]"#);
     let network = r#","networks":[{"name":"office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}]"#;
     let production = environment("production", &format!("{ZONE}{}{SEARCH}{network}{rows}", machines(&["web", "box"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{{"web":{{"port":3000}}}}{needs}"#))], &[production])?;
@@ -239,8 +239,8 @@ fn storage_proxy_follows_the_bucket_home(#[case] needs: &str, #[case] placement:
     let (web, box_host) = (machine("web")?, machine("box")?);
     evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (box_host.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let plan = solved(&document, environment, evidence)?;
-    let proxies = plan.resources.instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy).map(|instance| &instance.placed.form).collect::<Vec<_>>();
-    let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { member: Member::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, InvalidValue>>()?;
+    let proxies = plan.resources.instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy).map(|instance| &instance.placed.hosting).collect::<Vec<_>>();
+    let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { engine: ServiceEngine::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, InvalidValue>>()?;
     assert_eq!(proxies, expected_proxies.iter().collect::<Vec<_>>());
     let addresses = plan.routes.iter().map(|route| (route.address.fqdn.as_ref(), route.route.path.as_ref(), &route.route.target)).collect::<Vec<_>>();
     assert_eq!(addresses, [("example.com", None, &Target::Process(process("portfolio", "web")?))]);

@@ -26,6 +26,8 @@ pub enum RouteError {
     Query { host: String, path: String },
     #[error("HTTP route for {host}{path} appears more than once on {entry_point}")]
     Duplicate { host: String, path: String, entry_point: String },
+    #[error("HTTP route for {host}{path} has a response timeout of {timeout:?}, which is outside Traefik's duration range")]
+    Timeout { host: String, path: String, timeout: Duration },
     #[error("Traefik upstream {0} has no replacement address")]
     Upstream(String),
     #[error("could not write a Traefik configuration as TOML")]

@@ -17,7 +17,7 @@ pub struct Compute {
     pub zone: String,
     #[schemars(description = "The Compute Engine machine type name.")]
     pub machine_type: String,
-    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[schemars(description = "Credential variable prefix for Google Cloud.")]
     pub credential: Option<VariableName>,
 }
 
@@ -40,7 +40,7 @@ pub struct Launch {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "GoogleCloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region.")]
+#[schemars(rename = "GoogleCloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region, available for planning.")]
 pub struct CloudSql {
     #[schemars(description = "The Google Cloud project ID.")]
     pub project: String,
@@ -56,7 +56,7 @@ pub struct CloudSql {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "GoogleDnsZone")]
 pub struct DnsZone {
-    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
     pub id: ZoneId,
     pub project: String,
     #[schemars(description = "The managed zone name or ID inside the project.")]

@@ -109,6 +109,10 @@ pub struct MachineIdentity<'machine> {
     pub owner: Option<Uuid>,
 }
 
+impl<'machine> From<&'machine Observation<Instance>> for MachineIdentity<'machine> {
+    fn from(machine: &'machine Observation<Instance>) -> Self { Self { id: &machine.identity.id, immutable: &machine.identity.immutable, owner: machine.owner } }
+}
+
 // --- [REQUESTS]
 
 #[derive(Debug, Clone, Copy)]
@@ -131,7 +135,7 @@ pub struct NetworkAttachment {
 pub enum Change {
     Power(bool),
     Resize,
-    DiskRetention(DiskRetention),
+    DiskRetention(DiskDisposition),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -140,6 +144,21 @@ pub enum Change {
 pub enum DiskRetention {
     Retain,
     Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskDisposition {
+    pub boot: DiskRetention,
+    pub data: DiskRetention,
+}
+
+impl DiskDisposition {
+    #[must_use]
+    pub const fn uniform(retention: DiskRetention) -> Self { Self { boot: retention, data: retention } }
+
+    pub(crate) const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
+
+    fn is_settled(self, disks: &[MachineDisk]) -> bool { disks.iter().all(|disk| disk.retention == self.for_disk(disk)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +172,8 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    pub(crate) fn new(id: impl Into<String>, immutable: Option<String>, owner: Uuid, operation: impl Into<Option<Operation>>) -> Self {
+    #[must_use]
+    pub fn new(id: impl Into<String>, immutable: Option<String>, owner: Uuid, operation: impl Into<Option<Operation>>) -> Self {
         Self { id: Some(id.into()), immutable, owner, operation: operation.into(), awaiting: None }
     }
 }
@@ -172,6 +192,10 @@ pub trait MachineProvider: fmt::Debug + Send + Sync {
 
     async fn create(&self, request: &CreateRequest<'_>) -> Result<Receipt, ProviderError>;
 
+    fn create_is_idempotent(&self) -> bool { false }
+
+    async fn creation_account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
+
     async fn resume(&self, _: &CreateRequest<'_>, held: &Receipt) -> Result<Receipt, ProviderError> { Ok(held.clone()) }
 
     async fn find_creation(&self, _: Uuid, _: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> { Ok(None) }
@@ -186,8 +210,8 @@ pub trait MachineProvider: fmt::Debug + Send + Sync {
         Err(unsupported(self.scope(), machine, "changing its size is an order at this provider"))
     }
 
-    async fn retain_disks(&self, machine: &Observation<Instance>, _: DiskRetention, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(unsupported(self.scope(), machine, "deleting it deletes its boot disk"))
+    async fn retain_disks(&self, machine: &Observation<Instance>, _: DiskDisposition, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(unsupported(self.scope(), machine, "the provider fixes the disks' disposition on deletion"))
     }
 
     async fn delete(&self, machine: &Observation<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
@@ -211,6 +235,8 @@ impl Machines {
 
     pub async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> { self.0.read(id).await }
 
+    pub async fn observe(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> { self.0.scope().instance(lookup).await }
+
     pub async fn offer(&self, at: Timestamp) -> Result<Offer, ProviderError> { self.0.offer(at).await }
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.scope().status(operation).await }
@@ -219,17 +245,26 @@ impl Machines {
 
     pub async fn create(&self, request: &CreateRequest<'_>) -> Result<Receipt, ProviderError> { self.0.create(self.checked(request)?).await }
 
+    #[must_use]
+    pub fn create_is_idempotent(&self) -> bool { self.0.create_is_idempotent() }
+
+    pub async fn creation_account(&self) -> Result<Option<String>, ProviderError> { self.0.creation_account().await }
+
     pub async fn recover(&self, owner: Uuid, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
+        self.check_receipt(owner, held)?;
         match held {
             Some(Receipt { operation, immutable, awaiting: None, .. }) if operation.is_some() || immutable.is_some() => Ok(held.cloned()),
-            _ => match self.0.scope().instance(Lookup::Owner(owner)).await? {
+            _ => match self.observe(Lookup::Owner(owner)).await? {
                 Some(Observation { identity, .. }) if held.is_none_or(|held| held.awaiting.is_none()) => Ok(Some(Receipt::new(identity.id, Some(identity.immutable), owner, None))),
                 _ => self.0.find_creation(owner, held).await.map(|found| found.or_else(|| held.cloned())),
             },
         }
     }
 
-    pub async fn resume(&self, request: &CreateRequest<'_>, held: &Receipt) -> Result<Receipt, ProviderError> { self.0.resume(self.checked(request)?, held).await }
+    pub async fn resume(&self, request: &CreateRequest<'_>, held: &Receipt) -> Result<Receipt, ProviderError> {
+        self.check_receipt(request.owner, Some(held))?;
+        self.0.resume(self.checked(request)?, held).await
+    }
 
     pub async fn created(&self, receipt: &Receipt) -> Result<Option<Machine>, ProviderError> {
         let status = match &receipt.operation {
@@ -238,13 +273,21 @@ impl Machines {
         };
         let Some(id) = receipt.id.as_deref().filter(|_| status != Progress::Pending && receipt.awaiting.is_none()) else { return Ok(None) };
         let refused = |reason| ProviderError::configuration(self.provider(), id, reason);
-        match self.0.scope().instance(Lookup::Id(id)).await? {
+        match self.observe(Lookup::Id(id)).await? {
             Some(found) if found.owner.is_some_and(|owner| owner != receipt.owner) => Err(refused("it has another owner")),
             Some(found) if receipt.immutable.as_deref().is_some_and(|immutable| !is_same(self.provider(), immutable, &found.identity.immutable)) =>
                 Err(refused("it no longer has its recorded identity")),
-            Some(found) if found.ready && found.owner.is_some() => self.read(id).await,
+            Some(found) if found.ready && found.owner.is_some() => self
+                .read(id)
+                .await?
+                .map(|machine| is_same(self.provider(), &machine.id, &found.identity.immutable).then_some(machine).ok_or_else(|| refused("the machine changed while reading its connection details")))
+                .transpose(),
             _ => Ok(None),
         }
+    }
+
+    fn check_receipt(&self, owner: Uuid, held: Option<&Receipt>) -> Result<(), ProviderError> {
+        held.is_none_or(|receipt| receipt.owner == owner).ok_or_else(|| ProviderError::configuration(self.provider(), owner, "the creation receipt belongs to another owner"))
     }
 
     fn checked<'request>(&self, request: &'request CreateRequest<'request>) -> Result<&'request CreateRequest<'request>, ProviderError> {
@@ -256,7 +299,7 @@ impl Machines {
 
     pub async fn adopt(&self, machine: MachineIdentity<'_>) -> Result<Submission, ProviderError> {
         let owner = self.owner(machine)?;
-        let operation = match claimable(self.provider(), self.0.scope().instance(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner)? {
+        let operation = match claimable(self.provider(), self.observe(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner)? {
             Some(found) => self.0.adopt(&found, owner).await?,
             None => None,
         };
@@ -265,7 +308,7 @@ impl Machines {
 
     pub async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
         let owner = self.owner(machine)?;
-        claimable(self.provider(), self.0.scope().instance(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner).map(|unclaimed| unclaimed.is_none())
+        claimable(self.provider(), self.observe(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner).map(|unclaimed| unclaimed.is_none())
     }
 
     pub async fn update(&self, machine: MachineIdentity<'_>, change: Change, request: Uuid) -> Result<Submission, ProviderError> {
@@ -277,8 +320,7 @@ impl Machines {
             (Change::DiskRetention(_), Some(found)) if found.observed.power == PowerState::Deleting => None,
             (Change::DiskRetention(retention), Some(found)) => {
                 self.check_disks(&found, machine, retention).await?;
-                let is_settled = found.observed.disks.iter().all(|disk| disk.retention == retention);
-                if is_settled { None } else { self.0.retain_disks(&found, retention, request).await? }
+                if retention.is_settled(&found.observed.disks) { None } else { self.0.retain_disks(&found, retention, request).await? }
             }
             (Change::Resize, Some(found)) if self.0.matches_size(&found.observed.size, &found.observed.hardware) => None,
             (Change::Resize, Some(found)) if found.observed.power == PowerState::Stopped => self.0.resize(&found, request).await?,
@@ -292,13 +334,13 @@ impl Machines {
         Ok(Submission::new(machine.id, operation))
     }
 
-    pub async fn delete(&self, machine: MachineIdentity<'_>, retention: DiskRetention, request: Uuid) -> Result<Submission, ProviderError> {
+    pub async fn delete(&self, machine: MachineIdentity<'_>, retention: DiskDisposition, request: Uuid) -> Result<Submission, ProviderError> {
         let operation = match self.owned(machine).await? {
             None => None,
             Some(found) if found.observed.power == PowerState::Deleting => None,
             Some(found) => {
                 self.check_disks(&found, machine, retention).await?;
-                (found.observed.power == PowerState::Stopped && found.observed.disks.iter().all(|disk| disk.retention == retention))
+                (found.observed.power == PowerState::Stopped && retention.is_settled(&found.observed.disks))
                     .ok_or_else(|| ProviderError::configuration(self.provider(), machine.id, "it must be stopped, with every disk kept or deleted as requested"))?;
                 self.0.delete(&found, request).await?
             }
@@ -314,15 +356,15 @@ impl Machines {
 
     async fn owned(&self, machine: MachineIdentity<'_>) -> Result<Option<Observation<Instance>>, ProviderError> {
         self.owner(machine)?;
-        self.0.scope().instance(Lookup::Id(machine.id)).await?.map(|found| recorded(self.provider(), Some(found), (machine.id, machine.immutable), machine.owner)).transpose()
+        self.observe(Lookup::Id(machine.id)).await?.map(|found| recorded(self.provider(), Some(found), (machine.id, machine.immutable), machine.owner)).transpose()
     }
 
-    async fn check_disks(&self, found: &Observation<Instance>, machine: MachineIdentity<'_>, retention: DiskRetention) -> Result<(), ProviderError> {
-        let deleted = found.observed.disks.iter().filter(|_| retention == DiskRetention::Delete).filter_map(|disk| Some((disk.id.as_deref()?, disk.boot)));
+    async fn check_disks(&self, found: &Observation<Instance>, machine: MachineIdentity<'_>, retention: DiskDisposition) -> Result<(), ProviderError> {
+        let deleted = found.observed.disks.iter().filter(|disk| retention.for_disk(disk) == DiskRetention::Delete).filter_map(|disk| Some((disk.id.as_deref()?, disk.boot)));
         join_all(deleted.map(async |(id, boot)| {
             let disk = self.0.scope().disk(Lookup::Id(id)).await?;
             let is_exclusive =
-                disk.is_none_or(|disk| (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(self.provider(), &held.machine, machine.id)));
+                disk.is_some_and(|disk| (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(self.provider(), &held.machine, machine.id)));
             is_exclusive.ok_or_else(|| ProviderError::configuration(self.provider(), id, "deleting it with the machine would delete a disk of another owner or machine"))
         }))
         .await

@@ -186,6 +186,16 @@ impl OutboxRelay {
                 *known = names.into_iter().collect();
                 false
             });
+            if Instant::now() >= upkeep {
+                let relayed = sqlx::query_as::<_, (Uuid, Box<RawValue>)>(self.schema.sql("SELECT origin, jobs.relayed_positions($1::json) FROM jobs.installation"));
+                let (origin, relayed) = bounded(relayed.bind(local.get()).fetch_one(source)).await?;
+                let delete = sqlx::query_scalar::<_, i32>(schema.sql("SELECT jobs.delete_receipts($1, $2::json)")).bind(origin).bind(relayed.get());
+                let deleted = bounded(delete.fetch_one(&mut target)).await?;
+                if deleted == 0 {
+                    bounded(sqlx::query(self.schema.sql("SELECT jobs.receipts_pruned($1::json)")).bind(relayed.get()).execute(source)).await?;
+                }
+                upkeep = Instant::now() + if deleted > 0 { RETRY_INTERVAL } else { REQUEST_LIMIT };
+            }
             let read = sqlx::query_as::<_, (Box<RawValue>, bool, bool)>(self.schema.sql(
                 "WITH batch AS MATERIALIZED (SELECT jobs.read_outbox($1::json) AS message)
                  SELECT message, coalesce((message->>'regressed')::boolean, false), json_array_length(message->'rows') > 0 FROM batch",
@@ -204,13 +214,6 @@ impl OutboxRelay {
                 if delivered + conflicts > 0 {
                     continue;
                 }
-            }
-            if Instant::now() >= upkeep {
-                let relayed = sqlx::query_as::<_, (Uuid, Box<RawValue>)>(self.schema.sql("SELECT origin, jobs.relayed_positions() FROM jobs.installation"));
-                let (origin, relayed) = bounded(relayed.fetch_one(source)).await?;
-                let delete = sqlx::query_scalar::<_, i32>(schema.sql("SELECT jobs.delete_receipts($1, $2::json)")).bind(origin).bind(relayed.get());
-                let deleted = bounded(delete.fetch_one(&mut target)).await?;
-                upkeep = Instant::now() + if deleted > 0 { RETRY_INTERVAL } else { REQUEST_LIMIT };
             }
             tokio::select! {
                 _ = timeout_at(upkeep, sends.changed()) => {}

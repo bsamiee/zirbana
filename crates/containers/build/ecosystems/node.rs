@@ -8,7 +8,7 @@ use nodejs_semver::{Range, Version, VersionParts};
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
 
-use crate::definition::{Steps, Workspace, cached, packaged, quote};
+use crate::definition::{Steps, Workspace, packaged};
 use crate::ecosystems::{BuildInputs, EcosystemError, IMAGES, Input, Tool, decode, in_repository, join};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -108,20 +108,21 @@ fn exact(text: &str) -> Option<Version> {
     Some(Version::new(major, minor, patch, pre_release, Vec::new()))
 }
 
-pub(crate) fn steps(Workspace { folder, member, root }: Workspace<'_>, inputs: &BuildInputs) -> Steps {
+pub(crate) fn steps(Workspace { folder, member, root }: Workspace<'_>, inputs: &BuildInputs) -> Result<Steps, shlex::QuoteError> {
     const OUT: &str = "/out";
     const STORE: &str = "/store";
-    let filter = if member.is_empty() { ".".to_owned() } else { quote(&format!("./{member}")).into_owned() };
+    let filter = if member.is_empty() { ".".to_owned() } else { shlex::try_quote(&format!("./{member}"))?.into_owned() };
     let standalone = member.is_empty() && !inputs.files.contains(&join(&inputs.root, "pnpm-workspace.yaml"));
     let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
-    Steps {
+    Ok(Steps {
         prelude: inputs.images.package_manager.as_ref().map(|manager| format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN npm install --global pnpm@{manager}")),
-        install: Some(cached(&[STORE], &format!("pnpm fetch --prefer-offline --store-dir {STORE}"))),
-        prepare: Some(cached(&[STORE], &format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}"))),
+        install: Some(format!("pnpm fetch --prefer-offline --store-dir {STORE}")),
+        prepare: Some(format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}")),
+        stores: &[STORE],
         build: Some(format!("pnpm --filter {filter} run --if-present build")),
-        package: Some(cached(&[STORE], &format!("{package} --prefer-offline --store-dir {STORE}"))),
+        package: Some(format!("{package} --prefer-offline --store-dir {STORE}")),
         output: in_repository(folder),
         runtime: packaged(if standalone { root } else { OUT }),
         ..
-    }
+    })
 }

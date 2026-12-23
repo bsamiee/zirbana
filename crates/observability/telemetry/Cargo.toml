@@ -39,10 +39,11 @@ export = [
     "opentelemetry-proto/gen-tonic",
     "tokio/time",
 ]
-prometheus = ["dep:hex", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt"]
+prometheus = ["dep:hex", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt", "tokio/time"]
 receive = [
     "storage",
     "dep:axum",
+    "dep:negotiator",
     "dep:prometheus-client",
     "dep:tonic",
     "dep:tonic-types",
@@ -68,6 +69,7 @@ futures = { workspace = true, features = ["alloc", "async-await"], optional = tr
 hex = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde", "std"] }
+negotiator = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
@@ -86,7 +88,7 @@ thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tonic = { workspace = true, features = ["tls-native-roots", "tls-aws-lc", "gzip"], optional = true }
 tonic-types = { workspace = true, optional = true }
-tower-http = { workspace = true, features = ["decompression-gzip", "timeout"], optional = true }
+tower-http = { workspace = true, features = ["decompression-gzip", "limit"], optional = true }
 tracing = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 

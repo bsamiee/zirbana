@@ -183,7 +183,7 @@ pub async fn prepare<E: core::error::Error + Send + Sync + 'static>(
             match change {
                 Change::Install => {
                     let script = installer().await.map_err(|source| machine.failed(format!("fetch Docker installer for {minimum}"), Some(Box::new(source))))?;
-                    machine.exec(["sh", "-s", "--", "--version", &minimum.to_string()], &script, Privilege::Root).await?;
+                    machine.install_packages(&["sh", "-s", "--", "--version", &minimum.to_string()], &script).await?;
                 }
                 Change::Start => drop(machine.exec(["sh", "-c", START], &[], Privilege::Root).await?),
                 Change::AddToGroup => drop(machine.exec(["sh", "-c", JOIN, "sh", group, &machine.user().await?], &[], Privilege::Root).await?),

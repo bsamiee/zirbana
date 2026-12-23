@@ -42,6 +42,12 @@ type Reply = { readonly id: number | null } & ({ readonly result: unknown } | { 
 
 type Ask = (method: 'fixture' | 'release', params: object) => Promise<unknown>;
 
+interface Session {
+    users: number;
+    readonly ask: Ask;
+    readonly close: () => void;
+}
+
 export class FixtureError extends Error {
     override readonly name = 'FixtureError';
     readonly code: number;
@@ -70,7 +76,7 @@ const parse = (line: string): Reply | undefined => {
     }
 };
 
-const attach = (engine: Engine): Ask => {
+const attach = (engine: Engine): Session => {
     const child = engine.start(['internal', 'hold'], { stdio: ['pipe', 'pipe', 'inherit'] });
     const waiting = new Map<number | null, PromiseWithResolvers<unknown>>();
     let asked = 0;
@@ -88,7 +94,7 @@ const attach = (engine: Engine): Ask => {
     const end = (cause: Error): void => {
         if (ended !== undefined) return;
         ended = cause;
-        sessions.delete(engine);
+        if (sessions.get(engine) === session) sessions.delete(engine);
         for (const answered of waiting.values()) answered.reject(cause);
         waiting.clear();
         child.stdin.end();
@@ -110,18 +116,26 @@ const attach = (engine: Engine): Ask => {
         keepAlive();
     });
     const attached = answer();
-    return async (method, params) => {
-        await attached;
-        if (ended !== undefined) throw ended;
-        const id = asked;
-        const answered = answer();
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-        return answered;
+    const session: Session = {
+        users: 0,
+        close: () => end(new Error('The fixture session is closed')),
+        ask: async (method, params) => {
+            await attached;
+            if (ended !== undefined) throw ended;
+            const id = asked;
+            const answered = answer();
+            child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+            return answered;
+        },
     };
+    return session;
 };
 
-const allocates = (value: unknown): value is { readonly handle: number; readonly values: Values } =>
-    held(value) && typeof value['handle'] === 'number' && held(value['values']) && Object.values(value['values']).every((text) => typeof text === 'string');
+const allocates = (value: unknown): value is { readonly handle: number; readonly values?: unknown } =>
+    held(value) && typeof value['handle'] === 'number' && Number.isSafeInteger(value['handle']) && value['handle'] > 0;
+
+const hasValues = (value: unknown): value is Values =>
+    held(value) && !Array.isArray(value) && Object.values(value).every((text) => typeof text === 'string');
 
 const relationalDatabase = (values: Values): RelationalDatabase => {
     const text = (name: string): string => {
@@ -129,16 +143,23 @@ const relationalDatabase = (values: Values): RelationalDatabase => {
         if (value === undefined) throw new TypeError(`The engine gave the database no ${name}`);
         return value;
     };
+    const port = text('PORT');
+    const tls = text('TLS');
+    const number = Number(port);
+    if (!Number.isInteger(number) || number < 1 || number > 65_535 || String(number) !== port) {
+        throw new TypeError('The engine returned an invalid database port');
+    }
+    if (tls !== 'true' && tls !== 'false') throw new TypeError('The engine returned an invalid database TLS value');
     const database = {
         host: text('HOST'),
-        port: Number(text('PORT')),
+        port: number,
         user: text('USER'),
         password: text('PASSWORD'),
         database: text('DATABASE'),
         url: text('URL'),
         poolUrl: text('POOL_URL'),
         readUrl: text('READ_URL'),
-        tls: text('TLS') === 'true',
+        tls: tls === 'true',
     };
     const value = (): RelationalDatabase => ({ ...database, password: '<hidden>', url: '<hidden>', poolUrl: '<hidden>', readUrl: '<hidden>' });
     return Object.defineProperties(database, { toJSON: { value }, [inspect.custom]: { value } });
@@ -148,7 +169,7 @@ const relationalDatabase = (values: Values): RelationalDatabase => {
 
 const local = new Engine();
 
-const sessions = new WeakMap<Engine, Ask>();
+const sessions = new WeakMap<Engine, Session>();
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 
@@ -156,21 +177,36 @@ export function fixture<Resource extends object>(source: Fixture<Resource>, opti
 export function fixture(source: DatabaseRequest, options?: FixtureOptions): Promise<RelationalDatabase & AsyncDisposable>;
 export async function fixture(source: DatabaseRequest | Fixture<object>, { engine = local, instance }: FixtureOptions = {}): Promise<object> {
     const { request, read } = 'read' in source ? source : { request: source, read: relationalDatabase };
-    const ask = sessions.get(engine) ?? attach(engine);
-    sessions.set(engine, ask);
-    const allocated = await ask('fixture', { request, instance });
-    if (!allocates(allocated)) throw new TypeError(`The engine answered a fixture with ${inspect(allocated)}`);
+    const session = sessions.get(engine) ?? attach(engine);
+    sessions.set(engine, session);
+    session.users++;
+    const leave = (): void => {
+        if (--session.users === 0) session.close();
+    };
+    const { handle, values } = await session.ask('fixture', { request, instance }).then((value) => {
+        if (!allocates(value)) throw new TypeError('The engine returned no fixture handle');
+        return value;
+    }).catch((cause: unknown) => {
+        leave();
+        throw cause;
+    });
     let releasing: Promise<unknown> | undefined;
     const release = async (): Promise<void> => {
-        releasing ??= ask('release', { handle: allocated.handle }).catch((cause: unknown) => {
+        releasing ??= session.ask('release', { handle }).then(leave, (cause: unknown) => {
             releasing = undefined;
             throw cause;
         });
         await releasing;
     };
-    await using allocation = new AsyncDisposableStack();
-    allocation.defer(release);
-    const resource = read(allocated.values);
-    allocation.move();
-    return Object.freeze(Object.defineProperties(Object.create(Reflect.getPrototypeOf(resource)) as object, { ...Object.getOwnPropertyDescriptors(resource), [Symbol.asyncDispose]: { value: release } }));
+    try {
+        if (!hasValues(values)) throw new TypeError('The engine returned invalid fixture values');
+        const resource = read(values);
+        return Object.freeze(Object.defineProperties(Object.create(Reflect.getPrototypeOf(resource)) as object, { ...Object.getOwnPropertyDescriptors(resource), [Symbol.asyncDispose]: { value: release } }));
+    } catch (cause) {
+        await release().catch((cleanup: unknown) => {
+            leave();
+            throw new AggregateError([cause, cleanup], 'Fixture reading and release failed');
+        });
+        throw cause;
+    }
 }

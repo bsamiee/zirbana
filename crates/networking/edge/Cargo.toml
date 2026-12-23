@@ -15,7 +15,7 @@ doctest = false
 bench = false
 
 [features]
-cloudflare = ["dep:itertools", "dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:url", "dep:zirbana-accounts", "zirbana-accounts/cloudflare"]
+cloudflare = ["dep:itertools", "dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:url", "dep:uuid", "dep:zirbana-accounts", "zirbana-accounts/cloudflare"]
 
 [dependencies]
 itertools = { workspace = true, features = ["use_std"], optional = true }
@@ -24,7 +24,7 @@ secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-uuid = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde"], optional = true }
 
 zirbana-accounts = { workspace = true, optional = true }
 

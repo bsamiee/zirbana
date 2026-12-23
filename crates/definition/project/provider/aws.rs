@@ -17,7 +17,7 @@ pub struct Ec2 {
     pub region: String,
     #[schemars(description = "An Availability Zone in that region. Omit it to discover all zone offerings.")]
     pub zone: Option<String>,
-    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[schemars(description = "Credential variable prefix for the AWS account.")]
     pub credential: Option<VariableName>,
 }
 
@@ -41,7 +41,7 @@ pub struct Launch {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "AwsRds", description = "Amazon RDS for PostgreSQL in an AWS region.")]
+#[schemars(rename = "AwsRds", description = "Amazon RDS for PostgreSQL in an AWS region, available for planning.")]
 pub struct Rds {
     #[schemars(description = "The AWS region.")]
     pub region: String,
@@ -65,7 +65,7 @@ pub struct S3 {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route53Zone {
-    #[schemars(description = "The identity of the zone, including its domain.", transform = Annotation::Identity)]
+    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
     pub id: ZoneId,
     #[schemars(description = "The Route 53 hosted zone ID, which distinguishes zones with the same domain.")]
     pub hosted_zone: String,

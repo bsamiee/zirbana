@@ -15,6 +15,7 @@ use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
 use zirbana_machine::Machine;
+use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
@@ -62,26 +63,36 @@ pub fn stopped(home: EngineHome<'_>) -> DockerError {
     }
 }
 
-pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
-    let observing = connect(home).await?.map(async |docker| docker.daemon().await.map(|daemon| (docker, daemon)));
+pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> { observed(connect(home).await?).await }
+
+async fn observed(connection: Option<Docker>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
+    let observing = connection.map(async |docker| docker.daemon().await.map(|daemon| (docker, daemon)));
     Ok(OptionFuture::from(observing).await.transpose()?)
 }
 
 pub(crate) async fn docker(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
     match SYSTEM {
-        Os::Linux if endpoint(home)?.is_none() && !is_answered(home).await? => {
-            let installation = Installation::observe(&Machine::Local, GROUP).await?;
-            let release = installation.release.clone().unwrap_or(RELEASE);
-            let fetch = async || INSTALLER.read(&reqwest::Client::new()).await;
-            prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await.map_err(DriverError::from)?;
-            match (installation.membership, is_answered(home).await) {
-                (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
-                (_, answered) => {
-                    answered?;
-                    observe(home).await
-                }
-            }
-        }
+        Os::Linux if endpoint(home)?.is_none() && !is_answered(home).await? =>
+            Machine::Local
+                .while_locked(
+                    &EngineHome::System.path(Location::InstallLock),
+                    Privilege::Root,
+                    async {
+                        if is_answered(home).await? {
+                            return observe(home).await;
+                        }
+                        let installation = Installation::observe(&Machine::Local, GROUP).await?;
+                        let release = installation.release.clone().unwrap_or(RELEASE);
+                        let fetch = async || INSTALLER.read(&reqwest::Client::new()).await;
+                        prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await.map_err(DriverError::from)?;
+                        match (installation.membership, connect(home).await) {
+                            (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
+                            (_, answered) => observed(answered?).await,
+                        }
+                    },
+                    DeploymentError::from,
+                )
+                .await,
         Os::Linux | Os::Macos => observe(home).await,
     }
 }
@@ -161,9 +172,12 @@ pub(crate) async fn prepare_guest(document: &Document, client: &crate::host::Hos
     let home = EngineHome::User(&client.home);
     let managed = SYSTEM == Os::Macos && endpoint(home)?.is_none();
     let lock = OptionFuture::from(managed.then(|| crate::host::lock(home.path(Location::GuestLock), Access::Exclusive))).await.transpose()?;
+    if managed {
+        manager(Machine::Local, &client.home).recover(&service_name("lima"), bound).await?;
+    }
     let change = match needed(document, client, needs).await {
-        Err(DriverError::Lima(LimaError::NotInstalled { .. })) if needs => {
-            Lima::install(&reqwest::Client::new(), &home.path(Location::Data)).await?;
+        Err(DriverError::Lima(LimaError::NotInstalled { .. })) => {
+            Lima::install(&reqwest::Client::new(), &home.path(Location::LimaRelease)).await?;
             needed(document, client, needs).await?
         }
         change => change?,
@@ -173,10 +187,11 @@ pub(crate) async fn prepare_guest(document: &Document, client: &crate::host::Hos
 
 pub(crate) async fn start_guest(document: &Document, client: &crate::host::Host, change: Option<&Change>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let Some(change) = change.filter(|change| !matches!(change, Change::Unchanged)) else { return Ok(()) };
-    let home = EngineHome::User(&client.home);
+    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
+    let home = EngineHome::User(&canonical);
     manager(Machine::Local, &client.home).apply(&agent(client, None).await?, bound).await?;
     let http = reqwest::Client::new();
-    Lima::install(&http, &home.path(Location::Data)).await?;
+    Lima::install(&http, &home.path(Location::LimaRelease)).await?;
     let installing = matches!(change, Change::Create).then(|| INSTALLER.read(&http));
     let installer = OptionFuture::from(installing).await.transpose().map_err(LimaError::from)?.map(String::from_utf8_lossy_owned);
     let configuration = Configuration { provision: installer.map_or_default(provision), ..configuration(&document.local.docker) };
@@ -193,7 +208,8 @@ pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>
     match SYSTEM {
         Os::Macos if endpoint(home)?.is_none() => {
             let services = manager(Machine::Local, &client.home);
-            let agent = login_service(home)?;
+            let canonical = fs_err::tokio::canonicalize(&client.home).await?;
+            let agent = login_service(EngineHome::User(&canonical))?;
             let ServiceId { name, scope } = &agent.id;
             let files = services.machine.read_all([services.unit_path(&agent.id, agent.start).as_path()], (*scope).into()).await?;
             let shown = services.status(*scope, name).await?;

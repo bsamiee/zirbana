@@ -1,7 +1,6 @@
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::directories;
 
@@ -16,16 +15,6 @@ pub enum Access {
 #[derive(Debug)]
 pub struct Lock {
     _file: File,
-    path: PathBuf,
-    access: Access,
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        if self.access == Access::Exclusive {
-            drop(fs_err::remove_file(&self.path));
-        }
-    }
 }
 
 impl Lock {
@@ -35,20 +24,16 @@ impl Lock {
             Access::Shared => file.lock_shared(),
             Access::Exclusive => file.lock(),
         }?;
-        if file.metadata()?.nlink() == 0 { Self::acquire(path, access) } else { Ok(Self { _file: file, path: path.to_owned(), access }) }
+        Ok(Self { _file: file })
     }
 
     pub fn try_acquire(path: &Path, access: Access) -> io::Result<Option<Self>> {
         let file = open(path)?;
-        match granted(&file, access)? {
-            false => Ok(None),
-            true if file.metadata()?.nlink() == 0 => Self::try_acquire(path, access),
-            true => Ok(Some(Self { _file: file, path: path.to_owned(), access })),
-        }
+        Ok(granted(&file, access)?.then_some(Self { _file: file }))
     }
 
     pub fn is_held(path: &Path) -> io::Result<bool> {
-        match fs_err::File::open(path) {
+        match fs_err::OpenOptions::new().read(true).write(true).open(path) {
             Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(false),
             opened => granted(opened?.file(), Access::Exclusive).map(|granted| !granted),
         }

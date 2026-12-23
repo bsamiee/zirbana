@@ -3,33 +3,42 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
+use sqlx::error::DatabaseError;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, Scope};
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, Owner};
+use zirbana_docker::Docker;
 use zirbana_jobs::postgres::OutboxRelay;
-use zirbana_jobs::postgres::schema::Schema;
+use zirbana_jobs::postgres::schema::{RelayWork, Schema};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Generated;
+use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
-use zirbana_placement::services::{Home, Instance};
+use zirbana_placement::services::{DeliveryMode, Instance};
 use zirbana_postgres::Endpoints;
 
+use crate::containers::with_loopback;
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
-use crate::record::Record;
+use crate::record::{InstanceRecord, Record};
+use crate::services::postgres::{endpoints, recorded_roles};
 use crate::{DeploymentError, DriverError};
 
 pub const VARIABLE: &str = "ZIRBANA_OUTBOX_RELAY";
 const SERVICE: &str = "daemon:outbox-relay";
 
 #[derive(Debug)]
-pub(crate) struct Routes(BTreeMap<(Name, String), BTreeSet<(Name, String)>>);
+pub(crate) struct Routes {
+    bindings: BTreeMap<(Name, String), BTreeSet<(Name, String)>>,
+    postgres: BTreeSet<Name>,
+}
 
 #[derive(Deserialize, Serialize)]
 struct Binding {
@@ -43,40 +52,86 @@ struct Binding {
 fn expose<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(value.expose_secret()) }
 
 pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, DeploymentError> {
-    let databases = instances.iter().flat_map(|instance| instance.shares.iter().filter(|share| share.kind.work().next().is_some()).map(move |share| (instance, share)));
+    let databases = instances.iter().flat_map(|instance| instance.shares.iter().filter(|share| share.kind.messages().next().is_some()).map(move |share| (instance, share)));
     let index = databases
         .clone()
-        .flat_map(|(instance, share)| share.kind.work().filter_map(move |row| matches!(row.home, Home::Here { .. }).then_some((&row.name, (instance.name(), share.spelling.as_str())))))
+        .flat_map(|(instance, share)| {
+            share.kind.messages().filter_map(move |row| matches!(row.delivery, DeliveryMode::Stored { .. }).then_some((&row.name, (instance.name(), share.native_name.as_str()))))
+        })
         .collect::<BTreeMap<_, _>>();
-    databases
+    let bindings = databases
         .map(|(instance, share)| {
             let homes = share
                 .kind
-                .work()
-                .filter(|row| matches!(row.home, Home::There(_)))
+                .messages()
+                .filter(|row| matches!(row.delivery, DeliveryMode::Forwarded(_)))
                 .map(|row| {
-                    index.get(&row.name).map(|&(home, spelling)| (home.clone(), spelling.to_owned())).ok_or_else(|| DeploymentError::Unsupported {
+                    index.get(&row.name).map(|&(home, native_name)| (home.clone(), native_name.to_owned())).ok_or_else(|| DeploymentError::Unsupported {
                         target: target.clone(),
                         reason: format!("PostgreSQL work {} needs its home database on the same machine as {}", row.name, share.owner),
                     })
                 })
                 .collect::<Result<_, _>>()?;
-            Ok(((instance.name().clone(), share.spelling.clone()), homes))
+            Ok::<_, DeploymentError>(((instance.name().clone(), share.native_name.clone()), homes))
         })
-        .collect::<Result<_, _>>()
-        .map(Routes)
+        .collect::<Result<_, _>>()?;
+    let postgres = instances.iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(|instance| instance.name().clone()).collect();
+    Ok(Routes { bindings, postgres })
 }
 
 impl Routes {
-    pub(crate) const fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn historical<'record>(&'record self, record: &'record Record) -> impl Iterator<Item = (InstanceRecord<'record>, Vec<String>)> {
+        self.postgres.iter().filter_map(|name| {
+            let stored = record.stored(name).ok()?;
+            let databases = recorded_roles(&[], stored.instance)
+                .into_iter()
+                .filter_map(|(database, roles)| stored.instance.share_secret(roles.additional.first()?, Generated::Password).is_some().then_some(database))
+                .collect::<Vec<_>>();
+            (!databases.is_empty()).then_some((stored, databases))
+        })
+    }
+
+    pub(crate) fn needs_engine(&self, record: &Record) -> bool { !self.bindings.is_empty() || self.historical(record).next().is_some() }
+
+    pub(crate) async fn retain(&mut self, docker: &Docker, record: &Record, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+        let observed = stream::iter(self.historical(record))
+            .map(async |(stored, databases)| relay_work(docker, stored, databases).await)
+            .buffered(bound.get())
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .flatten()
+            .collect::<BTreeMap<_, _>>();
+        for (source, work) in &observed {
+            if work.local || !work.outbound.is_empty() {
+                let homes = self.bindings.entry(source.clone()).or_default();
+                for (queue, application) in &work.outbound {
+                    let receivers = observed.iter().filter_map(|(home, state)| {
+                        let Owner::App { app, .. } = record.instances.get(&home.0)?.share_owner(&home.1)? else { return None };
+                        (home != source && app.name().as_ref() == application.as_str() && state.receivers.contains(queue)).then_some(home)
+                    });
+                    let home = receivers.clone().filter(|home| homes.contains(*home)).exactly_one().ok().or_else(|| receivers.exactly_one().ok());
+                    match home {
+                        Some(home) => {
+                            homes.insert(home.clone());
+                        }
+                        None => tracing::warn!(queue, application, database = %source.1, "Outbox records remain in the source because their destination is unavailable"),
+                    }
+                }
+            }
+        }
+        let destinations = self.bindings.values().flatten().cloned().collect::<BTreeSet<_>>();
+        destinations.into_iter().for_each(|home| _ = self.bindings.entry(home).or_default());
+        Ok(())
+    }
 
     fn bound(&self, record: &Record) -> Result<Vec<Binding>, DeploymentError> {
-        self.0
+        self.bindings
             .iter()
             .map(|((instance, database), targets)| {
                 let stored = record.stored(instance)?;
                 let password = stored.credential(&engine_role(database, EngineRole::Mover), Generated::Password)?.clone();
-                let homes = targets.iter().map(|(home, spelling)| Ok((record.stored(home)?.port(PORT)?, spelling.clone()))).collect::<Result<_, DeploymentError>>()?;
+                let homes = targets.iter().map(|(home, native_name)| Ok((record.stored(home)?.port(PORT)?, native_name.clone()))).collect::<Result<_, DeploymentError>>()?;
                 Ok(Binding { port: stored.port(PORT)?, database: database.clone(), password, homes })
             })
             .collect()
@@ -110,6 +165,34 @@ impl Routes {
         };
         Ok(Some(daemon))
     }
+}
+
+async fn relay_work(docker: &Docker, stored: InstanceRecord<'_>, databases: Vec<String>) -> Result<Vec<((Name, String), RelayWork)>, DriverError> {
+    let endpoints = endpoints(stored)?;
+    with_loopback(docker, endpoints.server, async |server| {
+        let endpoints = Endpoints { server, ..endpoints };
+        let schema = Schema::default();
+        let mut observed = Vec::new();
+        for database in databases {
+            let found = Box::pin(endpoints.with_session(&database, async |connection| {
+                let work = match schema.is_installed(&mut *connection).await {
+                    Ok(true) => schema.relay_work(connection).await.map(Some),
+                    Ok(false) => Ok(None),
+                    Err(source) => Err(source),
+                };
+                Ok(work)
+            }))
+            .await;
+            let work = match found {
+                Ok(work) => work.map_err(|source| DriverError::Queues { database: database.clone(), source })?,
+                Err(source) if source.query().and_then(sqlx::Error::as_database_error).and_then(DatabaseError::code).as_deref() == Some("3D000") => None,
+                Err(source) => return Err(source.into()),
+            };
+            observed.extend(work.map(|work| ((stored.name.clone(), database), work)));
+        }
+        Ok(observed)
+    })
+    .await
 }
 
 pub(crate) struct Maintenance {

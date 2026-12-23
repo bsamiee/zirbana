@@ -20,10 +20,10 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::aws::{read_error, write_error};
+use zirbana_accounts::aws::{account_id, read_error, write_error};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
+use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
 use crate::cloud_init::user_data;
 use crate::disks::Disk;
 use crate::hardware::{Hardware, architecture};
@@ -87,7 +87,7 @@ impl Scope for Region {
             _ => self.instance(lookup).await.map(|found| match (&effect, &found) {
                 (Effect::Power(running), Some(found)) => found.observed.power == if *running { PowerState::Running } else { PowerState::Stopped },
                 (Effect::Resize(size), Some(found)) => found.observed.size == *size,
-                (Effect::DiskRetention(retention), Some(found)) => found.observed.disks.iter().all(|disk| disk.retention == *retention),
+                (Effect::DiskRetention(retention), Some(found)) => retention.is_settled(&found.observed.disks),
                 _ => effect.is_reached(found.as_ref()),
             }),
         }
@@ -108,7 +108,7 @@ pub(crate) enum Effect {
     Adopt(Uuid),
     Power(bool),
     Resize(String),
-    DiskRetention(DiskRetention),
+    DiskRetention(DiskDisposition),
     Grow(i32),
     Attach(String),
     Detach(String),
@@ -151,6 +151,10 @@ pub struct Launch {
 
 #[async_trait(?Send)]
 impl MachineProvider for Machines {
+    fn create_is_idempotent(&self) -> bool { true }
+
+    async fn creation_account(&self) -> Result<Option<String>, ProviderError> { account_id(&self.region.config).await.map(Some) }
+
     fn scope(&self) -> &dyn Scope { &self.region }
 
     fn matches_size(&self, size: &str, _: &Hardware) -> bool { self.instance_type == size }
@@ -233,11 +237,11 @@ impl MachineProvider for Machines {
         Ok(Some(Effect::Resize(self.instance_type.clone()).on(id)))
     }
 
-    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskRetention, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskDisposition, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
-        let changed = machine.observed.disks.iter().filter(|disk| disk.retention != retention).map(|disk| {
+        let changed = machine.observed.disks.iter().map(|disk| (disk, retention.for_disk(disk))).filter(|(disk, wanted)| disk.retention != *wanted).map(|(disk, wanted)| {
             let device = disk.interface.clone().filter(|_| disk.id.is_some()).ok_or_else(|| refused(id, "the provider deletes its boot storage with it"))?;
-            let ebs = EbsInstanceBlockDeviceSpecification::builder().delete_on_termination(retention == DiskRetention::Delete).build();
+            let ebs = EbsInstanceBlockDeviceSpecification::builder().delete_on_termination(wanted == DiskRetention::Delete).build();
             Ok(InstanceBlockDeviceMappingSpecification::builder().device_name(device).ebs(ebs).build())
         });
         let changed = changed.collect::<Result<Vec<_>, ProviderError>>()?;

@@ -4,7 +4,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
+use proptest::prelude::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
@@ -17,11 +17,11 @@ use super::fixtures::{FREE, requested, roles, server, spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const LIMITS: &str = "max_client_conn = 985\n\n[users]\n\
-                      blog_db = pool_size=1 max_user_connections=1 max_user_client_connections=327\n\
+const LIMITS: &str = "max_client_conn = 984\n\n[users]\n\
+                      blog_db = pool_size=2 max_user_connections=2 max_user_client_connections=328\n\
                       blog_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                       postgres = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
-                      shop_db = pool_size=1 max_user_connections=1 max_user_client_connections=654\n\
+                      shop_db = pool_size=1 max_user_connections=1 max_user_client_connections=653\n\
                       shop_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -46,7 +46,7 @@ fn role_limits(changes: &[DatabaseChange]) -> BTreeMap<&str, i32> {
 #[case::above_postgresql_maximum(&[1], 11, Some(u64::MAX), None, &[(Some(3), Some(1_073_741_824))])]
 #[case::full_disk(&[1], 11, Some(0), Some((3, 524_288)), &[(None, Some(0))])]
 #[case::unobserved_disk_preserves_the_existing_limit(&[1], 11, None, Some((3, 524_288)), &[(None, None)])]
-#[case::weighted_by_replicas(&[2, 0], 20, Some(FREE), None, &[(Some(6), Some(262_144)), (Some(2), Some(262_144))])]
+#[case::weighted_by_replicas(&[2, 0], 20, Some(FREE), None, &[(Some(6), Some(262_144)), (Some(3), Some(262_144))])]
 #[case::enough_for_the_pool_and_four_direct_connections(&[4], 17, Some(FREE), None, &[(Some(6), Some(524_288))])]
 #[case::already_bounded(&[1], 11, Some(FREE), Some((3, 1_048_576)), &[(None, None)])]
 fn temporary_disk_limits_follow_the_connection_budget(
@@ -133,7 +133,7 @@ proptest! {
         prop_assert_eq!(actual, expected, "shares {:?}, {} connections", shares, max_connections);
         let admitted = limits.values().copied().map(i64::from).sum::<i64>() + 1 + admin_clients;
         let ceiling = i64::from(max_connections - reserved_connections);
-        prop_assert!((ceiling - i64::try_from(shares.len())? + 1..=ceiling).contains(&admitted), "{admitted} sessions over {ceiling} connections, for {shares:?}");
+        prop_assert_eq!(admitted, ceiling, "{} sessions for {} connections, with {:?}", admitted, ceiling, shares);
     }
 }
 
@@ -148,7 +148,7 @@ fn a_database_takes_its_stated_reserve_and_share_of_the_disk() -> Result<(), Box
         _ => None,
     });
     assert_eq!((connections.get("shop_db_read"), connections.get("blog_db_read")), (Some(&7), Some(&3)), "one pooled session, one for each replica and the reserve");
-    assert_eq!(connections.get("shop_db").zip(connections.get("blog_db")).map(|(larger, smaller)| larger - smaller), Some(4));
+    assert_eq!(connections.get("shop_db").zip(connections.get("blog_db")).map(|(larger, smaller)| larger - smaller), Some(3));
     assert_eq!(bounds.collect::<BTreeMap<_, _>>(), [("shop_db", 32_768), ("blog_db", 131_072)].into());
     Ok(())
 }
@@ -164,12 +164,12 @@ fn pg_bouncer_configuration_changes_when_a_single_role_limit_differs(#[case] sho
     let wanted = [requested(&shop), DatabaseSpec { replicas: 0, ..requested(&blog) }];
     let limits = |connections, clients| UserLimits { pool_size: 1, connections, clients };
     let active = shop_connections.map(|connections| PoolerLimits {
-        clients: 985,
+        clients: 984,
         users: [
-            ("blog_db", limits(1, 327)),
+            ("blog_db", UserLimits { pool_size: 2, connections: 2, clients: 328 }),
             ("blog_db_read", limits(1, 1)),
             ("postgres", limits(1, 1)),
-            ("shop_db", limits(connections, 654)),
+            ("shop_db", limits(connections, 653)),
             ("shop_db_read", limits(1, 1)),
             ("retired_db", limits(1, 9)),
         ]

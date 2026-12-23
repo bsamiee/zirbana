@@ -1,12 +1,13 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
-use hmac_sha256::Hash;
+use jiff::Timestamp;
+use rand::RngExt;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
-use uuid::Builder;
+use uuid::{Builder, Version};
 use zirbana::environment::{BackupPolicy, Environment};
 use zirbana::names::Name;
 use zirbana::provider::ExistingBucket;
@@ -105,7 +106,12 @@ async fn arrange((connection, machine): (&zirbana_ssh::Client, &Name), project: 
 
 pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, DeploymentError> {
     let Scheduled { backend, environment, bucket, policy, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
-    let deadline = Instant::now().checked_add(policy.every.into()).map(Instant::into_std);
+    lifetime.bound(Some(policy.every));
+    let deadline = lifetime.deadline();
+    let started = Timestamp::now();
+    let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
+    let cutoff = started.saturating_sub(*policy.every.as_ref()).map_err(std::io::Error::other)?.as_millisecond().max(0).cast_unsigned();
+    let expired = Builder::from_unix_timestamp_millis(cutoff, &[0; 10]).into_uuid();
     lifetime
         .bounded(async || {
             let docker = guest::connect(EngineHome::System).await?.ok_or_else(|| guest::stopped(EngineHome::System))?;
@@ -115,13 +121,10 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
             let archived = saved(databases, &storage, Some(policy), async |database| {
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
                 let subject = database.subject();
-                let newest = storage.list(Some(&subject)).await?.first().map(|archive| archive.id);
-                let next = Hash::hash(&serde_json::to_vec(&(&subject, newest))?);
-                let id = Builder::from_custom_bytes(*next.first_chunk().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?).into_uuid();
+                storage.discard_unfinished(&subject, |pending| pending.get_version() == Some(Version::SortRand) && pending < expired).await?;
                 let (captured, file) = Box::pin(postgres::capture(target, &database.name, deadline)).await?;
                 captured.portable()?;
-                storage.discard_unfinished(&subject, id).await?;
-                Ok(storage.save(&subject, id, &captured, file.path(), file.as_file().metadata()?.len()).await?)
+                Ok(storage.save(&subject, id, &captured, file.path()).await?)
             });
             Box::pin(archived).await
         })

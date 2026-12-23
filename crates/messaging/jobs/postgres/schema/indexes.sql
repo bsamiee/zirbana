@@ -4,6 +4,7 @@ create unique index job_key on jobs.job (queue, key) where state = 'waiting' and
 create index job_finished on jobs.job (finished_at) where state <> 'waiting';
 create index attempt_result_recorded on jobs.attempt_result (recorded_at);
 create index outbox_open on jobs.outbox (queue, position) where acknowledged_at is null and conflicted_at is null;
+create index outbox_position on jobs.outbox (queue, position);
 create index outbox_acknowledged on jobs.outbox (acknowledged_at) where acknowledged_at is not null;
 create index inbox_origin on jobs.inbox (origin, outbox_position);
 create index workflow_step_waiting on jobs.workflow_step (name) where kind = 'wait' and status = 'pending';

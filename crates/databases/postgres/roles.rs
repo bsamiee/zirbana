@@ -167,8 +167,10 @@ impl Server<'_> {
     pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
         assume(connection, &[role]).await?;
         execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', $1::text)").bind(role)).await?;
-        OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::disconnect_clients(port, self.endpoints.password, role))).await.transpose()?;
-        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection).await?;
-        Ok(())
+        let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
+        let pooled = OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::disconnect_clients(port, self.endpoints.password, role)));
+        let (direct, pooled) = tokio::join!(direct, pooled);
+        direct?;
+        pooled.transpose().map(drop)
     }
 }

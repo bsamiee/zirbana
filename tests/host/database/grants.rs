@@ -11,7 +11,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tokio::time::{sleep, timeout};
-use zirbana::service::{Part, ServiceKind};
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DriverError;
 use zirbana_deployment::record::Instance;
 use zirbana_docker::DockerError;
@@ -67,7 +67,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     fs_err::write(sql.join("note.sql"), "CREATE TABLE note (body text NOT NULL);")?;
     fs_err::write(sql.join("item.sql"), "CREATE TABLE item (id bigserial PRIMARY KEY, name text); CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';")?;
     fs_err::write(sql.join("README.md"), "not a SQL declaration")?;
-    let both = async |allow: &[&str]| case.apply(json!({"portfolio": portfolio(allow), "shop": shop()}), shared(Part::Postgres, &[])).await;
+    let both = async |allow: &[&str]| case.apply(json!({"portfolio": portfolio(allow), "shop": shop()}), shared(ResourceKind::Postgres, &[])).await;
     both(&[]).await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;
@@ -156,7 +156,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
 
     let mut previous = login(address.server, PORTFOLIO, secret, PORTFOLIO).await?;
     let previous_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut previous).await?;
-    case.apply(json!({"shop": shop()}), shared(Part::Postgres, &[])).await?;
+    case.apply(json!({"shop": shop()}), shared(ResourceKind::Postgres, &[])).await?;
     let retired_pool = sqlstate(login(pooler, PORTFOLIO, secret, PORTFOLIO).await)?;
     let retired_direct = sqlstate(login(address.server, PORTFOLIO, secret, PORTFOLIO).await)?;
     assert_eq!((retired_pool.as_deref(), retired_direct.as_deref()), (Some("08P01"), Some("28P01")));
@@ -206,7 +206,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     fs_err::create_dir_all(&sql)?;
     fs_err::write(sql.join("half.sql"), "CREATE TABLE half (x int);")?;
     fs_err::write(sql.join("wrong.sql"), "CREATE TABLE unresolvable (x nonexistent_type);")?;
-    let blog = async || case.apply(json!({"blog": {"db": {"postgres": {"extensions": ["postgis"], "structure": {"folder": "sql"}}}}}), shared(Part::Postgres, &[])).await;
+    let blog = async || case.apply(json!({"blog": {"db": {"postgres": {"extensions": ["postgis"], "structure": {"folder": "sql"}}}}}), shared(ResourceKind::Postgres, &[])).await;
     let failed = driver(blog().await);
     assert_matches!(
         failed.as_ref().map(NEVec::split_first),

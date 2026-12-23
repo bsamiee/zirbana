@@ -25,7 +25,7 @@ primary = machine("primary", aws.ec2(instance_type="c8g.large", region="us-east-
 studio = backend(
     "studio",
     state=cloudflare.r2("studio-state"),
-    forms=[aws.object_storage(region="eu-west-1")],
+    hosted=[aws.object_storage(region="eu-west-1")],
     apps=[billing, shop],
     environments=[
         environment(

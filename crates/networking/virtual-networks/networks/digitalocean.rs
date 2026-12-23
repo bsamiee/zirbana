@@ -33,7 +33,7 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 const DROPLET: &str = "do:droplet:";
 
-const SUBNET_RANGE: &str = "a subnet beside the default one needs a private IPv4 range between /16 and /24";
+const SUBNET_RANGE: &str = "a subnet needs a private IPv4 range between /16 and /28";
 
 const NAT_PATH: &str = "vpc_nat_gateways";
 
@@ -54,8 +54,8 @@ impl NetworkProvider for Networks {
     fn matches(&self, spec: &NetworkSpec, network: &Network) -> bool { !network.prefixes.is_empty() && network.prefixes.iter().all(|prefix| spec.prefixes.iter().any(|range| range.contains(prefix))) }
 
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let default = IpNet::from(default_prefix(spec)?);
-        let is_usable = spec.subnets.iter().filter(|range| **range != default).all(is_subnet);
+        default_prefix(spec)?;
+        let is_usable = spec.subnets.iter().copied().all(|range| subnet_prefix(range).is_some());
         is_usable.ok_or_else(|| refused(spec.subnets.iter().format(", "), SUBNET_RANGE))
     }
 
@@ -113,8 +113,9 @@ impl NetworkProvider for Networks {
     }
 
     async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        (!self.is_default_subnet(spec) && is_subnet(&spec.prefix)).ok_or_else(|| refused(owner, SUBNET_RANGE))?;
-        let body = json!({ "name": format!("{owner}-{:.20}", request.simple().to_string()), "ip_range": spec.prefix });
+        (!self.is_default_subnet(spec)).ok_or_else(|| refused(owner, "the default subnet is created with its network"))?;
+        let prefix = subnet_prefix(spec.prefix).ok_or_else(|| refused(owner, SUBNET_RANGE))?;
+        let body = json!({ "name": format!("{owner}-{:.20}", request.simple().to_string()), "ip_range": prefix });
         let created: SingleSubnet = self.client.write(Method::POST, ["vpcs", &spec.parent.id, "subnets"], &body).await?;
         self.network(created.vpc_subnet).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
     }
@@ -316,14 +317,15 @@ struct PublicGateway {
 
 fn default_prefix(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError> {
     let ranges = if spec.subnets.is_empty() { &spec.prefixes } else { &spec.subnets };
-    let usable = ranges.iter().filter_map(|range| match range {
-        IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private() => Some(*prefix),
-        IpNet::V4(_) | IpNet::V6(_) => None,
-    });
-    usable.min().ok_or_else(|| refused(ranges.iter().format(", "), "the default subnet must use a private IPv4 range between /16 and /28"))
+    ranges.iter().copied().filter_map(subnet_prefix).min().ok_or_else(|| refused(ranges.iter().format(", "), SUBNET_RANGE))
 }
 
-fn is_subnet(range: &IpNet) -> bool { matches!(range, IpNet::V4(prefix) if (16..=24).contains(&prefix.prefix_len()) && prefix.network().is_private()) }
+fn subnet_prefix(range: IpNet) -> Option<Ipv4Net> {
+    match range {
+        IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private() => Some(prefix),
+        IpNet::V4(_) | IpNet::V6(_) => None,
+    }
+}
 
 fn is_request(suffix: &str) -> bool { suffix.len() == 20 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) }
 

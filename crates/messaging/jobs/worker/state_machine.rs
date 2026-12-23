@@ -167,7 +167,7 @@ impl HeldJob {
     }
 
     fn cancel(&mut self, reason: CancellationReason) -> Option<Result<WorkerEvent, JobsError>> {
-        matches!(self.handler, HandlerState::Running).then(|| {
+        (matches!(self.handler, HandlerState::Running) || matches!(self.handler, HandlerState::Cancelled) && reason != CancellationReason::Timeout).then(|| {
             self.handler = HandlerState::Cancelled;
             Ok(WorkerEvent::Cancel(Cancellation { lease: self.lease.clone(), reason }))
         })
@@ -232,14 +232,14 @@ impl WorkerState {
         }
     }
 
-    pub(crate) fn step(&mut self, input: Input, now: Instant, wall: Timestamp) -> Vec<Command> {
+    pub(crate) fn step(&mut self, input: Input, now: Instant, wall: Timestamp, can_deliver: bool) -> Vec<Command> {
         (self.now, self.wall) = (now, wall);
         let mut commands = Vec::new();
         self.apply(input, &mut commands);
         self.committing.retain(|active| active.strong_count() > 0);
         self.retry_after.retain(|_, until| *until > now);
         self.end_overdue();
-        commands.extend(self.next_event().map(Command::Deliver));
+        commands.extend(can_deliver.then(|| self.next_event()).flatten().map(Command::Deliver));
         commands.extend(iter::from_fn(|| self.next_request()).map(Command::Request));
         let cutoff = self.stopping.map(|until| until + self.lease);
         let is_finished = self.stopping.is_some() && self.events.is_empty() && self.is_idle();
@@ -333,7 +333,7 @@ impl WorkerState {
         if self.stopping.is_some_and(|until| until <= now) {
             self.held.values_mut().filter(|held| held.is_handled()).for_each(|held| {
                 self.events.extend(held.cancel(CancellationReason::Shutdown));
-                self.unsettled.push(held.settle(Disposition::Retry(Duration::ZERO), None));
+                self.unsettled.push(held.settle(Disposition::Release, None));
             });
         }
     }
@@ -495,7 +495,7 @@ impl WorkerState {
             Err(failure) => {
                 self.retry_after.insert(kind, self.now + self.poll_interval);
                 match kind {
-                    _ if failure.is_transient() || failure.is_unconfirmed() => self.unsettled.extend(sent.into_values()),
+                    _ if failure.retry_settlement() => self.unsettled.extend(sent.into_values()),
                     RequestKind::Settle => commands.extend(sent.into_values().filter_map(|settlement| self.finished(&settlement, Some(failure.clone())))),
                     RequestKind::Lease | RequestKind::Renew | RequestKind::EnqueueScheduled => self.events.push_back(Err(failure)),
                 }

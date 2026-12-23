@@ -62,6 +62,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", 
 tokio-util = { workspace = true, features = ["io-util", "rt"] }
 tower-service.workspace = true
 tracing.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
 zirbana-filesystem.workspace = true
@@ -77,7 +78,6 @@ proptest.workspace = true
 rstest.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros"] }
-url.workspace = true
 
 [lints]
 workspace = true

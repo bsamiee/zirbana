@@ -15,13 +15,13 @@ pub struct Server {
     pub size: String,
     #[schemars(description = "A region slug. Omit it to discover the size in every offered region.")]
     pub region: Option<String>,
-    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[schemars(description = "Credential variable prefix for DigitalOcean.")]
     pub credential: Option<VariableName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "DigitaloceanPostgres", description = "DigitalOcean Managed PostgreSQL in a DigitalOcean region.")]
+#[schemars(rename = "DigitaloceanPostgres", description = "DigitalOcean Managed PostgreSQL. The engine can provision databases without schema, queue, or stream reconciliation.")]
 pub struct Postgres {
     #[schemars(description = "The DigitalOcean region slug.")]
     pub region: String,

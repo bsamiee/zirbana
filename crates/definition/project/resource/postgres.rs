@@ -24,34 +24,34 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(NonZero::new(3).unwrap());
 
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A request of a PostgreSQL database.")]
+#[schemars(description = "PostgreSQL database with its own connection settings, schema, and limits.")]
 #[serde(deny_unknown_fields)]
 pub struct Postgres {
-    #[schemars(description = "Extensions the database creates, each named once.")]
+    #[schemars(description = "PostgreSQL extensions to install. List each extension once.")]
     #[serde(default, deserialize_with = "extensions", skip_serializing_if = "BTreeSet::is_empty")]
     pub extensions: BTreeSet<Extension>,
     #[schemars(description = "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub settings: BTreeMap<String, Setting> = BTreeMap::new(),
-    #[schemars(description = "Wanted structure of the database, written as its folder alone or with the hazards a change may carry.")]
+    #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.")]
     #[serde_as(deserialize_as = "Option<ExternallyTagged<Structure>>")]
     #[schemars(schema_with = "folder_or_structure")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structure: Option<Structure>,
-    #[schemars(description = "Share of its server the database may hold.")]
+    #[schemars(description = "Limits for this database's use of its PostgreSQL server.")]
     #[serde(default, skip_serializing_if = "super::is_default")]
     pub limits: Limits = Limits { .. },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "PostgresLimits", description = "Share of a PostgreSQL server one database may hold.")]
+#[schemars(rename = "PostgresLimits", description = "Connection and temporary disk space limits for one PostgreSQL database.")]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
-    #[schemars(description = "Connections to the server kept for direct sessions beyond one for each replica of its app, one unless stated.")]
+    #[schemars(description = "Extra direct connections reserved beyond one per app replica. Defaults to one.")]
     pub reserved_connections: u32 = 1,
-    #[schemars(description = "Percent of the disk's free space its queries may fill with temporary files, divided among its sessions. Unless stated, \
-        the sessions of every database share half of the free space.")]
+    #[schemars(description = "Percentage of free disk space available for temporary query files, divided among sessions. By default, all databases share half of the \
+        free space.")]
     #[schemars(range(max = 100))]
     #[serde(deserialize_with = "percent", skip_serializing_if = "Option::is_none")]
     pub temp_file_percent: Option<NonZero<u8>> = None,
@@ -109,20 +109,18 @@ impl fmt::Display for Setting {
     }
 }
 
-// --- [SCHEMA]
-
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Wanted structure of a database: a folder of SQL in its app's folder, the hazards a change of it may carry and how long it waits for a lock.")]
+#[schemars(description = "SQL schema directory and reconciliation options.")]
 #[serde(deny_unknown_fields)]
 pub struct Structure {
-    #[schemars(description = "Folder of SQL.")]
+    #[schemars(description = "SQL directory relative to the application source.")]
     #[serde_as(deserialize_as = "TryFromInto<PathBuf>")]
     pub folder: Folder,
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
     #[serde(default)]
     pub allow: BTreeSet<SchemaRisk>,
-    #[schemars(description = "How long a statement waits for a lock before it leaves the queue and tries again: 3 seconds unless stated.")]
+    #[schemars(description = "Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds.")]
     #[serde(rename = "lockTimeout", default = "lock_timeout", skip_serializing_if = "is_default_lock_timeout")]
     pub lock_timeout: Duration = LOCK_TIMEOUT,
 }

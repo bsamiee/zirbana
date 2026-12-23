@@ -16,13 +16,11 @@ fn production(fields: &str) -> String { backend(&format!(r#""environments":[{{"i
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [REFUSED]
-
 #[rstest]
-#[case::bucket_as_a_backend_form(&backend(r#""forms":["backblaze.b2"]"#), "forms[0]", "unknown variant `backblaze.b2`")]
-#[case::tailnet_as_a_form(&backend(r#""forms":["tailscale.tailnet"]"#), "forms[0]", "unknown variant `tailscale.tailnet`")]
-#[case::member_as_a_form(&production(r#""forms":["rustfs"]"#), "environments[0].forms[0]", "unknown variant `rustfs`")]
-#[case::form_as_a_member(&production(r#""members":["cloudflare.r2"]"#), "environments[0].members[0]", "unknown variant `cloudflare.r2`")]
+#[case::bucket_as_a_backend_form(&backend(r#""hosted":["backblaze.b2"]"#), "hosted[0]", "unknown variant `backblaze.b2`")]
+#[case::tailnet_as_a_form(&backend(r#""hosted":["tailscale.tailnet"]"#), "hosted[0]", "unknown variant `tailscale.tailnet`")]
+#[case::self_hosted_service_as_hosted(&production(r#""hosted":["rustfs"]"#), "environments[0].hosted[0]", "unknown variant `rustfs`")]
+#[case::hosted_service_as_self_hosted(&production(r#""selfHosted":["cloudflare.r2"]"#), "environments[0].selfHosted[0]", "unknown variant `cloudflare.r2`")]
 fn provider_kind_is_rejected_in_an_unrelated_slot(#[case] document: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(document, path, reason); }
 
 #[rstest]
@@ -68,7 +66,7 @@ fn operators_are_refused_on_a_network_the_engine_does_not_filter(#[case] provide
 fn backups_require_their_own_destination_even_when_apps_use_object_storage() -> Result<(), DocumentError> {
     let text = backend(
         r#"
-        "forms":["cloudflare.r2"],
+        "hosted":["cloudflare.r2"],
         "apps":[{"id":"app:photos","source":{"node":{"folder":"apps/photos"}},"needs":{"uploads":{"bucket":{"name":"receipts"}}}}],
         "state":{"s3.compatible":{"bucket":"receipts","endpoint":"https://objects.example.com","region":"region-a","credential":"STATE"}},
         "environments":[

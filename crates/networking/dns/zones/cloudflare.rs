@@ -26,7 +26,8 @@ const PROVIDER: Provider = Provider::Cloudflare;
 
 const UNSUPPORTED: [RecordType; 2] = [RecordType::HTTPS, RecordType::SVCB];
 
-const BATCH_CHANGES: usize = 200;
+const FREE_BATCH_CHANGES: usize = 200;
+const PAID_BATCH_CHANGES: usize = 3_500;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -90,7 +91,16 @@ impl ZoneProvider for Zones {
         let retired = removed.into_iter().map(|row| Ok((row.key.name.clone(), Either::Left(json!({ "id": row.native.get("id") })))));
         let wanted = added.into_iter().map(|(set, value)| Fields::encode(value).map(|fields| (set.key().name.clone(), Either::Right(Post::of(set, fields, owner)))));
         let rows = retired.chain(wanted).collect::<Result<Vec<_>, DnsError>>()?;
-        sequence(batched(rows, |batch, group| batch.len() + group.len() <= BATCH_CHANGES), async |batch| {
+        let limit = if rows.len() > FREE_BATCH_CHANGES {
+            let zone = self.client.read::<Native>(self.client.request(Method::GET, ["zones", &zone.id])?).await?;
+            match zone.plan.as_ref().and_then(|plan| plan.legacy_id.as_deref()) {
+                Some("pro" | "business" | "enterprise") => PAID_BATCH_CHANGES,
+                _ => FREE_BATCH_CHANGES,
+            }
+        } else {
+            FREE_BATCH_CHANGES
+        };
+        sequence(batched(rows, |batch, group| batch.len() + group.len() <= limit)?, async |batch| {
             let (deletes, posts): (Vec<_>, Vec<_>) = batch.into_iter().partition_map(|row| row);
             let request = self.client.request(Method::POST, ["zones", &zone.id, "dns_records", "batch"])?.json(&json!({ "deletes": deletes, "posts": posts }));
             Ok(self.client.write::<IgnoredAny>(request).await.map(|_| None)?)
@@ -106,6 +116,7 @@ struct Native {
     account: Account,
     status: String,
     name_servers: Vec<String>,
+    plan: Option<Plan>,
 }
 
 impl Native {
@@ -115,6 +126,11 @@ impl Native {
 #[derive(Deserialize)]
 struct Account {
     id: String,
+}
+
+#[derive(Deserialize)]
+struct Plan {
+    legacy_id: Option<String>,
 }
 
 #[derive(Deserialize)]

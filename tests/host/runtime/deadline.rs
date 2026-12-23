@@ -20,7 +20,7 @@ use zirbana_deployment::ownership::{NAMESPACE, labelled, project};
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ImageReference, Label};
-use zirbana_placement::catalog::{Member, ports};
+use zirbana_placement::catalog::{ServiceEngine, ports};
 use zirbana_placement::resources::resolved;
 
 use crate::support::cleanup::Cleanup;
@@ -33,9 +33,9 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
     let backend = Name::try_new(unique("host-renew"))?;
     let project = project(&backend, &Name::try_new("local")?);
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
-    let member = Member::Valkey;
-    let image = pinned(member.image());
-    let [port] = ports(member) else { return Err(io::Error::other("Valkey must have one service listener").into()) };
+    let engine = ServiceEngine::Valkey;
+    let image = pinned(engine.image());
+    let [port] = ports(engine) else { return Err(io::Error::other("Valkey must have one service listener").into()) };
     let probe = ["valkey-cli", "-e", "ping"];
     let bridge = project.network().name;
     let name = format!("{bridge}.cache");

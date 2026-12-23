@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 use itertools::Itertools;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
@@ -14,10 +14,11 @@ use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::routes::{Machine, NextHop, Route, RouteChange, RouteTable, Routes, TableIdentity};
 
+use super::nat::{default_route, routes_through};
 use super::provider_network::ProviderNetwork;
 use super::{Network, Topology, keep, peering, refuse, segment, settled};
 use crate::DeploymentError;
-use crate::provisioning::{Provisioning, Steps, recorded, sent, submission};
+use crate::provisioning::{Provisioning, Steps, recorded, refused, sent, submission};
 use crate::record::{Allocation, Deployed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -37,12 +38,23 @@ impl SubnetRoutes<'_> {
         }
         let stale = planned.retirements.get(&subnet.cidr).into_iter().flatten().copied().collect::<BTreeSet<_>>();
         let observed = self.routes.read().await?;
+        if subnet.nat.is_some() {
+            let target = OperationTarget::Nat { network: self.network.clone(), subnet: subnet.cidr };
+            let gateway = recorded::<NatGateway>(run.state(), &target)?.ok_or_else(|| refused(&target, "has no native gateway receipt"))?;
+            routes_through(&observed, &gateway)?.ok_or_else(|| refused(&target, "the default route no longer uses its native gateway"))?;
+        }
         let expected = planned.routes.get(&subnet.cidr).cloned().unwrap_or_default();
-        let unchanged = (&observed.managed, &observed.attached) == (&expected.managed, &expected.attached)
-            && desired.keys().chain(&stale).all(|destination| find(&observed, *destination).ok() == find(&expected, *destination).ok());
-        unchanged.ok_or_else(|| refuse(self.network, format!("routes of {} changed after planning", subnet.cidr)))?;
-        self.routes.check(&observed, &desired.keys().copied().collect())?;
-        let table = if self.routes.has_tables() { self.table(run).await? } else { None };
+        let unchanged = || refuse(self.network, format!("routes of {} changed after planning", subnet.cidr));
+        ((&observed.managed, &observed.attached) == (&expected.managed, &expected.attached)).ok_or_else(unchanged)?;
+        for destination in desired.keys().chain(&stale).copied() {
+            (find(&observed, destination)? == find(&expected, destination)?).ok_or_else(unchanged)?;
+        }
+        let table = if desired.is_empty() {
+            observed.managed.clone()
+        } else {
+            self.routes.check(&observed, &desired.keys().copied().collect())?;
+            if self.routes.has_tables() { self.table(run).await? } else { None }
+        };
         for destination in stale {
             (table.is_none() || observed.inherited.iter().all(|route| route.destination != destination))
                 .ok_or_else(|| refuse(self.network, format!("removing {destination} would drop an inherited route")))?;
@@ -67,7 +79,7 @@ impl SubnetRoutes<'_> {
 
     async fn attachment(&self, run: &mut Provisioning<'_, '_>, environment: &Environment, table: Option<&TableIdentity>, members: &[Id<{ Kind::Machine }>]) -> Result<bool, DeploymentError> {
         let servers = run.state().contents.servers.clone();
-        let machines = members.iter().filter_map(|member| machine(environment, &servers, member.name()).ok()).collect::<Vec<_>>();
+        let machines = members.iter().map(|member| machine(environment, &servers, member.name())).collect::<Result<Vec<_>, _>>()?;
         let steps = Steps::of(
             async |_| Ok(self.routes.attachment(&self.routes.read().await?, &machines).await?),
             |found, _| found.is_some_and(|held| held.ready),
@@ -89,13 +101,19 @@ impl SubnetRoutes<'_> {
     }
 
     pub(super) async fn withdraw(&self, run: &mut Provisioning<'_, '_>, destination: IpNet, table: Option<&TableIdentity>) -> Result<OperationId, DeploymentError> {
+        let target = self.target(destination);
+        let expected = recorded::<Route>(run.state(), &target)?;
         let steps = Steps::of(
-            async |_| self.find(destination).await,
+            async |_| {
+                let current = self.find(destination).await?;
+                let recorded = |found: &Route| expected.as_ref().is_some_and(|held| found.managed && (&found.id, &found.identity, &found.next_hop) == (&held.id, &held.identity, &held.next_hop));
+                current.as_ref().is_none_or(recorded).then_some(current).ok_or_else(|| refused(&target, "the route's recorded identity or next hop changed"))
+            },
             |found, _| found.is_none(),
             async |found, request| self.update(table, RouteChange { destination, next_hop: None, previous: found }, request).await,
             async |operation| self.routes.status(operation).await,
         );
-        run.retire(&self.target(destination), Steps { repeats: true, ..steps }).await
+        run.retire(&target, Steps { repeats: true, ..steps }).await
     }
 
     async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, request: uuid::Uuid) -> Result<zirbana_compute::Submission, DeploymentError> {
@@ -107,14 +125,16 @@ impl SubnetRoutes<'_> {
 
     async fn find(&self, destination: IpNet) -> Result<Option<Route>, DeploymentError> { find(&self.routes.read().await?, destination).map(Option::<&Route>::cloned) }
 
-    fn target(&self, destination: IpNet) -> OperationTarget { OperationTarget::SubnetRoute { network: self.network.clone(), subnet: self.subnet, destination } }
+    fn target(&self, destination: IpNet) -> OperationTarget { target(self.network, self.subnet, destination) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(super) fn target(network: &Name, subnet: IpNet, destination: IpNet) -> OperationTarget { OperationTarget::SubnetRoute { network: network.clone(), subnet, destination } }
+
 pub(super) fn destinations(environment: &Environment, vpc: &ProviderNetwork<'_>, subnet: &Subnet) -> BTreeSet<IpNet> {
     let peered = peering::ranges(environment, vpc.declared).filter(|_| vpc.networks.routes_peerings() && !subnet.machines.is_empty()).map(|(_, range)| range);
-    let translated = subnet.nat.iter().map(|_| IpNet::V4(Ipv4Net::default()));
+    let translated = subnet.nat.iter().map(|_| default_route());
     subnet.routes.iter().map(|route| route.to).chain(peered).chain(translated).collect()
 }
 
@@ -181,7 +201,7 @@ pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deploy
         (OperationTarget::SubnetRoute { destination, .. }, _) => {
             let hop = match subnet.routes.iter().find(|route| route.to == *destination) {
                 Some(route) => Some(next_hop(&routes, topology.environment, network, route, run.state()).await?),
-                None if subnet.nat.is_some() && *destination == IpNet::V4(Ipv4Net::default()) =>
+                None if subnet.nat.is_some() && *destination == default_route() =>
                     recorded::<NatGateway>(run.state(), &OperationTarget::Nat { network: network.clone(), subnet: prefix })?.map(|gateway| NextHop::NatGateway(gateway.id)),
                 None if vpc.networks.routes_peerings() && !subnet.machines.is_empty() => peering::routes(topology.environment, declared, run.state())?.remove(destination),
                 None => None,

@@ -20,11 +20,11 @@ use zirbana_accounts::compute_engine::{Location, resource_path, submitted};
 use zirbana_accounts::google::{Client, optional};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
+use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
 use crate::disks::Disk;
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope};
+use crate::resource::{Lookup, Observation, Scope, recorded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -72,6 +72,13 @@ impl Zone {
         let answer = self.instances().await?.get().set_project(&self.project).set_zone(&self.name).set_instance(name_of("vm", lookup)).send().await;
         owned(optional(answer, "read the Compute Engine instance")?, lookup, |found| &found.labels)
     }
+
+    pub(crate) async fn identified(&self, machine: &Observation<Instance>) -> Result<model::Instance, ProviderError> {
+        let id = &machine.identity.id;
+        let native = self.native(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
+        recorded(PROVIDER, Some(describe(&native)?), (id, &machine.identity.immutable), machine.owner)?;
+        Ok(native)
+    }
 }
 
 #[async_trait(?Send)]
@@ -105,6 +112,8 @@ pub struct Launch {
 
 #[async_trait(?Send)]
 impl MachineProvider for Machines {
+    fn create_is_idempotent(&self) -> bool { true }
+
     fn scope(&self) -> &dyn Scope { &self.zone }
 
     fn matches_size(&self, size: &str, _: &Hardware) -> bool { self.machine_type == size }
@@ -184,7 +193,7 @@ impl MachineProvider for Machines {
 
     async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
-        let native = self.zone.native(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
+        let native = self.zone.identified(machine).await?;
         let body = InstancesSetLabelsRequest::new().set_or_clear_label_fingerprint(native.label_fingerprint).set_labels(native.labels.into_iter().chain(labels(owner)));
         let call = self.zone.instances().await?.set_labels().set_zone(&self.zone.name).set_instance(id).set_body(body);
         submit!(self.zone, self.zone.location(), call, owner, "label the Compute Engine instance with its owner").map(Some)
@@ -195,7 +204,7 @@ impl MachineProvider for Machines {
         if running {
             submit!(self.zone, self.zone.location(), client.start().set_zone(&self.zone.name).set_instance(id), request, "start the Compute Engine instance")
         } else {
-            let scratch = self.zone.native(Lookup::Id(id)).await?.is_some_and(|native| native.disks.iter().any(|disk| disk.r#type == Some(attached_disk::Type::Scratch)));
+            let scratch = self.zone.identified(machine).await?.disks.iter().any(|disk| disk.r#type == Some(attached_disk::Type::Scratch));
             let call = client.stop().set_zone(&self.zone.name).set_instance(id).set_or_clear_discard_local_ssd(scratch.then_some(false));
             submit!(self.zone, self.zone.location(), call, request, "stop the Compute Engine instance")
         }
@@ -208,11 +217,12 @@ impl MachineProvider for Machines {
         submit!(self.zone, self.zone.location(), call, request, "resize the Compute Engine instance").map(Some)
     }
 
-    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskRetention, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskDisposition, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
-        let device = machine.observed.disks.iter().find(|disk| disk.retention != retention).and_then(|disk| disk.interface.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+        let disk = machine.observed.disks.iter().find(|disk| disk.retention != retention.for_disk(disk));
+        let (device, wanted) = disk.and_then(|disk| Some((disk.interface.as_deref()?, retention.for_disk(disk)))).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         let call = self.zone.instances().await?.set_disk_auto_delete().set_zone(&self.zone.name).set_instance(id);
-        let call = call.set_device_name(device).set_auto_delete(retention == DiskRetention::Delete);
+        let call = call.set_device_name(device).set_auto_delete(wanted == DiskRetention::Delete);
         submit!(self.zone, self.zone.location(), call, Uuid::new_v5(&request, device.as_bytes()), "change the disk's deletion policy").map(Some)
     }
 

@@ -92,7 +92,10 @@ impl SchemaPlan {
         if let Some(Value::Array(groups)) = native.get_mut("groups") {
             let held = core::mem::take(groups);
             groups.extend(self.observed.groups.iter().flatten().zip(held).flat_map(|(observed, group)| {
-                let builds_concurrently = observed.steps.iter().any(|step| step.sql.contains("CONCURRENTLY"));
+                let builds_concurrently = observed.steps.iter().any(|step| {
+                    let sql = step.sql.trim_ascii_start();
+                    ["CREATE INDEX CONCURRENTLY ", "CREATE UNIQUE INDEX CONCURRENTLY "].into_iter().any(|prefix| sql.starts_with(prefix))
+                });
                 let [unbounded, bounded] = [0, lock_timeout.as_millis()].map(|limit| builds_concurrently.then(|| wait(limit)));
                 unbounded.into_iter().chain([group]).chain(bounded)
             }));

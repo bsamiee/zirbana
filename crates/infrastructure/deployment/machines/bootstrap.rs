@@ -4,21 +4,18 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use oci_spec::image::Arch;
-use tokio::io::AsyncReadExt;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::names::Name;
 use zirbana::project::Version;
-use zirbana_filesystem::locks::Access;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::WriteOptions;
-use zirbana_ssh::commands::Process;
 
 use super::daemons::{manager, scope_of};
 use crate::DeploymentError;
 use crate::development::cleanup::{self, Installation};
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::host::{Engine, Host, lock};
+use crate::host::{Engine, Host};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,23 +39,31 @@ pub(crate) async fn install_local<K, O>(host: &Host, installations: Vec<Installa
         return Ok(());
     }
     let services = manager(Machine::Local, &host.home);
-    let _holding = lock(EngineHome::User(&host.home).path(Location::InstallLock), Access::Exclusive).await?;
     for planned in installations {
         let scope = match planned.timer.service.scope {
             zirbana_service_manager::Scope::User => Scope::User,
             zirbana_service_manager::Scope::System => Scope::System,
         };
         let home = EngineHome::new(scope, &host.home);
-        services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
-        for Installation { version, differs, timer } in cleanup::installations(&host.home, &host.engine, [scope]).await? {
-            if differs {
-                let options = WriteOptions { mode: 0o755, privilege: timer.service.scope.into(), create_new: false };
-                Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), options).await?;
-                select(&Machine::Local, home, &version).await?;
-            }
-            services.apply_change(&timer).await?;
-        }
-        cleanup::record_log_limits(home, daemons, prefix).await?;
+        Machine::Local
+            .while_locked(
+                &home.path(Location::InstallLock),
+                scope_of(scope).into(),
+                async {
+                    services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
+                    for Installation { version, differs, timer } in cleanup::installations(&host.home, &host.engine, [scope]).await? {
+                        if differs {
+                            let options = WriteOptions { mode: 0o755, privilege: timer.service.scope.into(), create_new: false };
+                            Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), options).await?;
+                            select(&Machine::Local, home, &version).await?;
+                        }
+                        services.apply_change(&timer).await?;
+                    }
+                    cleanup::record_log_limits(home, daemons, prefix).await
+                },
+                DeploymentError::from,
+            )
+            .await?;
     }
     Ok(())
 }
@@ -94,37 +99,32 @@ pub(crate) async fn install_remote(connection: &zirbana_ssh::Client, target: &Na
     let scoped = EngineHome::new(scope, &home);
     let copy = scoped.path(Location::Engine { version: &engine.version });
     let privilege = Privilege::from(scope_of(scope));
-    let _holding = lock_remote(connection, scoped).await?;
-    let test = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(r#"test -f "$1" && test -x "$1""#), OsStr::new("sh"), copy.as_os_str()];
-    let present = machine.run(test, &[], privilege).await?;
-    match present.status {
-        0 => (),
-        1 if portable => machine.upload(&engine.path, &copy, WriteOptions { mode: 0o755, privilege, create_new: false }).await?,
-        1 => {
-            let asset = format!("{}/releases/download/v{}/zirbana-linux-{cpu}", env!("CARGO_PKG_REPOSITORY"), Version::VERSION);
-            let arguments = ["sh", "-c", ACQUIRE, "sh"].map(OsStr::new).into_iter().chain([copy.as_os_str(), OsStr::new(Version::VERSION), OsStr::new(&asset)]);
-            machine.exec(arguments, &[], privilege).await?;
-        }
-        _ => drop(machine.require_success(present, || format!("test -x {}", copy.display()))?),
-    }
-    select(machine, scoped, &engine.version).await?;
-    let services = manager(machine.clone(), &home);
-    services.recover(&cleanup::service_name(scoped), NonZero::<usize>::MIN).await?;
-    let timer = services.plan_schedule(&cleanup::timer(&services, scoped)?).await?;
-    Ok(services.apply_change(&timer).await?)
-}
-
-pub(super) async fn lock_remote(connection: &zirbana_ssh::Client, home: EngineHome<'_>) -> Result<Process, DeploymentError> {
-    const HOLD: &str = r#"mkdir -p -- "${1%/*}" && exec flock -- "$1" sh -c 'echo; exec cat'"#;
-    let elevated: &[&str] = match home {
-        EngineHome::System if connection.user() != "root" => &["sudo", "-n"],
-        EngineHome::System | EngineHome::User(_) => &[],
-    };
-    let path = home.path(Location::InstallLock);
-    let words = elevated.iter().copied().chain(["sh", "-c", HOLD, "sh"]).map(OsStr::new).chain([path.as_os_str()]);
-    let mut holding = connection.process(words).await?.fail_on_exit_status();
-    holding.read_u8().await?;
-    Ok(holding)
+    machine
+        .while_locked(
+            &scoped.path(Location::InstallLock),
+            privilege,
+            async {
+                let test = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(r#"test -f "$1" && test -x "$1""#), OsStr::new("sh"), copy.as_os_str()];
+                let present = machine.run(test, &[], privilege).await?;
+                match present.status {
+                    0 => (),
+                    1 if portable => machine.upload(&engine.path, &copy, WriteOptions { mode: 0o755, privilege, create_new: false }).await?,
+                    1 => {
+                        let asset = format!("{}/releases/download/v{}/zirbana-linux-{cpu}", env!("CARGO_PKG_REPOSITORY"), Version::VERSION);
+                        let arguments = ["sh", "-c", ACQUIRE, "sh"].map(OsStr::new).into_iter().chain([copy.as_os_str(), OsStr::new(Version::VERSION), OsStr::new(&asset)]);
+                        machine.exec(arguments, &[], privilege).await?;
+                    }
+                    _ => drop(machine.require_success(present, || format!("test -x {}", copy.display()))?),
+                }
+                select(machine, scoped, &engine.version).await?;
+                let services = manager(machine.clone(), &home);
+                services.recover(&cleanup::service_name(scoped), NonZero::<usize>::MIN).await?;
+                let timer = services.plan_schedule(&cleanup::timer(&services, scoped)?).await?;
+                Ok(services.apply_change(&timer).await?)
+            },
+            DeploymentError::from,
+        )
+        .await
 }
 
 pub(crate) async fn destination(machine: &Machine, target: &Name) -> Result<(PathBuf, Arch), DeploymentError> {

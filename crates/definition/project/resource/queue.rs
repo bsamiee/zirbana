@@ -64,14 +64,12 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work \
-    commits in.")]
+#[schemars(description = "Receiver for a named queue. Jobs run in the app's chosen PostgreSQL database.")]
 #[serde(deny_unknown_fields)]
 pub struct Receive {
-    #[schemars(description = "The queue, as `needs` prints its value.")]
+    #[schemars(description = "Named queue this app receives from.")]
     pub queue: Named,
-    #[schemars(description = "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that \
-        request's value and prints as its key.")]
+    #[schemars(description = "This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request.")]
     #[schemars(transform = database_reference())]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<Key> = None,
@@ -138,23 +136,19 @@ impl Serialize for Named {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, bound(deserialize = "N: Deserialize<'de>, K: Deserialize<'de>"))]
 #[schemars(rename = "Queue", bound = "", extend("minProperties" = 1, "not" = { "required": ["name", "database"] }, "dependentRequired" = { "from": ["name"] }))]
-#[schemars(description = "A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where \
-    it states a name, and its app's alone otherwise.")]
+#[schemars(description = "Job queue options, including identity, retention, and transactional database selection.")]
 struct Stated<N, K> {
-    #[schemars(description = "Name of the queue, under which the backend owns it.", with = "Name")]
+    #[schemars(description = "Name shared by sending and receiving apps. Omit for an app-private queue.", with = "Name")]
     #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     name: Option<N>,
-    #[schemars(description = "How long finished and dead work is kept: 7 days unless stated.", with = "Duration")]
+    #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.", with = "Duration")]
     #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     retention: Option<Duration>,
-    #[schemars(description = "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that \
-        request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.")]
+    #[schemars(description = "PostgreSQL request used by a private queue. For a named queue, configure the receiving database on `receive`.")]
     #[schemars(with = "Key", transform = database_reference())]
     #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     database: Option<K>,
-    #[schemars(
-        description = "The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently."
-    )]
+    #[schemars(description = "PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request. The receiver chooses its database separately.")]
     #[schemars(with = "Key", transform = database_reference())]
     #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     from: Option<K>,

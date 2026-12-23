@@ -6,7 +6,7 @@ use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use opentelemetry_semantic_conventions::attribute::{HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, HTTP_ROUTE, MESSAGING_DESTINATION_NAME, MESSAGING_OPERATION_NAME, RPC_METHOD, RPC_SYSTEM_NAME};
 use serde::Serialize;
-use sqlx::QueryBuilder;
+use sqlx::{Executor, QueryBuilder, Sqlite};
 
 use super::exceptions::{is_failed, span_id};
 use super::records::trace_id;
@@ -47,6 +47,15 @@ pub struct RouteComparison {
     pub route: Route,
     pub current: Option<Latency>,
     pub baseline: Option<Latency>,
+    pub change: Option<RouteChange>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouteChange {
+    pub p50_ns: i128,
+    pub p95_ns: i128,
+    pub p99_ns: i128,
+    pub error_rate: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,23 +115,43 @@ impl RequestRecord {
 impl TelemetryStore {
     pub async fn latencies(&self, query: &Query, now: Timestamp) -> Result<Page<RouteStatistics>, StoreError> {
         let selection = query.window(now)?;
-        let series = self.distributions(&selection, |route, deployment, version| (route, deployment, version)).await?;
+        let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
+        let series = Self::distributions(readers, &selection, |route, deployment, version| (route, deployment, version)).await?;
         let records = series.into_iter().filter_map(|((route, deployment, version), held)| Some(RouteStatistics { route, deployment, version, latency: held.latency()? }));
         Ok(selection.page(records.collect()))
     }
 
-    pub async fn compare(&self, query: &Query, baseline: String, now: Timestamp) -> Result<Page<RouteComparison>, StoreError> {
+    pub async fn compare(&self, query: &Query, baseline_deployment: String, now: Timestamp) -> Result<Page<RouteComparison>, StoreError> {
         query.deployment.as_ref().ok_or_else(|| StoreError::Query("a comparison names both deployments".to_owned()))?;
         let selection = query.window(now)?;
-        let earlier = Query { deployment: Some(baseline), ..query.clone() }.window(now)?;
-        let (current, before) = futures::future::join(self.distributions(&selection, |route, _, _| route), self.distributions(&earlier, |route, _, _| route)).await;
-        let (current, before) = (current?, before?);
+        let earlier = Query { deployment: Some(baseline_deployment), ..query.clone() }.window(now)?;
+        let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
+        let mut snapshot = readers.begin().await?;
+        let current = Self::distributions(&mut *snapshot, &selection, |route, _, _| route).await?;
+        let before = Self::distributions(&mut *snapshot, &earlier, |route, _, _| route).await?;
         let latency = |routes: &BTreeMap<Route, Distribution>, route| routes.get(route).and_then(Distribution::latency);
         let named = current.keys().chain(before.keys()).collect::<BTreeSet<_>>();
-        Ok(selection.page(named.into_iter().map(|route| RouteComparison { route: route.clone(), current: latency(&current, route), baseline: latency(&before, route) }).collect()))
+        let records = named.into_iter().map(|route| {
+            let (current, baseline) = (latency(&current, route), latency(&before, route));
+            let change = current.zip(baseline).map(|(current, baseline)| {
+                let delta = |new, old| i128::from(new) - i128::from(old);
+                RouteChange {
+                    p50_ns: delta(current.p50_ns, baseline.p50_ns),
+                    p95_ns: delta(current.p95_ns, baseline.p95_ns),
+                    p99_ns: delta(current.p99_ns, baseline.p99_ns),
+                    error_rate: current.error_rate() - baseline.error_rate(),
+                }
+            });
+            RouteComparison { route: route.clone(), current, baseline, change }
+        });
+        Ok(selection.page(records.collect()))
     }
 
-    async fn distributions<Key: Ord>(&self, selection: &Selection, key: impl Fn(Route, Option<String>, Option<String>) -> Key) -> Result<BTreeMap<Key, Distribution>, StoreError> {
+    async fn distributions<'connection, Key: Ord>(
+        connection: impl Executor<'connection, Database = Sqlite>,
+        selection: &Selection,
+        key: impl Fn(Route, Option<String>, Option<String>) -> Key,
+    ) -> Result<BTreeMap<Key, Distribution>, StoreError> {
         #[derive(sqlx::FromRow)]
         struct Counted {
             #[sqlx(flatten)]
@@ -133,12 +162,21 @@ impl TelemetryStore {
             requests: u64,
             failed: u64,
         }
-        let Some(readers) = &self.readers else { return Ok(BTreeMap::new()) };
         let mut select = QueryBuilder::new(
-            "SELECT namespace, service, environment, kind, route, method, deployment, version, duration_bucket, count(*) AS requests, sum(failed) AS failed FROM telemetry_request AS record ",
+            "WITH selected AS (
+                 SELECT record.*, resource.namespace, resource.service, resource.environment, resource.deployment, resource.version,
+                        row_number() OVER (PARTITION BY record.trace, record.span, iif(record.trace IS NULL OR record.span IS NULL, record.rowid, NULL)
+                                           ORDER BY record.batch DESC, record.rowid) AS occurrence
+                 FROM telemetry_request AS record ",
         );
         selection.push_records(&mut select, "ended");
-        let rows = select.push(" GROUP BY namespace, service, environment, kind, route, method, deployment, version, duration_bucket").build_query_as::<Counted>().fetch(readers);
+        let rows = select
+            .push(
+                ") SELECT namespace, service, environment, kind, route, method, deployment, version, duration_bucket, count(*) AS requests, sum(failed) AS failed
+                 FROM selected WHERE occurrence = 1 GROUP BY namespace, service, environment, kind, route, method, deployment, version, duration_bucket",
+            )
+            .build_query_as::<Counted>()
+            .fetch(connection);
         let series = rows.try_fold(BTreeMap::<_, Distribution>::new(), async |mut series, Counted { route, deployment, version, duration_bucket, requests, failed }| {
             let held = series.entry(key(route, deployment, version)).or_default();
             held.failed += failed;
@@ -147,6 +185,11 @@ impl TelemetryStore {
         });
         Ok(series.await?)
     }
+}
+
+impl Latency {
+    #[expect(clippy::cast_precision_loss, reason = "Error rates are floating-point fractions")]
+    fn error_rate(self) -> f64 { self.failed as f64 / self.requests as f64 }
 }
 
 impl Distribution {

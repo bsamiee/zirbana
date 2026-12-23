@@ -1,8 +1,10 @@
 use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 
 use crate::duration::PositiveDuration;
@@ -66,6 +68,13 @@ pub enum QueueLocation {
     Remote { app: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayWork {
+    pub local: bool,
+    pub outbound: BTreeMap<String, String>,
+    pub receivers: BTreeSet<String>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Default for Schema {
@@ -95,7 +104,7 @@ impl Schema {
         let mut transaction = connection.begin().await?;
         sqlx::raw_sql("SET LOCAL search_path = pg_catalog, pg_temp").execute(&mut *transaction).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(self.qualify("jobs.schema")).execute(&mut *transaction).await?;
-        let absent = sqlx::query_scalar::<_, bool>("SELECT to_regnamespace(quote_ident($1)) IS NULL").bind(&*self.0).fetch_one(&mut *transaction).await?;
+        let absent = !self.is_installed(&mut *transaction).await?;
         if absent {
             let Definition { name, types, tables, indexes, routines, rows } = self.definition();
             for statements in [format!("CREATE SCHEMA \"{name}\""), types, tables, indexes, routines, rows] {
@@ -106,10 +115,14 @@ impl Schema {
         Ok(absent)
     }
 
+    pub async fn is_installed(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> {
+        Ok(sqlx::query_scalar("SELECT to_regnamespace(quote_ident($1)) IS NOT NULL").bind(&*self.0).fetch_one(executor).await?)
+    }
+
     pub async fn queues(&self, executor: impl PgExecutor<'_>) -> Result<Vec<QueueDefinition>, JobsError> {
         let rows = sqlx::query_as::<_, (String, Option<String>, i64, Vec<String>, bool, Option<i64>, Option<i64>)>(self.sql(
             "SELECT q.name, q.remote_app, (extract(epoch FROM q.retention) * 1000000)::bigint, q.senders, q.stream, s.partition_size, s.max_bytes
-             FROM jobs.queue q LEFT JOIN jobs.stream s ON s.name = q.name AND q.stream AND q.remote_app IS NULL ORDER BY q.name",
+             FROM jobs.queue q LEFT JOIN jobs.stream s ON s.name = q.name AND q.stream AND q.remote_app IS NULL WHERE NOT q.retired ORDER BY q.name",
         ));
         let queue = |(name, remote_app, retention, senders, is_stream, partition_size, max_bytes): (String, Option<String>, i64, Vec<String>, bool, Option<i64>, Option<i64>)| {
             let storage = is_stream.then(|| StreamStorage {
@@ -138,6 +151,23 @@ impl Schema {
         let max_bytes = storage.max_bytes.map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX));
         define.bind(NonZero::<i64>::from(storage.partition_size)).bind(max_bytes).execute(executor).await?;
         Ok(())
+    }
+
+    pub async fn retire(&self, executor: impl PgExecutor<'_>, name: &str) -> Result<bool, JobsError> {
+        Ok(sqlx::query_scalar(self.sql("SELECT jobs.retire_queue($1)")).bind(name).fetch_one(executor).await?)
+    }
+
+    pub async fn relay_work(&self, executor: impl PgExecutor<'_>) -> Result<RelayWork, JobsError> {
+        let work = sqlx::query_as::<_, (bool, Json<BTreeMap<String, String>>, Vec<String>)>(self.sql(
+            "SELECT EXISTS (SELECT 1 FROM jobs.job UNION ALL SELECT 1 FROM jobs.signal UNION ALL SELECT 1 FROM jobs.attempt_result
+                            UNION ALL SELECT 1 FROM jobs.stream_buffer UNION ALL SELECT 1 FROM jobs.stream_record
+                            UNION ALL SELECT 1 FROM jobs.stream_partition p JOIN jobs.stream s ON s.name = p.stream WHERE p.end_position <= s.next_position),
+                    coalesce((SELECT jsonb_object_agg(q.name, q.remote_app) FROM jobs.queue q WHERE q.remote_app IS NOT NULL
+                              AND (q.pruned_through > q.receipts_pruned_through OR EXISTS (SELECT FROM jobs.outbox o WHERE o.queue = q.name))), '{}'),
+                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL)",
+        ));
+        let (local, Json(outbound), receivers) = work.fetch_one(executor).await?;
+        Ok(RelayWork { local, outbound, receivers: receivers.into_iter().collect() })
     }
 
     pub(crate) fn sql(&self, text: &'static str) -> SqlStr {

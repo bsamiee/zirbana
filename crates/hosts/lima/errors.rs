@@ -15,8 +15,8 @@ pub enum LimaError {
     NotInstalled { instance: String, program: PathBuf },
     #[error("Lima is still installing instance `{instance}`")]
     Installing { instance: String },
-    #[error("`{}` is too long for the sockets of instance `{instance}`", home.display())]
-    SocketPath { home: PathBuf, instance: String, source: io::Error },
+    #[error("`{}` gives instance `{instance}` a socket path of {bytes} bytes", home.display())]
+    SocketPath { home: PathBuf, instance: String, bytes: usize, source: io::Error },
     #[error("Lima listed instance `{instance}` in another form")]
     Decode { instance: String, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("could not encode a Lima configuration")]

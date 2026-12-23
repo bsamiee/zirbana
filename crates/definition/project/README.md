@@ -1,6 +1,6 @@
-# zirbana
+# [ZIRBANA]
 
-Definition of a company's backend as Rust values: apps, what they use, environments, machines, networks and routes. Build it in Rust or read the JSON document another language printed, check it whole and print its JSON Schema.
+`zirbana` defines apps, their resource requests, environments, machines, networks and routes. Build a definition in Rust or decode JSON produced by another SDK.
 
 ```rust
 use zirbana::app::source::Image;
@@ -24,3 +24,5 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 - `errors::Refusal` names the declaration it is about, the field inside it, the reason and related declarations
 - `diagnostics::SourceMap` turns each refusal into the file and line that wrote it
 - `Document::schema` describes the document with the annotations [`zirbana-bindings`](../bindings) builds other languages from
+
+`local.instances` groups resource requests on the development computer. Both local and named environments use `serves` to assign requests to instances. Set `move` on instances in named environments to choose how their data moves.

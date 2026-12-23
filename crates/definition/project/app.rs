@@ -32,25 +32,24 @@ pub mod source;
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.")]
+#[schemars(description = "Deployable application with a source, processes, resource requests, and settings.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "app", module: "zirbana", positional: vec!["id", "source"] })]
 pub struct App {
-    #[schemars(description = "Identity of this app: `app:` and the name its writer chose.")]
+    #[schemars(description = "Unique app name within the backend. The serialized ID starts with `app:`.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::App }>,
-    #[schemars(description = "What the engine builds this app's image from.")]
+    #[schemars(description = "Application build input, static files, or prebuilt image.")]
     pub source: Source,
-    #[schemars(description = "Each share of a part this app requests, under the key its code reads it by.")]
+    #[schemars(description = "Resource and process requests keyed by the names the app uses to access them.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     pub needs: BTreeMap<Key, Request> = BTreeMap::new(),
-    #[schemars(description = "Each setting this app reads, under its key.")]
+    #[schemars(description = "Application settings keyed by name. Plain values can be overridden per environment.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     pub settings: BTreeMap<Key, Setting> = BTreeMap::new(),
-    #[schemars(description = "Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a \
-        route print.")]
+    #[schemars(description = "Processes keyed by name. Use a process reference in placement and route definitions.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     #[schemars(transform = Annotation::Attach(&ProcessReference::schema_name()))]
@@ -73,7 +72,9 @@ impl App {
         }
     }
 
-    pub fn publishing_database(&self, key: &Key) -> Result<Option<&Key>, Refusal> {
+    pub fn publishing_database(&self, key: &Key) -> Result<Option<&Key>, Refusal> { self.publishing_database_at(key, || Site::from(owner(self, key))) }
+
+    fn publishing_database_at(&self, key: &Key, request_at: impl FnOnce() -> Site) -> Result<Option<&Key>, Refusal> {
         let Some(request) = self.needs.get(key) else { return Ok(None) };
         let (field, selected, required) = match request {
             Request::Queue(Queue::Private { database, .. }) | Request::Receive(Receive { database, .. }) => ("database", database.as_ref(), true),
@@ -81,7 +82,7 @@ impl App {
             Request::Stream(Stream { from, .. }) => ("from", from.as_ref(), false),
             _ => return Ok(None),
         };
-        let at = || need(self, key).key(<&str>::from(RequestTag::from(request))).key(field);
+        let at = || request_at().key(<&str>::from(RequestTag::from(request))).key(field);
         match selected {
             Some(selected) if matches!(self.needs.get(selected), Some(Request::Postgres(_))) => Ok(Some(selected)),
             Some(selected) => Err(at().refuse(format!("`{}` has no PostgreSQL request `{selected}`", self.id))),
@@ -111,36 +112,42 @@ impl App {
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A setting an app reads: a plain value with its default, or a secret the secret store holds.")]
+#[schemars(description = "Application setting supplied as a plain value or retrieved from the secret store.")]
 #[serde(rename_all = "lowercase")]
 pub enum Setting {
-    #[schemars(description = "A plain value, with its default.")]
+    #[schemars(description = "Plain default value that an environment can override.")]
     #[serde(rename = "setting")]
     #[schemars(transform = Annotation::Builder { name: "setting", module: "zirbana", positional: vec!["setting"] })]
     Plain(#[serde_as(deserialize_as = "Text")] String),
-    #[schemars(description = "A value never written in code.")]
+    #[schemars(description = "Value resolved from the environment's secret store.")]
     #[schemars(transform = Annotation::Builder { name: "secret", module: "zirbana", positional: vec![] })]
     Secret,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
+pub(crate) fn declarations(apps: &[App]) -> impl Iterator<Item = (Site, &App)> + Clone {
     let list = Site::from(Subject::Backend).key("apps");
-    let folders = apps.iter().filter_map(|app| {
+    apps.iter().enumerate().map(move |(index, app)| (list.index(index).declaration(&app.id), app))
+}
+
+pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
+    let declarations = declarations(apps);
+    let folders = declarations.clone().filter_map(|(root, app)| {
         let folder = app.source.base()?.folder().components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
-        Some((folder, Site::from(&app.id).key("source")))
+        Some((folder, root.key("source")))
     });
     let folders = repeated(folders, |folder| format!("folder `{}` is the source of more than one app", folder.display()));
-    let within = apps.iter().flat_map(|app| {
-        let setting = |key: &Key| Site::from(&app.id).key("settings").key(key);
-        let yielded = app.connections().flat_map(|(key, connection)| connection.fields.into_iter().map(move |field| (field.variable, need(app, key))));
+    let within = declarations.clone().flat_map(|(root, app)| {
+        let setting = |key: &Key| root.key("settings").key(key);
+        let request_at = |key: &Key| need(&root, app, key);
+        let yielded = app.connections().flat_map(|(key, connection)| connection.fields.into_iter().map(move |field| (field.variable, request_at(key))));
         let variables = repeated(yielded.chain(app.settings.keys().map(|key| (VariableName::from(key), setting(key)))), |name| format!("the variable `{name}` is given more than once"));
-        let keys = app.needs.keys().map(|key| (key.as_ref().to_ascii_lowercase(), need(app, key))).chain(app.settings.keys().map(|key| (key.as_ref().to_ascii_lowercase(), setting(key))));
+        let keys = app.needs.keys().map(|key| (key.as_ref().to_ascii_lowercase(), request_at(key))).chain(app.settings.keys().map(|key| (key.as_ref().to_ascii_lowercase(), setting(key))));
         let keys = repeated(keys, |key| format!("the key `{key}` names more than one need or setting, upper and lower case alike"));
-        let homed = app.needs.keys().filter_map(|key| app.publishing_database(key).err());
+        let databases = app.needs.keys().filter_map(|key| app.publishing_database_at(key, || request_at(key)).err());
         let tasks = app.processes.iter().filter(|(_, process)| process.once.is_task()).flat_map(|(name, process)| {
-            let at = Site::from(Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() }));
+            let at = root.key("processes").key(name).declaration(Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() }));
             let unseeded = match &process.once {
                 Once::Seed { database } if !matches!(app.needs.get(database), Some(Request::Postgres(_))) =>
                     Some(at.keys(&["once", "seed", "database"]).refuse(format!("`{}` has no PostgreSQL request `{database}`", app.id))),
@@ -152,23 +159,28 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
         });
         let callbacks = app.needs.iter().filter_map(|(key, request)| match request {
             Request::Identity(identity) if identity.callback.as_ref().is_some_and(HttpPath::has_query) =>
-                Some(need(app, key).keys(&["identity", "callback"]).refuse("a callback path holds no query string")),
+                Some(request_at(key).keys(&["identity", "callback"]).refuse("a callback path holds no query string")),
             _ => None,
         });
-        variables.into_iter().chain(keys).chain(check_build_variables(app)).chain(homed).chain(tasks).chain(callbacks).collect_vec()
+        let unpublished = app
+            .settings
+            .iter()
+            .filter(|(_, value)| matches!((&app.source, value), (Source::Files(_), Setting::Secret)))
+            .map(|(key, _)| setting(key).refuse("a file server only publishes public settings"));
+        variables.into_iter().chain(keys).chain(check_build_variables(&root, app)).chain(databases).chain(tasks).chain(callbacks).chain(unpublished).collect_vec()
     });
-    listed(&list, apps.iter().map(|app| &app.id)).into_iter().chain(within).chain(check_sharing(apps, &Subject::Backend)).chain(folders).collect()
+    listed(&Site::from(Subject::Backend).key("apps"), apps.iter().map(|app| &app.id)).into_iter().chain(within).chain(sharing(declarations, &Subject::Backend)).chain(folders).collect()
 }
 
-fn check_build_variables(app: &App) -> impl Iterator<Item = Refusal> {
-    let source = Site::from(&app.id).key("source");
+fn check_build_variables<'app>(root: &Site, app: &'app App) -> impl Iterator<Item = Refusal> + use<'app> {
+    let source = root.key("source");
     let stated = match &app.source {
         Source::Base(base) => Some((base, source)),
         Source::Files(Files { from: Some(base), .. }) => Some((base, source.keys(&["files", "from"]))),
         Source::Files(Files { from: None, .. }) | Source::Image(_) => None,
     };
-    stated.into_iter().flat_map(move |(base, root)| {
-        let env = root.key(<&str>::from(base)).key("env");
+    stated.into_iter().flat_map(move |(base, source_at)| {
+        let env = source_at.key(<&str>::from(base)).key("env");
         base.environment().iter().flat_map(move |(name, setting)| {
             let owned = [SOURCE, SOURCE_DATE_EPOCH].contains(&name.as_ref()).then_some("the engine sets this variable in every build".to_owned());
             let unread = match app.settings.get(setting) {
@@ -187,9 +199,9 @@ pub(crate) fn check_processes<'document>(
     environments: &'document [Environment],
     declared: &'document BTreeMap<&'document Id<{ Kind::App }>, Option<&'document App>>,
 ) -> impl Iterator<Item = Refusal> {
-    let links = apps.iter().flat_map(|app| {
-        app.needs.iter().filter_map(move |(key, need)| match need {
-            Request::Process(reference) => Some((app, key, reference)),
+    let links = declarations(apps).flat_map(|(root, app)| {
+        app.needs.iter().filter_map(move |(key, request)| match request {
+            Request::Process(reference) => Some((app, need(&root, app, key), reference)),
             _ => None,
         })
     });
@@ -198,10 +210,9 @@ pub(crate) fn check_processes<'document>(
         target.serving_port(target.process(&reference.process)?)?;
         (source.id != target.id && !matches!(source.source, Source::Files(_)) && declared.get(&source.id).is_some_and(Option::is_some)).then_some((&source.id, &target.id))
     }));
-    let looped = looped.into_iter().map(|app| Site::from(app).key("needs").refuse("the app waits on itself through the processes it needs"));
+    let looped = declarations(apps).filter(move |(_, app)| looped.contains(&app.id)).map(|(root, _)| root.key("needs").refuse("the app waits on itself through the processes it needs"));
     links
-        .flat_map(move |(app, key, reference)| {
-            let at = need(app, key);
+        .flat_map(move |(app, at, reference)| {
             let refused = |reason: String| at.clone().refuse(reason);
             let denied = matches!(app.source, Source::Files(_)).then(|| refused("static files run no process that could reach it".to_owned()));
             let missing = match declared.get(&reference.app) {
@@ -231,27 +242,35 @@ pub(crate) fn check_processes<'document>(
 }
 
 #[must_use]
-pub fn check_sharing<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject) -> Vec<Refusal> {
-    let stated = apps.into_iter().flat_map(|app| {
+pub fn check_sharing<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject) -> Vec<Refusal> { sharing(apps.into_iter().map(|app| (Site::from(&app.id), app)), within) }
+
+fn sharing<'app>(apps: impl IntoIterator<Item = (Site, &'app App)>, within: &Subject) -> Vec<Refusal> {
+    let stated = apps.into_iter().flat_map(|(root, app)| {
         app.needs.iter().filter_map(move |(key, request)| {
             let (name, sharing) = request.sharing()?;
-            Some((name, [(sharing, request.queue_role(), need(app, key))]))
+            Some((name, [(sharing, request.queue_role(), need(&root, app, key))]))
         })
     });
     grouped::<_, _, Vec<_>>(stated)
         .into_iter()
-        .filter_map(|(name, entries)| {
-            let (sharing, _, first) = entries.first()?;
+        .flat_map(|(name, entries)| {
+            let refuse = |mut sites: Vec<Site>, reason: String| sites.pop().map(|at| Refusal { related: sites.into(), ..at.refuse(reason) });
+            let conflicting = entries
+                .first()
+                .filter(|(sharing, _, _)| entries.iter().any(|(held, _, _)| held != sharing))
+                .and_then(|_| refuse(entries.iter().map(|(_, _, at)| at.clone()).collect(), format!("`{name}` states other options than another app's request of it")));
+            let queue = entries.iter().find_map(|(sharing, _, at)| matches!(sharing, Sharing::Queue(_)).then_some(at));
             let receivers = entries.iter().filter(|(_, role, _)| *role == Some(Role::Receiver)).map(|(_, _, at)| at.clone()).collect_vec();
-            let (mut related, reason) = match (entries.iter().any(|(held, _, _)| held != sharing), sharing, receivers.as_slice()) {
-                (true, _, _) => (entries.iter().map(|(_, _, at)| at.clone()).collect(), format!("`{name}` states other options than another app's request of it")),
-                (false, Sharing::Queue(_), []) => (vec![first.clone()], format!("no app of {within} receives the queue `{name}`")),
-                (false, Sharing::Queue(_), [_, _, ..]) => (receivers, format!("the queue `{name}` has more than one receiving app")),
-                (false, Sharing::Queue(_) | Sharing::Bucket(_), _) => return None,
+            let receiving = match (queue, receivers.as_slice()) {
+                (Some(at), []) => Some(at.clone().refuse(format!("no app of {within} receives the queue `{name}`"))),
+                (Some(_), [_, _, ..]) => refuse(receivers, format!("the queue `{name}` has more than one receiving app")),
+                (None, _) | (Some(_), [_]) => None,
             };
-            Some(Refusal { at: related.pop()?, reason, related: related.into() })
+            conflicting.into_iter().chain(receiving)
         })
         .collect()
 }
 
-pub(crate) fn need(app: &App, key: &Key) -> Site { Site::from(Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })) }
+pub(crate) fn need(at: &Site, app: &App, key: &Key) -> Site { at.key("needs").key(key).declaration(owner(app, key)) }
+
+fn owner(app: &App, key: &Key) -> Subject { Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }) }

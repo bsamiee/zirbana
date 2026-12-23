@@ -1,8 +1,8 @@
-# Edge services
+# [EDGE]
 
 `zirbana-edge` manages what stands between visitors and an origin: tunnels that publish a private origin and cache rules of a hostname. A tunnel's account comes from its own token.
 
-Providers are features. `cloudflare` covers Cloudflare Tunnel and cache rules. No feature is on by default.
+`Tunnel<Id>`, `Status` and `CacheRule` describe observations independently of a provider. Enable `cloudflare` for Cloudflare Tunnel and cache rule clients.
 
 ## [01]-[USE]
 
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use url::Url;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_edge::Tunnels;
+use zirbana_edge::cloudflare::Tunnels;
 
 pub async fn publish(token: &str, origin: Url) -> Result<String, ProviderError> {
     let tunnels = Tunnels::connect(Client::connect(token)?).await?;

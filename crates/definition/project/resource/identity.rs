@@ -12,16 +12,15 @@ use crate::resource::connection::Property;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "The roles an app holds at its environment's directory beside a resource server's, each stated by its field.")]
+#[schemars(description = "Identity provider registration for an app or native client.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Identity {
-    #[schemars(description = "Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and \
-        public with PKCE on a `files` app.")]
+    #[schemars(description = "Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE.")]
     #[schemars(with = "Option<String>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, deserialize_with = "optional_route_path")]
     pub callback: Option<HttpPath> = None,
-    #[schemars(description = "Redirects of a native client, given a client of its own where it lists one: none unless stated.")]
+    #[schemars(description = "Redirect URIs for an optional separate native client.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub native: Vec<RedirectUri> = Vec::new(),
 }

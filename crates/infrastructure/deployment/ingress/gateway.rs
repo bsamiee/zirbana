@@ -14,7 +14,7 @@ use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, Label, Project};
-use zirbana_placement::catalog::Member;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_reverse_proxy::traefik::certificates::Certificate;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
@@ -117,17 +117,17 @@ impl<'deployment> Gateway<'deployment> {
             ..ContainerCreateBody::default()
         };
         crate::application::ready_bridge(self.docker, self.project).await?;
-        self.converge(daemon, &self.name, Member::Traefik, body).await?;
+        self.converge(daemon, &self.name, ServiceEngine::Traefik, body).await?;
         retained_proxy(self.docker, self.project).await?.ok_or_else(|| refused(self.owner.name(), "Docker did not return the ingress proxy identity"))
     }
 
-    pub(super) async fn converge(&self, daemon: &Daemon, name: &str, member: Member, mut body: ContainerCreateBody) -> Result<(), DeploymentError> {
+    pub(super) async fn converge(&self, daemon: &Daemon, name: &str, engine: ServiceEngine, mut body: ContainerCreateBody) -> Result<(), DeploymentError> {
         let host = body.host_config.get_or_insert_default();
         host.network_mode = Some(self.bridge.clone());
         host.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
         body.networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(self.bridge.clone(), EndpointSettings::default())])) });
         body.labels = Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Ingress), name.to_owned()), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
-        let image = pinned(member.image());
+        let image = pinned(engine.image());
         let spec = ContainerSpec { project: self.project.clone(), name: name.to_owned(), identity: name.to_owned(), image: ImageReference::from(&image), body, .. };
         let change = match self.docker.container(name).await? {
             None => Change::Create(Box::new(spec)),

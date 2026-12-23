@@ -1,125 +1,54 @@
 # [OBSERVABILITY]
 
-Metrics, logs, traces and exceptions of everything a definition declares, with the dashboards, objectives and alerts derived from it.
+Metrics, logs, traces, exceptions and operational history share a project, environment, app, resource and release identity. The definition supplies collection, retention, objectives and destinations.
 
-## [01]-[REQUEST]
+Today the [telemetry package](../../crates/observability/telemetry/README.md) exchanges OTLP, scrapes Prometheus and keeps a bounded SQLite store. The [monitoring package](../../crates/observability/monitoring/README.md) runs HTTP probes and evaluates availability and burn rates. Deployment samples machines and services, imports release events, reads supported charges and accepts explicit export destinations. The unattended deployment, service catalog and alert contracts below are the target.
 
-```ts
-environment('production', {
-    services: { telemetry: grafana.cloud() },
-    objectives: [
-        objective(api, { availability: 0.999, window: '30d' }),
-        objective(api, { latency: { quantile: 0.99, below: '300ms' } }),
-    ],
-    notify: { page: pagerduty.service('payments'), ticket: slack.channel('ops') },
-});
-```
+## [01]-[COLLECTION]
 
-Omitted `telemetry` stores every signal on the environment's machines. Omitted `objectives` give each public route 99.9% availability over 30 days. Omitted `notify` shows alerts in the CLI and dashboard alone, and plans say that no person is told.
+| [INDEX] | [SOURCE]         | [OBSERVATION]                                                            |
+| :-----: | :--------------- | :----------------------------------------------------------------------- |
+|  [01]   | App              | OTLP metrics, logs and spans annotated with its release                  |
+|  [02]   | Host and runtime | CPU, memory, I/O, pressure, restarts and output offsets                  |
+|  [03]   | Data service     | Capacity, wait time, replication lag, retention and recoverable position |
+|  [04]   | Queue, stream    | Depth, oldest work, attempts, dead letters and consumer lag              |
+|  [05]   | Route and edge   | Request counts, errors, latency, certificate age and reachability        |
+|  [06]   | Deployment       | Operation receipts, releases, moves, backup and rotation history         |
 
-## [02]-[COLLECTION]
+Use an OpenTelemetry Collector on selected machines or as a cluster workload. Collect from host facilities, runtime output, native service APIs and Prometheus exporters. Retain the source cursor where a log transport supports one. Samples preserve timestamp, units, instrument kind, counter reset and known observation interval. A read failure or absent sample stays unknown. Retain independent samples when one target fails.
 
-Machine agents configure one OpenTelemetry Collector on each machine, or a DaemonSet on a cluster:
+Apps receive standard OTLP environment variables and resource attributes. Entries in `env` can replace them. Instrumentation follows the app's language and dependency graph. An explicit eBPF selection reports its available kernels, signals and access requirements. Scope labels to bounded dimensions, with request and other high-cardinality identities available for trace and log correlation. [OpenTelemetry resource conventions](https://opentelemetry.io/docs/specs/semconv/resource/)
 
-| [INDEX] | [SOURCE]                 | [READ_BY]                                                                      |
-| :-----: | :----------------------- | :----------------------------------------------------------------------------- |
-|  [01]   | Apps                     | OTLP on 4318                                                                   |
-|  [02]   | Container output         | `file_log` over Docker's `json-file` logs, offsets in `file_storage`           |
-|  [03]   | Host and daemons         | `host_metrics`, `journald`, launchd log files                                  |
-|  [04]   | PostgreSQL and PgBouncer | Role with `pg_monitor`, a `stats_users` entry                                  |
-|  [05]   | Valkey, stores, proxies  | ACL user with `INFO` alone, Prometheus endpoints with no public port           |
-|  [06]   | Queues and streams       | Waiting, oldest, running, dead, lag per group, from the `jobs` schema          |
-|  [07]   | Hosted services          | CloudWatch, Cloud Monitoring, Azure Monitor or the provider's metrics endpoint |
+## [02]-[STORAGE_AND_QUERY]
 
-- Exports pass a persistent queue with no retry deadline, which survives a store outage and a killed Collector
-- Files are read, not Docker's log API, which loses and repeats lines across a restart
-- Refused or dropped records are a metric with an alert
-- `request` and `response` of a `telemetry()` value limit the engine's exports, 64 MiB and 4 MiB unless stated
-- Database metrics take the names, units and attributes of the Collector's `postgresql` and `redis` receivers
-- PgBouncer's pools take those of `db.client.connection.*`
-- Values no published metric holds follow the semantic conventions: seconds and bytes, and a count per state in one metric
+Local sessions use bounded local storage. Named environments select storage and retention per signal and an independent alerting path. Self-hosted choices include the VictoriaMetrics family, Grafana Mimir, Loki and Tempo, and ClickStack. Hosted choices include Grafana Cloud, Datadog, Honeycomb and CloudWatch. Generic OTLP receivers accept exports. History and alert evaluation require query and rules interfaces.
 
-Processes receive OpenTelemetry's own variables, and values stated in `env` replace them:
+Size ingestion rate, sending queues, disk, label cardinality and retention independently. A persistent sending queue survives the collector process within its configured storage and retry limits. Report queue saturation, refusal and record loss separately. An accepted export and a stored queryable record are different observations. Keep pipeline health available through a path that survives loss of the monitored backend. [Collector internal telemetry](https://opentelemetry.io/docs/collector/internal-telemetry/)
 
-| [INDEX] | [VARIABLE]                    | [VALUE]                                                                                      |
-| :-----: | :---------------------------- | :------------------------------------------------------------------------------------------- |
-|  [01]   | `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector of the machine                                                                     |
-|  [02]   | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`, since some SDKs default to gRPC                                             |
-|  [03]   | `OTEL_SERVICE_NAME`           | App and process                                                                              |
-|  [04]   | `OTEL_RESOURCE_ATTRIBUTES`    | `service.namespace`, `service.version`, `service.instance.id`, `deployment.environment.name` |
+Queries use consistent resource and time selectors across current and retained stores. A supplier move can export to both destinations and preserve history in the prior store until its retention ends. Boundaries and duplicate signals remain visible in joined results. Dashboards derive from current resources and release annotations. Exception grouping uses service, error type and application frames, with a mapping compatible with the emitted release where available.
 
-Node, Python and .NET images hold the language's automatic instrumentation unless the app's lockfile has the SDK. Rust and prebuilt images report through eBPF instrumentation where the service value's `ebpf: true` accepts its kernel privileges.
+## [03]-[OBJECTIVES_AND_ALERTS]
 
-## [03]-[STORES]
+Objectives state target, measurement window, population and valid events or intervals. Default public route availability is 99.9% over 30 days. Latency objectives define eligible requests and a duration threshold. Missing observations, empty windows and measured failures have different outcomes. Release analysis applies matching population rules to candidate and predecessor and requires sufficient evidence for a decision.
 
-| [INDEX] | [VALUE]                       | [METRICS]          | [LOGS]       | [TRACES]       | [RULES]                 |
-| :-----: | :---------------------------- | :----------------- | :----------- | :------------- | :---------------------- |
-|  [01]   | `selfHosted.victoria()`       | VictoriaMetrics    | VictoriaLogs | VictoriaTraces | `vmalert`, Alertmanager |
-|  [02]   | `selfHosted.grafana()`        | Mimir              | Loki         | Tempo          | Mimir ruler             |
-|  [03]   | `selfHosted.clickstack()`     | ClickHouse         | ClickHouse   | ClickHouse     | ClickStack              |
-|  [04]   | `grafana.cloud()`             | Hosted Mimir       | Hosted Loki  | Hosted Tempo   | Hosted ruler            |
-|  [05]   | `datadog()`, `honeycomb()`    | Collector exporter | Same         | Same           | Monitors, triggers      |
-|  [06]   | `aws.cloudWatch()`            | OTLP               | OTLP         | OTLP           | CloudWatch alarms       |
-|  [07]   | `otlp({ endpoint, headers })` | Any OTLP target    | Same         | Same           | Controller              |
+Evaluate error-budget burn using paired windows. Multiply budget fraction by objective period and divide by the long window. In a 30-day window, page at 2% in 1 hour or 5% in 6 hours, and ticket at 10% in 72 hours, with shorter corroborating windows. Derive rates for other periods from the configured policy. [Google SRE workbook](https://sre.google/workbook/alerting-on-slos/)
 
-- VictoriaMetrics' family is the default: one binary and one disk limit for each signal, and PromQL rules a hosted Prometheus accepts
-- `retention` and `disk` are fields for each signal. Disk is a quarter of the machine's unless stated, limited apart from every database
-- Suppliers without an API for rules leave evaluation to the controller, which queries them or a metrics copy
-- `zirbana logs`, `metrics` and `traces` read through each supplier's query API. Suppliers without one serve as a second export alone
-- Local sessions keep signals in one SQLite file with an age and size limit, and a page shows them
+- Derive alerts for unreachable routes, missed work, database saturation, dead letters, replication lag, disks and backup age
+- Support environment overrides and rules for count, ratio, percentile, current value and absence
+- Correlate alerts by subject and condition. Record state changes, notification attempts and receipts
+- Mute dependent notifications under declared correlation while keeping their evidence
+- Route notifications to Alertmanager, PagerDuty, incident.io, Slack, Microsoft Teams, email or webhooks. Expose unresolved deliveries
+- Show alerts in inspection only when no destination is configured
+- Use an independent heartbeat to detect evaluator outages
 
-Changing supplier exports to both from the first apply. Former stores stay readable until their retention ends, and queries join both.
+## [04]-[REACHABILITY]
 
-## [04]-[OBJECTIVES]
+Probes run from selected caller networks and independent sites. An HTTP probe includes DNS, connection, TLS and route response. A TCP probe observes a connection, and a TLS probe additionally checks the handshake. A private route needs an eligible private probe. A public status page shows the selected public observations and their freshness without publishing internal names or failure details.
 
-Objectives become burn-rate alerts on paired windows, with the thresholds of Google's SRE workbook for 30 days:
+Use self-hosted Gatus or a probe on independent capacity, AWS Route 53 health checks, Google Cloud uptime checks, Azure availability testing, Better Stack or Checkly. The selected provider reports the protocols, source locations and observation interval it can supply.
 
-| [INDEX] | [DESTINATION] | [BUDGET_SPENT] | [LONG_WINDOW] | [SHORT_WINDOW] | [BURN_RATE] |
-| :-----: | :------------ | :------------- | :------------ | :------------- | :---------- |
-|  [01]   | `page`        | 2%             | 1 hour        | 5 minutes      | 14.4        |
-|  [02]   | `page`        | 5%             | 6 hours       | 30 minutes     | 6           |
-|  [03]   | `ticket`      | 10%            | 3 days        | 6 hours        | 1           |
+## [05]-[COST_AND_RETENTION]
 
-Release analysis reads the same objective for the new version alone.
+Read observed charges through the selected account and billing scope. Attribute cost through recorded native ownership and report shared, delayed and unattributed amounts. Environment budgets compare the observed period and forecast, keeping estimates and eventual charges distinct. Attribute telemetry ingestion, retention and exceptional cardinality to the responsible service where measured.
 
-## [05]-[ALERTS]
-
-| [INDEX] | [DECLARED]      | [ALERT]                                                                                 | [DESTINATION] |
-| :-----: | :-------------- | :-------------------------------------------------------------------------------------- | :------------ |
-|  [01]   | Route           | Outside probe fails twice, certificate past its renewal time                            | `page`        |
-|  [02]   | Queue, schedule | Dead letters, oldest job past ten leases, missed due time                               | `ticket`      |
-|  [03]   | Database        | Unreachable, connections near the limit, replica lag, WAL held by a slot                | `page`        |
-|  [04]   | Backup          | Late copy, late verified restore                                                        | `page`        |
-|  [05]   | Machine, volume | Unreachable, days of disk left from measured growth                                     | `page`        |
-|  [06]   | Process         | Restart loop, memory near its limit                                                     | `ticket`      |
-|  [07]   | Release         | Exception group first seen in the running version                                       | `ticket`      |
-|  [08]   | Telemetry       | Collector silent, records refused, evaluator's heartbeat missed outside the environment | `page`        |
-
-```ts
-const checkout = alert('checkout failures', {
-    when: ratio('checkout.attempts', { where: { result: 'failed' }, over: '10m', above: 0.05 }),
-    to: 'page',
-});
-```
-
-Conditions are `count`, `ratio`, `percentile`, `current` and `absent` over an OpenTelemetry instrument:
-- Stated rules with a derived rule's name replace it
-- Plans replay new rules over stored history, print when they would have fired, and name an instrument never seen
-- Outages mute the alerts they imply, and one group is one incident that is updated and resolved
-- Exceptions group by service, type and top frame of the app's own code, through source maps for Node
-- Destinations are PagerDuty, incident.io, Slack, Microsoft Teams, email, a webhook, or issues of the code host
-- Failed deliveries retry from the controller's store and appear in `zirbana plan`
-
-## [06]-[PROBES]
-
-Every route is requested each 30 seconds from each machine and each minute from outside the environment. HTTP routes request their path, TCP routes finish a TLS handshake.
-
-Outside probes come from `probes` under `services`: `selfHosted.gatus({ on })` on a machine of another environment, `aws.route53HealthChecks()`, `google.uptimeChecks()`, `azure.availabilityTests()`, `betterStack()` or `checkly()`. Plans warn when none runs outside. `statusPage: { host }` publishes route state and uptime from the probe's side, with no machine name or error text.
-
-## [07]-[DASHBOARDS_AND_COST]
-
-- Dashboards for the environment, each app, service and machine are Grafana files or the supplier's own, and hand edits are drift
-- Releases, moves, restores and rotations appear as annotations, and each engine operation is a span of its run's trace
-- Charges are read daily from Cost Explorer, Cloud Billing export, Cost Management or invoices, and assigned to apps by owner tag
-- `budget: { usd: 2000, per: '30d' }` of an environment alerts when the period's forecast passes it
-- Telemetry's own ingestion appears as cost and bytes for each app, with the metric label that has the most series
+Older telemetry and incident history follow their declared retention after a supplier or resource is removed. Removing an environment stops its collectors and owned probes once dependents no longer use them. Retained history has a recorded owner and final disposition.

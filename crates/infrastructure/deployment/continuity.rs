@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana::environment::{BackupPolicy, Environment};
+use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::ExistingBucket;
 use zirbana::reference::{Id, Kind};
-use zirbana::service::ServiceKind;
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
@@ -50,9 +50,9 @@ const FORMAT: ArchiveFormat = ArchiveFormat { content_type: "application/x-tar",
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
-    #[arg(long)]
+    #[arg(long, required = false, requires = "name")]
     pub instance: Name,
-    #[arg(long = "database")]
+    #[arg(long = "database", required = false, requires = "instance")]
     pub name: String,
 }
 
@@ -168,7 +168,7 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
     let (requested, held, native, store, storage) = run
         .bounded(async || {
             let instances = placement(document, named)?.resources.instances;
-            let mut requested = databases(instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Machine { .. })));
+            let mut requested = databases(instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Machine { .. })));
             match selected {
                 Some(database) if requested.contains(database) => requested = BTreeSet::from([database.clone()]),
                 Some(database) => return Err(BackupError::Database(database.clone()).into()),
@@ -206,7 +206,7 @@ async fn saved(
     for database in requested {
         let failure = match save(&database).await {
             Ok(saved) => {
-                let expired = futures::future::OptionFuture::from(policy.map(|policy| storage.retain(&saved, policy.keep, bound))).await.transpose();
+                let expired = futures::future::OptionFuture::from(policy.map(|policy| storage.retain(&saved.subject, policy.keep, bound))).await.transpose();
                 report.archives.extend(Archive::new(saved));
                 expired.err().map(DeploymentError::from)
             }
@@ -233,14 +233,6 @@ pub async fn backups(run: &mut Run, document: &Document, environment: &Name, hos
 }
 
 pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host: &Host, database: &Database, archive: ArchiveId, machine: Option<&Name>) -> Result<Recovery, DeploymentError> {
-    let id = match archive {
-        ArchiveId::Exact(id) => id,
-        ArchiveId::Latest => backups(run, document, environment, host, Some(database)).await?.archives.first().map(|latest| latest.id).ok_or_else(|| BackupError::NoArchive(database.clone()))?,
-    };
-    restore(run, document, environment, host, database, id, machine).await
-}
-
-async fn restore(run: &mut Run, document: &Document, environment: &Name, host: &Host, database: &Database, id: Uuid, machine: Option<&Name>) -> Result<Recovery, DeploymentError> {
     let deadline = run.deadline();
     run.bounded(async || {
         let named = crate::plan::environment(document, environment)?;
@@ -248,12 +240,17 @@ async fn restore(run: &mut Run, document: &Document, environment: &Name, host: &
         let (held, native) = inputs(document, named, host).await;
         let accounts = Accounts::new(&held.names, native);
         let storage = storage(document, named, &accounts).await?;
+        let subject = database.subject();
+        let id = match archive {
+            ArchiveId::Exact(id) => id,
+            ArchiveId::Latest => storage.list(Some(&subject)).await?.first().map(|latest| latest.id).ok_or_else(|| BackupError::NoArchive(database.clone()))?,
+        };
         let destination = match declared {
             None => itertools::Either::Left(guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?),
             Some(declared) => itertools::Either::Right(declared),
         };
         let file = NamedTempFile::new()?;
-        let metadata = storage.open(&database.subject(), id, file.reopen()?).await?;
+        let metadata = storage.open(&subject, id, file.reopen()?).await?;
         metadata.portable()?;
         let docker = match destination {
             itertools::Either::Left(docker) => docker,
@@ -269,7 +266,7 @@ async fn restore(run: &mut Run, document: &Document, environment: &Name, host: &
     .await
 }
 
-// --- [ARCHIVE SOURCE]
+// --- [ARCHIVE_SOURCE]
 
 impl ArchiveSource<'_> {
     async fn save(&self, database: &Database, claim: &mut Claim<'_, Deployed>) -> Result<zirbana_backup::Archive, DeploymentError> {
@@ -298,16 +295,16 @@ impl ArchiveSource<'_> {
                 let stored = claim.state().contents.record.stored(&database.instance)?;
                 let service = ServiceTarget { docker: &docker, project: self.project, stored, bound: processors()? };
                 let (captured, file) = Box::pin(postgres::capture(service, &database.name, self.deadline)).await?;
+                captured.portable()?;
                 let id = match existing {
                     Some(id) => {
                         claim.require_current().await?;
-                        self.storage.discard_unfinished(&subject, id).await?;
+                        self.storage.discard_unfinished(&subject, |upload| upload == id).await?;
                         id
                     }
                     None => claim.intend(&operation, Timestamp::now(), Some(owner)).await?,
                 };
-                captured.portable()?;
-                self.storage.save(&subject, id, &captured, file.path(), file.as_file().metadata()?.len()).await?
+                self.storage.save(&subject, id, &captured, file.path()).await?
             }
         };
         claim.complete(&operation, NativeReceipt::Backup { key: self.storage.key(&subject, archive.id) }, Timestamp::now()).await?;
@@ -321,7 +318,7 @@ fn databases<'declared, P: 'declared>(instances: impl IntoIterator<Item = &'decl
         .filter(|instance| instance.category == ServiceKind::RelationalDatabase)
         .flat_map(|instance| {
             instance.shares.iter().filter_map(move |share| match share.kind {
-                ShareKind::Database { .. } => Some(Database { instance: instance.name().clone(), name: share.spelling.clone() }),
+                ShareKind::Database { .. } => Some(Database { instance: instance.name().clone(), name: share.native_name.clone() }),
                 _ => None,
             })
         })
@@ -397,7 +394,7 @@ fn selected<P>(document: &Document, instances: &[Instance<P>], subject: &str) ->
     let app = document.apps.iter().find(|declared| declared.id.name().as_ref() == app).ok_or_else(missing)?;
     let key = key.parse().map_err(|_| missing())?;
     match Bindings::new(instances).get(app, &key).map_err(DriverError::from)?.ok_or_else(missing)? {
-        Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) => Ok(Database { instance: binding.instance.name().clone(), name: binding.share.spelling.clone() }),
+        Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) => Ok(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }),
         _ => Err(missing()),
     }
 }

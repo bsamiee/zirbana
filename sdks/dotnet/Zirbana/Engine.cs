@@ -14,12 +14,7 @@ public sealed class Engine
 
     public string Executable
     {
-        get => field ??= (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") as string ?? string.Empty)
-            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Append(AppContext.BaseDirectory)
-            .Select(static directory => Path.Join(directory, "zirbana"))
-            .FirstOrDefault(File.Exists)
-            ?? throw new FileNotFoundException($"No engine for {RuntimeInformation.RuntimeIdentifier} under {AppContext.BaseDirectory}");
+        get => field ??= PackagedExecutable();
         init;
     }
 
@@ -45,5 +40,25 @@ public sealed class Engine
         }
 
         return command;
+    }
+
+    private static string PackagedExecutable()
+    {
+        string executable = (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") as string ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Append(AppContext.BaseDirectory)
+            .Select(static directory => Path.Join(directory, "zirbana"))
+            .FirstOrDefault(File.Exists)
+            ?? throw new FileNotFoundException($"No engine for {RuntimeInformation.RuntimeIdentifier} under {AppContext.BaseDirectory}");
+        if (!OperatingSystem.IsWindows())
+        {
+            UnixFileMode mode = File.GetUnixFileMode(executable);
+            if ((mode & UnixFileMode.UserExecute) == 0)
+            {
+                File.SetUnixFileMode(executable, mode | UnixFileMode.UserExecute);
+            }
+        }
+
+        return executable;
     }
 }

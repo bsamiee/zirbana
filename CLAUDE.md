@@ -1,45 +1,27 @@
 # [ZIRBANA]
 
-One typed definition and one Rust engine for a company's whole backend. Zirbana is a published product for any company, and nothing in it comes from the owner's accounts, machines or repositories.
+Teams define their backend once in code. One Rust engine resolves that definition against each environment and operates the systems the team selects.
 
-## [01]-[DOCUMENTS]
+## [01]-[PRODUCT]
 
-- [Brief](docs/BRIEF.md): product, principles, companies and scope
-- [Shape](docs/SHAPE.md): what a team writes, runs and receives
-- [Architecture](docs/ARCHITECTURE.md): roles, operation graph, contracts and packages
-- [Roadmap](docs/ROADMAP.md): unfinished work and its home
-- `docs/design/`: contract of each subject
-- `docs/quality/`: [Architecture](docs/quality/Architecture.md), [API](docs/quality/API.md), [FileOrganization](docs/quality/FileOrganization.md), [Naming](docs/quality/Naming.md), [Functional](docs/quality/Functional.md), [Rust](docs/quality/Rust.md)
+- Start with the [brief and companies](docs/BRIEF.md). Follow the [consumer interface](docs/SHAPE.md) to the [owner](docs/ARCHITECTURE.md)
+- Use the [roadmap](docs/ROADMAP.md) and [designs](docs/design/). Distinguish an offer, a library operation and a deployable capability
+- Select compute, network, ingress, DNS, data, state, secrets, backup and observation independently. Explain required dependencies in the plan
+- Keep individual accounts, machines and projects out of defaults. Changing suppliers should preserve the app request
+- Account for sharing, partial failure, moves, recovery and removal. Identify unsupported operations before a purchase or data change
 
-## [02]-[DIRECTION]
+## [02]-[IMPLEMENTATION]
 
-- Judge designs against the finished product and the ten companies. Code and plans that fall short are replaced, never extended or defended
-- Give every category a self-hosted implementation and hosted ones across providers. Supporting one provider alone is unfinished work
-- Never let one supplier imply another, become a default for its own sake or appear outside its module
-- Advance every category. No single subject, PostgreSQL and tests included, holds the others back
-- Finish capabilities through create, change, observe, move, recover and remove. Offer in the definition what the engine performs
-- Settle a question with an objective answer by research. Ask the owner about intent alone
+- Keep capabilities usable with ordinary inputs. Resolve declarations in the engine. Place native options in the supplier’s module
+- Use the current maintained SDK or published protocol. Generate a client when the supplier publishes a specification without an SDK
+- Record ownership and request identity. After a lost reply, recover the original request. A failed observation leaves the outcome unknown
+- Name concepts in domain terms. Rename declarations, consumers, help and examples together. Remove the obsolete path
+- Give a failure a distinct type or variant when a caller can act on it. Preserve the source, partial result and resource involved
+- Put application-independent calculations in the library that owns their inputs. Keep entry points small and transport concerns at the boundary
+- Remove superseded code and guidance. Explain what the added code enables
 
-## [03]-[CODE]
+## [03]-[GUIDES]
 
-- Capability packages install alone, take plain values and never read the definition model
-- Give a capability with more than one implementation one trait and one module per implementation. Adding one edits its module and one registration
-- Call the owner's SDK, protocol or specification directly. Generate clients from the published specification where no SDK is maintained
-- Numbers a user can want to change are fields with a stated default. Derive every other limit, timeout and interval from the protocol, provider or target
-- Add an error type where a caller recovers differently, and an enum variant where a caller acts differently. Text alone earns neither
-- Report every fault of a user's definition together. Elsewhere return the first failure and keep completed results
-- Support the newest release alone. No path reads an earlier Zirbana layout, protocol or tool version
-- State the net lines a change adds. Growth beyond the capability it adds is a defect in the change
+[Architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [File organization](docs/quality/FileOrganization.md) · [Naming](docs/quality/Naming.md) · [Functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md)
 
-## [04]-[TESTS]
-
-- Test what a user notices: data kept, a resource created once, a connection that works, a refusal before an effect
-- Exercise each provider operation against the real service, and each contract once over all its implementations
-- Delete tests of wording, constants, copied fields, generated text and compiler guarantees. Removal needs no replacement
-- Suites mirror package paths under `tests/`, own their fixtures and leave nothing behind
-
-## [05]-[DOCUMENTATION]
-
-- State the present rule in the subject's file and delete what it replaces in the same commit
-- Commits finishing roadmap rows delete them. No status reports, decision logs, research notes or process terms enter the repository
-- Run the `writing:prose` script over changed Markdown and source with `uv run --frozen --script`
+Keep the current contract in the subject's document. Update remaining work when the consumer can rely on the new behavior. Keep session reports, inventories and research notes outside the repository. Run the `writing:prose` script on edited Markdown and source with `uv run --frozen --script`.

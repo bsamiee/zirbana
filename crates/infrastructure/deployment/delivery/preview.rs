@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ use crate::remote::environment_store;
 use crate::retirement::{self, Applied, Selection};
 use crate::rollout::Promotion;
 
-// --- [RECORDS] --------------------------------------------------------------------------
+// --- [RECORDS] -------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ActivePreview {
@@ -66,7 +66,7 @@ pub enum PreviewError {
     Claim { source: Box<Self>, release: Box<StateFailure> },
 }
 
-// --- [OBSERVATION] ----------------------------------------------------------------------
+// --- [OBSERVATION] ---------------------------------------------------------------------
 
 pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, PreviewError> {
     let index = index(document, environment, repository)?;
@@ -83,21 +83,12 @@ pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, 
 }
 
 fn applied_source(release: &Snapshot<Deployed>) -> Option<ReleaseSource> {
-    let mut seen = BTreeSet::new();
-    let mut current = release.applied()?.revision;
-    while seen.insert(current) {
-        let (_, operation) =
-            release.journal().for_revision(current).find(|(id, _)| id.target == OperationTarget::Release && matches!(id.action, OperationAction::Apply | OperationAction::Rollback))?;
-        match operation.receipts().iter().find_map(|receipt| match receipt {
-            NativeReceipt::ReleaseSource(source) => Some(Ok(*source)),
-            NativeReceipt::Rollback { to, .. } => Some(Err(*to)),
+    crate::release::lineage(release, release.applied()?.revision).find_map(|revision| {
+        release.journal().for_revision(revision).filter(|(id, _)| id.target == OperationTarget::Release).flat_map(|(_, operation)| operation.receipts()).find_map(|receipt| match receipt {
+            NativeReceipt::ReleaseSource(source) => Some(*source),
             _ => None,
-        })? {
-            Ok(source) => return Some(source),
-            Err(target) => current = target,
-        }
-    }
-    None
+        })
+    })
 }
 
 struct Entry<'state> {
@@ -136,7 +127,7 @@ fn preview_index(state: &Snapshot<Deployed>, repository: NonZero<u64>) -> BTreeM
     latest
 }
 
-// --- [DEPLOYMENT] -----------------------------------------------------------------------
+// --- [DEPLOYMENT] ----------------------------------------------------------------------
 
 pub(crate) async fn apply_preview(
     run: &mut Run,
@@ -241,7 +232,7 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
         && original.backup.is_none()
         && (placement.routes.is_empty() || original.ingress.is_some() && original.routes.iter().all(|route| route.zone.as_ref().is_none_or(|zone| Some(zone) == original.zone.as_ref())))
         && placement.resources.daemons.is_empty()
-        && placement.resources.instances.iter().all(|instance| matches!(instance.placed.form, Hosting::Machine { .. }));
+        && placement.resources.instances.iter().all(|instance| matches!(instance.placed.hosting, Hosting::Machine { .. }));
     feasible.ok_or_else(|| PreviewError::Template(template.clone()))?;
     let environment = original.id.clone();
     let secrets = original.secret_configuration().clone();

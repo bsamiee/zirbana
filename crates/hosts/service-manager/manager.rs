@@ -16,7 +16,7 @@ use crate::launchd::Launchd;
 use crate::plan::Change;
 use crate::readiness::Readiness;
 use crate::schedule::{ScheduleStatus, ScheduledService};
-use crate::service::{File, FileKind, Scope, Service, ServiceId, Signal, Start};
+use crate::service::{File, FileKind, Scope, Service, ServiceId, ServicePath, Signal, Start};
 use crate::status::{Observation, ServiceStatus};
 use crate::systemd::Systemd;
 
@@ -32,7 +32,7 @@ pub(crate) trait InitSystem: Sync {
 
     fn unit_path(&self, manager: &ServiceManager, id: &ServiceId, start: Start) -> PathBuf;
 
-    fn native_paths(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Vec<PathBuf>;
+    fn associated_paths(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Vec<(ServicePath, PathBuf)>;
 
     fn files(&self, manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError>;
 
@@ -167,6 +167,19 @@ impl ServiceManager {
 
     #[must_use]
     pub fn unit_path(&self, id: &ServiceId, start: Start) -> PathBuf { self.manager.native().unit_path(self, id, start) }
+
+    pub(crate) fn associated_paths(&self, id: &ServiceId, scheduled: bool) -> impl Iterator<Item = PathBuf> {
+        self.manager.native().associated_paths(self, id, scheduled).into_iter().map(|(_, path)| path)
+    }
+
+    pub(crate) fn service_paths(&self, id: &ServiceId) -> BTreeMap<ServicePath, PathBuf> {
+        let native = self.manager.native();
+        let unit = self.unit_path(id, Start::Login);
+        let manual = self.unit_path(id, Start::Manual);
+        let manual = (manual != unit).then_some((ServicePath::ManualUnit, manual));
+        let files = [(ServicePath::Unit, unit), (ServicePath::Environment, self.environment_path(id)), (ServicePath::Uploads, self.uploads(id))];
+        files.into_iter().chain(manual).chain(native.associated_paths(self, id, false)).chain(native.associated_paths(self, id, true)).collect()
+    }
 
     pub(crate) fn environment_path(&self, ServiceId { name, scope }: &ServiceId) -> PathBuf { self.folders(*scope).state.join(format!("{name}.env")) }
 

@@ -11,7 +11,7 @@ use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
-use crate::machines::digitalocean::{PROVIDER, Region, owner_tag, refused, tagged_owner, unique};
+use crate::machines::digitalocean::{PROVIDER, Region, RegionSlug, owner_tag, refused, tagged_owner, unique};
 use crate::resource::{Identity, Lookup, Observation, Submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,6 +21,7 @@ use crate::resource::{Identity, Lookup, Observation, Submission};
 struct Volume {
     id: String,
     size_gigabytes: u64,
+    region: RegionSlug,
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
     droplet_ids: Vec<u64>,
@@ -87,7 +88,9 @@ impl DiskProvider for Region {
         self.change(disk, &droplet_action("attach", &machine.identity.id)?).await
     }
 
-    async fn detach(&self, disk: &Observation<Disk>, held: &Attachment, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(disk, &droplet_action("detach", &held.machine)?).await }
+    async fn detach(&self, disk: &Observation<Disk>, _: &Observation<Instance>, held: &Attachment, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.change(disk, &droplet_action("detach", &held.machine)?).await
+    }
 
     async fn delete(&self, disk: &Observation<Disk>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["volumes", &disk.identity.id]).await.map(|()| None) }
 
@@ -121,11 +124,20 @@ impl Region {
             Lookup::Id(id) => self.client.find::<VolumeAnswer>(["volumes", id]).await?.map(|answer| answer.volume),
             Lookup::Owner(owner) => unique(self.client.list(["volumes"], [("name", volume_name(owner).as_str()), ("region", self.slug()?)], |page: Volumes| page.volumes).await?, lookup)?,
         };
-        Ok(found.map(|volume| {
-            let attached = volume.droplet_ids.iter().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
-            let disk = Disk { bytes: Some(ByteSize::gib(volume.size_gigabytes).as_u64()), attached };
-            Observation::new(volume.id.clone(), volume.id, tagged_owner(&volume.tags, "owner:"), true, disk)
-        }))
+        found
+            .map(|volume| {
+                let owner = tagged_owner(&volume.tags, "owner:");
+                (self.slug.as_deref().is_none_or(|region| volume.region.slug == region)
+                    && match lookup {
+                        Lookup::Id(expected) => volume.id == expected,
+                        Lookup::Owner(expected) => owner == Some(expected),
+                    })
+                .ok_or_else(|| refused(lookup, "the volume has another identity, owner or region"))?;
+                let attached = volume.droplet_ids.iter().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
+                let disk = Disk { bytes: Some(ByteSize::gib(volume.size_gigabytes).as_u64()), attached };
+                Ok(Observation::new(volume.id.clone(), volume.id, owner, true, disk))
+            })
+            .transpose()
     }
 
     pub(crate) async fn find_snapshot(&self, id: &str, kind: &str) -> Result<Option<Observation<()>>, ProviderError> {

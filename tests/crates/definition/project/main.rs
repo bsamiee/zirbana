@@ -26,7 +26,7 @@ fn assert_refused_at(text: &str, path: &str, reason: &str) {
 
 #[rstest]
 #[case::bare_with_whitespace_after_it("{\"schema\":\"<version>\",\"backend\":\"tools\"} \n\t")]
-#[case::every_list_empty_and_local_empty(r#"{"schema":"<version>","backend":"tools","forms":[],"local":{},"apps":[],"environments":[]}"#)]
+#[case::every_list_empty_and_local_empty(r#"{"schema":"<version>","backend":"tools","hosted":[],"local":{},"apps":[],"environments":[]}"#)]
 fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str) -> Result<(), Box<dyn core::error::Error>> {
     let want = Document { schema: Version, backend: Name::try_new("tools")?, .. };
     assert_eq!(decode(text)?, want, "an empty list and an empty `local` equal each left out: {text}");

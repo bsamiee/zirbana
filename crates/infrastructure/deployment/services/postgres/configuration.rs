@@ -9,10 +9,11 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use zirbana::app::process::Ready;
-use zirbana_docker::containers::{is_running, name_of};
+use zirbana_docker::containers::files::{Upload, UploadChange};
+use zirbana_docker::containers::{is_running, labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, Docker, DockerError};
-use zirbana_placement::catalog::{Member, major};
+use zirbana_placement::catalog::{ServiceEngine, major};
 use zirbana_postgres::configuration::{SettingChanges, SettingsFile};
 use zirbana_postgres::connection::ADMINISTRATOR;
 use zirbana_postgres::tools::ToolSession;
@@ -106,9 +107,9 @@ pub(crate) async fn changes(docker: &Docker, id: &str, password: &SecretString, 
     SETTINGS_FILE.plan(session(&PostgresTools::running(docker, id), password), desired, expected).await
 }
 
-fn inherited(file: &str) -> String { format!("{VOLUME}/{}/docker/{file}", major(Member::Postgres)) }
+fn inherited(file: &str) -> String { format!("{VOLUME}/{}/docker/{file}", major(ServiceEngine::Postgres)) }
 
-pub(super) fn access() -> zirbana_docker::containers::files::Upload { upload(HBA, format!("include {}\nhost all all all scram-sha-256\n", inherited("pg_hba.conf")).into_bytes()) }
+pub(super) fn access() -> Upload { upload(HBA, format!("include {}\nhost all all all scram-sha-256\n", inherited("pg_hba.conf")).into_bytes()) }
 
 pub(crate) fn startup(server: &mut ServiceContainer) {
     server.command.extend(["-c".to_owned(), ARGUMENT.to_owned(), "-c".to_owned(), format!("hba_file={HBA}")]);
@@ -127,15 +128,12 @@ pub(crate) async fn configure(
         let row = group.first_mut();
         let server = servers.remove(&row.name)?;
         let bytes = SETTINGS_FILE.render(&inherited("postgresql.conf"), &server.settings);
-        row.uploads.push(upload(CONFIG, bytes.clone()));
-        let held = existing.get(row.name.as_str()).filter(|held| server.system.is_some() || row.differences(held).is_ok_and(|differences| differences.is_empty()))?;
-        Some((row.name.clone(), held.id.clone()?, is_running(held), server, bytes))
+        row.uploads.push(Upload { on_change: UploadChange::Keep, ..upload(CONFIG, bytes.clone()) });
+        let held = existing.get(row.name.as_str()).filter(|held| is_running(held) && row.project.owns(labels(held)))?;
+        (server.system.is_some() || row.differences(held).is_ok_and(|differences| differences.is_empty())).then_some((row.name.clone(), held.id.clone()?, server, bytes))
     });
     let (observations, failures): (Vec<_>, Vec<_>) = stream::iter(managed)
-        .map(async |(name, id, running, Server { settings, system, endpoints }, bytes)| {
-            if !running {
-                return Ok((Some(id), None));
-            }
+        .map(async |(name, id, Server { settings, system, endpoints }, bytes)| {
             let changes = changes(docker, &id, endpoints.password, &settings, system).await?;
             if !changes.restart.is_empty() {
                 return Ok((Some(id), None));

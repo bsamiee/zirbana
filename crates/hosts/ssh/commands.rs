@@ -57,6 +57,7 @@ pub struct Process {
     stderr: VecDeque<u8>,
     output_ended: bool,
     checked: bool,
+    closing_input: bool,
     completion: Option<Completion>,
     shutdown_error: Option<io::Error>,
 }
@@ -69,6 +70,9 @@ impl fmt::Debug for Process {
 
 impl AsyncRead for Process {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.closing_input && target.remaining() != 0 {
+            self.poll_input_end(cx);
+        }
         loop {
             match (target.remaining(), self.output.len(), self.output_ended, self.checked) {
                 (0, ..) | (_, 0, true, false) => break Poll::Ready(Ok(())),
@@ -83,9 +87,8 @@ impl AsyncRead for Process {
                 (_, _, true, true) => {
                     let status = ready!(self.poll_closed(cx));
                     self.checked = false;
-                    let output = CommandOutput { stdout: Vec::new(), stderr: self.stderr.iter().copied().collect(), status: status.map_err(io::Error::other)? };
-                    output.require_success(self.connection.host(), || self.command.clone()).map_err(io::Error::other)?;
-                    break Poll::Ready(self.shutdown_error.take().map_or(Ok(()), Err));
+                    self.success(status.map_err(io::Error::other)?).map_err(io::Error::other)?;
+                    break Poll::Ready(self.input_result().map_err(io::Error::other));
                 }
             }
         }
@@ -94,7 +97,7 @@ impl AsyncRead for Process {
 
 impl AsyncWrite for Process {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let open = self.completion.is_none() && !self.connection.is_closed();
+        let open = !self.closing_input && self.completion.is_none() && !self.connection.is_closed();
         match &mut self.input {
             _ if bytes.is_empty() => Poll::Ready(Ok(0)),
             Some(write) if open => match write.as_mut().poll_write(cx, bytes) {
@@ -131,6 +134,7 @@ impl Process {
             stderr: VecDeque::new(),
             output_ended: false,
             checked: false,
+            closing_input: false,
             completion: None,
             shutdown_error: None,
         }
@@ -138,10 +142,15 @@ impl Process {
 
     pub fn fail_on_exit_status(self) -> Self { Self { checked: true, ..self } }
 
+    pub fn without_input(self) -> Self { Self { closing_input: true, ..self } }
+
     pub async fn signal(&self, signal: Sig) -> Result<(), SshError> { self.write.signal(signal).await.map_err(|source| self.connection.failure("signal the remote process", source)) }
 
     pub async fn next_output(&mut self) -> Option<OutputChunk> {
         poll_fn(|cx| {
+            if self.closing_input {
+                self.poll_input_end(cx);
+            }
             while self.output.is_empty() && self.completion.is_none() {
                 if let Some(chunk) = ready!(self.poll_event(cx)) {
                     return Poll::Ready(Some(chunk));
@@ -153,25 +162,47 @@ impl Process {
     }
 
     pub async fn wait(mut self) -> Result<u32, SshError> {
-        match (poll_fn(|cx| self.poll_closed(cx)).await?, self.shutdown_error.take()) {
-            (0, Some(source)) => Err(SshError::Input { host: self.connection.host().to_owned(), command: self.command, source }),
-            (status, _) => Ok(status),
+        match poll_fn(|cx| self.poll_closed(cx)).await? {
+            0 => self.input_result().map(|()| 0),
+            status => Ok(status),
+        }
+    }
+
+    pub async fn wait_success(mut self) -> Result<(), SshError> {
+        let status = poll_fn(|cx| self.poll_closed(cx)).await?;
+        self.success(status)?;
+        self.input_result()
+    }
+
+    fn input_result(&mut self) -> Result<(), SshError> {
+        self.shutdown_error.take().map_or(Ok(()), |source| Err(SshError::Input { host: self.connection.host().to_owned(), command: self.command.clone(), source }))
+    }
+
+    fn success(&mut self, status: u32) -> Result<(), SshError> {
+        match status {
+            0 => Ok(()),
+            status =>
+                Err(SshError::Exited { host: self.connection.host().to_owned(), command: self.command.clone(), status, stderr: String::from_utf8_lossy(self.stderr.make_contiguous()).into_owned() }),
         }
     }
 
     fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<u32, SshError>> {
+        self.poll_input_end(cx);
         while self.completion.is_none() {
-            if self.poll_event(cx).is_pending() {
-                if self.input.is_some()
-                    && let Poll::Ready(closed) = Pin::new(&mut *self).poll_shutdown(cx)
-                {
-                    self.shutdown_error = closed.err();
-                }
-                return Poll::Pending;
-            }
+            drop(ready!(self.poll_event(cx)));
         }
         let stderr = self.stderr.make_contiguous();
         Poll::Ready(self.completion.as_ref().unwrap_or(&Completion::Open).result(&self.connection, || self.command.clone(), stderr))
+    }
+
+    fn poll_input_end(&mut self, cx: &mut Context<'_>) {
+        if self.completion.is_none()
+            && self.input.is_some()
+            && !self.connection.is_closed()
+            && let Poll::Ready(closed) = Pin::new(&mut *self).poll_shutdown(cx)
+        {
+            self.shutdown_error = closed.err();
+        }
     }
 
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<OutputChunk>> {
@@ -271,6 +302,7 @@ impl Session {
                 Some(ChannelMsg::Eof) => return Event::OutputEnded,
                 Some(ChannelMsg::Close) | None => {
                     self.closed = true;
+                    drop(self.permit.take());
                     return Event::Closed(core::mem::replace(&mut self.completion, Completion::Open));
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => Completion::Status(exit_status),

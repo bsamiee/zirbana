@@ -47,7 +47,6 @@ CREATE TABLE IF NOT EXISTS telemetry_request (
     method TEXT,
     duration_bucket INTEGER NOT NULL,
     failed INTEGER NOT NULL,
-    UNIQUE (trace, span) ON CONFLICT REPLACE,
     FOREIGN KEY (batch, resource) REFERENCES telemetry_resource ON DELETE CASCADE
 ) STRICT;
 
@@ -70,7 +69,6 @@ CREATE TABLE IF NOT EXISTS telemetry_error (
     file TEXT,
     frame TEXT,
     message TEXT,
-    UNIQUE (trace, span, event) ON CONFLICT REPLACE,
     FOREIGN KEY (batch, resource) REFERENCES telemetry_resource ON DELETE CASCADE
 ) STRICT;
 

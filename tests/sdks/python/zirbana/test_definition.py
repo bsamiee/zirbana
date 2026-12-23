@@ -236,7 +236,7 @@ def test_runner_refuses_the_specific_definition_without_publishing_either_file(p
         ),
         pytest.param(
             {"backend.py": 'from zirbana import place\nplace({"entry": ["serve.js"]})\n'},
-            "TypeError: place(): `thing` takes container, daemon, or instance as a builder returned it, a row as a builder returned it, or postgres, bucket, cache, kv, stream, or identity uncalled, and was given {'entry': ['serve.js']}",
+            "TypeError: place(): `workload` takes container, daemon, or instance as a builder returned it, a row as a builder returned it, or postgres, bucket, cache, kv, stream, or identity uncalled, and was given {'entry': ['serve.js']}",
             1,
             id="unattached-process-row",
         ),

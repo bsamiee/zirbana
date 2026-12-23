@@ -219,22 +219,27 @@ pub(crate) fn observations<T>(
 pub(crate) async fn sequence<T>(requests: impl IntoIterator<Item = T>, apply: impl AsyncFn(T) -> Result<Option<Operation>, DnsError>) -> Result<Vec<Operation>, DnsError> {
     let mut operations = Vec::new();
     for (completed, request) in requests.into_iter().enumerate() {
-        let operation = apply(request).await.map_err(|source| if completed == 0 { source } else { DnsError::Partial { completed, source: Box::new(source) } })?;
-        operations.extend(operation);
+        match apply(request).await {
+            Ok(operation) => operations.extend(operation),
+            Err(source) if completed == 0 => return Err(source),
+            Err(source) => return Err(DnsError::Partial { completed, operations, source: Box::new(source) }),
+        }
     }
     Ok(operations)
 }
 
 #[cfg(any(feature = "aws", feature = "cloudflare"))]
-pub(crate) fn batched<T>(changes: impl IntoIterator<Item = (hickory_resolver::proto::rr::Name, T)>, fits: impl Fn(&[T], &[T]) -> bool) -> impl Iterator<Item = Vec<T>> {
-    changes.into_iter().into_grouping_map().collect::<Vec<_>>().into_iter().sorted_unstable_by(|(left, _), (right, _)| left.cmp(right)).map(|(_, group)| group).coalesce(move |mut batch, group| {
+pub(crate) fn batched<T>(changes: impl IntoIterator<Item = (hickory_resolver::proto::rr::Name, T)>, fits: impl Fn(&[T], &[T]) -> bool) -> Result<impl Iterator<Item = Vec<T>>, DnsError> {
+    let groups = changes.into_iter().into_group_map().into_iter().sorted_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    let groups = groups.map(|(name, group)| fits(&[], &group).then_some(group).ok_or_else(|| DnsError::refused(name, "its changes exceed one provider batch")));
+    Ok(groups.collect::<Result<Vec<_>, _>>()?.into_iter().coalesce(move |mut batch, group| {
         if fits(&batch, &group) {
             batch.extend(group);
             Ok(batch)
         } else {
             Err((batch, group))
         }
-    })
+    }))
 }
 
 #[cfg(any(feature = "cloudflare", feature = "digitalocean"))]

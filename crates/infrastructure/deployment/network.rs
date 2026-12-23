@@ -141,7 +141,7 @@ impl<'deployment> Topology<'deployment> {
         }
         settled(failures)?;
         let peerings = peering::reconcile(self, run).await?;
-        nat::reconcile(self, run).await?;
+        nat::reconcile(self, planned, run).await?;
         Ok((attachments, peerings))
     }
 
@@ -201,6 +201,11 @@ impl<'deployment> Topology<'deployment> {
                 forwarding::repair_guest(self, connection, claim, id, machine).await
             }
             OperationTarget::Nat { network, subnet } => nat::repair(self, claim, id, (network, *subnet)).await,
+            OperationTarget::Peering { .. } if id.action == OperationAction::Retire => {
+                let mut run = Provisioning { claim, revision: id.revision, deadline: None };
+                let retired = peering::disconnect(self, &mut run, &id.target).await?;
+                Ok(run.state().journal().get(&retired).is_some_and(|entry| entry.outcome().is_some()))
+            }
             _ if id.action == OperationAction::Retire => Ok(false),
             OperationTarget::Peering { .. } => peering::connect(self, &mut Provisioning { claim, revision: id.revision, deadline: None }, &id.target).await,
             OperationTarget::VirtualNetwork(network) | OperationTarget::Subnet { network, .. } => {

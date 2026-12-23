@@ -7,14 +7,14 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::App;
-use zirbana::app::source::{Base, Crate, Files, Package, Source};
+use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
 use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
 use zirbana_configuration::GeneratedFile;
 use zirbana_docker::images::{Image, ImageReference};
-use zirbana_docker::{Daemon, Docker, DockerError};
+use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_registry::{Client, PinnedImage};
 
 use crate::DeploymentError;
@@ -72,20 +72,20 @@ pub(crate) async fn resident(docker: &Docker, digest: &Digest, platform: &Platfo
     }
 }
 
-fn application(backend: &Name, base: &Base, arguments: BTreeMap<String, String>) -> Application {
+fn application(project: &Project, base: &Base, arguments: BTreeMap<String, String>) -> Application {
     let (ecosystem, command, cache) = match base {
         Base::Node(Package { folder, build, cache, .. }) => (Ecosystem::Node { folder: folder.to_path_buf() }, build, cache),
         Base::Python(Package { folder, build, cache, .. }) => (Ecosystem::Python { folder: folder.to_path_buf() }, build, cache),
         Base::Rust(Crate { folder, bin, build, cache, .. }) => (Ecosystem::Rust { folder: folder.to_path_buf(), binary: bin.clone() }, build, cache),
-        Base::Dotnet(Package { folder: project, build, cache, .. }) => (Ecosystem::Dotnet { project: project.to_path_buf() }, build, cache),
+        Base::Dotnet(Dotnet { project: file, build, cache, .. }) => (Ecosystem::Dotnet { project: file.to_path_buf() }, build, cache),
     };
-    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, project: backend.to_string(), ecosystem }
+    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, project: project.name.clone(), ecosystem }
 }
 
 pub(crate) async fn image(
     (docker, daemon): (&Docker, &Daemon),
     host: &Host,
-    backend: &Name,
+    (backend, project): (&Name, &Project),
     app: &App,
     input: Option<&BuildInput>,
     plain: &BTreeMap<&Key, &str>,
@@ -117,7 +117,7 @@ pub(crate) async fn image(
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let generated = generated.get(&app.id).map(|(path, text)| (path.as_str(), text.as_str()));
-    let application = base.map(|base| application(backend, base, arguments));
+    let application = base.map(|base| application(project, base, arguments));
     let inputs = match &application {
         Some(application) => Some(application.inputs(working.manifests().await?, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?),
         None => None,

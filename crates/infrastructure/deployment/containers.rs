@@ -37,7 +37,7 @@ pub fn declared(
 ) -> Result<ContainerSpec, DeploymentError> {
     let identity = container.id.to_string();
     let name = project.container_name(container.id.name());
-    let labels = expiry(container.lifetime)
+    let labels = expiry(container.lifetime)?
         .map(|lifetime| lifetime.deadline(project, (&name, &identity), observed, deadlines, now).map(|deadline| lifetime.labels(project, &identity, deadline)))
         .transpose()?;
     spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
@@ -97,11 +97,10 @@ pub(crate) fn spec<I>(
     Ok(ContainerSpec { project: project.clone(), name, identity: id.to_string(), image: image.clone(), body, started: matches!(start, Start::Boot), probe, .. })
 }
 
-#[must_use]
-pub fn expiry(lifetime: Lifetime) -> Option<zirbana_docker::expiry::Lifetime> {
+pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
     match lifetime {
-        Lifetime::Expiring { time, renew } => Some(zirbana_docker::expiry::Lifetime { time: *time.as_ref(), renews_on_activity: renew.is_some() }),
-        Lifetime::Ephemeral | Lifetime::Stable => None,
+        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew.is_some()).map(Some),
+        Lifetime::Ephemeral | Lifetime::Stable => Ok(None),
     }
 }
 

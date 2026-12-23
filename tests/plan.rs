@@ -88,7 +88,7 @@ fn credentials_require_one_complete_set_in_scope_and_keep_each_missing_owner(#[c
     let account = Secret::credential(Some(&literal!(VariableName, "EU")), TAILSCALE);
     let owner = |name: &str| match name {
         "backend" => Ok((root.clone(), Subject::Backend)),
-        name => Ok::<_, InvalidValue>((account.clone(), Subject::Thing { kind: Kind::Machine, name: Name::try_new(name)? })),
+        name => Ok::<_, InvalidValue>((account.clone(), Subject::Named { kind: Kind::Machine, name: Name::try_new(name)? })),
     };
     let wanted = [owner("backend")?, owner("primary")?, owner("standby")?];
     let expected = missing.iter().map(|name| owner(name).map(|(_, subject)| Site::from(subject))).collect::<Result<Vec<_>, _>>()?;
@@ -374,12 +374,12 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
 #[test]
 fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() -> Result<(), Box<dyn Error>> {
     let document = decode(&format!(
-        r#"{{"schema":"<version>","backend":"studio","forms":["doppler.project","cloudflare.r2"],
+        r#"{{"schema":"<version>","backend":"studio","hosted":["doppler.project","cloudflare.r2"],
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},
             "needs":{{"db":{{"postgres":{{"extensions":[{{"name":"vector","version":"0.8.7"}}],"settings":{{"statement_timeout":"2s","jit":false}}}}}},"files":{{"bucket":{{}}}}}},
             "settings":{{"banner":{{"setting":"base banner"}}}},
             "processes":{{"web":{{"port":3000,"memory":"512MiB","cpus":2}},"work":{{"entry":["node","dist/work.js","--queue","mail jobs"],"once":true,"gpus":1}}}}}}],
-        "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"forms":["cloudflare.r2"],
+        "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"hosted":["cloudflare.r2"],
             "settings":[{{"app":"app:portfolio","values":{{"banner":"environment banner"}}}}],
             "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}},{{"id":"machine:box","capacity":{{"ssh":{{"host":"203.0.113.8"}}}}}}],
             "networks":[
@@ -390,13 +390,14 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
                     {{"cidr":"10.21.3.0/24","machines":["machine:web"]}},{{"cidr":"10.21.4.0/24","machines":["machine:box"]}}
                 ]}}
             ],
-            "instances":[{{"part":"postgres","id":"instance:main"}}],
+            "instances":[{{"service":"postgres","id":"instance:main"}}],
             "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080}},{{"id":"container:index","image":"ghcr.io/bsamiee/index:2"}}],
             "routes":[{{"target":"container:search","subdomain":"search"}},{{"target":{{"app":"app:portfolio","process":"web"}},"subdomain":"api","path":"/v1"}}],
             "daemons":[{{"id":"daemon:sync","command":["sync"]}}],
-            "place":[{{"thing":{{"app":"app:portfolio","process":"web"}},"on":["machine:web","machine:box"],"replicas":3}},{{"thing":{{"app":"app:portfolio","process":"work"}},"on":"machine:box"}},
-                     {{"thing":"instance:main","on":"machine:box"}},{{"thing":"container:search","on":"machine:box"}},{{"thing":"container:index","on":"machine:web"}},
-                     {{"thing":"daemon:sync","on":"machine:web"}}]}}]}}"#,
+            "place":[{{"workload":{{"app":"app:portfolio","process":"web"}},"on":["machine:web","machine:box"],"replicas":3}},
+                     {{"workload":{{"app":"app:portfolio","process":"work"}},"on":"machine:box"}},
+                     {{"workload":"instance:main","on":"machine:box"}},{{"workload":"container:search","on":"machine:box"}},{{"workload":"container:index","on":"machine:web"}},
+                     {{"workload":"daemon:sync","on":"machine:web"}}]}}]}}"#,
         "8".repeat(64),
     ))?;
     let environment = document.environment(&literal!(Name, "production")).ok_or(Failure::Missing("production"))?;

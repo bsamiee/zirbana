@@ -1,11 +1,12 @@
 # [ZIRBANA]
 
-Zirbana (زیربنا, infrastructure) runs a company's backend from one typed definition. Apps say what they need in TypeScript or Python, and a Rust engine builds their images, starts their services, connects them and deploys them to Linux machines.
+Zirbana (زیربنا, infrastructure) runs a backend from one typed definition. Write the apps and their dependencies in TypeScript or Python. The Rust engine builds images, starts services, supplies connections and deploys to Linux machines.
 
 ## [01]-[DEFINITION]
 
+In `backend.ts`, the [guestbook](examples/guestbook/backend.ts) requests PostgreSQL for a Node app.
+
 ```ts
-// backend.ts
 import { app, backend, node, postgres } from 'zirbana';
 
 const api = app('api', node('./api'), {
@@ -16,7 +17,7 @@ const api = app('api', node('./api'), {
 export default backend('guestbook', { apps: [api] });
 ```
 
-`./api` is an ordinary Node project with no Dockerfile. Its database gets its own roles, the tables in `api/sql`, and direct and pooled URLs. App code reads them from a generated, typed file:
+`./api` is an ordinary Node project with no Dockerfile. Its database gets its own roles, the tables in `api/sql`, and direct and pooled URLs. The app imports its typed connections from a generated file.
 
 ```ts
 import { resources } from './zirbana/resources.ts';
@@ -26,7 +27,7 @@ const { db } = resources();
 
 ## [02]-[RUN]
 
-`examples/guestbook` adds a deployment to that definition. With Nix and Docker installed, run from the repository root:
+From the repository root, enter the development environment and start the guestbook. This example uses Nix and Docker.
 
 ```sh
 nix develop
@@ -37,7 +38,7 @@ cd examples/guestbook
 zirbana up
 ```
 
-In a second terminal:
+Use a second terminal to add an entry and search for it.
 
 ```sh
 curl --data-binary 'Hello from the guestbook' http://127.0.0.1:8080/
@@ -46,14 +47,14 @@ curl 'http://127.0.0.1:8080/?q=guestbook'
 
 `zirbana up` serves until interrupted, then deletes its containers and keeps its database for the next run.
 
-`zirbana generate` writes the typed file and starts nothing. Install the API's packages to check it together with the definition, from the repository root:
+`zirbana generate` writes the typed file and starts nothing. From the repository root, install the API dependencies and compile the definition with the app.
 
 ```sh
 pnpm --dir examples/guestbook/api install --frozen-lockfile --ignore-workspace
 pnpm exec tsc --project examples/guestbook
 ```
 
-Tests take a database of their own from the same definition:
+Tests can request an isolated database with the same schema and extensions.
 
 ```ts
 import { fixture } from 'zirbana/testing';
@@ -64,7 +65,7 @@ await using db = await fixture(fixtures.db);
 
 ## [03]-[DEPLOY]
 
-`environment('production', { machines: [web] })` in the example names one Linux machine reached over SSH. Set its address and key, then apply:
+`environment('production', { machines: [web] })` in the example names one Linux machine reached over SSH. Supply the login for that machine. Review the proposed changes before deploying.
 
 ```sh
 export GUESTBOOK_HOST=203.0.113.7 GUESTBOOK_USER=root
@@ -75,17 +76,17 @@ zirbana logs api.web production --tail 20
 zirbana connect api.db production
 ```
 
-Login users need Docker access or passwordless `sudo`. Deployment state stays in the home directory of whoever applies.
+SSH users need Docker access or passwordless `sudo`. This example keeps deployment state in the operator’s home directory. Teams can select a dedicated remote state bucket. See [the CLI](cli/README.md) for deployment, recovery and removal.
 
 ## [04]-[REPOSITORY]
 
 | [INDEX] | [PATH]                                         | [HOLDS]                                   |
 | :-----: | :--------------------------------------------- | :---------------------------------------- |
-|  [01]   | [`sdks/`](sdks)                                | Definition packages by language           |
+|  [01]   | [`sdks/`](sdks)                                | Language packages and engine clients      |
 |  [02]   | [`cli/`](cli)                                  | `zirbana` command                         |
 |  [03]   | [`crates/`](crates)                            | Engine and the libraries it is built from |
 |  [04]   | [`docs/BRIEF.md`](docs/BRIEF.md)               | Purpose and scope                         |
-|  [05]   | [`docs/SHAPE.md`](docs/SHAPE.md)               | Designed consumer contract                |
-|  [06]   | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Roles, contracts and packages             |
+|  [05]   | [`docs/SHAPE.md`](docs/SHAPE.md)               | Current usage and target interface        |
+|  [06]   | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Execution paths and package ownership     |
 |  [07]   | [`docs/design/`](docs/design)                  | Design of each subject                    |
 |  [08]   | [`docs/ROADMAP.md`](docs/ROADMAP.md)           | Unfinished work                           |

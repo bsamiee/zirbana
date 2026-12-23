@@ -20,7 +20,7 @@ pub(crate) mod digitalocean;
 #[cfg(feature = "google")]
 pub(crate) mod google;
 #[cfg(feature = "incus")]
-mod incus;
+pub mod incus;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -56,7 +56,7 @@ pub trait DiskProvider: Scope {
 
     async fn attach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 
-    async fn detach(&self, disk: &Observation<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+    async fn detach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 
     async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 
@@ -126,7 +126,7 @@ impl Disks {
             Some(held) if interface.is_some_and(|expected| held.interface.as_deref() != Some(expected)) => return Err(self.refused(disk, "it is attached at another interface")),
             Some(_) if source.observed.disks.iter().any(|held| held.boot && held.id.as_deref().is_some_and(|id| is_same(self.provider(), id, &disk.id))) =>
                 return Err(self.refused(disk, "the machine boots from it")),
-            Some(held) => self.0.detach(&found, held, request).await?,
+            Some(held) => self.0.detach(&found, &source, held, request).await?,
         };
         Ok(Submission::new(&disk.id, operation))
     }
