@@ -1,6 +1,6 @@
 import { app, backend, environment, machine, node, postgres, ssh } from 'zirbana';
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const db = postgres({
     structure: './sql',

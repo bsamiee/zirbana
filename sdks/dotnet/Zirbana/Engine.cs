@@ -1,34 +1,49 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Zirbana;
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-public static class Engine
+public sealed class Engine
 {
-    public static string Path =>
-        (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") is string directories ? directories : string.Empty)
-        .Split(System.IO.Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-        .Append(AppContext.BaseDirectory)
-        .Select(static directory => System.IO.Path.Join(directory, "zirbana"))
-        .FirstOrDefault(File.Exists)
-        ?? throw new FileNotFoundException($"No engine for {RuntimeInformation.RuntimeIdentifier} under {AppContext.BaseDirectory}");
+    public string Directory { get; init; } = string.Empty;
 
-    public static int Run(params string[] arguments) => Process.Run(Path, arguments).ExitCode;
+    public IReadOnlyDictionary<string, string> Environment { get; init; } = ReadOnlyDictionary<string, string>.Empty;
 
-    public static Task<ProcessTextOutput> CaptureAsync(
-        IEnumerable<string> arguments,
-        string? directory = null,
-        string? executable = null,
-        CancellationToken cancellationToken = default)
+    public string Executable
     {
-        ProcessStartInfo start = new(executable ?? Path, arguments)
+        get => field ??= (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") as string ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Append(AppContext.BaseDirectory)
+            .Select(static directory => Path.Join(directory, "zirbana"))
+            .FirstOrDefault(File.Exists)
+            ?? throw new FileNotFoundException($"No engine for {RuntimeInformation.RuntimeIdentifier} under {AppContext.BaseDirectory}");
+        init;
+    }
+
+    public Process Start(params IEnumerable<string> arguments) =>
+        Process.Start(Command(arguments)) ?? throw new InvalidOperationException($"{Executable} started no process");
+
+    public async Task<ProcessTextOutput> RunAsync(IEnumerable<string> arguments, CancellationToken cancellationToken = default)
+    {
+        using Microsoft.Win32.SafeHandles.SafeFileHandle input = File.OpenNullHandle();
+        ProcessStartInfo command = Command(arguments);
+        command.StandardInputHandle = input;
+        command.RedirectStandardOutput = true;
+        command.RedirectStandardError = true;
+        return await Process.RunAndCaptureTextAsync(command, cancellationToken).ConfigureAwait(false);
+    }
+
+    private ProcessStartInfo Command(IEnumerable<string> arguments)
+    {
+        ProcessStartInfo command = new(Executable, arguments) { WorkingDirectory = Directory };
+        foreach ((string name, string value) in Environment)
         {
-            WorkingDirectory = directory ?? string.Empty,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        return Process.RunAndCaptureTextAsync(start, cancellationToken);
+            command.Environment[name] = value;
+        }
+
+        return command;
     }
 }

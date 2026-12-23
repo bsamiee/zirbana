@@ -1,20 +1,23 @@
 # [ZIRBANA]
 
-Operate a backend from .NET using the native engine packaged for macOS and Linux. Define the backend in `backend.ts` or `backend.py` and let the engine generate its C# application interfaces.
+Operate a backend from .NET. The package holds the engine for macOS and Linux. Definitions are written in `backend.ts` or `backend.py`, and `zirbana generate` writes each C# app a typed file of its connections and settings.
+
+```sh
+dotnet add package Zirbana
+```
 
 ## [01]-[OPERATE]
 
-Add the `Zirbana` NuGet package to a .NET 11 project. Capture a plan for the environment named `production`.
-
 ```csharp
-using System.Diagnostics;
+using System.Text.Json;
 using Zirbana;
 
-ProcessTextOutput report = await Engine.CaptureAsync(
-    ["plan", "production", "--json"],
-    directory: "/srv/studio");
+Engine engine = new() { Directory = "/srv/studio" };
+var plan = await engine.RunAsync(["plan", "production", "--json"]);
+if (plan.ExitStatus.ExitCode != 0) throw new InvalidOperationException(plan.StandardError);
+using JsonDocument document = JsonDocument.Parse(plan.StandardOutput);
 ```
 
-`CaptureAsync` returns the native `ProcessTextOutput` with separate output, diagnostics and exit status. Pass a cancellation token when the caller owns the operation's lifetime. Supply `executable` to select an installed engine explicitly.
-
-Use `Engine.Run(args)` for a CLI entry point that inherits the console and returns the engine's exit code.
+- `RunAsync` returns a `ProcessTextOutput` with both output streams and the exit status, and takes a cancellation token
+- `Start` returns a `Process` on the console's own streams, for logs and interactive commands
+- `Environment` adds variables to this process's own, and `Executable` selects another engine

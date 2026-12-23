@@ -2,9 +2,12 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <Description>Operate a Zirbana backend from .NET</Description>
+    <Authors>Bardia Samiee</Authors>
+    <PackageTags>infrastructure;deployment;postgresql;containers</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <RepositoryUrl>https://github.com/bsamiee/zirbana</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/bsamiee/zirbana</PackageProjectUrl>
+    <RepositoryUrl>$(PackageProjectUrl)</RepositoryUrl>
     <DeterministicTimestamp>$(SOURCE_DATE_EPOCH)</DeterministicTimestamp>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

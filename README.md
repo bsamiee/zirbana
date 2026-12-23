@@ -31,7 +31,6 @@ const { db } = resources();
 ```sh
 nix develop
 pnpm install --frozen-lockfile
-pnpm --dir examples/guestbook/api install --frozen-lockfile --ignore-workspace
 cargo build --locked --bin zirbana
 export PATH="$PWD/target/debug:$PATH"
 cd examples/guestbook
@@ -47,7 +46,21 @@ curl 'http://127.0.0.1:8080/?q=guestbook'
 
 `zirbana up` serves until interrupted, then deletes its containers and keeps its database for the next run.
 
-`zirbana generate` writes the typed file and starts nothing. `pnpm exec tsc --project examples/guestbook` then checks the definition and the API together.
+`zirbana generate` writes the typed file and starts nothing. Install the API's packages to check it together with the definition, from the repository root:
+
+```sh
+pnpm --dir examples/guestbook/api install --frozen-lockfile --ignore-workspace
+pnpm exec tsc --project examples/guestbook
+```
+
+Tests take a database of their own from the same definition:
+
+```ts
+import { fixture } from 'zirbana/testing';
+import { fixtures } from './zirbana/resources.ts';
+
+await using db = await fixture(fixtures.db);
+```
 
 ## [03]-[DEPLOY]
 

@@ -3,7 +3,7 @@ import { text } from 'node:stream/consumers';
 import postgres from 'postgres';
 import { resources } from './zirbana/resources.ts';
 
-// --- [SERVICES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const sql = postgres(resources().db.poolUrl);
 

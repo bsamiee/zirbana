@@ -42,7 +42,9 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
     return result, written
 
 
-# --- [DOCUMENT] -------------------------------------------------------------------------
+# --- [TESTS] ----------------------------------------------------------------------------
+
+# --- [DOCUMENT]
 
 
 @pytest.mark.parametrize(
@@ -162,7 +164,7 @@ def test_definition_writes_document_and_customer_source_locations(project: Path,
     assert Counter((tuple(path), file, line) for path, file, line in reported) == Counter(sites)
 
 
-# --- [REFUSALS] -------------------------------------------------------------------------
+# --- [REFUSALS]
 
 
 @pytest.mark.parametrize(

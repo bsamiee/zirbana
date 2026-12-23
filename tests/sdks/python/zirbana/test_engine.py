@@ -9,7 +9,7 @@ from textwrap import dedent
 import pytest
 from zirbana.engine import Engine
 
-# --- [PROCESS CONTRACT] -----------------------------------------------------------------
+# --- [TESTS] ----------------------------------------------------------------------------
 
 
 def test_engine_run_preserves_arguments_context_streams_and_exit_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -53,6 +53,21 @@ def test_engine_run_preserves_arguments_context_streams_and_exit_status(tmp_path
         "path": os.pathsep.join((str(Path(sys.executable).parent), path)),
         "stdin": "",
     }
+
+
+def test_started_command_writes_to_the_given_streams_as_it_runs(tmp_path: Path) -> None:
+    """Exchange lines with a command before it ends."""
+    engine = Engine(directory=tmp_path, executable=sys.executable)
+    command = "import os\nprint(os.getcwd(), flush=True)\nprint(input()[::-1])"
+
+    with engine.start("-c", command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        assert process.stdin is not None
+        assert process.stdout is not None
+        assert process.stdout.readline() == f"{tmp_path.resolve()}\n".encode()
+        process.stdin.write(b"studio\n")
+        process.stdin.close()
+        assert process.stdout.read() == b"oiduts\n"
+    assert process.returncode == 0
 
 
 def test_engine_deadline_terminates_and_reaps_the_started_process(tmp_path: Path) -> None:

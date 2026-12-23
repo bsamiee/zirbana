@@ -1,3 +1,4 @@
 packages:
+  - examples/*
   - sdks/typescript/*
-minimumReleaseAge: 0 # Admits the same-day prereleases the manifests pin, where pnpm's 1440-minute default refuses them
+minimumReleaseAge: 0

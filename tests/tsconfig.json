@@ -9,5 +9,5 @@
     "module": "nodenext",
     "types": ["node"]
   },
-  "include": ["commands/*.ts", "host/fixtures"]
+  "include": ["host/fixtures", "sdks/typescript"]
 }

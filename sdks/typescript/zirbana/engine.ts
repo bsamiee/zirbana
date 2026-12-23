@@ -1,10 +1,17 @@
 import { spawn } from 'node:child_process';
-import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptions, SpawnOptionsWithoutStdio } from 'node:child_process';
+import type { ChildProcess, ChildProcessByStdio, ChildProcessWithoutNullStreams, SpawnOptions, SpawnOptionsWithoutStdio, SpawnOptionsWithStdioTuple, StdioNull, StdioPipe } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import manifest from '#manifest' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+export interface EngineOptions {
+    readonly directory?: string | URL;
+    readonly environment?: NodeJS.ProcessEnv;
+    readonly executable?: string;
+}
 
 export interface Output {
     readonly status: number | null;
@@ -13,49 +20,38 @@ export interface Output {
     readonly stderr: string;
 }
 
+type Streams<Options extends SpawnOptions> = Omit<Options, 'cwd' | 'env' | 'shell'>;
+
 export class Engine {
-    readonly #directory: string | URL | undefined;
-    readonly #environment: NodeJS.ProcessEnv | undefined;
-    readonly #executable: string | undefined;
+    readonly #options: EngineOptions;
 
-    constructor(options: { readonly directory?: string | URL; readonly environment?: NodeJS.ProcessEnv; readonly executable?: string } = {}) {
-        this.#directory = options.directory;
-        this.#environment = options.environment === undefined ? undefined : { ...options.environment };
-        this.#executable = options.executable;
+    constructor(options: EngineOptions = {}) {
+        this.#options = { ...options };
     }
 
-    get path(): string {
-        return this.#executable ?? executable();
+    get executable(): string {
+        return this.#options.executable ?? fileURLToPath(import.meta.resolve(`@${manifest.name}/cli-${process.platform}-${process.arch}/${manifest.name}`));
     }
 
-    start(args: readonly string[], options?: Omit<SpawnOptionsWithoutStdio, 'cwd' | 'env' | 'shell'>): ChildProcessWithoutNullStreams;
-    start(args: readonly string[], options: Omit<SpawnOptions, 'cwd' | 'env' | 'shell'>): ChildProcess;
-    start(args: readonly string[], options: Omit<SpawnOptions, 'cwd' | 'env' | 'shell'> = {}): ChildProcess {
-        return spawn(this.path, args, {
-            ...options,
-            cwd: this.#directory,
-            env: { ...process.env, ...this.#environment },
-            shell: false,
-        });
+    start(args: readonly string[], options?: Streams<SpawnOptionsWithoutStdio>): ChildProcessWithoutNullStreams;
+    start(args: readonly string[], options: Streams<SpawnOptionsWithStdioTuple<StdioPipe, StdioPipe, StdioNull>>): ChildProcessByStdio<Writable, Readable, null>;
+    start(args: readonly string[], options: Streams<SpawnOptions>): ChildProcess;
+    start(args: readonly string[], options: Streams<SpawnOptions> = {}): ChildProcess {
+        const { directory, environment } = this.#options;
+        return spawn(this.executable, args, { ...options, cwd: directory, env: { ...process.env, ...environment }, shell: false });
     }
 
     async run(args: readonly string[], options: Pick<SpawnOptions, 'signal' | 'killSignal' | 'timeout'> = {}): Promise<Output> {
         const child = this.start(args, options);
-        const exit = new Promise<Pick<Output, 'status' | 'signal'>>((resolve, reject) => {
-            let failure: Error | undefined;
-            child.on('error', (cause) => { failure ??= cause; });
-            child.once('close', (status, signal) => {
-                if (failure === undefined) resolve({ status, signal });
-                else reject(failure);
-            });
+        const { promise: exit, resolve, reject } = Promise.withResolvers<Pick<Output, 'status' | 'signal'>>();
+        let failure: Error | undefined;
+        child.on('error', (cause) => { failure ??= cause; });
+        child.once('close', (status, signal) => {
+            if (failure === undefined) resolve({ status, signal });
+            else reject(failure);
         });
         child.stdin.end();
-        const [result, stdout, stderr] = await Promise.all([exit, text(child.stdout), text(child.stderr)]);
-        return { ...result, stdout, stderr };
+        const [ended, stdout, stderr] = await Promise.all([exit, text(child.stdout), text(child.stderr)]);
+        return { ...ended, stdout, stderr };
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-export const executable = (): string =>
-    fileURLToPath(import.meta.resolve(`@${manifest.name}/cli-${process.platform}-${process.arch}/${manifest.name}`));

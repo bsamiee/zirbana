@@ -5,6 +5,8 @@ build-backend = "maturin"
 [project]
 name = "zirbana"
 description = "Declare and operate a backend from Python"
+keywords = ["containers", "deployment", "infrastructure", "postgresql"]
+classifiers = ["Operating System :: MacOS", "Operating System :: POSIX :: Linux", "Programming Language :: Python :: 3.15", "Typing :: Typed"]
 license = "MIT"
 readme = "README.md"
 requires-python = ">=3.15"

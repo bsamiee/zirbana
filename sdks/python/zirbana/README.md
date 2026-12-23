@@ -1,33 +1,41 @@
 # [ZIRBANA]
 
-Declare a backend in Python and operate it with the engine included in the wheel.
+Declare a backend in Python, run it on a laptop and deploy it to Linux machines. The wheel holds the engine for your platform.
+
+```sh
+uv add zirbana
+```
+
+Python 3.15 or later runs the definition. Services run in Docker containers, on macOS or Linux.
 
 ## [01]-[DECLARE]
 
-Install `zirbana` and write `backend.py` in your project directory.
+Write `backend.py` in your project directory. One module-level value is the backend.
 
 ```python
 from zirbana import app, backend, node, postgres
 
-studio = backend(
-    "studio",
-    apps=[app("portfolio", node("./apps/portfolio"), needs={"db": postgres()})],
-)
+studio = backend("studio", apps=[app("portfolio", node("./apps/portfolio"), needs={"db": postgres()})])
 ```
 
-Use `zirbana up` from the project directory to run a local session. Run `zirbana plan production --json` to inspect a declared environment named `production`.
+```sh
+uv run zirbana up
+```
+
+Providers have a module each, such as `from zirbana import aws`.
 
 ## [02]-[OPERATE]
 
 ```python
 import json
-from pathlib import Path
 from zirbana.engine import Engine
 
-engine = Engine(directory=Path("/srv/studio"))
-report = engine.run("plan", "production", "--json")
-report.check_returncode()
-plan = json.loads(report.stdout)
+engine = Engine(directory="/srv/studio")
+plan = engine.run("plan", "production", "--json")
+plan.check_returncode()
+print(json.loads(plan.stdout))
 ```
 
-`run` returns a Python `CompletedProcess` with output bytes and the engine's status. Supply `timeout` in seconds when the operation has a deadline. The engine uses the binary installed with the package. Pass `executable` to select an installed engine explicitly.
+- `run` returns a `CompletedProcess` with both output streams as bytes. It takes `timeout` in seconds
+- `start` returns a `Popen`, for logs and interactive commands
+- `environment` adds variables to this process's own, and `executable` selects another engine

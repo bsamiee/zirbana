@@ -2,6 +2,14 @@
   "name": "zirbana",
   "version": "0.0.0",
   "description": "Declare and operate a backend from TypeScript",
+  "keywords": [
+    "infrastructure",
+    "deployment",
+    "postgresql",
+    "containers",
+    "testing"
+  ],
+  "homepage": "https://github.com/bsamiee/zirbana",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -20,6 +28,14 @@
     "./evaluation": "./evaluation.ts",
     "./testing": "./testing.ts",
     "./*": "./providers/*.ts"
+  },
+  "peerDependencies": {
+    "@types/node": ">=26"
+  },
+  "peerDependenciesMeta": {
+    "@types/node": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "26.6.12"

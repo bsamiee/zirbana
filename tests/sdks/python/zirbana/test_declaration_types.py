@@ -6,7 +6,7 @@ import subprocess
 import sys
 from textwrap import dedent
 
-# --- [PUBLIC_TYPES] ---------------------------------------------------------------------
+# --- [TESTS] ----------------------------------------------------------------------------
 
 
 def test_python_consumer_can_reference_declared_processes_and_rejects_incompatible_inputs(tmp_path: Path) -> None:

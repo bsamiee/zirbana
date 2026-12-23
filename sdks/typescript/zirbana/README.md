@@ -1,10 +1,16 @@
 # [ZIRBANA]
 
-Declare a backend in TypeScript and operate it with the engine included for your platform.
+Declare a backend in TypeScript, run it on a laptop, deploy it to Linux machines and test against its real services. The engine for your platform installs with the package.
+
+```sh
+npm install zirbana
+```
+
+Node 26 or later runs the definition. Services run in Docker containers, on macOS or Linux.
 
 ## [01]-[DECLARE]
 
-Install `zirbana` and write `backend.ts` in your project directory.
+Write `backend.ts` in your project directory. Its default export is the backend.
 
 ```ts
 import { app, backend, node, postgres } from 'zirbana';
@@ -14,31 +20,25 @@ export default backend('studio', {
 });
 ```
 
-Use `npm exec -- zirbana up` to run a local session. Run `zirbana plan production --json` from the project directory to inspect a declared environment named `production`.
-
-## [02]-[OPERATE]
-
-```ts
-import { Engine } from 'zirbana/engine';
-
-const engine = new Engine({ directory: '/srv/studio' });
-const report = await engine.run(['plan', 'production', '--json']);
+```sh
+npm exec -- zirbana up
 ```
 
-`run` captures stdout, stderr, exit status and signal separately. Supply `signal` from an `AbortController` or a `timeout` in milliseconds when the operation has a deadline. Use `start` for logs or interactive commands that need native process streams. Pass `executable` to select an installed engine explicitly.
+Providers have a module each, such as `import { aws } from 'zirbana/aws'`.
 
-## [03]-[FIXTURES]
+## [02]-[TEST]
+
+`fixture` starts a real PostgreSQL database for one scope and releases it at the scope's end. No test runner plug-in is needed.
 
 ```ts
 import { postgres } from 'zirbana';
 import { fixture } from 'zirbana/testing';
 
-await using db = await fixture(postgres(), { instance: 'own' });
+await using db = await fixture(postgres({ extensions: ['pg_trgm'] }));
+console.log(db.url);
 ```
 
-A fixture exposes PostgreSQL connection details and releases its database when the scope ends. The default `shared` instance uses separate databases on one server when the requested settings permit it. Fixtures require a local engine with Docker available.
-
-When an app already declares a PostgreSQL database, run `zirbana generate` in the project and use its generated fixture. The example assumes the test sits beside the app's `zirbana` directory and the process starts in the project root.
+`zirbana generate` writes a typed file into each app. Its fixtures hold the extensions, settings and tables the app declares:
 
 ```ts
 import { fixture } from 'zirbana/testing';
@@ -47,4 +47,22 @@ import { fixtures } from './zirbana/resources.ts';
 await using db = await fixture(fixtures.db);
 ```
 
-The descriptor carries the database request and the app's typed reader. The engine resolves the declared SQL folder from the registered project root. Set `directory` to the project directory when the test runner starts elsewhere. A decoding failure releases the allocation. If that release also fails, the thrown `AggregateError` contains both causes. Explicit disposal can be retried after a refused release.
+- Fixtures share one server, each with a database of its own. `{ instance: 'own' }` starts a server for one fixture
+- `FixtureError` holds the engine's refusal, with its `code` and `data`. A refused release can be repeated
+- Tests starting outside the project pass `{ engine: new Engine({ directory: '/srv/studio' }) }`
+
+## [03]-[OPERATE]
+
+```ts
+import { Engine } from 'zirbana/engine';
+
+const engine = new Engine({ directory: '/srv/studio' });
+const plan = await engine.run(['plan', 'production', '--json']);
+if (plan.status !== 0) throw new Error(plan.stderr);
+console.log(JSON.parse(plan.stdout));
+```
+
+- `run` returns both output streams, the exit status and the signal. It takes `signal` from an `AbortController` and `timeout` in milliseconds
+- `start` returns the child process, for logs and interactive commands
+- `environment` adds variables to this process's own, and `executable` selects another engine
+- Programs checking `zirbana/engine` or `zirbana/testing` need `@types/node`
