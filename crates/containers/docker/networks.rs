@@ -1,6 +1,6 @@
 use core::net::Ipv6Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{ContainerInspectResponse, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect};
 use futures::{StreamExt, stream};
@@ -139,7 +139,8 @@ impl Docker {
         let Some(held) = self.network(network).await? else { return Ok(None) };
         let id = held.id.filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(network))?;
         let listed = self.containers(filters("network", vec![id])).await?;
-        let members = listed.iter().map(|container| summary_id(container).map(str::to_owned));
-        members.chain(held.containers.into_iter().flat_map(HashMap::into_keys).map(Ok)).collect::<Result<_, _>>().map(Some)
+        let is_listed = |name: Option<&str>| listed.iter().flat_map(|container| container.names.iter().flatten()).any(|listed| Some(listed.trim_start_matches('/')) == name);
+        let attached = held.containers.into_iter().flatten().filter(|(key, endpoint)| !(key.starts_with("ep-") && is_listed(endpoint.name.as_deref())));
+        listed.iter().map(|container| summary_id(container).map(str::to_owned)).chain(attached.map(|(key, _)| Ok(key))).collect::<Result<_, _>>().map(Some)
     }
 }
