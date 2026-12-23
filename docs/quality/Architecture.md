@@ -77,7 +77,7 @@ pub use text::Span;
 
 - Group a model with its invariants and operations. Types in the same decision share a file
 - Split at a distinct responsibility with its own inputs. Lift a lone child into its parent
-- Let a parent state the shared model or declare the capabilities below it
+- Parent modules hold the type or operation their children serve. A parent with `mod` lines alone goes, and its children move up a level
 - Place embedded assets (SQL, HTML, TOML) beside their reader
 - No `mod.rs`, inline `mod` block or `#[path]`
 
