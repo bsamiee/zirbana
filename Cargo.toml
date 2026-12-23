@@ -231,7 +231,6 @@ toml_edit = { version = "0.25.22", default-features = false, features = ["displa
 
 tokio-stream = { version = "0.1.19", default-features = false }
 globset = { version = "0.4.22", default-features = false }
-const-hex = { version = "1.20.0", default-features = false, features = ["alloc"] }
 email_address = { version = "0.3.1", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal = { version = "1.1.0", default-features = false }
@@ -264,6 +263,7 @@ opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
 
 tracing = { version = "0.1.45", default-features = false }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt"] }
 
 # --- [VERSIONS]

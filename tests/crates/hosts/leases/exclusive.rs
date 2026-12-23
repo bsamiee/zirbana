@@ -13,7 +13,11 @@ use tokio_util::sync::CancellationToken;
 use zirbana_leases::server::Exclusive;
 use zirbana_leases::{Client, Isolation, Lease, LeaseError, LeaseKey, LeaseRequest};
 
-use super::{DEADLINE, Failure, TICK, response, send};
+use super::fixtures::{DEADLINE, Failure, TICK, response, send};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn decode(bytes: &[u8]) -> Result<LeaseRequest<String>, String> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|error| error.path().to_string()) }
 
 // --- [PIPELINE] ------------------------------------------------------------------------
 
@@ -30,7 +34,7 @@ async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its
         stream,
         &label,
         pending(),
-        |bytes| zirbana::decoding::read::<LeaseRequest<String>>(bytes).map_err(|error| error.to_string()),
+        decode,
         async |request, _| {
             let LeaseRequest { request, instance, .. } = request;
             match request.as_str() {
@@ -107,7 +111,7 @@ async fn cancellation_recovers_a_late_allocation_and_returns_the_failed_final_re
             drop(owner.await);
             LeaseError::Closed
         },
-        |bytes| zirbana::decoding::read::<LeaseRequest<String>>(bytes).map_err(|error| error.to_string()),
+        decode,
         async move |request, token: CancellationToken| {
             if request.request.as_str() == "ledger" {
                 started.send(()).map_err(io::Error::other)?;

@@ -15,8 +15,7 @@ fn publish(plan: &[u8]) -> std::io::Result<()> {
 
 `replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them.
 
-| Feature     | Adds                                                                                                  |
-| ----------- | ----------------------------------------------------------------------------------------------------- |
-| `downloads` | `Download` checks a SHA-256 while streaming and skips a file whose receipt already names that digest  |
-| `archives`  | `archives::Unpacked` extracts a gzip tar beside its destination and moves the files into place        |
-| `cache`     | `Cache` runs one producer per key. `cache::prune` removes orphaned entries and entries past their age |
+| Feature     | Adds                                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `downloads` | `Download` checks a SHA-256 while streaming, installs a file or unpacks a gzip tar, and skips a digest its receipt names  |
+| `cache`     | `Cache` runs one producer per key. `cache::prune` removes orphaned entries and entries past their age                     |

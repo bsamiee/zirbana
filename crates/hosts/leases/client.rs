@@ -40,7 +40,7 @@ impl From<Process> for LeaseKey {
             }
             hash.update(value.format_into(&mut buffer));
         }
-        Self(Arc::from(&*const_hex::Buffer::<32>::new().format(&hash.finalize())))
+        Self(Arc::from(hex::encode(hash.finalize())))
     }
 }
 
@@ -176,10 +176,7 @@ pub struct Client<T>(Channel<T>);
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     #[must_use]
-    pub fn new(transport: T) -> Self { Self::with_frame_limit(transport, protocol::FRAME_LIMIT) }
-
-    #[must_use]
-    pub fn with_frame_limit(transport: T, limit: NonZero<usize>) -> Self { Self(Channel::new(transport, limit, 0)) }
+    pub fn new(transport: T) -> Self { Self(Channel::new(transport, protocol::FRAME_LIMIT, 0)) }
 
     pub async fn attach(transport: T, limit: NonZero<usize>) -> Result<(Self, LeaseKey), LeaseError> {
         let mut client = Self(Channel::new(transport, limit, 1));
@@ -208,14 +205,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
             Err(error) => error,
             Ok(line) => match protocol::answer::<serde::de::IgnoredAny>(&line) {
                 Ok((Id::Null, Err(error @ LeaseError::Refused(_)))) => error,
-                _ => LeaseError::Unexpected,
+                _ => unsolicited(),
             },
         }
     }
 
     async fn request_hold(&mut self, key: &LeaseKey, ttl_ms: Option<NonZero<u64>>) -> Result<(), LeaseError> {
-        let received: LeaseKey = self.0.call(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms })).await?;
-        (&received == key).ok_or_else(|| LeaseError::Mismatch { expected: key.clone(), received })
+        self.0.call::<_, serde::de::IgnoredAny>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms })).await.map(drop)
     }
 
     pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, request: &LeaseRequest<R>) -> Result<Lease<V>, LeaseError> { self.0.call(Method::Fixture, Some(request)).await }
@@ -258,7 +254,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
                     None =>
                         break Some(match (id, reply) {
                             (Id::Null, Err(error)) => error,
-                            _ => LeaseError::Unexpected,
+                            _ => unsolicited(),
                         }),
                 },
                 Err(error) => break Some(error),
@@ -267,12 +263,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
         let mut failure = failure.into_iter();
         ordered.into_iter().map(|result| result.unwrap_or_else(|| Err(failure.next().unwrap_or(LeaseError::Closed)))).chain(requests.map(|_| Err(LeaseError::Closed))).collect()
     }
-
-    #[must_use]
-    pub fn into_inner(self) -> T { self.0.into_inner() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn unsolicited() -> LeaseError { LeaseError::protocol("an unsolicited response") }
 
 fn ttl_millis(ttl: Duration) -> Result<NonZero<u64>, LeaseError> {
     u64::try_from(ttl.as_nanos().div_ceil(Duration::from_millis(1).as_nanos())).ok().and_then(NonZero::new).ok_or(LeaseError::InvalidLifetime { ttl })

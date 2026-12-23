@@ -6,7 +6,7 @@ use std::error::Report;
 use std::io::{self, ErrorKind, Write};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures::future::Either;
+use futures::future::{Either, OptionFuture};
 use futures::stream::{self, FuturesUnordered};
 use futures::{Stream, StreamExt};
 use jsonrpsee_types::Id;
@@ -230,14 +230,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     C: core::error::Error,
 {
-    drive(incoming, policy, clean, || Ok(Some(())), shutdown).await.0
+    drive(incoming, policy, clean, async || Ok(()), shutdown).await.0
 }
 
 pub(crate) async fn drive<S, C, G>(
     incoming: impl Stream<Item = io::Result<S>>,
     policy: Policy,
     clean: impl AsyncFn(&LeaseKey) -> Result<(), C>,
-    idle: impl Fn() -> Result<Option<G>, LeaseError>,
+    claim: impl AsyncFn() -> Result<G, LeaseError>,
     shutdown: impl Future<Output = ()>,
 ) -> (Outcome<C>, Option<G>)
 where
@@ -262,7 +262,8 @@ where
         let mut connections = FuturesUnordered::new();
         let (mut next, mut accepting, mut resume, mut armed) = (0_u64, true, None, None);
         let retry = ExponentialBuilder::new().with_min_delay(Duration::from_millis(25)).with_max_delay(Duration::from_secs(1)).without_max_times();
-        let (mut waits, mut idle_waits) = (retry.build(), retry.build());
+        let mut waits = retry.build();
+        let mut claiming = None;
         tokio::pin!(incoming);
         loop {
             let now = Instant::now();
@@ -271,7 +272,9 @@ where
             if !accepting && table.drained() {
                 break (Ok(Stop::Closed), None);
             }
-            let wake = table.wake().into_iter().chain(resume).min();
+            let idle = table.idle_at();
+            claiming = if idle.is_some_and(|at| at <= now) { claiming.or_else(|| Some(Box::pin(claim()))) } else { None };
+            let wake = table.wake().into_iter().chain(resume).chain(idle.filter(|at| *at > now)).min();
             if wake != armed {
                 if let Some(deadline) = wake {
                     timer.as_mut().reset(deadline);
@@ -294,7 +297,6 @@ where
                         let id = next;
                         next = next.wrapping_add(1);
                         waits = retry.build();
-                        idle_waits = retry.build();
                         table.connect(id);
                         connections.push(connections::serve(id, stream, &dispatch, policy));
                     }
@@ -313,14 +315,11 @@ where
                     armed = None;
                     let observed = Instant::now();
                     resume = resume.filter(|at| *at > observed);
-                    if table.idle_at().is_some_and(|at| at <= observed) {
-                        match idle() {
-                            Ok(Some(guard)) => break (Ok(Stop::Idle), Some(guard)),
-                            Ok(None) => table.defer_idle(observed, idle_waits.next().unwrap_or_default()),
-                            Err(error) => break (Err(error), None),
-                        }
-                    }
                 }
+                Some(claimed) = OptionFuture::from(claiming.as_mut()) => break match claimed {
+                    Ok(guard) => (Ok(Stop::Idle), Some(guard)),
+                    Err(error) => (Err(error), None),
+                },
             }
         }
     };
@@ -339,7 +338,7 @@ where
         Some(until) => tokio::select! {
             biased;
             () = drain => (),
-            () = sleep_until(until) => stop = stop.and(Err(LeaseError::DrainTimeout { timeout: policy.shutdown_drain.unwrap_or_default() })),
+            () = sleep_until(until) => stop = stop.and(Err(LeaseError::Timeout { operation: "cleanup before shutdown", limit: policy.shutdown_drain.unwrap_or_default() })),
         },
         None => drain.await,
     }

@@ -15,9 +15,8 @@ doctest = false
 bench = false
 
 [features]
-archives = ["dep:flate2", "dep:tar", "dep:tempfile"]
 cache = ["dep:itertools", "dep:jiff", "dep:tokio"]
-downloads = ["archives", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:thiserror", "dep:tokio"]
+downloads = ["dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:tokio"]
 
 [dependencies]
 atomic-write-file.workspace = true

@@ -70,7 +70,7 @@ impl Decoder for Frame {
         let result = match self.lines.decode(buffer) {
             Ok(line) => Ok(line.map(Ok)),
             Err(LinesCodecError::MaxLineLengthExceeded) => Ok(Some(Err(LeaseError::Oversized { limit: self.limit }))),
-            Err(LinesCodecError::Io(source)) if source.kind() == ErrorKind::InvalidData => Ok(Some(Err(LeaseError::InvalidUtf8))),
+            Err(LinesCodecError::Io(source)) if source.kind() == ErrorKind::InvalidData => Ok(Some(Err(LeaseError::protocol("a frame that is not UTF-8")))),
             Err(LinesCodecError::Io(source)) => Err(source.into()),
         };
         if buffer.is_empty() && buffer.capacity() > FRAME_LIMIT.get() / PENDING {
@@ -85,7 +85,7 @@ impl Decoder for Frame {
                 let unterminated = !buffer.is_empty();
                 *buffer = BytesMut::new();
                 self.lines = LinesCodec::new_with_max_length(self.limit.get());
-                Ok(unterminated.then_some(Err(LeaseError::Unterminated)))
+                Ok(unterminated.then_some(Err(LeaseError::protocol("an unterminated frame"))))
             }
             result => Ok(result),
         }
@@ -133,8 +133,6 @@ impl<T> Channel<T> {
     pub(crate) const fn pending(&self) -> usize { self.pending.len() }
 
     pub(crate) const fn has_output(&self) -> bool { !self.pending.is_empty() || self.flushing }
-
-    pub(crate) fn into_inner(self) -> T { self.stream.into_inner() }
 }
 
 impl<T: AsyncRead + Unpin> Channel<T> {
@@ -145,7 +143,7 @@ impl<T: AsyncRead + Unpin> Channel<T> {
         match answer(&line)? {
             (id, reply) if id == *expected => reply,
             (Id::Null, Err(error @ LeaseError::Refused(_))) => Err(error),
-            (id, _) => Err(LeaseError::Identity { expected: format_id(expected), received: format_id(&id) }),
+            (id, _) => Err(LeaseError::protocol(format!("an answer to {}, expected {}", format_id(&id), format_id(expected)))),
         }
     }
 }
@@ -181,6 +179,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Channel<T> {
         })
         .await
     }
+}
+
+pub(crate) struct Undecoded {
+    path: String,
+    source: serde_json::Error,
+}
+
+impl From<Undecoded> for LeaseError {
+    fn from(Undecoded { path, source }: Undecoded) -> Self { Self::Protocol { found: format!("a message that does not decode at `{path}`"), source: Some(source) } }
 }
 
 pub(crate) enum Incoming<'line> {
@@ -242,11 +249,11 @@ fn format_id(id: &Id<'_>) -> String { serde_json::to_string(id).unwrap_or_else(|
 pub(crate) fn answer<R: DeserializeOwned>(line: &str) -> Result<(Id<'static>, Result<R, LeaseError>), LeaseError> {
     let Response { jsonrpc, id, payload, .. } = decode::<Response<'_, &RawValue>>(line.as_bytes())?;
     match (jsonrpc, payload) {
-        (None, _) => Err(LeaseError::Version),
+        (None, _) => Err(LeaseError::protocol("a response with no protocol version")),
         (Some(TwoPointZero), payload) => Ok((
             id.into_owned(),
             match payload {
-                ResponsePayload::Success(raw) => decode(raw.get().as_bytes()),
+                ResponsePayload::Success(raw) => decode(raw.get().as_bytes()).map_err(LeaseError::from),
                 ResponsePayload::Error(error) => Err(LeaseError::Refused(Refusal { code: error.code(), message: error.message().to_owned(), data: error.data().map(|raw| raw.get().to_owned()) })),
             },
         )),
@@ -267,12 +274,13 @@ pub(crate) fn parse_refusal(error: &LeaseError) -> ErrorObjectOwned {
 
 pub(crate) fn incoming(line: &str) -> Result<Incoming<'_>, (Id<'static>, ErrorObjectOwned)> {
     let input = line.as_bytes();
-    let malformed = |error: &LeaseError| match error {
-        LeaseError::Decode { source, .. } if source.classify() == Category::Data && decode::<serde::de::IgnoredAny>(input).is_ok() => {
+    let malformed = |Undecoded { source, .. }: &Undecoded| {
+        if source.classify() == Category::Data && decode::<serde::de::IgnoredAny>(input).is_ok() {
             let id = decode::<InvalidRequest<'_>>(input).map_or(Id::Null, |request| request.id.into_owned());
             (id, ErrorCode::InvalidRequest.into())
+        } else {
+            (Id::Null, ErrorCode::ParseError.into())
         }
-        _ => (Id::Null, ErrorCode::ParseError.into()),
     };
     if !line.trim_start().starts_with('{') {
         return Err((
@@ -300,6 +308,8 @@ pub(crate) fn incoming(line: &str) -> Result<Incoming<'_>, (Id<'static>, ErrorOb
     })
 }
 
+pub(crate) fn fields<R: DeserializeOwned>(raw: Option<&RawValue>) -> Result<R, ErrorObjectOwned> { params(raw, |bytes| decode(bytes).map_err(|Undecoded { path, .. }| path)) }
+
 pub(crate) fn params<'params, R>(raw: Option<&'params RawValue>, reader: impl FnOnce(&'params [u8]) -> Result<R, String>) -> Result<R, ErrorObjectOwned> {
     match raw.map(RawValue::get).filter(|text| text.trim_start().starts_with('{')) {
         Some(text) => reader(text.as_bytes()).map_err(|path| invalid(&path)),
@@ -307,16 +317,9 @@ pub(crate) fn params<'params, R>(raw: Option<&'params RawValue>, reader: impl Fn
     }
 }
 
-pub(crate) fn decode<'input, R: Deserialize<'input>>(bytes: &'input [u8]) -> Result<R, LeaseError> {
+pub(crate) fn decode<'input, R: Deserialize<'input>>(bytes: &'input [u8]) -> Result<R, Undecoded> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut input).map_err(|error| LeaseError::Decode { path: error.path().to_string(), source: error.into_inner() })?;
-    input.end().map_err(|source| LeaseError::Decode { path: ".".to_owned(), source })?;
+    let value = serde_path_to_error::deserialize(&mut input).map_err(|error| Undecoded { path: error.path().to_string(), source: error.into_inner() })?;
+    input.end().map_err(|source| Undecoded { path: ".".to_owned(), source })?;
     Ok(value)
-}
-
-pub(crate) fn field_path(error: LeaseError) -> String {
-    match error {
-        LeaseError::Decode { path, .. } => path,
-        _ => ".".to_owned(),
-    }
 }
