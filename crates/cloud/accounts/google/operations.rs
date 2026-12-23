@@ -59,7 +59,7 @@ impl Operation {
         Self::is_done(found)
     }
 
-    pub fn is_done(answer: model::Operation) -> Result<bool, ProviderError> {
+    fn is_done(answer: model::Operation) -> Result<bool, ProviderError> {
         let answer = answer.to_result().map_err(ProviderError::sdk(Provider::Google, "complete the Compute Engine operation"))?;
         match answer.status {
             Some(Status::Done) => Ok(true),

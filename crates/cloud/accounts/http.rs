@@ -33,14 +33,14 @@ impl Response {
     }
 
     #[must_use]
-    pub fn refused(self) -> ProviderError { ProviderError::Answered { call: self.call, status: self.status, body: String::from_utf8_lossy(&self.body).into_owned() } }
+    pub(crate) fn refused(self) -> ProviderError { ProviderError::Answered { call: self.call, status: self.status, body: String::from_utf8_lossy(&self.body).into_owned() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CLIENTS]
 
-pub fn builder() -> ClientBuilder { Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_mins(1)).retry(reqwest::retry::never()) }
+pub(crate) fn builder() -> ClientBuilder { Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_mins(1)).retry(reqwest::retry::never()) }
 
 pub fn client() -> Result<Client, ProviderError> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
