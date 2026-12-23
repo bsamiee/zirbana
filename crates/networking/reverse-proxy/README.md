@@ -21,7 +21,8 @@ fn orders(backend: SocketAddr) -> Result<Vec<u8>, RouteError> {
 }
 ```
 
-- Decode Traefik's `/api/rawdata` as `traefik::runtime::LoadedConfiguration` and pass it to `Routes::are_loaded` before sending traffic to new backends
+- Start Traefik with `traefik::Administration::arguments`. Its API answers on the loopback address of its own network namespace, so read it from inside
+- `traefik::runtime::LoadedConfiguration` decodes `Administration::configuration_url`. Traffic moves once `Routes::are_loaded` holds
 - `Routes::with_upstreams` moves every backend to another address and keeps its scheme, path and query
 - `traefik::configuration` holds the file's own types for routers, middlewares and services beyond a route
-- `certificates::Certificate::cover` reads `/api/certificates` and names the longest valid certificate for each host
+- `certificates::Certificate::cover` takes the answer of `Administration::certificates_url` and names the longest valid certificate for each host

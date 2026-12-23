@@ -22,7 +22,7 @@ url = "http://192.0.2.12:8080"
     assert_eq!(routes.upstreams().collect::<Vec<_>>(), original);
     assert_matches!(
         Routes::read(configuration)?.with_upstreams(&BTreeMap::from([(original[0], assigned[0])])),
-        Err(RouteError::UnknownUpstream(address)) if address == original[1]
+        Err(RouteError::Upstream(url)) if url == "http://192.0.2.12:8080"
     );
     let rebound = routes.with_upstreams(&original.into_iter().zip(assigned).collect::<BTreeMap<_, _>>())?;
     let config: Value = toml::from_slice(&rebound.render()?)?;
