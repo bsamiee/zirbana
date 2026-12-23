@@ -12,14 +12,14 @@ use zirbana::route::Visibility;
 use zirbana_placement::services::Hosting;
 use zirbana_state::environment::{ClaimStore, Snapshot, StateBasis};
 use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource, Revision};
 
 use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::host::{Host, Run, processors};
 use crate::inventory::access_inputs;
+use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::retirement::{self, Applied, Selection};
 use crate::rollout::Promotion;
@@ -82,7 +82,7 @@ pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, 
     Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied, previews: active, generations })
 }
 
-fn applied_source(release: &Snapshot) -> Option<ReleaseSource> {
+fn applied_source(release: &Snapshot<Deployed>) -> Option<ReleaseSource> {
     let mut seen = BTreeSet::new();
     let mut current = release.applied()?.revision;
     while seen.insert(current) {
@@ -106,7 +106,7 @@ struct Entry<'state> {
     active: Option<(ActivePreview, Option<&'state Value>)>,
 }
 
-fn preview_index(state: &Snapshot, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
+fn preview_index(state: &Snapshot<Deployed>, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
     let mut latest = BTreeMap::new();
     for (id, operation) in state.journal().iter() {
         let OperationTarget::Preview { repository: origin, pull, environment } = &id.target else { continue };

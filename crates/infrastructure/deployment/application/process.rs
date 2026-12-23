@@ -42,6 +42,7 @@ use crate::containers::spec;
 use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use crate::observation::telemetry::{Instrumentation, RESOURCE_ATTRIBUTES, release_attributes};
 use crate::ownership::{NAMESPACE, WorkloadLabel, has_same_owner, labelled};
+use crate::record::Deployed;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -433,7 +434,7 @@ pub(crate) async fn task<I: core::borrow::Borrow<Runnable>>(
     prepare: impl Future<Output = Result<(I, Vec<String>), DeploymentError>>,
     (device, machine): (Option<&DeviceRequest>, Option<&Id<{ zirbana::reference::Kind::Machine }>>),
     operation: &OperationId,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
 ) -> Result<(), DeploymentError> {
     let failed = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
     let held = claim.state().journal().get(operation);
@@ -507,7 +508,7 @@ pub(crate) async fn task<I: core::borrow::Borrow<Runnable>>(
 
 async fn settle_task(
     (docker, reference, name, id, Exit { status, message }): (&Docker, &ProcessReference, &str, &str, Exit),
-    (claim, operation): (&mut Claim<'_>, &OperationId),
+    (claim, operation): (&mut Claim<'_, Deployed>, &OperationId),
 ) -> Result<(), DeploymentError> {
     let message = exit_message(docker, id, status, message).await;
     let evidence = NativeReceipt::Task { container: id.to_owned(), exit: Some(status) };

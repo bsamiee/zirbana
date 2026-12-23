@@ -22,11 +22,11 @@ use zirbana_placement::catalog::Member;
 use zirbana_placement::catalog::postgres::{POOLER, POOLER_PORT};
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::pgbouncer::statistics::PoolerSample;
-use zirbana_state::record::{Instance, Record};
 
 use super::{CollectionError, Sampling};
 use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, labelled, unit};
+use crate::record::{Instance, Record};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

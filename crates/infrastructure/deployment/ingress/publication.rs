@@ -15,12 +15,12 @@ use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use super::gateway::{Gateway, observed, retained_proxy};
 use super::{observation_deadline, observe_until, refused};
 use crate::DeploymentError;
+use crate::record::Deployed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -91,9 +91,9 @@ impl Gateway<'_> {
         proxy: String,
         release: Release,
         expected: Option<&Routes>,
-        (claim, id): (&mut Claim<'_>, OperationId),
+        (claim, id): (&mut Claim<'_, Deployed>, OperationId),
         (within, bound): (Duration, NonZero<usize>),
-        publish: impl AsyncFn(&mut Claim<'_>, Stage, Instant) -> Result<(), DeploymentError>,
+        publish: impl AsyncFn(&mut Claim<'_, Deployed>, Stage, Instant) -> Result<(), DeploymentError>,
     ) -> Result<(), DeploymentError> {
         let deadline = observation_deadline(within)?;
         claim.intend(&id, Timestamp::now(), Some(self.owner.clone())).await?;
@@ -150,7 +150,7 @@ impl Gateway<'_> {
         observe_until(observation_deadline(within)?, async || Ok(routes.are_loaded(&observed(self.docker, &publication.proxy).await?).then_some(()))).await
     }
 
-    async fn drain(&self, publication: &Publication, published: OperationId, claim: &mut Claim<'_>) -> Result<(), DeploymentError> {
+    async fn drain(&self, publication: &Publication, published: OperationId, claim: &mut Claim<'_, Deployed>) -> Result<(), DeploymentError> {
         let id = OperationId { action: OperationAction::Drain, ..published };
         if publication.retired.is_empty() || claim.state().journal().get(&id).and_then(Operation::outcome) == Some(&OperationOutcome::Applied) {
             return Ok(());
@@ -169,11 +169,11 @@ impl Gateway<'_> {
     }
 }
 
-pub(super) async fn finish(claim: &mut Claim<'_>, id: &OperationId, evidence: impl Serialize) -> Result<(), DeploymentError> {
+pub(super) async fn finish(claim: &mut Claim<'_, Deployed>, id: &OperationId, evidence: impl Serialize) -> Result<(), DeploymentError> {
     Ok(claim.complete(id, NativeReceipt::Route { state: serde_json::to_value(evidence)? }, Timestamp::now()).await?)
 }
 
-pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind::Machine }>, claim: &mut Claim<'_>, revision: Revision, within: Duration) -> Result<(), DeploymentError> {
+pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind::Machine }>, claim: &mut Claim<'_, Deployed>, revision: Revision, within: Duration) -> Result<(), DeploymentError> {
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
     let release = Release { configuration: Routes::new([])?.render()?, backends: BTreeMap::new(), names: BTreeSet::new() };
     let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
@@ -194,7 +194,7 @@ pub(super) fn backend_locations<'release>(machine: &Name, sources: impl Iterator
         .map_err(DeploymentError::observations)
 }
 
-fn active_publications(state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Operation)> {
+fn active_publications(state: &Snapshot<Deployed>) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Operation)> {
     let draining = state.journal().unsettled().filter(|(id, _)| id.action == OperationAction::Drain && matches!(id.target, OperationTarget::Ingress(_))).map(|(id, _)| id.revision);
     let active = state.releases().map(|held| held.revision).chain(draining).collect::<BTreeSet<_>>();
     state.journal().iter().filter_map(move |(id, operation)| match &id.target {
@@ -203,12 +203,12 @@ fn active_publications(state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Ma
     })
 }
 
-pub(crate) fn retained_backends(state: &Snapshot) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
+pub(crate) fn retained_backends(state: &Snapshot<Deployed>) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
     let receipts = active_publications(state).filter_map(|(_, operation)| Publication::recorded(operation).transpose()).collect::<Result<Vec<_>, _>>()?;
     Ok(grouped(receipts.into_iter().flat_map(|held| held.release.backends.into_values().map(|backend| (backend.machine, [backend.container])))))
 }
 
-pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
+pub(crate) fn occupied(state: &Snapshot<Deployed>, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
     let held = active_publications(state).filter_map(|(owner, operation)| Publication::recorded(operation).transpose().map(|held| held.map(|held| (owner, held)))).collect::<Result<Vec<_>, _>>()?;
     Ok(held.into_iter().any(|(owner, held)| owner == machine && !held.release.backends.is_empty() || held.release.backends.values().any(|backend| &backend.machine == machine.name())))
 }

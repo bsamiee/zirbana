@@ -14,13 +14,12 @@ use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::Instance;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
-use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
-use zirbana_state::record::Record;
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget, Revision};
 
 use super::{LaunchFailure, image, process};
 use crate::DeploymentError;
 use crate::host::Host;
+use crate::record::{Deployed, Record};
 use crate::services::{database_identity, serving};
 
 // --- [SEEDS] ---------------------------------------------------------------------------
@@ -32,7 +31,7 @@ pub(crate) async fn intend(
     plan: &crate::shares::SharePlan,
     revision: Revision,
     assigned: Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
 ) -> Result<(), DeploymentError> {
     let crate::shares::SharePlan::Databases(plan) = plan else { return Ok(()) };
     let created = plan
@@ -107,7 +106,7 @@ pub(crate) async fn acknowledge(
     instances: &[Instance],
     (created, reconciled): (&BTreeSet<(Name, String)>, bool),
     assigned: Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
 ) -> Result<(), DeploymentError> {
     let bindings = Bindings::new(instances);
     let requested = requests(document).filter(|(app, ..)| assigned.is_none_or(|(apps, _)| apps.contains(&app.id)));
@@ -151,7 +150,7 @@ pub(crate) async fn acknowledge(
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Applications(failures)))
 }
 
-pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
     let OperationTarget::DatabaseSeed { instance, database: spelling } = &id.target else { return Ok(false) };
     let Some(operation) = claim.state().journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
     let Some(tasks) = latest_tasks(operation, instance)? else { return Ok(false) };
@@ -162,7 +161,7 @@ pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim
             if state.journal().get(id).is_none_or(|current| current.outcome().is_some()) {
                 return Ok(false);
             }
-            check_cluster(&state.record, instance, spelling, database)?;
+            check_cluster(&state.contents.record, instance, spelling, database)?;
             let now = Timestamp::now();
             let intents = tasks
                 .into_iter()
@@ -270,11 +269,11 @@ pub(crate) fn binding<'instance>(app: &'instance App, bindings: &Bindings<'insta
     }
 }
 
-pub(crate) fn recorded<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+pub(crate) fn recorded<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
     state.journal().latest_where(target, |id, _| id.action == OperationAction::Run)
 }
 
-pub(crate) async fn claimed<T>((document, project): (&Document, &Project), host: &Host, apply: impl AsyncFnOnce(&mut Claim<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+pub(crate) async fn claimed<T>((document, project): (&Document, &Project), host: &Host, apply: impl AsyncFnOnce(&mut Claim<'_, Deployed>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let store = ClaimStore::File { store: host.records(project), backend: document.backend.clone() };
     let mut claim = store.open(&literal!(Name, LOCAL), &host.claimant("record local seed progress")?).await?;
     let outcome = apply(&mut claim).await;

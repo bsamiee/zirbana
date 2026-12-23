@@ -25,6 +25,7 @@ use zirbana_state::environment::Snapshot;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::machine_variable;
+use crate::record::Deployed;
 use crate::remote::server::{located, unsupported};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -44,11 +45,11 @@ impl<'environment> Connections<'environment> {
         Self { project, environment, accounts, names, jumps }
     }
 
-    pub(crate) async fn open(&self, machine: &Machine, state: &Snapshot) -> Result<Client, DeploymentError> {
+    pub(crate) async fn open(&self, machine: &Machine, state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
         match &machine.capacity {
             Capacity::Ssh(Ssh { host, port, user }) => self.dial(machine, (host.as_ref().into(), *port, user.as_ref()), state).await,
             capacity => {
-                let recorded = state.servers.get(machine.id.name()).and_then(|held| held.id.as_deref());
+                let recorded = state.contents.servers.get(machine.id.name()).and_then(|held| held.id.as_deref());
                 let reference = recorded.or(match &machine.server {
                     Some(Server::Existing { id, .. }) => Some(id),
                     _ => None,
@@ -59,7 +60,7 @@ impl<'environment> Connections<'environment> {
         }
     }
 
-    pub(crate) async fn open_instance(&self, machine: &Machine, instance: &machines::Machine, state: &Snapshot) -> Result<Client, DeploymentError> {
+    pub(crate) async fn open_instance(&self, machine: &Machine, instance: &machines::Machine, state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
         instance.is_running().ok_or_else(|| unsupported(machine, format!("server {} is {}", instance.id, instance.state)))?;
         let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
         let family = if policy.private { "private" } else { "public" };
@@ -67,7 +68,7 @@ impl<'environment> Connections<'environment> {
         self.dial(machine, (host.to_string().into(), policy.port, policy.user.as_ref().as_ref()), state).await
     }
 
-    async fn dial(&self, machine: &Machine, endpoint: (Arc<str>, NonZero<u16>, &str), state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn dial(&self, machine: &Machine, endpoint: (Arc<str>, NonZero<u16>, &str), state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
         let host = endpoint.0.clone();
         let connect = || self.connect(machine, endpoint.clone(), state);
         match self.jumps.get(machine.id.name()) {
@@ -79,12 +80,12 @@ impl<'environment> Connections<'environment> {
         }
     }
 
-    async fn connect(&self, machine: &Machine, (host, port, user): (Arc<str>, NonZero<u16>, &str), state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn connect(&self, machine: &Machine, (host, port, user): (Arc<str>, NonZero<u16>, &str), state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let trusted = match identity {
             Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(public_key(machine, key)?),
             Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(public_key(machine, key)?),
-            None => state.hosts.get(machine.id.name()).map(|key| public_key(machine, key)).transpose()?.map_or(HostKeyPolicy::AcceptNew, HostKeyPolicy::Known),
+            None => state.contents.hosts.get(machine.id.name()).map(|key| public_key(machine, key)).transpose()?.map_or(HostKeyPolicy::AcceptNew, HostKeyPolicy::Known),
         };
         let jump = match jump {
             Some(jump) => Some(Box::pin(self.through(jump, state)).await?),
@@ -101,7 +102,7 @@ impl<'environment> Connections<'environment> {
         Ok(Client::open(options).await?)
     }
 
-    async fn through(&self, jump: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn through(&self, jump: &Id<{ Kind::Machine }>, state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
         let machine = self.environment.machines.iter().find(|machine| machine.id == *jump).ok_or_else(|| DeploymentError::Unplaced { environment: jump.name().clone() })?;
         self.open(machine, state).await
     }
@@ -162,9 +163,9 @@ const fn routable(ip: &IpAddr) -> bool {
     }
 }
 
-pub(crate) fn enrolled(machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
+pub(crate) fn enrolled(machine: &Machine, state: &Snapshot<Deployed>, connection: &Client) -> Result<String, DeploymentError> {
     let observed = connection.host_key();
-    let recorded = state.hosts.get(machine.id.name()).filter(|_| machine.connection.host.is_none()).map(|key| public_key(machine, key)).transpose()?;
+    let recorded = state.contents.hosts.get(machine.id.name()).filter(|_| machine.connection.host.is_none()).map(|key| public_key(machine, key)).transpose()?;
     recorded.is_none_or(|expected| expected.key_data() == observed.key_data()).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))?;
     observed.to_openssh().map_err(|error| unsupported(machine, error.to_string()))
 }

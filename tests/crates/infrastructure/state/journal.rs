@@ -3,9 +3,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use zirbana::names::Name;
-use zirbana_state::errors::{JournalConflict, StateFailure};
-use zirbana_state::journal::{DatabaseIdentity, Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::errors::StateFailure;
+use zirbana_state::journal::{DatabaseIdentity, Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 #[test]
 fn a_seed_settles_only_from_its_own_container_and_database() -> Result<(), Box<dyn core::error::Error>> {
@@ -28,10 +27,10 @@ fn a_seed_settles_only_from_its_own_container_and_database() -> Result<(), Box<d
     let started = NativeReceipt::Task { container: "8ab7a421".into(), exit: None };
     journal.receive(&original, started.clone())?;
     assert_matches!(journal.complete(&original, NativeReceipt::Task { container: "234bb168".into(), exit: Some(0) }, exited),
-        Err(StateFailure::Operation { id, issue: JournalConflict::Receipt }) if *id == original);
+        Err(StateFailure::Operation { id, .. }) if *id == original);
     let crashed = NativeReceipt::Task { container: "8ab7a421".into(), exit: Some(137) };
     assert_matches!(journal.complete(&original, crashed.clone(), exited),
-        Err(StateFailure::Operation { id, issue: JournalConflict::Outcome }) if *id == original);
+        Err(StateFailure::Operation { id, .. }) if *id == original);
     let unfinished = journal.require(&original)?;
     assert_eq!((unfinished.receipts(), unfinished.outcome(), unfinished.completed_at()), (core::slice::from_ref(&started), None, None));
 
@@ -44,7 +43,7 @@ fn a_seed_settles_only_from_its_own_container_and_database() -> Result<(), Box<d
     journal.complete(&replaced, completed.clone(), exited)?;
     journal.complete(&replaced, completed.clone(), restarted)?;
     assert_matches!(journal.finish(&replaced, rejected.clone(), exited),
-        Err(StateFailure::Operation { id, issue: JournalConflict::Outcome }) if *id == replaced);
+        Err(StateFailure::Operation { id, .. }) if *id == replaced);
 
     let original_result = journal.latest(&original.target).map(|(id, operation)| (id, operation.request(), operation.outcome(), operation.receipts(), operation.responsible_machine(id)));
     assert_eq!(original_result, Some((&original, request, Some(&rejected), [started, crashed].as_slice(), Some(machine.name()))));
@@ -68,7 +67,7 @@ fn returning_to_an_earlier_route_records_the_last_observed_state_once() -> Resul
     journal.receive(&id, partial.clone())?;
     journal.complete(&id, published.clone(), at)?;
     journal.complete(&id, published.clone(), at)?;
-    assert_matches!(journal.complete(&id, partial.clone(), at), Err(StateFailure::Operation { issue: JournalConflict::Receipt, .. }));
+    assert_matches!(journal.complete(&id, partial.clone(), at), Err(StateFailure::Operation { .. }));
     let settled = journal.require(&id)?;
     assert_eq!(settled.receipts(), [published.clone(), partial, published]);
     assert_eq!(settled.outcome(), Some(&OperationOutcome::Applied));

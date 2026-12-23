@@ -7,8 +7,7 @@ use zirbana::names::Name;
 use zirbana::network::{Nat, Subnet};
 use zirbana_accounts::ProviderError;
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationTarget, Revision};
 use zirbana_virtual_networks::nat_gateways::{NatGateway, NatGateways, NatSpec, Placement, TimeoutSeconds};
 use zirbana_virtual_networks::networks::Lookup;
 use zirbana_virtual_networks::routes::NextHop;
@@ -18,6 +17,7 @@ use super::provider_network::ProviderNetwork;
 use super::routes::{Journal, find};
 use super::{Network, Resource, Topology, allocated, allocation, evidence, keep, label, refuse, segment, settle, settled};
 use crate::DeploymentError;
+use crate::record::Deployed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,7 +40,7 @@ impl<'desired> Gateway<'desired> {
 
     async fn read(&self) -> Result<Option<NatGateway>, ProviderError> { self.api.read(self.desired.existing.as_deref().map_or(Lookup::Owner(&self.name), Lookup::Id)).await }
 
-    async fn reconcile(&self, operation: Resource<'_>, parent: &networks::Network, current: Option<NatGateway>, claim: &mut Claim<'_>) -> Result<NatGateway, DeploymentError> {
+    async fn reconcile(&self, operation: Resource<'_>, parent: &networks::Network, current: Option<NatGateway>, claim: &mut Claim<'_, Deployed>) -> Result<NatGateway, DeploymentError> {
         let desired = self.spec(claim.state(), parent, current.as_ref())?;
         current.as_ref().is_none_or(|gateway| is_compatible(gateway, &desired)).ok_or_else(|| operation.refuse("belongs to another subnet or fixed address"))?;
         let (id, outcome) = operation.acquire(current, self.desired.existing.is_some(), |gateway| gateway.id.clone(), async |_| self.api.create(&desired).await.map(Outcome::Ready), claim).await?;
@@ -67,7 +67,7 @@ impl<'desired> Gateway<'desired> {
         Ok(resized)
     }
 
-    fn spec(&self, state: &Snapshot, parent: &networks::Network, current: Option<&NatGateway>) -> Result<NatSpec, DeploymentError> {
+    fn spec(&self, state: &Snapshot<Deployed>, parent: &networks::Network, current: Option<&NatGateway>) -> Result<NatSpec, DeploymentError> {
         let (_, segment) = segment(state, self.network, self.desired.uplink.map_or(self.subnet.cidr, IpNet::V4))?;
         let placement = Placement { network: parent.id.clone(), subnet: Some(segment.id), default_gateway: true };
         let adopted = current.filter(|_| self.desired.existing.is_some());
@@ -95,7 +95,7 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>) 
     Ok(observed)
 }
 
-pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<(), DeploymentError> {
+pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, revision: Revision, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in topology.environment.networks.iter().filter(|network| network.subnets.iter().any(|subnet| subnet.nat.is_some())) {
         let name = &declared.name;
@@ -123,7 +123,7 @@ pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, 
     settled(failures)
 }
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &OperationId, held: &Operation, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, held: &Operation, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
     let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
     let Some(gateway) = vpc.declared_subnet(prefix).map(|subnet| Gateway::of(topology, &vpc, subnet)).transpose()?.flatten() else { return Ok(false) };
     let adopted = gateway.desired.existing.is_some();

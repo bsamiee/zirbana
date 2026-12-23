@@ -20,13 +20,13 @@ use zirbana_edge::tunnels::cloudflare::Tunnels;
 use zirbana_edge::tunnels::{Status, Tunnel};
 use zirbana_placement::catalog::Member;
 use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use super::gateway::{Entry, Gateway};
 use super::{dns, observe_until};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::record::Deployed;
 
 // --- [CONNECTORS] ----------------------------------------------------------------------
 
@@ -50,7 +50,7 @@ pub(super) async fn published(
     gateway: &Gateway<'_>,
     daemon: &Daemon,
     routes: &[(&Domain, &DnsZone, &Edge)],
-    (claim, revision): (&mut Claim<'_>, Revision),
+    (claim, revision): (&mut Claim<'_, Deployed>, Revision),
     accounts: &Accounts,
     deadline: Instant,
 ) -> Result<(), DeploymentError> {
@@ -66,7 +66,7 @@ pub(super) async fn published(
     Ok(())
 }
 
-async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)], claim: &mut Claim<'_>, revision: Revision, accounts: &Accounts) -> Result<Vec<Connector>, DeploymentError> {
+async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)], claim: &mut Claim<'_, Deployed>, revision: Revision, accounts: &Accounts) -> Result<Vec<Connector>, DeploymentError> {
     let project = gateway.project;
     let origin = Url::parse(&format!("http://{}:{}", gateway.name, Entry::Edge.port())).map_err(io::Error::other)?;
     let prepared = stream::iter(declared)
@@ -111,7 +111,7 @@ async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)]
     Ok(connectors)
 }
 
-async fn serve(gateway: &Gateway<'_>, connector: &Connector, claim: &mut Claim<'_>, revision: Revision, accounts: &Accounts, deadline: Instant) -> Result<(), DeploymentError> {
+async fn serve(gateway: &Gateway<'_>, connector: &Connector, claim: &mut Claim<'_, Deployed>, revision: Revision, accounts: &Accounts, deadline: Instant) -> Result<(), DeploymentError> {
     let Some(Route { tunnels, .. }) = connector.routes.first() else { return Ok(()) };
     observe_until(deadline, async || Ok(tunnels.read(connector.tunnel.id).await?.is_some_and(|tunnel| tunnel.status == Status::Healthy).then_some(()))).await?;
     let owner = gateway.project.to_string();
@@ -130,7 +130,7 @@ async fn serve(gateway: &Gateway<'_>, connector: &Connector, claim: &mut Claim<'
     Ok(())
 }
 
-pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, operation: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, operation: &OperationId) -> Result<bool, DeploymentError> {
     let (OperationAction::Create, OperationTarget::Tunnel { account, .. }, Some(record)) = (operation.action, &operation.target, claim.state().journal().get(operation)) else { return Ok(false) };
     let native = record.request().to_string();
     let routes = named.routes.iter().filter_map(|route| match (&route.edge, route.zone.as_ref().or(named.zone.as_ref())) {

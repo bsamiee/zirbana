@@ -14,9 +14,8 @@ use zirbana::network::{StaticRoute, Subnet};
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Progress;
 use zirbana_compute::machines::NetworkAttachment;
-use zirbana_state::environment::{Allocation, Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::environment::{Claim, Snapshot};
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::routes::{Machine, NextHop, Route, RouteChange, RouteTable, Routes, TableIdentity};
@@ -24,6 +23,7 @@ use zirbana_virtual_networks::routes::{Machine, NextHop, Route, RouteChange, Rou
 use super::provider_network::ProviderNetwork;
 use super::{Network, Topology, allocation, current, evidence, keep, owns, peering, provider_operation, refuse, retained, segment, settle, settled};
 use crate::DeploymentError;
+use crate::record::{Allocation, Deployed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,7 +32,7 @@ pub(super) struct Journal<'network, 'apply, 'store> {
     pub subnet: IpNet,
     pub routes: &'network Routes,
     pub revision: Revision,
-    pub claim: &'apply mut Claim<'store>,
+    pub claim: &'apply mut Claim<'store, Deployed>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -43,7 +43,7 @@ pub(super) fn destinations(environment: &Environment, vpc: &ProviderNetwork<'_>,
     subnet.routes.iter().map(|route| route.to).chain(peered).chain(translated).collect()
 }
 
-pub(super) fn undeclared(environment: &Environment, vpc: &ProviderNetwork<'_>, state: &Snapshot) -> BTreeMap<IpNet, BTreeSet<IpNet>> {
+pub(super) fn undeclared(environment: &Environment, vpc: &ProviderNetwork<'_>, state: &Snapshot<Deployed>) -> BTreeMap<IpNet, BTreeSet<IpNet>> {
     let recorded = grouped::<_, _, BTreeSet<_>>(state.journal().iter().filter_map(|(id, _)| match &id.target {
         OperationTarget::SubnetRoute { network, subnet, destination } if *network == vpc.declared.name && current(state, &id.target).is_some() => Some((*subnet, [*destination])),
         _ => None,
@@ -59,7 +59,7 @@ pub(super) async fn reconcile(
     planned: &BTreeMap<Name, Network>,
     attachments: &BTreeMap<Name, NetworkAttachment>,
     (revision, deadline): (Revision, Instant),
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
 ) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in &topology.environment.networks {
@@ -131,7 +131,7 @@ impl Journal<'_, '_, '_> {
 
     async fn attachment(&mut self, environment: &Environment, observed: &RouteTable, table: Option<&TableIdentity>, members: &[Id<{ Kind::Machine }>]) -> Result<(), DeploymentError> {
         let routes = self.routes;
-        let servers = self.claim.state().servers.clone();
+        let servers = self.claim.state().contents.servers.clone();
         let machines = members.iter().filter_map(|member| machine(environment, &servers, member.name()).ok()).collect::<Vec<_>>();
         let target = OperationTarget::SubnetRouteAttachment { network: self.network.clone(), subnet: self.subnet };
         let attached = routes.attachment(observed, &machines).await?;
@@ -264,7 +264,7 @@ impl Journal<'_, '_, '_> {
 
 // --- [RECOVERY]
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &OperationId, held: &Operation, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, held: &Operation, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
     let declared = topology.declared(network)?;
     let Some(vpc) = topology.open(declared).await? else { return Ok(false) };
     let Some(subnet) = vpc.declared_subnet(prefix) else { return Ok(false) };
@@ -281,7 +281,7 @@ pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &
         (_, OperationAction::Retire) => None,
         (OperationTarget::SubnetRouteTable { .. }, _) => observed.managed.filter(|table| table.ready).map(|table| evidence(&table.identity, &table)).transpose()?,
         (OperationTarget::SubnetRouteAttachment { .. }, _) => {
-            let machines = subnet.machines.iter().map(|member| machine(topology.environment, &claim.state().servers, member.name())).collect::<Result<Vec<_>, _>>()?;
+            let machines = subnet.machines.iter().map(|member| machine(topology.environment, &claim.state().contents.servers, member.name())).collect::<Result<Vec<_>, _>>()?;
             routes.attachment(&observed, &machines).await?.filter(|attached| attached.ready).map(|attached| evidence(&attached.identity, &attached)).transpose()?
         }
         (OperationTarget::SubnetRoute { destination, .. }, _) => {
@@ -308,12 +308,12 @@ pub(super) fn find(table: &RouteTable, destination: IpNet) -> Result<Option<&Rou
     found.map_err(|_| DeploymentError::Destination { name: destination.to_string(), reason: "several native routes claim it".to_owned() })
 }
 
-async fn next_hop(routes: &Routes, environment: &Environment, network: &Name, route: &StaticRoute, state: &Snapshot) -> Result<NextHop, DeploymentError> {
+async fn next_hop(routes: &Routes, environment: &Environment, network: &Name, route: &StaticRoute, state: &Snapshot<Deployed>) -> Result<NextHop, DeploymentError> {
     let declared = environment.networks.iter().filter(|declaration| declaration.name == *network).flat_map(|declaration| &declaration.subnets);
     let gateway = declared.filter(|subnet| subnet.machines.contains(&route.via)).exactly_one();
     let gateway = gateway.map_err(|_| refuse(network, format!("{} must belong to a single gateway subnet of the network", route.via)))?;
     let (_, subnet) = segment(state, network, gateway.cidr)?;
-    Ok(routes.next_hop(machine(environment, &state.servers, route.via.name())?, &subnet, route.to).await?)
+    Ok(routes.next_hop(machine(environment, &state.contents.servers, route.via.name())?, &subnet, route.to).await?)
 }
 
 pub(super) fn machine<'scope>(environment: &'scope Environment, servers: &'scope BTreeMap<Name, Allocation>, name: &Name) -> Result<Machine<'scope>, DeploymentError> {

@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::net::Ipv4Addr;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use http::StatusCode;
 use oci_spec::image::Digest;
 use semver::Version;
 use serde_json::{Value, json};
@@ -17,10 +19,9 @@ use tiny_http::{Header, Method, Response, Server};
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana_state::bucket::{StateKey, Store};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot};
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome};
-use zirbana_state::unit::{Holder, Revision};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot};
+use zirbana_state::errors::{StateFailure, StateLocation};
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome, Revision};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -82,7 +83,7 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
         let tag = header("ETag", "\"d3b07384d113edec49eaa6238ad5ff00\"")?;
         request.respond(Response::from_string(body.to_string()).with_header(tag))
     });
-    let claim = tokio::time::timeout(Duration::from_secs(15), store.open(&environment, &contender));
+    let claim = tokio::time::timeout(Duration::from_secs(15), store.open::<()>(&environment, &contender));
     let (refused, answered) = tokio::join!(claim, peer);
     answered.map_err(io::Error::from)??;
     let refused = refused.map_err(io::Error::other)?;
@@ -96,8 +97,8 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
     let (server, store) = bucket(Name::try_new("tools")?)?;
     let (environment, host) = (Name::try_new("production")?, Name::try_new("web")?);
     let identity = age::pq::Identity::generate();
-    let mut committed = Snapshot::default();
-    committed.hosts.insert(host.clone(), "committed".to_owned());
+    let mut committed = Snapshot::<BTreeMap<Name, String>>::default();
+    committed.contents.insert(host.clone(), "committed".to_owned());
     let old = Value::String(STANDARD.encode(age::encrypt(&identity.to_public(), &serde_json::to_vec(&committed)?)?));
     let original = old.clone();
     let peer = tokio::task::spawn_blocking(move || -> io::Result<Value> {
@@ -130,10 +131,10 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
         }
     });
     let store = ClaimStore::Bucket { store, root: Arc::new(StateKey::from(identity)) };
-    let mut claim = store.open(&environment, &ann()?).await?;
-    let refused = claim.update(|draft| Ok(draft.hosts.insert(host, "declined".to_owned()))).await;
-    assert_matches!(refused, Err(StateFailure::Answered { bucket, method, object, status, .. })
-        if bucket == "tools-state" && method.as_str() == "PUT" && object == "tools/environment/production/state" && status.as_u16() == 403);
+    let mut claim = store.open::<BTreeMap<Name, String>>(&environment, &ann()?).await?;
+    let refused = claim.update(|draft| Ok(draft.contents.insert(host, "declined".to_owned()))).await;
+    assert_matches!(refused, Err(StateFailure::Request { method: http::Method::PUT, at: StateLocation::Object { bucket, object }, status: Some(StatusCode::FORBIDDEN), .. })
+        if bucket == "tools-state" && object == "tools/environment/production/state");
     claim.release().await?;
     let stored = peer.await??;
     assert_eq!((stored.get("state"), stored.get("claim")), (Some(&old), Some(&Value::Null)));
@@ -196,27 +197,27 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
     });
 
     let exercise = async {
-        let mut first = store.open(&environment, &holder).await?;
+        let mut first = store.open::<()>(&environment, &holder).await?;
         let revision = identity.revision;
         let when = holder.started;
         let guard: Digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".parse().map_err(io::Error::other)?;
         let intent = first.begin_release(identity.clone(), OperationAction::Apply, None, when).await?;
         let pending = first.state().basis()?;
         let failed = first.update(|draft| draft.commit_release(&intent, guard.clone(), when)).await;
-        assert_matches!(failed, Err(StateFailure::Answered { method, bucket, object, status, .. })
-            if method.as_str() == "PUT" && bucket == "tools-state" && history_key == format!("/tools-state/{object}") && status.as_u16() == 403);
+        assert_matches!(failed, Err(StateFailure::Request { method: http::Method::PUT, at: StateLocation::Object { bucket, object }, status: Some(StatusCode::FORBIDDEN), .. })
+            if bucket == "tools-state" && history_key == format!("/tools-state/{object}"));
 
         let reconciled = first.reconcile().await?;
         assert_ne!(reconciled, pending, "the archive failure followed publication of current state");
         assert_eq!(first.state().applied(), Some(&identity));
-        let inline = store.revision(&environment, revision).await?.ok_or_else(|| io::Error::other("published revision is unavailable during archive repair"))?;
+        let inline = store.revision::<()>(&environment, revision).await?.ok_or_else(|| io::Error::other("published revision is unavailable during archive repair"))?;
         assert_eq!(inline.basis()?, reconciled);
         first.release().await?;
 
-        let second = store.open(&environment, &Holder { user: "bob".into(), ..holder }).await?;
+        let second = store.open::<()>(&environment, &Holder { user: "bob".into(), ..holder }).await?;
         assert_eq!(second.state().basis()?, reconciled);
         second.release().await?;
-        let archived = store.revision(&environment, revision).await?.ok_or_else(|| io::Error::other("the second claim did not archive the published revision"))?;
+        let archived = store.revision::<()>(&environment, revision).await?.ok_or_else(|| io::Error::other("the second claim did not archive the published revision"))?;
         let operation = archived.journal().require(&intent)?;
         assert_eq!((archived.applied(), operation.outcome(), operation.receipts()), (Some(&identity), Some(&OperationOutcome::Applied), [NativeReceipt::ReleaseGuard { digest: guard }].as_slice()));
         Ok::<_, Box<dyn core::error::Error>>(())

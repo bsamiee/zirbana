@@ -10,8 +10,7 @@ use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana_accounts::Progress;
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_virtual_networks::peerings::{Peering, PeeringState, Peerings};
 use zirbana_virtual_networks::routes::NextHop;
 use zirbana_virtual_networks::{Outcome, networks};
@@ -19,6 +18,7 @@ use zirbana_virtual_networks::{Outcome, networks};
 use super::provider_network::ProviderNetwork;
 use super::{Topology, allocated, current, evidence, keep, provider_operation, refuse, settled};
 use crate::DeploymentError;
+use crate::record::Deployed;
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
@@ -26,7 +26,7 @@ pub(super) async fn observe(
     topology: &Topology<'_>,
     local: &ProviderNetwork<'_>,
     actual: Option<&networks::Network>,
-    state: Option<&Snapshot>,
+    state: Option<&Snapshot<Deployed>>,
 ) -> Result<BTreeMap<Name, Option<Peering>>, DeploymentError> {
     let mut observed = BTreeMap::new();
     for name in &local.declared.peers {
@@ -62,7 +62,7 @@ pub(super) fn ranges<'environment>(environment: &'environment Environment, local
     peers.flat_map(|remote| remote.subnets.iter().filter(|subnet| !subnet.machines.is_empty()).map(move |subnet| (remote, subnet.cidr)))
 }
 
-pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot) -> Result<BTreeMap<IpNet, NextHop>, DeploymentError> {
+pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot<Deployed>) -> Result<BTreeMap<IpNet, NextHop>, DeploymentError> {
     let mut routes = BTreeMap::new();
     for (remote, range) in ranges(environment, local) {
         let (left, right) = ordered(local, remote);
@@ -76,7 +76,7 @@ pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot) -
     Ok(routes)
 }
 
-fn recorded(state: &Snapshot, target: &OperationTarget, network: &Name) -> Result<Option<Peering>, DeploymentError> {
+fn recorded(state: &Snapshot<Deployed>, target: &OperationTarget, network: &Name) -> Result<Option<Peering>, DeploymentError> {
     if matches!(state.journal().latest(target), Some((id, operation)) if id.action == OperationAction::Retire && operation.outcome() == Some(&OperationOutcome::Applied)) {
         return Ok(None);
     }
@@ -90,7 +90,7 @@ fn recorded(state: &Snapshot, target: &OperationTarget, network: &Name) -> Resul
 
 // --- [CONVERGENCE] ---------------------------------------------------------------------
 
-pub(super) async fn reconcile(topology: &Topology<'_>, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
+pub(super) async fn reconcile(topology: &Topology<'_>, revision: Revision, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
     let mut failures = Vec::new();
     let mut active = BTreeSet::new();
     for local in &topology.environment.networks {
@@ -106,11 +106,11 @@ pub(super) async fn reconcile(topology: &Topology<'_>, revision: Revision, claim
     settled(failures).map(|()| active)
 }
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
     converge(topology, claim, id, Instant::now(), false).await.map(|outcome| outcome.is_some())
 }
 
-pub(super) async fn retire_obsolete(topology: &Topology<'_>, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<(), DeploymentError> {
+pub(super) async fn retire_obsolete(topology: &Topology<'_>, revision: Revision, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<(), DeploymentError> {
     let networks = &topology.environment.networks;
     let declared = |name: &Name| networks.iter().find(|candidate| candidate.name == *name);
     let recorded = claim.state().journal().iter().filter_map(|(id, _)| match &id.target {
@@ -137,7 +137,7 @@ pub(super) async fn retire_obsolete(topology: &Topology<'_>, revision: Revision,
     settled(failures)
 }
 
-async fn converge(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &OperationId, deadline: Instant, mutate: bool) -> Result<Option<()>, DeploymentError> {
+async fn converge(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, deadline: Instant, mutate: bool) -> Result<Option<()>, DeploymentError> {
     let OperationTarget::Peering { network, peer } = &id.target else {
         return Err(refuse(topology.environment.id.name(), format!("{} is not a peering", id.target)));
     };
@@ -262,6 +262,6 @@ fn receipt(network: &Name, observed: &Peering) -> Result<NativeReceipt, Deployme
     evidence(observed.identities.first().ok_or_else(|| refuse(network, "the peering has no native identity"))?, observed)
 }
 
-async fn announce(claim: &mut Claim<'_>, id: &OperationId, locator: String, operation: &zirbana_virtual_networks::Operation) -> Result<(), DeploymentError> {
+async fn announce(claim: &mut Claim<'_, Deployed>, id: &OperationId, locator: String, operation: &zirbana_virtual_networks::Operation) -> Result<(), DeploymentError> {
     Ok(claim.receive(id, NativeReceipt::ProviderOperation { locator, operation: serde_json::to_value(operation)? }).await?)
 }

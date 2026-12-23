@@ -22,14 +22,14 @@ use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
 use zirbana_postgres::{Endpoints, pgbouncer};
 use zirbana_state::environment::Snapshot;
-use zirbana_state::errors::StateFailure;
 
 use super::{Inventory, ssh};
-use crate::DeploymentError;
 use crate::containers::{pinned, read_file};
+use crate::record::Deployed;
 use crate::services::definitions::postgres::LIMITS;
 use crate::services::postgres::{argument, changes};
 use crate::shares::{container, postgres_admin, postgres_port, postgres_server};
+use crate::{DeploymentError, RecordError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -92,7 +92,7 @@ impl fmt::Display for Service {
 struct Machine<'host> {
     project: &'host Project,
     connection: &'host zirbana_ssh::Client,
-    state: &'host Snapshot,
+    state: &'host Snapshot<Deployed>,
     settings: &'host BTreeMap<String, Setting>,
     docker: Docker,
     observed: Observation,
@@ -110,12 +110,12 @@ impl Machine<'_> {
     async fn service(&self, instance: &Instance<Placed>, member: Member) -> Result<Service, DeploymentError> {
         let target = instance.name();
         let unit = self.project.container_name(target);
-        let stored = self.state.record.instances.get(target);
+        let stored = self.state.contents.record.instances.get(target);
         let volume = self.observed.volumes.iter().find(|volume| volume.name == unit);
         if let Some(record) = stored
-            && let Some(reason) = crate::services::lost_volume(record, &unit, volume)
+            && let Some(reason) = record.volume_conflict(&unit, volume)
         {
-            return Err(StateFailure::Ownership(NEVec::new(reason)).into());
+            return Err(RecordError::Retained(NEVec::new(reason)).into());
         }
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);
@@ -173,7 +173,7 @@ impl Machine<'_> {
         Ok(Service { image: image.reference, pull, running_image, volume, parameters, extensions, pooler_loaded, unavailable })
     }
 
-    async fn pooler(&self, instance: &Name, stored: &zirbana_state::record::Instance) -> Result<Option<bool>, DeploymentError> {
+    async fn pooler(&self, instance: &Name, stored: &crate::record::Instance) -> Result<Option<bool>, DeploymentError> {
         let name = container(self.project, instance, Some(POOLER))?;
         let Some(id) = self.running(&name).and_then(|held| held.id.as_deref()) else { return Ok(None) };
         let file = read_file(&self.docker, id, LIMITS).await?;
@@ -184,12 +184,7 @@ impl Machine<'_> {
         Ok(Some(loaded.is_some()))
     }
 
-    async fn extensions(
-        &self,
-        instance: &Name,
-        stored: &zirbana_state::record::Instance,
-        databases: &BTreeMap<&str, ExtensionRequest<'_>>,
-    ) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
+    async fn extensions(&self, instance: &Name, stored: &crate::record::Instance, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
         if databases.values().all(|requested| requested.extensions.is_empty()) {
             return Ok(BTreeMap::new());
         }
@@ -216,7 +211,7 @@ impl Inventory {
         placement: &Placement,
         settings: &BTreeMap<String, Setting>,
         machines: &BTreeMap<Name, zirbana_ssh::Client>,
-        state: &Snapshot,
+        state: &Snapshot<Deployed>,
         bound: NonZero<usize>,
     ) {
         let managed = placement.resources.instances.iter().filter_map(|instance| {

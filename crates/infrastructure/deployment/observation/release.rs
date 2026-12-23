@@ -23,8 +23,7 @@ use serde_with::{SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_telemetry::export::{Delivery, DeliveryError};
 use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::{StoreError, WriteResult};
@@ -35,6 +34,7 @@ use crate::DeploymentError;
 use crate::host::Host;
 use crate::inventory::access_inputs;
 use crate::plan::Target;
+use crate::record::Deployed;
 use crate::remote::environment_store;
 
 #[derive(Debug, Serialize)]
@@ -104,7 +104,7 @@ pub async fn import<'document>(store: &TelemetryStore, exporter: Option<&OtlpExp
     let (held, _) = access_inputs(document, environment, host).await;
     let storage = environment_store(document, host, &held).await?;
     let environment = environment.id.name();
-    let state = storage.read(environment).await?;
+    let state = storage.read::<Deployed>(environment).await?;
     let at = Timestamp::now();
     let releases = stream::iter(state.journal().releases().sorted_unstable_by_key(|(revision, _)| (revision.at, revision.id)))
         .then(async |(revision, operations)| {

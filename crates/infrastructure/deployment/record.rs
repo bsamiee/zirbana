@@ -1,0 +1,284 @@
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::TcpListener;
+
+use bollard::models::Volume;
+use itertools::Itertools;
+use jiff::Timestamp;
+use rand::distr::{Alphabetic, Alphanumeric, SampleString};
+use rand::{CryptoRng, RngExt};
+use rustix::io::Errno;
+use rustix::net::sockopt::set_socket_reuseaddr;
+use rustix::net::{SocketAddrAny, SocketType, bind};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
+use zirbana::names::Name;
+use zirbana::reference::Owner;
+use zirbana::service::ServiceKind;
+use zirbana_placement::catalog::postgres::installation::Installation;
+use zirbana_placement::catalog::{Generated, Member, requirements};
+use zirbana_state::environment::Exposed;
+use zirbana_state::journal::OperationId;
+
+use crate::RecordError;
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[serde_as]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deployed {
+    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    pub servers: BTreeMap<Name, Allocation>,
+    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    pub hosts: BTreeMap<Name, String>,
+    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
+    pub volumes: BTreeMap<Name, Name>,
+    pub record: Record,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allocation {
+    pub request: String,
+    #[serialize_always]
+    pub id: Option<String>,
+    pub immutable_id: Option<String>,
+    pub scope: Option<serde_json::Value>,
+    pub operation: Option<OperationId>,
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    pub instances: BTreeMap<Name, Instance>,
+}
+
+impl Record {
+    pub(crate) fn place<'part>(mut self, placed: impl IntoIterator<Item = &'part zirbana_placement::services::Instance>) -> Result<Self, RecordError> {
+        let placed = placed.into_iter().collect::<Vec<_>>();
+        let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?))).collect::<BTreeMap<_, _>>();
+        let holders = stored.iter().flat_map(|(&name, held)| held.shares.values().map(move |owner| (owner, name))).collect::<BTreeMap<_, _>>();
+        RecordError::retained(placed.iter().flat_map(|instance| {
+            let (name, held) = (instance.name(), stored.get(instance.name()).copied());
+            let identity = (instance.category, instance.placed, instance.declared().is_some());
+            let changed = held
+                .filter(|held| (held.category, held.member, held.declared) != identity)
+                .map(|Ownership { category, member, declared, .. }| format!("{name} already belongs to a {} {member} instance of {category}", if *declared { "declared" } else { "derived" }));
+            let claimed = instance.shares.iter().flat_map(|share| {
+                let (spelling, owner) = (&share.spelling, &share.owner);
+                let taken = held.and_then(|held| held.shares.get(spelling)).filter(|&held| held != owner).map(|held| format!("{name}/{spelling} belongs to {held}, requested by {owner}"));
+                let moved = holders.get(owner).filter(|&&holder| holder != name).map(|holder| format!("{owner} is stored on {holder}, requested on {name}"));
+                [taken, moved].into_iter().flatten()
+            });
+            changed.into_iter().chain(claimed).collect::<Vec<_>>()
+        }))?;
+        placed.into_iter().filter(|instance| requirements(instance.category, instance.placed).is_some_and(|service| service.volume.is_some())).for_each(|instance| {
+            let ownership = self
+                .instances
+                .entry(instance.name().clone())
+                .or_default()
+                .ownership
+                .get_or_insert_with(|| Box::new(Ownership { category: instance.category, member: instance.placed, declared: instance.declared().is_some(), shares: BTreeMap::new() }));
+            ownership.shares.extend(instance.shares.iter().map(|share| (share.spelling.clone(), share.owner.clone())));
+        });
+        Ok(self)
+    }
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ownership {
+    category: ServiceKind,
+    member: Member,
+    declared: bool,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    shares: BTreeMap<String, Owner>,
+}
+
+#[serde_as]
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Instance {
+    #[serde_as(serialize_as = "MapPreventDuplicates<_, Exposed>", deserialize_as = "MapPreventDuplicates<_, _>")]
+    pub secrets: BTreeMap<Generated, SecretString>,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    pub shares: BTreeMap<String, ShareCredentials>,
+    pub postgres: Option<Box<Installation>>,
+    pub system_identifier: Option<u64>,
+    pub volume_created_at: Option<Timestamp>,
+    pub ownership: Option<Box<Ownership>>,
+}
+
+impl Instance {
+    #[must_use]
+    pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
+        match (observed.map(created), self.volume_created_at) {
+            (None, recorded) => (recorded.is_some() || self.system_identifier.is_some()).then(|| format!("retained volume {volume} is missing")),
+            (Some(None), Some(expected)) => Some(format!("retained volume {volume} has no creation timestamp to match {expected}")),
+            (Some(Some(observed)), Some(expected)) if observed != expected => Some(format!("retained volume {volume} was created at {observed}, expected {expected}")),
+            (Some(_), _) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn share_secret(&self, share: &str, field: Generated) -> Option<&SecretString> {
+        match (self.shares.get(share)?, field) {
+            (ShareCredentials::Login { password }, Generated::Password) => Some(password),
+            (ShareCredentials::Key { id, .. }, Generated::AccessKeyId) => Some(id),
+            (ShareCredentials::Key { secret, .. }, Generated::SecretAccessKey) => Some(secret),
+            _ => None,
+        }
+    }
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, strum::EnumDiscriminants)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[strum_discriminants(name(CredentialKind))]
+pub enum ShareCredentials {
+    Login {
+        #[serde_as(serialize_as = "Exposed")]
+        password: SecretString,
+    },
+    Key {
+        #[serde_as(serialize_as = "Exposed")]
+        id: SecretString,
+        #[serde_as(serialize_as = "Exposed")]
+        secret: SecretString,
+    },
+}
+
+#[derive(Debug)]
+pub struct CredentialRequest<'part> {
+    pub instance: Name,
+    pub volume: Option<&'part str>,
+    pub secrets: &'part [Generated],
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Replaced {
+    pub instance: Name,
+    pub port: NonZero<u16>,
+    pub was: NonZero<u16>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
+
+pub(crate) fn draw<R>(secret: Generated, random: &mut R) -> SecretString
+where R: CryptoRng {
+    const LENGTH: usize = 32;
+    match secret {
+        Generated::KeyEncryptionKey => hex::encode(random.random::<[u8; LENGTH]>()).into(),
+        Generated::Password | Generated::SecretAccessKey => Alphanumeric.sample_string(random, LENGTH).into(),
+        Generated::AccessKeyId => Alphabetic.sample_string(random, LENGTH).to_ascii_uppercase().into(),
+    }
+}
+
+pub fn draw_secrets<R>(mut record: Record, wanted: &[CredentialRequest<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, RecordError>
+where R: CryptoRng {
+    RecordError::retained(wanted.iter().filter_map(|CredentialRequest { instance, volume, secrets }| {
+        let volume = volume.filter(|&volume| volumes.contains(volume))?;
+        let stored = record.instances.get(instance);
+        let lacks = secrets.iter().any(|secret| stored.is_none_or(|held| !held.secrets.contains_key(secret)));
+        lacks.then(|| format!("the store lacks a secret `{instance}` reads, and its volume `{volume}` may hold data written under it"))
+    }))?;
+    wanted.iter().for_each(|part| {
+        let held = &mut record.instances.entry(part.instance.clone()).or_default().secrets;
+        part.secrets.iter().for_each(|&secret| {
+            held.entry(secret).or_insert_with(|| draw(secret, &mut random));
+        });
+    });
+    Ok(record)
+}
+
+pub fn draw_credentials<'asked, R>(mut record: Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, CredentialKind)>, mut random: R) -> Record
+where R: CryptoRng {
+    let shares = &mut record.instances.entry(instance.clone()).or_default().shares;
+    asked.into_iter().filter(|(share, kind)| shares.get(*share).map(CredentialKind::from) != Some(*kind)).collect::<Vec<_>>().into_iter().for_each(|(share, kind)| {
+        let mut draw = |secret| draw(secret, &mut random);
+        let drawn = match kind {
+            CredentialKind::Login => ShareCredentials::Login { password: draw(Generated::Password) },
+            CredentialKind::Key => ShareCredentials::Key { id: draw(Generated::AccessKeyId), secret: draw(Generated::SecretAccessKey) },
+        };
+        shares.insert(share.to_owned(), drawn);
+    });
+    record
+}
+
+pub fn assign_ports<'wanted>(
+    mut record: Record,
+    wanted: impl IntoIterator<Item = (&'wanted Name, NonZero<u16>)>,
+    published: &BTreeSet<NonZero<u16>>,
+    refused: &BTreeSet<NonZero<u16>>,
+) -> io::Result<(Record, BTreeSet<Replaced>)> {
+    let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
+    let owners = record.instances.iter().flat_map(|(name, held)| held.ports.iter().map(move |(&port, &native)| (native, (name, port)))).into_grouping_map().min();
+    let unavailable = owners.keys().chain(published).chain(refused).copied().collect::<BTreeSet<_>>();
+    let kept = owners
+        .into_iter()
+        .filter(|(native, owner)| wanted.contains(owner) && !refused.contains(native))
+        .filter_map(|(native, owner)| match (!published.contains(&native)).then(|| reserve(native)).transpose() {
+            Err(source) if source.kind() == io::ErrorKind::AddrInUse => None,
+            reserved => Some(reserved.map(|listener| (owner, listener))),
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    let mut rejected = Vec::new();
+    let assigned = wanted.into_iter().filter(|owner| !kept.contains_key(owner)).map(|owner| Ok((owner, search(&unavailable, &mut rejected)?))).collect::<io::Result<Vec<_>>>()?;
+    let replaced = assigned
+        .into_iter()
+        .filter_map(|((instance, port), (native, _))| {
+            let was = record.instances.entry(instance.clone()).or_default().ports.insert(port, native)?;
+            Some(Replaced { instance: instance.clone(), port, was })
+        })
+        .collect();
+    Ok((record, replaced))
+}
+
+fn reserve(port: NonZero<u16>) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
+    exclusive(port)?;
+    Ok(listener)
+}
+
+fn search(unavailable: &BTreeSet<NonZero<u16>>, rejected: &mut Vec<TcpListener>) -> io::Result<(NonZero<u16>, TcpListener)> {
+    loop {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
+        match port.map(|port| (port, exclusive(port))) {
+            Some((port, Ok(()))) => break Ok((port, listener)),
+            None | Some((_, Err(Errno::ADDRINUSE))) => rejected.push(listener),
+            Some((_, Err(source))) => break Err(source.into()),
+        }
+    }
+}
+
+fn exclusive(port: NonZero<u16>) -> rustix::io::Result<()> {
+    let addresses = cfg_select! {
+        target_vendor = "apple" => [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+        _ => [IpAddr::V6(Ipv6Addr::LOCALHOST)],
+    };
+    addresses.into_iter().map(|address| SocketAddrAny::from(SocketAddr::new(address, port.get()))).try_for_each(|address| {
+        let opened = cfg_select! {
+            target_vendor = "apple" =>
+                rustix::net::socket(address.address_family(), SocketType::STREAM, None).and_then(|socket| rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC).map(|()| socket)),
+            _ => rustix::net::socket_with(address.address_family(), SocketType::STREAM, rustix::net::SocketFlags::CLOEXEC, None),
+        };
+        match opened.and_then(|socket| set_socket_reuseaddr(&socket, true).and_then(|()| bind(&socket, &address))) {
+            Err(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL) => Ok(()),
+            outcome => outcome,
+        }
+    })
+}

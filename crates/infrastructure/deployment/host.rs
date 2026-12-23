@@ -8,12 +8,14 @@ use std::thread;
 
 use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
+use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Signal};
+use zirbana::errors::{Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana::provider::ExistingBucket;
@@ -22,11 +24,12 @@ use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
 use zirbana_state::bucket::Store;
+use zirbana_state::environment::Holder;
 use zirbana_state::errors::StateFailure;
-use zirbana_state::unit::Holder;
 
 use crate::accounts::credentials::Secret;
 use crate::host::paths::{EngineHome, Location};
+use crate::record::Deployed;
 use crate::{Cancel, DeploymentError, Operation};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -217,7 +220,11 @@ pub(crate) async fn store(backend: &Name, bucket: &ExistingBucket, held: &std::c
     let accounts = crate::accounts::Accounts::new(&credentials, true);
     let client = accounts.bucket_storage(bucket).await?.s3().clone();
     let name = bucket.name();
-    client.config().region().filter(|region| !region.as_ref().is_empty()).ok_or_else(|| StateFailure::Setting { bucket: name.to_owned(), variable: "AWS_REGION".into() })?;
+    client
+        .config()
+        .region()
+        .filter(|region| !region.as_ref().is_empty())
+        .ok_or_else(|| DeploymentError::Unset(NEVec::new(Site::from(Subject::Backend).key("state").refuse(format!("needs `AWS_REGION` for bucket `{name}`, which is not set")))))?;
     Ok(Store::from_client(backend.clone(), name.to_owned(), &client))
 }
 
@@ -227,6 +234,6 @@ pub fn ignore_broken_pipe(written: io::Result<()>) -> io::Result<()> { written.o
 
 pub(crate) async fn lock(path: PathBuf, access: Access) -> Result<Lock, DeploymentError> { Ok(task::spawn_blocking(move || Lock::acquire(&path, access)).await.map_err(io::Error::from)??) }
 
-pub(crate) async fn released<T>(claim: zirbana_state::environment::Claim<'_>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+pub(crate) async fn released<T>(claim: zirbana_state::environment::Claim<'_, Deployed>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     claim.release_after(result, DeploymentError::cleanup).await
 }

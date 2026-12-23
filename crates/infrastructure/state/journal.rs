@@ -14,10 +14,22 @@ use zirbana::machine::StorageDisposition;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
 
-use crate::errors::{JournalConflict, StateFailure};
-use crate::unit::Revision;
+use crate::errors::StateFailure;
 
 // --- [IDENTITY] ------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
+#[serde(deny_unknown_fields)]
+#[display("{at}/{id}")]
+pub struct Revision {
+    pub at: Timestamp,
+    pub id: Uuid,
+}
+
+impl Revision {
+    #[must_use]
+    pub fn new(at: Timestamp) -> Self { Self { at, id: Uuid::new_v4() } }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(deny_unknown_fields)]
@@ -376,7 +388,7 @@ impl Journal {
     #[must_use]
     pub fn get(&self, id: &OperationId) -> Option<&Operation> { self.for_revision(id.revision).find_map(|(held, operation)| (held == id).then_some(operation)) }
 
-    pub fn require(&self, id: &OperationId) -> Result<&Operation, StateFailure> { self.get(id).ok_or_else(|| conflict(id, JournalConflict::Missing)) }
+    pub fn require(&self, id: &OperationId) -> Result<&Operation, StateFailure> { self.get(id).ok_or_else(|| conflict(id, "the operation has no persisted intent")) }
 
     pub fn for_revision(&self, revision: Revision) -> impl DoubleEndedIterator<Item = (&OperationId, &Operation)> {
         self.0.get(&revision.id).into_iter().flatten().filter(move |(id, _)| id.revision == revision).map(|(id, operation)| (id, operation))
@@ -396,19 +408,19 @@ impl Journal {
 
     pub fn intend(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> { self.begin(id, at, machine, None) }
 
-    pub(super) fn begin(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: Option<NativeReceipt>) -> Result<Uuid, StateFailure> {
+    pub(crate) fn begin(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: Option<NativeReceipt>) -> Result<Uuid, StateFailure> {
         if self.0.get(&id.revision.id).and_then(|entries| entries.first()).is_some_and(|(prior, _)| prior.revision != id.revision) {
-            return Err(conflict(id, JournalConflict::Revision));
+            return Err(conflict(id, "the revision identifier was already used with a different start time"));
         }
         match self.get(id) {
-            Some(held) if held.machine != machine => Err(conflict(id, JournalConflict::Placement)),
+            Some(held) if held.machine != machine => Err(conflict(id, "the operation was accepted for a different machine")),
             Some(held) if receipt.as_ref().is_none_or(|prior| held.receipts.contains(prior)) => Ok(held.request),
             Some(held) => {
                 let request = held.request;
                 self.record(id, receipt, None).map(|()| request)
             }
             None => match self.latest_where(&id.target, |prior, operation| id.exclusive() && prior.exclusive() && operation.settlement.is_none()) {
-                Some((prior, operation)) => Err(conflict(id, JournalConflict::Pending { request: operation.request, prior: Box::new(prior.clone()) })),
+                Some((prior, operation)) => Err(conflict(id, format_args!("recover pending request {} for {prior} before changing this resource", operation.request))),
                 None => {
                     let mut operation = Operation { request: Uuid::new_v4(), at, machine, receipts: Vec::new(), settlement: None };
                     apply_record(&mut operation, id, receipt, None)?;
@@ -436,7 +448,7 @@ impl Journal {
 
     fn record(&mut self, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
         let held = self.0.get_mut(&id.revision.id).into_iter().flatten().find_map(|(held, operation)| (held == id).then_some(operation));
-        apply_record(held.ok_or_else(|| conflict(id, JournalConflict::Missing))?, id, receipt, settlement)
+        apply_record(held.ok_or_else(|| conflict(id, "the operation has no persisted intent"))?, id, receipt, settlement)
     }
 }
 
@@ -445,19 +457,25 @@ fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation,
     if let Some(next) = &advance
         && (settled.is_some() && !matches!(next, NativeReceipt::ReleaseGuard { .. }) || next.completes(id).is_none() || !receipts.iter().all(|prior| next.follows(prior)))
     {
-        return Err(conflict(id, JournalConflict::Receipt));
+        return Err(conflict(id, "the receipt conflicts with the recorded evidence or the operation target"));
     }
     let settles = settlement.as_ref().is_none_or(|next| match settled {
         Some(prior) => prior.outcome == next.outcome,
         None => next.outcome != OperationOutcome::Applied || advance.as_ref().or_else(|| receipts.last()).and_then(|last| last.completes(id)) == Some(true),
     });
+<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/state/journal.rs
+    settles.ok_or_else(|| conflict(id, "the result conflicts with a previous completion or lacks native evidence"))?;
+||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/state/journal.rs
+    settles.ok_or_else(|| conflict(id, JournalConflict::Outcome))?;
+=======
     settles.ok_or_else(|| conflict(id, JournalConflict::Outcome))?;
     if matches!((receipts.last(), &advance), (Some(NativeReceipt::Task { exit: None, .. }), Some(NativeReceipt::Task { exit: None, .. }))) {
         receipts.pop();
     }
+>>>>>>> /tmp/tmp.tDP20G9VY0
     receipts.extend(advance);
     *settled = settled.take().or(settlement);
     Ok(())
 }
 
-fn conflict(id: &OperationId, issue: JournalConflict) -> StateFailure { StateFailure::Operation { id: Box::new(id.clone()), issue } }
+fn conflict(id: &OperationId, reason: impl fmt::Display) -> StateFailure { StateFailure::Operation { id: Box::new(id.clone()), reason: reason.to_string() } }

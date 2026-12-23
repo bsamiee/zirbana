@@ -39,9 +39,15 @@ impl FromStr for StateKey {
         let identities = (1..)
             .zip(text.lines().map(str::trim))
             .filter(|(_, key)| !key.is_empty() && !key.starts_with('#'))
-            .map(|(line, key)| key.parse().map(Box::new).map(Identity::Hybrid).or_else(|_| key.parse().map(Identity::Classic)).map_err(|_| StateFailure::InvalidKey { line }))
+            .map(|(line, key)| {
+                key.parse()
+                    .map(Box::new)
+                    .map(Identity::Hybrid)
+                    .or_else(|_| key.parse().map(Identity::Classic))
+                    .map_err(|_| StateFailure::Key { reason: format!("contains an invalid age identity on line {line}") })
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        NEVec::try_from_vec(identities).map(Self).ok_or(StateFailure::EmptyKey)
+        NEVec::try_from_vec(identities).map(Self).ok_or_else(|| StateFailure::Key { reason: "contains no age identity".to_owned() })
     }
 }
 
@@ -59,32 +65,31 @@ impl StateKey {
         }
     }
 
-    pub(super) fn seal(&self, bytes: &[u8]) -> Result<Arc<[u8]>, StateFailure> {
-        let sealed = match self.0.first() {
+    pub(super) fn seal(&self, bytes: &[u8]) -> io::Result<Arc<[u8]>> {
+        match self.0.first() {
             Identity::Hybrid(key) => age::encrypt(&key.to_public(), bytes),
             Identity::Classic(key) => age::encrypt(&key.to_public(), bytes),
-        };
-        Ok(sealed?.into())
+        }
+        .map(Arc::from)
+        .map_err(io::Error::other)
     }
 
-    pub(super) fn open(&self, object: &str, sealed: &[u8]) -> Result<Vec<u8>, StateFailure> { read_all(self.0.as_ref(), object, sealed) }
+    pub(super) fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, DecryptError> { read_all(self.0.as_ref(), sealed) }
 
-    pub(super) fn reseal(&self, object: &str, sealed: &[u8]) -> Result<Option<Arc<[u8]>>, StateFailure> {
+    pub(super) fn reseal(&self, sealed: &[u8]) -> Result<Option<Arc<[u8]>>, DecryptError> {
         let (primary, fallbacks) = self.0.split_first();
         match opened(slice::from_ref(primary), sealed) {
-            Ok(mut stream) => io::copy(&mut stream, &mut io::sink()).map(|_| None).map_err(|source| StateFailure::Sealed { object: object.to_owned(), source: DecryptError::from(source) }),
-            Err(DecryptError::NoMatchingKeys) if !fallbacks.is_empty() => self.seal(SecretSlice::from(read_all(fallbacks, object, sealed)?).expose_secret()).map(Some),
-            Err(source) => Err(StateFailure::Sealed { object: object.to_owned(), source }),
+            Ok(mut stream) => Ok(io::copy(&mut stream, &mut io::sink()).map(|_| None)?),
+            Err(DecryptError::NoMatchingKeys) if !fallbacks.is_empty() => Ok(Some(self.seal(SecretSlice::from(read_all(fallbacks, sealed)?).expose_secret())?)),
+            Err(source) => Err(source),
         }
     }
 }
 
-fn read_all(identities: &[Identity], object: &str, sealed: &[u8]) -> Result<Vec<u8>, StateFailure> {
+fn read_all(identities: &[Identity], sealed: &[u8]) -> Result<Vec<u8>, DecryptError> {
     let mut bytes = Vec::new();
-    opened(identities, sealed)
-        .and_then(|mut stream| stream.read_to_end(&mut bytes).map_err(DecryptError::from))
-        .map(|_| bytes)
-        .map_err(|source| StateFailure::Sealed { object: object.to_owned(), source })
+    opened(identities, sealed)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn opened(identities: &[Identity], sealed: &[u8]) -> Result<impl Read, DecryptError> {

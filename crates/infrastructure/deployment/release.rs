@@ -21,13 +21,13 @@ use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_placement::resources::Run;
 use zirbana_registry::PinnedImage;
 use zirbana_state::environment::{Claim, DeploymentIdentity, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::accounts::credentials::app_variable;
 use crate::application::image::{self, BuildInput, Runnable};
 use crate::application::{LaunchFailure, plain};
 use crate::host::Host;
+use crate::record::Deployed;
 use crate::{DeploymentError, configuration};
 
 // --- [RELEASE] -------------------------------------------------------------------------
@@ -47,7 +47,7 @@ impl<'definition> Release<'definition> {
         runs: &[Run],
         declared: &impl serde::Serialize,
         names: &BTreeMap<String, SecretString>,
-        state: &mut Snapshot,
+        state: &mut Snapshot<Deployed>,
         input: Option<BuildInput>,
     ) -> Result<Self, DeploymentError> {
         let secrets = assigned(document, runs)
@@ -90,7 +90,7 @@ impl<'definition> Release<'definition> {
         engines: &BTreeMap<Name, (zirbana_ssh::Client, Docker, Daemon)>,
         images: &HashMap<Reference, PinnedImage>,
         bound: NonZero<usize>,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
     ) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
         let artifacts = self.document.apps.iter().flat_map(|app| {
             let destinations = runs.iter().filter(|run| run.process.app == app.id).flat_map(|run| run.on.iter().map(|(machine, _)| machine)).collect::<BTreeSet<_>>();
@@ -131,7 +131,7 @@ impl<'definition> Release<'definition> {
         builders: &BTreeMap<&Name, Semaphore>,
         images: &HashMap<Reference, PinnedImage>,
         bound: NonZero<usize>,
-        claim: &Mutex<&mut Claim<'_>>,
+        claim: &Mutex<&mut Claim<'_, Deployed>>,
     ) -> Result<Vec<(Name, Result<Runnable, DeploymentError>)>, DeploymentError> {
         let build = self.operation(OperationTarget::Artifact { app: app.id.clone(), platform: platform.clone() }, OperationAction::Build);
         let (recorded_digest, replicas) = {
@@ -217,7 +217,7 @@ pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run]) -> R
     if built.is_empty() { Ok(None) } else { image::input(host, configuration::locate(built, host)).await.map(Some) }
 }
 
-fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
+fn reusable_seed(state: &Snapshot<Deployed>, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
     resumed
         && runs
             .iter()
@@ -235,7 +235,7 @@ fn assigned<'document>(document: &'document Document, runs: &[Run]) -> impl Iter
     document.apps.iter().filter(move |app| declared.contains(&app.id))
 }
 
-fn artifact(state: &Snapshot, id: &OperationId) -> Option<Digest> {
+fn artifact(state: &Snapshot<Deployed>, id: &OperationId) -> Option<Digest> {
     match state.journal().get(id)?.receipts().last()? {
         NativeReceipt::Artifact { digest } => Some(digest.clone()),
         _ => None,

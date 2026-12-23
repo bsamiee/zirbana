@@ -19,12 +19,11 @@ use zirbana_placement::catalog::Generated;
 use zirbana_placement::catalog::postgres::{EngineRole, PORT, engine_role};
 use zirbana_placement::services::{Home, Instance};
 use zirbana_postgres::Endpoints;
-use zirbana_state::record::Record;
 
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
-use crate::shares::RecordError;
-use crate::{DeploymentError, DriverError};
+use crate::record::Record;
+use crate::{DeploymentError, DriverError, RecordError};
 
 pub const VARIABLE: &str = "ZIRBANA_OUTBOX_RELAY";
 const SERVICE: &str = "daemon:outbox-relay";
@@ -43,9 +42,9 @@ struct Binding {
 
 fn expose<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(value.expose_secret()) }
 
-fn endpoint<'record>(record: &'record Record, instance: &Name) -> Result<(&'record zirbana_state::record::Instance, NonZero<u16>), DeploymentError> {
+fn endpoint<'record>(record: &'record Record, instance: &Name) -> Result<(&'record crate::record::Instance, NonZero<u16>), DeploymentError> {
     let held = record.instances.get(instance).ok_or_else(|| PlanError::unrecorded(instance))?;
-    let port = held.ports.get(&PORT).copied().ok_or_else(|| RecordError::Port { instance: instance.clone(), port: PORT })?;
+    let port = held.ports.get(&PORT).copied().ok_or_else(|| RecordError::Missing { instance: instance.clone(), field: format!("loopback port for port {PORT}") })?;
     Ok((held, port))
 }
 
@@ -84,7 +83,7 @@ impl Routes {
                 let (held, port) = endpoint(record, instance)?;
                 let role = engine_role(database, EngineRole::Mover);
                 let password =
-                    held.share_secret(&role, Generated::Password).cloned().ok_or_else(|| RecordError::TenantSecret { instance: instance.clone(), tenant: role, word: Generated::Password })?;
+                    held.share_secret(&role, Generated::Password).cloned().ok_or_else(|| RecordError::Missing { instance: instance.clone(), field: format!("{} of `{role}`", Generated::Password) })?;
                 let homes = targets.iter().map(|(home, spelling)| Ok((endpoint(record, home)?.1, spelling.clone()))).collect::<Result<_, DeploymentError>>()?;
                 Ok(Binding { port, database: database.clone(), password, homes })
             })

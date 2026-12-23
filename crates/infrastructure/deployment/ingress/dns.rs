@@ -17,11 +17,11 @@ use zirbana_dns::{ChangeId, DnsError, RData, RecordPlan, RecordSet, RecordType, 
 use zirbana_docker::{Docker, Project};
 use zirbana_edge::cache_rules::cloudflare::CacheRules;
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::record::Deployed;
 
 // --- [EVIDENCE] ------------------------------------------------------------------------
 
@@ -59,7 +59,7 @@ pub(super) async fn published(
     (project, owner): (&Project, &Id<{ Kind::Machine }>),
     (host, zone): (&Domain, &DnsZone),
     target: Destination<'_>,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
     revision: Revision,
     accounts: &Accounts,
     within: Duration,
@@ -129,7 +129,7 @@ pub(super) async fn published(
 // --- [RETIREMENT] ----------------------------------------------------------------------
 
 pub(crate) fn obsolete<'state>(
-    state: &'state Snapshot,
+    state: &'state Snapshot<Deployed>,
     declared: &BTreeSet<Domain>,
     revision: Revision,
 ) -> impl Iterator<Item = (&'state Domain, Result<Option<DnsRetirement>, DeploymentError>)> + use<'state> {
@@ -175,7 +175,7 @@ impl DnsRetirement {
         }
     }
 
-    fn dispatched(&self, state: &Snapshot) -> Result<bool, DeploymentError> {
+    fn dispatched(&self, state: &Snapshot<Deployed>) -> Result<bool, DeploymentError> {
         let prior = state.journal().get(&self.operation);
         if let Some(outcome) = prior.and_then(Operation::outcome) {
             return Err(super::refused(self.owner.name(), format!("the DNS retirement for {} is already settled ({outcome:?})", self.host()?)));
@@ -187,7 +187,7 @@ impl DnsRetirement {
         }
     }
 
-    pub(crate) async fn proposal(&self, named: &Environment, docker: &Docker, project: &Project, accounts: &Accounts, state: &Snapshot) -> Result<RecordPlan, DeploymentError> {
+    pub(crate) async fn proposal(&self, named: &Environment, docker: &Docker, project: &Project, accounts: &Accounts, state: &Snapshot<Deployed>) -> Result<RecordPlan, DeploymentError> {
         let host = self.host()?;
         (!super::active_public(docker, project, host).await?).then_some(()).ok_or_else(|| super::refused(self.owner.name(), format!("the proxy still routes {host}")))?;
         let zone = self.zone(named)?;
@@ -197,7 +197,14 @@ impl DnsRetirement {
         proposed.zone().is_same(&self.authority).then_some(proposed).ok_or_else(|| super::refused(self.owner.name(), format!("the DNS authority differs for {host}")))
     }
 
-    pub(crate) async fn remove(&self, (named, project): (&Environment, &Project), proposal: RecordPlan, accounts: &Accounts, claim: &mut Claim<'_>, within: Duration) -> Result<(), DeploymentError> {
+    pub(crate) async fn remove(
+        &self,
+        (named, project): (&Environment, &Project),
+        proposal: RecordPlan,
+        accounts: &Accounts,
+        claim: &mut Claim<'_, Deployed>,
+        within: Duration,
+    ) -> Result<(), DeploymentError> {
         let host = self.host()?;
         let zone = self.zone(named)?;
         let id = &self.operation;
@@ -236,7 +243,13 @@ impl DnsRetirement {
     fn zone<'environment>(&self, named: &'environment Environment) -> Result<&'environment DnsZone, DeploymentError> { authority_zone(named, &self.authority) }
 }
 
-pub(crate) async fn repair((named, project): (&Environment, &Project), accounts: &Accounts, claim: &mut Claim<'_>, operation: &OperationId, within: Duration) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(
+    (named, project): (&Environment, &Project),
+    accounts: &Accounts,
+    claim: &mut Claim<'_, Deployed>,
+    operation: &OperationId,
+    within: Duration,
+) -> Result<bool, DeploymentError> {
     let OperationTarget::Route(host) = &operation.target else { return Ok(false) };
     if !matches!(operation.action, OperationAction::Publish | OperationAction::Retire) {
         return Ok(false);
@@ -292,7 +305,7 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
     }
 }
 
-async fn rejected(claim: &mut Claim<'_>, operation: &OperationId) -> Result<bool, DeploymentError> {
+async fn rejected(claim: &mut Claim<'_, Deployed>, operation: &OperationId) -> Result<bool, DeploymentError> {
     let reason = "the zone serves the records from before this release".to_owned();
     claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
     Ok(true)
@@ -347,7 +360,7 @@ fn recorded(receipts: &[NativeReceipt], owner: &Name, domain: &Domain) -> Result
     }
 }
 
-async fn changes(result: Result<Vec<ChangeId>, DnsError>, claim: &mut Claim<'_>, id: &OperationId) -> Result<Vec<ChangeId>, DeploymentError> {
+async fn changes(result: Result<Vec<ChangeId>, DnsError>, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<Vec<ChangeId>, DeploymentError> {
     match result {
         Ok(changes) => Ok(changes),
         Err(DnsError::Partial { completed, source }) => {

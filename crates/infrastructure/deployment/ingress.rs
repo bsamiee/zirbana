@@ -25,8 +25,7 @@ use zirbana_placement::placement::{Placement, Routed};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::{Listener, Route};
 use zirbana_state::environment::Claim;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
 use self::gateway::{Entry, Gateway, RESOLVER, retained_proxy};
 use self::publication::{BackendLocation, Release, Stage, backend_locations};
@@ -34,6 +33,7 @@ use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::network::connectivity::Paths;
 use crate::ownership::{WorkloadLabel, labelled};
+use crate::record::Deployed;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -153,7 +153,7 @@ pub(crate) async fn reconcile(
     (paths, origins): (&Paths<'_>, &BTreeMap<Name, IpAddr>),
     engines: &Engines,
     assigned: &BTreeMap<Name, Vec<Backend>>,
-    (claim, revision): (&mut Claim<'_>, Revision),
+    (claim, revision): (&mut Claim<'_, Deployed>, Revision),
     accounts: &Accounts,
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
@@ -186,7 +186,7 @@ pub(crate) async fn reconcile(
     claim.intend(&id, Timestamp::now(), Some(owner.clone())).await?;
     let published = async {
         let proxy = gateway.container(daemon, (&public, &private), certificates).await?;
-        let publish = async |writer: &mut Claim<'_>, stage, deadline: Instant| {
+        let publish = async |writer: &mut Claim<'_, Deployed>, stage, deadline: Instant| {
             let before = if certificates.is_some() { Stage::Unserved } else { Stage::Served };
             for &(host, zone) in direct.iter().filter(|_| stage == before) {
                 let target = dns::Destination::Direct { origins: &public, ttl: environment.ingress.as_ref().and_then(|entry| entry.ttl) };
@@ -207,7 +207,7 @@ pub(crate) async fn reconcile(
     }
 }
 
-fn owner(environment: &Environment, placement: &Placement, claim: &Claim<'_>) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
+fn owner(environment: &Environment, placement: &Placement, claim: &Claim<'_, Deployed>) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
     let held = claim.state().journal().iter().filter_map(|(id, operation)| match &id.target {
         OperationTarget::Ingress(machine) => Some(((operation.at(), id.revision), machine)),
         _ => None,

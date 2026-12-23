@@ -19,10 +19,10 @@ use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
 use zirbana_postgres::configuration::SettingsError;
 use zirbana_postgres::{Endpoints, PostgresError};
 use zirbana_ssh::forwarding::Forward;
-use zirbana_state::record::{Instance, draw};
 
 use super::{BackupError, Database};
 use crate::continuity::Recovery;
+use crate::record::{Instance, draw};
 use crate::services::postgres::tools::{HelperMode, WORKING_DIRECTORY, with_helper, with_restoration};
 use crate::shares::{container, postgres_admin, postgres_port};
 use crate::{DeploymentError, DriverError};

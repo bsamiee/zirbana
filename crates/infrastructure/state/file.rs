@@ -11,9 +11,9 @@ use tokio::task::{self, JoinHandle};
 use zirbana::decoding;
 use zirbana::names::Name;
 
-use crate::errors::{StateFailure, StateLocation, decoded, released};
-use crate::record::Record;
-use crate::unit::{Holder, Revision};
+use crate::environment::Holder;
+use crate::errors::{StateFailure, StateLocation, released};
+use crate::journal::Revision;
 
 // --- [CLAIM] ---------------------------------------------------------------------------
 
@@ -26,7 +26,7 @@ pub(crate) struct FileLock {
 
 impl FileLock {
     pub(crate) async fn acquire([file, lock]: [PathBuf; 2], holder: Option<&Holder>) -> Result<Self, StateFailure> {
-        let holder = holder.map(serde_json::to_vec).transpose()?.unwrap_or_default();
+        let holder = holder.map(serde_json::to_vec).transpose().map_err(io::Error::from)?.unwrap_or_default();
         task::spawn_blocking(move || {
             let (file, lock) = (path::absolute(file)?, path::absolute(lock)?);
             zirbana_filesystem::directories::create(lock.parent().unwrap_or(&lock))?;
@@ -42,12 +42,15 @@ impl FileLock {
             held.write_all(&holder)?;
             Ok(Self { file, held: Arc::new(held), writing: None })
         })
-        .await?
+        .await
+        .map_err(io::Error::from)?
     }
+
+    pub(crate) fn location(&self) -> StateLocation { StateLocation::File(self.file.clone()) }
 
     pub(crate) async fn read<T: DeserializeOwned>(&mut self) -> Result<Option<T>, StateFailure> {
         self.settle().await?;
-        read_record(&self.file).await
+        read_state(&self.file).await
     }
 
     pub(crate) async fn replace(&mut self, bytes: SecretSlice<u8>, [prior, next]: [Option<Revision>; 2]) -> Result<(), StateFailure> {
@@ -55,10 +58,10 @@ impl FileLock {
         let (file, held) = (self.file.clone(), Arc::clone(&self.held));
         self.writing = Some(task::spawn_blocking(move || {
             let _held = held;
-            let archive = |revision, record: &SecretSlice<u8>| write_record(&archived(&file, revision), record);
+            let archive = |revision, record: &SecretSlice<u8>| write_state(&archived(&file, revision), record);
             prior.map(|revision| archive(revision, &fs_err::read(&file)?.into())).transpose()?;
             next.map(|revision| archive(revision, &bytes)).transpose()?;
-            write_record(&file, &bytes)
+            write_state(&file, &bytes)
         }));
         self.settle().await
     }
@@ -67,37 +70,37 @@ impl FileLock {
         let written = self.settle().await;
         let cleared = self.held.set_len(0);
         let unlocked = self.held.unlock();
-        released(written, unlocked.and(cleared).map_err(StateFailure::from), StateFailure::unreleased)
+        released(written, unlocked.and(cleared).map_err(StateFailure::from), StateFailure::beside)
     }
 
     async fn settle(&mut self) -> Result<(), StateFailure> {
-        match &mut self.writing {
-            Some(writing) => {
-                let written = writing.await;
-                self.writing = None;
-                Ok(written??)
-            }
-            None => Ok(()),
-        }
+        let Some(writing) = &mut self.writing else { return Ok(()) };
+        let written = writing.await;
+        self.writing = None;
+        Ok(written.map_err(io::Error::from)??)
     }
 }
 
-// --- [RECORDS] -------------------------------------------------------------------------
+// --- [CONTENTS] ------------------------------------------------------------------------
 
 #[must_use]
 pub fn files(store: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].map(|extension| store.join(format!("{backend}.{extension}"))) }
 
-pub async fn read(store: &Path, backend: &Name) -> Result<Record, StateFailure> {
+pub async fn read<Contents: DeserializeOwned + Default>(store: &Path, backend: &Name) -> Result<Contents, StateFailure> {
     let [file, _] = files(store, backend);
-    Ok(read_record(&file).await?.unwrap_or_default())
+    Ok(read_state(&file).await?.unwrap_or_default())
 }
 
-pub async fn update<T>(store: &Path, backend: &Name, change: impl FnOnce(Record) -> Result<(Record, T), StateFailure>) -> Result<(Record, T), StateFailure> {
+pub async fn update<Contents, T, E>(store: &Path, backend: &Name, change: impl FnOnce(Contents) -> Result<(Contents, T), E>) -> Result<(Contents, T), E>
+where
+    Contents: DeserializeOwned + Default + Serialize,
+    E: From<StateFailure>,
+{
     let mut held = FileLock::acquire(files(store, backend), None).await?;
     let outcome = async {
-        let record: Option<Record> = held.read().await?;
-        let previous = record.as_ref().map(encode).transpose()?;
-        let (next, told) = change(record.unwrap_or_default())?;
+        let contents: Option<Contents> = held.read().await?;
+        let previous = contents.as_ref().map(encode).transpose()?;
+        let (next, told) = change(contents.unwrap_or_default())?;
         let bytes = encode(&next)?;
         match previous {
             Some(previous) if previous.expose_secret() == bytes.expose_secret() => (),
@@ -106,7 +109,7 @@ pub async fn update<T>(store: &Path, backend: &Name, change: impl FnOnce(Record)
         Ok((next, told))
     }
     .await;
-    released(outcome, held.release().await, StateFailure::unreleased)
+    released(outcome, held.release().await, |source, _| source)
 }
 
 pub(crate) fn archived(file: &Path, revision: Revision) -> PathBuf { file.with_extension("history").join(format!("{}.json", revision.id)) }
@@ -118,10 +121,11 @@ pub(crate) async fn observed_holder(lock: PathBuf) -> Result<Option<Holder>, Sta
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(source.into()),
     })
-    .await?
+    .await
+    .map_err(io::Error::from)?
 }
 
-pub(crate) async fn read_record<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, StateFailure> {
+pub(crate) async fn read_state<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, StateFailure> {
     match fs_err::tokio::read(file).await {
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
         read => decode(|| StateLocation::File(file.to_owned()), Some(read?)),
@@ -130,10 +134,10 @@ pub(crate) async fn read_record<T: DeserializeOwned>(file: &Path) -> Result<Opti
 
 pub(crate) fn decode<T: DeserializeOwned>(at: impl FnOnce() -> StateLocation, bytes: Option<Vec<u8>>) -> Result<Option<T>, StateFailure> {
     let bytes = bytes.map(SecretSlice::from);
-    decoded(at, bytes.as_ref().map(ExposeSecret::expose_secret))
+    bytes.as_ref().map(ExposeSecret::expose_secret).map(decoding::read).transpose().map_err(|source| StateFailure::Unread { at: at(), source: source.into() })
 }
 
-pub(crate) fn encode(value: &impl Serialize) -> Result<SecretSlice<u8>, StateFailure> { Ok(serde_json::to_vec_pretty(value)?.into()) }
+pub(crate) fn encode(value: &impl Serialize) -> Result<SecretSlice<u8>, StateFailure> { Ok(serde_json::to_vec_pretty(value).map_err(io::Error::from)?.into()) }
 
 fn granted(lock: &Path, attempt: Result<(), TryLockError>) -> io::Result<bool> {
     match attempt {
@@ -148,6 +152,6 @@ fn read_holder(lock: &mut fs_err::File) -> io::Result<Option<Holder>> {
     Ok(decoding::read(&bytes).ok())
 }
 
-fn write_record(file: &Path, bytes: &SecretSlice<u8>) -> io::Result<()> { zirbana_filesystem::replace(file, 0o600, bytes.expose_secret()).map_err(|source| named(file, &source)) }
+fn write_state(file: &Path, bytes: &SecretSlice<u8>) -> io::Result<()> { zirbana_filesystem::replace(file, 0o600, bytes.expose_secret()).map_err(|source| named(file, &source)) }
 
 fn named(at: &Path, source: &io::Error) -> io::Error { io::Error::new(source.kind(), format!("`{}`: {source}", at.display())) }

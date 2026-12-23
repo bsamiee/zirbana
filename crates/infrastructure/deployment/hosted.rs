@@ -25,11 +25,10 @@ use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
 use zirbana_postgres::databases::ApplyError;
 use zirbana_postgres::{DatabaseSpec, Endpoints};
 use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::record::{CredentialKind, draw_credentials};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::accounts::Accounts;
+use crate::record::{CredentialKind, Deployed, draw_credentials};
 use crate::services::postgres::DatabaseRequest;
 use crate::shares::{credentials, postgres_server, raised, recorded_roles, refused};
 use crate::{DeploymentError, DriverError};
@@ -55,7 +54,7 @@ pub(crate) async fn reconcile(
     instances: &[Instance<Placed>],
     accounts: &Accounts,
     revision: Revision,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
     (bound, deadline): (NonZero<usize>, Instant),
 ) -> Result<(BTreeMap<Name, HostedEndpoint>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let mut endpoints = BTreeMap::new();
@@ -67,7 +66,7 @@ pub(crate) async fn reconcile(
                 return Err(refuse(name, unsupported(instance).unwrap_or_default()));
             };
             unsupported(instance).map_or(Ok(()), |reason| Err(refuse(name, reason)))?;
-            (instance.shares.is_empty() || !claim.state().volumes.contains_key(name)).ok_or_else(|| refuse(name, "the existing database volume needs a data transfer"))?;
+            (instance.shares.is_empty() || !claim.state().contents.volumes.contains_key(name)).ok_or_else(|| refuse(name, "the existing database volume needs a data transfer"))?;
             let resource = format!("db-{}", hex::encode(&hmac_sha256::Hash::hash(format!("{backend}/{}/{name}", environment.id.name()).as_bytes())[..12]));
             let version = instance.placed.major.map(|major| major.to_string());
             let settings = postgres(&resource, provider, version.as_deref());
@@ -200,7 +199,7 @@ async fn share_databases(
     pools: &ConnectionPools,
     (cluster, request): (&str, Uuid),
     access: &Connection,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
     bound: NonZero<usize>,
 ) -> Result<BTreeMap<String, BTreeMap<String, NamedPool>>, DeploymentError> {
     let name = instance.name();
@@ -208,12 +207,12 @@ async fn share_databases(
     if !logins.is_empty() {
         claim
             .update(|state| {
-                state.record = draw_credentials(core::mem::take(&mut state.record), name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
+                state.contents.record = draw_credentials(core::mem::take(&mut state.contents.record), name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
                 Ok::<_, DeploymentError>(())
             })
             .await?;
     }
-    let Some(record) = claim.state().record.instances.get(name) else { return Ok(BTreeMap::new()) };
+    let Some(record) = claim.state().contents.record.instances.get(name) else { return Ok(BTreeMap::new()) };
     let requests = instance
         .shares
         .iter()
@@ -266,7 +265,7 @@ fn postgres<'settings>(resource: &'settings str, provider: &'settings Postgres, 
     ServerSpec { name: resource, engine: Engine::Postgres, version, size: &provider.size, nodes: NonZero::<u32>::MIN, network: None, storage_bytes: None }
 }
 
-pub(crate) async fn repair(accounts: &Accounts, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
     let Some(entry) = claim.state().journal().get(id).filter(|entry| entry.outcome().is_none()) else { return Ok(false) };
     let Some((name, provider, version)) = entry
         .receipts()

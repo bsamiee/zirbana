@@ -25,8 +25,7 @@ use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::connection::{Access, Bindings, Serving};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::Instance;
-use zirbana_state::record::Record;
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{Secret, app_variable};
@@ -34,6 +33,7 @@ use crate::accounts::requirements::unset;
 use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
+use crate::record::Record;
 
 pub(crate) mod image;
 pub mod process;

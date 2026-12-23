@@ -20,8 +20,7 @@ use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Hosting, Instance, ShareKind};
 use zirbana_postgres::backup::VerifiedRestore;
 use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
 
 use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
@@ -30,6 +29,7 @@ use crate::host::{Host, Run, processors};
 use crate::machines::connections::Connections;
 use crate::ownership::{checkout, project};
 use crate::plan::Target;
+use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::requests::ArchiveId;
 use crate::{DeploymentError, DriverError, inventory, remote};
@@ -267,7 +267,7 @@ async fn restore(run: &mut Run, document: &Document, environment: &Name, host: &
 // --- [ARCHIVE SOURCE]
 
 impl ArchiveSource<'_> {
-    async fn save(&self, database: &Database, claim: &mut Claim<'_>) -> Result<zirbana_backup::Archive, DeploymentError> {
+    async fn save(&self, database: &Database, claim: &mut Claim<'_, Deployed>) -> Result<zirbana_backup::Archive, DeploymentError> {
         let subject = database.subject();
         let target = OperationTarget::Backup { instance: database.instance.clone(), database: database.name.clone() };
         let pending = claim.state().journal().unsettled_for(&target, OperationAction::Backup).map(|(id, operation)| (id.clone(), operation.request()));
@@ -276,10 +276,10 @@ impl ArchiveSource<'_> {
         let archive = match ready {
             Some(archive) => archive,
             None => {
-                let machine = claim.state().volumes.get(&database.instance).ok_or_else(|| unrecorded(database))?.clone();
+                let machine = claim.state().contents.volumes.get(&database.instance).ok_or_else(|| unrecorded(database))?.clone();
                 let owner = Id::<{ Kind::Machine }>::try_from(machine.clone()).map_err(io::Error::other)?;
                 let declared = self.environment.machines.iter().find(|item| item.id.name() == &machine).ok_or_else(|| unreached(&machine))?;
-                claim.state().record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(database))?;
+                claim.state().contents.record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(database))?;
                 let existing = match pending {
                     Some((_, id)) => {
                         claim.intend(&operation, Timestamp::now(), Some(owner.clone())).await?;
@@ -290,7 +290,7 @@ impl ArchiveSource<'_> {
                 let connections = Connections::new(self.project, self.environment, self.accounts, &self.held.names);
                 let connection = remote::server::observe(&connections, declared, claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
-                let record = claim.state().record.instances.get(&database.instance).ok_or_else(|| unrecorded(database))?;
+                let record = claim.state().contents.record.instances.get(&database.instance).ok_or_else(|| unrecorded(database))?;
                 let (captured, file) = postgres::capture(&docker, self.project, database, record, Some(&connection), self.deadline).await?;
                 let id = match existing {
                     Some(id) => {
@@ -369,14 +369,14 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let (held, native) = inventory::access_inputs(document, named, host).await;
                 let accounts = Accounts::new(&held.names, native);
                 let store = environment_store(document, host, &held).await?;
-                let state = store.read(named.id.name()).await?;
-                let machine = state.volumes.get(&database.instance).ok_or_else(|| unrecorded(&database))?;
-                state.record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(&database))?;
+                let state = store.read::<Deployed>(named.id.name()).await?;
+                let machine = state.contents.volumes.get(&database.instance).ok_or_else(|| unrecorded(&database))?;
+                state.contents.record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(&database))?;
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
                 let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
                 let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
-                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.record, Some(connection), auth)
+                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, Some(connection), auth)
             }
         };
         let current = record.instances.remove(&database.instance).ok_or_else(|| unrecorded(&database))?;

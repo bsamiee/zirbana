@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::fmt;
 use std::error::Report;
 use std::io;
@@ -5,23 +6,17 @@ use std::path::PathBuf;
 
 use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::primitives::ByteStreamError;
 use http::{Method, StatusCode};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
-use serde::de::DeserializeOwned;
-use uuid::Uuid;
-use zirbana::decoding::read;
+use nonempty_collections::{NEVec, nev};
 use zirbana::names::Name;
 
-use crate::environment::StateBasis;
-use crate::journal::OperationId;
-use crate::record::{Lost, OwnershipConflict};
-use crate::unit::{Holder, Revision};
+use crate::environment::Holder;
+use crate::journal::{OperationId, Revision};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum StateLocation {
     #[display("`{}`", _0.display())]
     File(PathBuf),
@@ -35,60 +30,24 @@ pub enum StateLocation {
 pub enum StateFailure {
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Independent(NEVec<Self>),
-    #[error("{}", _0.iter().format("\n"))]
-    Lost(NEVec<Lost>),
-    #[error("cannot transfer data implicitly. {}", _0.iter().format("\n"))]
-    Ownership(NEVec<OwnershipConflict>),
-    #[error("existing state or volume `{volume}` may hold data for `{instance}`. Move that data explicitly before creating a new instance")]
-    Misplaced { volume: String, instance: Name },
-    #[error("{at} holds no record this engine reads")]
-    Unread { at: StateLocation, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("`environment:{environment}` of backend `{backend}` is held {holder}")]
     Held { backend: Name, environment: Name, holder: Box<Holder> },
-    #[error("state claim {} is held{}", .at.display(), fmt::from_fn(|out| .holder.as_ref().map(|held| write!(out, " {held}")).transpose().map(|_| ())))]
+    #[error("state claim {} is held{}", .at.display(), fmt::from_fn(|out| .holder.as_ref().map_or(Ok(()), |held| write!(out, " {held}"))))]
     FileHeld { at: PathBuf, holder: Option<Box<Holder>> },
-    #[error("existing object `{object}` in `{bucket}` has no current state record beside it")]
-    Occupied { bucket: String, object: String },
-    #[error("remote state for `environment:{environment}` of backend `{backend}` changed after this run read it")]
-    Changed { backend: Name, environment: Name },
-    #[error("environment state changed from {expected} to {actual} after planning")]
-    Stale { expected: StateBasis, actual: StateBasis },
-    #[error("cannot record {id}: {issue}")]
-    Operation { id: Box<OperationId>, issue: JournalConflict },
-    #[error("the state claim could not be released after the operation failed: {}", Report::new(release.as_ref()))]
-    Unreleased { source: Box<Self>, release: Box<Self> },
+    #[error("the state at {at} changed after this run read it")]
+    Changed { at: StateLocation },
+    #[error("cannot record {id}: {reason}")]
+    Operation { id: Box<OperationId>, reason: String },
+    #[error("release {revision} {reason}")]
+    Release { revision: Revision, reason: &'static str },
+    #[error("{at} holds no state this engine reads")]
+    Unread { at: StateLocation, source: Box<dyn Error + Send + Sync> },
     #[error("`{bucket}` does not implement the conditional PutObject required for remote state")]
     Unconditional { bucket: String },
-    #[error("`{variable}` is unset for state bucket `{bucket}`")]
-    Setting { bucket: String, variable: String },
-    #[error("release {revision} requires a matching pending deployment")]
-    PendingRelease { revision: Revision },
-    #[error("state history already holds revision {revision}")]
-    Recorded { revision: Revision },
-    #[error("revision {revision} is missing from {at}")]
-    MissingRevision { at: StateLocation, revision: Revision },
-    #[error("revision {revision} names a different state snapshot at {at}")]
-    HistoryIdentity { at: StateLocation, revision: Revision },
-    #[error("`{bucket}` answered a write or read of `{object}` with no `ETag`")]
-    Untagged { bucket: String, object: String },
-    #[error("`{bucket}` answered {status} to `{method} {object}`: {body}")]
-    Answered { bucket: String, method: Method, object: String, status: StatusCode, body: String, source: Box<SdkError<aws_sdk_s3::Error, HttpResponse>> },
-    #[error("`{method} {object}` of `{bucket}` failed")]
-    Exchanged { bucket: String, method: Method, object: String, source: Box<SdkError<aws_sdk_s3::Error, HttpResponse>> },
-    #[error("the answer to `GET {object}` of `{bucket}` broke off before its end")]
-    Broken { bucket: String, object: String, source: ByteStreamError },
-    #[error("`{object}` is not sealed to the root key")]
-    Sealed { object: String, source: age::DecryptError },
-    #[error("state key input contains no age identity")]
-    EmptyKey,
-    #[error("state key input contains an invalid age identity on line {line}")]
-    InvalidKey { line: usize },
-    #[error("could not seal an object to the root key")]
-    Seal(#[from] age::EncryptError),
-    #[error("could not encode the state record")]
-    Encode(#[from] serde_json::Error),
-    #[error("state file task was interrupted")]
-    FileTask(#[from] tokio::task::JoinError),
+    #[error("`{method}` of {at} {}", .status.map_or_else(|| "had no answer".to_owned(), |status| format!("was answered {status}")))]
+    Request { method: Method, at: StateLocation, status: Option<StatusCode>, source: Box<SdkError<aws_sdk_s3::Error, HttpResponse>> },
+    #[error("state key input {reason}")]
+    Key { reason: String },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -96,15 +55,14 @@ pub enum StateFailure {
 impl StateFailure {
     pub(crate) fn write_uncertain(&self) -> bool {
         match self {
-            Self::Independent(_) | Self::Untagged { .. } => true,
-            Self::Unreleased { source, .. } => source.write_uncertain(),
-            Self::Answered { status, .. } => status.is_server_error() && !matches!(*status, StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED),
-            Self::Exchanged { source, .. } => !matches!(**source, SdkError::ConstructionFailure(_) | SdkError::ServiceError(_)),
+            Self::Independent(_) | Self::Unconditional { .. } => true,
+            Self::Request { status: Some(status), .. } => status.is_server_error() && !matches!(*status, StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED),
+            Self::Request { source, .. } => !matches!(**source, SdkError::ConstructionFailure(_)),
             _ => false,
         }
     }
 
-    pub(crate) fn unreleased(source: Self, release: Self) -> Self { Self::Unreleased { source: Box::new(source), release: Box::new(release) } }
+    pub(crate) fn beside(self, other: Self) -> Self { Self::Independent(nev![self, other]) }
 }
 
 pub(crate) fn released<T, E>(outcome: Result<T, E>, release: Result<(), StateFailure>, combine: impl FnOnce(E, StateFailure) -> E) -> Result<T, E>
@@ -114,24 +72,4 @@ where E: From<StateFailure> {
         (Ok(_), Err(release)) => Err(release.into()),
         (outcome, Ok(())) => outcome,
     }
-}
-
-pub(crate) fn decoded<T: DeserializeOwned>(at: impl FnOnce() -> StateLocation, bytes: Option<&[u8]>) -> Result<Option<T>, StateFailure> {
-    bytes.map(read).transpose().map_err(|source| StateFailure::Unread { at: at(), source })
-}
-
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum JournalConflict {
-    #[error("the operation has no persisted intent")]
-    Missing,
-    #[error("recover pending request {request} for {prior} before changing this resource")]
-    Pending { request: Uuid, prior: Box<OperationId> },
-    #[error("the revision identifier was already used with a different start time")]
-    Revision,
-    #[error("the operation was accepted for a different machine")]
-    Placement,
-    #[error("the receipt conflicts with the recorded evidence or the operation target")]
-    Receipt,
-    #[error("the result conflicts with a previous completion or lacks native evidence")]
-    Outcome,
 }

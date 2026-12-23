@@ -10,26 +10,26 @@ use zirbana_accounts::Progress;
 use zirbana_compute::Submitted;
 use zirbana_compute::machines::{Change, MachineIdentity, Machines, PowerState};
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use super::RemovalError;
 use super::report::ProviderImpact;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{provider, retention};
+use crate::record::Deployed;
 use crate::remote::server::{located, provider_scope};
 
 // --- [OBSERVATION] ----------------------------------------------------------------------
 
-pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot) -> Result<ProviderImpact, DeploymentError> {
+pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot<Deployed>) -> Result<ProviderImpact, DeploymentError> {
     let (target, origin) = owned(request, state)?;
     let provider = provider(&request.capacity).ok_or(RemovalError::Provider)?;
     let storage = request.storage;
     if matches!(request.capacity, Capacity::Hostinger(_)) {
         return Err(RemovalError::Provider.into());
     }
-    let volumes = state.volumes.iter().filter(|(_, machine)| *machine == request.machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+    let volumes = state.contents.volumes.iter().filter(|(_, machine)| *machine == request.machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
     let machines = accounts.machines(&request.capacity).await?;
     let power = if machines.is_deleted(target).await? {
         None
@@ -47,7 +47,7 @@ pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &S
     Ok(ProviderImpact { provider, id: target.id.to_owned(), immutable_id: target.immutable.to_owned(), storage, volumes, power })
 }
 
-fn serving(request: &Retirement, state: &Snapshot, origin: Timestamp) -> bool {
+fn serving(request: &Retirement, state: &Snapshot<Deployed>, origin: Timestamp) -> bool {
     let mut active = BTreeSet::new();
     let mut removed = BTreeSet::new();
     for (id, operation) in state.journal().iter().filter(|(_, operation)| operation.at() >= origin) {
@@ -72,13 +72,13 @@ pub(super) async fn remove(
     request: &Retirement,
     accounts: &Accounts,
     planned: &ProviderImpact,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
     (revision, deadline): (Revision, Instant),
 ) -> Result<OperationId, DeploymentError> {
     timeout_at(deadline, removing(request, accounts, planned, claim, revision)).await.map_err(|_| RemovalError::ProviderPending)?
 }
 
-async fn removing(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, claim: &mut Claim<'_>, revision: Revision) -> Result<OperationId, DeploymentError> {
+async fn removing(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, claim: &mut Claim<'_, Deployed>, revision: Revision) -> Result<OperationId, DeploymentError> {
     let (owned, origin) = owned(request, claim.state())?;
     let same = (owned.id, owned.immutable) == (planned.id.as_str(), planned.immutable_id.as_str()) && request.storage == planned.storage;
     same.then_some(()).ok_or(RemovalError::Drift)?;
@@ -143,7 +143,7 @@ struct RetirementStages<'request> {
 }
 
 impl RetirementStages<'_> {
-    async fn apply(&self, claim: &mut Claim<'_>, action: OperationAction, policy: &NativeReceipt) -> Result<(), DeploymentError> {
+    async fn apply(&self, claim: &mut Claim<'_, Deployed>, action: OperationAction, policy: &NativeReceipt) -> Result<(), DeploymentError> {
         let target = OperationTarget::Retirement(self.request.machine.clone());
         let previous = claim.state().journal().latest_where(&target, |id, operation| id.action == action && belongs(operation, self.owner, self.origin));
         let id = match previous {
@@ -209,7 +209,7 @@ impl RetirementStages<'_> {
         }
     }
 
-    async fn remember(&self, claim: &mut Claim<'_>, id: &OperationId, submitted: Submitted) -> Result<(), DeploymentError> {
+    async fn remember(&self, claim: &mut Claim<'_, Deployed>, id: &OperationId, submitted: Submitted) -> Result<(), DeploymentError> {
         if submitted.operation.is_some() {
             claim.receive(id, NativeReceipt::ProviderAllocation { identity: self.owner.immutable.to_owned(), receipt: serde_json::to_value(&submitted)? }).await?;
             self.awaited(&submitted).await?;
@@ -230,7 +230,7 @@ impl RetirementStages<'_> {
     }
 }
 
-pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
     let ((OperationTarget::Machine(machine), OperationAction::Retire) | (OperationTarget::Retirement(machine), OperationAction::PowerOff | OperationAction::Apply)) = (&id.target, id.action) else {
         return Ok(false);
     };
@@ -280,7 +280,7 @@ fn latest_receipt(operation: Option<&Operation>) -> Result<Option<Submitted>, se
         .transpose()
 }
 
-async fn settled(claim: &mut Claim<'_>, id: &OperationId) -> Result<(), DeploymentError> { Ok(claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?) }
+async fn settled(claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<(), DeploymentError> { Ok(claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?) }
 
 fn belongs(operation: &Operation, target: MachineIdentity<'_>, origin: Timestamp) -> bool {
     !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. }))
@@ -292,9 +292,9 @@ fn belongs(operation: &Operation, target: MachineIdentity<'_>, origin: Timestamp
         }
 }
 
-fn owned<'state>(request: &Retirement, state: &'state Snapshot) -> Result<(MachineIdentity<'state>, Timestamp), DeploymentError> {
+fn owned<'state>(request: &Retirement, state: &'state Snapshot<Deployed>) -> Result<(MachineIdentity<'state>, Timestamp), DeploymentError> {
     let Retirement { machine, capacity, provider_id, .. } = request;
-    let record = state.servers.get(machine.name()).ok_or(RemovalError::ProviderIdentity)?;
+    let record = state.contents.servers.get(machine.name()).ok_or(RemovalError::ProviderIdentity)?;
     let (id, immutable_id) = record.id.as_deref().zip(record.immutable_id.as_deref()).ok_or(RemovalError::ProviderIdentity)?;
     (record.scope.is_some() && record.scope == provider_scope(capacity)? && id == provider_id).then_some(()).ok_or(RemovalError::ProviderIdentity)?;
     let origin = record

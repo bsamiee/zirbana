@@ -358,7 +358,7 @@ async fn named(document: &Document, environment: &Environment, controller: &Host
                         .map_err(|source| CollectionError::Deadline { operation: "reach machine", source }.into())
                         .and_then(core::convert::identity)
                         .and_then(|entry| entry.connected(name))
-                        .map(|connection| (connection, &state.record))
+                        .map(|connection| (connection, &state.contents.record))
                         .map_err(Arc::new),
                     Err(error) => Err(Arc::clone(error)),
                 };

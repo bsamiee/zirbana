@@ -32,8 +32,6 @@ use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::definition::{DeclaredSchema, read};
 use zirbana_registry::PinnedImage;
-use zirbana_state::errors::StateFailure;
-use zirbana_state::record::{CredentialKind, CredentialRequest, OwnershipConflict, Placement, Record, ShareCredentials, VolumeObservation, draw_credentials, draw_secrets};
 
 use self::assembly::{Formed, PartLifetime};
 use self::definitions::{ServiceMode, traefik};
@@ -42,8 +40,9 @@ use self::queues::{QueueRequest, queue_definitions, roles};
 use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::plan::container_plan;
-use crate::shares::{self, RecordError, ShareRequests};
-use crate::{DeploymentError, DriverError, containers};
+use crate::record::{CredentialKind, CredentialRequest, Record, ShareCredentials, created, draw_credentials, draw_secrets};
+use crate::shares::{self, ShareRequests};
+use crate::{DeploymentError, DriverError, RecordError, containers};
 
 pub mod assembly;
 pub mod definitions;
@@ -248,28 +247,22 @@ impl<'definition> Services<'definition> {
         self.entries.iter().filter(|part| part.source.placed == Member::Traefik).flat_map(|_| [traefik::ADMINISTRATION.port, traefik::PING_PORT]).collect()
     }
 
-    pub(crate) fn credentials(&self, previous: Record, observed: &Observation) -> Result<Record, StateFailure> {
+    pub(crate) fn credentials(&self, previous: Record, observed: &Observation) -> Result<Record, RecordError> {
         let claimed = observed.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>();
-        let displaced = self.entries.iter().filter(|part| part.volume.is_some()).find_map(|part| {
-            let default = zirbana_placement::catalog::instance(part.source.category);
+        let displaced = self.entries.iter().filter(|part| part.volume.is_some()).filter_map(|part| {
+            let (instance, default) = (part.source.name(), zirbana_placement::catalog::instance(part.source.category));
             let volume = self.project.container_name(&default);
-            (default != *part.source.name() && !previous.instances.contains_key(&default) && claimed.contains(&volume))
-                .then(|| StateFailure::Misplaced { volume, instance: part.source.name().clone() })
+            (default != *instance && !previous.instances.contains_key(&default) && claimed.contains(&volume))
+                .then(|| format!("existing state or volume `{volume}` may hold data for `{instance}`. Move that data explicitly before creating a new instance"))
         });
-        displaced.map_or(Ok(()), Err)?;
         let volumes = observed.volumes.iter().map(|volume| (&volume.name, volume)).collect::<BTreeMap<_, _>>();
-        let retained = self
-            .entries
-            .iter()
-            .filter_map(|part| {
-                let stored = previous.instances.get(part.source.name())?;
-                let volume = part.volume.as_ref()?;
-                lost_volume(stored, volume, volumes.get(volume).copied())
-            })
-            .collect();
-        NEVec::try_from_vec(retained).map_or(Ok(()), |errors| Err(StateFailure::Ownership(errors)))?;
+        let replaced = self.entries.iter().filter_map(|part| {
+            let volume = part.volume.as_ref()?;
+            previous.instances.get(part.source.name())?.volume_conflict(volume, volumes.get(volume).copied())
+        });
+        RecordError::retained(displaced.chain(replaced))?;
         let wanted = self.entries.iter().map(|part| CredentialRequest { instance: part.source.name().clone(), volume: part.volume.as_deref(), secrets: part.requirements.secrets });
-        let mut drawn = draw_secrets(previous, &wanted.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
+        let mut drawn = draw_secrets(previous, &wanted.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng))?;
         self.entries.iter().filter(|part| part.installation.is_some() && part.volume.as_ref().is_some_and(|volume| !claimed.contains(volume))).for_each(|part| {
             drawn.instances.entry(part.source.name().clone()).or_default().postgres = Some(Box::default());
         });
@@ -394,16 +387,8 @@ pub(crate) fn fronted(services: &[Formed<'_>]) -> Result<(Vec<String>, Upload), 
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn lost_volume(stored: &zirbana_state::record::Instance, volume: &str, current: Option<&bollard::models::Volume>) -> Option<OwnershipConflict> {
-    stored.volume_conflict(volume, current.map_or(VolumeObservation::Missing, |held| VolumeObservation::Present { created_at: volume_created(held) }))
-}
-
-fn volume_created(held: &bollard::models::Volume) -> Option<jiff::Timestamp> { held.created_at.as_deref()?.parse().ok() }
-
 async fn retained(docker: &Docker, state: &mut Record, volumes: Vec<Volume>, bound: NonZero<usize>, complete: bool) -> Vec<DriverError> {
-    use std::io;
-
-    let conflict = |reason| DriverError::from(io::Error::other(StateFailure::Ownership(NEVec::new(reason))));
+    let conflict = |reason| DriverError::from(RecordError::Retained(NEVec::new(reason)));
     let rows = &state.instances;
     let results = stream::iter(volumes)
         .map(async |volume| {
@@ -412,7 +397,7 @@ async fn retained(docker: &Docker, state: &mut Record, volumes: Vec<Volume>, bou
                 return (volume, Err(failure.into()));
             };
             let held = match docker.api().inspect_volume(&volume.unit).await {
-                Err(error @ bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => match row.volume_conflict(&volume.unit, VolumeObservation::Missing) {
+                Err(error @ bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => match row.volume_conflict(&volume.unit, None) {
                     Some(reason) => return (volume, Err(conflict(reason))),
                     None if !complete => return (volume, Ok(None)),
                     None => return (volume, Err(error.into())),
@@ -420,12 +405,11 @@ async fn retained(docker: &Docker, state: &mut Record, volumes: Vec<Volume>, bou
                 Err(error) => return (volume, Err(error.into())),
                 Ok(held) => held,
             };
-            let created = volume_created(&held);
-            if let Some(reason) = row.volume_conflict(&volume.unit, VolumeObservation::Present { created_at: created }) {
+            if let Some(reason) = row.volume_conflict(&volume.unit, Some(&held)) {
                 return (volume, Err(conflict(reason)));
             }
             let cluster = OptionFuture::from(volume.postgres.is_some().then(|| postgres::system(docker, &volume.unit, row.system_identifier))).await.transpose();
-            (volume, Ok(Some((created, cluster))))
+            (volume, Ok(Some((created(&held), cluster))))
         })
         .buffered(bound.get())
         .collect::<Vec<_>>()
@@ -501,7 +485,7 @@ pub(crate) fn serving(record: &Record) -> BTreeMap<Name, Serving<'_>> {
         .map(|(instance, kept)| {
             let credentials = kept.shares.iter().map(|(spelling, share)| {
                 let credential = match share {
-                    ShareCredentials::Login { password } | ShareCredentials::Migrated { password, .. } => Credential::Password(password),
+                    ShareCredentials::Login { password } => Credential::Password(password),
                     ShareCredentials::Key { id, secret } => Credential::Key { id, secret },
                 };
                 (spelling.as_str(), credential)
@@ -509,14 +493,4 @@ pub(crate) fn serving(record: &Record) -> BTreeMap<Name, Serving<'_>> {
             (instance.clone(), Serving { endpoint: ServiceEndpoint::Machine(&kept.ports), credentials: credentials.collect() })
         })
         .collect()
-}
-
-pub(crate) fn state_placement(instance: &Instance) -> Placement<'_, impl Clone + Iterator<Item = (&str, &Owner)>> {
-    Placement {
-        name: instance.name(),
-        category: instance.category,
-        member: instance.placed,
-        declared: instance.declared().is_some(),
-        shares: instance.shares.iter().map(|share| (share.spelling.as_str(), &share.owner)),
-    }
 }

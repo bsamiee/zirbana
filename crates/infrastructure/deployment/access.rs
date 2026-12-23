@@ -26,7 +26,6 @@ use zirbana_placement::services::{Instance, InstanceForm};
 use zirbana_ssh::SshError;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
-use zirbana_state::record::Record;
 use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
@@ -36,8 +35,8 @@ use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
-use crate::shares::RecordError;
-use crate::{Cancel, DeploymentError, DriverError, inventory, remote};
+use crate::record::{Deployed, Record};
+use crate::{Cancel, DeploymentError, DriverError, RecordError, inventory, remote};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -204,7 +203,7 @@ impl Container {
             .map(|(instance, user)| {
                 let stored = record.instances.get(instance).ok_or_else(|| PlanError::unrecorded(instance))?;
                 let password =
-                    stored.share_secret(user, Generated::Password).ok_or_else(|| RecordError::TenantSecret { instance: instance.clone(), tenant: user.clone(), word: Generated::Password })?;
+                    stored.share_secret(user, Generated::Password).ok_or_else(|| RecordError::Missing { instance: instance.clone(), field: format!("{} of `{user}`", Generated::Password) })?;
                 Ok::<_, DeploymentError>((user.as_str(), password.expose_secret()))
             })
             .transpose()?;
@@ -274,7 +273,7 @@ impl Address {
                 if let Some(peer) = explicit {
                     let (machine, opened) = connections.next().ok_or_else(|| missing(peer))?;
                     let connection = opened?;
-                    return Ok((Destination::Machine { machine, connection }, state.record));
+                    return Ok((Destination::Machine { machine, connection }, state.contents.record));
                 }
                 let bare = match (&self.subject, selected, intent) {
                     (Subject::Name(machine), None, Intent::Connect) => Some(machine),
@@ -329,7 +328,7 @@ impl Address {
                 unread.into_iter().for_each(|(machine, error)| {
                     tracing::warn!(%machine, error = %Report::new(error), "could not inspect the requested resource on this machine");
                 });
-                Ok((destination, state.record))
+                Ok((destination, state.contents.record))
             }
             Err(choices) => {
                 let choices = choices.map(|choice| choice.choice()).sorted().join(", ");
@@ -343,7 +342,7 @@ impl Address {
         }
     }
 
-    fn task_log<'state>(&self, state: &'state Snapshot, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
+    fn task_log<'state>(&self, state: &'state Snapshot<Deployed>, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
         state
             .journal()
             .iter()

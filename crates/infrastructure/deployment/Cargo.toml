@@ -14,6 +14,10 @@ test    = false
 doctest = false
 bench   = false
 
+[[test]]
+name = "deployment"
+path = "../../../tests/crates/infrastructure/deployment/main.rs"
+
 [features]
 clap = ["dep:clap"]
 schemars = ["dep:schemars"]
@@ -48,7 +52,7 @@ opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_ex
 rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 russh.workspace = true
-rustix = { workspace = true, features = ["system", "termios"] }
+rustix = { workspace = true, features = ["net", "system", "termios"] }
 schemars = { workspace = true, optional = true }
 secrecy = { workspace = true, features = ["serde"] }
 semver.workspace = true
@@ -100,6 +104,11 @@ zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "azure"
 zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }
 zirbana-virtual-networks = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
 zirbana-compute = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger", "incus"] }
+
+[dev-dependencies]
+proptest.workspace = true
+rand = { workspace = true, features = ["std_rng"] }
+rstest.workspace = true
 
 [lints]
 workspace = true

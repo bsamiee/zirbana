@@ -22,8 +22,7 @@ use zirbana_docker::containers::{is_running, labels};
 use zirbana_docker::projects::replacement::must_stop_before;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label, Project};
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -32,6 +31,7 @@ use crate::host::{Host, Run, processors, released};
 use crate::inventory::access_inputs;
 use crate::machines::connections::Connections;
 use crate::ownership::{WorkloadLabel, labelled, project};
+use crate::record::Deployed;
 use crate::remote::{environment_store, server};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -239,7 +239,7 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     Ok((Rollback { backend, environment: environment.clone(), current, active, ingress, target, revision, basis, changes, completed: false }, Some(prepared)))
 }
 
-fn history(state: &Snapshot, revision: Revision) -> Option<(Revision, Revision)> {
+fn history(state: &Snapshot<Deployed>, revision: Revision) -> Option<(Revision, Revision)> {
     state.journal().get(&transition(revision))?.receipts().iter().find_map(|receipt| match receipt {
         NativeReceipt::Rollback { from, to } => Some((*from, *to)),
         _ => None,
@@ -248,9 +248,9 @@ fn history(state: &Snapshot, revision: Revision) -> Option<(Revision, Revision)>
 
 const fn transition(revision: Revision) -> OperationId { OperationId { revision, target: OperationTarget::Release, action: OperationAction::Rollback } }
 
-fn evidence(state: &Snapshot, revision: Revision) -> Result<&Digest, RestoreError> { guard(state, revision, true).ok_or(RestoreError::Infrastructure(revision)) }
+fn evidence(state: &Snapshot<Deployed>, revision: Revision) -> Result<&Digest, RestoreError> { guard(state, revision, true).ok_or(RestoreError::Infrastructure(revision)) }
 
-fn guard(state: &Snapshot, revision: Revision, applied_only: bool) -> Option<&Digest> {
+fn guard(state: &Snapshot<Deployed>, revision: Revision, applied_only: bool) -> Option<&Digest> {
     state
         .journal()
         .for_revision(revision)
@@ -281,7 +281,7 @@ async fn historical(docker: &Docker, project: &Project, name: &str, process: &st
     Ok(held)
 }
 
-fn ingress_dispatched(state: &Snapshot, revision: Revision) -> bool {
+fn ingress_dispatched(state: &Snapshot<Deployed>, revision: Revision) -> bool {
     state.journal().for_revision(revision).any(|(id, entry)| matches!(id.target, OperationTarget::Ingress(_)) && (!entry.receipts().is_empty() || entry.outcome().is_some()))
 }
 
@@ -305,7 +305,7 @@ fn slot(id: &OperationId) -> Option<Slot> {
     }
 }
 
-fn workloads(state: &Snapshot, revision: Revision) -> BTreeMap<Slot, String> {
+fn workloads(state: &Snapshot<Deployed>, revision: Revision) -> BTreeMap<Slot, String> {
     state
         .journal()
         .for_revision(revision)

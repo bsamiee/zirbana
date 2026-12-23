@@ -13,8 +13,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{DockerError, Project};
 use zirbana_state::environment::{Claim, StateBasis};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, Revision};
 
 use self::discovery::{Discovery, Inputs, operation};
 use self::observation::present;
@@ -23,6 +22,7 @@ use crate::DeploymentError;
 use crate::accounts::{AccountError, Accounts};
 use crate::host::{Host, Run, processors};
 use crate::ownership::project;
+use crate::record::Deployed;
 use crate::remote::environment_store;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -160,7 +160,7 @@ impl Retirement {
         inputs: &Inputs<'_>,
         (project, accounts): (&Project, &Accounts),
         Discovery { machines, actions, mut outcomes, mut proposals }: Discovery,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
         deadline: Instant,
     ) -> Result<Applied, DeploymentError> {
         let excluded = inputs.named.retire_machines.iter().map(|request| request.machine.name()).collect::<BTreeSet<_>>();

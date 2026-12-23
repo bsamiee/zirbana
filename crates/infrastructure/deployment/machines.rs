@@ -34,12 +34,12 @@ use zirbana_placement::services::Instance;
 use zirbana_registry::PinnedImage;
 use zirbana_ssh::forwarding::Forward;
 use zirbana_state::environment::Claim;
-use zirbana_state::record::Record;
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::Revision;
 
 use crate::accounts::{AccountError, Accounts};
 use crate::host::Host;
 use crate::inventory::{demand, overlay_addresses, ssh};
+use crate::record::{Deployed, Record};
 use crate::services::assembly::PartLifetime;
 use crate::services::{Services, apply_with_ports};
 use crate::{DeploymentError, DriverError};
@@ -194,14 +194,22 @@ impl Target {
         services: Services<'_>,
         work: &mut Work<'_>,
         Allocation { ingress, private, devices, revision, hosted }: Allocation<'_>,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
         let Work { project, host, bound, images, .. } = *work;
         let parts = services.names().cloned().collect::<Vec<_>>();
         work.unsettled.insert(id.name().clone(), docker.clone());
+<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/deployment/machines.rs
+        docker.recover_replacements(project).await?;
+        let preserved = claim.state().contents.record.clone();
+||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/deployment/machines.rs
+        docker.recover_replacements(project).await?;
+        let preserved = claim.state().record.clone();
+=======
         docker.recover_replacements(project, None).await?;
         let preserved = claim.state().record.clone();
+>>>>>>> /tmp/tmp.2o1JoyqJod
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {
             let mut reservations = Vec::new();
             let prepared = async {
@@ -209,7 +217,7 @@ impl Target {
                 let mut record = services.credentials(previous, &observed)?;
                 let mut unavailable = published(&observed.containers);
                 unavailable.extend(refused.iter().copied());
-                let local = claim.state().volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
+                let local = claim.state().contents.volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
                 unavailable.extend(local.filter_map(|instance| record.instances.get(instance)).flat_map(|held| held.ports.values().copied()));
                 let mut assigned = BTreeSet::new();
                 for (name, port) in services.ports() {
@@ -229,8 +237,8 @@ impl Target {
                 }
                 claim
                     .update(|state| {
-                        state.volumes.extend(services.volumes().map(|volume| (volume.clone(), id.name().clone())));
-                        state.record.clone_from(&record);
+                        state.contents.volumes.extend(services.volumes().map(|volume| (volume.clone(), id.name().clone())));
+                        state.contents.record.clone_from(&record);
                         Ok::<_, DeploymentError>(())
                     })
                     .await?;
@@ -243,7 +251,7 @@ impl Target {
         let applied = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
         claim
             .update(|state| {
-                state.record = applied.record;
+                state.contents.record = applied.record;
                 Ok::<_, DeploymentError>(())
             })
             .await?;
@@ -252,7 +260,7 @@ impl Target {
         let reconciled = async {
             let mut managed = Record::default();
             for name in &parts {
-                let mut stored = claim.state().record.instances.get(name).cloned().ok_or_else(|| PlanError::unrecorded(name))?;
+                let mut stored = claim.state().contents.record.instances.get(name).cloned().ok_or_else(|| PlanError::unrecorded(name))?;
                 for published in stored.ports.values_mut() {
                     let tunnel = reached.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, published.get())).into()).await?;
                     *published = tunnel.port();

@@ -11,8 +11,7 @@ use zirbana_configuration::errors::{ProjectError, ToolFailure};
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::continuity::BackupError;
 use zirbana_deployment::observation::Failure;
-use zirbana_deployment::shares::RecordError;
-use zirbana_deployment::{DefinitionError, DeliveryError, DeploymentError, DriverError, Exchange, GitHubError, Operation, PackageError, PreviewError, Recovery};
+use zirbana_deployment::{DefinitionError, DeliveryError, DeploymentError, DriverError, Exchange, GitHubError, Operation, PackageError, PreviewError, RecordError, Recovery};
 use zirbana_dns::DnsError;
 use zirbana_docker::DockerError;
 use zirbana_jobs::JobsError;
@@ -188,22 +187,16 @@ fn observation(error: &Failure) -> ExitCode {
 fn state(error: &StateFailure) -> ExitCode {
     match error {
         StateFailure::Independent(errors) => state(errors.first()),
-        StateFailure::Unreleased { source, .. } => state(source),
         StateFailure::Io(source) => source.kind().into(),
-        StateFailure::Setting { .. } | StateFailure::EmptyKey | StateFailure::InvalidKey { .. } => ExitCode::Config,
-        StateFailure::Seal(_) | StateFailure::Encode(_) | StateFailure::FileTask(_) => ExitCode::Software,
-        StateFailure::Untagged { .. } => ExitCode::Protocol,
-        StateFailure::Answered { status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. } => ExitCode::NoPerm,
+        StateFailure::Key { .. } => ExitCode::Config,
+        StateFailure::Request { status: Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), .. } => ExitCode::NoPerm,
         StateFailure::Held { .. }
-        | StateFailure::Changed { .. }
-        | StateFailure::Stale { .. }
         | StateFailure::FileHeld { .. }
-        | StateFailure::Recorded { .. }
-        | StateFailure::PendingRelease { .. }
-        | StateFailure::Answered { status: StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED, .. } => ExitCode::TempFail,
-        StateFailure::Answered { status, .. } if *status != StatusCode::NOT_FOUND => ExitCode::Unavailable,
-        StateFailure::Broken { .. } | StateFailure::Exchanged { .. } => ExitCode::Unavailable,
-        _ => ExitCode::DataErr,
+        | StateFailure::Changed { .. }
+        | StateFailure::Release { .. }
+        | StateFailure::Request { status: Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED), .. } => ExitCode::TempFail,
+        StateFailure::Request { status: Some(StatusCode::NOT_FOUND), .. } | StateFailure::Operation { .. } | StateFailure::Unread { .. } | StateFailure::Unconditional { .. } => ExitCode::DataErr,
+        StateFailure::Request { .. } => ExitCode::Unavailable,
     }
 }
 

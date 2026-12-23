@@ -16,16 +16,16 @@ use zirbana_compute::machines::{self, Change, CreateRequest, Creation, Launch, M
 use zirbana_docker::Project;
 use zirbana_machine::cloud_init::{CloudInit, wait};
 use zirbana_ssh::SshError;
-use zirbana_state::environment::{Allocation, Claim, Snapshot};
+use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::DeploymentError;
 use crate::accounts::compute::launch;
 use crate::accounts::{AccountError, Accounts};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, address, enrolled, login_key};
+use crate::record::{Allocation, Deployed};
 use crate::report::Plan;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -65,7 +65,7 @@ impl<'declaration> Request<'declaration> {
         CreateRequest { name: self.label.as_str(), owner, launch: &self.launch, network: attachment }
     }
 
-    async fn recover(&self, accounts: &Accounts, state: &Snapshot, held: &Allocation, attachment: Option<&NetworkAttachment>) -> Result<Option<Creation>, DeploymentError> {
+    async fn recover(&self, accounts: &Accounts, state: &Snapshot<Deployed>, held: &Allocation, attachment: Option<&NetworkAttachment>) -> Result<Option<Creation>, DeploymentError> {
         verify_scope(&self.machine.capacity, Some(held))?;
         (held.request == self.fingerprint()?).ok_or_else(|| unsupported(self.machine, "the recorded server has different creation settings"))?;
         let operation = state.journal().require(creation(self.machine, held)?)?;
@@ -80,12 +80,12 @@ impl<'declaration> Request<'declaration> {
     async fn submit(
         self,
         connections: &Connections<'_>,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
         attachment: Option<&'declaration NetworkAttachment>,
         found: Option<Creation>,
     ) -> Result<Boot<'declaration>, DeploymentError> {
         let machine = self.machine;
-        let held = claim.state().servers.get(machine.id.name()).ok_or_else(|| unsupported(machine, "there is no pending allocation to recover"))?;
+        let held = claim.state().contents.servers.get(machine.id.name()).ok_or_else(|| unsupported(machine, "there is no pending allocation to recover"))?;
         let (operation, expected) = (creation(machine, held)?.clone(), record_identity(held).map(str::to_owned));
         let attempt = claim.state().journal().require(&operation)?.request();
         let machines = connections.accounts.machines(&machine.capacity).await?;
@@ -99,7 +99,7 @@ impl<'declaration> Request<'declaration> {
                 Ok(receipt) => receipt,
                 Err(error) if error.rejected() => {
                     let settled = claim.update(|state| {
-                        state.servers.remove(machine.id.name());
+                        state.contents.servers.remove(machine.id.name());
                         state.journal_mut().finish(&operation, OperationOutcome::Rejected { reason: error.to_string() }, Timestamp::now())
                     });
                     settled.await?;
@@ -140,7 +140,7 @@ impl Boot<'_> {
         .await
     }
 
-    async fn settled(&self, claim: &mut Claim<'_>, booted: Result<machines::Machine, DeploymentError>) -> Result<machines::Machine, DeploymentError> {
+    async fn settled(&self, claim: &mut Claim<'_, Deployed>, booted: Result<machines::Machine, DeploymentError>) -> Result<machines::Machine, DeploymentError> {
         let saved = remember(claim, self.request.machine, &self.receipt(), booted.as_ref().ok()).await;
         DeploymentError::cleaned(booted, saved)
     }
@@ -170,8 +170,8 @@ enum BootError {
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, state: &Snapshot) -> Result<Access, DeploymentError> {
-    let (held, accounts) = (state.servers.get(machine.id.name()), connections.accounts);
+pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, state: &Snapshot<Deployed>) -> Result<Access, DeploymentError> {
+    let (held, accounts) = (state.contents.servers.get(machine.id.name()), connections.accounts);
     match (&machine.capacity, &machine.server, held) {
         (Capacity::Ssh(_), None, None) => Ok(Access { instance: None, connection: connections.open(machine, state).await.map(Some), provision: None }),
         (Capacity::Ssh(_), _, _) => Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")),
@@ -270,11 +270,11 @@ fn native_receipt<T: serde::de::DeserializeOwned>(operation: Option<&Operation>)
 
 // --- [LIFECYCLE] -----------------------------------------------------------------------
 
-pub(crate) async fn adopt(connections: &Connections<'_>, machine: &Machine, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<String, DeploymentError> {
+pub(crate) async fn adopt(connections: &Connections<'_>, machine: &Machine, revision: Revision, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<String, DeploymentError> {
     let Some(Server::Existing { id, policy: ExistingPolicy::Adopt | ExistingPolicy::Resize, .. }) = &machine.server else {
         return Err(unsupported(machine, "provider adoption requires an explicit existing server and adoption policy"));
     };
-    let held = claim.state().servers.get(machine.id.name());
+    let held = claim.state().contents.servers.get(machine.id.name());
     verify_scope(&machine.capacity, held)?;
     verify_reference(machine, held, id)?;
     let accounts = connections.accounts;
@@ -292,11 +292,11 @@ async fn adopt_existing<'native>(
     accounts: &Accounts,
     reference: &'native str,
     immutable: &'native str,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
     deadline: Instant,
 ) -> Result<MachineIdentity<'native>, DeploymentError> {
     let name = machine.id.name();
-    let held = claim.state().servers.get(name);
+    let held = claim.state().contents.servers.get(name);
     verify_scope(&machine.capacity, held)?;
     identity(machine, held.and_then(record_identity), immutable)?;
     let unidentified = held.is_some_and(|allocation| allocation.id.is_none());
@@ -314,7 +314,7 @@ async fn adopt_existing<'native>(
                 Allocation { request, scope: provider_scope(&machine.capacity)?, id: Some(reference.to_owned()), immutable_id: Some(immutable.to_owned()), operation: Some(operation.clone()) };
             let owner = claim
                 .update(|state| {
-                    state.servers.insert(name.clone(), allocation);
+                    state.contents.servers.insert(name.clone(), allocation);
                     let (journal, now) = (state.journal_mut(), Timestamp::now());
                     let reason = || OperationOutcome::Rejected { reason: format!("the definition names {reference} as this machine") };
                     ordered
@@ -350,10 +350,10 @@ async fn existing(
     (reference, policy, expected): (&str, ExistingPolicy, &machines::Machine),
     cached: Option<zirbana_ssh::Client>,
     revision: Revision,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
 ) -> Result<zirbana_ssh::Client, DeploymentError> {
     let (name, accounts) = (machine.id.name(), connections.accounts);
-    let held = claim.state().servers.get(name);
+    let held = claim.state().contents.servers.get(name);
     verify_scope(&machine.capacity, held)?;
     verify_reference(machine, held, reference)?;
     let prior = held.and_then(record_identity).unwrap_or(&expected.id);
@@ -384,7 +384,7 @@ async fn existing(
             let operation = held.and_then(|allocation| allocation.operation.clone());
             claim
                 .update(|state| {
-                    state.servers.insert(name.clone(), Allocation { request, scope, id: Some(reference.to_owned()), immutable_id: Some(immutable.to_owned()), operation });
+                    state.contents.servers.insert(name.clone(), Allocation { request, scope, id: Some(reference.to_owned()), immutable_id: Some(immutable.to_owned()), operation });
                     Ok::<_, StateFailure>(())
                 })
                 .await?;
@@ -421,13 +421,13 @@ async fn assets(
     machine: &Machine,
     instance: &machines::Machine,
     revision: Revision,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
 ) -> Result<Option<machines::Machine>, DeploymentError> {
     let changed = crate::storage::reconcile_machine(work.environment, machine, instance, accounts, claim, (revision, work.deadline)).await?;
     if !changed {
         return Ok(None);
     }
-    let reference = claim.state().servers.get(machine.id.name()).and_then(|record| record.id.as_deref()).ok_or_else(|| unsupported(machine, "the asset target has no provider reference"))?;
+    let reference = claim.state().contents.servers.get(machine.id.name()).and_then(|record| record.id.as_deref()).ok_or_else(|| unsupported(machine, "the asset target has no provider reference"))?;
     let current = located(accounts, &machine.capacity, reference).await?;
     identity(machine, Some(&instance.id), &current.id)?;
     Ok(Some(current))
@@ -437,7 +437,7 @@ async fn lifecycle(
     accounts: &Accounts,
     machine: &Machine,
     target: MachineIdentity<'_>,
-    (operation, claim): (&OperationId, &mut Claim<'_>),
+    (operation, claim): (&OperationId, &mut Claim<'_, Deployed>),
     deadline: Instant,
     change: Option<Change>,
     reached: impl AsyncFn() -> Result<bool, DeploymentError>,
@@ -489,7 +489,7 @@ pub(super) async fn provision(
     plan: &Plan,
     attachments: &BTreeMap<Name, NetworkAttachment>,
     machines: &mut BTreeMap<Name, zirbana_ssh::Client>,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
 ) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
     let accounts = Accounts::new(work.secrets, work.native);
     let connections = Connections::new(work.project, work.environment, &accounts, work.secrets);
@@ -500,7 +500,7 @@ pub(super) async fn provision(
         let name = machine.id.name();
         let observed = || plan.server(name).ok_or_else(|| unsupported(machine, "the provider instance was not resolved"));
         let result = async {
-            let held = claim.state().servers.get(name);
+            let held = claim.state().contents.servers.get(name);
             match (&machine.server, held, machines.get(name)) {
                 (None, Some(_), _) => Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")),
                 (Some(Server::Existing { id, policy, .. }), _, _) => {
@@ -555,7 +555,7 @@ pub(super) async fn provision(
                     let allocation = Allocation { request: request.fingerprint()?, scope: provider_scope(&machine.capacity)?, id: None, immutable_id: None, operation: Some(operation.clone()) };
                     claim
                         .update(|state| {
-                            state.servers.insert(name.clone(), allocation);
+                            state.contents.servers.insert(name.clone(), allocation);
                             state.journal_mut().intend(&operation, Timestamp::now(), Some(machine.id.clone()))
                         })
                         .await?;
@@ -609,10 +609,10 @@ pub(super) async fn provision(
     Ok(failures)
 }
 
-pub(crate) async fn repair(connections: &Connections<'_>, machine: &Machine, claim: &mut Claim<'_>, deadline: Instant) -> Result<Access, DeploymentError> {
+pub(crate) async fn repair(connections: &Connections<'_>, machine: &Machine, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<Access, DeploymentError> {
     let (name, accounts) = (machine.id.name(), connections.accounts);
     if machine.provisioning().is_some()
-        && let Some(held) = claim.state().servers.get(name)
+        && let Some(held) = claim.state().contents.servers.get(name)
         && claim.state().journal().require(creation(machine, held)?)?.outcome().is_none()
     {
         let request = Request::of(connections.project, machine)?;
@@ -634,7 +634,7 @@ pub(crate) async fn repair(connections: &Connections<'_>, machine: &Machine, cla
         .filter(|(id, _)| id.target == target && matches!(id.action, OperationAction::Adopt | OperationAction::PowerOff | OperationAction::PowerOn | OperationAction::Resize))
         .max_by_key(|(id, entry)| (entry.at(), id.revision));
     if let (Some(Server::Existing { id, .. }), Some(instance), Some((operation, entry))) = (&machine.server, instance.as_ref(), unresolved) {
-        let held = claim.state().servers.get(name);
+        let held = claim.state().contents.servers.get(name);
         identity(machine, held.and_then(record_identity), &instance.id)?;
         let native: Option<Submitted> = match entry.receipts().last() {
             Some(NativeReceipt::ProviderAllocation { identity, .. } | NativeReceipt::Machine { identity }) if *identity == instance.id => native_receipt(Some(entry))?,
@@ -665,7 +665,7 @@ pub(crate) async fn repair(connections: &Connections<'_>, machine: &Machine, cla
         }
     }
     if let Ok(Some(connected)) = &connection
-        && !claim.state().hosts.contains_key(name)
+        && !claim.state().contents.hosts.contains_key(name)
     {
         record_host(claim, name, enrolled(machine, claim.state(), connected)?).await?;
     }
@@ -674,19 +674,19 @@ pub(crate) async fn repair(connections: &Connections<'_>, machine: &Machine, cla
 
 fn unsupported_environment(work: &crate::machines::Work<'_>, reason: &str) -> DeploymentError { DeploymentError::Unsupported { target: work.environment.id.name().clone(), reason: reason.to_owned() } }
 
-async fn record_host(claim: &mut Claim<'_>, name: &Name, host_key: String) -> Result<(), StateFailure> {
+async fn record_host(claim: &mut Claim<'_, Deployed>, name: &Name, host_key: String) -> Result<(), StateFailure> {
     claim
         .update(|state| {
-            state.hosts.insert(name.clone(), host_key);
+            state.contents.hosts.insert(name.clone(), host_key);
             Ok(())
         })
         .await
 }
 
-async fn remember(claim: &mut Claim<'_>, machine: &Machine, receipt: &Creation, observed: Option<&machines::Machine>) -> Result<(), DeploymentError> {
+async fn remember(claim: &mut Claim<'_, Deployed>, machine: &Machine, receipt: &Creation, observed: Option<&machines::Machine>) -> Result<(), DeploymentError> {
     claim
         .update(|state| {
-            let record = state.servers.get_mut(machine.id.name()).ok_or_else(|| unsupported(machine, "the provider response has no recorded allocation"))?;
+            let record = state.contents.servers.get_mut(machine.id.name()).ok_or_else(|| unsupported(machine, "the provider response has no recorded allocation"))?;
             let immutable = receipt.immutable_id();
             let native = match observed {
                 Some(instance) => {
@@ -722,9 +722,9 @@ async fn wait_for<T>(machine: &Machine, subject: impl core::fmt::Display, deadli
     })
 }
 
-async fn first_login(connections: &Connections<'_>, machine: &Machine, instance: &machines::Machine, state: &Snapshot, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
+async fn first_login(connections: &Connections<'_>, machine: &Machine, instance: &machines::Machine, state: &Snapshot<Deployed>, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
     let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
-    let reference = state.servers.get(machine.id.name()).and_then(|held| held.id.as_deref()).ok_or_else(|| unsupported(machine, "the provider did not return an instance reference"))?;
+    let reference = state.contents.servers.get(machine.id.name()).and_then(|held| held.id.as_deref()).ok_or_else(|| unsupported(machine, "the provider did not return an instance reference"))?;
     let addressed = wait_for(machine, "server SSH address", deadline, async || {
         let current = located(connections.accounts, &machine.capacity, reference).await?;
         identity(machine, Some(&instance.id), &current.id)?;
@@ -737,8 +737,8 @@ async fn first_login(connections: &Connections<'_>, machine: &Machine, instance:
     timeout_at(deadline, login).await.map_err(|error| unsupported(machine, format!("SSH after first boot {error}")))?
 }
 
-pub(super) async fn initialized(machine: &Machine, connection: zirbana_ssh::Client, claim: &mut Claim<'_>, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
-    let created = claim.state().servers.get(machine.id.name()).filter(|_| machine.provisioning().is_some()).and_then(|held| held.operation.clone());
+pub(super) async fn initialized(machine: &Machine, connection: zirbana_ssh::Client, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
+    let created = claim.state().contents.servers.get(machine.id.name()).filter(|_| machine.provisioning().is_some()).and_then(|held| held.operation.clone());
     let Some(operation) = created else { return Ok(connection) };
     match claim.state().journal().require(&operation)?.outcome() {
         Some(OperationOutcome::Applied) => Ok(connection),

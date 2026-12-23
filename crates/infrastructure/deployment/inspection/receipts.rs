@@ -12,6 +12,7 @@ use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, Operatio
 use crate::DeploymentError;
 use crate::application::process::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
+use crate::record::Deployed;
 
 enum Evidence {
     Removed,
@@ -22,7 +23,13 @@ enum Evidence {
 
 // --- [SETTLEMENT] ----------------------------------------------------------------------
 
-pub(super) async fn settle(project: &Project, claim: &mut Claim<'_>, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
+pub(super) async fn settle(
+    project: &Project,
+    claim: &mut Claim<'_, Deployed>,
+    docker: Option<&Docker>,
+    id: &OperationId,
+    entry: &Operation,
+) -> Result<Result<OperationOutcome, String>, DeploymentError> {
     let (receipt, outcome) = match evidence(project, claim.state(), docker, id, entry).await {
         Err(error) => return Ok(Err(Report::new(error).to_string())),
         Ok(Evidence::Pending(reason)) => return Ok(Err(reason.to_owned())),
@@ -43,7 +50,7 @@ pub(super) async fn settle(project: &Project, claim: &mut Claim<'_>, docker: Opt
     Ok(Ok(outcome))
 }
 
-pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
+pub(super) fn recorded(state: &Snapshot<Deployed>, id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
     match (&id.target, id.action, entry.receipts().last()) {
         (_, OperationAction::Retire, Some(NativeReceipt::Removed))
         | (OperationTarget::Artifact { .. }, OperationAction::Build, Some(NativeReceipt::Artifact { .. }))
@@ -55,9 +62,9 @@ pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) ->
         (OperationTarget::Task { .. } | OperationTarget::Seed { .. }, OperationAction::Run, Some(NativeReceipt::Task { exit: Some(code), .. })) if *code != 0 => Some(exit_outcome(*code, None)),
         (OperationTarget::Machine(machine), OperationAction::Adopt, Some(NativeReceipt::Machine { identity })) => {
             let name = machine.name();
-            let retained = match state.servers.get(name) {
+            let retained = match state.contents.servers.get(name) {
                 Some(allocation) => allocation.operation.as_ref() == Some(id) && allocation.immutable_id.as_ref() == Some(identity),
-                None => state.hosts.get(name) == Some(identity),
+                None => state.contents.hosts.get(name) == Some(identity),
             };
             retained.then_some(OperationOutcome::Applied)
         }
@@ -73,7 +80,7 @@ fn exit_outcome(code: i64, message: Option<&str>) -> OperationOutcome {
     }
 }
 
-async fn evidence(project: &Project, state: &Snapshot, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Evidence, DockerError> {
+async fn evidence(project: &Project, state: &Snapshot<Deployed>, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Evidence, DockerError> {
     match (&id.target, id.action) {
         (OperationTarget::Artifact { .. }, OperationAction::Build) => Ok(Evidence::Pending("resume the release build to acquire the immutable image")),
         (OperationTarget::ArtifactReplica { .. }, OperationAction::Adopt) => Ok(Evidence::Pending("resume artifact acquisition on its recorded host to establish the native image identity")),
@@ -94,7 +101,7 @@ async fn evidence(project: &Project, state: &Snapshot, docker: Option<&Docker>, 
 
 async fn task(
     project: &Project,
-    state: &Snapshot,
+    state: &Snapshot<Deployed>,
     docker: Option<&Docker>,
     id: &OperationId,
     entry: &Operation,

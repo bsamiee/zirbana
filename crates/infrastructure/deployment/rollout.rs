@@ -20,7 +20,6 @@ use zirbana_placement::services::Instance;
 use zirbana_state::environment::{DeploymentIdentity, StateBasis};
 use zirbana_state::file::update;
 use zirbana_state::journal::ReleaseSource;
-use zirbana_state::record::{Record, Replaced, assign_ports};
 
 use crate::DeploymentError;
 use crate::application::process::Launch;
@@ -31,6 +30,7 @@ use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::{Mode, Target, local, local_resources};
+use crate::record::{Record, Replaced, assign_ports};
 use crate::report::{Local, Plan};
 use crate::services::assembly::PartLifetime;
 use crate::services::{Services, apply_with_ports};
@@ -160,8 +160,8 @@ pub(crate) async fn applied_services(
         let record = match names.as_slice() {
             [] => previous,
             _ => {
-                let (saved, moved) = update(&store, backend, |before| {
-                    let drawn = services.credentials(before.place(instances.iter().map(crate::services::state_placement))?, &observed)?;
+                let (saved, moved) = update(&store, backend, |before: Record| -> Result<_, DeploymentError> {
+                    let drawn = services.credentials(before.place(instances)?, &observed)?;
                     Ok(assign_ports(drawn, services.ports(), &publishing, refused)?)
                 })
                 .await?;
@@ -195,12 +195,12 @@ pub(crate) async fn applied_services(
     })
     .await?;
     if !names.is_empty() {
-        update(&store, backend, |_| Ok((applied.record.clone(), ()))).await?;
+        update(&store, backend, |_: Record| Ok::<_, DeploymentError>((applied.record.clone(), ()))).await?;
     }
     applied.effects?;
     if !names.is_empty() {
         crate::application::seeds::claimed((document, project), host, async |claim| {
-            let revision = zirbana_state::unit::Revision::new(host.started);
+            let revision = zirbana_state::journal::Revision::new(host.started);
             let claim = tokio::sync::Mutex::new(claim);
             let effects = services
                 .reconcile(docker, &applied.record, async |instance, plan| crate::application::seeds::intend(document, instances, instance, plan, revision, None, *claim.lock().await).await)

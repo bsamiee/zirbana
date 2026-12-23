@@ -15,6 +15,7 @@ use super::Selection;
 use super::discovery::Runtime;
 use super::report::{Asset, Kept, Reason, Removal, Stage};
 use crate::ownership::{WorkloadLabel, labelled, unit};
+use crate::record::Deployed;
 
 // --- [MODELS] ---------------------------------------------------------------------------
 
@@ -26,7 +27,7 @@ pub(super) struct Desired {
     pub(super) public_domains: BTreeSet<Domain>,
 }
 
-pub(super) fn protected(state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
+pub(super) fn protected(state: &Snapshot<Deployed>) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
     let mut retained = BTreeMap::<_, BTreeSet<_>>::new();
     for (_, operations) in state.journal().releases().filter(|(_, operations)| {
         operations.iter().any(|(id, operation)| {
@@ -73,12 +74,12 @@ pub(super) fn observed(
     machine: &Id<{ Kind::Machine }>,
     runtime: &Runtime,
     desired: &Desired,
-    snapshot: &Snapshot,
+    snapshot: &Snapshot<Deployed>,
     (upstreams, protected, retained): (&BTreeSet<SocketAddr>, Option<&BTreeSet<&str>>, Option<&BTreeSet<String>>),
     selection: Selection,
 ) -> Impact {
     let Runtime { engine, view, upstreams: local, .. } = runtime;
-    let previous = snapshot.record.instances.keys().chain(desired.instances.iter()).collect::<BTreeSet<_>>();
+    let previous = snapshot.contents.record.instances.keys().chain(desired.instances.iter()).collect::<BTreeSet<_>>();
     let primary = previous.iter().map(|instance| (project.container_name(instance), *instance)).collect::<BTreeMap<_, _>>();
     let secondary = previous.iter().filter_map(|instance| Some((unit(project, instance, Some(POOLER)).ok()?, *instance))).collect::<BTreeMap<_, _>>();
     let protections = desired.instances.iter().map(|instance| project.container_name(instance)).chain([project.network().name]).collect::<BTreeSet<_>>();

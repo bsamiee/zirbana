@@ -22,8 +22,7 @@ use zirbana::network::Vpc;
 use zirbana_accounts::{Progress, Provider, ProviderError};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::peerings::Peering;
@@ -34,6 +33,7 @@ use self::internet_access::InternetAccess;
 use self::provider_network::ProviderNetwork;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::record::Deployed;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -98,12 +98,12 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [OBSERVATION]
 
-    pub(crate) async fn observe(&self, state: Option<&Snapshot>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
+    pub(crate) async fn observe(&self, state: Option<&Snapshot<Deployed>>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
         let caller = OnceCell::new();
         stream::iter(&self.environment.networks).map(async |declared| (declared.name.clone(), self.observe_network(declared, state, &caller).await)).buffer_unordered(bound.get()).collect().await
     }
 
-    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot>, caller: &OnceCell<IpNet>) -> Result<Network, DeploymentError> {
+    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot<Deployed>>, caller: &OnceCell<IpNet>) -> Result<Network, DeploymentError> {
         let Some(vpc) = Box::pin(self.open(declared)).await? else { return Ok(Network::default()) };
         let instance = vpc.read().await?;
         let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref(), caller));
@@ -135,7 +135,7 @@ impl<'deployment> Topology<'deployment> {
         &self,
         planned: &BTreeMap<Name, Network>,
         revision: Revision,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
         (bound, deadline): (NonZero<usize>, Instant),
     ) -> Result<(BTreeMap<Name, NetworkAttachment>, BTreeSet<(Name, Name)>), DeploymentError> {
         let observed = self.observe(Some(claim.state()), bound).await.into_iter().map(|(name, observed)| {
@@ -166,7 +166,7 @@ impl<'deployment> Topology<'deployment> {
         &self,
         planned: impl Iterator<Item = (&'plan Name, &'plan Network)>,
         revision: Revision,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
         deadline: Instant,
     ) -> Result<(), DeploymentError> {
         for (name, network) in planned {
@@ -177,7 +177,14 @@ impl<'deployment> Topology<'deployment> {
         Ok(())
     }
 
-    async fn create(&self, declared: &'deployment Vpc, snapshot: &Network, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<Vec<(Name, NetworkAttachment)>, DeploymentError> {
+    async fn create(
+        &self,
+        declared: &'deployment Vpc,
+        snapshot: &Network,
+        revision: Revision,
+        claim: &mut Claim<'_, Deployed>,
+        deadline: Instant,
+    ) -> Result<Vec<(Name, NetworkAttachment)>, DeploymentError> {
         let Some(vpc) = self.open(declared).await? else { return Ok(Vec::new()) };
         let gateways = self.environment.networks.iter().flat_map(|network| &network.subnets).flat_map(|subnet| &subnet.routes).map(|route| &route.via).collect::<BTreeSet<_>>();
         let resource = |target| Resource { network: &declared.name, networks: &vpc.networks, revision, target };
@@ -211,7 +218,7 @@ impl<'deployment> Topology<'deployment> {
         attachments: &BTreeMap<Name, NetworkAttachment>,
         connections: &BTreeMap<Name, zirbana_ssh::Client>,
         (revision, deadline): (Revision, Instant),
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
     ) -> Result<(), DeploymentError> {
         forwarding::reconcile_guests(self, connections, attachments, revision, claim).await?;
         forwarding::reconcile_interfaces(self, attachments, revision, true, claim).await?;
@@ -222,7 +229,7 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [RECOVERY]
 
-    pub(crate) async fn repair(&self, claim: &mut Claim<'_>, operation: &OperationId, connection: Option<&zirbana_ssh::Client>) -> Result<bool, DeploymentError> {
+    pub(crate) async fn repair(&self, claim: &mut Claim<'_, Deployed>, operation: &OperationId, connection: Option<&zirbana_ssh::Client>) -> Result<bool, DeploymentError> {
         let Some(held) = claim.state().journal().get(operation).filter(|held| held.outcome().is_none()).cloned() else { return Ok(false) };
         match &operation.target {
             OperationTarget::VirtualNetwork(network) => self.repair_network(claim, operation, &held, (network, None)).await,
@@ -241,7 +248,7 @@ impl<'deployment> Topology<'deployment> {
         }
     }
 
-    async fn repair_network(&self, claim: &mut Claim<'_>, id: &OperationId, held: &Operation, (name, prefix): (&Name, Option<&IpNet>)) -> Result<bool, DeploymentError> {
+    async fn repair_network(&self, claim: &mut Claim<'_, Deployed>, id: &OperationId, held: &Operation, (name, prefix): (&Name, Option<&IpNet>)) -> Result<bool, DeploymentError> {
         let (pending, prior) = (provider_operation(held)?, allocation::<networks::Network>(held)?);
         if id.action == OperationAction::Retire {
             return Ok(false);
@@ -279,7 +286,7 @@ impl Resource<'_> {
         (observed, adopted): (Option<networks::Network>, bool),
         matches: impl Fn(&networks::Network) -> bool,
         (create, observe): (impl AsyncFnOnce(Uuid) -> Result<Outcome<networks::Network>, ProviderError>, impl AsyncFn() -> Result<Option<networks::Network>, ProviderError>),
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
         deadline: Instant,
     ) -> Result<networks::Network, DeploymentError> {
         let successful = async {
@@ -337,7 +344,7 @@ impl Resource<'_> {
         adopted: bool,
         identity: impl Fn(&T) -> String,
         create: impl AsyncFnOnce(Uuid) -> Result<Outcome<T>, ProviderError>,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
     ) -> Result<(OperationId, Outcome<T>), DeploymentError> {
         let action = if adopted { OperationAction::Adopt } else { OperationAction::Create };
         let id = match (current(claim.state(), &self.target), observed) {
@@ -370,7 +377,7 @@ impl Resource<'_> {
 
 // --- [EVIDENCE]
 
-async fn settle(claim: &mut Claim<'_>, id: &OperationId, network: &Name, (identity, value): (&str, &impl Serialize), ready: bool) -> Result<(), DeploymentError> {
+async fn settle(claim: &mut Claim<'_, Deployed>, id: &OperationId, network: &Name, (identity, value): (&str, &impl Serialize), ready: bool) -> Result<(), DeploymentError> {
     let refused = |reason: &str| refuse(network, format!("{} {reason}", id.target));
     let unready = "has no ready native resource matching the declaration";
     match claim.state().journal().get(id).and_then(Operation::outcome) {
@@ -413,6 +420,11 @@ fn provider_operation(held: &Operation) -> Result<Option<(&str, zirbana_virtual_
     }
 }
 
+<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/deployment/network.rs
+fn latest<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> { state.journal().latest(target) }
+||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/deployment/network.rs
+fn latest<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> { state.journal().latest(target) }
+=======
 async fn answered<T, E>(claim: &mut Claim<'_>, id: &OperationId, answer: Result<T, E>) -> Result<T, DeploymentError>
 where DeploymentError: From<E> {
     let error = match answer.map_err(DeploymentError::from) {
@@ -426,10 +438,19 @@ where DeploymentError: From<E> {
     }
     Err(error)
 }
+>>>>>>> /tmp/tmp.GSH8beoKv6
 
+<<<<<<< /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/tree/crates/infrastructure/deployment/network.rs
+fn current<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+    latest(state, target).filter(|(id, held)| id.action != OperationAction::Retire || held.outcome() != Some(&OperationOutcome::Applied))
+||||||| /home/bardiasamiee/Developer/zirbana/.cache/rebuild/scratch/definition/base/crates/infrastructure/deployment/network.rs
+fn current<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+    latest(state, target).filter(|(id, held)| id.action != OperationAction::Retire || held.outcome() != Some(&OperationOutcome::Applied))
+=======
 fn current<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
     let standing = state.journal().latest_where(target, |_, held| !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. })));
     standing.filter(|(id, held)| id.action != OperationAction::Retire || held.outcome().is_none())
+>>>>>>> /tmp/tmp.GSH8beoKv6
 }
 
 fn allocation<T: DeserializeOwned>(held: &Operation) -> Result<Option<T>, DeploymentError> {
@@ -440,15 +461,15 @@ fn allocation<T: DeserializeOwned>(held: &Operation) -> Result<Option<T>, Deploy
     Ok(recorded.map(serde_path_to_error::deserialize).transpose()?)
 }
 
-fn retained<T: DeserializeOwned>(state: &Snapshot, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
+fn retained<T: DeserializeOwned>(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
     current(state, target).map(|(_, held)| allocation(held)).transpose().map(Option::flatten)
 }
 
-fn allocated(state: &Snapshot, network: &Name, target: &OperationTarget) -> Result<networks::Network, DeploymentError> {
+fn allocated(state: &Snapshot<Deployed>, network: &Name, target: &OperationTarget) -> Result<networks::Network, DeploymentError> {
     retained::<networks::Network>(state, target)?.filter(|native| native.ready).ok_or_else(|| refuse(network, format!("{target} has no ready native allocation")))
 }
 
-fn segment(state: &Snapshot, network: &Name, subnet: IpNet) -> Result<(networks::Network, networks::Network), DeploymentError> {
+fn segment(state: &Snapshot<Deployed>, network: &Name, subnet: IpNet) -> Result<(networks::Network, networks::Network), DeploymentError> {
     let parent = allocated(state, network, &OperationTarget::VirtualNetwork(network.clone()))?;
     Ok((parent, allocated(state, network, &OperationTarget::Subnet { network: network.clone(), subnet })?))
 }

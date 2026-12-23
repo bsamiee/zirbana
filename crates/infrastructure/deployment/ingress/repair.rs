@@ -6,10 +6,11 @@ use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, Ope
 use super::gateway::{Gateway, observed, retained_proxy};
 use super::publication::{Publication, finish};
 use crate::DeploymentError;
+use crate::record::Deployed;
 
 // --- [RECOVERY] ------------------------------------------------------------------------
 
-pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim<'_>, operation: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim<'_, Deployed>, operation: &OperationId) -> Result<bool, DeploymentError> {
     let OperationTarget::Ingress(owner) = &operation.target else { return Ok(false) };
     if claim.state().journal().get(operation).is_none_or(|held| held.outcome().is_some()) {
         return Ok(false);

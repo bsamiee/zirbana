@@ -14,8 +14,7 @@ use zirbana_dns::{RecordChange, RecordPlan};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
 use super::observation::{Desired, observed, protected};
 use super::report::{Effect, Location, Outcome, Retained, Stage};
@@ -25,6 +24,7 @@ use crate::host::Host;
 use crate::ingress::dns;
 use crate::inventory::access_inputs;
 use crate::machines::connections::Connections;
+use crate::record::Deployed;
 use crate::remote::server;
 use crate::{DeploymentError, DriverError};
 
@@ -80,7 +80,7 @@ impl Inputs<'_> {
         &self,
         project: &Project,
         accounts: &Accounts,
-        state: &Snapshot,
+        state: &Snapshot<Deployed>,
         selection: Selection,
         revision: Revision,
         bound: NonZero<usize>,
@@ -191,7 +191,7 @@ impl Inputs<'_> {
             }
         }
         let declared = named.machines.iter().map(|machine| machine.id.name()).collect::<BTreeSet<_>>();
-        let prior = state.servers.keys().chain(state.hosts.keys()).chain(state.volumes.values()).collect::<BTreeSet<_>>();
+        let prior = state.contents.servers.keys().chain(state.contents.hosts.keys()).chain(state.contents.volumes.values()).collect::<BTreeSet<_>>();
         outcomes.extend(
             prior
                 .difference(&declared)
@@ -210,6 +210,6 @@ fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage)
     }
 }
 
-pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
+pub(super) fn operation(state: &Snapshot<Deployed>, target: &OperationTarget, revision: Revision) -> OperationId {
     state.journal().unsettled_for(target, OperationAction::Retire).map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
 }

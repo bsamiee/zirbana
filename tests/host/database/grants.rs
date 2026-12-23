@@ -15,10 +15,11 @@ use tokio::time::{sleep, timeout};
 use zirbana::names::Name;
 use zirbana::reference::Owner;
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting};
-use zirbana_deployment::DriverError;
 use zirbana_deployment::ownership::project;
+use zirbana_deployment::record::{CredentialKind, Instance};
 use zirbana_deployment::services::postgres::DatabaseRequest;
-use zirbana_deployment::shares::{self, DatabasePlan, RecordError, SharePlan, ShareRequests};
+use zirbana_deployment::shares::{self, DatabasePlan, SharePlan, ShareRequests};
+use zirbana_deployment::{DriverError, RecordError};
 use zirbana_docker::DockerError;
 use zirbana_postgres::databases::{ApplyError, ChangeOutcome, ChangeTarget, ServerPlan};
 use zirbana_postgres::roles::RoleNames;
@@ -26,7 +27,6 @@ use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::schema::hazards::HazardKind;
 use zirbana_postgres::schema::{Comparison, DefinitionError};
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
-use zirbana_state::record::{CredentialKind, Instance};
 
 use super::server::{Started, begun, login, sqlstate};
 use crate::support::endpoint::{docker_host, local_docker};
@@ -103,9 +103,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let case = begun(
         "host-grants",
         [&portfolio, &shop].map(|share| (share.spelling, &share.extensions)),
-        [("portfolio_db", CredentialKind::Migrated), ("portfolio_db_read", CredentialKind::Login), ("shop_db", CredentialKind::Login), ("shop_db_read", CredentialKind::Login)]
-            .map(|(role, kind)| (role.to_owned(), kind))
-            .into(),
+        ["portfolio_db", "portfolio_db_owner", "portfolio_db_read", "shop_db", "shop_db_read"].map(|role| (role.to_owned(), CredentialKind::Login)).into(),
     )
     .await?;
     let address = case.address()?;
@@ -307,8 +305,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
         return Ok(());
     }
 
-    let case =
-        begun("host-folder", [(BLOG, &broken.extensions)], [("blog_db", CredentialKind::Migrated), ("blog_db_read", CredentialKind::Login)].map(|(role, kind)| (role.to_owned(), kind)).into()).await?;
+    let case = begun("host-folder", [(BLOG, &broken.extensions)], ["blog_db", "blog_db_owner", "blog_db_read"].map(|role| (role.to_owned(), CredentialKind::Login)).into()).await?;
     let address = case.address()?;
     let first = proposal(&case, &[&broken]).await.map_err(drivers)?;
     let result = shares::apply(&case.docker, &case.project, &case.instance, &case.held, &first).await;

@@ -11,9 +11,9 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana_deployment::containers::pinned;
 use zirbana_deployment::continuity::schedule::VARIABLE;
+use zirbana_deployment::record::{Instance, Record};
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::Member;
-use zirbana_state::record::{Instance, Record};
 
 use super::server::{begun, login};
 use crate::support::cleanup::Cleanup;

@@ -39,7 +39,6 @@ use crate::delivery::preview::PreviewError;
 use crate::metrics::CollectionError;
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
-use crate::shares::RecordError;
 use crate::{continuity, retirement, rollback};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -81,6 +80,20 @@ pub enum Cancel {
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    #[error("{member} serves no tenant")]
+    Tenants { member: Member },
+    #[error("the store's record of `{instance}` holds no {field}")]
+    Missing { instance: Name, field: String },
+    #[error("cannot transfer data implicitly. {}", _0.iter().format("\n"))]
+    Retained(NEVec<String>),
+}
+
+impl RecordError {
+    pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> { NEVec::try_from_vec(reasons.into_iter().collect()).map_or(Ok(()), |reasons| Err(Self::Retained(reasons))) }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
@@ -276,11 +289,9 @@ impl DeploymentError {
         fn store(error: &StateFailure) -> Option<Recovery<'_>> {
             match error {
                 StateFailure::Held { environment, .. } => Some(Recovery::Unlock(environment)),
-                StateFailure::Changed { .. } | StateFailure::Stale { .. } => Some(Recovery::Replan),
-                StateFailure::Occupied { .. } => Some(Recovery::InspectState),
+                StateFailure::Changed { .. } => Some(Recovery::Replan),
                 StateFailure::Operation { .. } => Some(Recovery::RepairState),
                 StateFailure::Independent(errors) => errors.iter().find_map(store),
-                StateFailure::Unreleased { source, release } => store(source).or_else(|| store(release)),
                 _ => None,
             }
         }

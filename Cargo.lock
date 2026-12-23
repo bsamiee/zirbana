@@ -9806,8 +9806,10 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "percent-encoding",
  "petgraph",
+ "proptest",
  "rand 0.10.5",
  "reqwest",
+ "rstest",
  "russh",
  "rustix",
  "schemars 1.2.3",
@@ -10453,9 +10455,7 @@ dependencies = [
  "jiff 1.1.1",
  "nonempty-collections",
  "oci-spec",
- "proptest",
  "rand 0.10.5",
- "rstest",
  "rustix",
  "secrecy",
  "semver",
@@ -10463,7 +10463,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
- "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.21",
  "tiny_http",
@@ -10471,7 +10470,6 @@ dependencies = [
  "uuid",
  "zirbana",
  "zirbana-filesystem",
- "zirbana-placement",
 ]
 
 [[package]]

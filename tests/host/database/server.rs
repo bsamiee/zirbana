@@ -11,13 +11,14 @@ use sqlx::{Connection, PgConnection};
 use zirbana::names::Name;
 use zirbana::resource::postgres::Extension;
 use zirbana::service::ServiceKind;
+use zirbana_deployment::RecordError;
 use zirbana_deployment::containers::pinned;
 use zirbana_deployment::ingress::proxies::listeners;
 use zirbana_deployment::ownership::project;
+use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
 use zirbana_deployment::services::definitions::traefik::{FRONTS, USER};
 use zirbana_deployment::services::definitions::{self, ServiceMode};
-use zirbana_deployment::shares::RecordError;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::projects::plan::Plan;
@@ -28,7 +29,6 @@ use zirbana_placement::catalog::{Generated, Member, requirements};
 use zirbana_postgres::Endpoints;
 use zirbana_state::errors::StateFailure;
 use zirbana_state::file::update;
-use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, assign_ports, draw_credentials, draw_secrets};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
@@ -44,17 +44,19 @@ pub(crate) struct Started {
 }
 
 impl Started {
-    fn port(&self, port: NonZero<u16>) -> Result<NonZero<u16>, RecordError> { self.held.ports.get(&port).copied().ok_or_else(|| RecordError::Port { instance: self.instance.clone(), port }) }
+    fn port(&self, port: NonZero<u16>) -> Result<NonZero<u16>, RecordError> {
+        self.held.ports.get(&port).copied().ok_or_else(|| RecordError::Missing { instance: self.instance.clone(), field: format!("port {port}") })
+    }
 
     pub(crate) fn pooler(&self) -> Result<NonZero<u16>, RecordError> { self.port(POOLER_PORT) }
 
     pub(crate) fn address(&self) -> Result<Endpoints<'_>, RecordError> {
-        let password = self.held.secrets.get(&Generated::Password).ok_or_else(|| RecordError::Secret { instance: self.instance.clone(), word: Generated::Password })?;
+        let password = self.held.secrets.get(&Generated::Password).ok_or_else(|| RecordError::Missing { instance: self.instance.clone(), field: Generated::Password.to_string() })?;
         Ok(Endpoints { server: self.port(PORT)?, pooler: Some(self.pooler()?), password, .. })
     }
 
     pub(crate) fn credential(&self, role: &str) -> Result<&SecretString, RecordError> {
-        self.held.share_secret(role, Generated::Password).ok_or_else(|| RecordError::TenantSecret { instance: self.instance.clone(), tenant: role.to_owned(), word: Generated::Password })
+        self.held.share_secret(role, Generated::Password).ok_or_else(|| RecordError::Missing { instance: self.instance.clone(), field: format!("password of `{role}`") })
     }
 }
 
@@ -88,9 +90,8 @@ pub(crate) async fn begun<'request>(
     let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
     let stated = requirements(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine requirements"))?;
     let (owned, volume) = (instance.clone(), project.container_name(&instance));
-    let (mut record, ()) = update(store.path(), &backend, move |record| {
-        let drawn =
-            draw_secrets(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets }], &names, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
+    let (mut record, ()) = update(store.path(), &backend, move |record: Record| -> Result<_, DeploymentError> {
+        let drawn = draw_secrets(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets }], &names, UnwrapErr(SysRng))?;
         let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
         let units = definitions::services((category, member), &owned, ServiceMode::Deployed, secrets)
             .map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?

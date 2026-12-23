@@ -17,7 +17,6 @@ use zirbana_configuration::GeneratedFile;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
-use zirbana_state::record::Record;
 
 use crate::application::process::Launch;
 use crate::configuration::{locate, place};
@@ -28,6 +27,7 @@ use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::checkout;
 use crate::plan::{Mode, local_daemons, local_resources};
+use crate::record::Record;
 use crate::rollout::{LocalApply, applied_services, holding_project};
 use crate::services::Services;
 use crate::worker::{Maintenance, routes};

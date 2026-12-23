@@ -32,6 +32,7 @@ use zirbana_deployment::DriverError;
 use zirbana_deployment::containers::pinned;
 use zirbana_deployment::ingress::proxies::listeners;
 use zirbana_deployment::ownership::project;
+use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
 use zirbana_deployment::services::definitions::traefik::{FRONTS, USER};
 use zirbana_deployment::services::definitions::valkey::client_auth;
@@ -45,7 +46,6 @@ use zirbana_object_storage::seaweedfs::BucketSpec;
 use zirbana_placement::catalog::{Generated, Member, REGION, Routing, instance, interface, ports, requirements};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::file::update;
-use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, assign_ports, draw_credentials, draw_secrets};
 use zirbana_valkey::{Server, ValkeyError};
 
 use crate::support::cleanup::Cleanup;
@@ -79,10 +79,10 @@ impl Case<'_> {
                 Ok::<_, io::Error>((instance, kind, member, settings, volume))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (record, ()) = update(folder, backend, |record| {
+        let (record, ()) = update(folder, backend, |record: Record| -> Result<_, DeploymentError> {
             let requests =
                 forms.iter().map(|(instance, _, _, settings, volume)| CredentialRequest { instance: instance.clone(), volume: volume.as_deref(), secrets: settings.secrets }).collect::<Vec<_>>();
-            let drawn = draw_secrets(record, &requests, &names, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
+            let drawn = draw_secrets(record, &requests, &names, UnwrapErr(SysRng))?;
             let ports = forms.iter().flat_map(|(instance, _, member, _, _)| ports(*member).iter().map(move |&port| (instance, port)));
             let (bound, _) = assign_ports(drawn, ports, &publishing, &BTreeSet::new())?;
             Ok((draw_credentials(bound, instance, asks.iter().copied(), UnwrapErr(SysRng)), ()))

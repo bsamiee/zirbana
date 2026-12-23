@@ -11,16 +11,15 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::service::{Form, Served, Slot};
 use zirbana_placement::services::form;
-use zirbana_state::environment::{Allocation, ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot, StateBasis};
 use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{Journal, OperationOutcome};
-use zirbana_state::record::Ownership;
-use zirbana_state::unit::{Holder, Revision};
+use zirbana_state::journal::{Journal, OperationOutcome, Revision};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::host::{Host, Run, store};
+use crate::record::{Allocation, Deployed, Ownership};
 use crate::remote::environment_store;
 
 mod receipts;
@@ -68,11 +67,11 @@ pub struct Instance {
 }
 
 impl Recorded {
-    fn from_state(state: Snapshot, revisions: Vec<Revision>, holder: Option<Holder>) -> Result<Self, StateFailure> {
+    fn from_state(state: Snapshot<Deployed>, revisions: Vec<Revision>, holder: Option<Holder>) -> Result<Self, StateFailure> {
         let basis = state.basis()?;
         let journal = state.journal().clone();
         let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
-        let Snapshot { servers, hosts, volumes, record, .. } = state;
+        let Deployed { servers, hosts, volumes, record } = state.contents;
         let instances = record
             .instances
             .into_iter()

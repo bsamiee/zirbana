@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,8 +8,10 @@ use oci_spec::image::{Digest, Sha256Digest};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
-use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
+use semver::Version;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_with::{SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana::decoding::read;
 use zirbana::names::Name;
@@ -18,10 +19,12 @@ use zirbana::reference::{Id, Kind};
 
 use crate::bucket::{Lock, StateKey, Store};
 use crate::errors::{StateFailure, StateLocation, released};
-use crate::file::{FileLock, archived, decode, encode, files, observed_holder, read_record};
-use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use crate::record::{Exposed, Record};
-use crate::unit::{Holder, Revision};
+use crate::file::{FileLock, archived, decode, encode, files, observed_holder, read_state};
+use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const UNMATCHED: &str = "requires a matching pending deployment";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -32,16 +35,14 @@ pub struct DeploymentIdentity {
     pub fingerprint: String,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Allocation {
-    pub request: String,
-    #[serialize_always]
-    pub id: Option<String>,
-    pub immutable_id: Option<String>,
-    pub scope: Option<serde_json::Value>,
-    pub operation: Option<OperationId>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[display("since {started} by {user} on {host}, running `{command}` on engine {engine}")]
+pub struct Holder {
+    pub user: String,
+    pub host: String,
+    pub engine: Version,
+    pub command: String,
+    pub started: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -49,17 +50,21 @@ pub struct Allocation {
 #[display("{}", hex::encode(_0))]
 pub struct StateBasis([u8; 32]);
 
+#[derive(Debug)]
+pub struct Exposed;
+
+impl SerializeAs<SecretString> for Exposed {
+    fn serialize_as<S>(source: &SecretString, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        serializer.serialize_str(source.expose_secret())
+    }
+}
+
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Snapshot {
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
-    pub servers: BTreeMap<Name, Allocation>,
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
-    pub hosts: BTreeMap<Name, String>,
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
-    pub volumes: BTreeMap<Name, Name>,
-    pub record: Record,
+pub struct Snapshot<Contents> {
+    pub contents: Contents,
     pending: Option<DeploymentIdentity>,
     applied: Option<DeploymentIdentity>,
     #[serde(skip_serializing_if = "Journal::is_empty")]
@@ -73,7 +78,7 @@ pub struct Snapshot {
     release_key: Option<SecretString>,
 }
 
-impl Snapshot {
+impl<Contents: Serialize> Snapshot<Contents> {
     #[must_use]
     pub const fn journal(&self) -> &Journal { &self.journal }
 
@@ -82,11 +87,11 @@ impl Snapshot {
     pub fn basis(&self) -> Result<StateBasis, StateFailure> { Ok(StateBasis(Hash::hash(encode(self)?.expose_secret()))) }
 
     pub fn release_fingerprint(&mut self, public: &impl Serialize, secret_context: &impl Serialize) -> Result<String, StateFailure> {
-        self.signed(&serde_json::to_vec(&(public, secret_context))?.into())
+        self.signed(&serde_json::to_vec(&(public, secret_context)).map_err(io::Error::from)?.into())
     }
 
     pub fn release_guard(&mut self, public: &impl Serialize) -> Result<Digest, StateFailure> {
-        let inputs = serde_json::to_vec(&(public, (&self.record, &self.volumes, &self.hosts, &self.servers)))?;
+        let inputs = serde_json::to_vec(&(public, &self.contents)).map_err(io::Error::from)?;
         Ok(self.signed(&inputs.into())?.parse::<Sha256Digest>().map_err(io::Error::other)?.into())
     }
 
@@ -118,9 +123,9 @@ impl Snapshot {
     pub fn begin_release(&mut self, identity: DeploymentIdentity, action: OperationAction, receipt: Option<NativeReceipt>, at: Timestamp) -> Result<OperationId, StateFailure> {
         let revision = identity.revision;
         let reused = self.releases().any(|held| held.revision.id == revision.id && held != &identity);
-        (!reused && matches!(action, OperationAction::Apply | OperationAction::Rollback)).ok_or(StateFailure::PendingRelease { revision })?;
+        (!reused && matches!(action, OperationAction::Apply | OperationAction::Rollback)).ok_or(StateFailure::Release { revision, reason: UNMATCHED })?;
         let recorded = self.applied.as_ref() != Some(&identity) && self.history.iter().any(|prior| prior.id == revision.id);
-        (!recorded).ok_or(StateFailure::Recorded { revision })?;
+        (!recorded).ok_or(StateFailure::Release { revision, reason: "is already in the state history" })?;
         let id = OperationId { revision, target: OperationTarget::Release, action };
         self.journal.replace_releases(Some(revision), at);
         self.journal.begin(&id, at, None, receipt)?;
@@ -129,7 +134,7 @@ impl Snapshot {
     }
 
     pub fn commit_release(&mut self, id: &OperationId, digest: Digest, at: Timestamp) -> Result<DeploymentIdentity, StateFailure> {
-        let identity = self.releases().next().filter(|current| current.revision == id.revision).cloned().ok_or(StateFailure::PendingRelease { revision: id.revision })?;
+        let identity = self.releases().next().filter(|current| current.revision == id.revision).cloned().ok_or(StateFailure::Release { revision: id.revision, reason: UNMATCHED })?;
         self.journal.complete(id, NativeReceipt::ReleaseGuard { digest }, at)?;
         self.pending = None;
         self.applied = Some(identity.clone());
@@ -142,7 +147,7 @@ impl Snapshot {
 
     fn at_revision(self, at: impl FnOnce() -> StateLocation, revision: Revision) -> Result<Self, StateFailure> {
         let named = self.applied.as_ref().is_some_and(|applied| applied.revision == revision);
-        named.then_some(self).ok_or_else(|| StateFailure::HistoryIdentity { at: at(), revision })
+        named.then_some(self).ok_or_else(|| unread(at(), format!("another snapshot is stored as revision {revision}")))
     }
 }
 
@@ -155,18 +160,18 @@ pub enum ClaimStore {
 }
 
 #[derive(Debug)]
-pub struct Inspection {
-    pub state: Option<Snapshot>,
+pub struct Inspection<Contents> {
+    pub state: Option<Snapshot<Contents>>,
     pub revisions: Vec<Revision>,
     pub holder: Option<Holder>,
 }
 
 impl ClaimStore {
-    pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> {
+    pub async fn read<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name) -> Result<Snapshot<Contents>, StateFailure> {
         match self {
             Self::File { store, backend } => {
                 let [file, _] = paths(store, backend, environment);
-                read_record(&file).await
+                read_state(&file).await
             }
             Self::Bucket { store, root } => {
                 let bytes = store.read(environment, root).await?;
@@ -176,12 +181,12 @@ impl ClaimStore {
         .map(Option::unwrap_or_default)
     }
 
-    pub async fn inspect(&self, environment: &Name) -> Result<Inspection, StateFailure> {
+    pub async fn inspect<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name) -> Result<Inspection<Contents>, StateFailure> {
         match self {
             Self::File { store, backend } => {
                 let [file, lock] = paths(store, backend, environment);
                 let holder = observed_holder(lock).await?;
-                let state: Option<Snapshot> = read_record(&file).await?;
+                let state: Option<Snapshot<Contents>> = read_state(&file).await?;
                 let revisions = state.iter().flat_map(Snapshot::revisions).collect();
                 Ok(Inspection { state, revisions, holder })
             }
@@ -193,15 +198,15 @@ impl ClaimStore {
         }
     }
 
-    pub async fn revision(&self, environment: &Name, revision: Revision) -> Result<Option<Snapshot>, StateFailure> {
+    pub async fn revision<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name, revision: Revision) -> Result<Option<Snapshot<Contents>>, StateFailure> {
         match self {
             Self::File { store, backend } => {
                 let [file, _] = paths(store, backend, environment);
-                match read_record::<Snapshot>(&file).await? {
+                match read_state::<Snapshot<Contents>>(&file).await? {
                     Some(state) if state.history.contains(&revision) => {
                         let file = archived(&file, revision);
                         let at = || StateLocation::File(file.clone());
-                        read_record::<Snapshot>(&file).await?.ok_or_else(|| StateFailure::MissingRevision { at: at(), revision })?.at_revision(at, revision).map(Some)
+                        read_state::<Snapshot<Contents>>(&file).await?.ok_or_else(|| unread(at(), format!("revision {revision} is missing")))?.at_revision(at, revision).map(Some)
                     }
                     state => Ok(state.filter(|state| state.unarchived() == Some(revision))),
                 }
@@ -209,12 +214,12 @@ impl ClaimStore {
             Self::Bucket { store, root } => {
                 let bytes = store.revision(environment, revision, root).await?;
                 let at = || store.history_location(environment, revision);
-                decode::<Snapshot>(at, bytes)?.map(|state| state.at_revision(at, revision)).transpose()
+                decode::<Snapshot<Contents>>(at, bytes)?.map(|state| state.at_revision(at, revision)).transpose()
             }
         }
     }
 
-    pub async fn open(&self, environment: &Name, holder: &Holder) -> Result<Claim<'_>, StateFailure> {
+    pub async fn open<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name, holder: &Holder) -> Result<Claim<'_, Contents>, StateFailure> {
         let mut held = match self {
             Self::File { store, backend } => Held::File(FileLock::acquire(paths(store, backend, environment), Some(holder)).await?),
             Self::Bucket { store, root } => Held::Bucket { lock: Box::new(store.lock(environment.clone(), holder).await?), root },
@@ -229,10 +234,12 @@ impl ClaimStore {
         .await;
         match opened {
             Ok(state) => Ok(Claim { held, state, writing: None }),
-            Err(source) => released(Err(source), held.release().await, StateFailure::unreleased),
+            Err(source) => released(Err(source), held.release().await, StateFailure::beside),
         }
     }
 }
+
+fn unread(at: StateLocation, reason: String) -> StateFailure { StateFailure::Unread { at, source: reason.into() } }
 
 fn paths(store: &Path, backend: &Name, environment: &Name) -> [PathBuf; 2] { files(&store.join(format!("{backend}/{}", Kind::Environment)), environment) }
 
@@ -240,9 +247,9 @@ fn paths(store: &Path, backend: &Name, environment: &Name) -> [PathBuf; 2] { fil
 
 #[derive(Debug)]
 #[must_use]
-pub struct Claim<'store> {
+pub struct Claim<'store, Contents> {
     held: Held<'store>,
-    state: Snapshot,
+    state: Snapshot<Contents>,
     writing: Option<StateBasis>,
 }
 
@@ -253,7 +260,7 @@ enum Held<'store> {
 }
 
 impl Held<'_> {
-    async fn read(&mut self) -> Result<Snapshot, StateFailure> {
+    async fn read<Contents: DeserializeOwned + Default + Serialize>(&mut self) -> Result<Snapshot<Contents>, StateFailure> {
         match self {
             Self::File(lock) => lock.read().await,
             Self::Bucket { lock, root } => {
@@ -262,6 +269,13 @@ impl Held<'_> {
             }
         }
         .map(Option::unwrap_or_default)
+    }
+
+    fn location(&self) -> StateLocation {
+        match self {
+            Self::File(lock) => lock.location(),
+            Self::Bucket { lock, .. } => lock.location(),
+        }
     }
 
     async fn current(&mut self) -> Result<(), StateFailure> {
@@ -279,9 +293,9 @@ impl Held<'_> {
     }
 }
 
-impl Claim<'_> {
+impl<Contents: Clone + DeserializeOwned + Default + Serialize> Claim<'_, Contents> {
     #[must_use]
-    pub const fn state(&self) -> &Snapshot { &self.state }
+    pub const fn state(&self) -> &Snapshot<Contents> { &self.state }
 
     pub async fn reconcile(&mut self) -> Result<StateBasis, StateFailure> {
         let expected = self.state.basis()?;
@@ -290,7 +304,7 @@ impl Claim<'_> {
             (_, attempted) => {
                 let state = self.held.read().await?;
                 let actual = state.basis()?;
-                (actual == expected || Some(actual) == attempted).ok_or(StateFailure::Stale { expected, actual })?;
+                (actual == expected || Some(actual) == attempted).ok_or_else(|| StateFailure::Changed { at: self.held.location() })?;
                 (self.state, self.writing) = (state, None);
                 Ok(actual)
             }
@@ -299,7 +313,7 @@ impl Claim<'_> {
 
     pub async fn require_basis(&mut self, expected: StateBasis) -> Result<(), StateFailure> {
         let actual = self.reconcile().await?;
-        (actual == expected).ok_or(StateFailure::Stale { expected, actual })?;
+        (actual == expected).ok_or_else(|| StateFailure::Changed { at: self.held.location() })?;
         self.held.current().await
     }
 
@@ -308,7 +322,7 @@ impl Claim<'_> {
         self.held.current().await
     }
 
-    pub async fn update<T, E>(&mut self, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E>
+    pub async fn update<T, E>(&mut self, change: impl FnOnce(&mut Snapshot<Contents>) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
         let confirmed = self.reconcile().await?;
         let mut draft = self.state.clone();
@@ -320,9 +334,9 @@ impl Claim<'_> {
         Ok(output)
     }
 
-    async fn publish(&mut self, mut draft: Snapshot) -> Result<(), StateFailure> {
+    async fn publish(&mut self, mut draft: Snapshot<Contents>) -> Result<(), StateFailure> {
         let applied = draft.applied.as_ref().filter(|&applied| self.state.applied.as_ref() != Some(applied)).map(|applied| applied.revision);
-        applied.map(|revision| self.state.revisions().all(|prior| prior.id != revision.id).ok_or(StateFailure::Recorded { revision })).transpose()?;
+        applied.map(|revision| self.state.revisions().all(|prior| prior.id != revision.id).ok_or(StateFailure::Release { revision, reason: "is already in the state history" })).transpose()?;
         let archives = match self.held {
             Held::File(_) => [self.state.unarchived(), applied],
             Held::Bucket { .. } => [None, None],
@@ -330,7 +344,7 @@ impl Claim<'_> {
         draft.history = self.state.history.iter().copied().chain(archives.into_iter().flatten()).collect();
         draft.generation = Some(Uuid::new_v4());
         let bytes = encode(&draft)?;
-        let state: Snapshot = read(bytes.expose_secret()).map_err(serde_path_to_error::Error::into_inner)?;
+        let state: Snapshot<Contents> = read(bytes.expose_secret()).map_err(io::Error::other)?;
         self.writing = Some(state.basis()?);
         match &mut self.held {
             Held::File(lock) => lock.replace(bytes, archives).await?,

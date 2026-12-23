@@ -28,10 +28,10 @@ use zirbana_placement::connection::{Access, Binding, HostedEndpoint, ServiceEndp
 use zirbana_placement::network::{PathKind, PrivatePath, Routes, private_address};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance, Placed};
-use zirbana_state::record::Record;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
+use crate::record::Record;
 use crate::services::serving;
 
 // --- [MODELS] --------------------------------------------------------------------------

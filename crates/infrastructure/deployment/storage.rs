@@ -20,12 +20,12 @@ use zirbana_compute::disks::Disk;
 use zirbana_compute::machines::{self, MachineIdentity};
 use zirbana_compute::{Found, Identity, Lookup, Submitted, addresses};
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{AssetChange, AssetDetails, AssetKind, Assets};
+use crate::record::Deployed;
 use crate::remote::server::located;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,9 +117,9 @@ impl<'definition> AssetWork<'definition> {
         evidence.map(|evidence| (evidence.scope == current).then_some(evidence).ok_or_else(|| self.refuse("the declared intent differs from the recorded provider operation"))).transpose()
     }
 
-    fn birth<'state>(&self, state: &'state Snapshot) -> Option<(&'state OperationId, &'state Operation)> { birth(state, &self.target()) }
+    fn birth<'state>(&self, state: &'state Snapshot<Deployed>) -> Option<(&'state OperationId, &'state Operation)> { birth(state, &self.target()) }
 
-    fn source_identity(&self, state: &Snapshot) -> Result<Option<Identity>, DeploymentError> {
+    fn source_identity(&self, state: &Snapshot<Deployed>) -> Result<Option<Identity>, DeploymentError> {
         let Some(source) = self.asset.dependency() else { return Ok(None) };
         let declared = self.environment.machine_assets.0.iter().find(|asset| asset.key() == source).ok_or_else(|| self.refuse("its declared source asset is missing"))?;
         let located = scope_asset(self.environment, declared)?;
@@ -146,7 +146,7 @@ impl<'definition> AssetWork<'definition> {
         }
     }
 
-    async fn read(&self, state: &Snapshot) -> Result<Option<Found<AssetDetails>>, DeploymentError> {
+    async fn read(&self, state: &Snapshot<Deployed>) -> Result<Option<Found<AssetDetails>>, DeploymentError> {
         let held = self.birth(state);
         let evidence = held.map(|(id, operation)| self.evidence(id, Some(operation))).transpose()?.flatten();
         let submitted = evidence.as_ref().and_then(|evidence| evidence.submitted.as_ref());
@@ -167,7 +167,7 @@ impl<'definition> AssetWork<'definition> {
         }
     }
 
-    async fn ensure(&self, revision: Revision, claim: &mut Claim<'_>, accounts: &Accounts) -> Result<(), DeploymentError> {
+    async fn ensure(&self, revision: Revision, claim: &mut Claim<'_, Deployed>, accounts: &Accounts) -> Result<(), DeploymentError> {
         let prior = self.birth(claim.state());
         let found = self.read(claim.state()).await?;
         let source = self.source_identity(claim.state())?;
@@ -244,12 +244,12 @@ impl<'definition> AssetWork<'definition> {
         Ok(())
     }
 
-    fn operation(&self, state: &Snapshot, revision: Revision, action: OperationAction) -> OperationId {
+    fn operation(&self, state: &Snapshot<Deployed>, revision: Revision, action: OperationAction) -> OperationId {
         let target = self.target();
         state.journal().unsettled_for(&target, action).map(|(id, _)| id.clone()).unwrap_or(OperationId { revision, target, action })
     }
 
-    async fn detach(&self, found: Found<AssetDetails>, owner: Option<Uuid>, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_>) -> Result<Found<AssetDetails>, DeploymentError> {
+    async fn detach(&self, found: Found<AssetDetails>, owner: Option<Uuid>, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_, Deployed>) -> Result<Found<AssetDetails>, DeploymentError> {
         let Some(writers) = found.observed.attachments() else { return Ok(found) };
         let operation = self.operation(claim.state(), revision, OperationAction::Detach);
         let detached = |resource: &Found<AssetDetails>, _| resource.ready && resource.observed.attachments().is_some_and(<[_]>::is_empty);
@@ -301,7 +301,7 @@ impl<'definition> AssetWork<'definition> {
         change: Option<AssetChange<'_>>,
         found: Option<Found<AssetDetails>>,
         reached: impl Fn(&Found<AssetDetails>, Uuid) -> bool,
-        claim: &mut Claim<'_>,
+        claim: &mut Claim<'_, Deployed>,
     ) -> Result<Found<AssetDetails>, DeploymentError> {
         let held = claim.state().journal().get(operation);
         let evidence = self.evidence(operation, held)?;
@@ -371,7 +371,12 @@ impl<'definition> AssetWork<'definition> {
     fn refuse(&self, reason: impl core::fmt::Display) -> DeploymentError { refused(self.scope.id.name(), format!("{}: {reason}", self.asset.key())) }
 }
 
-pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Vec<(AssetKey, Result<Option<Found<AssetDetails>>, DeploymentError>)> {
+pub(crate) async fn observe(
+    environment: &Environment,
+    accounts: &Accounts,
+    state: &Snapshot<Deployed>,
+    bound: NonZero<usize>,
+) -> Vec<(AssetKey, Result<Option<Found<AssetDetails>>, DeploymentError>)> {
     stream::iter(environment.machine_assets.0.iter())
         .map(async |asset| {
             let found = match AssetWork::open(asset, environment, accounts, None) {
@@ -390,7 +395,7 @@ pub(crate) async fn prepare(
     accounts: &Accounts,
     planned: &[(AssetKey, Option<Found<AssetDetails>>)],
     revision: Revision,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
     (bound, deadline): (NonZero<usize>, Instant),
 ) -> Result<(), DeploymentError> {
     let mut observed = observe(environment, accounts, claim.state(), bound).await.into_iter().collect::<BTreeMap<_, _>>();
@@ -433,7 +438,7 @@ pub(crate) async fn reconcile_machine(
     machine: &Machine,
     instance: &machines::Machine,
     accounts: &Accounts,
-    claim: &mut Claim<'_>,
+    claim: &mut Claim<'_, Deployed>,
     (revision, deadline): (Revision, Instant),
 ) -> Result<bool, DeploymentError> {
     let mut assigned = false;
@@ -476,7 +481,7 @@ pub(crate) async fn reconcile_machine(
     Ok(assigned)
 }
 
-pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
     let Some(asset) = environment.machine_assets.0.iter().find(|asset| target(asset.key()) == id.target) else { return Ok(false) };
     let Some(held) = claim.state().journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
     let work = AssetWork::open(asset, environment, accounts, None)?;
@@ -530,7 +535,7 @@ fn attached(api: &Assets<'_>, resource: &Found<AssetDetails>, machine: &str, int
             .any(|attached| api.is_same(&attached.machine, machine) && interface.is_none_or(|desired| attached.interface.as_deref().is_some_and(|observed| api.is_same(observed, desired))))
 }
 
-fn birth<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+fn birth<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
     state.journal().latest_where(target, |id, held| {
         matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Capture) && !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. }))
     })
@@ -544,8 +549,8 @@ fn scope_asset<'definition>(environment: &'definition Environment, asset: &'defi
     }
 }
 
-fn managed<'state>(machine: &Machine, state: &'state Snapshot) -> Option<MachineIdentity<'state>> {
-    let held = state.servers.get(machine.id.name())?;
+fn managed<'state>(machine: &Machine, state: &'state Snapshot<Deployed>) -> Option<MachineIdentity<'state>> {
+    let held = state.contents.servers.get(machine.id.name())?;
     let operation = held.operation.as_ref().and_then(|id| state.journal().get(id))?;
     Some(MachineIdentity { id: held.id.as_deref()?, immutable: held.immutable_id.as_deref()?, owner: Some(operation.request()) })
 }

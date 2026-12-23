@@ -35,17 +35,17 @@ use zirbana_postgres::tools::ToolSession;
 use zirbana_postgres::{Endpoints, Server, pgbouncer};
 use zirbana_reverse_proxy::traefik::configuration::Http;
 use zirbana_ssh::forwarding::Forward;
-use zirbana_state::record::{ShareCredentials, draw};
 use zirbana_valkey::access_control::AccessChange;
 
-use crate::DriverError;
 use crate::containers::{read_file, write_file};
 use crate::ingress::proxies::{has_buckets, overwritable_buckets};
+use crate::record::{Instance, draw};
 use crate::services::definitions::postgres::LIMITS;
 use crate::services::definitions::traefik::BUCKETS;
 use crate::services::postgres::tools::{HelperMode, with_helper};
 use crate::services::postgres::{DatabaseRequest, role_names};
 use crate::services::queues::{self, QueueChange, SCHEMA};
+use crate::{DriverError, RecordError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -54,18 +54,6 @@ pub(crate) const OWNER: &str = "zirbana";
 const BUCKET_RULES: RuleNames<'static> = RuleNames { public_statement: "ZirbanaPublicRead", expiration_rule: "zirbana-expire" };
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum RecordError {
-    #[error("{member} serves no tenant")]
-    Tenants { member: Member },
-    #[error("the store keeps no loopback port for port {port} of `{instance}`")]
-    Port { instance: Name, port: NonZero<u16> },
-    #[error("the store's record of `{instance}` holds no {word}")]
-    Secret { instance: Name, word: Generated },
-    #[error("the store's record of `{instance}` holds no {word} of `{tenant}`")]
-    TenantSecret { instance: Name, tenant: String, word: Generated },
-}
 
 #[derive(Debug)]
 pub enum ShareRequests<'request> {
@@ -77,22 +65,24 @@ pub enum ShareRequests<'request> {
 
 struct StoredService<'name, 'record> {
     name: &'name Name,
-    record: &'record zirbana_state::record::Instance,
+    record: &'record Instance,
 }
 
 impl<'record> StoredService<'_, 'record> {
     fn port(&self, container: NonZero<u16>) -> Result<NonZero<u16>, RecordError> {
-        self.record.ports.get(&container).copied().ok_or_else(|| RecordError::Port { instance: self.name.clone(), port: container })
+        self.record.ports.get(&container).copied().ok_or_else(|| RecordError::Missing { instance: self.name.clone(), field: format!("loopback port for port {container}") })
     }
 
     async fn valkey(&self) -> Result<zirbana_valkey::Server, DriverError> {
         Ok(zirbana_valkey::Server::connect(self.port(crate::services::definitions::valkey::PORT)?, self.secret(Generated::Password)?, Ready::within().into()).await?)
     }
 
-    fn secret(&self, word: Generated) -> Result<&'record SecretString, RecordError> { self.record.secrets.get(&word).ok_or_else(|| RecordError::Secret { instance: self.name.clone(), word }) }
+    fn secret(&self, word: Generated) -> Result<&'record SecretString, RecordError> {
+        self.record.secrets.get(&word).ok_or_else(|| RecordError::Missing { instance: self.name.clone(), field: word.to_string() })
+    }
 
     fn kept(&self, share: &str, word: Generated) -> Result<&'record SecretString, RecordError> {
-        self.record.share_secret(share, word).ok_or_else(|| RecordError::TenantSecret { instance: self.name.clone(), tenant: share.to_owned(), word })
+        self.record.share_secret(share, word).ok_or_else(|| RecordError::Missing { instance: self.name.clone(), field: format!("{word} of `{share}`") })
     }
 
     fn spellings<'shares>(&'shares self, wanted: impl IntoIterator<Item = &'shares str>) -> BTreeSet<&'shares str> { iter::chain(wanted, self.record.shares.keys().map(String::as_str)).collect() }
@@ -114,14 +104,7 @@ pub struct DatabasePlan {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn plan(
-    requests: ShareRequests<'_>,
-    docker: &Docker,
-    project: &Project,
-    instance: &Name,
-    record: &zirbana_state::record::Instance,
-    bound: NonZero<usize>,
-) -> Result<SharePlan, NEVec<DriverError>> {
+pub async fn plan(requests: ShareRequests<'_>, docker: &Docker, project: &Project, instance: &Name, record: &Instance, bound: NonZero<usize>) -> Result<SharePlan, NEVec<DriverError>> {
     let (steps, failures) = review(requests, docker, project, instance, record, bound).await?;
     NEVec::try_from_vec(failures).map_or(Ok(steps), Err)
 }
@@ -131,7 +114,7 @@ pub(crate) async fn review(
     docker: &Docker,
     project: &Project,
     instance: &Name,
-    record: &zirbana_state::record::Instance,
+    record: &Instance,
     bound: NonZero<usize>,
 ) -> Result<(SharePlan, Vec<DriverError>), NEVec<DriverError>> {
     let input = StoredService { name: instance, record };
@@ -189,7 +172,7 @@ pub(crate) async fn review_databases(
     docker: &Docker,
     project: &Project,
     instance: &Name,
-    record: &zirbana_state::record::Instance,
+    record: &Instance,
     desired: &[DatabaseRequest<'_>],
     bound: NonZero<usize>,
 ) -> Result<(DatabasePlan, Vec<DriverError>), NEVec<DriverError>> {
@@ -256,19 +239,14 @@ exit 1"#;
     Ok((DatabasePlan { server: planned, queues: work }, errors.into_iter().map(|(_, source)| source).collect()))
 }
 
-pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &zirbana_state::record::Instance) -> BTreeMap<String, RoleNames> {
+pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> BTreeMap<String, RoleNames> {
     let names = desired.iter().map(|request| request.spelling).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
     let generated = names.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
     names.into_iter().filter(|name| !generated.contains(*name)).map(|name| (name.to_owned(), role_names(name))).collect()
 }
 
-pub(crate) fn credentials(record: &zirbana_state::record::Instance) -> BTreeMap<String, &SecretString> {
-    let credentials = record.shares.iter().flat_map(|(role, share)| match share {
-        ShareCredentials::Login { password } => [Some((role.clone(), password)), None],
-        ShareCredentials::Migrated { password, migrator } => [Some((role.clone(), password)), Some((engine_role(role, EngineRole::Migrator), migrator))],
-        ShareCredentials::Key { .. } => [None, None],
-    });
-    credentials.flatten().collect()
+pub(crate) fn credentials(record: &Instance) -> BTreeMap<String, &SecretString> {
+    record.shares.keys().filter_map(|role| Some((role.clone(), record.share_secret(role, Generated::Password)?))).collect()
 }
 
 pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desired: &[DatabaseRequest<'_>]) -> zirbana_placement::PlanError {
@@ -347,7 +325,7 @@ async fn apply_schema(docker: &Docker, project: &Project, instance: &Name, datab
     .await
 }
 
-pub async fn apply(docker: &Docker, project: &Project, instance: &Name, record: &zirbana_state::record::Instance, steps: &SharePlan) -> Result<BTreeSet<String>, NEVec<DriverError>> {
+pub async fn apply(docker: &Docker, project: &Project, instance: &Name, record: &Instance, steps: &SharePlan) -> Result<BTreeSet<String>, NEVec<DriverError>> {
     let bound = std::thread::available_parallelism().map_err(DriverError::from)?;
     let (created, failures) = reconcile(docker, project, instance, record, steps, bound).await?;
     NEVec::try_from_vec(failures).map_or(Ok(created), Err)
@@ -357,7 +335,7 @@ pub(crate) async fn reconcile(
     docker: &Docker,
     project: &Project,
     instance: &Name,
-    record: &zirbana_state::record::Instance,
+    record: &Instance,
     steps: &SharePlan,
     bound: NonZero<usize>,
 ) -> Result<(BTreeSet<String>, Vec<DriverError>), NEVec<DriverError>> {
@@ -408,7 +386,7 @@ pub(crate) async fn reconcile_databases(
     docker: &Docker,
     project: &Project,
     instance: &Name,
-    record: &zirbana_state::record::Instance,
+    record: &Instance,
     DatabasePlan { server: ServerPlan { changes, pooler_limits }, queues: work }: &DatabasePlan,
     bound: NonZero<usize>,
 ) -> Result<(BTreeSet<String>, Vec<DriverError>), NEVec<DriverError>> {
@@ -473,7 +451,7 @@ pub(crate) async fn reconcile_databases(
 
 pub(crate) const fn postgres_server(endpoints: Endpoints<'_>, concurrency: NonZero<usize>) -> Server<'_> { Server { endpoints, owner: OWNER, reserved_schemas: &[SCHEMA], concurrency } }
 
-pub(crate) fn postgres_address<'record>(name: &Name, record: &'record zirbana_state::record::Instance) -> Result<Endpoints<'record>, DriverError> {
+pub(crate) fn postgres_address<'record>(name: &Name, record: &'record Instance) -> Result<Endpoints<'record>, DriverError> {
     let input = StoredService { name, record };
     Ok(Endpoints { server: input.port(PORT)?, pooler: Some(input.port(POOLER_PORT)?), password: input.secret(Generated::Password)?, .. })
 }
@@ -512,11 +490,9 @@ fn object_server(input: &StoredService<'_, '_>) -> Result<seaweedfs::Server, Dri
     Ok(seaweedfs::Server::connect(&format!("http://{address}"), zirbana_placement::catalog::REGION, access, core::time::Duration::from(Ready::within())))
 }
 
-pub(crate) fn postgres_port(record: &zirbana_state::record::Instance, instance: &Name, port: NonZero<u16>) -> Result<NonZero<u16>, DriverError> {
-    Ok(StoredService { name: instance, record }.port(port)?)
-}
+pub(crate) fn postgres_port(record: &Instance, instance: &Name, port: NonZero<u16>) -> Result<NonZero<u16>, DriverError> { Ok(StoredService { name: instance, record }.port(port)?) }
 
-pub(crate) fn postgres_admin<'record>(record: &'record zirbana_state::record::Instance, instance: &Name) -> Result<&'record SecretString, DriverError> {
+pub(crate) fn postgres_admin<'record>(record: &'record Instance, instance: &Name) -> Result<&'record SecretString, DriverError> {
     Ok(StoredService { name: instance, record }.secret(Generated::Password)?)
 }
 

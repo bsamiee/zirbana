@@ -31,7 +31,6 @@ use zirbana_machine::commands::Privilege;
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_registry::PinnedImage;
 use zirbana_state::environment::StateBasis;
-use zirbana_state::record::Record;
 
 use crate::DeploymentError;
 use crate::application::image::{BuildInput, registry_client};
@@ -44,6 +43,7 @@ use crate::inventory::{inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
 use crate::network::Topology;
 use crate::ownership::{checkout, home_identity, project};
+use crate::record::Record;
 use crate::report::{Local, Plan};
 use crate::services::assembly::PartLifetime;
 use crate::services::{Operations, SchemaInputs, Services};
@@ -316,7 +316,7 @@ async fn observe<'project>(
         })
         .collect();
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
-    let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.volumes), deadline).await;
+    let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.contents.volumes), deadline).await;
     if let Some(accepted) = &assigned {
         if let Err(error) = crate::ingress::preflight(named, accepted) {
             inventory.failures.push(std::error::Report::new(error).to_string());
@@ -372,10 +372,7 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                             let record = if resources.instances.is_empty() {
                                 Record::default()
                             } else {
-                                services.credentials(
-                                    zirbana_state::file::read(&host.records(&project), &document.backend).await?.place(resources.instances.iter().map(crate::services::state_placement))?,
-                                    &observed,
-                                )?
+                                services.credentials(zirbana_state::file::read::<Record>(&host.records(&project), &document.backend).await?.place(&resources.instances)?, &observed)?
                             };
                             let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
                             let (images, plan) = if missing {

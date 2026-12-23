@@ -33,10 +33,10 @@ use zirbana_placement::connection::{Connection, outputs};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::template_databases::{CloneSpec, TemplateState, template_name};
-use zirbana_state::record::{CredentialKind, Instance, Record, ShareCredentials, assign_ports, draw, draw_credentials};
 
 use crate::host::lock;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
+use crate::record::{CredentialKind, Instance, Record, ShareCredentials, assign_ports, draw, draw_credentials};
 use crate::services::assembly::{Formed, PartLifetime, parts};
 use crate::services::definitions::postgres::{PASSWORD, configure};
 use crate::services::definitions::{ServiceMode, services};
@@ -118,7 +118,7 @@ impl Lease {
             if dedicated {
                 let server = provisioned(server).await?;
                 let login = |role| match server.shares.get(role) {
-                    Some(ShareCredentials::Login { password } | ShareCredentials::Migrated { password, .. }) => Ok(password),
+                    Some(ShareCredentials::Login { password }) => Ok(password),
                     _ => Err(unrecorded()),
                 };
                 let connection = Connection::Database { spelling: &database, password: login(database.as_str())?, reader: login(reader.as_str())? };

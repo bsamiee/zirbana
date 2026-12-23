@@ -15,14 +15,14 @@ use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana_accounts::Progress;
 use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
-use zirbana_state::unit::Revision;
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationTarget, Revision};
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::{internet_access, networks};
 
 use super::provider_network::ProviderNetwork;
 use super::{Network, Topology, allocated, allocation, current, evidence, finished, provider_operation, refuse};
 use crate::DeploymentError;
+use crate::record::Deployed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -97,7 +97,14 @@ async fn public_address(network: &Name) -> Result<IpNet, DeploymentError> {
     Ok(IpAddr::V4(answer.data.ip).into())
 }
 
-pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, planned: &Network, revision: Revision, claim: &mut Claim<'_>, deadline: Instant) -> Result<(), DeploymentError> {
+pub(super) async fn reconcile(
+    vpc: &ProviderNetwork<'_>,
+    instance: &networks::Network,
+    planned: &Network,
+    revision: Revision,
+    claim: &mut Claim<'_, Deployed>,
+    deadline: Instant,
+) -> Result<(), DeploymentError> {
     let Some(InternetAccess::Provider { desired, .. }) = &planned.internet_access else { return Ok(()) };
     let name = &vpc.declared.name;
     let target = OperationTarget::InternetAccess(name.clone());
@@ -124,7 +131,7 @@ pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Ne
     timeout_at(deadline, opened).await.map_err(|_| refuse(name, "the network did not open to the internet before the deadline"))?
 }
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &OperationId, held: &Operation, network: &Name) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, held: &Operation, network: &Name) -> Result<bool, DeploymentError> {
     let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
     if let Some((_, operation)) = provider_operation(held)?
         && vpc.networks.status(&operation).await? == Progress::Pending

@@ -1,6 +1,6 @@
 # Deployment state
 
-`zirbana-state` persists resource ownership, issued credentials, port assignments, and operation history in local files or S3-compatible storage.
+`zirbana-state` keeps a serializable value beside its release and operation history in local files or S3-compatible storage. The caller chooses the type of `Snapshot::contents`, and `Exposed` writes the secrets it holds.
 
 ## Environment claims
 
