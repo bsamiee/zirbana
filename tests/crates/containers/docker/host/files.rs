@@ -1,4 +1,6 @@
 use core::error::Error;
+use core::net::{IpAddr, Ipv4Addr};
+use core::time::Duration;
 use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, ExecConfig};
@@ -53,5 +55,25 @@ async fn a_command_that_reads_none_of_its_input_still_returns_its_output_and_sta
     container.close().await?;
     let captured = captured?;
     assert_eq!((captured.stderr.as_slice(), captured.status), (b"refused\n".as_slice(), 9));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_peers_of_a_container_are_the_other_ends_of_its_established_connections() -> Result<(), Box<dyn Error>> {
+    const CONNECTED: &str = "sleep 60 | nc -l -p 9000 & sleep 1; sleep 60 | nc 127.0.0.1 9000 & exec sleep 60";
+    let (docker, container) = started(&probe_image()?, &["sh", "-c", CONNECTED]).await?;
+    let connected = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match docker.tcp_peers(container.id()).await {
+                Ok(peers) if peers.is_empty() => tokio::time::sleep(Duration::from_millis(200)).await,
+                settled => break settled,
+            }
+        }
+    })
+    .await;
+    container.close().await?;
+    let peers = connected??;
+    assert_eq!((peers.len(), peers.iter().all(|peer| peer.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))), (2, true), "{peers:?}");
+    assert!(peers.iter().any(|peer| peer.port() == 9000), "{peers:?}");
     Ok(())
 }

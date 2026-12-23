@@ -78,7 +78,7 @@ impl Publication {
         }
     }
 
-    pub(super) async fn connected(&self, docker: &Docker) -> Result<BTreeSet<SocketAddr>, DeploymentError> { Ok(&self.retired & &docker.tcp_peers(&self.proxy, None).await?) }
+    pub(super) async fn connected(&self, docker: &Docker) -> Result<BTreeSet<SocketAddr>, DeploymentError> { Ok(&self.retired & &docker.tcp_peers(&self.proxy).await?) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -215,7 +215,7 @@ pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Res
 
 pub(crate) async fn live_backends(docker: &Docker, project: &Project) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(BTreeSet::new()) };
-    let (routes, sockets) = tokio::join!(observed(docker, &proxy), docker.tcp_peers(&proxy, None));
+    let (routes, sockets) = tokio::join!(observed(docker, &proxy), docker.tcp_peers(&proxy));
     let (routes, sockets) = (routes.map_err(DeploymentError::from), sockets.map_err(DeploymentError::from));
     Validated::from(sockets).map2(Validated::from(routes), |sockets, routes| sockets.into_iter().chain(routes.upstreams()).collect()).ok().map_err(DeploymentError::observations)
 }

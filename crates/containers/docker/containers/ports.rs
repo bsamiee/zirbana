@@ -1,9 +1,10 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use bollard::models::{ContainerInspectResponse, ExecConfig, PortMap, PortSummaryTypeEnum};
-use itertools::Itertools;
+use procfs_core::net::{TcpNetEntries, TcpState};
+use procfs_core::{ExplicitSystemInfo, FromBufReadSI};
 
 use crate::client::Docker;
 use crate::errors::DockerError;
@@ -64,50 +65,15 @@ pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
 // --- [CONNECTIONS]
 
 impl Docker {
-    pub async fn tcp_peers(&self, container: &str, port: Option<NonZero<u16>>) -> Result<BTreeSet<SocketAddr>, DockerError> {
-        let argv = ["cat", "/proc/net/tcp", "/proc/net/tcp6"].map(str::to_owned).into();
-        let output = self.output(container, ExecConfig { cmd: Some(argv), ..ExecConfig::default() }).await?;
+    pub async fn tcp_peers(&self, container: &str) -> Result<BTreeSet<SocketAddr>, DockerError> {
+        const HEADING: &str = "  sl  local_address";
+        const SYSTEM: ExplicitSystemInfo = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 0, page_size: 0, is_little_endian: cfg!(target_endian = "little") };
+        let command = ["cat", "/proc/net/tcp", "/proc/net/tcp6"].map(str::to_owned).into();
+        let output = self.output(container, ExecConfig { cmd: Some(command), ..ExecConfig::default() }).await?;
         let invalid = || DockerError::SocketTable { container: container.to_owned() };
-        let table = core::str::from_utf8(&output).map_err(|_| invalid())?;
-        table
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("sl"))
-            .filter_map(|line| {
-                let fields = line.split_ascii_whitespace().next_chunk::<4>();
-                match fields {
-                    Ok([_, local, remote, "01"]) => Some((|| {
-                        let (_, local) = local.split_once(':').ok_or_else(invalid)?;
-                        let local = u16::from_str_radix(local, 16).map_err(|_| invalid())?;
-                        let remote = parse_socket(remote).ok_or_else(invalid)?;
-                        Ok(port.is_none_or(|port| port.get() == local).then_some(remote))
-                    })()),
-                    Ok(_) => None,
-                    Err(_) => Some(Err(invalid())),
-                }
-            })
-            .flatten_ok()
-            .collect()
+        let tables = str::from_utf8(&output).map_err(|_| invalid())?.split(HEADING).skip(1);
+        let sockets = tables.map(|table| TcpNetEntries::from_buf_read(table.as_bytes(), &SYSTEM)).collect::<Result<Vec<_>, _>>().map_err(|_| invalid())?;
+        let established = sockets.into_iter().flat_map(|TcpNetEntries(entries)| entries).filter(|socket| socket.state == TcpState::Established);
+        Ok(established.map(|socket| SocketAddr::new(socket.remote_address.ip().to_canonical(), socket.remote_address.port())).collect())
     }
-}
-
-fn parse_socket(value: &str) -> Option<SocketAddr> {
-    let (address, port) = value.split_once(':')?;
-    let port = u16::from_str_radix(port, 16).ok()?;
-    let word = |hex: &[u8]| {
-        let word = u32::from_str_radix(str::from_utf8(hex).ok()?, 16).ok()?;
-        Some(cfg_select! {
-            target_endian = "little" => word.to_le_bytes(),
-            _ => word.to_be_bytes(),
-        })
-    };
-    let address = match address.as_bytes() {
-        bytes @ [_, _, _, _, _, _, _, _] => IpAddr::V4(Ipv4Addr::from(word(bytes)?)),
-        bytes if bytes.len() == 32 => {
-            let ([first, second, third, fourth], []) = bytes.as_chunks::<8>() else { return None };
-            let words = [word(first)?, word(second)?, word(third)?, word(fourth)?];
-            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(words.as_flattened()).ok()?)).to_canonical()
-        }
-        _ => return None,
-    };
-    Some(SocketAddr::new(address, port))
 }

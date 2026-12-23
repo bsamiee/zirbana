@@ -1,4 +1,4 @@
-#![feature(default_field_values, iter_next_chunk)]
+#![feature(default_field_values)]
 
 mod activity;
 pub mod client;
