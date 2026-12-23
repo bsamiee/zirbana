@@ -49,7 +49,11 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
     [(replaced, &initial), (renewed, &later), (removed, &initial), (orphan, &initial)].into_iter().try_for_each(|(id, bytes)| fs_err::write(record(id), bytes))?;
 
     let identity = home_identity(home)?;
-    let expected = BTreeMap::from([(replaced, vec![("GET", "/json")]), (renewed, vec![("GET", "/json")]), (removed, vec![("GET", "/json"), ("POST", "/stop"), ("DELETE", ""), ("GET", "/json")])]);
+    let expected = BTreeMap::from([
+        (replaced, vec![("GET", "/json")]),
+        (renewed, vec![("GET", "/json")]),
+        (removed, vec![("GET", "/json"), ("GET", "/json"), ("POST", "/stop"), ("DELETE", ""), ("GET", "/json")]),
+    ]);
     let inspections = async {
         let mut received = BTreeMap::<_, Vec<_>>::new();
         let generations = BTreeMap::from([(replaced, &changed), (renewed, &original), (removed, &confirmed)]);

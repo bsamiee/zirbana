@@ -103,7 +103,7 @@ pub(crate) async fn launched(
         })
         .collect::<BTreeMap<_, _>>();
     if !document.apps.is_empty() {
-        docker.ensure_network(project, project.network()).await?;
+        docker.ensure_network(&project.namespace, project.network()).await?;
     }
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in schedule.waves {
@@ -174,7 +174,7 @@ pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: Option<&BTreeSet
     })
 }
 
-pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(), DeploymentError> { Ok(docker.ensure_network(project, project.network()).await.map(drop)?) }
+pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(), DeploymentError> { Ok(docker.ensure_network(&project.namespace, project.network()).await.map(drop)?) }
 
 async fn reconciled(
     (docker, daemon, project): (&Docker, &Daemon, &Project),

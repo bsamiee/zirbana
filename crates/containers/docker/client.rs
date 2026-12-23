@@ -6,7 +6,6 @@ pub(crate) mod transport;
 use core::net::{IpAddr, Ipv4Addr};
 use core::time::Duration;
 use std::io;
-use std::sync::Arc;
 
 use bollard::models::{NetworkInspect, SystemInfo, SystemVersion};
 use futures::future;
@@ -44,22 +43,24 @@ pub struct Daemon {
 #[derive(Debug, Clone)]
 pub struct Docker {
     api: bollard::Docker,
-    host: Host,
-    dialer: Arc<Dialer>,
+    dialer: Dialer,
 }
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
-        let dialer = Arc::default();
-        let api = transport::connect(host.clone(), Arc::clone(&dialer))?;
-        Ok(Self { api, host, dialer })
+        let dialer = Dialer {
+            host,
+            #[cfg(feature = "ssh")]
+            channels: ssh::Channels::default(),
+        };
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer })
     }
 
     #[must_use]
     pub const fn api(&self) -> &bollard::Docker { &self.api }
 
     #[must_use]
-    pub const fn host(&self) -> &Host { &self.host }
+    pub const fn host(&self) -> &Host { &self.dialer.host }
 
     #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {
@@ -70,11 +71,11 @@ impl Docker {
         Self { api, ..self }
     }
 
-    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { self.dialer.dial(&self.host).await }
+    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { self.dialer.dial().await }
 
     pub async fn daemon(&self) -> Result<Daemon, DockerError> {
         let bridge = async {
-            match &self.host {
+            match self.host() {
                 Host::VirtualMachine(_) => Ok(Gateway::Native),
                 _ => gateway(found(self.api.inspect_network("bridge", None).await)?),
             }

@@ -6,14 +6,14 @@ use nonempty_collections::NEVec;
 use crate::client::Docker;
 use crate::containers::summary_id;
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
-use crate::projects::{Label, Project, filters};
+use crate::projects::{Label, Namespace, Project, filters};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
     pub async fn volume(&self, name: &str) -> Result<Option<Volume>, DockerError> { found(self.api().inspect_volume(name).await) }
 
-    pub async fn ensure_volume(&self, project: &Project, request: VolumeCreateRequest) -> Result<Volume, DockerError> {
+    pub async fn ensure_volume(&self, namespace: &Namespace, request: VolumeCreateRequest) -> Result<Volume, DockerError> {
         let name = request.name.as_deref().filter(|name| !name.is_empty()).ok_or_else(|| DockerError::missing("volume name"))?;
         let observed = match self.volume(name).await? {
             Some(volume) => volume,
@@ -26,8 +26,7 @@ impl Docker {
             },
         };
         let matches = observed.name == name
-            && project.namespace.admits(request.labels.as_ref(), Some(&observed.labels))
-            && request.labels.iter().flatten().all(|(key, value)| observed.labels.get(key) == Some(value))
+            && namespace.admits(request.labels.as_ref(), Some(&observed.labels))
             && request.driver.as_deref().filter(|driver| !driver.is_empty()).is_none_or(|driver| observed.driver == driver)
             && request.driver_opts.iter().flatten().all(|(key, value)| observed.options.get(key) == Some(value));
         matches.ok_or_else(|| Conflict { name: name.to_owned(), owner: ConflictOwner::Volume })?;
