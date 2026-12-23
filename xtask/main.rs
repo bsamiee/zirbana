@@ -31,7 +31,7 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Operation {
-    #[command(about = "Generate the document schema and declaration packages")]
+    #[command(about = "Generate the declaration packages")]
     Write {
         #[arg(long, help = "Set the shared workspace version")]
         version: Option<Version>,

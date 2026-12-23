@@ -24,8 +24,6 @@ pub(crate) enum Failure {
     Toml { path: PathBuf, source: toml_edit::TomlError },
     #[error("could not parse {path}")]
     Json { path: PathBuf, source: jsonc_parser::errors::ParseError },
-    #[error("could not encode the declaration schema")]
-    Schema(#[from] serde_json::Error),
     #[error("{path} requires {field}")]
     Field { path: PathBuf, field: &'static str },
     #[error("invalid workspace version in {path}")]
@@ -76,7 +74,7 @@ impl From<&Failure> for ExitCode {
             Failure::Metadata(_) => Self::Config,
             Failure::Lock { .. } | Failure::Registry { .. } | Failure::RegistryClient(_) => Self::Unavailable,
             Failure::Selection(_) | Failure::Duplicate { .. } => Self::Usage,
-            Failure::Git { .. } | Failure::Schema(_) | Failure::MissingImage(_) => Self::Software,
+            Failure::Git { .. } | Failure::MissingImage(_) => Self::Software,
             Failure::Bindings(_)
             | Failure::Toml { .. }
             | Failure::Json { .. }
