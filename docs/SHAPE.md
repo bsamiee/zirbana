@@ -22,7 +22,8 @@ What a team writes, runs and receives. Definitions are plain data: every builder
 
 - One value is one thing and separate calls are separate things. Values held by more than one app take a name (`postgres('orders')`)
 - `services` answers one question per kind. Omitted kinds run the catalog's own implementation on the environment's machines
-- Omitted services give each resource a server of its own. A stated service value is one server its resources share, and a list states what each `serves`
+- Omitted services give each resource a server of its own
+- Stated service values are one server their resources share. Lists hold more than one, each stating what it `serves`
 - Named things have outputs. Any text field takes one, and the engine orders work by them
 - Environments state accounts and regions once. Values name another account to differ
 - `existing(id)` uses a resource and `adopt(id)` takes it over. Neither creates
