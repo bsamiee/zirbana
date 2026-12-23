@@ -71,6 +71,7 @@
                 components = [ ];
                 targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
               };
+              compilerCache = { };
               packages = [ pkgs.jq ] ++ lib.optional isLinux pkgs.zig;
             };
             pins = {
@@ -90,6 +91,7 @@
                 "regctl"
               ];
               rust = { };
+              compilerCache = { };
               packages = [
                 pkgs.local.cargo-nextest
                 pkgs.local.ty

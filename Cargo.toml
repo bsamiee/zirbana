@@ -476,14 +476,15 @@ missing_crate_level_docs = "allow"
 # --- [PROFILES] -------------------------------------------------------------------------
 
 [profile.dev]
-opt-level = "z"
 debug = "line-tables-only"
-split-debuginfo = "packed"
 incremental = false
 
 [profile.dev.package."*"]
 opt-level = 1
 debug = false
+
+[profile.dev.package.zirbana-deployment]
+opt-level = 1
 
 [profile.release]
 lto = "thin"
