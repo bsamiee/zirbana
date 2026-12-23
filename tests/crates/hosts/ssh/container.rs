@@ -15,7 +15,8 @@ use zirbana_ssh::{Client, ClientConfig, SshError};
 
 const IMAGE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends dbus-user-session libpam-systemd openssh-server sudo systemd-sysv \
-    && useradd --create-home --shell /bin/bash trial && printf 'trial ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/trial
+    && useradd --create-home --shell /bin/bash trial && printf 'trial ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/trial \
+    && ln -s /dev/null /etc/systemd/system/systemd-sysctl.service
 STOPSIGNAL SIGRTMIN+3
 CMD [\"/sbin/init\"]
 ";
