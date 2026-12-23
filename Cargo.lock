@@ -10365,6 +10365,7 @@ dependencies = [
  "nonempty-collections",
  "oci-client",
  "oci-spec",
+ "rstest",
  "secrecy",
  "serde",
  "serde_json",

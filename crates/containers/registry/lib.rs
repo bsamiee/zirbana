@@ -1,14 +1,13 @@
 #![feature(normalize_lexically)]
 
-pub mod client;
+mod client;
 pub mod credentials;
 mod errors;
-pub mod index;
-pub mod layout;
+mod index;
+mod layout;
 pub mod platforms;
-mod referrers;
 
-pub use client::{Client, PinnedImage};
+pub use client::{Client, InspectedImage, PinnedImage};
 pub use credentials::{AuthConfig, Credential, Host};
 pub use errors::RegistryError;
 pub use index::Variant;

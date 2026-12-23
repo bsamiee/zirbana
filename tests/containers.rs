@@ -6,7 +6,6 @@ mod guest;
 mod parts;
 mod probe;
 mod proxy;
-mod registry;
 
 use core::assert_matches;
 use core::convert::identity;
