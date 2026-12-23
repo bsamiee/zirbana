@@ -49,16 +49,10 @@ pub enum SshError {
     CallerStream { host: String },
     #[error("`{host}` refused the SSH forward at {address}")]
     Forward { host: String, address: SocketAddr },
-    #[error("`{host}` reported an invalid bound port {port} for {address}")]
-    BoundPort { host: String, address: SocketAddr, port: u32 },
     #[error("`{host}` opened no SSH channel to {address}: {}", reason.description())]
     ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
-    #[error("SSH stream-local destination requires a UTF-8 path: {}", path.display())]
-    StreamPath { path: PathBuf },
     #[error("could not listen locally at {address} for SSH on `{host}`")]
     Listen { host: String, address: SocketAddr, source: io::Error },
-    #[error("`{command}` on `{host}` reported exit status {status} outside the platform range")]
-    ExitRange { host: String, command: String, status: u32 },
     #[error("`{command}` on `{host}` exited {status}{}", diagnostic(stderr))]
     Exited { host: String, command: String, status: u32, stderr: String },
     #[error("`{command}` on `{host}` ended by signal {:?}{}", .exit.signal, diagnostic(if stderr.is_empty() { &exit.message } else { stderr }))]
@@ -72,16 +66,12 @@ pub enum SshError {
         #[source]
         source: Option<Arc<Self>>,
     },
-    #[error(transparent)]
-    Command(#[from] shlex::QuoteError),
-    #[error("an executable is required for SSH command execution")]
-    EmptyCommand,
+    #[error("SSH cannot send `{}`", found.escape_debug())]
+    Argument { found: String },
     #[error("`{host}` already has an entry at {}", path.display())]
     FileExists { host: String, path: PathBuf },
     #[error("`{host}` received fewer or more than {expected} bytes for {}", path.display())]
     FileLength { host: String, path: PathBuf, expected: usize },
-    #[error("`{host}` published {} with a directory cleanup or sync error{}", path.display(), diagnostic(stderr))]
-    FileSync { host: String, path: PathBuf, stderr: String },
     #[error("could not stream input to `{command}` on `{host}`")]
     Input { host: String, command: String, source: io::Error },
     #[cfg(feature = "terminal")]

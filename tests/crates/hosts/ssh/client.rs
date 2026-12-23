@@ -160,7 +160,7 @@ async fn attached_command_retains_remote_termination_after_draining_both_outputs
         served?;
         let ended = match result {
             Ok(status) => Ok(status),
-            Err(SshError::ExitRange { command, host: remote, status }) if command == "render preview" && remote == host.host() => Err(status),
+            Err(SshError::Exited { command, host: remote, status, .. }) if command == "render preview" && remote == host.host() => Err(status),
             Err(error) => return Err(error.into()),
         };
         assert_eq!(ended, want);

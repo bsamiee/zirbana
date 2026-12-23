@@ -145,8 +145,8 @@ async fn bind(connection: Client, address: SocketAddr, target: Option<SocketAddr
     let issued = connection.handle().tcpip_forward(tcp_host(address), u32::from(address.port())).await;
     let actual = match (NonZero::new(address.port()), issued) {
         (Some(port), Ok(reported)) if reported == 0 || reported == u32::from(port.get()) => Ok(port),
-        (None, Ok(port)) => u16::try_from(port).ok().and_then(NonZero::new).ok_or_else(|| SshError::BoundPort { host: connection.host().to_owned(), address, port }),
-        (_, Ok(port)) => Err(SshError::BoundPort { host: connection.host().to_owned(), address, port }),
+        (None, Ok(port)) => u16::try_from(port).ok().and_then(NonZero::new).ok_or_else(|| connection.failure("read the bound port", russh::Error::Inconsistent)),
+        (Some(_), Ok(_)) => Err(connection.failure("read the bound port", russh::Error::Inconsistent)),
         (_, Err(russh::Error::RequestDenied)) => Err(denied()),
         (_, Err(source)) => Err(connection.failure("bind the remote forward", source)),
     };

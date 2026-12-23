@@ -70,7 +70,7 @@ pub struct RawGuard<'terminal> {
 
 impl RawGuard<'_> {
     pub async fn resized(&mut self) -> Result<Winsize, TerminalError> {
-        let listen = |kind| unix::signal(kind).map_err(|source| Operation::Listen.failure(source));
+        let listen = |kind| unix::signal(kind).map_err(|source| Operation::Control("listen for signals").failure(source));
         let (mut resized, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
         loop {
             self.apply()?;
@@ -85,9 +85,11 @@ impl RawGuard<'_> {
         }
     }
 
-    pub fn restore(self) -> Result<(), TerminalError> { self.leases.into_iter().try_for_each(|lease| DropGuard::dismiss(lease).release()).map_err(|source| Operation::RestoreSettings.failure(source)) }
+    pub fn restore(self) -> Result<(), TerminalError> {
+        self.leases.into_iter().try_for_each(|lease| DropGuard::dismiss(lease).release()).map_err(|source| Operation::Control("restore terminal settings").failure(source))
+    }
 
-    fn apply(&self) -> Result<(), TerminalError> { self.leases.iter().try_for_each(|lease| lease.apply()).map_err(|source| Operation::SetMode.failure(source)) }
+    fn apply(&self) -> Result<(), TerminalError> { self.leases.iter().try_for_each(|lease| lease.apply()).map_err(|source| Operation::Control("set terminal mode").failure(source)) }
 }
 
 #[derive(Debug)]
@@ -134,7 +136,7 @@ impl Device {
                 let identity = session.or_else(|_| fstat(&owned).map(|status| Identity::Device(status.into())))?;
                 Ok(Self { fd: owned, identity })
             })
-            .map_err(|source| descriptor_error(fd, source))
+            .map_err(descriptor_error)
     }
 
     fn foreground(&self) -> Option<&OwnedFd> { tcgetpgrp(&self.fd).map_or(true, |group| group == getpgrp()).then_some(&self.fd) }
@@ -146,7 +148,7 @@ impl Device {
     fn lease(&self) -> Result<DropGuard<RawModeLease<'_>, fn(RawModeLease<'_>)>, TerminalError> {
         self.foreground()
             .ok_or_else(|| io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group"))
-            .map_err(|source| Operation::SetMode.failure(source))?;
+            .map_err(|source| Operation::Control("set terminal mode").failure(source))?;
         let mut originals = SAVED_SETTINGS.lock();
         let original = self.original(&originals)?;
         originals.insert(self.identity, Arc::downgrade(&original));
@@ -158,7 +160,7 @@ impl Device {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn attributes(fd: impl AsFd) -> Result<Termios, TerminalError> { tcgetattr(fd).map_err(|source| Operation::ReadSettings.failure(source)) }
+pub(crate) fn attributes(fd: impl AsFd) -> Result<Termios, TerminalError> { tcgetattr(fd).map_err(|source| Operation::Control("read terminal settings").failure(source)) }
 
 pub(crate) fn set(fd: impl AsFd, settings: &Termios) -> io::Result<()> { retry_on_intr(|| tcsetattr(&fd, OptionalActions::Now, settings)).map_err(io::Error::from) }
 

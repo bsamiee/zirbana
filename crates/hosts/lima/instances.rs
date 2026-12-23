@@ -48,8 +48,7 @@ impl Change {
     #[must_use]
     pub const fn keeps_running(&self) -> bool { matches!(self, Self::Unchanged | Self::Edit { running: true, .. }) }
 
-    #[must_use]
-    pub fn commands(&self, name: &str) -> Vec<Vec<String>> {
+    fn commands(&self, name: &str) -> Vec<Vec<String>> {
         let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
         match self {
             Self::Create => vec![words(&["start", "--name", name, "--tty=false", "-"])],

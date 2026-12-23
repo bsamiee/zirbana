@@ -5,13 +5,14 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use futures::StreamExt;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::readiness::{Check, Readiness};
-use zirbana_service_manager::{Attempts, Folders, Limits, ProcessState, Restart, Schedule, ScheduledService, Scope, Service, ServiceError, ServiceId, ServiceManager, Start, Stop};
+use zirbana_service_manager::{Attempts, Control, Folders, Limits, ProcessState, Restart, Schedule, ScheduledService, Scope, Service, ServiceError, ServiceId, ServiceManager, Signal, Start, Stop};
 use zirbana_ssh_tests::Container;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -98,6 +99,35 @@ async fn a_unit_starts_once_returns_from_drift_and_a_failed_change_and_leaves_no
     assert_eq!((status().await?, written().await?), (ProcessState::NotLoaded, None));
     assert_eq!(converge(&services, &[]).await.map_err(first)?, []);
     assert_eq!(container.exec(&["ls", "/var/lib/systemd/linger"])?, "", "no login setting changed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let script = "trap 'echo hangup' HUP; echo started; while :; do sleep 0.1; done";
+    let web = Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper(Scope::System, "") };
+    converge(&services, core::slice::from_ref(&web)).await.map_err(first)?;
+    let mut lines = services.logs(&web.id, 10, true).await?;
+    let mut seen = async |message: &str| {
+        let mut journal = String::new();
+        while !journal.contains(message) {
+            journal.push_str(str::from_utf8(&lines.next().await.ok_or("the journal ended")??)?);
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    timeout(Duration::from_secs(10), seen("started")).await??;
+    services.control(&web.id, Control::Signal(Signal::Hup)).await?;
+    timeout(Duration::from_secs(10), seen("hangup")).await??;
+    let process = async || services.status(Scope::System, &web.id.name).await.map(|status| status.process);
+    let running = process().await?;
+    services.control(&web.id, Control::Restart).await?;
+    assert_ne!(process().await?, running);
+    services.control(&web.id, Control::Stop).await?;
+    assert_matches!(process().await?, ProcessState::NotLoaded | ProcessState::Exited { .. } | ProcessState::Signalled { .. });
+    services.control(&web.id, Control::Start).await?;
+    assert_matches!(process().await?, ProcessState::Running { .. });
     Ok(())
 }
 

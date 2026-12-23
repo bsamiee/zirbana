@@ -71,7 +71,7 @@ impl Client {
             Completion::Signal(exit) if let Some(termination) = signalled(&exit.signal) => return Ok(termination),
             other => other.result(self, || label.clone(), &[])?,
         };
-        u8::try_from(status).map(ExitStatus::Exited).map_err(|_| SshError::ExitRange { host: self.host().to_owned(), command: label, status })
+        u8::try_from(status).map(ExitStatus::Exited).map_err(|_| SshError::Exited { host: self.host().to_owned(), command: label, status, stderr: String::new() })
     }
 }
 

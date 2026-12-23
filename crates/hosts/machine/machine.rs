@@ -41,7 +41,10 @@ impl Machine {
 
     pub async fn user(&self) -> Result<String, MachineError> {
         match self {
-            Self::Local => self.text(["id", "-un"], "login user").await,
+            Self::Local => {
+                let name = self.exec(["id", "-un"], &[], Privilege::User).await?;
+                str::from_utf8(&name).map(|text| text.trim_ascii().to_owned()).map_err(|source| self.malformed("login user", Some(Box::new(source))))
+            }
             #[cfg(feature = "ssh")]
             Self::Ssh(client) => Ok(client.user().to_owned()),
         }
@@ -69,11 +72,6 @@ impl Machine {
             #[cfg(feature = "ssh")]
             Self::Ssh(client) => client.is_closed(),
         }
-    }
-
-    async fn text(&self, command: [&str; 2], subject: &str) -> Result<String, MachineError> {
-        let output = self.exec(command, &[], Privilege::User).await?;
-        str::from_utf8(&output).map(|text| text.trim_ascii().to_owned()).map_err(|source| self.malformed(subject, Some(Box::new(source))))
     }
 
     pub(crate) fn malformed(&self, subject: impl Into<String>, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
