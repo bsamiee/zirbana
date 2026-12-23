@@ -110,7 +110,7 @@ impl EngineHome<'_> {
         let socket = |version, suffix| joined(Directory::Session).join(format!("{version}.{suffix}"));
         match location {
             Location::Data => data(),
-            Location::MaintenanceLock => data().join("tend.lock"),
+            Location::MaintenanceLock => data().join("prune.lock"),
             Location::Directory(Directory::Engine) => run(Directory::Engine),
             Location::Directory(directory) => joined(directory),
             Location::Engine { version } => run(Directory::Engine).join(version).join(product!()),

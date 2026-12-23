@@ -14,6 +14,7 @@ use futures::{StreamExt, future, stream};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use validated::Validated;
@@ -180,8 +181,10 @@ async fn collect_expired(docker: &Docker, home: EngineHome<'_>, identity: &str, 
 
 async fn collect_sessions(docker: &Docker, home: EngineHome<'_>, identity: &str, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let engines = docker.engines(&NAMESPACE, identity).await.map_err(|failures| failures.into_nonempty_iter().map(DriverError::from).collect::<NEVec<_>>())?;
+    let sockets = entries(home.path(Location::Directory(Directory::Session))).await.map_err(DriverError::from)?;
+    let sockets = sockets.iter().filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock")).map(str::to_owned);
     let mut failures = Vec::new();
-    for engine in engines {
+    for engine in engines.into_iter().filter(|label| Version::parse(label).is_ok()).chain(sockets).collect::<BTreeSet<_>>() {
         match sessions::endpoint(home, &engine).try_reclaim() {
             Ok(None) => (),
             Ok(Some(_locks)) => {
