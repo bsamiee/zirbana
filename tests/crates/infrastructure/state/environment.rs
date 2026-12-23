@@ -190,7 +190,7 @@ async fn a_failed_archive_write_leaves_the_pending_release_available_for_retry()
 fn a_new_release_settles_the_work_of_the_one_it_replaces_and_keeps_provider_requests_open() -> Result<(), Box<dyn core::error::Error>> {
     let (first, second) = (Timestamp::constant(1_795_592_607, 0), Timestamp::constant(1_795_592_707, 0));
     let mut state = Snapshot::<()>::default();
-    let [replaced, current] = [first, second].map(|at| DeploymentIdentity { revision: Revision::new(at), fingerprint: at.to_string() });
+    let [replaced, current] = [(1, first), (2, second)].map(|(id, at)| DeploymentIdentity { revision: Revision { at, id: Uuid::from_u128(id) }, fingerprint: at.to_string() });
     let release = state.begin_release(replaced.clone(), OperationAction::Apply, None, first)?;
     let of = |target, action| OperationId { revision: replaced.revision, target, action };
     let machine = OperationTarget::Machine("machine:box".parse()?);

@@ -1,7 +1,7 @@
 #![feature(deref_patterns)]
 
 mod builders;
-pub mod errors;
+mod errors;
 mod python;
 mod schema;
 mod typescript;

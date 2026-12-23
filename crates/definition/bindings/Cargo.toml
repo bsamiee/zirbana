@@ -15,12 +15,10 @@ doctest = false
 bench   = false
 
 [dependencies]
-derive_more.workspace = true
 genco.workspace = true
 heck.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 nonempty-collections.workspace = true
-petgraph = { workspace = true, features = ["graphmap", "std"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

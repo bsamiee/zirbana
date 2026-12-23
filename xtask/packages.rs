@@ -1,17 +1,15 @@
 use core::error::Error;
 use std::collections::BTreeSet;
-use std::error::Report;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use itertools::Itertools;
 use jsonc_parser::cst::CstRootNode;
 use jsonc_parser::{ParseOptions, json};
-use nonempty_collections::NEVec;
 use semver::Version;
 use toml_edit::{DocumentMut, Item, TableLike, value};
 use zirbana::project::Document;
-use zirbana_bindings::{Bindings, DeclarationError, Language};
+use zirbana_bindings::{Bindings, Language};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -19,11 +17,9 @@ pub(crate) fn generate(root: &Path, version: Option<Version>) -> Result<(), Box<
     let shared = version.as_ref().map_or_else(|| env!("CARGO_PKG_VERSION").to_owned(), Version::to_string);
     version.map(|_| set_version(root, &shared)).transpose()?;
     let schema = Document::schema();
-    let failed = |errors: NEVec<DeclarationError>| errors.iter().map(Report::new).join("\n");
-    let bindings = Bindings::compile(&schema).map_err(failed)?;
+    let bindings = Bindings::compile(&schema).map_err(|errors| errors.iter().join("\n"))?;
     [Language::TypeScript, Language::Python].into_iter().try_for_each(|language| {
-        let written = bindings.render(language, &shared).map_err(failed)?;
-        let files = written.into_iter().map(|file| (folder(root, language).join(file.path), file.source)).collect::<Vec<_>>();
+        let files = bindings.render(language, &shared).into_iter().map(|file| (folder(root, language).join(file.path), file.source)).collect::<Vec<_>>();
         remove_obsolete(language, &files.iter().map(|(path, _)| path.as_path()).collect())?;
         Ok(files.iter().try_for_each(|(path, source)| fs_err::write(path, source))?)
     })

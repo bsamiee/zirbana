@@ -9546,12 +9546,10 @@ dependencies = [
 name = "zirbana-bindings"
 version = "0.0.0"
 dependencies = [
- "derive_more",
  "genco",
  "heck",
  "itertools 0.16.0",
  "nonempty-collections",
- "petgraph",
  "schemars 1.2.3",
  "serde",
  "serde_json",
