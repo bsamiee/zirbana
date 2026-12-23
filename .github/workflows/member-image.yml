@@ -9,7 +9,6 @@ on:
             - images/postgres/**
             - flake.nix
             - flake.lock
-            - crates/definition/project/images.toml
     workflow_dispatch: {}
 
 concurrency:
@@ -20,6 +19,9 @@ cache-mode: none
 
 permissions: {}
 
+env:
+    NAME: ghcr.io/${{ github.repository }}-postgres
+
 defaults:
     run:
         shell: bash
@@ -28,60 +30,15 @@ defaults:
 
 jobs:
 
-    # --- [PLAN]
-
-    plan:
-        name: Plan
-        if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-        runs-on: ubuntu-slim
-        timeout-minutes: 5
-        permissions:
-            contents: read
-        outputs:
-            image: ${{ steps.image.outputs.image }}
-        steps:
-            - name: Check out image pins with the commits before them
-              uses: actions/checkout@v7.0.1
-              timeout-minutes: &net 5
-              with:
-                  persist-credentials: false
-                  fetch-depth: 0
-                  filter: tree:0
-                  sparse-checkout: &pins crates/definition/project/images.toml
-                  sparse-checkout-cone-mode: false
-            - id: image
-              name: Read the PostgreSQL release and Linux runners, unless digests alone changed
-              timeout-minutes: *net
-              env:
-                  BEFORE: ${{ github.event.before }}
-                  PINS: *pins
-                  RUNNERS: ${{ vars.CI_RUNNERS }}
-              run: |-
-                  release() { git show "$1:$PINS" | yq -p toml -o json '.postgres | capture("^(?P<name>.+):(?P<tag>[0-9]+)@")'; }
-                  release="$(release HEAD)"
-                  [[ -z "$BEFORE" || "$(git diff --name-only "$BEFORE" HEAD)" != "$PINS" || "$(release "$BEFORE")" != "$release" ]] || {
-                    printf '### Member image plan\n\nThe PostgreSQL release and every other image source are unchanged.\n' >>"$GITHUB_STEP_SUMMARY"
-                    exit 0
-                  }
-                  mapfile -d '' -t planned < <(jq --raw-output0 '
-                    .systems = (env.RUNNERS | fromjson | keys | map(select(endswith("-linux"))))
-                    | tojson,
-                      "### Member image plan\n\n| Field | Value |\n| --- | --- |\n| Image | `\(.name):\(.tag)` |\n| Systems | `\(.systems | join(", "))` |"
-                  ' <<<"$release")
-                  wait "$!"
-                  printf 'image=%s\n' "${planned[0]}" >>"$GITHUB_OUTPUT"
-                  printf '%s\n' "${planned[1]}" >>"$GITHUB_STEP_SUMMARY"
-
     # --- [BUILD]
 
     build:
         name: Build ${{ matrix.system }}
-        needs: plan
-        if: ${{ needs.plan.outputs.image != '' }}
+        if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         strategy:
             fail-fast: false
             matrix:
-                system: ${{ fromJSON(needs.plan.outputs.image).systems }}
+                system: [x86_64-linux, aarch64-linux]
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
         timeout-minutes: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].timeout }}
         environment: &registry
@@ -91,14 +48,11 @@ jobs:
             contents: read
             id-token: write # authenticates niks3 uploads
             packages: write # pushes the platform image to GHCR by digest
-        env: &image
-            NAME: ${{ fromJSON(needs.plan.outputs.image).name }}
-            TAG: ${{ fromJSON(needs.plan.outputs.image).tag }}
         steps:
             - &checkout
               name: Check out repository
               uses: actions/checkout@v7.0.1
-              timeout-minutes: *net
+              timeout-minutes: &net 5
               with:
                   persist-credentials: false
             - &nix
@@ -110,7 +64,6 @@ jobs:
                   dev-shell: ci-regctl
             - id: cache
               name: Connect the upload service
-              if: ${{ github.ref == 'refs/heads/main' }}
               uses: Mic92/niks3-action@v1.12.0
               timeout-minutes: *net
               env:
@@ -129,7 +82,6 @@ jobs:
                   SYSTEM: &system ${{ matrix.system }}
               run: nix build --no-update-lock-file --out-link "$RUNNER_TEMP/images" ".#packages.$SYSTEM.postgres-images"
             - name: Upload both images to the Nix cache
-              if: ${{ steps.cache.outputs.binary-dir != '' }}
               background: true
               env:
                   NIKS3: ${{ steps.cache.outputs.binary-dir }}
@@ -140,7 +92,6 @@ jobs:
               env:
                   SYSTEM: *system
               run: |-
-                  mkdir "$RUNNER_TEMP/digests"
                   for stream in "$RUNNER_TEMP"/images/*; do
                     tag="${stream##*/}"
                     layout="ocidir://$RUNNER_TEMP/oci:$tag"
@@ -148,7 +99,8 @@ jobs:
                     regctl image import "$layout" "$RUNNER_TEMP/image.tar"
                     digest="$(regctl image digest "$layout")"
                     regctl image copy "$layout" "$NAME@$digest"
-                    printf '%s\n' "$digest" >"$RUNNER_TEMP/digests/$tag"
+                    mkdir -p "$RUNNER_TEMP/digests/$tag"
+                    printf '%s\n' "$digest" >"$RUNNER_TEMP/digests/$tag/$SYSTEM"
                     printf '%s • %s:%s • %s\n\n' "$SYSTEM" "$NAME" "$tag" "$digest" >>"$GITHUB_STEP_SUMMARY"
                   done
             - wait-all: true
@@ -165,7 +117,7 @@ jobs:
 
     publish:
         name: Publish the two image indexes
-        needs: [plan, build]
+        needs: build
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].timeout }}
         environment: *registry
@@ -174,8 +126,8 @@ jobs:
             attestations: write # stores provenance for the index
             id-token: write # signs provenance
             packages: write # pushes the index, its provenance, and its tag to GHCR
-        env: *image
         outputs:
+            tag: ${{ steps.index.outputs.tag }}
             digest: ${{ steps.index.outputs.digest }}
             spatial: ${{ steps.index.outputs.spatial }}
         steps:
@@ -187,19 +139,20 @@ jobs:
               timeout-minutes: *net
               with:
                   pattern: digest-*
+                  merge-multiple: true
                   path: ${{ runner.temp }}/digests
             - id: index
               name: Push the OCI index by digest
               timeout-minutes: *net
               run: |-
-                  for suffix in '' -spatial; do
-                    tag="$TAG$suffix"
-                    mapfile -t digests < <(cat "$RUNNER_TEMP"/digests/digest-*/"$tag")
+                  for platforms in "$RUNNER_TEMP"/digests/*; do
+                    tag="${platforms##*/}"
+                    mapfile -t digests < <(cat "$platforms"/*)
                     wait "$!"
                     digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
                       --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
-                    output="${suffix#-}"
-                    printf '%s=%s\n' "${output:-digest}" "$digest" >>"$GITHUB_OUTPUT"
+                    [[ "$tag" =~ ^([0-9]+)-?(.*)$ ]]
+                    printf 'tag=%s\n%s=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]:-digest}" "$digest" >>"$GITHUB_OUTPUT"
                     printf '%s:%s • %s platforms • %s\n\n' "$NAME" "$tag" "${#digests[@]}" "$digest" >>"$GITHUB_STEP_SUMMARY"
                   done
             - name: Attest image provenance
@@ -219,6 +172,7 @@ jobs:
             - name: Tag the indexes
               timeout-minutes: *net
               env:
+                  TAG: ${{ steps.index.outputs.tag }}
                   DIGEST: ${{ steps.index.outputs.digest }}
                   SPATIAL: ${{ steps.index.outputs.spatial }}
               run: |-
@@ -240,12 +194,13 @@ jobs:
             - id: pin
               name: Pin the member image to the published index
               env:
+                  TAG: ${{ needs.publish.outputs.tag }}
                   DIGEST: ${{ needs.publish.outputs.digest }}
                   SPATIAL: ${{ needs.publish.outputs.spatial }}
               run: |-
                   yq -p toml -o toml -i '
-                    .postgres |= sub("@.*$"; "@" + strenv(DIGEST)) |
-                    .postgres_spatial |= sub("@.*$"; "@" + strenv(SPATIAL))
+                    .postgres = strenv(NAME) + ":" + strenv(TAG) + "@" + strenv(DIGEST) |
+                    .postgres_spatial = strenv(NAME) + ":" + strenv(TAG) + "-spatial@" + strenv(SPATIAL)
                   ' crates/definition/project/images.toml
                   printf 'changed=%s\n' "$(git diff --name-only)" >>"$GITHUB_OUTPUT"
             - name: Open or update the pin pull request
