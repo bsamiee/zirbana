@@ -10,16 +10,15 @@ use ipnet::IpNet;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use serde_with::{DefaultOnNull, serde_as};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use zirbana_accounts::{Provider, ProviderError, http};
 
-use crate::enrollment_keys::{EnrollmentKey, EnrollmentKeySpec};
-use crate::peers::Peer;
-use crate::routes::Routes;
+use crate::peers::{EnrollmentKey, EnrollmentKeySpec, Peer};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -124,7 +123,7 @@ pub struct Tailnet {
 impl Tailnet {
     // --- [PEERS]
 
-    pub async fn peers(&self) -> Result<BTreeSet<Peer>, ProviderError> {
+    pub(crate) async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
         #[derive(Deserialize)]
         struct Listing {
             devices: Vec<Device>,
@@ -136,18 +135,18 @@ impl Tailnet {
             .collect())
     }
 
-    pub async fn delete_peer(&self, id: &str) -> Result<(), ProviderError> { self.delete(["device", id]).await }
+    pub(crate) async fn delete_peer(&self, id: &str) -> Result<(), ProviderError> { self.delete(["device", id]).await }
 
     // --- [AUTH_KEYS]
 
-    pub async fn create_auth_key(&self, spec: &EnrollmentKeySpec<'_>, tags: &BTreeSet<String>, preauthorized: bool) -> Result<EnrollmentKey, ProviderError> {
-        let tags = tags.iter().map(|tag| format!("tag:{tag}")).collect::<Vec<_>>();
-        let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": preauthorized, "reusable": false, "tags": tags });
+    pub(crate) async fn create_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
+        let tags = spec.groups.iter().map(|tag| format!("tag:{tag}")).collect::<Vec<_>>();
+        let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": true, "reusable": false, "tags": tags });
         let body = json!({ "description": spec.description, "expirySeconds": spec.seconds(PROVIDER)?, "capabilities": { "devices": { "create": device } } });
         self.write(["tailnet", &self.name, "keys"], &body).await
     }
 
-    pub async fn delete_auth_key(&self, id: &str) -> Result<(), ProviderError> { self.delete(["tailnet", &self.name, "keys", id]).await }
+    pub(crate) async fn delete_key(&self, id: &str) -> Result<(), ProviderError> { self.delete(["tailnet", &self.name, "keys", id]).await }
 
     // --- [ROUTES]
 
@@ -173,6 +172,18 @@ impl Tailnet {
         let (request, used) = self.client.request(Method::DELETE, path).await?;
         self.client.checked(&used, http::delete(PROVIDER, request).await).await
     }
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Routes {
+    #[serde(rename = "advertisedRoutes")]
+    #[serde_as(deserialize_as = "DefaultOnNull")]
+    pub advertised: BTreeSet<IpNet>,
+    #[serde(rename = "enabledRoutes")]
+    #[serde_as(deserialize_as = "DefaultOnNull")]
+    pub enabled: BTreeSet<IpNet>,
 }
 
 #[derive(Deserialize)]
