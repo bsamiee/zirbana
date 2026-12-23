@@ -274,6 +274,7 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 semver = { version = "1.0.28", default-features = false }
 
 # --- [SHELL]
+
 shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 
 # --- [TESTING]
