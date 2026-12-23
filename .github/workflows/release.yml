@@ -85,7 +85,7 @@ jobs:
     # --- [ENGINE]
 
     engine:
-        name: Engine ${{ matrix.name }}
+        name: Engine ${{ matrix.platform }}
         needs: version
         strategy:
             fail-fast: false
@@ -112,19 +112,20 @@ jobs:
             - name: Build the engine wheel
               env:
                   TARGET: ${{ matrix.target }}
-                  RID: ${{ matrix.rid }}
+                  PLATFORM: ${{ matrix.platform }}
               run: |-
+                  cp LICENSE sdks/python/zirbana
                   SECONDS=0
                   uv build --wheel sdks/python/zirbana --out-dir dist
                   duration=$SECONDS
                   read -r wheel_kib _ < <(du -sk dist/*.whl)
                   printf '### Engine build (\140%s\140)\n\n| Metric | Value |\n| --- | --- |\n| Target | \140%s\140 |\n| Duration | \140%ss\140 |\n| Wheel size | \140%s KiB\140 |\n' \
-                    "$RID" "$TARGET" "$duration" "$wheel_kib" >>"$GITHUB_STEP_SUMMARY"
+                    "$PLATFORM" "$TARGET" "$duration" "$wheel_kib" >>"$GITHUB_STEP_SUMMARY"
             - name: Upload engine wheel
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
-                  name: wheel-${{ matrix.rid }}
+                  name: wheel-${{ matrix.platform }}
                   path: dist/*.whl
                   compression-level: 0
                   if-no-files-found: error
@@ -142,7 +143,6 @@ jobs:
         env:
             VERSION: ${{ needs.version.outputs.version }}
             SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
-            ENGINE_MATRIX: ${{ needs.version.outputs.engine-matrix }}
         steps:
             - *checkout
             - parallel:
@@ -159,34 +159,35 @@ jobs:
                         path: wheels
             - name: Stage engines from their wheels and record checksums
               run: |-
-                  mkdir engines "$RUNNER_TEMP/npm-launcher"
-                  mapfile -d '' -t staged < <(jq --raw-output0 -L .github --arg version "$VERSION" --argjson matrix "$ENGINE_MATRIX" \
-                      'include "release"; package_manifests($version; $matrix.include)' sdks/typescript/zirbana/package.json)
-                  wait "$!"
-                  printf '%s\n' "${staged[0]}" >"$RUNNER_TEMP/npm-launcher/package.json"
-                  for ((at = 1; at < ${#staged[@]}; at += 3)); do
-                    rid="${staged[at]}" platform="${staged[at + 1]}"
-                    package="$RUNNER_TEMP/npm-platforms/$platform" runtime="$RUNNER_TEMP/dotnet-runtimes/$rid/native"
-                    mkdir -p "$package" "$runtime"
-                    unzip -jq "wheels/wheel-$rid/*.whl" '*.data/scripts/zirbana' -d "$package"
-                    printf '%s\n' "${staged[at + 2]}" >"$package/package.json"
-                    ln "$package/zirbana" "$runtime/zirbana"
+                  source=sdks/typescript/zirbana launcher="$RUNNER_TEMP/npm-launcher"
+                  mkdir -p engines "$launcher"
+                  for folder in wheels/*; do
+                    platform="${folder#wheels/wheel-}" package="$RUNNER_TEMP/runtimes/${platform/darwin/osx}/native"
+                    mkdir -p "$package"
+                    unzip -jq "$folder"/*.whl '*.data/scripts/zirbana' -d "$package"
                     ln "$package/zirbana" "engines/zirbana-$platform"
+                    jq -L .github --arg version "$VERSION" --arg platform "$platform" 'include "release"; platform_manifest($version; $platform)' \
+                      "$source/package.json" >"$package/package.json"
+                    cp LICENSE "$source/README.md" "$package"
                   done
+                  jq -L .github --arg version "$VERSION" 'include "release"; launcher_manifest($version; inputs)' \
+                    "$source/package.json" "$RUNNER_TEMP"/runtimes/*/native/package.json >"$launcher/package.json"
+                  cp LICENSE "$source/README.md" "$launcher"
                   (cd engines && sha256sum -- * >SHA256SUMS)
                   printf '### Staged engines\n\n\140\140\140\n%s\n\n%s\n\140\140\140\n' "$(<engines/SHA256SUMS)" "$(cd engines && wc -c zirbana-*)" >>"$GITHUB_STEP_SUMMARY"
             - name: Build TypeScript package and pack npm tarballs
               background: true
               run: |-
+                  launcher="$RUNNER_TEMP/npm-launcher"
                   mkdir -p npm-tarballs/platforms npm-tarballs/main
-                  npm pack "$RUNNER_TEMP"/npm-platforms/*/ --pack-destination npm-tarballs/platforms
+                  npm pack "$RUNNER_TEMP"/runtimes/*/native/ --pack-destination npm-tarballs/platforms
                   pnpm install --frozen-lockfile
-                  pnpm exec tsc --project sdks/typescript/zirbana --noEmit false --outDir "$RUNNER_TEMP/npm-launcher/dist"
-                  cp LICENSE sdks/typescript/zirbana/README.md "$RUNNER_TEMP/npm-launcher"
-                  npm pack "$RUNNER_TEMP/npm-launcher" --pack-destination npm-tarballs/main
+                  pnpm exec tsc --project sdks/typescript/zirbana --noEmit false --outDir "$launcher/dist"
+                  find "$launcher/dist" -name '*.d.ts' -exec sed -Ei "s#((from |import\()['\"]\.[^'\"]+)\.ts(['\"])#\1.js\3#g" {} +
+                  npm pack "$launcher" --pack-destination npm-tarballs/main
             - name: Pack NuGet package
               background: true
-              run: dotnet pack sdks/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/dotnet-runtimes" --output nuget-packages
+              run: dotnet pack sdks/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/runtimes" --output nuget-packages
             - wait-all: true
             - name: Upload engine release assets
               uses: actions/upload-artifact@v7.0.2
