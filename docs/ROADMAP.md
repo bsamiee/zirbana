@@ -12,7 +12,6 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 
 | [INDEX] | [BEHAVIOR]                                                                      | [HOME]                                      | [CORRECT_BEHAVIOR]                                         |
 | :-----: | :------------------------------------------------------------------------------ | :------------------------------------------ | :--------------------------------------------------------- |
-|  [01]   | Pruning reads a Docker label as a path and removes objects outside its sessions | `deployment/development`                    | Labels are validated, and stale sockets are removed        |
 |  [02]   | Requests recorded and never sent stay pending forever                           | `deployment/machines`                       | Send again, look up or stop by the provider's guarantee    |
 |  [03]   | Routes load before their DNS records exist, and the first certificate fails     | `deployment/routes`                         | Records are confirmed before a certificate is requested    |
 |  [04]   | Backup timers run on the computer that applied                                  | `deployment/backups`                        | Timers run where the data is                               |
@@ -21,16 +20,12 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
 |  [08]   | Created networks lack a gateway on AWS and an ingress rule on Google Cloud      | `networking/virtual-networks`               | Created machines are reachable                             |
 |  [09]   | Index builds of a schema change end after five minutes                          | `deployment/services`                       | Builds run until they finish                               |
-|  [11]   | Release identity digests report text                                            | `deployment/releases`                       | Identity digests the resolved model                        |
 |  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
-|  [16]   | Pinned Traefik and Zitadel images have published advisories                     | `deployment/services`                       | Pins with a published advisory are replaced                |
 |  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal           | `databases/postgres`                        | Hosted servers take the plan self-hosted ones take         |
 |  [19]   | Connection reserve and temporary file share are fixed                           | `databases/postgres`                        | Both are fields with a stated default                      |
 |  [23]   | Telemetry queries decode every batch and hold every duration in memory          | `observability/telemetry`                   | Queries read columns, and durations are histograms         |
-|  [24]   | Partition size and message limits are fixed                                     | `messaging/jobs`, `observability/telemetry` | Each is a field with a stated default                      |
-|  [25]   | Containers with a lifetime of zero are accepted                                 | `containers/docker`                         | Zero is refused                                            |
-|  [26]   | Python project names holding a NUL reach a build                                | `containers/build`                          | Names are refused with their file                          |
+|  [24]   | Request and response limits of telemetry exports are fixed                      | `observability/telemetry`                   | Both are fields with a stated default                      |
 
 ## [02]-[FOUNDATION]
 
