@@ -1365,6 +1365,8 @@ class VirtualNetwork(TypedDict):
     blocks: Sequence[IpNet]
     """Disjoint IPv4 or IPv6 CIDR blocks in this routing domain."""
     name: str
+    operators: NotRequired[Sequence[IpNet]]
+    """Ranges that reach SSH on machines of a network this environment creates: the address of the computer applying unless stated."""
     peers: NotRequired[Sequence[str]]
     """Other networks in this environment with an explicit peering relationship. One declaration owns each pair."""
     provider: NotRequired[NetworkProvider | None]
@@ -1853,8 +1855,8 @@ def subnet(cidr: IpNet, /, *, existing: str | None | EllipsisType = ..., locatio
 def telemetry(endpoint: Endpoint, /, *, logs: Exporter | None | EllipsisType = ..., metrics: Exporter | None | EllipsisType = ..., protocol: OtlpProtocol | None | EllipsisType = ..., request: Size | None | EllipsisType = ..., response: Size | None | EllipsisType = ..., traces: Exporter | None | EllipsisType = ...) -> Telemetry:
     return zirbana.values.written({"endpoint": endpoint, **({"logs": logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"request": request} if not (isinstance(request, EllipsisType)) else {}), **({"response": response} if not (isinstance(response, EllipsisType)) else {}), **({"traces": traces} if not (isinstance(traces, EllipsisType)) else {})})
 
-def vpc(name: str, blocks: Sequence[IpNet], /, *, peers: Sequence[str] | None = None, provider: NetworkProvider | None | EllipsisType = ..., subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
-    return zirbana.values.written({"name": name, "blocks": blocks, **({"peers": peers} if not (peers is None) else {}), **({"provider": provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
+def vpc(name: str, blocks: Sequence[IpNet], /, *, operators: Sequence[IpNet] | None = None, peers: Sequence[str] | None = None, provider: NetworkProvider | None | EllipsisType = ..., subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
+    return zirbana.values.written({"name": name, "blocks": blocks, **({"operators": operators} if not (operators is None) else {}), **({"peers": peers} if not (peers is None) else {}), **({"provider": provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
 
 def external_zone(domain: str, /) -> ZoneExternalZone:
     """An externally managed domain, observed through DNS without a provider credential.

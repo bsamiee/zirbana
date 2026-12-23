@@ -51,6 +51,17 @@ fn zone_identity_refuses_an_invalid_kind_or_domain(#[case] zone: &str) {
     assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone.to_owned() }), "zone: {zone:?}");
 }
 
+#[rstest]
+#[case::adopted(r#"{"aws.vpc":{"region":"us-west-2","existing":"vpc-0a1b2c3d"}}"#)]
+#[case::without_a_firewall(r#"{"digitalocean.vpc":{"region":"sfo3"}}"#)]
+fn operators_are_refused_on_a_network_the_engine_does_not_filter(#[case] provider: &str) -> Result<(), Refusal> {
+    let text = production(&format!(r#""networks":[{{"name":"main","blocks":["10.20.0.0/16"],"operators":["203.0.113.0/24"],"provider":{provider}}}]"#));
+    let network = Subject::Network(Name::try_new("main")?);
+    let want = [Refusal::Unhonored { subject: Box::new(network), field: Field::Operators, by: By::Unfiltered, within: Box::new(thing(Kind::Environment, "production")?) }];
+    assert_refusals(&text, checked, &want, "SSH ranges nothing would apply");
+    Ok(())
+}
+
 #[test]
 fn backups_require_their_own_destination_even_when_apps_use_object_storage() -> Result<(), Refusal> {
     let text = backend(

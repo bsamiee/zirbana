@@ -89,7 +89,9 @@ impl Pair<Networks> {
 
     async fn requested<'pair>(&self, requester: &'pair Side<Networks>, accepter: &'pair Side<Networks>) -> Result<Vec<Connection<'pair>>, ProviderError> {
         let (source, target) = (self.region(requester)?, self.region(accepter)?);
-        let is_within = |info: Option<&VpcPeeringConnectionVpcInfo>, region: &str| info.and_then(VpcPeeringConnectionVpcInfo::region).is_none_or(|actual| actual == region);
+        let is_side = |info: Option<&VpcPeeringConnectionVpcInfo>, side: &Side<Networks>, region: &str| {
+            info.is_some_and(|info| info.vpc_id() == Some(&side.network.id) && info.region().is_none_or(|actual| actual == region))
+        };
         let found: Vec<VpcPeeringConnection> = requester
             .networks
             .client
@@ -114,7 +116,7 @@ impl Pair<Networks> {
                             | VpcPeeringConnectionStateReasonCode::Failed
                     )
                 );
-                !is_ended && is_within(native.requester_vpc_info(), source) && is_within(native.accepter_vpc_info(), target)
+                !is_ended && is_side(native.requester_vpc_info(), requester, source) && is_side(native.accepter_vpc_info(), accepter, target)
             })
             .map(|native| Connection { native, requester, accepter })
             .collect())

@@ -69,8 +69,6 @@ pub enum OperationTarget {
     Gateway(Id<{ Kind::Machine }>),
     #[display("guest forwarding on {_0}")]
     GuestForwarding(Id<{ Kind::Machine }>),
-    #[display("firewall for {_0}")]
-    Firewall(Id<{ Kind::Machine }>),
     #[display("overlay membership of {_0}")]
     Overlay(Id<{ Kind::Machine }>),
     #[display("managed database {_0}")]
@@ -99,6 +97,8 @@ pub enum OperationTarget {
     Network { machine: Id<{ Kind::Machine }>, engine: String, identity: String },
     #[display("virtual network {_0}")]
     VirtualNetwork(Name),
+    #[display("internet access of {_0}")]
+    InternetAccess(Name),
     #[display("subnet {network}/{subnet}")]
     Subnet { network: Name, subnet: IpNet },
     #[display("peering between {network} and {peer}")]
@@ -335,7 +335,6 @@ impl Operation {
             | OperationTarget::Retirement(machine)
             | OperationTarget::Gateway(machine)
             | OperationTarget::GuestForwarding(machine)
-            | OperationTarget::Firewall(machine)
             | OperationTarget::Overlay(machine)
             | OperationTarget::Ingress(machine)
             | OperationTarget::Process { machine, .. }

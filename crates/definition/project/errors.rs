@@ -211,6 +211,8 @@ pub enum Field {
     NatUplink,
     #[display("a route's gateway machine")]
     Gateway,
+    #[display("`operators`")]
+    Operators,
     #[display("PostgreSQL configuration")]
     Postgres,
     #[display("a `keep.start`")]
@@ -377,6 +379,8 @@ pub enum By {
     AssetLocality,
     #[display("which is outside its provider's network or credential scope")]
     NetworkMember,
+    #[display("which needs a network this environment creates at AWS, Azure or Google Cloud")]
+    Unfiltered,
     #[display("which needs a subnet at a different IPv4 prefix")]
     UplinkSubnet,
     #[display("which needs an IPv4 subnet")]

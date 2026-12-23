@@ -12,9 +12,9 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Reference, Resource, Revision, identified_url, resource_url};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Machine, NextHop, Route, RouteChange, RouteTable, TableAttachment, TableIdentity};
+use super::{Machine, NextHop, Route, RouteChange, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
 use crate::networks::azure::{Networks, Subnet, is_ready, missing, refused, submit};
-use crate::networks::prefix_name;
+use crate::networks::{Network, prefix_name};
 use crate::operations::{Operation, Outcome};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -69,7 +69,7 @@ impl Routes {
             Some(NextHop::Address(address)) => Some(json!({
                 "properties": { "addressPrefix": destination, "nextHopIpAddress": address, "nextHopType": "VirtualAppliance" }
             })),
-            Some(NextHop::Interface(_) | NextHop::Peering(_)) => return Err(refused(owner, "a virtual appliance route requires an IP address")),
+            Some(NextHop::Interface(_) | NextHop::Machine(_) | NextHop::NatGateway(_) | NextHop::Peering(_)) => return Err(refused(owner, "a virtual appliance route requires an IP address")),
             None if current.is_none() => return Ok(Outcome::Ready(None)),
             None => None,
         };
@@ -168,7 +168,9 @@ impl Routes {
 
     // --- [NEXT_HOPS]
 
-    pub(super) async fn next_hop(&self, machine: Machine<'_>, gateway: &str, prefix: IpNet) -> Result<NextHop, ProviderError> {
+    pub(super) async fn next_hop(&self, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<NextHop, ProviderError> {
+        let prefix = gateway_prefix(PROVIDER, &self.subnet, machine, gateway, destination)?;
+        let gateway = gateway.id.as_str();
         let (client, subscription) = (&self.networks.client, self.networks.subscription.as_str());
         gateway
             .rsplit_once("/subnets/")

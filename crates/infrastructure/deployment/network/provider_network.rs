@@ -1,73 +1,42 @@
-use std::collections::BTreeSet;
-
-use backon::{BackoffBuilder, ExponentialBuilder};
-use ipnet::{IpNet, Ipv4Net};
-use tokio::time::sleep;
+use ipnet::IpNet;
 use uuid::Uuid;
 use zirbana::network::{Provider, Subnet, Vpc};
-use zirbana_accounts::{Progress, ProviderError};
-use zirbana_virtual_networks::internet_access::Ingress;
+use zirbana_accounts::ProviderError;
+use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::networks::{self, Lookup, NetworkSpec, Networks, SubnetSpec, prefix_name};
-use zirbana_virtual_networks::routes::{Routes, digitalocean};
-use zirbana_virtual_networks::{Operation, Outcome};
+use zirbana_virtual_networks::routes::Routes;
 
-use super::refuse;
 use crate::DeploymentError;
-use crate::accounts::{AccountError, Accounts};
+use crate::accounts::Accounts;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(super) struct ProviderNetwork<'definition> {
     pub(super) networks: Networks,
-    declared: &'definition Vpc,
-    owner: String,
+    pub(super) declared: &'definition Vpc,
+    pub(super) owner: String,
+    pub(super) spec: NetworkSpec,
 }
 
 impl<'definition> ProviderNetwork<'definition> {
-    pub(super) async fn open(accounts: &Accounts, declared: &'definition Vpc, owner: String) -> Result<Option<Self>, AccountError> {
-        match &declared.provider {
-            Some(provider) => Ok(Some(Self { networks: accounts.networks(provider, &owner).await?, declared, owner })),
-            None => Ok(None),
+    pub(super) async fn open(accounts: &Accounts, declared: &'definition Vpc, owner: String) -> Result<Option<Self>, DeploymentError> {
+        let Some(provider) = &declared.provider else { return Ok(None) };
+        let spec = NetworkSpec { prefixes: declared.blocks.iter().copied().collect(), subnets: declared.subnets.iter().map(|subnet| subnet.cidr).collect() };
+        let networks = accounts.networks(provider, &owner).await?;
+        if provider.existing().is_none() {
+            networks.check(&spec)?;
         }
+        Ok(Some(Self { networks, declared, owner, spec }))
     }
 
-    pub(super) const fn provider(&self) -> zirbana_accounts::Provider { self.networks.provider() }
-
-    pub(super) fn existing(&self) -> Option<&'definition str> {
-        match self.declared.provider.as_ref()? {
-            Provider::Aws { existing, .. } | Provider::Azure { existing, .. } | Provider::Digitalocean { existing, .. } | Provider::Google { existing, .. } => existing.as_deref(),
-        }
-    }
-
-    pub(super) fn check(&self) -> Result<(), DeploymentError> {
-        if self.existing().is_none() {
-            self.networks.check(&self.spec())?;
-        }
-        match self.declared.subnets.iter().flat_map(|subnet| &subnet.routes).find(|route| matches!((&self.networks, route.to), (Networks::Digitalocean(_), IpNet::V6(_)))) {
-            Some(route) => Err(refuse(&self.declared.name, format!("the provider cannot reconcile subnet-scoped route {}", route.to))),
-            None => Ok(()),
-        }
-    }
+    pub(super) fn existing(&self) -> Option<&'definition str> { self.declared.provider.as_ref().and_then(Provider::existing) }
 
     pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> { self.networks.read(self.existing().map_or(Lookup::Owner(&self.owner), Lookup::Id)).await }
 
-    pub(super) async fn create(&self, request: Uuid) -> Result<Outcome<networks::Network>, ProviderError> { self.networks.create(&self.spec(), &self.owner, request).await }
+    pub(super) async fn create(&self, request: Uuid) -> Result<Outcome<networks::Network>, ProviderError> { self.networks.create(&self.spec, &self.owner, request).await }
 
-    pub(super) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
-
-    pub(super) async fn enable_internet_access(&self, network: &networks::Network, tcp_ports: BTreeSet<u16>) -> Result<(), ProviderError> {
-        let ingress = Ingress { sources: BTreeSet::from([Ipv4Net::default()]), tcp_ports, udp_ports: BTreeSet::new() };
-        while let Some(operation) = self.networks.enable_internet_access(network, &self.spec(), &ingress, &self.owner, Uuid::new_v4()).await? {
-            let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
-            while self.status(&operation).await? == Progress::Pending {
-                sleep(delays.next().unwrap_or_default()).await;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn matches(&self, network: &networks::Network) -> bool { self.networks.matches(&self.spec(), network) }
+    pub(super) fn matches(&self, network: &networks::Network) -> bool { self.networks.matches(&self.spec, network) }
 
     pub(super) fn subnet<'network>(&'network self, parent: &'network networks::Network, declared: &'network Subnet) -> ProviderSubnet<'network> {
         ProviderSubnet {
@@ -78,7 +47,7 @@ impl<'definition> ProviderNetwork<'definition> {
         }
     }
 
-    fn spec(&self) -> NetworkSpec { NetworkSpec { prefixes: self.declared.blocks.iter().copied().collect(), subnets: self.declared.subnets.iter().map(|subnet| subnet.cidr).collect() } }
+    pub(super) fn declared_subnet(&self, prefix: IpNet) -> Option<&'definition Subnet> { self.declared.subnets.iter().find(|subnet| subnet.cidr == prefix) }
 }
 
 #[derive(Debug)]
@@ -96,18 +65,7 @@ impl ProviderSubnet<'_> {
 
     pub(super) async fn create(&self, request: Uuid) -> Result<Outcome<networks::Network>, ProviderError> { self.networks.create_subnet(&self.spec, &self.owner, request).await }
 
-    pub(super) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
-
     pub(super) fn matches(&self, subnet: &networks::Network) -> bool { subnet.prefixes.iter().eq([&self.spec.prefix]) }
 
-    pub(super) fn routes(&self, subnet: &networks::Network) -> Option<Routes> { Routes::of(self.networks, self.spec.parent, subnet, &self.owner) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn droplet_routes(networks: &Networks, network: &networks::Network, subnet: &networks::Network) -> Result<Option<digitalocean::Routes>, ProviderError> {
-    match networks {
-        Networks::Digitalocean(networks) => digitalocean::Routes::new(networks.client.clone(), &network.id, &subnet.id).map(Some),
-        _ => Ok(None),
-    }
+    pub(super) fn routes(&self, subnet: &networks::Network) -> Routes { Routes::of(self.networks, self.spec.parent, subnet, &self.owner) }
 }

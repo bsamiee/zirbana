@@ -44,6 +44,7 @@ use crate::development::guest;
 use crate::host::{Host, Run, processors};
 use crate::inventory::{inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
+use crate::network::Topology;
 use crate::ownership::{checkout, home_identity, project};
 use crate::report::{Local, Plan};
 use crate::services::assembly::PartLifetime;
@@ -93,6 +94,7 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
 pub struct Proposal<'project> {
     plan: Plan,
     deployment: Option<Deployment<'project>>,
+    opening: Option<Opening<'project>>,
 }
 
 impl core::fmt::Debug for Proposal<'_> {
@@ -111,11 +113,30 @@ impl<'project> Proposal<'project> {
     pub const fn report(&self) -> &Plan { &self.plan }
 
     pub async fn apply(self, run: &mut Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
-        match self.deployment {
-            Some(deployment) => Box::pin(crate::remote::apply(run, self.plan, deployment, promotion)).await,
-            None => Err(DeploymentError::PartialPlan(Box::new(self.plan))),
+        let (Self { plan, deployment, .. }, promotion) = match self.opening {
+            Some(opening) => {
+                let promotion = crate::remote::admit_operators(run, &self.plan, &opening, promotion).await?;
+                let Opening { document, named, host, bound, .. } = opening;
+                let deadline = run.deadline();
+                (run.bounded(async || Box::pin(observe(document, named, host, bound, deadline)).await).await?, promotion)
+            }
+            None => (self, promotion),
+        };
+        match deployment {
+            Some(deployment) => Box::pin(crate::remote::apply(run, plan, deployment, promotion)).await,
+            None => Err(DeploymentError::PartialPlan(Box::new(plan))),
         }
     }
+}
+
+pub(crate) struct Opening<'project> {
+    pub document: &'project Document,
+    pub named: &'project Environment,
+    pub host: &'project Host,
+    pub bound: NonZero<usize>,
+    pub held: crate::accounts::Secrets,
+    pub native: bool,
+    pub basis: StateBasis,
 }
 
 pub(crate) struct Deployment<'project> {
@@ -265,6 +286,7 @@ async fn observe<'project>(
         }
     };
     let project = project(&document.backend, named.id.name());
+    let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
     let (machines, assets, networks) = tokio::join!(
         inventory.observe_machines(reached, &placement, &project, bound),
         async {
@@ -273,7 +295,7 @@ async fn observe<'project>(
                 None => Vec::new(),
             }
         },
-        crate::network::observe(&document.backend, named, &accounts, state.as_ref(), bound),
+        topology.observe(state.as_ref(), bound),
     );
     inventory.connectivity = networks
         .into_iter()
@@ -325,9 +347,13 @@ async fn observe<'project>(
         None => Plan::unplaced(document, named, &placement, observed, inventory),
     };
     plan.record_inputs(basis, input.as_ref(), &schemas);
-    let deployment =
-        assigned.zip(basis).filter(|_| !plan.partial()).map(|(chosen, basis)| Deployment { document, named, host, bound, input, schemas, native, basis, images, placement: chosen, held, machines });
-    Ok(Proposal { plan, deployment })
+    let excluded = plan.inventory().is_some_and(crate::inventory::Inventory::excludes_operators);
+    let (deployment, opening) = match (assigned, basis) {
+        (Some(chosen), Some(basis)) if !plan.partial() => (Some(Deployment { document, named, host, bound, input, schemas, native, basis, images, placement: chosen, held, machines }), None),
+        (_, Some(basis)) if excluded => (None, Some(Opening { document, named, host, bound, held, native, basis })),
+        _ => (None, None),
+    };
+    Ok(Proposal { plan, deployment, opening })
 }
 
 pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {

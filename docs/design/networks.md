@@ -32,6 +32,7 @@ environment('regulated', {
 |  [04]   | `egress`     | `fixed` sends outbound traffic from reserved addresses       | Each machine's own address |
 |  [05]   | `endpoints`  | Provider services reached privately (`s3`, `secretsmanager`) | None                       |
 |  [06]   | `allow`      | Ranges admitted to a process no route serves                 | None                       |
+|  [07]   | `operators`  | Ranges reaching SSH on machines outside the network          | This computer's address    |
 
 ## [02]-[PROVIDER_NETWORKS]
 
@@ -90,7 +91,10 @@ environment('regulated', {
 
 - Routes, resource use, operator access and probes derive every rule. Rules apply at the provider and in each host's `nftables`
 - Public inbound is 80 and 443 on machines serving routes, and each TCP route's port
-- SSH accepts the operator's address until a machine joins its network, then that network alone
+- SSH accepts `operators` until a machine joins its network, then that network alone
+- Unstated, `operators` is the public address of the computer applying, read from the RIPE NCC
+- Plans list each rule they open, keep or close. Rules of another owner stay, and plans list them
+- Applying from another address opens SSH to it first, then plans the machines behind it
 - Machines from a provider without a firewall have host rules alone, which the plan states
 - `allow: [{ from: '198.51.100.0/24', to: api.processes.sync }]` admits a partner to a port with no route
 

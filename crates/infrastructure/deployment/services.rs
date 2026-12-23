@@ -318,7 +318,7 @@ impl<'definition> Services<'definition> {
         let (formed, members): (Vec<_>, Vec<_>) = formed.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
         let (flags, upload) = fronted(&formed)?;
         let mut parts = assembly::parts(self.project, formed, containers, daemon, &flags, &upload, lifetime)?;
-        private.map(|private| private.publish(&mut parts, self.entries.iter().map(|part| (part.source.name(), part.source.category)), record, &observed)).transpose()?;
+        private.inspect(|private| private.publish(&mut parts, self.entries.iter().map(|part| (part.source.name(), part.source.category)), record, &observed));
         let reloads = postgres::configure(docker, &mut parts, &mut observed, servers, self.bound).await?;
         observed.retained_containers.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
         let origin = ingress.and_then(|scope| Some((scope.origin?, scope.routed)));

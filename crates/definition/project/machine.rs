@@ -187,6 +187,17 @@ pub enum ProviderLocation<'machine> {
     Incus { endpoint: &'machine incus::Endpoint, project: &'machine str },
 }
 
+impl<'machine> ProviderLocation<'machine> {
+    #[must_use]
+    pub const fn zone(self) -> Option<&'machine str> {
+        match self {
+            Self::Aws { zone, .. } | Self::Azure { zone, .. } => zone,
+            Self::Google { zone, .. } => Some(zone),
+            Self::Digitalocean { .. } | Self::Hostinger { .. } | Self::Incus { .. } => None,
+        }
+    }
+}
+
 // --- [SERVERS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

@@ -1,66 +1,80 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::TryStreamExt;
 use google_cloud_compute_v1::client::Firewalls;
 use google_cloud_compute_v1::model::Firewall;
-use google_cloud_compute_v1::model::firewall::Allowed;
+use google_cloud_compute_v1::model::firewall::{Allowed, Direction};
 use google_cloud_gax::options::RequestOptionsBuilder;
+use google_cloud_gax::paginator::ItemPaginator;
+use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::{Location, optional};
+use zirbana_accounts::google::Location;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::Ingress;
-use crate::networks::google::{Networks, refused};
-use crate::networks::{Network, NetworkSpec, is_same};
+use super::{IngressRule, InternetAccess};
+use crate::networks::google::Networks;
+use crate::networks::{Network, NetworkSpec, is_same, prefix_name};
 use crate::operations::Operation;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+type Traffic = (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Networks {
-    pub(super) async fn enable_internet_access(&self, network: &Network, spec: &NetworkSpec, ingress: &Ingress, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let admitted = |protocol: &str, ports: &BTreeSet<u16>| (protocol.to_owned(), ports.iter().map(u16::to_string).collect::<BTreeSet<_>>());
-        let public = [admitted("tcp", &ingress.tcp_ports), admitted("udp", &ingress.udp_ports)].into_iter().filter(|(_, ports)| !ports.is_empty()).collect();
-        let internal = spec.prefixes.iter().filter(|prefix| prefix.addr().is_ipv4()).map(ToString::to_string).collect();
-        let external = ingress.sources.iter().map(ToString::to_string).collect();
-        let desired = [(internal_name(owner), internal, BTreeMap::from([("all".to_owned(), BTreeSet::new())])), (owner.to_owned(), external, public)];
+    pub(super) async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
+        let held = self.rules(&self.firewalls().await?, network).await?;
+        let internal = internal_name(owner);
+        let is_internal = |rule: &Firewall| rule.name.as_ref() == Some(&internal);
+        let (managed, unmanaged): (Vec<_>, Vec<_>) = held.iter().filter(|rule| !is_internal(rule)).partition(|rule| is_owned(rule, owner));
+        let ready = held.iter().any(|rule| is_internal(rule) && traffic(rule) == Some(within(spec))) && managed.iter().all(|rule| admitted(rule).is_some());
+        let ingress = |rules: Vec<&Firewall>| rules.into_iter().filter_map(admitted).flatten().collect();
+        Ok(InternetAccess { ready, ingress: ingress(managed), unmanaged: ingress(unmanaged) })
+    }
+
+    pub(super) async fn enable_internet_access(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let firewalls = self.firewalls().await?;
-        for (name, sources, traffic) in desired {
-            let found = self.firewall(&firewalls, &name, owner).await?;
+        let mut held = self.rules(&firewalls, network).await?.into_iter().filter(|rule| is_owned(rule, owner)).filter_map(|rule| Some((rule.name.clone()?, rule))).collect::<BTreeMap<_, _>>();
+        let public = ingress.iter().map(|rule| (rule.source, (rule.protocol.to_string(), rule.port.to_string()))).into_group_map();
+        let public =
+            public.into_iter().map(|(source, ports)| (prefix_name(owner, source), (BTreeSet::from([source.to_string()]), ports.into_iter().into_grouping_map().collect().into_iter().collect())));
+        for (name, desired) in iter::chain([(internal_name(owner), within(spec))], public) {
+            let found = held.remove(&name);
+            if found.as_ref().and_then(traffic).as_ref() == Some(&desired) {
+                continue;
+            }
+            let (sources, traffic) = desired;
+            let allowed = traffic.into_iter().map(|(protocol, ports)| Allowed::new().set_ip_protocol(protocol).set_ports(ports));
+            let body = Firewall::new().set_name(&name).set_description(owner).set_network(&network.id).set_source_ranges(sources).set_allowed(allowed);
             let request = Uuid::new_v5(&request, name.as_bytes());
             let answer = match found {
-                Some(held) if is_same(Provider::Google, held.network.as_deref().unwrap_or_default(), &network.id) && admits(&held, &sources, &traffic) => continue,
-                None if sources.is_empty() || traffic.is_empty() => continue,
-                Some(_) if sources.is_empty() || traffic.is_empty() =>
-                    firewalls.delete().set_project(&self.project).set_firewall(&name).set_request_id(request.to_string()).with_idempotency(true).send().await,
-                found => {
-                    let allowed = traffic.into_iter().map(|(protocol, ports)| Allowed::new().set_ip_protocol(protocol).set_ports(ports));
-                    let body = Firewall::new().set_name(&name).set_description(owner).set_network(&network.id).set_source_ranges(sources).set_allowed(allowed);
-                    match found {
-                        Some(_) => firewalls.update().set_project(&self.project).set_firewall(&name).set_request_id(request.to_string()).with_idempotency(true).set_body(body).send().await,
-                        None => firewalls.insert().set_project(&self.project).set_request_id(request.to_string()).with_idempotency(true).set_body(body).send().await,
-                    }
-                }
+                Some(_) => firewalls.update().set_project(&self.project).set_firewall(&name).set_request_id(request.to_string()).with_idempotency(true).set_body(body).send().await,
+                None => firewalls.insert().set_project(&self.project).set_request_id(request.to_string()).with_idempotency(true).set_body(body).send().await,
             };
             return self.submitted(Location::Global, &name, request, answer, "change the network's firewall rule").map(|(operation, _)| Some(operation));
         }
-        Ok(None)
+        self.delete_rule(&firewalls, held.into_keys().next(), request).await
     }
 
-    pub(super) async fn disable_internet_access(&self, _: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    pub(super) async fn disable_internet_access(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let firewalls = self.firewalls().await?;
-        for name in [owner.to_owned(), internal_name(owner)] {
-            if self.firewall(&firewalls, &name, owner).await?.is_some() {
-                let request = Uuid::new_v5(&request, name.as_bytes());
-                let answer = firewalls.delete().set_project(&self.project).set_firewall(&name).set_request_id(request.to_string()).with_idempotency(true).send().await;
-                return self.submitted(Location::Global, &name, request, answer, "delete the network's firewall rule").map(|(operation, _)| Some(operation));
-            }
-        }
-        Ok(None)
+        let held = self.rules(&firewalls, network).await?.into_iter().find(|rule| is_owned(rule, owner));
+        self.delete_rule(&firewalls, held.and_then(|rule| rule.name), request).await
     }
 
-    async fn firewall(&self, firewalls: &Firewalls, name: &str, owner: &str) -> Result<Option<Firewall>, ProviderError> {
-        let found = optional(firewalls.get().set_project(&self.project).set_firewall(name).send().await, "read the network's firewall rule")?;
-        found.as_ref().is_none_or(|held| held.description.as_deref() == Some(owner)).ok_or_else(|| refused(name, "the firewall rule belongs to a different owner"))?;
-        Ok(found)
+    async fn rules(&self, firewalls: &Firewalls, network: &Network) -> Result<Vec<Firewall>, ProviderError> {
+        let listed =
+            firewalls.list().set_project(&self.project).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(Provider::Google, "list the network's firewall rules"))?;
+        Ok(listed.into_iter().filter(|rule| rule.network.as_deref().is_some_and(|link| is_same(Provider::Google, link, &network.id))).collect())
+    }
+
+    async fn delete_rule(&self, firewalls: &Firewalls, name: Option<String>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let Some(name) = name else { return Ok(None) };
+        let request = Uuid::new_v5(&request, name.as_bytes());
+        let answer = firewalls.delete().set_project(&self.project).set_firewall(&name).set_request_id(request.to_string()).with_idempotency(true).send().await;
+        self.submitted(Location::Global, &name, request, answer, "delete the network's firewall rule").map(|(operation, _)| Some(operation))
     }
 
     async fn firewalls(&self) -> Result<Firewalls, ProviderError> { self.client.open(async |credentials| Firewalls::builder().with_credentials(credentials).build().await).await }
@@ -68,7 +82,22 @@ impl Networks {
 
 fn internal_name(owner: &str) -> String { format!("{owner}-internal") }
 
-fn admits(held: &Firewall, sources: &BTreeSet<String>, traffic: &BTreeMap<String, BTreeSet<String>>) -> bool {
-    let allowed = held.allowed.iter().map(|allowed| (allowed.ip_protocol.clone().unwrap_or_default(), allowed.ports.iter().cloned().collect())).collect::<BTreeMap<_, _>>();
-    held.disabled != Some(true) && held.source_ranges.iter().collect::<BTreeSet<_>>().iter().copied().eq(sources) && allowed == *traffic
+fn is_owned(rule: &Firewall, owner: &str) -> bool { rule.description.as_deref() == Some(owner) }
+
+fn within(spec: &NetworkSpec) -> Traffic { (spec.prefixes.iter().filter(|prefix| prefix.addr().is_ipv4()).map(ToString::to_string).collect(), BTreeMap::from([("all".to_owned(), BTreeSet::new())])) }
+
+fn traffic(rule: &Firewall) -> Option<Traffic> {
+    let applies = rule.disabled != Some(true) && rule.direction.as_ref().is_none_or(|direction| *direction == Direction::Ingress) && rule.denied.is_empty() && rule.target_tags.is_empty();
+    let allowed = rule.allowed.iter().map(|allowed| (allowed.ip_protocol.clone().unwrap_or_default(), allowed.ports.iter().cloned().collect()));
+    applies.then(|| (rule.source_ranges.iter().cloned().collect(), allowed.collect()))
+}
+
+fn admitted(rule: &Firewall) -> Option<Vec<IngressRule>> {
+    let (sources, traffic) = traffic(rule)?;
+    traffic
+        .iter()
+        .flat_map(|(protocol, ports)| {
+            ports.iter().cartesian_product(&sources).map(move |(port, source)| Some(IngressRule { protocol: protocol.parse().ok()?, port: port.parse().ok()?, source: source.parse().ok()? }))
+        })
+        .collect()
 }

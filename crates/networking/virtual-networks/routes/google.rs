@@ -3,6 +3,7 @@ use core::net::IpAddr;
 use std::collections::BTreeMap;
 
 use futures::TryStreamExt;
+use futures::future::join_all;
 use google_cloud_compute_v1::client;
 use google_cloud_compute_v1::model::instance::Status;
 use google_cloud_compute_v1::model::route::{RouteStatus, RouteType};
@@ -15,9 +16,9 @@ use uuid::Uuid;
 use zirbana_accounts::google::{Location, optional, resource_path};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Machine, NextHop, Route, RouteChange, RouteTable, TableIdentity};
+use super::{Machine, NextHop, Route, RouteChange, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
 use crate::networks::google::{Networks, missing, refused};
-use crate::networks::is_same;
+use crate::networks::{Network, is_same};
 use crate::operations::{Operation, Outcome};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -102,7 +103,8 @@ impl Routes {
         let address = match (next_hop, current.as_slice()) {
             (None, []) => return Ok(Outcome::Ready(None)),
             (None, [.., last]) => return self.remove(&client, &last.route, change, request).await,
-            (Some(NextHop::Interface(_) | NextHop::Peering(_)), _) => return Err(refused(&self.owner, "a static route needs an assigned next hop address")),
+            (Some(NextHop::Interface(_) | NextHop::Machine(_) | NextHop::NatGateway(_) | NextHop::Peering(_)), _) =>
+                return Err(refused(&self.owner, "a static route needs an assigned next hop address")),
             (Some(NextHop::Address(_)), [only]) if only.route.ready && only.route.next_hop.as_ref() == next_hop => return Ok(Outcome::Ready(Some(only.route.clone()))),
             (Some(NextHop::Address(address)), _) => address,
         };
@@ -181,50 +183,52 @@ impl Routes {
 
     // --- [NETWORK_TAGS]
 
-    pub async fn is_tagged(&self, machine: Machine<'_>) -> Result<bool, ProviderError> {
-        let (instance, _) = self.instance(&self.instances().await?, machine).await?;
-        self.tags(instance, machine).map(|tags| tags.items.contains(&self.tag))
-    }
-
-    pub async fn set_tag(&self, machine: Machine<'_>, tagged: bool, request: Uuid) -> Result<Outcome<bool>, ProviderError> {
+    pub(super) async fn attachment(&self, machines: &[Machine<'_>]) -> Result<Option<TableAttachment>, ProviderError> {
         let client = self.instances().await?;
-        let (instance, zone) = self.instance(&client, machine).await?;
-        let tags = self.tags(instance, machine)?;
-        if tags.items.contains(&self.tag) == tagged {
-            return Ok(Outcome::Ready(tagged));
-        }
-        let fingerprint = tags.fingerprint.ok_or_else(|| missing(machine.id))?;
-        let items = tags.items.into_iter().filter(|tag| *tag != self.tag).chain(tagged.then(|| self.tag.clone()));
-        let request = Uuid::new_v5(&request, machine.identity.as_bytes());
-        let answer = client
-            .set_tags()
-            .set_project(&self.networks.project)
-            .set_zone(zone)
-            .set_instance(machine.id)
-            .set_request_id(request.to_string())
-            .with_idempotency(true)
-            .set_body(Tags::new().set_fingerprint(fingerprint).set_items(items))
-            .send()
-            .await;
-        let (operation, finished) = self.networks.submitted(Location::Zone(zone.to_owned()), machine.id, request, answer, "set the subnet's network tag")?;
-        Ok(match (finished, self.is_tagged(machine).await) {
-            (true, Ok(observed)) if observed == tagged => Outcome::Ready(tagged),
-            _ => Outcome::pending(machine.id, operation),
-        })
+        let tagged = join_all(machines.iter().map(async |machine| self.tags(&client, *machine).await.map(|(tags, _)| tags.items.contains(&self.tag)))).await;
+        let tagged = tagged.into_iter().collect::<Result<Vec<_>, _>>()?;
+        Ok(tagged.contains(&true).then(|| TableAttachment { table: self.tag.clone(), identity: self.subnet.clone(), ready: !tagged.contains(&false) }))
     }
 
-    fn tags(&self, instance: Instance, machine: Machine<'_>) -> Result<Tags, ProviderError> {
+    pub(super) async fn attach(&self, machines: &[Machine<'_>], request: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {
+        let client = self.instances().await?;
+        for &machine in machines {
+            let (tags, zone) = self.tags(&client, machine).await?;
+            if tags.items.contains(&self.tag) {
+                continue;
+            }
+            let fingerprint = tags.fingerprint.ok_or_else(|| missing(machine.id))?;
+            let request = Uuid::new_v5(&request, machine.identity.as_bytes());
+            let answer = client
+                .set_tags()
+                .set_project(&self.networks.project)
+                .set_zone(zone)
+                .set_instance(machine.id)
+                .set_request_id(request.to_string())
+                .with_idempotency(true)
+                .set_body(Tags::new().set_fingerprint(fingerprint).set_items(tags.items.into_iter().chain([self.tag.clone()])))
+                .send()
+                .await;
+            let (operation, _) = self.networks.submitted(Location::Zone(zone.to_owned()), machine.id, request, answer, "set the subnet's network tag")?;
+            return Ok(Outcome::pending(machine.id, operation));
+        }
+        Ok(Outcome::Ready(TableAttachment { table: self.tag.clone(), identity: self.subnet.clone(), ready: true }))
+    }
+
+    async fn tags<'machine>(&self, client: &client::Instances, machine: Machine<'machine>) -> Result<(Tags, &'machine str), ProviderError> {
+        let (instance, zone) = self.instance(client, machine).await?;
         self.interface(&instance, &self.subnet, machine)?;
-        instance.tags.ok_or_else(|| missing(machine.id))
+        Ok((instance.tags.ok_or_else(|| missing(machine.id))?, zone))
     }
 
     // --- [NEXT_HOPS]
 
-    pub(super) async fn next_hop(&self, machine: Machine<'_>, gateway: &str, prefix: IpNet) -> Result<NextHop, ProviderError> {
+    pub(super) async fn next_hop(&self, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<NextHop, ProviderError> {
+        let prefix = gateway_prefix(PROVIDER, &self.subnet, machine, gateway, destination)?;
         let (instance, _) = self.instance(&self.instances().await?, machine).await?;
         (instance.can_ip_forward == Some(true)).ok_or_else(|| refused(machine.id, "the VM was not configured with IP forwarding"))?;
         (instance.status == Some(Status::Running)).ok_or_else(|| refused(machine.id, "the gateway VM is not running"))?;
-        let interface = self.interface(&instance, gateway, machine)?;
+        let interface = self.interface(&instance, &gateway.id, machine)?;
         let address = match prefix {
             IpNet::V4(_) => interface.network_ip.as_deref(),
             IpNet::V6(_) => interface.ipv_6_address.as_deref(),

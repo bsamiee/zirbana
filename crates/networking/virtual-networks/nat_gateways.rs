@@ -4,10 +4,13 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::networks::Networks;
+
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(feature = "digitalocean")]
-pub mod digitalocean;
+mod digitalocean;
+
+pub use digitalocean::NatGateways;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,7 +19,6 @@ pub mod digitalocean;
 pub struct NatGateway {
     pub id: String,
     pub name: String,
-    pub region: String,
     pub state: NatState,
     pub size: NonZero<u64>,
     pub placements: BTreeSet<Placement>,
@@ -82,4 +84,17 @@ pub struct NatSpec {
     pub placement: Placement,
     pub public_ip: Option<Ipv4Addr>,
     pub timeouts: TimeoutSeconds,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Networks {
+    #[must_use]
+    pub fn nat_gateways(&self) -> Option<NatGateways> {
+        match self {
+            Self::Digitalocean(networks) => Some(NatGateways { client: networks.client.clone(), region: networks.region.clone() }),
+            #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+            _ => None,
+        }
+    }
 }

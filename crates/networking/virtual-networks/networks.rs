@@ -53,7 +53,6 @@ pub enum Lookup<'network> {
     Owner(&'network str),
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 impl<'network> Lookup<'network> {
     pub(crate) const fn subject(self) -> &'network str {
         let (Self::Id(subject) | Self::Owner(subject)) = self;
@@ -103,6 +102,12 @@ impl Networks {
             Self::Google(_) => Provider::Google,
         }
     }
+
+    #[must_use]
+    pub const fn repeats_creation(&self) -> bool { matches!(self.provider(), Provider::Azure | Provider::Google) }
+
+    #[must_use]
+    pub const fn routes_peerings(&self) -> bool { matches!(self.provider(), Provider::Aws) }
 
     #[must_use]
     pub fn matches(&self, spec: &NetworkSpec, network: &Network) -> bool {

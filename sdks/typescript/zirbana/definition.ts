@@ -1269,6 +1269,8 @@ export type VirtualNetwork = {
     /** Disjoint IPv4 or IPv6 CIDR blocks in this routing domain. */
     readonly blocks: readonly [IpNet, ...ReadonlyArray<IpNet>];
     readonly name: string;
+    /** Ranges that reach SSH on machines of a network this environment creates: the address of the computer applying unless stated. */
+    readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment with an explicit peering relationship. One declaration owns each pair. */
     readonly peers?: ReadonlyArray<string>;
     readonly provider?: NetworkProvider | null;

@@ -220,6 +220,7 @@ impl Recovery<'_> {
         let recovered = match (&id.target, id.action) {
             (
                 OperationTarget::VirtualNetwork(_)
+                | OperationTarget::InternetAccess(_)
                 | OperationTarget::Subnet { .. }
                 | OperationTarget::SubnetRoute { .. }
                 | OperationTarget::SubnetRouteAttachment { .. }
@@ -234,7 +235,7 @@ impl Recovery<'_> {
                     Some(zirbana_docker::Host::Ssh(connection)) => Some(connection),
                     _ => None,
                 };
-                network::repair(self.backend, self.named, self.accounts, claim, id, connection).await
+                network::Topology { backend: self.backend, environment: self.named, accounts: self.accounts }.repair(claim, id, connection).await
             }
             (OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Address(_) | OperationTarget::Image(_), _) => storage::repair(self.named, self.accounts, claim, id).await,
             (OperationTarget::ManagedDatabase(_), OperationAction::Create | OperationAction::Resize) => crate::hosted::repair(self.accounts, claim, id).await,

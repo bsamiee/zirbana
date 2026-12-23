@@ -139,6 +139,9 @@ impl Peerings {
     }
 
     #[must_use]
+    pub const fn repeats_creation(&self) -> bool { matches!(self.provider(), Provider::Azure | Provider::Google) }
+
+    #[must_use]
     pub fn matches_recorded(&self, observed: &Peering) -> bool {
         let recorded = dispatch!(self, pair => &pair.recorded);
         recorded.len() == observed.identities.len() && recorded.iter().zip(&observed.identities).all(|(expected, actual)| is_same(self.provider(), expected, actual))

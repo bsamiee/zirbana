@@ -21,12 +21,14 @@ use zirbana_state::bucket::StateKey;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, ReleaseSource};
+use zirbana_state::unit::Revision;
 
 use crate::accounts::credentials::ROOT_KEY;
 use crate::accounts::{Accounts, Secrets};
 use crate::application::{Runtime, seeds};
 use crate::host::{Host, Run, store};
-use crate::plan::Deployment;
+use crate::network::Topology;
+use crate::plan::{Deployment, Opening};
 use crate::release::{Release, app_failure};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Promotion, PublishedService};
@@ -74,6 +76,25 @@ pub(crate) async fn access<'machine>(
         .collect()
         .await;
     Ok((reached, state))
+}
+
+pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
+    let Opening { document, named, host, held, native, basis, .. } = opening;
+    let storage = run.bounded(async || environment_store(document, host, held).await).await?;
+    let mut claim = storage.open(named.id.name(), &host.claimant(format_args!("apply {}", named.id.name()))?).await?;
+    let deadline = run.readiness_deadline(document.timeout);
+    let accounts = Accounts::new(&held.names, *native);
+    let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
+    let result = run
+        .bounded(async || {
+            claim.require_basis(*basis).await?;
+            let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
+            Box::pin(topology.admit_operators(networks, Revision::new(host.started), &mut claim, deadline)).await?;
+            Ok(claim.state().basis()?)
+        })
+        .await;
+    let current = crate::host::released(claim, result).await?;
+    Ok(promotion.map(|promotion| Promotion { expected: promotion.expected.map(|expected| if expected == *basis { current } else { expected }), ..promotion }))
 }
 
 pub(crate) async fn apply(run: &mut Run, plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
@@ -171,9 +192,12 @@ async fn deploy(
     let accounts = Accounts::new(work.secrets, work.native);
     Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, work.deadline))).await?;
     let planned_networks = plan.inventory().map(|evidence| &evidence.connectivity).ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
-    let (attachments, peerings) = crate::network::prepare(&document.backend, named, &accounts, planned_networks, revision, claim, (bound, work.deadline)).await?;
+    let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
+    let (attachments, peerings) = topology.prepare(planned_networks, revision, claim, (bound, work.deadline)).await?;
     failures.extend(Box::pin(server::provision(work, plan, &attachments, &mut machines, claim)).await?);
-    Box::pin(crate::network::reconcile_routes((&document.backend, named), &accounts, planned_networks, &attachments, &machines, (revision, work.deadline), claim)).await?;
+    if let Err(error) = Box::pin(topology.reconcile_routes(planned_networks, &attachments, &machines, (revision, work.deadline), claim)).await {
+        failed(target, error, &mut failures)?;
+    }
     let mut engines = BTreeMap::new();
     for machine in &named.machines {
         let id = &machine.id;

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use azure_core::http::Url;
 use azure_core::http::poller::PollerStatus;
@@ -8,9 +8,9 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_API, Resource, Revision, resource_url};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::Ingress;
+use super::{IngressRule, InternetAccess};
 use crate::networks::azure::{Networks, is_ready, missing, refused, submit};
-use crate::networks::{Network, NetworkSpec};
+use crate::networks::{Network, NetworkSpec, prefix_name};
 use crate::operations::Operation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,37 +32,39 @@ struct SecurityGroup {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SecurityRule {
+    direction: String,
+    access: String,
     protocol: String,
     source_address_prefix: Option<String>,
-    #[serde(default)]
-    source_address_prefixes: BTreeSet<String>,
     destination_port_range: Option<String>,
-    #[serde(default)]
-    destination_port_ranges: BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Networks {
-    pub(super) async fn enable_internet_access(&self, network: &Network, _: &NetworkSpec, ingress: &Ingress, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    pub(super) async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
+        let Some(group) = self.security_group(&self.security_group_url(owner)?, owner).await? else { return Ok(InternetAccess::default()) };
+        let ingress = ingress(&group, owner)?;
+        let ready = ingress.is_some() && self.subnets(network).await?.iter().all(is_secured);
+        Ok(InternetAccess { ready, ingress: ingress.unwrap_or_default(), unmanaged: BTreeSet::new() })
+    }
+
+    pub(super) async fn enable_internet_access(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let url = self.security_group_url(owner)?;
         let held = self.security_group(&url, owner).await?;
-        let sources = ingress.sources.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
-        let traffic = [("Tcp", &ingress.tcp_ports), ("Udp", &ingress.udp_ports)].into_iter().filter(|(_, ports)| !ports.is_empty() && !sources.is_empty());
-        let desired = traffic.map(|(protocol, ports)| (protocol.to_owned(), ports.iter().map(u16::to_string).collect::<BTreeSet<_>>())).collect::<BTreeMap<_, _>>();
         let group = match &held {
-            Some(group) if is_ready(owner, group.properties.as_ref().and_then(|properties| properties.provisioning_state.as_ref()))? && admits(group, &sources, &desired) => group.id.clone(),
+            Some(group) if self::ingress(group, owner)?.as_ref() == Some(ingress) => group.id.clone(),
             _ => {
-                let rules = desired.iter().enumerate().map(|(index, (protocol, ports))| {
-                    json!({ "name": protocol, "properties": {
+                let rules = ingress.iter().enumerate().map(|(index, IngressRule { protocol, port, source })| {
+                    json!({ "name": prefix_name(&format!("{protocol}-{port}"), *source), "properties": {
                         "priority": 100 + index,
                         "direction": "Inbound",
                         "access": "Allow",
-                        "protocol": protocol,
-                        "sourceAddressPrefixes": sources,
+                        "protocol": format!("{protocol:?}"),
+                        "sourceAddressPrefix": source,
                         "sourcePortRange": "*",
                         "destinationAddressPrefix": "*",
-                        "destinationPortRanges": ports
+                        "destinationPortRange": port.to_string()
                     } })
                 });
                 let body = json!({ "location": self.region, "tags": { "owner": owner }, "properties": { "securityRules": rules.collect::<Vec<_>>() } });
@@ -74,15 +76,10 @@ impl Networks {
             }
         }
         .ok_or_else(|| missing(owner))?;
-        let subnets = self.client.get::<Resource<Subnets>>(self.url(&network.id, None)?).await?.properties.ok_or_else(|| missing(&network.id))?.subnets;
-        for mut subnet in subnets {
+        for mut subnet in self.subnets(network).await?.into_iter().filter(|subnet| !is_secured(subnet)) {
             let found = Resource::<Value>::deserialize(&subnet).map_err(ProviderError::sdk(Provider::Azure, "decode the subnet"))?;
             let id = found.id.as_deref().ok_or_else(|| missing(&network.id))?;
-            let properties = subnet.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(id))?;
-            if properties.get("networkSecurityGroup").is_some_and(|attached| !attached.is_null()) {
-                continue;
-            }
-            properties.insert("networkSecurityGroup".to_owned(), json!({ "id": group }));
+            subnet.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(id))?.insert("networkSecurityGroup".to_owned(), json!({ "id": group }));
             let revision = Revision::Match(found.etag.as_deref().ok_or_else(|| missing(id))?);
             if let Some(operation) = submit(&self.client, &self.url(&network.id, Some(id))?, Some(&subnet), revision, Uuid::new_v5(&request, id.as_bytes())).await? {
                 return Ok(Some(operation));
@@ -106,15 +103,23 @@ impl Networks {
     fn security_group_url(&self, owner: &str) -> Result<Url, ProviderError> {
         resource_url(&self.subscription, &["resourceGroups", &self.resource_group, "providers", "Microsoft.Network", "networkSecurityGroups", owner], NETWORK_API)
     }
+
+    async fn subnets(&self, network: &Network) -> Result<Vec<Value>, ProviderError> {
+        let found = self.client.get::<Resource<Subnets>>(self.url(&network.id, None)?).await?;
+        found.properties.map(|properties| properties.subnets).ok_or_else(|| missing(&network.id))
+    }
 }
 
-fn admits(group: &Resource<SecurityGroup>, sources: &BTreeSet<String>, desired: &BTreeMap<String, BTreeSet<String>>) -> bool {
-    let rules = group.properties.iter().flat_map(|group| &group.security_rules).filter_map(|rule| rule.properties.as_ref());
-    let held = rules.map(|rule| {
-        let admitted = rule.source_address_prefix.iter().chain(&rule.source_address_prefixes).collect::<BTreeSet<_>>();
-        let ports = rule.destination_port_range.iter().chain(&rule.destination_port_ranges).cloned().collect::<BTreeSet<_>>();
-        (admitted.into_iter().eq(sources), (rule.protocol.clone(), ports))
-    });
-    let (matching, held): (Vec<_>, BTreeMap<_, _>) = held.unzip();
-    matching.iter().all(|matches| *matches) && held == *desired
+fn is_secured(subnet: &Value) -> bool { subnet.pointer("/properties/networkSecurityGroup").is_some_and(|group| !group.is_null()) }
+
+fn ingress(group: &Resource<SecurityGroup>, owner: &str) -> Result<Option<BTreeSet<IngressRule>>, ProviderError> {
+    let properties = group.properties.as_ref().ok_or_else(|| missing(owner))?;
+    let rules = properties.security_rules.iter().map(|rule| rule.properties.as_ref().and_then(admitted)).collect();
+    Ok(is_ready(owner, properties.provisioning_state.as_ref())?.then_some(rules).flatten())
+}
+
+fn admitted(native: &SecurityRule) -> Option<IngressRule> {
+    let admits = native.direction.eq_ignore_ascii_case("Inbound") && native.access.eq_ignore_ascii_case("Allow");
+    let source = native.source_address_prefix.as_deref().filter(|_| admits)?.parse().ok()?;
+    Some(IngressRule { protocol: native.protocol.parse().ok()?, port: native.destination_port_range.as_deref()?.parse().ok()?, source })
 }

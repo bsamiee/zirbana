@@ -1,33 +1,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use zirbana::environment::Environment;
+use zirbana::errors::grouped;
 use zirbana::names::Name;
+use zirbana::network::Vpc;
+use zirbana::reference::{Id, Kind};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::Machine;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
+use zirbana_virtual_networks::routes::IpForwarding;
 
-use super::{latest, ownership, refuse};
+use super::{Topology, allocation, current, evidence, keep, latest, owns, refuse, retained, routes, segment, settled};
 use crate::DeploymentError;
 
-// --- [KERNEL] --------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn reconcile(
-    backend: &Name,
-    environment: &Environment,
+// --- [GUESTS]
+
+pub(super) async fn reconcile_guests(
+    topology: &Topology<'_>,
     connections: &BTreeMap<Name, zirbana_ssh::Client>,
     attachments: &BTreeMap<Name, NetworkAttachment>,
     revision: Revision,
     claim: &mut Claim<'_>,
 ) -> Result<(), DeploymentError> {
-    for network in environment.networks.iter().filter(|network| network.provider.is_some()) {
-        let routes = network.subnets.iter().flat_map(|subnet| &subnet.routes);
-        let forwarding = zirbana::errors::grouped::<_, _, BTreeSet<_>>(routes.map(|route| (route.via.clone(), [forwarding_key(route.to)])));
-        let owner = ownership(backend, environment, network);
-        for (id, keys) in forwarding {
+    for network in topology.environment.networks.iter().filter(|network| network.provider.is_some()) {
+        for (id, keys) in forwarded(network) {
             let name = id.name();
             if attachments.get(name).is_none_or(|attachment| !attachment.ip_forwarding) {
                 continue;
@@ -35,67 +36,115 @@ pub(super) async fn reconcile(
             let host = connections.get(name).cloned().map(Machine::from).ok_or_else(|| refuse(name, "the gateway cannot be reached to configure its guest kernel"))?;
             let identity = identity(claim.state(), name)?;
             let settings = settings(&keys);
-            let enabled = sysctl::matches(&host, &settings).await?;
+            let is_enabled = sysctl::matches(&host, &settings).await?;
             let target = OperationTarget::GuestForwarding(id.clone());
-            let (prior, persisted) = match latest(claim.state(), &target) {
-                Some((attempt, held)) if held.outcome().is_none() => {
-                    (attempt.action == OperationAction::Attach).ok_or_else(|| refuse(name, "the gateway has a different unsettled forwarding operation"))?;
-                    receipt_state(held)?.is_none_or(|(native, _, _)| native == identity).ok_or_else(|| refuse(name, "the gateway no longer matches its recorded native identity"))?;
-                    (Some(attempt.clone()), false)
+            let prior = latest(claim.state(), &target).map(|(attempt, held)| (attempt.clone(), held.outcome().cloned(), held.clone()));
+            let operation = match &prior {
+                Some((attempt, None, held)) => {
+                    (attempt.action == OperationAction::Attach && owns(held, &identity)).ok_or_else(|| refuse(name, "the gateway has a different unsettled forwarding operation"))?;
+                    attempt.clone()
                 }
-                Some((_, held)) if held.outcome() == Some(&OperationOutcome::Applied) =>
-                    (None, receipt_state(held)?.is_some_and(|(native, families, applied)| applied && native == identity && same_keys(&keys, &families))),
-                _ => (None, false),
+                Some((_, Some(OperationOutcome::Applied), held)) if is_enabled && owns(held, &identity) && allocation::<BTreeSet<String>>(held)?.is_some_and(|held| is_same(&keys, &held)) => continue,
+                _ => OperationId { revision, target, action: OperationAction::Attach },
             };
-            if prior.is_some() || !enabled || !persisted {
-                let operation = prior.unwrap_or(OperationId { revision, target, action: OperationAction::Attach });
-                claim.dispatch(&operation, Timestamp::now(), Some(id), receipt(identity.clone(), &keys, enabled)?).await?;
-                sysctl::reconcile(&host, &owner, &settings).await?;
-                claim.complete(&operation, receipt(identity, &keys, true)?, Timestamp::now()).await?;
-            }
+            claim.dispatch(&operation, Timestamp::now(), Some(id), evidence(&identity, &keys)?).await?;
+            sysctl::reconcile(&host, &topology.owner(&network.name), &settings).await?;
+            claim.complete(&operation, evidence(&identity, &keys)?, Timestamp::now()).await?;
         }
     }
     Ok(())
 }
 
-pub(super) async fn repair(backend: &Name, environment: &Environment, ssh: &zirbana_ssh::Client, operation: &OperationId, claim: &mut Claim<'_>) -> Result<bool, DeploymentError> {
-    let OperationTarget::GuestForwarding(machine) = &operation.target else { return Ok(false) };
-    if operation.action != OperationAction::Attach {
-        return Ok(false);
-    }
-    let Some(recorded) = claim.state().journal().get(operation).filter(|recorded| recorded.outcome().is_none()) else { return Ok(false) };
-    let Some((native, families, _)) = receipt_state(recorded)? else { return Ok(false) };
-    let name = machine.name();
-    let identity = identity(claim.state(), name)?;
-    let request = environment.networks.iter().filter(|network| network.provider.is_some() && network.subnets.iter().any(|subnet| subnet.machines.contains(machine))).find_map(|network| {
-        let keys = network.subnets.iter().flat_map(|subnet| &subnet.routes).filter(|route| route.via == *machine).map(|route| forwarding_key(route.to)).collect::<BTreeSet<_>>();
-        (!keys.is_empty() && same_keys(&keys, &families)).then_some((network, keys))
-    });
-    let Some((network, keys)) = request.filter(|_| native == identity) else { return Ok(false) };
-    let owner = ownership(backend, environment, network);
-    sysctl::reconcile(&Machine::from(ssh.clone()), &owner, &settings(&keys)).await?;
-    claim.complete(operation, receipt(identity, &keys, true)?, Timestamp::now()).await?;
+pub(super) async fn repair_guest(
+    topology: &Topology<'_>,
+    ssh: &zirbana_ssh::Client,
+    claim: &mut Claim<'_>,
+    id: &OperationId,
+    held: &Operation,
+    machine: &Id<{ Kind::Machine }>,
+) -> Result<bool, DeploymentError> {
+    let identity = identity(claim.state(), machine.name())?;
+    let recorded = allocation::<BTreeSet<String>>(held)?.filter(|_| id.action == OperationAction::Attach && owns(held, &identity));
+    let networks = topology.environment.networks.iter().filter(|network| network.provider.is_some());
+    let request = networks.filter_map(|network| Some((network, forwarded(network).remove(machine)?))).find(|(_, keys)| recorded.as_ref().is_some_and(|recorded| is_same(keys, recorded)));
+    let Some((network, keys)) = request else { return Ok(false) };
+    sysctl::reconcile(&Machine::from(ssh.clone()), &topology.owner(&network.name), &settings(&keys)).await?;
+    claim.complete(id, evidence(&identity, &keys)?, Timestamp::now()).await?;
     Ok(true)
+}
+
+fn forwarded(network: &Vpc) -> BTreeMap<Id<{ Kind::Machine }>, BTreeSet<&'static str>> {
+    grouped(network.subnets.iter().flat_map(|subnet| &subnet.routes).map(|route| (route.via.clone(), [forwarding_key(route.to)])))
 }
 
 fn identity(state: &Snapshot, name: &Name) -> Result<String, DeploymentError> {
     state.servers.get(name).and_then(|allocation| allocation.immutable_id.as_ref().or(allocation.id.as_ref())).cloned().ok_or_else(|| refuse(name, "the gateway has no recorded native identity"))
 }
 
-fn receipt(identity: String, keys: &BTreeSet<&str>, enabled: bool) -> Result<NativeReceipt, DeploymentError> {
-    Ok(NativeReceipt::ProviderAllocation { identity, receipt: serde_json::to_value((keys, enabled))? })
-}
-
-fn receipt_state(held: &Operation) -> Result<Option<(&str, BTreeSet<String>, bool)>, DeploymentError> {
-    match held.receipts().last() {
-        Some(NativeReceipt::ProviderAllocation { identity, receipt }) => {
-            let (families, applied) = serde_path_to_error::deserialize(receipt)?;
-            Ok(Some((identity.as_str(), families, applied)))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn same_keys(keys: &BTreeSet<&str>, families: &BTreeSet<String>) -> bool { keys.iter().copied().eq(families.iter().map(String::as_str)) }
+fn is_same(keys: &BTreeSet<&str>, recorded: &BTreeSet<String>) -> bool { keys.iter().copied().eq(recorded.iter().map(String::as_str)) }
 
 fn settings<'key>(keys: &BTreeSet<&'key str>) -> BTreeMap<&'key str, String> { keys.iter().map(|&key| (key, "1".to_owned())).collect() }
+
+// --- [INTERFACES]
+
+pub(super) async fn reconcile_interfaces(
+    topology: &Topology<'_>,
+    attachments: &BTreeMap<Name, NetworkAttachment>,
+    revision: Revision,
+    enabled: bool,
+    claim: &mut Claim<'_>,
+) -> Result<(), DeploymentError> {
+    let mut failures = Vec::new();
+    let servers = claim.state().servers.clone();
+    for network in &topology.environment.networks {
+        for (subnet, member) in network.subnets.iter().flat_map(|subnet| subnet.machines.iter().map(move |member| (subnet, member))) {
+            let name = member.name();
+            let Some(attachment) = attachments.get(name).filter(|attachment| attachment.ip_forwarding == enabled) else { continue };
+            let reconciled = async {
+                let target = OperationTarget::Gateway(member.clone());
+                let pending = current(claim.state(), &target).filter(|(_, held)| held.outcome().is_none()).map(|(id, _)| id.clone());
+                let recorded = retained::<IpForwarding>(claim.state(), &target)?;
+                if !enabled && pending.is_none() && recorded.as_ref().is_none_or(|recorded| !recorded.enabled) {
+                    return Ok(());
+                }
+                let Some(vpc) = topology.open(network).await? else { return Ok(()) };
+                let (parent, gateway) = segment(claim.state(), &network.name, subnet.cidr)?;
+                (attachment.network == parent.id && attachment.subnet == gateway.id).ok_or_else(|| refuse(name, "the gateway subnet changed after provisioning"))?;
+                let interfaces = vpc.subnet(&parent, subnet).routes(&gateway);
+                let machine = routes::machine(topology.environment, &servers, name)?;
+                let Some(observed) = interfaces.ip_forwarding(machine).await? else { return Ok(()) };
+                if pending.is_none() && observed.enabled == enabled {
+                    return Ok(());
+                }
+                let action = if enabled { OperationAction::Attach } else { OperationAction::Detach };
+                let id = pending.unwrap_or(OperationId { revision, target, action });
+                (id.action == action).ok_or_else(|| refuse(name, format!("the gateway has an unsettled {} operation", id.action)))?;
+                let created = servers.get(name).and_then(|allocation| allocation.operation.as_ref()).is_some_and(|operation| {
+                    operation.action == OperationAction::Create && !matches!(claim.state().journal().get(operation).and_then(Operation::outcome), Some(OperationOutcome::Rejected { .. }))
+                });
+                created.ok_or_else(|| refuse(name, "the engine cannot change forwarding on a borrowed interface"))?;
+                recorded.is_none_or(|recorded| recorded.interface == observed.interface).ok_or_else(|| refuse(name, "the gateway interface differs from its native forwarding receipt"))?;
+                claim.dispatch(&id, Timestamp::now(), Some(member.clone()), evidence(&observed.interface, &observed)?).await?;
+                let applied = if observed.enabled == enabled { observed.clone() } else { interfaces.set_ip_forwarding(machine, &observed, enabled).await? };
+                (applied.interface == observed.interface && applied.enabled == enabled).ok_or_else(|| refuse(name, "the interface did not reach its requested forwarding state"))?;
+                Ok(claim.complete(&id, evidence(&applied.interface, &applied)?, Timestamp::now()).await?)
+            }
+            .await;
+            keep(&mut failures, &network.name, reconciled)?;
+        }
+    }
+    settled(failures)
+}
+
+pub(super) async fn repair_interface(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &OperationId, held: &Operation, member: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
+    let mut placed = topology.environment.networks.iter().flat_map(|network| network.subnets.iter().map(move |subnet| (network, subnet)));
+    let Some((network, subnet)) = placed.find(|(network, subnet)| network.provider.is_some() && subnet.machines.contains(member)) else { return Ok(false) };
+    let Some(vpc) = topology.open(network).await? else { return Ok(false) };
+    let (parent, gateway) = segment(claim.state(), &network.name, subnet.cidr)?;
+    let machine = routes::machine(topology.environment, &claim.state().servers, member.name())?;
+    let observed = vpc.subnet(&parent, subnet).routes(&gateway).ip_forwarding(machine).await?;
+    let settled = observed.filter(|observed| observed.enabled == (id.action == OperationAction::Attach) && !held.receipts().is_empty() && owns(held, &observed.interface));
+    let Some(forwarding) = settled else { return Ok(false) };
+    claim.complete(id, evidence(&forwarding.interface, &forwarding)?, Timestamp::now()).await?;
+    Ok(true)
+}

@@ -224,6 +224,7 @@ impl SubjectIndex {
                 Field::Nat => "nat",
                 Field::RoutePath => "path",
                 Field::Gateway => "via",
+                Field::Operators => "operators",
                 Field::Postgres => "postgres",
                 Field::Needs => "needs",
                 Field::Entry => "entry",

@@ -57,6 +57,9 @@ pub struct Vpc {
     #[schemars(description = "Other networks in this environment with an explicit peering relationship. One declaration owns each pair.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<Name>,
+    #[schemars(description = "Ranges that reach SSH on machines of a network this environment creates: the address of the computer applying unless stated.")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operators: Vec<IpNet>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<Provider>,
 }
@@ -107,6 +110,13 @@ pub enum Provider {
 }
 
 impl Provider {
+    #[must_use]
+    pub fn existing(&self) -> Option<&str> {
+        match self {
+            Self::Aws { existing, .. } | Self::Azure { existing, .. } | Self::Digitalocean { existing, .. } | Self::Google { existing, .. } => existing.as_deref(),
+        }
+    }
+
     #[must_use]
     pub const fn credential_scope(&self) -> Option<&VariableName> {
         match self {
@@ -326,7 +336,21 @@ pub(crate) fn check(environment: &Environment) -> Vec<Refusal> {
             });
             prefix(cidr).into_iter().chain(outside).chain(unknown).chain(collisions).chain(routes).chain(nat).collect::<Vec<_>>()
         });
-        network.blocks.iter().copied().filter_map(prefix).chain(overlaps(&blocks)).chain(overlaps(&subnets)).chain(blocks_twice).chain(subnets_twice).chain(private).collect::<Vec<_>>()
+        let filters = network.provider.as_ref().is_some_and(|provider| provider.existing().is_none() && !matches!(provider, Provider::Digitalocean { .. }));
+        let unfiltered = (!filters && !network.operators.is_empty()).then(|| Refusal::unhonored(subject.clone(), Field::Operators, By::Unfiltered, &within));
+        network
+            .blocks
+            .iter()
+            .chain(&network.operators)
+            .copied()
+            .filter_map(prefix)
+            .chain(unfiltered)
+            .chain(overlaps(&blocks))
+            .chain(overlaps(&subnets))
+            .chain(blocks_twice)
+            .chain(subnets_twice)
+            .chain(private)
+            .collect::<Vec<_>>()
     });
     repeated.chain(networks).chain(peer_faults).chain(duplicate_peers).collect()
 }

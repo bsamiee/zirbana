@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use aws_sdk_ec2::types::{self, AttributeBooleanValue, NetworkInterface, ResourceType, RouteOrigin, RouteState, RouteTableAssociation, RouteTableAssociationStateCode};
 use ipnet::IpNet;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Machine, NextHop, Route, RouteChange, RouteTable, TableAttachment, TableIdentity};
+use super::{IpForwarding, Machine, NextHop, Route, RouteChange, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
+use crate::networks::Network;
 use crate::networks::aws::{Networks, filter, is_owned, missing, once, owner_tags, refused};
 use crate::operations::Outcome;
 
@@ -18,12 +18,6 @@ use crate::operations::Outcome;
 const PROVIDER: Provider = Provider::Aws;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IpForwarding {
-    pub interface: String,
-    pub enabled: bool,
-}
 
 #[derive(Debug)]
 pub struct Routes {
@@ -65,7 +59,7 @@ impl Routes {
             .into_iter()
             .flat_map(types::RouteTable::routes)
             .filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable) && internet_gateway(route).is_none())
-            .filter_map(|route| destination(route, &self.owner).transpose())
+            .filter_map(|native| route(&self.network, native, false).transpose())
             .collect::<Result<_, _>>()?;
         let routes = managed
             .zip(identity.as_ref())
@@ -103,7 +97,7 @@ impl Routes {
         let target = match (previous, next_hop) {
             (None, None) => return Ok(Outcome::Ready(None)),
             (Some(route), Some(_)) if route.ready && route.next_hop.as_ref() == next_hop => return Ok(Outcome::Ready(observed)),
-            (_, Some(NextHop::Address(_))) => return Err(refused(&self.owner, "EC2 routes require an interface or peering ID")),
+            (_, Some(NextHop::Address(_) | NextHop::Machine(_) | NextHop::NatGateway(_))) => return Err(refused(&self.owner, "EC2 routes require an interface or peering ID")),
             (_, Some(NextHop::Interface(interface))) => Some(Target::Interface(interface.clone())),
             (_, Some(NextHop::Peering(peering))) => Some(Target::Peering(peering.clone())),
             (Some(_), None) => tables.iter().find(|held| is_main(held)).map(gateway).transpose()?.flatten().map(Target::InternetGateway),
@@ -171,7 +165,7 @@ impl Routes {
         is_unassociated.ok_or_else(|| refused(&self.owner, "the route table is associated with another subnet or gateway"))?;
         (!inherits_prefix_lists).ok_or_else(|| refused(&self.owner, "associating the table would remove inherited prefix-list routes"))?;
         let ready = before.routes.iter().filter(|route| route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
-        before.inherited.is_subset(&ready).ok_or_else(|| refused(&self.owner, "associating the table would remove inherited routes"))?;
+        before.inherited.iter().all(|route| ready.contains(&route.destination)).ok_or_else(|| refused(&self.owner, "associating the table would remove inherited routes"))?;
         for (destination, gateway) in internet {
             self.write(&table.id, destination, Target::InternetGateway(gateway), false).await?;
         }
@@ -224,8 +218,9 @@ impl Routes {
 
     // --- [NEXT_HOPS]
 
-    pub(super) async fn next_hop(&self, machine: Machine<'_>, gateway: &str, prefix: IpNet) -> Result<NextHop, ProviderError> {
-        let interface = self.interface(gateway, machine).await?;
+    pub(super) async fn next_hop(&self, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<NextHop, ProviderError> {
+        let prefix = gateway_prefix(PROVIDER, &self.subnet, machine, gateway, destination)?;
+        let interface = self.interface(&gateway.id, machine).await?;
         (interface.source_dest_check() == Some(false)).ok_or_else(|| refused(machine.id, "the gateway interface is not configured to forward traffic"))?;
         let addresses = interface
             .private_ip_address()
@@ -240,9 +235,9 @@ impl Routes {
         interface.network_interface_id().map(|id| NextHop::Interface(id.to_owned())).ok_or_else(|| missing(machine.id))
     }
 
-    pub async fn ip_forwarding(&self, machine: Machine<'_>) -> Result<IpForwarding, ProviderError> { forwarding(&self.interface(&self.subnet, machine).await?, machine) }
+    pub(super) async fn ip_forwarding(&self, machine: Machine<'_>) -> Result<IpForwarding, ProviderError> { forwarding(&self.interface(&self.subnet, machine).await?, machine) }
 
-    pub async fn set_ip_forwarding(&self, machine: Machine<'_>, expected: &IpForwarding, enabled: bool) -> Result<IpForwarding, ProviderError> {
+    pub(super) async fn set_ip_forwarding(&self, machine: Machine<'_>, expected: &IpForwarding, enabled: bool) -> Result<IpForwarding, ProviderError> {
         let before = self.ip_forwarding(machine).await?;
         (before == *expected).ok_or_else(|| refused(machine.id, "the interface or forwarding state changed before it was reconciled"))?;
         if before.enabled == enabled {

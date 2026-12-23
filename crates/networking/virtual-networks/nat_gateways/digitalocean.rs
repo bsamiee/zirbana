@@ -9,7 +9,8 @@ use zirbana_accounts::ProviderError;
 use zirbana_accounts::digitalocean::Client;
 
 use super::{NatGateway, NatSpec, NatState, Placement, TimeoutSeconds};
-use crate::networks::digitalocean::{identified, missing, parse_id, refused};
+use crate::networks::Lookup;
+use crate::networks::digitalocean::{identified, missing, parse_id, refused, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -24,18 +25,23 @@ pub struct NatGateways {
 }
 
 impl NatGateways {
-    pub async fn read(&self, id: &str) -> Result<Option<NatGateway>, ProviderError> {
-        let id = parse_id(id)?;
-        let found = self.client.find::<Single>([PATH, &id.to_string()]).await?.map(|answer| answer.vpc_nat_gateway);
-        Ok(identified(id, found, |gateway| gateway.id)?.map(NatGateway::from))
-    }
-
-    pub async fn list(&self) -> Result<Vec<NatGateway>, ProviderError> {
+    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<NatGateway>, ProviderError> {
         #[derive(Deserialize)]
         struct Listing {
             vpc_nat_gateways: Vec<Native>,
         }
-        Ok(self.client.list([PATH], [], |page: Listing| page.vpc_nat_gateways).await?.into_iter().map(NatGateway::from).collect())
+        let found = match lookup {
+            Lookup::Id(id) => {
+                let id = parse_id(id)?;
+                identified(id, self.client.find::<Single>([PATH, &id.to_string()]).await?.map(|answer| answer.vpc_nat_gateway), |gateway| gateway.id)?
+            }
+            Lookup::Owner(owner) => {
+                let listed = self.client.list([PATH], [], |page: Listing| page.vpc_nat_gateways).await?;
+                unique(owner, listed.into_iter().filter(|gateway| gateway.name == owner))?
+            }
+        };
+        found.as_ref().is_none_or(|gateway| gateway.region == self.region).ok_or_else(|| refused(lookup.subject(), "the NAT gateway belongs to another region"))?;
+        Ok(found.map(NatGateway::from))
     }
 
     pub async fn create(&self, spec: &NatSpec) -> Result<NatGateway, ProviderError> {
@@ -75,7 +81,7 @@ impl NatGateways {
             timeouts: WireTimeouts,
         }
 
-        let current = self.read(&known.id).await?.ok_or_else(|| refused(&known.id, "the NAT gateway no longer exists"))?;
+        let current = self.read(Lookup::Id(&known.id)).await?.ok_or_else(|| refused(&known.id, "the NAT gateway no longer exists"))?;
         (current == *known).ok_or_else(|| refused(&known.name, "the NAT gateway changed after it was observed"))?;
         let desired = timeouts.or(current.timeouts);
         if current.size == size && current.timeouts == desired {
@@ -89,7 +95,7 @@ impl NatGateways {
     }
 
     pub async fn delete(&self, known: &NatGateway) -> Result<(), ProviderError> {
-        match self.read(&known.id).await? {
+        match self.read(Lookup::Id(&known.id)).await? {
             None => Ok(()),
             Some(current) if current.state == NatState::Deleting => Ok(()),
             Some(current) if current == *known => self.client.delete([PATH, &current.id]).await,
@@ -124,7 +130,6 @@ impl From<Native> for NatGateway {
         Self {
             id: native.id.to_string(),
             name: native.name,
-            region: native.region,
             state: match native.state {
                 State::New | State::Provisioning => NatState::Provisioning,
                 State::Active => NatState::Active,

@@ -154,7 +154,8 @@ impl fmt::Display for Inventory {
             network.subnets.iter().try_for_each(|subnet| {
                 writeln!(f, "  {}: {}", subnet.cidr, subnet.machines.iter().format(", "))?;
                 subnet.routes.iter().try_for_each(|route| writeln!(f, "    {} via {}", route.to, route.via))
-            })
+            })?;
+            self.connectivity.get(&network.name).and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.name))
         })?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {zone}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
@@ -393,6 +394,14 @@ impl Inventory {
             }
         }
         machines
+    }
+
+    pub(crate) fn excludes_operators(&self) -> bool {
+        self.networks.iter().any(|network| {
+            let access = self.connectivity.get(&network.name).and_then(|observed| observed.internet_access.as_ref());
+            let mut members = network.subnets.iter().flat_map(|subnet| &subnet.machines).filter_map(|id| self.machines.get(id.name()));
+            access.is_some_and(|access| !access.admits_operators()) && members.any(|machine| machine.server.is_some() && machine.provision.is_none() && machine.host.is_none())
+        })
     }
 
     #[must_use]

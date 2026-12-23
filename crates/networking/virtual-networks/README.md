@@ -46,7 +46,7 @@ pub async fn network(token: &str, request: Uuid) -> Result<Option<Network>, Prov
 
 ## Internet access
 
-New networks at AWS, Azure and Google Cloud refuse traffic from outside, and AWS gives them no gateway. Call `Networks::enable_internet_access` after creating the subnets, and again until it returns no operation:
+New networks at AWS, Azure and Google Cloud refuse traffic from outside, and AWS gives them no gateway. Read what a network admits with `Networks::internet_access`, then call `Networks::enable_internet_access` with every rule it should admit, and again until it returns no operation:
 
 ```rust
 use std::collections::BTreeSet;
@@ -54,23 +54,28 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 use zirbana_virtual_networks::Operation;
-use zirbana_virtual_networks::internet_access::Ingress;
+use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::networks::{Network, NetworkSpec, Networks};
 
-pub async fn open(networks: &Networks, network: &Network, spec: &NetworkSpec) -> Result<Option<Operation>, ProviderError> {
-    let ingress = Ingress { sources: BTreeSet::from([ipnet::Ipv4Net::default()]), tcp_ports: [22, 80, 443].into(), udp_ports: [443].into() };
-    networks.enable_internet_access(network, spec, &ingress, "shop", Uuid::new_v4()).await
+pub async fn open(networks: &Networks, network: &Network, spec: &NetworkSpec, office: ipnet::IpNet) -> Result<Option<Operation>, ProviderError> {
+    let everyone = ipnet::IpNet::V4(ipnet::Ipv4Net::default());
+    let ingress = BTreeSet::from([(22, office), (443, everyone)].map(|(port, source)| IngressRule { protocol: Protocol::Tcp, port, source }));
+    match networks.internet_access(Some(network), spec, "shop").await? {
+        Some(access) if !access.matches(&ingress) => networks.enable_internet_access(network, spec, &ingress, "shop", Uuid::new_v4()).await,
+        _ => Ok(None),
+    }
 }
 ```
 
-- AWS attaches an internet gateway with a `0.0.0.0/0` route, admits the ingress in the default security group and gives every subnet public addresses
-- Azure admits the ingress in a network security group of every subnet that has none
-- Google Cloud admits the ingress and traffic between machines of the network through firewall rules
-- Each call compares before it writes, so changed ingress replaces the rules of the earlier call. `Networks::delete` removes what it made
+- AWS attaches an internet gateway with a `0.0.0.0/0` route, admits the rules in the default security group and gives every subnet public addresses
+- Azure admits the rules in a network security group of every subnet that has none
+- Google Cloud admits the rules and traffic between machines of the network through firewall rules, one per source
+- DigitalOcean filters nothing at the network, so `internet_access` returns `None`
+- `unmanaged` holds rules of another owner, which every change leaves in place. `Networks::delete` removes what `enable_internet_access` made
 
 ## Changes
 
 - `Outcome::Pending` holds the provider's operation. Store it, then pass it to `status` to learn whether the change is pending, finished or expired
 - Requests take an ID chosen by the caller. Sending the same ID again continues the same change at AWS, Azure and Google Cloud
-- `routes::Routes` covers route tables on AWS and Azure and tagged static routes on Google Cloud. `routes::digitalocean` covers routes of a DigitalOcean subnet
+- `routes::Routes` covers route tables on AWS and Azure, tagged static routes on Google Cloud and routes of a DigitalOcean subnet
 - `peerings::Peerings::between` connects two networks of one provider across accounts and regions, and requests, accepts and removes both sides
