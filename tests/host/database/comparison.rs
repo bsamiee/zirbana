@@ -32,7 +32,8 @@ async fn a_declared_schema_repairs_drift_without_reissuing_jobs_or_deliveries() 
             )
             .fetch_one(&mut *connection)
             .await?;
-            let kept = sqlx::query_as::<_, (String, String, i32, String)>("SELECT id::text, delivery::text, attempt, message->>'n' FROM jobs.job WHERE state = 'waiting'").fetch_one(&mut *connection).await?;
+            let kept =
+                sqlx::query_as::<_, (String, String, i32, String)>("SELECT id::text, delivery::text, attempt, message->>'n' FROM jobs.job WHERE state = 'waiting'").fetch_one(&mut *connection).await?;
             let fresh = sqlx::query_scalar::<_, i32>(
                 "WITH inserted AS (INSERT INTO jobs.job (id, queue, message, visible_at, enqueued_at) VALUES (uuidv7(), 'uploads', '{}', now(), now()) RETURNING attempt) SELECT attempt FROM inserted",
             )
