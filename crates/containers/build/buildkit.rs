@@ -65,8 +65,9 @@ impl Service<Request<Body>> for Connection {
 
 pub async fn build(docker: &Docker, image: &ImageBuild<'_>) -> Result<Digest, BuildError> {
     let ImageBuild { name, definition, source, builder, platform, labels } = *image;
-    let files = FileTree::read(source).await?;
-    acquire(docker, definition, builder, platform).await?;
+    let (files, acquired) = future::join(FileTree::read(source), acquire(docker, definition, builder, platform)).await;
+    acquired?;
+    let files = files?;
     let session = identifier();
     let shared = hash(&[source.tree().as_bytes(), b"\0".as_slice(), source.prefix().as_os_str().as_encoded_bytes()].concat()).to_string();
     let context = SourceOp { identifier: format!("local://{CONTEXT}"), attrs: BTreeMap::from([("local.session".to_owned(), session.clone()), ("local.sharedkeyhint".to_owned(), shared)]) };
@@ -101,9 +102,8 @@ pub async fn build(docker: &Docker, image: &ImageBuild<'_>) -> Result<Digest, Bu
 
 async fn acquire(docker: &Docker, definition: &ImageDefinition, builder: &Platform, platform: &Platform) -> Result<(), BuildError> {
     let bases = definition.builder_images().iter().zip(iter::repeat(builder)).chain(definition.target_images().iter().zip(iter::repeat(platform)));
-    stream::iter(bases.unique_by(|(image, wanted)| (*image, platforms::display(wanted).to_string())).map(Ok))
-        .try_for_each(async |(image, wanted)| Ok(docker.acquire(&PinnedImage::parse(image)?, Some(wanted)).await.map(drop)?))
-        .await
+    let pulling = bases.unique_by(|(image, wanted)| (*image, platforms::display(wanted).to_string())).map(async |(image, wanted)| docker.acquire(&PinnedImage::parse(image)?, Some(wanted)).await);
+    Ok(future::join_all(pulling).await.into_iter().try_for_each(|pulled| pulled.map(drop))?)
 }
 
 async fn connected<T>(docker: &Docker, name: &str, run: impl AsyncFnOnce(ControlClient<Connection>) -> Result<T, BuildError>) -> Result<T, BuildError> {

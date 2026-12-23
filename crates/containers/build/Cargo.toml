@@ -22,7 +22,7 @@ cargo-util-schemas.workspace = true
 derive_more = { workspace = true, features = ["display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
-gix.workspace = true
+gix = { workspace = true, features = ["parallel"] }
 glob.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true

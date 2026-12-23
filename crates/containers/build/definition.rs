@@ -92,7 +92,9 @@ pub(crate) struct Steps {
     pub(crate) native: bool = false,
     pub(crate) prelude: Option<String> = None,
     pub(crate) install: Option<String> = None,
-    pub(crate) mounts: &'static [&'static str] = &[],
+    pub(crate) prepare: Option<String> = None,
+    pub(crate) stores: &'static [&'static str] = &[],
+    pub(crate) outputs: &'static [&'static str] = &[],
     pub(crate) build: Option<String> = None,
     pub(crate) package: Option<String> = None,
     pub(crate) output: String,
@@ -116,7 +118,7 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
             ImageContent::Files { folder, generated } => return static_site::definition(folder, generated),
             ImageContent::Application { application, inputs, generated, served } => (application, inputs, generated, served),
         };
-        let Application { ecosystem, command, cache, arguments } = application;
+        let Application { ecosystem, command, cache, cache_namespace, arguments } = application;
         let normal = PathBuf::from(normalize(ecosystem.path()));
         let member = normal.strip_prefix(&inputs.root).map_err(|_| EcosystemError::Unlisted { folder: normal.clone(), root: PathBuf::from(&inputs.root) })?.display().to_string();
         let (folder, root) = (normalize(ecosystem.folder()), in_repository(&inputs.root));
@@ -124,15 +126,20 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
         let custom = command.is_some();
         let steps = match ecosystem {
             Ecosystem::Node { .. } => node::steps(workspace, inputs),
-            Ecosystem::Python { .. } => python::steps(workspace, inputs),
+            Ecosystem::Python { .. } => python::steps(workspace, inputs, custom),
             Ecosystem::Dotnet { .. } => dotnet::steps(workspace, custom),
             Ecosystem::Rust { binary, .. } => rust::steps(workspace, binary.as_deref(), custom),
         };
         let staged = |entry: &String| copy("src", entry, &in_repository(entry));
         let write = |path: &str, text: &str| literal_file(text, |delimiter| format!("RUN install -D -m 0644 /dev/stdin {} <<'{delimiter}'", quote(path)));
         let sources = if custom { Either::Left(iter::once(copy("src", ".", &in_repository("")))) } else { Either::Right(inputs.sources.iter().map(staged)) };
-        let mounts = steps.mounts.iter().copied().map(str::to_owned).chain(cache.iter().map(|kept| in_repository(&normalize(kept)))).unique().map(|mount| cache_mount(&mount));
-        let placeholders = inputs.placeholders.iter().map(|placeholder| write(&in_repository(placeholder), ""));
+        let builder = inputs.images.builder;
+        let written = steps.outputs.iter().copied().map(str::to_owned).chain(cache.iter().map(|kept| in_repository(&normalize(kept)))).unique();
+        let mounts = steps.stores.iter().copied().map(cache_mount).chain(written.map(|output| {
+            let id = hash([cache_namespace, &root, builder, &output].join("\0").as_bytes());
+            format!("{},id={}-$TARGETARCH,sharing=locked", cache_mount(&output), id.digest())
+        }));
+        let placeholders = inputs.placeholders.iter().filter(|_| !custom).map(|placeholder| write(&in_repository(placeholder), ""));
         let generated = generated
             .map(|(path, text)| {
                 let within = join_within("", path)?;
@@ -148,8 +155,8 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
             Some(relative) => (FILE_SERVER, copy("build", &normalize(&Path::new(&steps.output).join(join_within("", &normalize(relative))?)), PUBLIC)),
             None => (inputs.images.runtime, steps.runtime),
         };
-        let builder = inputs.images.builder;
         let stage = iter::once(if steps.native { format!("FROM --platform=$BUILDPLATFORM {builder} AS build") } else { format!("FROM {builder} AS build") })
+            .chain(["ARG TARGETARCH".to_owned()])
             .chain(steps.prelude)
             .chain([format!("WORKDIR {root}")])
             .chain(inputs.files.iter().chain(&inputs.manifests).map(staged))
@@ -157,6 +164,7 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
             .chain(steps.install)
             .chain(sources)
             .chain(generated.map(|(path, text)| write(&in_repository(&path), text)))
+            .chain(steps.prepare)
             .chain(arguments.keys().map(|name| format!("ARG {name}")))
             .chain(build.map(|build| iter::once("RUN".to_owned()).chain(mounts).chain([build]).join(" ")))
             .chain(steps.package.filter(|_| served.is_none()));
