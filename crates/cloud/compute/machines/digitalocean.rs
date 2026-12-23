@@ -19,7 +19,7 @@ use crate::cloud_init::user_data;
 use crate::disks::Disk;
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Found, Lookup, Scope};
+use crate::resource::{Lookup, Observation, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -73,9 +73,9 @@ impl Region {
 impl Scope for Region {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError> { Ok(self.droplet(lookup).await?.as_ref().map(Droplet::describe)) }
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> { Ok(self.droplet(lookup).await?.as_ref().map(Droplet::describe)) }
 
-    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { self.read_disk(lookup).await }
+    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> { self.read_disk(lookup).await }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
@@ -133,20 +133,20 @@ impl MachineProvider for Machines {
         Ok(Receipt::new(id.clone(), Some(id), request.owner, links.and_then(|links| links.action("create"))))
     }
 
-    async fn adopt(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.region.mark(&owner_tag(owner), "droplet", &machine.identity.id).await.map(|()| None)
     }
 
-    async fn set_power(&self, machine: &Found<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn set_power(&self, machine: &Observation<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let action = if running { "power_on" } else { "shutdown" };
         self.region.client.act(["droplets", &machine.identity.id, "actions"], &json!({ "type": action })).await.map(Some)
     }
 
-    async fn resize(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn resize(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.region.client.act(["droplets", &machine.identity.id, "actions"], &json!({ "type": "resize", "size": self.size, "disk": false })).await.map(Some)
     }
 
-    async fn delete(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.region.client.delete(["droplets", &machine.identity.id]).await.map(|()| None) }
+    async fn delete(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.region.client.delete(["droplets", &machine.identity.id]).await.map(|()| None) }
 }
 
 // --- [ANSWERS]
@@ -183,12 +183,12 @@ impl Droplet {
         }
     }
 
-    fn describe(&self) -> Found<Instance> {
+    fn describe(&self) -> Observation<Instance> {
         let id = self.id.to_string();
         let power = self.power();
         let boot = MachineDisk { id: None, interface: None, retention: DiskRetention::Delete, boot: true };
         let observed = Instance { size: self.size_slug.clone(), hardware: Hardware::default(), power, disks: vec![boot], interfaces: Vec::new() };
-        Found::new(id.clone(), id, tagged_owner(&self.tags, "owner:"), matches!(power, PowerState::Running | PowerState::Stopped), observed)
+        Observation::new(id.clone(), id, tagged_owner(&self.tags, "owner:"), matches!(power, PowerState::Running | PowerState::Stopped), observed)
     }
 }
 

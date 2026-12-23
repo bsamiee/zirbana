@@ -3,20 +3,21 @@ use google_cloud_compute_v1::client;
 use google_cloud_compute_v1::model::{self, AccessConfig, access_config, address};
 use google_cloud_gax::options::RequestOptionsBuilder;
 use uuid::Uuid;
-use zirbana_accounts::google::{Location, optional};
+use zirbana_accounts::compute_engine::Location;
+use zirbana_accounts::google::optional;
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
 use crate::machines::Instance;
 use crate::machines::google::{PROVIDER, Zone, found_as, labels, name_of, owned, refused, submit};
-use crate::resource::{Found, Lookup, Submitted};
+use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait(?Send)]
 impl AddressProvider for Zone {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Address>>, ProviderError> {
         let Some(held) = self.native_address(lookup).await? else { return Ok(None) };
         let ip = held.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the reserved address"))?;
         let holds = |instance: &model::Instance| {
@@ -28,17 +29,17 @@ impl AddressProvider for Zone {
         found_as(held.name.clone(), held.id, &held.labels, ready, Address { ip, assigned }).map(Some)
     }
 
-    async fn create(&self, family: AddressFamily, _: Option<&Found<Instance>>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create(&self, family: AddressFamily, _: Option<&Observation<Instance>>, owner: Uuid) -> Result<Submission, ProviderError> {
         (family == AddressFamily::Ipv4).ok_or_else(|| refused("an external address", "an external IPv6 range needs a subnet and an endpoint type"))?;
         let region = self.region().await?;
         let name = name_of("resource", Lookup::Owner(owner));
         let body = model::Address::new().set_name(&name).set_address_type(address::AddressType::External).set_ip_version(address::IpVersion::Ipv4).set_labels(labels(owner));
         let call = self.addresses().await?.insert().set_region(&region).set_body(body);
         let operation = submit!(self, Location::Region(region), call, owner, "reserve the Compute Engine address")?;
-        Ok(Submitted::new(name, operation))
+        Ok(Submission::new(name, operation))
     }
 
-    async fn assign(&self, address: &Found<Address>, machine: &Found<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn assign(&self, address: &Observation<Address>, machine: &Observation<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (ip, interface) = address.observed.ip.zip(interface).ok_or_else(|| ProviderError::incomplete(PROVIDER, &address.identity.id))?;
         let tier = self.native_address(Lookup::Id(&address.identity.id)).await?.and_then(|held| held.network_tier).as_ref().and_then(address::NetworkTier::name).map(access_config::NetworkTier::from);
         let config = AccessConfig::new().set_type(access_config::Type::OneToOneNat).set_nat_ip(ip.to_string()).set_or_clear_network_tier(tier);
@@ -46,7 +47,7 @@ impl AddressProvider for Zone {
         submit!(self, self.location(), call, request, "assign the Compute Engine address").map(Some)
     }
 
-    async fn unassign(&self, address: &Found<Address>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn unassign(&self, address: &Observation<Address>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let ip = address.observed.ip.map(|ip| ip.to_string());
         let native = self.native(Lookup::Id(&held.machine)).await?;
         let configs = native.iter().flat_map(|native| &native.network_interfaces).filter(|interface| interface.name == held.interface).flat_map(|interface| &interface.access_configs);
@@ -55,7 +56,7 @@ impl AddressProvider for Zone {
         submit!(self, self.location(), call.set_network_interface(held.interface.as_deref().unwrap_or_default()), request, "unassign the Compute Engine address").map(Some)
     }
 
-    async fn delete(&self, address: &Found<Address>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, address: &Observation<Address>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let region = self.region().await?;
         let call = self.addresses().await?.delete().set_region(&region).set_address(&address.identity.id);
         submit!(self, Location::Region(region), call, request, "release the Compute Engine address").map(Some)

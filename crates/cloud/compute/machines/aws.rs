@@ -28,7 +28,7 @@ use crate::cloud_init::user_data;
 use crate::disks::Disk;
 use crate::hardware::{Hardware, architecture};
 use crate::offers::{self, Offer};
-use crate::resource::{Found, Lookup, Scope};
+use crate::resource::{Lookup, Observation, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -68,9 +68,9 @@ impl Region {
 impl Scope for Region {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError> { self.native(lookup).await?.as_ref().map(describe).transpose() }
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> { self.native(lookup).await?.as_ref().map(describe).transpose() }
 
-    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { self.read_disk(lookup).await }
+    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> { self.read_disk(lookup).await }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let Change { id, effect } = operation.receipt(PROVIDER)?;
@@ -120,7 +120,7 @@ pub(crate) enum Effect {
 impl Effect {
     pub(crate) fn on(self, id: &str) -> Operation { Operation::new(PROVIDER, json!(Change { id: id.to_owned(), effect: self })) }
 
-    pub(crate) fn is_reached<T>(&self, found: Option<&Found<T>>) -> bool {
+    pub(crate) fn is_reached<T>(&self, found: Option<&Observation<T>>) -> bool {
         match (self, found) {
             (Self::Delete, found) => found.is_none(),
             (Self::Adopt(owner), Some(found)) => found.owner == Some(*owner),
@@ -157,7 +157,7 @@ impl MachineProvider for Machines {
 
     async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> {
         let Some(native) = self.region.native(Lookup::Id(id)).await? else { return Ok(None) };
-        let Found { identity, observed: Instance { size, power, .. }, .. } = describe(&native)?;
+        let Observation { identity, observed: Instance { size, power, .. }, .. } = describe(&native)?;
         let (specification, addresses) = future::join(offers::aws::instance_type(&self.region.client, &InstanceType::from(size.as_str()), self.region.name()), self.region.addresses(&native)).await;
         let (public, private) = addresses?;
         let hardware = specification.as_ref().map_or_else(Hardware::unknown, offers::aws::hardware);
@@ -214,9 +214,9 @@ impl MachineProvider for Machines {
         Ok(Receipt::new(id, Some(id.to_owned()), request.owner, None))
     }
 
-    async fn adopt(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.region.mark(&machine.identity.id, owner).await }
+    async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.region.mark(&machine.identity.id, owner).await }
 
-    async fn set_power(&self, machine: &Found<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn set_power(&self, machine: &Observation<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (client, id) = (&self.region.client, &machine.identity.id);
         if running {
             client.start_instances().instance_ids(id).send().await.map(drop).map_err(write_error("start the EC2 instance"))
@@ -226,14 +226,14 @@ impl MachineProvider for Machines {
         Ok(Some(Effect::Power(running).on(id)))
     }
 
-    async fn resize(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn resize(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
         let size = AttributeValue::builder().value(&self.instance_type).build();
         self.region.client.modify_instance_attribute().instance_id(id).instance_type(size).send().await.map_err(write_error("resize the EC2 instance"))?;
         Ok(Some(Effect::Resize(self.instance_type.clone()).on(id)))
     }
 
-    async fn retain_disks(&self, machine: &Found<Instance>, retention: DiskRetention, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskRetention, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
         let changed = machine.observed.disks.iter().filter(|disk| disk.retention != retention).map(|disk| {
             let device = disk.interface.clone().filter(|_| disk.id.is_some()).ok_or_else(|| refused(id, "the provider deletes its boot storage with it"))?;
@@ -246,7 +246,7 @@ impl MachineProvider for Machines {
         Ok(Some(Effect::DiskRetention(retention).on(id)))
     }
 
-    async fn delete(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
         self.region.client.terminate_instances().instance_ids(id).send().await.map_err(write_error("terminate the EC2 instance"))?;
         Ok(Some(Effect::Delete.on(id)))
@@ -272,7 +272,7 @@ impl Machines {
 
 // --- [INSTANCES]
 
-fn describe(native: &types::Instance) -> Result<Found<Instance>, ProviderError> {
+fn describe(native: &types::Instance) -> Result<Observation<Instance>, ProviderError> {
     let missing = || ProviderError::incomplete(PROVIDER, native.instance_id().unwrap_or("an EC2 instance"));
     let id = native.instance_id().ok_or_else(missing)?;
     let ephemeral = (native.root_device_type() != Some(&DeviceType::Ebs)).then_some(MachineDisk { id: None, interface: None, retention: DiskRetention::Delete, boot: true });
@@ -304,7 +304,7 @@ fn describe(native: &types::Instance) -> Result<Found<Instance>, ProviderError> 
         disks: ephemeral.into_iter().chain(disks).collect(),
         interfaces: interfaces.collect(),
     };
-    Ok(Found::new(id, id, tagged_owner(native.tags()), true, observed))
+    Ok(Observation::new(id, id, tagged_owner(native.tags()), true, observed))
 }
 
 fn state(native: &types::Instance) -> Option<&InstanceStateName> { native.state()?.name() }

@@ -14,7 +14,7 @@ use zirbana_accounts::{Operation, ProviderError};
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
 use crate::machines::azure::{PROVIDER, ResourceGroup, ResourceType, refused, tagged_owner};
-use crate::resource::{Found, Identity, Lookup, Scope, Submitted, is_same};
+use crate::resource::{Identity, Lookup, Observation, Scope, Submission, is_same};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ struct Managed {
 
 #[async_trait(?Send)]
 impl DiskProvider for ResourceGroup {
-    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
         let source = match snapshot {
             Some(source) => {
                 let found = self.snapshot(None, Lookup::Id(&source.id)).await?;
@@ -51,13 +51,13 @@ impl DiskProvider for ResourceGroup {
         self.create_resource(ResourceType::DISKS, owner, &json!({ "zones": self.zones(), "properties": properties })).await
     }
 
-    async fn adopt(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.mark(ResourceType::DISKS, &disk.identity.id, owner).await.map(|()| None) }
+    async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.mark(ResourceType::DISKS, &disk.identity.id, owner).await.map(|()| None) }
 
-    async fn grow(&self, disk: &Found<Disk>, bytes: NonZero<u64>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn grow(&self, disk: &Observation<Disk>, bytes: NonZero<u64>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.change(ResourceType::DISKS, Method::Patch, disk, request, Some(&json!({ "properties": { "diskSizeGB": gibibytes(PROVIDER, bytes)? } }))).await
     }
 
-    async fn attach(&self, disk: &Found<Disk>, machine: &Found<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn attach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let unit = interface.map(str::parse::<u32>).transpose().map_err(ProviderError::sdk(PROVIDER, "read the logical unit number"))?;
         let mut settings = json!({ "diskId": disk.identity.id, "deleteOption": "Detach" });
         if let (Some(unit), Some(fields)) = (unit, settings.as_object_mut()) {
@@ -66,38 +66,38 @@ impl DiskProvider for ResourceGroup {
         self.command(&machine.identity.id, "attachDetachDataDisks", request, Some(&json!({ "dataDisksToAttach": [settings] }))).await
     }
 
-    async fn detach(&self, disk: &Found<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn detach(&self, disk: &Observation<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.command(&held.machine, "attachDetachDataDisks", request, Some(&json!({ "dataDisksToDetach": [{ "diskId": disk.identity.id }] }))).await
     }
 
-    async fn delete(&self, disk: &Found<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(ResourceType::DISKS, Method::Delete, disk, request, None).await }
+    async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(ResourceType::DISKS, Method::Delete, disk, request, None).await }
 
-    async fn snapshot(&self, _: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
+    async fn snapshot(&self, _: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         self.managed(ResourceType::SNAPSHOTS, lookup).await.map(|found| found.map(|(found, _)| found))
     }
 
-    async fn create_snapshot(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create_snapshot(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         let source = json!({ "createOption": "Copy", "sourceResourceId": disk.identity.id });
         let properties = json!({ "creationData": source, "networkAccessPolicy": "DenyAll", "publicNetworkAccess": "Disabled" });
         self.create_resource(ResourceType::SNAPSHOTS, owner, &json!({ "properties": properties })).await
     }
 
-    async fn delete_snapshot(&self, snapshot: &Found<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete_snapshot(&self, snapshot: &Observation<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.change(ResourceType::SNAPSHOTS, Method::Delete, snapshot, request, None).await
     }
 }
 
 impl ResourceGroup {
-    async fn managed(&self, kind: ResourceType, lookup: Lookup<'_>) -> Result<Option<(Found<()>, Managed)>, ProviderError> {
+    async fn managed(&self, kind: ResourceType, lookup: Lookup<'_>) -> Result<Option<(Observation<()>, Managed)>, ProviderError> {
         let Some((id, native)) = self.find::<ManagedDisk>(kind, lookup).await? else { return Ok(None) };
         let owner = tagged_owner(&native);
         let disk = native.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?;
         let immutable = disk.unique_id.ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?;
-        let found = Found { revision: native.etag, ..Found::new(id, immutable, owner, disk.provisioning_state == Some(PollerStatus::Succeeded), ()) };
+        let found = Observation { revision: native.etag, ..Observation::new(id, immutable, owner, disk.provisioning_state == Some(PollerStatus::Succeeded), ()) };
         Ok(Some((found, Managed { gibibytes: disk.disk_size_gb, zones: native.zones, users: native.managed_by.into_iter().chain(native.managed_by_extended).collect() })))
     }
 
-    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
+    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> {
         let Some((found, Managed { gibibytes, zones, users })) = self.managed(ResourceType::DISKS, lookup).await? else { return Ok(None) };
         self.location.zone.as_ref().is_none_or(|zone| zones.contains(zone)).ok_or_else(|| refused(lookup, "the disk is in another zone"))?;
         let attached = join_all(users.into_iter().unique_by(|machine| machine.to_ascii_lowercase()).map(async |machine| {

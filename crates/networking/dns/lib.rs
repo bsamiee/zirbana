@@ -10,3 +10,4 @@ pub mod records;
 pub mod zones;
 
 pub use errors::DnsError;
+pub use zones::Zones;

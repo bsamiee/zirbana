@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use url::Url;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_edge::tunnels::cloudflare::Tunnels;
+use zirbana_edge::Tunnels;
 
 pub async fn publish(token: &str, origin: Url) -> Result<String, ProviderError> {
     let tunnels = Tunnels::connect(Client::connect(token)?).await?;

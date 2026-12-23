@@ -50,13 +50,13 @@ impl Client {
         self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
     }
 
-    pub async fn find<T>(&self, path: &[&str]) -> Result<Option<Versioned<T>>, ProviderError>
+    pub async fn find<T>(&self, path: &[&str]) -> Result<Option<VersionedResource<T>>, ProviderError>
     where T: DeserializeOwned {
         match self.api.send(self.api.request(Method::GET, path.iter().copied())?).await? {
             response if response.status == StatusCode::NOT_FOUND => Ok(None),
             response => {
                 let etag = response.headers.get(ETAG).cloned();
-                response.decode::<Envelope<T>>().map(|answer| Some(Versioned { value: answer.metadata, etag }))
+                response.decode::<Envelope<T>>().map(|answer| Some(VersionedResource { value: answer.metadata, etag }))
             }
         }
     }
@@ -92,7 +92,7 @@ impl Client {
 }
 
 #[derive(Debug, Clone)]
-pub struct Versioned<T> {
+pub struct VersionedResource<T> {
     pub value: T,
     pub etag: Option<HeaderValue>,
 }

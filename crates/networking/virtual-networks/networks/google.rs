@@ -10,7 +10,8 @@ use google_cloud_gax::error::Error;
 use google_cloud_gax::options::RequestOptionsBuilder;
 use ipnet::IpNet;
 use uuid::Uuid;
-use zirbana_accounts::google::{Client, Location, optional, resource_path, submitted, write_error};
+use zirbana_accounts::compute_engine::{Location, resource_path, submitted};
+use zirbana_accounts::google::{Client, optional, write_error};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{Lookup, Network, NetworkProvider, NetworkSpec, SubnetSpec};

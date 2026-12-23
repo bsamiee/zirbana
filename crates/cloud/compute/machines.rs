@@ -12,7 +12,7 @@ use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use crate::hardware::Hardware;
 use crate::offers::Offer;
-use crate::resource::{Found, Lookup, Scope, Submitted, claimable, is_same, recorded};
+use crate::resource::{Lookup, Observation, Scope, Submission, claimable, is_same, recorded};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -176,17 +176,21 @@ pub trait MachineProvider: fmt::Debug + Send + Sync {
 
     async fn find_creation(&self, _: Uuid, _: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> { Ok(None) }
 
-    async fn adopt(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(unsupported(self.scope(), machine, "a machine of this provider carries no owner")) }
+    async fn adopt(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(unsupported(self.scope(), machine, "a machine of this provider carries no owner"))
+    }
 
-    async fn set_power(&self, machine: &Found<Instance>, running: bool, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+    async fn set_power(&self, machine: &Observation<Instance>, running: bool, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 
-    async fn resize(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(unsupported(self.scope(), machine, "changing its size is an order at this provider")) }
+    async fn resize(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(unsupported(self.scope(), machine, "changing its size is an order at this provider"))
+    }
 
-    async fn retain_disks(&self, machine: &Found<Instance>, _: DiskRetention, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn retain_disks(&self, machine: &Observation<Instance>, _: DiskRetention, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         Err(unsupported(self.scope(), machine, "deleting it deletes its boot disk"))
     }
 
-    async fn delete(&self, machine: &Found<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+    async fn delete(&self, machine: &Observation<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 }
 
 #[derive(Debug, Clone)]
@@ -219,7 +223,7 @@ impl Machines {
         match held {
             Some(Receipt { operation, immutable, awaiting: None, .. }) if operation.is_some() || immutable.is_some() => Ok(held.cloned()),
             _ => match self.0.scope().instance(Lookup::Owner(owner)).await? {
-                Some(Found { identity, .. }) if held.is_none_or(|held| held.awaiting.is_none()) => Ok(Some(Receipt::new(identity.id, Some(identity.immutable), owner, None))),
+                Some(Observation { identity, .. }) if held.is_none_or(|held| held.awaiting.is_none()) => Ok(Some(Receipt::new(identity.id, Some(identity.immutable), owner, None))),
                 _ => self.0.find_creation(owner, held).await.map(|found| found.or_else(|| held.cloned())),
             },
         }
@@ -250,13 +254,13 @@ impl Machines {
 
     // --- [CHANGES]
 
-    pub async fn adopt(&self, machine: MachineIdentity<'_>) -> Result<Submitted, ProviderError> {
+    pub async fn adopt(&self, machine: MachineIdentity<'_>) -> Result<Submission, ProviderError> {
         let owner = self.owner(machine)?;
         let operation = match claimable(self.provider(), self.0.scope().instance(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner)? {
             Some(found) => self.0.adopt(&found, owner).await?,
             None => None,
         };
-        Ok(Submitted::new(machine.id, operation))
+        Ok(Submission::new(machine.id, operation))
     }
 
     pub async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
@@ -264,7 +268,7 @@ impl Machines {
         claimable(self.provider(), self.0.scope().instance(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner).map(|unclaimed| unclaimed.is_none())
     }
 
-    pub async fn update(&self, machine: MachineIdentity<'_>, change: Change, request: Uuid) -> Result<Submitted, ProviderError> {
+    pub async fn update(&self, machine: MachineIdentity<'_>, change: Change, request: Uuid) -> Result<Submission, ProviderError> {
         let found = self.owned(machine).await?;
         let refused = |reason| ProviderError::configuration(self.provider(), machine.id, reason);
         let operation = match (change, found) {
@@ -285,10 +289,10 @@ impl Machines {
                 _ => return Err(refused("it is suspended, being deleted or in an unknown state")),
             },
         };
-        Ok(Submitted::new(machine.id, operation))
+        Ok(Submission::new(machine.id, operation))
     }
 
-    pub async fn delete(&self, machine: MachineIdentity<'_>, retention: DiskRetention, request: Uuid) -> Result<Submitted, ProviderError> {
+    pub async fn delete(&self, machine: MachineIdentity<'_>, retention: DiskRetention, request: Uuid) -> Result<Submission, ProviderError> {
         let operation = match self.owned(machine).await? {
             None => None,
             Some(found) if found.observed.power == PowerState::Deleting => None,
@@ -299,7 +303,7 @@ impl Machines {
                 self.0.delete(&found, request).await?
             }
         };
-        Ok(Submitted::new(machine.id, operation))
+        Ok(Submission::new(machine.id, operation))
     }
 
     pub async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> { self.owned(machine).await.map(|found| found.is_none()) }
@@ -308,12 +312,12 @@ impl Machines {
         machine.owner.ok_or_else(|| ProviderError::configuration(self.provider(), machine.id, "changing a machine requires its recorded owner"))
     }
 
-    async fn owned(&self, machine: MachineIdentity<'_>) -> Result<Option<Found<Instance>>, ProviderError> {
+    async fn owned(&self, machine: MachineIdentity<'_>) -> Result<Option<Observation<Instance>>, ProviderError> {
         self.owner(machine)?;
         self.0.scope().instance(Lookup::Id(machine.id)).await?.map(|found| recorded(self.provider(), Some(found), machine)).transpose()
     }
 
-    async fn check_disks(&self, found: &Found<Instance>, machine: MachineIdentity<'_>, retention: DiskRetention) -> Result<(), ProviderError> {
+    async fn check_disks(&self, found: &Observation<Instance>, machine: MachineIdentity<'_>, retention: DiskRetention) -> Result<(), ProviderError> {
         let deleted = found.observed.disks.iter().filter(|_| retention == DiskRetention::Delete).filter_map(|disk| Some((disk.id.as_deref()?, disk.boot)));
         join_all(deleted.map(async |(id, boot)| {
             let disk = self.0.scope().disk(Lookup::Id(id)).await?;
@@ -329,4 +333,4 @@ impl Machines {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn unsupported(scope: &dyn Scope, machine: &Found<Instance>, reason: &'static str) -> ProviderError { ProviderError::configuration(scope.provider(), &machine.identity.id, reason) }
+fn unsupported(scope: &dyn Scope, machine: &Observation<Instance>, reason: &'static str) -> ProviderError { ProviderError::configuration(scope.provider(), &machine.identity.id, reason) }

@@ -14,4 +14,5 @@ pub mod quotas;
 pub mod reservations;
 mod resource;
 
-pub use resource::{Found, Identity, Lookup, Scope, Submitted, is_same};
+pub use machines::Machines;
+pub use resource::{Identity, Lookup, Observation, Scope, Submission, is_same};

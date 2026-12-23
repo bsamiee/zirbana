@@ -18,7 +18,7 @@ use zirbana::names::{Name, VariableName};
 use zirbana_accounts::Progress;
 use zirbana_compute::disks::Disk;
 use zirbana_compute::machines::{self, MachineIdentity};
-use zirbana_compute::{Found, Identity, Lookup, Submitted, addresses};
+use zirbana_compute::{Identity, Lookup, Observation, Submission, addresses};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
@@ -31,7 +31,7 @@ use crate::remote::server::located;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Evidence {
     scope: serde_json::Value,
-    submitted: Option<Submitted>,
+    submitted: Option<Submission>,
     observed: Option<Identity>,
 }
 
@@ -146,7 +146,7 @@ impl<'definition> AssetWork<'definition> {
         }
     }
 
-    async fn read(&self, state: &Snapshot<Deployed>) -> Result<Option<Found<AssetDetails>>, DeploymentError> {
+    async fn read(&self, state: &Snapshot<Deployed>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let held = self.birth(state);
         let evidence = held.map(|(id, operation)| self.evidence(id, Some(operation))).transpose()?.flatten();
         let submitted = evidence.as_ref().and_then(|evidence| evidence.submitted.as_ref());
@@ -228,7 +228,7 @@ impl<'definition> AssetWork<'definition> {
             let grow = self.operation(claim.state(), revision, OperationAction::Grow);
             let size = disk.source.size();
             let sufficient =
-                |resource: &Found<AssetDetails>| matches!(resource.observed, AssetDetails::Disk(Disk { bytes: Some(bytes), .. }) if resource.ready && size.is_some_and(|size| bytes >= size.0.get()));
+                |held: &Observation<AssetDetails>| matches!(held.observed, AssetDetails::Disk(Disk { bytes: Some(bytes), .. }) if held.ready && size.is_some_and(|size| bytes >= size.0.get()));
             let pending = claim.state().journal().get(&grow).is_some_and(|held| held.outcome().is_none());
             match size {
                 Some(_) if matches!(detached.observed, AssetDetails::Disk(Disk { bytes: None, .. })) => return Err(self.refuse("the provider did not report the recorded disk's capacity")),
@@ -249,10 +249,17 @@ impl<'definition> AssetWork<'definition> {
         state.journal().unsettled_for(&target, action).map(|(id, _)| id.clone()).unwrap_or(OperationId { revision, target, action })
     }
 
-    async fn detach(&self, found: Found<AssetDetails>, owner: Option<Uuid>, accounts: &Accounts, revision: Revision, claim: &mut Claim<'_, Deployed>) -> Result<Found<AssetDetails>, DeploymentError> {
+    async fn detach(
+        &self,
+        found: Observation<AssetDetails>,
+        owner: Option<Uuid>,
+        accounts: &Accounts,
+        revision: Revision,
+        claim: &mut Claim<'_, Deployed>,
+    ) -> Result<Observation<AssetDetails>, DeploymentError> {
         let Some(writers) = found.observed.attachments() else { return Ok(found) };
         let operation = self.operation(claim.state(), revision, OperationAction::Detach);
-        let detached = |resource: &Found<AssetDetails>, _| resource.ready && resource.observed.attachments().is_some_and(<[_]>::is_empty);
+        let detached = |resource: &Observation<AssetDetails>, _| resource.ready && resource.observed.attachments().is_some_and(<[_]>::is_empty);
         let same = self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)).and_then(|machine| {
             managed(machine, claim.state()).map(|held| held.id).or(match &machine.server {
                 Some(Server::Existing { id, .. }) => Some(id.as_str()),
@@ -299,10 +306,10 @@ impl<'definition> AssetWork<'definition> {
         &self,
         operation: &OperationId,
         change: Option<AssetChange<'_>>,
-        found: Option<Found<AssetDetails>>,
-        reached: impl Fn(&Found<AssetDetails>, Uuid) -> bool,
+        found: Option<Observation<AssetDetails>>,
+        reached: impl Fn(&Observation<AssetDetails>, Uuid) -> bool,
         claim: &mut Claim<'_, Deployed>,
-    ) -> Result<Found<AssetDetails>, DeploymentError> {
+    ) -> Result<Observation<AssetDetails>, DeploymentError> {
         let held = claim.state().journal().get(operation);
         let evidence = self.evidence(operation, held)?;
         let dispatched = evidence.as_ref().and_then(|evidence| evidence.submitted.clone());
@@ -356,14 +363,14 @@ impl<'definition> AssetWork<'definition> {
         Ok(current)
     }
 
-    async fn progress(&self, submitted: &Submitted) -> Result<Progress, DeploymentError> {
+    async fn progress(&self, submitted: &Submission) -> Result<Progress, DeploymentError> {
         match &submitted.operation {
             Some(operation) => Ok(self.api.status(self.kind(), operation).await?),
             None => Ok(Progress::Finished),
         }
     }
 
-    fn receipt(&self, action: OperationAction, attempt: Uuid, submitted: Option<Submitted>, observed: Option<Identity>) -> Result<NativeReceipt, DeploymentError> {
+    fn receipt(&self, action: OperationAction, attempt: Uuid, submitted: Option<Submission>, observed: Option<Identity>) -> Result<NativeReceipt, DeploymentError> {
         let evidence = Evidence { scope: self.fingerprint(action)?, submitted, observed };
         Ok(NativeReceipt::ProviderAllocation { identity: attempt.to_string(), receipt: serde_json::to_value(evidence)? })
     }
@@ -376,7 +383,7 @@ pub(crate) async fn observe(
     accounts: &Accounts,
     state: &Snapshot<Deployed>,
     bound: NonZero<usize>,
-) -> Vec<(AssetKey, Result<Option<Found<AssetDetails>>, DeploymentError>)> {
+) -> Vec<(AssetKey, Result<Option<Observation<AssetDetails>>, DeploymentError>)> {
     stream::iter(environment.machine_assets.0.iter())
         .map(async |asset| {
             let found = match AssetWork::open(asset, environment, accounts, None) {
@@ -393,7 +400,7 @@ pub(crate) async fn observe(
 pub(crate) async fn prepare(
     environment: &Environment,
     accounts: &Accounts,
-    planned: &[(AssetKey, Option<Found<AssetDetails>>)],
+    planned: &[(AssetKey, Option<Observation<AssetDetails>>)],
     revision: Revision,
     claim: &mut Claim<'_, Deployed>,
     (bound, deadline): (NonZero<usize>, Instant),
@@ -465,7 +472,7 @@ pub(crate) async fn reconcile_machine(
             Asset::Image(_) | Asset::Snapshot(_) => return Err(work.refuse("this asset cannot attach to a machine")),
         };
         let interface = interface(asset);
-        let reached = |resource: &Found<AssetDetails>| attached(&work.api, resource, target.id, interface.as_deref());
+        let reached = |resource: &Observation<AssetDetails>| attached(&work.api, resource, target.id, interface.as_deref());
         let operation = work.operation(claim.state(), revision, action);
         let attached = claim
             .state()
@@ -481,7 +488,7 @@ pub(crate) async fn reconcile_machine(
     Ok(assigned)
 }
 
-pub(crate) async fn find(environment: &Environment, accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Found<AssetDetails>>, DeploymentError> {
+pub(crate) async fn find(environment: &Environment, accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
     recorded(environment, accounts, target, None)?.read(state).await
 }
 
@@ -500,7 +507,7 @@ pub(crate) async fn remove(
     let request = claim.intend(&id, Timestamp::now(), None).await?;
     if let Some(found) = found {
         let identity = found.identity.clone();
-        let deleted = work.api.delete(Found { owner: found.owner.or(owner), ..found }, source.as_ref(), request).await;
+        let deleted = work.api.delete(Observation { owner: found.owner.or(owner), ..found }, source.as_ref(), request).await;
         let submitted = crate::network::answered(claim, &id, deleted).await?;
         let gone = async || match work.progress(&submitted).await? {
             Progress::Pending => Err(WaitError::Pending),
@@ -568,7 +575,7 @@ fn interface(asset: &Asset) -> Option<Cow<'_, str>> {
     }
 }
 
-fn attached(api: &Assets<'_>, resource: &Found<AssetDetails>, machine: &str, interface: Option<&str>) -> bool {
+fn attached(api: &Assets<'_>, resource: &Observation<AssetDetails>, machine: &str, interface: Option<&str>) -> bool {
     resource.ready
         && resource
             .observed

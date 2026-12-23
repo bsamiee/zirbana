@@ -8,7 +8,7 @@ use zirbana::environment::Environment;
 use zirbana::machine::{Capacity, Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana_accounts::Progress;
-use zirbana_compute::Submitted;
+use zirbana_compute::Submission;
 use zirbana_compute::machines::{Change, MachineIdentity, Machines, PowerState};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
@@ -210,7 +210,7 @@ impl RetirementStages<'_> {
         }
     }
 
-    async fn remember(&self, claim: &mut Claim<'_, Deployed>, id: &OperationId, submitted: Submitted) -> Result<(), DeploymentError> {
+    async fn remember(&self, claim: &mut Claim<'_, Deployed>, id: &OperationId, submitted: Submission) -> Result<(), DeploymentError> {
         if submitted.operation.is_some() {
             claim.receive(id, NativeReceipt::ProviderAllocation { identity: self.owner.immutable.to_owned(), receipt: serde_json::to_value(&submitted)? }).await?;
             self.awaited(&submitted).await?;
@@ -218,7 +218,7 @@ impl RetirementStages<'_> {
         Ok(())
     }
 
-    async fn awaited(&self, submitted: &Submitted) -> Result<(), DeploymentError> {
+    async fn awaited(&self, submitted: &Submission) -> Result<(), DeploymentError> {
         let Some(operation) = &submitted.operation else { return Ok(()) };
         (async || match self.machines.status(operation).await? {
             Progress::Pending => Err(RemovalError::ProviderPending),
@@ -269,7 +269,7 @@ fn retirement_receipt(previous: Option<&Operation>, immutable_id: &str, storage:
     }
 }
 
-fn latest_receipt(operation: Option<&Operation>) -> Result<Option<Submitted>, serde_path_to_error::Error<serde_json::Error>> {
+fn latest_receipt(operation: Option<&Operation>) -> Result<Option<Submission>, serde_path_to_error::Error<serde_json::Error>> {
     operation
         .into_iter()
         .flat_map(Operation::receipts)

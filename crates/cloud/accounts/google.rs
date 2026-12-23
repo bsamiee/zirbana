@@ -10,14 +10,6 @@ use crate::errors::{Answer, ProviderError};
 use crate::http::parse;
 use crate::provider::Provider;
 
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "google-compute")]
-mod operations;
-
-#[cfg(feature = "google-compute")]
-pub use operations::{Location, resource_path, submitted};
-
 // --- [VALUES] --------------------------------------------------------------------------
 
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";

@@ -9,7 +9,7 @@ use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::{Location, resource_path};
+use zirbana_accounts::compute_engine::{Location, resource_path};
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{IngressRule, InternetAccess};

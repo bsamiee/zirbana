@@ -15,7 +15,7 @@ use zirbana_accounts::google::{Client, optional, write_error};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{Visibility, Zone, ZoneProvider, named};
-use crate::changes::{ObservedRecord, RecordChange, RecordSupport, observations};
+use crate::changes::{Capabilities, ObservedRecord, RecordChange, observations};
 use crate::errors::DnsError;
 use crate::records::native::{NativeSet, native_sets, parse_native};
 use crate::records::{RecordKey, absolute};
@@ -35,7 +35,7 @@ pub struct Zones {
 
 #[async_trait(?Send)]
 impl ZoneProvider for Zones {
-    fn support(&self) -> RecordSupport { RecordSupport { conditional: true, ..RecordSupport::default() } }
+    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
 
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
         let answer = self.managed_zones().await?.get().set_project(&self.project).set_managed_zone(&self.managed_zone).send().await;

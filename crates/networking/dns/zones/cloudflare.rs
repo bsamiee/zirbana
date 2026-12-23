@@ -15,7 +15,7 @@ use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::{Operation, Provider, ProviderError};
 
 use super::{Zone, ZoneProvider, named};
-use crate::changes::{ObservedRecord, RecordChange, RecordSupport, batched, observations, row_changes, sequence};
+use crate::changes::{Capabilities, ObservedRecord, RecordChange, batched, observations, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
 use crate::records::{RecordKey, RecordSet, Ttl, absolute, is_supported};
@@ -38,7 +38,7 @@ pub struct Zones {
 
 #[async_trait(?Send)]
 impl ZoneProvider for Zones {
-    fn support(&self) -> RecordSupport { RecordSupport { conditional: false, proxies: true, marks_records: true, unsupported: &UNSUPPORTED } }
+    fn capabilities(&self) -> Capabilities { Capabilities { conditional: false, proxies: true, marks_records: true, unsupported: &UNSUPPORTED } }
 
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
         let account = self.account.as_deref();

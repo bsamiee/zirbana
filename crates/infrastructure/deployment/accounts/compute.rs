@@ -12,7 +12,7 @@ use zirbana_compute::disks::{Attachment, Disk, Disks};
 use zirbana_compute::images::Images;
 use zirbana_compute::machines::{DiskRetention, MachineIdentity, Machines, aws, azure, digitalocean, google, hostinger, incus};
 use zirbana_compute::offers::Offer;
-use zirbana_compute::{Found, Identity, Lookup, Submitted, is_same};
+use zirbana_compute::{Identity, Lookup, Observation, Submission, is_same};
 
 use super::{AccountError, Accounts};
 
@@ -70,7 +70,7 @@ pub(crate) struct Assets<'definition> {
 impl Assets<'_> {
     pub(crate) fn is_same(&self, left: &str, right: &str) -> bool { provider(self.capacity).map_or(left == right, |provider| is_same(provider, left, right)) }
 
-    pub(crate) async fn read(&self, kind: AssetKind, lookup: Lookup<'_>, disk: Option<&Identity>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<AssetDetails>>, AccountError> {
+    pub(crate) async fn read(&self, kind: AssetKind, lookup: Lookup<'_>, disk: Option<&Identity>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Observation<AssetDetails>>, AccountError> {
         Ok(match kind {
             AssetKind::Disk => self.disks().await?.read(lookup).await?.map(|found| found.map(AssetDetails::Disk)),
             AssetKind::Snapshot => self.disks().await?.read_snapshot(disk, lookup).await?.map(|found| found.map(|()| AssetDetails::Snapshot)),
@@ -79,7 +79,7 @@ impl Assets<'_> {
         })
     }
 
-    pub(crate) async fn change(&self, change: AssetChange<'_>, request: Uuid) -> Result<Submitted, AccountError> {
+    pub(crate) async fn change(&self, change: AssetChange<'_>, request: Uuid) -> Result<Submission, AccountError> {
         Ok(match change {
             AssetChange::CreateDisk { bytes, snapshot } => self.disks().await?.create(bytes, snapshot, request).await,
             AssetChange::AdoptDisk { disk } => self.disks().await?.adopt(disk, request).await,
@@ -100,13 +100,13 @@ impl Assets<'_> {
         }?)
     }
 
-    pub(crate) async fn delete(&self, found: Found<AssetDetails>, source: Option<&Identity>, request: Uuid) -> Result<Submitted, AccountError> {
-        let Found { identity, owner, ready, revision, observed } = found;
+    pub(crate) async fn delete(&self, found: Observation<AssetDetails>, source: Option<&Identity>, request: Uuid) -> Result<Submission, AccountError> {
+        let Observation { identity, owner, ready, revision, observed } = found;
         Ok(match observed {
-            AssetDetails::Disk(disk) => self.disks().await?.delete(&Found { identity, owner, ready, revision, observed: disk }, request).await,
-            AssetDetails::Snapshot => self.disks().await?.delete_snapshot(source, &Found { identity, owner, ready, revision, observed: () }, request).await,
-            AssetDetails::Address(address) => self.addresses().await?.delete(&Found { identity, owner, ready, revision, observed: address }, request).await,
-            AssetDetails::Image => self.images().await?.delete(&Found { identity, owner, ready, revision, observed: () }, request).await,
+            AssetDetails::Disk(disk) => self.disks().await?.delete(&Observation { identity, owner, ready, revision, observed: disk }, request).await,
+            AssetDetails::Snapshot => self.disks().await?.delete_snapshot(source, &Observation { identity, owner, ready, revision, observed: () }, request).await,
+            AssetDetails::Address(address) => self.addresses().await?.delete(&Observation { identity, owner, ready, revision, observed: address }, request).await,
+            AssetDetails::Image => self.images().await?.delete(&Observation { identity, owner, ready, revision, observed: () }, request).await,
         }?)
     }
 

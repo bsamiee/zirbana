@@ -11,4 +11,5 @@ mod outcome;
 pub mod peerings;
 pub mod routes;
 
+pub use networks::Networks;
 pub use outcome::Outcome;

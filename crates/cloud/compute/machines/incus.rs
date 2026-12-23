@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
+use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Method, Url};
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Client, Versioned};
+use zirbana_accounts::incus::{Client, VersionedResource};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, PowerState, Receipt};
@@ -20,13 +21,7 @@ use crate::disks::Disk;
 use crate::hardware::{Hardware, architecture};
 use crate::images::incus::ImageSource;
 use crate::offers::{self, Offer};
-use crate::resource::{Found, Lookup, Scope};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod devices;
-
-pub(crate) use devices::{Devices, is_volume, volume};
+use crate::resource::{Lookup, Observation, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -39,6 +34,8 @@ const MEMORY_LIMIT: &str = "limits.memory";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub(crate) type Devices = BTreeMap<String, BTreeMap<String, String>>;
+
 // --- [PROJECTS]
 
 #[derive(Debug, Clone)]
@@ -48,7 +45,7 @@ pub struct Project {
 }
 
 impl Project {
-    pub(crate) async fn native(&self, lookup: Lookup<'_>) -> Result<Option<Versioned<ObservedInstance>>, ProviderError> {
+    pub(crate) async fn native(&self, lookup: Lookup<'_>) -> Result<Option<VersionedResource<ObservedInstance>>, ProviderError> {
         let name = name_of("vm", lookup);
         let found = self.client.find::<ObservedInstance>(&["instances", &name]).await?;
         let is_foreign = found.as_ref().is_some_and(|found| matches!(lookup, Lookup::Owner(owner) if found.value.owner() != Some(owner)));
@@ -56,7 +53,7 @@ impl Project {
     }
 
     pub(crate) async fn edit(&self, id: &str, change: impl FnOnce(&mut Settings)) -> Result<Option<Operation>, ProviderError> {
-        let Versioned { mut value, etag } = self.native(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
+        let VersionedResource { mut value, etag } = self.native(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
         change(&mut value.settings);
         let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         self.client.submit(Method::PUT, &["instances", id], Some(etag), Some(&value.settings)).await
@@ -67,9 +64,9 @@ impl Project {
 impl Scope for Project {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError> { self.native(lookup).await?.map(|found| found.value.describe()).transpose() }
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> { self.native(lookup).await?.map(|found| found.value.describe()).transpose() }
 
-    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { self.read_disk(lookup).await }
+    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> { self.read_disk(lookup).await }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
@@ -113,8 +110,8 @@ impl MachineProvider for Machines {
     }
 
     async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> {
-        let Some(Versioned { value: native, .. }) = self.project.native(Lookup::Id(id)).await? else { return Ok(None) };
-        let Found { identity, observed: Instance { size, hardware, power, .. }, .. } = native.describe()?;
+        let Some(VersionedResource { value: native, .. }) = self.project.native(Lookup::Id(id)).await? else { return Ok(None) };
+        let Observation { identity, observed: Instance { size, hardware, power, .. }, .. } = native.describe()?;
         let state = match power {
             PowerState::Running => self.project.client.find::<State>(&["instances", id, "state"]).await?.map_or_default(|found| found.value),
             _ => State::default(),
@@ -151,20 +148,20 @@ impl MachineProvider for Machines {
         Ok(Receipt::new(name, None, request.owner, operation))
     }
 
-    async fn adopt(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.project.edit(&machine.identity.id, |settings| drop(settings.config.insert(OWNER_KEY.to_owned(), owner.to_string()))).await
     }
 
-    async fn set_power(&self, machine: &Found<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn set_power(&self, machine: &Observation<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let action = if running { "start" } else { "stop" };
         self.project.client.submit(Method::PUT, &["instances", &machine.identity.id, "state"], None, Some(&json!({ "action": action }))).await
     }
 
-    async fn resize(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn resize(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.project.edit(&machine.identity.id, |settings| settings.config.extend(self.limits.config())).await
     }
 
-    async fn delete(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.project.client.submit(Method::DELETE, &["instances", &machine.identity.id], None, None::<&Value>).await
     }
 }
@@ -197,7 +194,7 @@ pub(crate) struct ObservedInstance {
 impl ObservedInstance {
     fn owner(&self) -> Option<Uuid> { self.settings.config.get(OWNER_KEY)?.parse().ok() }
 
-    fn describe(&self) -> Result<Found<Instance>, ProviderError> {
+    fn describe(&self) -> Result<Observation<Instance>, ProviderError> {
         let immutable = self.settings.config.get("volatile.uuid").ok_or_else(|| ProviderError::incomplete(PROVIDER, &self.name))?;
         let power = match self.status_code {
             102 => PowerState::Stopped,
@@ -217,7 +214,7 @@ impl ObservedInstance {
         });
         let hardware = Hardware { vcpus, memory_bytes, ..Hardware::default() };
         let observed = Instance { size: self.kind.clone(), hardware, power, disks: disks.collect(), interfaces: Vec::new() };
-        Ok(Found::new(&self.name, immutable, self.owner(), true, observed))
+        Ok(Observation::new(&self.name, immutable, self.owner(), true, observed))
     }
 }
 
@@ -270,3 +267,57 @@ pub(crate) fn name_of(kind: &str, lookup: Lookup<'_>) -> String {
 }
 
 pub(crate) fn refused(resource: impl core::fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+
+impl Project {
+    pub(super) async fn launch_devices(&self, profiles: &[String], network: Option<&str>) -> Result<Devices, ProviderError> {
+        #[serde_as]
+        #[derive(Deserialize)]
+        struct Profile {
+            #[serde_as(as = "DefaultOnNull")]
+            #[serde(default)]
+            devices: Devices,
+        }
+
+        let loaded = join_all(profiles.iter().map(async |name| {
+            let found = self.client.find::<Profile>(&["profiles", name]).await?;
+            found.map(|profile| profile.value.devices).ok_or_else(|| refused(name, "the project has no such profile"))
+        }));
+        let held = loaded.await.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<Devices>();
+        let root = match &self.pool {
+            Some(pool) => assigned(&held, "root", ("type", "disk"), ("path", "/"), ("pool", pool))?,
+            None => None,
+        };
+        let interface = match network {
+            Some(network) => assigned(&held, "network", ("type", "nic"), ("type", "nic"), ("network", network))?,
+            None => None,
+        };
+        let has_seed = held.values().any(|device| device.get("source").is_some_and(|source| source == "cloud-init:config"));
+        let seed = (!has_seed).then(|| (free_label(&held, "cloud-init"), device([("type", "disk"), ("source", "cloud-init:config")])));
+        Ok([root, interface, seed].into_iter().flatten().collect())
+    }
+}
+
+fn assigned(held: &Devices, role: &str, kind: (&str, &str), mark: (&str, &str), wanted: (&str, &str)) -> Result<Option<(String, BTreeMap<String, String>)>, ProviderError> {
+    let has = |device: &BTreeMap<String, String>, (key, value): (&str, &str)| device.get(key).is_some_and(|actual| actual == value);
+    let matching = held.iter().filter(|(_, device)| has(device, kind) && has(device, mark)).collect::<Vec<_>>();
+    match matching.as_slice() {
+        devices if devices.iter().any(|(_, device)| has(device, wanted)) => Ok(None),
+        [] => Ok(Some((free_label(held, role), device([kind, mark, wanted])))),
+        [(label, found)] => {
+            let kept = found.iter().filter(|(key, _)| !matches!(key.as_str(), "nictype" | "parent")).map(|(key, value)| (key.as_str(), value.as_str()));
+            Ok(Some(((*label).clone(), device(kept.chain([wanted])))))
+        }
+        _ => Err(refused(role, "the profiles hold more than one such device and none uses the requested one")),
+    }
+}
+
+fn free_label(devices: &Devices, role: &str) -> String {
+    let numbered = (1..=devices.len()).map(|index| format!("{role}-{index}"));
+    core::iter::once(role.to_owned()).chain(numbered).find_or_last(|label| !devices.contains_key(label)).unwrap_or_default()
+}
+
+fn device<'value>(entries: impl IntoIterator<Item = (&'value str, &'value str)>) -> BTreeMap<String, String> { entries.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
+
+pub(crate) fn volume(pool: &str, name: &str) -> BTreeMap<String, String> { device([("type", "disk"), ("pool", pool), ("source", name)]) }
+
+pub(crate) fn is_volume(held: &BTreeMap<String, String>, pool: &str, name: &str) -> bool { volume(pool, name).iter().all(|(key, value)| held.get(key) == Some(value)) }

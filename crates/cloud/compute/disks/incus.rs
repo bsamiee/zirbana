@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::incus::Versioned;
+use zirbana_accounts::incus::VersionedResource;
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Attachment, Disk, DiskProvider};
 use crate::machines::Instance;
 use crate::machines::incus::{OWNER_KEY, PROVIDER, Project, is_volume, name_of, refused, volume};
-use crate::resource::{Found, Identity, Lookup, Submitted};
+use crate::resource::{Identity, Lookup, Observation, Submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,7 +40,7 @@ struct VolumeSnapshot {
 impl DiskProvider for Project {
     fn size_step(&self) -> NonZero<u64> { NonZero::<u64>::MIN }
 
-    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
         let name = name_of("volume", Lookup::Owner(owner));
         let mut body = json!({ "name": name, "type": "custom", "content_type": "block", "config": { (OWNER_KEY): owner, "size": format!("{bytes}B") } });
         if let (Some(source), Some(fields)) = (snapshot, body.as_object_mut()) {
@@ -48,25 +48,27 @@ impl DiskProvider for Project {
             fields.insert("source".to_owned(), json!({ "type": "copy", "pool": pool, "name": source.id }));
         }
         let operation = self.client.submit(Method::POST, &["storage-pools", self.pool()?, "volumes", "custom"], None, Some(&body)).await?;
-        Ok(Submitted::new(name, operation))
+        Ok(Submission::new(name, operation))
     }
 
-    async fn adopt(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.configure(&disk.identity.id, (OWNER_KEY, owner.to_string())).await }
+    async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.configure(&disk.identity.id, (OWNER_KEY, owner.to_string())).await }
 
-    async fn grow(&self, disk: &Found<Disk>, bytes: NonZero<u64>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.configure(&disk.identity.id, ("size", format!("{bytes}B"))).await }
+    async fn grow(&self, disk: &Observation<Disk>, bytes: NonZero<u64>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.configure(&disk.identity.id, ("size", format!("{bytes}B"))).await }
 
-    async fn attach(&self, disk: &Found<Disk>, machine: &Found<Instance>, interface: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn attach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, interface: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (pool, id) = (self.pool()?, &disk.identity.id);
         self.edit(&machine.identity.id, |settings| drop(settings.devices.insert(interface.unwrap_or(id).to_owned(), volume(pool, id)))).await
     }
 
-    async fn detach(&self, _: &Found<Disk>, held: &Attachment, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn detach(&self, _: &Observation<Disk>, held: &Attachment, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.edit(&held.machine, |settings| settings.devices.retain(|label, _| Some(label) != held.interface.as_ref())).await
     }
 
-    async fn delete(&self, disk: &Found<Disk>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.remove(&["storage-pools", self.pool()?, "volumes", "custom", &disk.identity.id]).await }
+    async fn delete(&self, disk: &Observation<Disk>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.remove(&["storage-pools", self.pool()?, "volumes", "custom", &disk.identity.id]).await
+    }
 
-    async fn snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
+    async fn snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         let locator = match (lookup, disk) {
             (Lookup::Id(locator), _) => locator.to_owned(),
             (Lookup::Owner(_), Some(disk)) => format!("{}/{}", disk.id, name_of("volume", lookup)),
@@ -77,31 +79,31 @@ impl DiskProvider for Project {
         let found = self.client.find::<VolumeSnapshot>(&["storage-pools", pool, "volumes", "custom", volume, "snapshots", name]).await?;
         Ok(found.map(|found| {
             let owner = found.value.name.rsplit('/').next().and_then(|label| label.strip_prefix("volume-")?.parse().ok());
-            Found::new(&locator, format!("{pool}/{locator}"), owner, true, ())
+            Observation::new(&locator, format!("{pool}/{locator}"), owner, true, ())
         }))
     }
 
-    async fn create_snapshot(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create_snapshot(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (volume, name) = (&disk.identity.id, name_of("volume", Lookup::Owner(owner)));
         let operation = self.client.submit(Method::POST, &["storage-pools", self.pool()?, "volumes", "custom", volume, "snapshots"], None, Some(&json!({ "name": name }))).await?;
-        Ok(Submitted::new(format!("{volume}/{name}"), operation))
+        Ok(Submission::new(format!("{volume}/{name}"), operation))
     }
 
-    async fn delete_snapshot(&self, snapshot: &Found<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete_snapshot(&self, snapshot: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (volume, name) = parts(&snapshot.identity.id)?;
         self.remove(&["storage-pools", self.pool()?, "volumes", "custom", volume, "snapshots", name]).await
     }
 }
 
 impl Project {
-    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
+    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> {
         let (pool, name) = (self.pool()?, name_of("volume", lookup));
-        let Some(Versioned { value: held, .. }) = self.client.find::<StorageVolume>(&["storage-pools", pool, "volumes", "custom", &name]).await? else { return Ok(None) };
+        let Some(VersionedResource { value: held, .. }) = self.client.find::<StorageVolume>(&["storage-pools", pool, "volumes", "custom", &name]).await? else { return Ok(None) };
         let owner = held.config.get(OWNER_KEY).and_then(|owner| owner.parse().ok());
         (!matches!(lookup, Lookup::Owner(expected) if owner != Some(expected))).ok_or_else(|| refused(&name, "the volume with the derived name has another owner"))?;
         let attached = join_all(held.used_by.iter().map(async |user| self.attachments(user, pool, &name).await)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         let bytes = held.config.get("size").and_then(|size| size.parse::<ByteSize>().ok()).map(|size| size.as_u64());
-        Ok(Some(Found::new(&name, format!("{pool}/{name}"), owner, true, Disk { bytes, attached: attached.into_iter().flatten().collect() })))
+        Ok(Some(Observation::new(&name, format!("{pool}/{name}"), owner, true, Disk { bytes, attached: attached.into_iter().flatten().collect() })))
     }
 
     async fn attachments(&self, user: &str, pool: &str, name: &str) -> Result<Vec<Attachment>, ProviderError> {
@@ -115,7 +117,7 @@ impl Project {
 
     async fn configure(&self, name: &str, (key, value): (&str, String)) -> Result<Option<Operation>, ProviderError> {
         let path = ["storage-pools", self.pool()?, "volumes", "custom", name];
-        let Versioned { value: mut held, etag } = self.client.find::<StorageVolume>(&path).await?.ok_or_else(|| refused(name, "it does not exist"))?;
+        let VersionedResource { value: mut held, etag } = self.client.find::<StorageVolume>(&path).await?.ok_or_else(|| refused(name, "it does not exist"))?;
         held.config.insert(key.to_owned(), value);
         self.client.submit(Method::PUT, &path, etag, Some(&held)).await
     }

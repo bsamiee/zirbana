@@ -18,7 +18,7 @@ use zirbana_dns::propagation::propagation;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
 use zirbana_docker::{Docker, Project};
-use zirbana_edge::cache_rules::cloudflare::CacheRules;
+use zirbana_edge::CacheRules;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 

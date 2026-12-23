@@ -41,7 +41,7 @@ pub async fn droplet(token: &str, id: &str) -> Result<Option<Machine>, ProviderE
 - `create` takes an owner UUID, and the provider's `launch` states what to create. Keep the UUID before the call, since `recover` finds the machine by it after a lost reply
 - `Receipt` holds what the provider answered. Pass it to `created` until the machine is ready. `awaiting` names a step a person takes first, after which `resume` continues
 - AWS and Google Cloud also use the owner UUID as their idempotency token
-- `Submitted` holds the resource ID and the operation `status` follows
+- `Submission` holds the resource ID and the operation `status` follows
 - `ProviderError::rejected` tells a refused change from one that may have taken effect
 - Changes and deletions compare the recorded identity, owner and attachments with the provider before they send a request
 - `delete` takes a stopped machine whose disks are already kept or deleted as requested. `update` stops it and sets both

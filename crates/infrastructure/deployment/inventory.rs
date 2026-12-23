@@ -19,7 +19,7 @@ use zirbana::network::Vpc;
 use zirbana::project::Document;
 use zirbana::service::{Form, Served, ServiceKind, Slot};
 use zirbana_compute::offers::Offer;
-use zirbana_compute::{Found, machines};
+use zirbana_compute::{Observation, machines};
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::BucketState;
@@ -40,7 +40,7 @@ use crate::remote::server::Access;
 pub struct Inventory {
     pub machines: BTreeMap<Name, Machine>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub assets: Vec<(zirbana::machine::AssetKey, Option<Found<AssetDetails>>)>,
+    pub assets: Vec<(zirbana::machine::AssetKey, Option<Observation<AssetDetails>>)>,
     pub databases: BTreeMap<Name, offers::Offer>,
     pub buckets: Vec<BucketEvidence>,
     pub missing: Vec<String>,

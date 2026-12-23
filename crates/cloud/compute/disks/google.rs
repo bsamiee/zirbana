@@ -8,19 +8,20 @@ use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, Zon
 use google_cloud_gax::options::RequestOptionsBuilder;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::{Location, optional};
+use zirbana_accounts::compute_engine::Location;
+use zirbana_accounts::google::optional;
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
 use crate::machines::google::{PROVIDER, Zone, found_as, labels, name_of, owned, refused, submit};
-use crate::resource::{Found, Identity, Lookup, Submitted};
+use crate::resource::{Identity, Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait(?Send)]
 impl DiskProvider for Zone {
-    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
         if let Some(source) = snapshot {
             let found = DiskProvider::snapshot(self, None, Lookup::Id(&source.id)).await?;
             found.is_some_and(|found| found.ready && found.identity == *source).ok_or_else(|| refused(&source.id, "the source snapshot changed or is still being created"))?;
@@ -29,22 +30,22 @@ impl DiskProvider for Zone {
         let source = snapshot.map(|source| format!("projects/{}/global/snapshots/{}", self.project, source.id));
         let body = model::Disk::new().set_name(&name).set_size_gb(size(bytes)?).set_or_clear_source_snapshot(source).set_labels(labels(owner));
         let operation = submit!(self, self.location(), self.disks().await?.insert().set_zone(&self.name).set_body(body), owner, "create the Compute Engine disk")?;
-        Ok(Submitted::new(name, operation))
+        Ok(Submission::new(name, operation))
     }
 
-    async fn adopt(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &disk.identity.id;
         let native = self.native_disk(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
         let body = ZoneSetLabelsRequest::new().set_or_clear_label_fingerprint(native.label_fingerprint).set_labels(native.labels.into_iter().chain(labels(owner)));
         submit!(self, self.location(), self.disks().await?.set_labels().set_zone(&self.name).set_resource(id).set_body(body), owner, "label the Compute Engine disk with its owner").map(Some)
     }
 
-    async fn grow(&self, disk: &Found<Disk>, bytes: NonZero<u64>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn grow(&self, disk: &Observation<Disk>, bytes: NonZero<u64>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = DisksResizeRequest::new().set_size_gb(size(bytes)?);
         submit!(self, self.location(), self.disks().await?.resize().set_zone(&self.name).set_disk(&disk.identity.id).set_body(body), request, "grow the Compute Engine disk").map(Some)
     }
 
-    async fn attach(&self, disk: &Found<Disk>, machine: &Found<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn attach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &disk.identity.id;
         let source = format!("projects/{}/zones/{}/disks/{id}", self.project, self.name);
         let body = AttachedDisk::new().set_device_name(interface.unwrap_or(id)).set_source(source).set_auto_delete(false);
@@ -52,31 +53,31 @@ impl DiskProvider for Zone {
         submit!(self, self.location(), call, request, "attach the Compute Engine disk").map(Some)
     }
 
-    async fn detach(&self, disk: &Found<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn detach(&self, disk: &Observation<Disk>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let device = held.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, &disk.identity.id))?;
         let call = self.instances().await?.detach_disk().set_zone(&self.name).set_instance(&held.machine).set_device_name(device);
         submit!(self, self.location(), call, request, "detach the Compute Engine disk").map(Some)
     }
 
-    async fn delete(&self, disk: &Found<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         submit!(self, self.location(), self.disks().await?.delete().set_zone(&self.name).set_disk(&disk.identity.id), request, "delete the Compute Engine disk").map(Some)
     }
 
-    async fn snapshot(&self, _: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
+    async fn snapshot(&self, _: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         let answer = self.snapshots().await?.get().set_project(&self.project).set_snapshot(name_of("resource", lookup)).send().await;
         let found = owned(optional(answer, "read the Compute Engine snapshot")?, lookup, |found: &model::Snapshot| &found.labels)?;
         found.map(|held| found_as(held.name, held.id, &held.labels, held.status == Some(snapshot::Status::Ready), ())).transpose()
     }
 
-    async fn create_snapshot(&self, disk: &Found<Disk>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create_snapshot(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         let name = name_of("resource", Lookup::Owner(owner));
         let source = format!("projects/{}/zones/{}/disks/{}", self.project, self.name, disk.identity.id);
         let body = model::Snapshot::new().set_name(&name).set_source_disk(source).set_labels(labels(owner));
         let operation = submit!(self, Location::Global, self.snapshots().await?.insert().set_body(body), owner, "start the Compute Engine snapshot")?;
-        Ok(Submitted::new(name, operation))
+        Ok(Submission::new(name, operation))
     }
 
-    async fn delete_snapshot(&self, snapshot: &Found<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete_snapshot(&self, snapshot: &Observation<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         submit!(self, Location::Global, self.snapshots().await?.delete().set_snapshot(&snapshot.identity.id), request, "delete the Compute Engine snapshot").map(Some)
     }
 }
@@ -87,7 +88,7 @@ impl Zone {
         owned(optional(answer, "read the Compute Engine disk")?, lookup, |found| &found.labels)
     }
 
-    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
+    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> {
         let Some(held) = self.native_disk(lookup).await? else { return Ok(None) };
         let bytes = held.size_gb.and_then(|size| u64::try_from(size).ok()).map(|size| ByteSize::gib(size).as_u64());
         let link = held.self_link.as_deref().map(|link| self.path(link));

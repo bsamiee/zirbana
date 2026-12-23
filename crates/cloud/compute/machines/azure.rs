@@ -19,7 +19,7 @@ use crate::addresses::azure::PublicIp;
 use crate::disks::Disk;
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Found, Lookup, Scope, Submitted, is_same};
+use crate::resource::{Lookup, Observation, Scope, Submission, is_same};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -79,17 +79,17 @@ impl ResourceGroup {
         is_expected.then(|| Some((url.path().to_owned(), found))).ok_or_else(|| refused(url.path(), "the resource has another owner or region"))
     }
 
-    pub(crate) async fn create_resource(&self, kind: ResourceType, owner: Uuid, body: &Value) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create_resource(&self, kind: ResourceType, owner: Uuid, body: &Value) -> Result<Submission, ProviderError> {
         let url = self.url(kind, Lookup::Owner(owner))?;
         let mut settings = json!({ "location": self.location.region, "tags": { (OWNER_TAG): owner } });
         if let (Some(fields), Some(stated)) = (settings.as_object_mut(), body.as_object()) {
             fields.extend(stated.iter().filter(|(_, value)| !value.as_array().is_some_and(Vec::is_empty)).map(|(field, value)| (field.clone(), value.clone())));
         }
         let operation = self.client.change("create the Azure resource", Method::Put, &url, Some(Revision::New), owner, Some(&settings)).await?;
-        Ok(Submitted::new(url.path(), operation))
+        Ok(Submission::new(url.path(), operation))
     }
 
-    pub(crate) async fn change<T>(&self, kind: ResourceType, method: Method, found: &Found<T>, request: Uuid, body: Option<&Value>) -> Result<Option<Operation>, ProviderError> {
+    pub(crate) async fn change<T>(&self, kind: ResourceType, method: Method, found: &Observation<T>, request: Uuid, body: Option<&Value>) -> Result<Option<Operation>, ProviderError> {
         let url = self.url(kind, Lookup::Id(&found.identity.id))?;
         self.client.change("change the Azure resource", method, &url, found.revision.as_deref().map(Revision::Match), request, body).await
     }
@@ -106,7 +106,7 @@ impl ResourceGroup {
 
     pub(crate) fn zones(&self) -> Vec<&str> { self.location.zone.iter().map(String::as_str).collect() }
 
-    async fn virtual_machine(&self, lookup: Lookup<'_>) -> Result<Option<Found<(Instance, Resource<VirtualMachine>)>>, ProviderError> {
+    async fn virtual_machine(&self, lookup: Lookup<'_>) -> Result<Option<Observation<(Instance, Resource<VirtualMachine>)>>, ProviderError> {
         let mut url = self.url(ResourceType::VIRTUAL_MACHINES, lookup)?;
         let id = url.path().to_owned();
         url.query_pairs_mut().append_pair("$expand", "instanceView");
@@ -121,7 +121,7 @@ impl ResourceGroup {
         let observed = machine.describe().ok_or_else(missing)?;
         let ready = machine.provisioning_state == Some(PollerStatus::Succeeded);
         let (revision, immutable) = (native.etag.clone(), machine.vm_id.clone().ok_or_else(missing)?);
-        Ok(Some(Found { revision, ..Found::new(&id, immutable, owner, ready, (observed, native)) }))
+        Ok(Some(Observation { revision, ..Observation::new(&id, immutable, owner, ready, (observed, native)) }))
     }
 
     async fn interface(&self, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> { self.client.get(self.url(ResourceType::NETWORK_INTERFACES, Lookup::Id(id))?).await }
@@ -131,11 +131,11 @@ impl ResourceGroup {
 impl Scope for ResourceGroup {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError> {
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> {
         self.virtual_machine(lookup).await.map(|found| found.map(|found| found.map(|(instance, _)| instance)))
     }
 
-    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { self.read_disk(lookup).await }
+    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> { self.read_disk(lookup).await }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
@@ -170,7 +170,7 @@ impl MachineProvider for Machines {
     fn matches_size(&self, size: &str, _: &Hardware) -> bool { self.size.eq_ignore_ascii_case(size) }
 
     async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> {
-        let Some(Found { identity, observed: (instance, native), .. }) = self.group.virtual_machine(Lookup::Id(id)).await? else { return Ok(None) };
+        let Some(Observation { identity, observed: (instance, native), .. }) = self.group.virtual_machine(Lookup::Id(id)).await? else { return Ok(None) };
         let zone = native.zones.into_iter().next();
         let region = native.location.unwrap_or_default();
         let machine = native.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
@@ -229,26 +229,26 @@ impl MachineProvider for Machines {
                 }
             }
         });
-        let Submitted { id, operation } = self.group.create_resource(ResourceType::VIRTUAL_MACHINES, owner, &body).await?;
+        let Submission { id, operation } = self.group.create_resource(ResourceType::VIRTUAL_MACHINES, owner, &body).await?;
         Ok(Receipt { id, immutable: None, owner, operation, awaiting: None })
     }
 
-    async fn adopt(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.group.mark(ResourceType::VIRTUAL_MACHINES, &machine.identity.id, owner).await.map(|()| None)
     }
 
-    async fn set_power(&self, machine: &Found<Instance>, running: bool, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn set_power(&self, machine: &Observation<Instance>, running: bool, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
         (running || machine.observed.disks.iter().all(|disk| disk.id.is_some())).ok_or_else(|| refused(id, "stopping it would lose its ephemeral boot disk"))?;
         self.group.command(id, if running { "start" } else { "deallocate" }, request, None).await
     }
 
-    async fn resize(&self, machine: &Found<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn resize(&self, machine: &Observation<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = json!({ "properties": { "hardwareProfile": { "vmSize": self.size } } });
         self.group.change(ResourceType::VIRTUAL_MACHINES, Method::Patch, machine, request, Some(&body)).await
     }
 
-    async fn retain_disks(&self, machine: &Found<Instance>, retention: DiskRetention, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskRetention, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
         machine.observed.disks.iter().all(|disk| disk.id.is_some()).ok_or_else(|| refused(id, "deleting it deletes its ephemeral boot disk"))?;
         let response = self.group.client.send(Request::new(self.group.url(ResourceType::VIRTUAL_MACHINES, Lookup::Id(id))?, Method::Get)).await?;
@@ -261,8 +261,8 @@ impl MachineProvider for Machines {
         self.group.change(ResourceType::VIRTUAL_MACHINES, Method::Patch, machine, request, Some(&json!({ "properties": { "storageProfile": storage } }))).await
     }
 
-    async fn delete(&self, machine: &Found<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let Some(Found { owner, observed: (_, native), .. }) = self.group.virtual_machine(Lookup::Id(&machine.identity.id)).await? else { return Ok(None) };
+    async fn delete(&self, machine: &Observation<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let Some(Observation { owner, observed: (_, native), .. }) = self.group.virtual_machine(Lookup::Id(&machine.identity.id)).await? else { return Ok(None) };
         let attached = native.properties.and_then(|properties| properties.network_profile).map_or_default(|profile| profile.network_interfaces);
         let deleted =
             attached.into_iter().filter(|interface| interface.properties.as_ref().is_some_and(|settings| settings.delete_option.as_deref() == Some("Delete"))).filter_map(|interface| interface.id);

@@ -7,13 +7,13 @@ use super::ImageProvider;
 use crate::disks::digitalocean::{Snapshot, Snapshots};
 use crate::machines::digitalocean::{Region, unique};
 use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Found, Lookup, Submitted};
+use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait(?Send)]
 impl ImageProvider for Region {
-    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError> {
         match lookup {
             Lookup::Id(id) => self.find_snapshot(id, "droplet").await,
             Lookup::Owner(owner) => {
@@ -23,12 +23,12 @@ impl ImageProvider for Region {
         }
     }
 
-    async fn create(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
         let operation = self.client.act(["droplets", &machine.identity.id, "actions"], &json!({ "type": "snapshot", "name": image_name(owner) })).await?;
-        Ok(Submitted { id: None, operation: Some(operation) })
+        Ok(Submission { id: None, operation: Some(operation) })
     }
 
-    async fn delete(&self, image: &Found<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["snapshots", &image.identity.id]).await.map(|()| None) }
+    async fn delete(&self, image: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["snapshots", &image.identity.id]).await.map(|()| None) }
 }
 
 fn image_name(owner: Uuid) -> String { format!("image-{}", owner.simple()) }

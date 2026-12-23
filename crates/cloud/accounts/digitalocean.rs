@@ -49,13 +49,13 @@ impl Client {
     }
 
     pub async fn act<'path>(&self, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<Operation, ProviderError> {
-        self.write::<Started>(Method::POST, path, body).await.map(|started| started.action.id.into())
+        self.write::<ActionAnswer>(Method::POST, path, body).await.map(|started| started.action.id.into())
     }
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
         let failed = ProviderError::sdk(PROVIDER, "complete the action");
-        match self.find::<Started>(["actions", &id.to_string()]).await?.map(|started| started.action.status) {
+        match self.find::<ActionAnswer>(["actions", &id.to_string()]).await?.map(|started| started.action.status) {
             None => Ok(Progress::Expired),
             Some(status) => match status.as_str() {
                 "in-progress" => Ok(Progress::Pending),
@@ -87,7 +87,7 @@ struct Team {
 }
 
 #[derive(Deserialize)]
-struct Started {
+struct ActionAnswer {
     action: Action,
 }
 

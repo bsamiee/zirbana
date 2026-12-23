@@ -16,7 +16,7 @@ use zirbana_accounts::azure::{Client, Page, Resource, Revision, resource_url};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{Visibility, Zone, ZoneProvider, named};
-use crate::changes::{ObservedRecord, RecordChange, RecordSupport, observations, sequence};
+use crate::changes::{Capabilities, ObservedRecord, RecordChange, observations, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
 use crate::records::{RecordKey, RecordSet, Ttl, absolute, is_supported, relative};
@@ -40,7 +40,7 @@ pub struct Zones {
 
 #[async_trait(?Send)]
 impl ZoneProvider for Zones {
-    fn support(&self) -> RecordSupport { RecordSupport { conditional: true, unsupported: &UNSUPPORTED, ..RecordSupport::default() } }
+    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
         let url = self.url(domain, &[])?;

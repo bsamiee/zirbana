@@ -18,7 +18,7 @@ use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, PowerState, Receipt};
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Found, Lookup, Scope};
+use crate::resource::{Lookup, Observation, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -59,12 +59,12 @@ struct Purchase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum Submission {
+enum PendingOrder {
     Action(ActionReceipt),
     Purchase(Purchase),
 }
 
-impl Submission {
+impl PendingOrder {
     fn purchase(held: Option<&Receipt>) -> Result<Purchase, ProviderError> {
         match held.and_then(|held| held.operation.as_ref()).map(|operation| operation.receipt(PROVIDER)).transpose()? {
             Some(Self::Purchase(purchase)) => Ok(purchase),
@@ -73,15 +73,15 @@ impl Submission {
     }
 }
 
-impl From<Submission> for Operation {
-    fn from(submission: Submission) -> Self { Self::new(PROVIDER, json!(submission)) }
+impl From<PendingOrder> for Operation {
+    fn from(submission: PendingOrder) -> Self { Self::new(PROVIDER, json!(submission)) }
 }
 
 #[async_trait(?Send)]
 impl Scope for Machines {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError> {
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> {
         let found = match lookup {
             Lookup::Id(id) => self.server(numeric(id)?).await?,
             Lookup::Owner(owner) => self.list().await?.into_iter().find(|server| server.owner() == Some(owner)),
@@ -90,7 +90,7 @@ impl Scope for Machines {
     }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let Submission::Action(ActionReceipt { machine, action }) = operation.receipt(PROVIDER)? else { return Ok(Progress::Finished) };
+        let PendingOrder::Action(ActionReceipt { machine, action }) = operation.receipt(PROVIDER)? else { return Ok(Progress::Finished) };
         let (machine, action) = (machine.to_string(), action.to_string());
         let found = self.client.find::<Action>(SERVERS.into_iter().chain([machine.as_str(), "actions", &action])).await?;
         match found.map(|found| found.state) {
@@ -134,13 +134,13 @@ impl MachineProvider for Machines {
 
     async fn create(&self, request: &CreateRequest<'_>) -> Result<Receipt, ProviderError> {
         #[derive(Deserialize)]
-        struct Purchased {
+        struct PurchaseAnswer {
             order: Option<Order>,
-            virtual_machine: Option<PurchasedServer>,
+            virtual_machine: Option<PurchaseAnswerServer>,
         }
 
         #[derive(Deserialize)]
-        struct PurchasedServer {
+        struct PurchaseAnswerServer {
             id: Option<NonZero<u64>>,
         }
 
@@ -153,7 +153,7 @@ impl MachineProvider for Machines {
         }
         let response = self.client.send(self.client.request(Method::POST, SERVERS)?.json(&body)).await.map_err(ProviderError::mutation)?;
         let is_accepted = response.status == StatusCode::ACCEPTED;
-        let Purchased { order, virtual_machine } = response.decode().map_err(ProviderError::mutation)?;
+        let PurchaseAnswer { order, virtual_machine } = response.decode().map_err(ProviderError::mutation)?;
         let server = virtual_machine.and_then(|server| server.id);
         (order.is_some() || server.is_some()).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the VPS order").unconfirmed())?;
         let awaits_payment = is_accepted || server.is_none();
@@ -161,7 +161,7 @@ impl MachineProvider for Machines {
     }
 
     async fn find_creation(&self, owner: Uuid, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
-        let purchase = Submission::purchase(held)?;
+        let purchase = PendingOrder::purchase(held)?;
         let found = self.purchased(owner, &purchase, held).await?;
         Ok(found.map(|server| {
             let started = purchase.setup_started || server.owner() == Some(owner);
@@ -171,7 +171,7 @@ impl MachineProvider for Machines {
 
     async fn resume(&self, request: &CreateRequest<'_>, held: &Receipt) -> Result<Receipt, ProviderError> {
         let owner = request.owner;
-        let purchase = Submission::purchase(Some(held))?;
+        let purchase = PendingOrder::purchase(Some(held))?;
         let subscription = purchase.order.as_ref().and_then(|order| order.subscription_id.as_deref());
         let server = self.purchased(owner, &purchase, Some(held)).await?;
         let Some((launch, server)) = self.launch.as_ref().zip(server).filter(|(_, server)| server.owner() != Some(owner)) else {
@@ -191,13 +191,13 @@ impl MachineProvider for Machines {
         Ok(receipt(owner, Some(server.id), Purchase { awaits_payment: purchase.awaits_payment && !ready.is_configured(owner), setup_started: true, ..purchase }))
     }
 
-    async fn set_power(&self, machine: &Found<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn set_power(&self, machine: &Observation<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = numeric(&machine.identity.id)?;
         let action = self.act(Method::POST, id, if running { "start" } else { "stop" }, &Value::Null).await?;
-        Ok(Some(Submission::Action(ActionReceipt { machine: id, action: action.id }).into()))
+        Ok(Some(PendingOrder::Action(ActionReceipt { machine: id, action: action.id }).into()))
     }
 
-    async fn delete(&self, machine: &Found<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(refused(&machine.identity.id, "a VPS ends with its subscription")) }
+    async fn delete(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(refused(&machine.identity.id, "a VPS ends with its subscription")) }
 }
 
 impl Machines {
@@ -296,12 +296,12 @@ impl VirtualMachine {
         }
     }
 
-    fn describe(self) -> Found<Instance> {
+    fn describe(self) -> Observation<Instance> {
         let boot = MachineDisk { id: None, interface: None, retention: DiskRetention::Delete, boot: true };
         let (id, owner, power) = (self.id.to_string(), self.owner(), self.power());
         let ready = matches!(power, PowerState::Running | PowerState::Stopped);
         let observed = Instance { size: self.plan.unwrap_or_default(), hardware: Hardware::default(), power, disks: vec![boot], interfaces: Vec::new() };
-        Found::new(id.clone(), id, owner, ready, observed)
+        Observation::new(id.clone(), id, owner, ready, observed)
     }
 }
 
@@ -360,7 +360,7 @@ fn receipt(owner: Uuid, server: Option<NonZero<u64>>, purchase: Purchase) -> Rec
     let id = server.map(|id| id.to_string());
     let order = purchase.order.as_ref().and_then(|order| order.id).map_or_else(|| owner.to_string(), |order| order.to_string());
     let awaiting = (purchase.awaits_payment && !purchase.setup_started).then(|| format!("Hostinger order {order} is awaiting payment or VPS assignment"));
-    Receipt { id: id.clone(), immutable: id, owner, operation: Some(Submission::Purchase(purchase).into()), awaiting }
+    Receipt { id: id.clone(), immutable: id, owner, operation: Some(PendingOrder::Purchase(purchase).into()), awaiting }
 }
 
 fn refused(resource: impl core::fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

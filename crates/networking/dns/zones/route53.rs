@@ -18,7 +18,7 @@ use zirbana_accounts::http::pages;
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{Visibility, Zone, ZoneProvider, named};
-use crate::changes::{ObservedRecord, RecordChange, RecordSupport, batched, observations, sequence};
+use crate::changes::{Capabilities, ObservedRecord, RecordChange, batched, observations, sequence};
 use crate::errors::DnsError;
 use crate::records::native::{NativeSet, native_sets, parse_native};
 use crate::records::{RecordKey, absolute};
@@ -45,7 +45,7 @@ impl Zones {
 
 #[async_trait(?Send)]
 impl ZoneProvider for Zones {
-    fn support(&self) -> RecordSupport { RecordSupport { conditional: true, ..RecordSupport::default() } }
+    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
 
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
         let found = match &self.hosted_zone {

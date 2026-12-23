@@ -4,7 +4,7 @@ use google_cloud_compute_v1::model::network_peering::State;
 use google_cloud_compute_v1::model::{NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest};
 use google_cloud_gax::options::RequestOptionsBuilder;
 use uuid::Uuid;
-use zirbana_accounts::google::{Location, resource_path};
+use zirbana_accounts::compute_engine::{Location, resource_path};
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Pair, PeeringLink, PeeringProvider, PeeringState};

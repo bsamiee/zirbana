@@ -10,6 +10,8 @@ pub mod azure;
 mod cache;
 #[cfg(feature = "cloudflare")]
 pub mod cloudflare;
+#[cfg(feature = "google-compute")]
+pub mod compute_engine;
 #[cfg(feature = "digitalocean")]
 pub mod digitalocean;
 mod errors;

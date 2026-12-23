@@ -12,7 +12,7 @@ use zirbana_accounts::{Operation, ProviderError};
 use super::ImageProvider;
 use crate::machines::incus::{OWNER_KEY, PROVIDER, Project, name_of, refused};
 use crate::machines::{Instance, MachineIdentity, PowerState};
-use crate::resource::{Found, Lookup, Submitted};
+use crate::resource::{Lookup, Observation, Submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,9 +35,9 @@ struct Image {
 }
 
 impl Image {
-    fn describe(self) -> Found<()> {
+    fn describe(self) -> Observation<()> {
         let owner = self.properties.get(OWNER_KEY).and_then(|owner| owner.parse().ok());
-        Found::new(self.fingerprint.clone(), self.fingerprint, owner, true, ())
+        Observation::new(self.fingerprint.clone(), self.fingerprint, owner, true, ())
     }
 }
 
@@ -45,7 +45,7 @@ impl Image {
 
 #[async_trait(?Send)]
 impl ImageProvider for Project {
-    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError> {
         match lookup {
             Lookup::Id(fingerprint) => self.image(fingerprint).await.map(|found| found.map(Image::describe)),
             Lookup::Owner(owner) => {
@@ -55,7 +55,7 @@ impl ImageProvider for Project {
         }
     }
 
-    async fn create(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
         (machine.observed.power == PowerState::Stopped).ok_or_else(|| refused(id, "an image is captured from a stopped instance"))?;
         let body = json!({
@@ -64,10 +64,12 @@ impl ImageProvider for Project {
             "properties": { (OWNER_KEY): owner }
         });
         let operation = self.client.submit(Method::POST, &["images"], None, Some(&body)).await?;
-        Ok(Submitted { id: None, operation })
+        Ok(Submission { id: None, operation })
     }
 
-    async fn delete(&self, image: &Found<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.submit(Method::DELETE, &["images", &image.identity.id], None, None::<&Value>).await }
+    async fn delete(&self, image: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.submit(Method::DELETE, &["images", &image.identity.id], None, None::<&Value>).await
+    }
 }
 
 impl Project {

@@ -12,7 +12,7 @@ use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts::{Operation, Provider, ProviderError};
 
 use super::{Zone, ZoneProvider, named};
-use crate::changes::{ObservedRecord, RecordChange, RecordSupport, observations, row_changes, sequence};
+use crate::changes::{Capabilities, ObservedRecord, RecordChange, observations, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
 use crate::records::{RecordKey, RecordSet, Ttl, absolute, is_supported, relative};
@@ -32,7 +32,7 @@ pub struct Zones {
 
 #[async_trait(?Send)]
 impl ZoneProvider for Zones {
-    fn support(&self) -> RecordSupport { RecordSupport { unsupported: &UNSUPPORTED, ..RecordSupport::default() } }
+    fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
         match self.client.find::<Answer>(["domains", domain]).await? {

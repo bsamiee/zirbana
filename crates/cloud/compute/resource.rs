@@ -14,9 +14,9 @@ use crate::machines::{Instance, MachineIdentity};
 pub trait Scope: Debug + Send + Sync {
     fn provider(&self) -> Provider;
 
-    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError>;
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError>;
 
-    async fn disk(&self, _: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { Ok(None) }
+    async fn disk(&self, _: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> { Ok(None) }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError>;
 }
@@ -34,7 +34,7 @@ pub enum Lookup<'resource> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Found<T> {
+pub struct Observation<T> {
     pub identity: Identity,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<Uuid>,
@@ -44,11 +44,11 @@ pub struct Found<T> {
     pub observed: T,
 }
 
-impl<T> Found<T> {
+impl<T> Observation<T> {
     #[must_use]
-    pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Found<U> {
+    pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Observation<U> {
         let Self { identity, owner, revision, ready, observed } = self;
-        Found { identity, owner, revision, ready, observed: describe(observed) }
+        Observation { identity, owner, revision, ready, observed: describe(observed) }
     }
 
     pub(crate) fn new(id: impl Into<String>, immutable: impl Into<String>, owner: Option<Uuid>, ready: bool, observed: T) -> Self {
@@ -59,12 +59,12 @@ impl<T> Found<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Submitted {
+pub struct Submission {
     pub id: Option<String>,
     pub operation: Option<Operation>,
 }
 
-impl Submitted {
+impl Submission {
     pub(crate) fn new(id: impl Into<String>, operation: impl Into<Option<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.into() } }
 }
 
@@ -78,26 +78,26 @@ pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
     }
 }
 
-pub(crate) fn recorded<T>(provider: Provider, found: Option<Found<T>>, expected: MachineIdentity<'_>) -> Result<Found<T>, ProviderError> {
+pub(crate) fn recorded<T>(provider: Provider, found: Option<Observation<T>>, expected: MachineIdentity<'_>) -> Result<Observation<T>, ProviderError> {
     let refused = |reason| ProviderError::configuration(provider, expected.id, reason);
     let found = found.ok_or_else(|| refused("it does not exist"))?;
     found.is(provider, expected.id, expected.immutable).ok_or_else(|| refused("it no longer has its recorded identity"))?;
     (found.owner == expected.owner).then_some(found).ok_or_else(|| refused("it has another owner"))
 }
 
-pub(crate) fn removable<T: PartialEq>(provider: Provider, found: Option<Found<T>>, expected: &Found<T>) -> Result<Option<Found<T>>, ProviderError> {
+pub(crate) fn removable<T: PartialEq>(provider: Provider, found: Option<Observation<T>>, expected: &Observation<T>) -> Result<Option<Observation<T>>, ProviderError> {
     let Identity { id, immutable } = &expected.identity;
     let owner = expected.owner.ok_or_else(|| ProviderError::configuration(provider, id, "deleting it requires its recorded owner"))?;
     found.map(|found| recorded(provider, Some(found), MachineIdentity { id, immutable, owner: Some(owner) })).transpose()
 }
 
-pub(crate) fn claimable<T>(provider: Provider, found: Option<Found<T>>, (id, immutable): (&str, &str), owner: Uuid) -> Result<Option<Found<T>>, ProviderError> {
+pub(crate) fn claimable<T>(provider: Provider, found: Option<Observation<T>>, (id, immutable): (&str, &str), owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> {
     match found {
         Some(found) if found.owner == Some(owner) && found.is(provider, id, immutable) => Ok(None),
         found => recorded(provider, found, MachineIdentity { id, immutable, owner: None }).map(Some),
     }
 }
 
-pub(crate) async fn holder(scope: &dyn Scope, machine: MachineIdentity<'_>) -> Result<Found<Instance>, ProviderError> {
+pub(crate) async fn holder(scope: &dyn Scope, machine: MachineIdentity<'_>) -> Result<Observation<Instance>, ProviderError> {
     recorded(scope.provider(), scope.instance(Lookup::Id(machine.id)).await?, machine)
 }

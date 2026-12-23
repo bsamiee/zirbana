@@ -11,7 +11,7 @@ use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
 use crate::machines::Instance;
 use crate::machines::azure::{PROVIDER, ResourceGroup, ResourceType, refused, tagged_owner};
-use crate::resource::{Found, Lookup, Submitted, is_same};
+use crate::resource::{Lookup, Observation, Submission, is_same};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,7 +29,7 @@ pub(crate) struct PublicIp {
 
 #[async_trait(?Send)]
 impl AddressProvider for ResourceGroup {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Address>>, ProviderError> {
         let Some((id, native)) = self.find::<PublicIp>(ResourceType::PUBLIC_ADDRESSES, lookup).await? else { return Ok(None) };
         let owner = tagged_owner(&native);
         let missing = || ProviderError::incomplete(PROVIDER, &id);
@@ -42,10 +42,10 @@ impl AddressProvider for ResourceGroup {
         let gateway = properties.nat_gateway.and_then(|gateway| gateway.id).map(|machine| Attachment { machine, interface: None });
         let address = Address { ip, assigned: interface.into_iter().chain(gateway).collect() };
         let immutable = properties.resource_guid.ok_or_else(missing)?;
-        Ok(Some(Found { revision: native.etag, ..Found::new(&id, immutable, owner, properties.provisioning_state == Some(PollerStatus::Succeeded), address) }))
+        Ok(Some(Observation { revision: native.etag, ..Observation::new(&id, immutable, owner, properties.provisioning_state == Some(PollerStatus::Succeeded), address) }))
     }
 
-    async fn create(&self, family: AddressFamily, _: Option<&Found<Instance>>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    async fn create(&self, family: AddressFamily, _: Option<&Observation<Instance>>, owner: Uuid) -> Result<Submission, ProviderError> {
         let version = match family {
             AddressFamily::Ipv4 => "IPv4",
             AddressFamily::Ipv6 => "IPv6",
@@ -54,7 +54,7 @@ impl AddressProvider for ResourceGroup {
         self.create_resource(ResourceType::PUBLIC_ADDRESSES, owner, &json!({ "sku": { "name": "Standard", "tier": "Regional" }, "properties": properties })).await
     }
 
-    async fn assign(&self, address: &Found<Address>, machine: &Found<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn assign(&self, address: &Observation<Address>, machine: &Observation<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = interface.ok_or_else(|| refused(&machine.identity.id, "it has no network interface"))?;
         self.reassign(id, request, |settings| {
             let previous = settings.insert("publicIPAddress".to_owned(), json!({ "id": address.identity.id }));
@@ -63,7 +63,7 @@ impl AddressProvider for ResourceGroup {
         .await
     }
 
-    async fn unassign(&self, address: &Found<Address>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn unassign(&self, address: &Observation<Address>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = held.interface.as_deref().ok_or_else(|| refused(&held.machine, "a NAT gateway holds the address"))?;
         self.reassign(id, request, |settings| {
             let is_held = settings.get("publicIPAddress").and_then(|used| used.get("id")?.as_str()).is_some_and(|current| is_same(PROVIDER, current, &address.identity.id));
@@ -72,7 +72,7 @@ impl AddressProvider for ResourceGroup {
         .await
     }
 
-    async fn delete(&self, address: &Found<Address>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, address: &Observation<Address>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.change(ResourceType::PUBLIC_ADDRESSES, Method::Delete, address, request, None).await
     }
 }

@@ -4,8 +4,8 @@ use google_cloud_compute_v1::model::operation::Status;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::Client;
 use crate::errors::ProviderError;
+use crate::google::{Client, optional};
 use crate::provider::{Operation, Progress, Provider};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -41,7 +41,7 @@ impl Client {
                 operations.get().set_project(project).set_operation(name).send().await
             }
         };
-        match super::optional(found, "read the Compute Engine operation")? {
+        match optional(found, "read the Compute Engine operation")? {
             Some(answer) => progress(answer),
             None => Ok(Progress::Expired),
         }

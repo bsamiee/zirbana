@@ -10,11 +10,6 @@ use zirbana_accounts::{Provider, ProviderError};
 
 use crate::networks::{Lookup, Networks};
 
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "digitalocean")]
-mod digitalocean;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

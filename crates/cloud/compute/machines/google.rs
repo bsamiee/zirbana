@@ -16,14 +16,15 @@ use google_cloud_gax::paginator::ItemPaginator;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use uuid::Uuid;
-use zirbana_accounts::google::{Client, Location, optional, resource_path, submitted};
+use zirbana_accounts::compute_engine::{Location, resource_path, submitted};
+use zirbana_accounts::google::{Client, optional};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
 use crate::disks::Disk;
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Found, Lookup, Scope};
+use crate::resource::{Lookup, Observation, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -38,7 +39,7 @@ const OWNER_LABEL: &str = "owner";
 macro_rules! submit {
     ($place:expr, $location:expr, $call:expr, $request:expr, $operation:literal) => {{
         let answer = $call.set_project(&$place.project).set_request_id($request.to_string()).with_idempotency(true).send().await;
-        answer.map_err(zirbana_accounts::google::write_error($operation)).and_then(|answer| zirbana_accounts::google::submitted(&$place.project, &$location, answer))
+        answer.map_err(zirbana_accounts::google::write_error($operation)).and_then(|answer| zirbana_accounts::compute_engine::submitted(&$place.project, &$location, answer))
     }};
 }
 
@@ -77,9 +78,9 @@ impl Zone {
 impl Scope for Zone {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Found<Instance>>, ProviderError> { self.native(lookup).await?.as_ref().map(describe).transpose() }
+    async fn instance(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> { self.native(lookup).await?.as_ref().map(describe).transpose() }
 
-    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { self.read_disk(lookup).await }
+    async fn disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> { self.read_disk(lookup).await }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
@@ -110,7 +111,7 @@ impl MachineProvider for Machines {
 
     async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> {
         let Some(native) = self.zone.native(Lookup::Id(id)).await? else { return Ok(None) };
-        let Found { identity: held, observed: Instance { size, power, .. }, .. } = describe(&native)?;
+        let Observation { identity: held, observed: Instance { size, power, .. }, .. } = describe(&native)?;
         let (region, listed) = join(self.zone.region(), offers::google::machine_type(&self.zone, &size)).await;
         let external = native.network_interfaces.iter().flat_map(|interface| interface.access_configs.iter().chain(&interface.ipv_6_access_configs));
         let external = external.flat_map(|config| config.nat_ip.as_deref().into_iter().chain(config.external_ipv_6.as_deref())).map(Either::Left);
@@ -181,7 +182,7 @@ impl MachineProvider for Machines {
         submitted(&self.zone.project, &self.zone.location(), held).map(|operation| Some(Receipt::new(name_of("vm", Lookup::Owner(owner)), None, owner, operation)))
     }
 
-    async fn adopt(&self, machine: &Found<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
         let native = self.zone.native(Lookup::Id(id)).await?.ok_or_else(|| refused(id, "it does not exist"))?;
         let body = InstancesSetLabelsRequest::new().set_or_clear_label_fingerprint(native.label_fingerprint).set_labels(native.labels.into_iter().chain(labels(owner)));
@@ -189,7 +190,7 @@ impl MachineProvider for Machines {
         submit!(self.zone, self.zone.location(), call, owner, "label the Compute Engine instance with its owner").map(Some)
     }
 
-    async fn set_power(&self, machine: &Found<Instance>, running: bool, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn set_power(&self, machine: &Observation<Instance>, running: bool, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (client, id) = (self.zone.instances().await?, &machine.identity.id);
         if running {
             submit!(self.zone, self.zone.location(), client.start().set_zone(&self.zone.name).set_instance(id), request, "start the Compute Engine instance")
@@ -201,13 +202,13 @@ impl MachineProvider for Machines {
         .map(Some)
     }
 
-    async fn resize(&self, machine: &Found<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn resize(&self, machine: &Observation<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = InstancesSetMachineTypeRequest::new().set_machine_type(self.machine_type_path());
         let call = self.zone.instances().await?.set_machine_type().set_zone(&self.zone.name).set_instance(&machine.identity.id).set_body(body);
         submit!(self.zone, self.zone.location(), call, request, "resize the Compute Engine instance").map(Some)
     }
 
-    async fn retain_disks(&self, machine: &Found<Instance>, retention: DiskRetention, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn retain_disks(&self, machine: &Observation<Instance>, retention: DiskRetention, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &machine.identity.id;
         let device = machine.observed.disks.iter().find(|disk| disk.retention != retention).and_then(|disk| disk.interface.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         let call = self.zone.instances().await?.set_disk_auto_delete().set_zone(&self.zone.name).set_instance(id);
@@ -215,7 +216,7 @@ impl MachineProvider for Machines {
         submit!(self.zone, self.zone.location(), call, Uuid::new_v5(&request, device.as_bytes()), "change the disk's deletion policy").map(Some)
     }
 
-    async fn delete(&self, machine: &Found<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, machine: &Observation<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = self.zone.instances().await?.delete().set_zone(&self.zone.name).set_instance(&machine.identity.id);
         submit!(self.zone, self.zone.location(), call, request, "delete the Compute Engine instance").map(Some)
     }
@@ -234,7 +235,7 @@ impl Machines {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn describe(native: &model::Instance) -> Result<Found<Instance>, ProviderError> {
+fn describe(native: &model::Instance) -> Result<Observation<Instance>, ProviderError> {
     let missing = || ProviderError::incomplete(PROVIDER, native.name.as_deref().unwrap_or("a Compute Engine instance"));
     let disks = native.disks.iter().filter(|disk| disk.r#type != Some(attached_disk::Type::Scratch)).map(|disk| MachineDisk {
         id: last(disk.source.as_deref()),
@@ -280,9 +281,9 @@ pub(crate) fn owned<T>(found: Option<T>, lookup: Lookup<'_>, labels: impl FnOnce
     (!is_foreign).then_some(found).ok_or_else(|| refused(lookup, "the resource with the derived name has another owner"))
 }
 
-pub(crate) fn found_as<T>(name: Option<String>, id: Option<u64>, labels: &HashMap<String, String>, ready: bool, observed: T) -> Result<Found<T>, ProviderError> {
+pub(crate) fn found_as<T>(name: Option<String>, id: Option<u64>, labels: &HashMap<String, String>, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
     let (name, id) = name.zip(id).ok_or_else(|| ProviderError::incomplete(PROVIDER, "a Compute Engine resource"))?;
-    Ok(Found::new(name, id.to_string(), labelled_owner(labels), ready, observed))
+    Ok(Observation::new(name, id.to_string(), labelled_owner(labels), ready, observed))
 }
 
 pub(crate) fn refused(resource: impl core::fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

@@ -12,7 +12,7 @@ use google_cloud_gax::paginator::ItemPaginator;
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::{Location, resource_path};
+use zirbana_accounts::compute_engine::{Location, resource_path};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};

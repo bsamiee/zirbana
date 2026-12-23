@@ -46,14 +46,14 @@ impl RecordChange {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct RecordSupport {
+pub struct Capabilities {
     pub conditional: bool,
     pub proxies: bool,
     pub marks_records: bool,
     pub unsupported: &'static [RecordType],
 }
 
-impl RecordSupport {
+impl Capabilities {
     fn accepts(self, set: &RecordSet) -> bool {
         let is_known = is_supported(set.key().kind) && !self.unsupported.contains(&set.key().kind);
         is_known
@@ -95,7 +95,7 @@ impl RecordPlan {
 
 impl ZoneClient {
     pub async fn plan(&self, owner: &str, previous: &[RecordSet], desired: &[RecordSet], resumed: bool) -> Result<RecordPlan, DnsError> {
-        let support = self.provider.support();
+        let capabilities = self.provider.capabilities();
         let apex = self.zone.apex()?;
         let previous = indexed(previous)?;
         let desired = indexed(desired)?;
@@ -103,8 +103,8 @@ impl ZoneClient {
         keys.iter().try_for_each(|key| self.zone.holding(key).map(drop))?;
         desired.iter().try_for_each(|(key, set)| {
             let is_alias = key.kind == RecordType::CNAME;
-            let is_shadowed = is_alias && (key.name == apex && !support.proxies || desired.keys().any(|other| other.name == key.name && other.kind != key.kind));
-            (!is_shadowed && support.accepts(set) && (support.proxies || !set.is_proxied())).ok_or_else(|| DnsError::unsupported(key))
+            let is_shadowed = is_alias && (key.name == apex && !capabilities.proxies || desired.keys().any(|other| other.name == key.name && other.kind != key.kind));
+            (!is_shadowed && capabilities.accepts(set) && (capabilities.proxies || !set.is_proxied())).ok_or_else(|| DnsError::unsupported(key))
         })?;
         let expected = self.provider.records(&self.zone, &keys).await?;
         let by_name = expected.iter().into_group_map_by(|row| &row.key.name);
@@ -118,22 +118,22 @@ impl ZoneClient {
                 let known = || [prior, after].into_iter().flatten();
                 let is_tagged = rows.clone().all(|row| row.owner.as_deref() == Some(owner));
                 let is_managed = observed.as_ref().is_none_or(|found| {
-                    let is_partial = !support.conditional
+                    let is_partial = !capabilities.conditional
                         && known().any(|set| (set.ttl(), set.is_proxied()) == (found.ttl(), found.is_proxied()))
                         && found.values().iter().all(|value| known().any(|set| set.values().contains(value)))
-                        && (!support.marks_records || is_tagged || prior.is_some_and(|set| found.values().is_subset(set.values())));
+                        && (!capabilities.marks_records || is_tagged || prior.is_some_and(|set| found.values().is_subset(set.values())));
                     Some(found) == prior || Some(found) == after && (resumed || is_tagged) || resumed && is_partial
                 });
                 let is_unobstructed = at_name
                     .filter(|row| row.key != *key && (row.key.kind == RecordType::CNAME || key.kind == RecordType::CNAME))
-                    .filter(|row| !(support.proxies && key.name == apex && matches!(row.key.kind, RecordType::NS | RecordType::SOA)))
+                    .filter(|row| !(capabilities.proxies && key.name == apex && matches!(row.key.kind, RecordType::NS | RecordType::SOA)))
                     .all(|row| previous.contains_key(&row.key) && !desired.contains_key(&row.key));
                 let is_ours = rows.clone().all(|row| row.owner.as_deref().is_none_or(|found| found == owner));
                 (is_managed && is_ours && (after.is_none() || is_unobstructed)).then(|| RecordChange::between(observed, after.cloned())).ok_or_else(|| foreign(key))
             })
             .filter_map(Result::transpose)
             .collect::<Result<_, _>>()?;
-        Ok(RecordPlan { zone: self.zone.clone(), conditional: support.conditional, owner: owner.to_owned(), keys, expected, changes })
+        Ok(RecordPlan { zone: self.zone.clone(), conditional: capabilities.conditional, owner: owner.to_owned(), keys, expected, changes })
     }
 
     pub async fn apply(&self, plan: &RecordPlan) -> Result<Vec<Operation>, DnsError> {
@@ -158,20 +158,20 @@ impl ZoneClient {
     }
 
     async fn challenge(&self, owner: &str, proof: &RecordSet, resumed: bool, next: impl Fn(Option<&BTreeSet<RData>>) -> Option<BTreeSet<RData>>) -> Result<RecordPlan, DnsError> {
-        let support = self.provider.support();
+        let capabilities = self.provider.capabilities();
         let key = proof.key();
         self.zone.holding(key)?;
-        (key.kind == RecordType::TXT && support.accepts(proof)).ok_or_else(|| DnsError::unsupported(key))?;
+        (key.kind == RecordType::TXT && capabilities.accepts(proof)).ok_or_else(|| DnsError::unsupported(key))?;
         let keys = BTreeSet::from([key.clone()]);
         let expected = self.provider.records(&self.zone, &keys).await?;
         let rows = expected.iter().filter(|row| row.key == *key);
         let before = combined(key, rows.clone())?;
         let is_foreign = rows.filter(|row| row.owner.as_deref() != Some(owner)).filter_map(|row| row.value.as_ref()).any(|set| !set.values().is_disjoint(proof.values()));
-        let is_obstructed = expected.iter().any(|row| row.key.kind == RecordType::CNAME) || is_foreign && (!resumed || support.marks_records);
+        let is_obstructed = expected.iter().any(|row| row.key.kind == RecordType::CNAME) || is_foreign && (!resumed || capabilities.marks_records);
         (!is_obstructed).ok_or_else(|| foreign(key))?;
         let after = next(before.as_ref().map(RecordSet::values)).map(|values| before.as_ref().unwrap_or(proof).with_values(values));
         let changes = RecordChange::between(before, after).into_iter().collect();
-        Ok(RecordPlan { zone: self.zone.clone(), conditional: support.conditional, owner: owner.to_owned(), keys, expected, changes })
+        Ok(RecordPlan { zone: self.zone.clone(), conditional: capabilities.conditional, owner: owner.to_owned(), keys, expected, changes })
     }
 }
 

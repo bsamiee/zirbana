@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::{Operation, Progress, Provider};
 
-use crate::changes::{ObservedRecord, RecordChange, RecordSupport};
+use crate::changes::{Capabilities, ObservedRecord, RecordChange};
 use crate::delegation::name_servers;
 use crate::errors::DnsError;
 use crate::records::{RecordKey, absolute};
@@ -90,7 +90,7 @@ impl fmt::Display for Zone {
 
 #[async_trait(?Send)]
 pub trait ZoneProvider: Debug + Send + Sync {
-    fn support(&self) -> RecordSupport;
+    fn capabilities(&self) -> Capabilities;
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError>;
     async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError>;
     async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError>;
@@ -146,7 +146,7 @@ pub struct External;
 
 #[async_trait(?Send)]
 impl ZoneProvider for External {
-    fn support(&self) -> RecordSupport { RecordSupport::default() }
+    fn capabilities(&self) -> Capabilities { Capabilities::default() }
 
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
         let zone = Zone::new(domain, None, domain.to_owned(), name_servers(&absolute(domain)?).await?);

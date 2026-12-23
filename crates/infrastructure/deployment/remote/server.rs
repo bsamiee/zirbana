@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zirbana::machine::{Capacity, ExistingPolicy, Machine, Server};
 use zirbana::names::Name;
 use zirbana_accounts::Progress;
-use zirbana_compute::Submitted;
+use zirbana_compute::Submission;
 use zirbana_compute::machines::{self, Change, CreateRequest, MachineIdentity, Machines, NetworkAttachment, Receipt};
 use zirbana_machine::cloud_init::{CloudInit, wait};
 use zirbana_ssh::SshError;
@@ -64,7 +64,13 @@ impl<'declaration> Request<'declaration> {
         (held.id.as_deref().zip(found).is_none_or(|(held, found)| held == found)).then_some(recovered).ok_or_else(|| unsupported(self.machine, "the provider returned a different allocation identity"))
     }
 
-    async fn submit(self, connections: &Connections<'_>, claim: &mut Claim<'_, Deployed>, attachment: Option<&NetworkAttachment>, found: Option<Receipt>) -> Result<Boot<'declaration>, DeploymentError> {
+    async fn submit(
+        self,
+        connections: &Connections<'_>,
+        claim: &mut Claim<'_, Deployed>,
+        attachment: Option<&NetworkAttachment>,
+        found: Option<Receipt>,
+    ) -> Result<Boot<'declaration>, DeploymentError> {
         let machine = self.machine;
         let held = claim.state().contents.servers.get(machine.id.name()).ok_or_else(|| unsupported(machine, "there is no pending allocation to recover"))?;
         let (operation, expected) = (creation(machine, held)?.clone(), record_identity(held).map(str::to_owned));
@@ -198,7 +204,7 @@ pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, id: &str) 
     accounts.machines(capacity, None).await?.read(id).await?.ok_or_else(|| AccountError::Unavailable { target: capacity.to_string(), missing: "the recorded machine" }.into())
 }
 
-async fn progress(machines: &Machines, submitted: Option<&Submitted>) -> Result<Progress, DeploymentError> {
+async fn progress(machines: &Machines, submitted: Option<&Submission>) -> Result<Progress, DeploymentError> {
     match submitted.map(|submitted| &submitted.operation) {
         Some(Some(operation)) => Ok(machines.status(operation).await?),
         Some(None) => Ok(Progress::Finished),
@@ -423,7 +429,7 @@ async fn lifecycle(
         Some(OperationOutcome::Applied) => return Ok(()),
         None => {}
     }
-    let recorded: Option<Submitted> = native_receipt(prior)?;
+    let recorded: Option<Submission> = native_receipt(prior)?;
     let machines = machines(accounts, machine).await?;
     let request = claim.intend(operation, Timestamp::now(), Some(machine.id.clone())).await?;
     let native = match recorded {
@@ -611,7 +617,7 @@ pub(crate) async fn repair(connections: &Connections<'_>, machine: &Machine, cla
     if let (Some(Server::Existing { id, .. }), Some(instance), Some((operation, entry))) = (&machine.server, instance.as_ref(), unresolved) {
         let held = claim.state().contents.servers.get(name);
         identity(machine, held.and_then(record_identity), &instance.id)?;
-        let native: Option<Submitted> = match entry.receipts().last() {
+        let native: Option<Submission> = match entry.receipts().last() {
             Some(NativeReceipt::ProviderAllocation { identity, .. } | NativeReceipt::Machine { identity }) if *identity == instance.id => native_receipt(Some(entry))?,
             Some(NativeReceipt::ProviderAllocation { .. } | NativeReceipt::Machine { .. }) => return Err(unsupported(machine, "the live instance differs from the pending provider receipt")),
             Some(_) => return Err(unsupported(machine, "the pending operation carries an unsupported receipt")),
