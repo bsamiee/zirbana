@@ -1,7 +1,7 @@
 #![feature(deref_patterns, normalize_lexically)]
 
 mod csharp;
-pub mod errors;
+mod errors;
 mod files;
 mod location;
 mod python;
@@ -10,4 +10,4 @@ mod typescript;
 mod variables;
 
 pub use errors::ProjectError;
-pub use location::{CSharpNamespace, GeneratedFile, SourceTree, Target, Toolchain};
+pub use location::{GeneratedFile, SourceTree, Target, Toolchain};

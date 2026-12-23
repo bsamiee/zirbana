@@ -53,7 +53,7 @@ pub(crate) fn builder(positional: &'static [&'static str]) -> impl Transform {
             .expect("a variant's tag")
             .to_owned();
         let (module, name) = match tag.split_once('.') {
-            Some((vendor, name)) => (format!("zirbana/{vendor}"), name),
+            Some((provider, name)) => (format!("zirbana/{provider}"), name),
             None => ("zirbana".to_owned(), tag.as_str()),
         };
         Annotation::Builder { name, module: &module, positional: positional.to_vec() }.transform(schema);

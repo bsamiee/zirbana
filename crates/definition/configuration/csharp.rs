@@ -2,11 +2,12 @@ use genco::lang::csharp;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
+use itertools::Itertools;
 use zirbana::app::App;
 use zirbana::resource::connection::{Connection, Encoding, Property};
 use zirbana::service::ServiceKind;
 
-use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset, valued};
+use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -26,7 +27,16 @@ fn printed(shown: &[&str]) -> csharp::Tokens {
     }
 }
 
-pub(crate) fn render(app: &App, variables: Variables<'_>, namespace: &str) -> String {
+pub(crate) fn namespace(root: &str) -> String {
+    let segments = root.trim().split('.').map(|segment| {
+        let named = segment.trim_start_matches('@').replace(|character: char| character != '_' && !character.is_alphanumeric(), "_");
+        let leading = if named.starts_with(char::is_numeric) || named.is_empty() { "_" } else { "" };
+        format!("@{leading}{named}")
+    });
+    segments.format(".").to_string()
+}
+
+pub(crate) fn render(app: &App, variables: Variables<'_>, root: &str) -> String {
     fn helper(read: Encoding) -> String {
         let refused = malformed("{name}", "{JsonSerializer.Serialize(value)}", form(read).unwrap_or_default());
         match read {
@@ -86,7 +96,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, namespace: &str) -> St
         let role = need.request.queue_role().map(|role| format!(r#"public string Role => "{role}";"#));
         let computed = role.as_ref().map(|_| "Role");
         let members = keywords.into_iter().chain(role).collect::<Vec<_>>();
-        let fields = valued(need).map(|valued| (AsUpperCamelCase(valued.property.to_string()).to_string(), typed(valued.read), valued.hidden)).collect::<Vec<_>>();
+        let fields = need.fields.iter().map(|field| (AsUpperCamelCase(field.property.to_string()).to_string(), typed(field.encoding), field.confidential)).collect::<Vec<_>>();
         let positional = fields
             .iter()
             .map(|(field, typed, hidden)| {
@@ -97,7 +107,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, namespace: &str) -> St
             .join(", ");
         let hidden = fields.iter().any(|(_, _, hidden)| *hidden);
         let shown = fields.iter().filter(|(_, _, secret)| !secret).map(|(field, _, _)| field.as_str()).chain(computed).collect::<Vec<_>>();
-        let calls = valued(need).map(|valued| called(valued.read, &valued.property.to_string()));
+        let calls = need.fields.iter().map(|field| called(field.encoding, &field.property.to_string()));
         let declared = quote! {
             public sealed record $values($positional)
             {
@@ -154,6 +164,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, namespace: &str) -> St
         return keywords.ConnectionString;
     }
 }"#;
+    let namespace = &if root.is_empty() { String::new() } else { namespace(root) };
     let needs = variables.needs.iter().map(|(key, need)| (AsUpperCamelCase(key.as_ref()).to_string(), need)).collect::<Vec<_>>();
     let settings = variables.settings.into_iter().map(|SettingBinding { key, variable, hidden }| (AsUpperCamelCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
     let parameters = needs.iter().map(|(field, need)| format!("\n    Resources.{}Values {field}", record(need)));
@@ -165,7 +176,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, namespace: &str) -> St
         .collect::<Vec<_>>()
         .join(",");
     let found = needs.iter().map(|(_, need)| {
-        let calls = valued(need).map(|valued| called(valued.read, valued.variable.as_ref()));
+        let calls = need.fields.iter().map(|field| called(field.encoding, field.variable.as_ref()));
         quote!(new $(format!("{}Values", record(need)))($(for call in calls join (, ) => $call)))
     });
     let found = found.chain(settings.iter().map(|(_, variable, _)| quote!(values.Text($(quoted(variable.to_string())))))).collect::<Vec<_>>();
@@ -216,7 +227,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, namespace: &str) -> St
         Some(quote!(public static readonly Fixture<Resources.$(&typed)> $field = new($request, $variable, Resources.$(&typed).Load);))
     });
     let fixtures = fixtures.collect::<Vec<_>>();
-    let hidden = secret || variables.needs.iter().flat_map(|(_, need)| valued(need)).any(|field| field.hidden);
+    let hidden = secret || variables.needs.iter().flat_map(|(_, need)| &need.fields).any(|field| field.confidential);
     let malformed_read = variables.readers.iter().any(|encoding| form(*encoding).is_some());
     let browser = matches!(app.source, zirbana::app::source::Source::Files(_));
     let tokens: csharp::Tokens = quote! {

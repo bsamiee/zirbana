@@ -24,7 +24,7 @@ pub struct Machine {
     #[schemars(description = "Identity of this machine: `machine:` and the name its writer chose.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Machine }>,
-    #[schemars(description = "What it runs on: a server a vendor rents, or a machine a project owns.")]
+    #[schemars(description = "What it runs on: a server a provider rents, or a machine a project owns.")]
     pub capacity: Capacity,
     #[schemars(description = "An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.")]
     pub server: Option<Server> = None,
@@ -193,7 +193,7 @@ pub(crate) fn check_jumps(environment: &Environment) -> Vec<Refusal> {
 // --- [CAPACITY]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "What a machine runs on: a server a vendor rents, or a machine a project owns.")]
+#[schemars(description = "What a machine runs on: a server a provider rents, or a machine a project owns.")]
 pub enum Capacity {
     #[serde(rename = "ssh")]
     #[schemars(description = "A machine a project owns, reached over SSH.")]

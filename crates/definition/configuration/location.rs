@@ -2,20 +2,20 @@ use core::iter;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Source};
 use zirbana::names::Name;
 
 use self::typescript::Discovery;
-use crate::errors::{ProjectError, ToolFailure};
+use crate::errors::{ProjectError, refused, unread};
 use crate::variables::Variables;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,7 +57,7 @@ impl<'root> SourceTree<'root> {
                         entry.insert(name);
                         Ok((app, file))
                     }
-                    Ok((file, Entry::Occupied(entry))) => Err((name.clone(), ProjectError::Shared { first: (*entry.get()).clone(), second: name.clone(), target: self.root.join(file.path) })),
+                    Ok((file, Entry::Occupied(entry))) => Err((name.clone(), ProjectError::Taken { target: self.root.join(file.path), holder: format!("app `{}`", entry.get()) })),
                     Err(error) => Err((name.clone(), error)),
                 }
             })
@@ -66,7 +66,7 @@ impl<'root> SourceTree<'root> {
     }
 
     async fn resolve<'source>(&self, sources: impl IntoIterator<Item = &'source Source>) -> Vec<Result<Option<(GeneratedFile, PathBuf)>, ProjectError>> {
-        let root = match fs_err::tokio::canonicalize(self.root).await.map_err(on(self.root)) {
+        let root = match fs_err::tokio::canonicalize(self.root).await.map_err(unread(self.root)) {
             Ok(root) => root,
             Err(error) => return vec![Err(error)],
         };
@@ -110,7 +110,7 @@ pub enum Target {
     JavaScript,
     Python,
     Rust,
-    CSharp { namespace: Option<CSharpNamespace> },
+    CSharp { namespace: String },
 }
 
 impl Target {
@@ -122,20 +122,9 @@ impl Target {
             Self::JavaScript => crate::typescript::render(app, &variables, false),
             Self::Python => crate::python::render(app, variables),
             Self::Rust => crate::rust::render(app, variables),
-            Self::CSharp { namespace } => crate::csharp::render(app, variables, namespace.as_ref().map_or("", CSharpNamespace::as_str)),
+            Self::CSharp { namespace } => crate::csharp::render(app, variables, namespace),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub struct CSharpNamespace(String);
-
-impl CSharpNamespace {
-    #[must_use]
-    pub fn from_root(root: &str) -> Option<Self> { dotnet::namespace(root).map(Self) }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str { &self.0 }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -165,88 +154,45 @@ impl cargo::Projects {
 async fn relative(root: &Path, placement: Option<GeneratedFile>) -> Result<Option<(GeneratedFile, PathBuf)>, ProjectError> {
     let Some(GeneratedFile { path, target }) = placement else { return Ok(None) };
     let canonical = canonical_target(&path).await?;
-    let inside = canonical.strip_prefix(root).map_err(|_| ProjectError::Escapes { workspace: root.to_owned(), target: path.clone() })?;
+    let inside = canonical.strip_prefix(root).map_err(|_| refused(&path, format_args!("is outside workspace `{}`", root.display())))?;
     let relative = path.strip_prefix(root).ok().filter(|candidate| candidate.components().all(|component| matches!(component, Component::Normal(_)))).unwrap_or(inside);
     Ok(Some((GeneratedFile { path: relative.into(), target }, canonical)))
 }
 
 async fn canonical_target(path: &Path) -> Result<PathBuf, ProjectError> {
-    let mut current = path.to_path_buf();
-    loop {
-        let mut suffix = Vec::new();
-        let mut collapsed = false;
-        let mut resolved = None;
-        for candidate in current.ancestors() {
-            match fs_err::tokio::canonicalize(candidate).await {
-                Ok(root) => {
-                    resolved = Some(root);
-                    break;
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound && fs_err::tokio::symlink_metadata(candidate).await.is_err_and(|missing| missing.kind() == ErrorKind::NotFound) => {
-                    match candidate.components().next_back() {
-                        Some(Component::Normal(name)) => suffix.push(Some(name.to_owned())),
-                        Some(Component::ParentDir) => {
-                            collapsed = true;
-                            suffix.push(None);
-                        }
-                        Some(Component::CurDir) => {}
-                        _ => return Err(on(candidate)(error)),
-                    }
-                }
-                Err(source) => return Err(on(candidate)(source)),
-            }
+    let path = path.normalize_lexically().unwrap_or_else(|_| path.to_owned());
+    for ancestor in path.ancestors() {
+        match fs_err::tokio::canonicalize(ancestor).await {
+            Ok(real) => return Ok(path.strip_prefix(ancestor).map_or_else(|_| real.clone(), |rest| real.join(rest))),
+            Err(absent) if absent.kind() == ErrorKind::NotFound && !fs_err::tokio::symlink_metadata(ancestor).await.is_ok_and(|held| held.is_symlink()) => (),
+            Err(source) => return Err(unread(ancestor)(source)),
         }
-        let mut root = resolved.ok_or_else(|| on(&current)(ErrorKind::NotFound.into()))?;
-        for segment in suffix.into_iter().rev() {
-            match segment {
-                Some(name) => root.push(name),
-                None => {
-                    root.pop();
-                }
-            }
-        }
-        if !collapsed {
-            return Ok(root);
-        }
-        current = root;
     }
+    Err(unread(&path)(ErrorKind::NotFound.into()))
 }
 
-pub(super) fn on(project: &Path) -> impl FnOnce(io::Error) -> ProjectError { move |source| ProjectError::Project { project: project.into(), source } }
-
-pub(super) fn tool(project: &Path, tool: &'static str) -> impl FnOnce(ToolFailure) -> ProjectError { move |cause| ProjectError::Tool { tool, project: project.into(), cause } }
-
-pub(super) async fn run(command: Command, project: &Path, name: &'static str, toolchain: Toolchain<'_>, input: Option<&[u8]>) -> Result<Output, ProjectError> {
+async fn run(command: Command, project: &Path, tool: &'static str, toolchain: Toolchain<'_>, input: &[u8]) -> Result<Vec<u8>, ProjectError> {
     let mut command = tokio::process::Command::from(command);
-    command.kill_on_drop(true);
-    toolchain.path.into_iter().for_each(|path| {
-        command.env("PATH", path);
-    });
-    let failed = |source: io::Error| match source.kind() {
-        ErrorKind::NotFound => tool(project, name)(ToolFailure::Unavailable(source.to_string())),
-        _ => on(project)(source),
-    };
-    let (output, written) = match input {
-        None => (command.output().await.map_err(failed)?, Ok(())),
-        Some(input) => {
-            let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(failed)?;
-            let mut stdin = child.stdin.take().ok_or_else(|| tool(project, name)(ToolFailure::Incomplete("input pipe")))?;
-            let write = async move { stdin.write_all(input).await };
-            let (output, written) = tokio::join!(child.wait_with_output(), write);
-            (output.map_err(on(project))?, written)
+    command.kill_on_drop(true).envs(toolchain.path.map(|path| ("PATH", path))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|source| match source.kind() {
+        ErrorKind::NotFound => ProjectError::Unavailable { tool, project: project.into(), reason: source.to_string() },
+        _ => unread(project)(source),
+    })?;
+    let stdin = child.stdin.take();
+    let write = async move {
+        match stdin {
+            Some(mut stdin) => stdin.write_all(input).await,
+            None => Ok(()),
         }
     };
-    if output.status.success() {
-        written.map(|()| output).map_err(on(project))
-    } else {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let diagnostic = [stdout.trim(), stderr.trim()].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
-        Err(tool(project, name)(ToolFailure::Exited { status: output.status, diagnostic }))
-    }
+    let (output, written) = tokio::join!(child.wait_with_output(), write);
+    let Output { status, stdout, stderr } = output.map_err(unread(project))?;
+    let printed = || [&stdout, &stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned()).into_iter().filter(|text| !text.is_empty()).format("\n").to_string();
+    status.success().then_some(()).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which exited with {status}: {}", printed())))?;
+    written.map(|()| stdout).map_err(unread(project))
 }
 
-pub(crate) fn decode<'json, T>(json: &'json [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-where T: Deserialize<'json> {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(json))
+fn decode<T: DeserializeOwned>(json: &[u8], project: &Path, tool: &'static str) -> Result<T, ProjectError> {
+    let decoded = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(json));
+    decoded.map_err(|source| ProjectError::Unavailable { tool, project: project.into(), reason: format!("its answer has another form: {source}") })
 }

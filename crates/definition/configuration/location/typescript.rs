@@ -4,8 +4,8 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use super::{GeneratedFile, Target, Toolchain, decode, on, run, tool};
-use crate::errors::{ProjectError, ToolFailure};
+use super::{GeneratedFile, Target, Toolchain, decode, run};
+use crate::errors::{ProjectError, refused, unread};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -13,16 +13,7 @@ use crate::errors::{ProjectError, ToolFailure};
 #[serde(rename_all = "camelCase")]
 enum Reply {
     Ok { path: PathBuf, javascript: bool },
-    Err(Failure),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-enum Failure {
-    Unavailable { diagnostic: String },
-    Diagnostic { config: PathBuf, diagnostic: String },
-    Ambiguous { candidates: Vec<PathBuf> },
-    Excluded { config: PathBuf, root: PathBuf, target: PathBuf },
+    Err { project: PathBuf, reason: String, unavailable: bool },
 }
 
 #[derive(Serialize)]
@@ -43,47 +34,39 @@ pub(super) async fn discover(folder: &Path, root: &Path) -> Result<Discovery, Pr
     let configs = loop {
         let mut entries = match fs_err::tokio::read_dir(location).await {
             Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(Discovery::Placed(None)),
-            observed => observed.map_err(on(location))?,
+            observed => observed.map_err(unread(location))?,
         };
         let mut configs = Vec::new();
-        while let Some(entry) = entries.next_entry().await.map_err(on(location))? {
+        while let Some(entry) = entries.next_entry().await.map_err(unread(location))? {
             let file = entry.file_name();
             let file = Path::new(&file);
-            let config =
-                file.extension().is_some_and(|ext| ext == "json") && file.file_stem().is_some_and(|stem| stem == "tsconfig" || stem == "jsconfig" || stem.as_encoded_bytes().starts_with(b"tsconfig."));
-            let inherited = location != folder;
-            let shared = file.file_stem().is_some_and(|stem| stem == "tsconfig" || stem == "jsconfig");
-            configs.extend((config && (!inherited || shared)).then(|| entry.path()));
+            let stem = file.file_stem().and_then(|stem| stem.to_str()).filter(|_| file.extension().is_some_and(|ext| ext == "json")).unwrap_or_default();
+            configs.extend((matches!(stem, "tsconfig" | "jsconfig") || location == folder && stem.starts_with("tsconfig.")).then(|| entry.path()));
         }
         match (configs.is_empty(), location.parent().filter(|parent| parent.starts_with(root))) {
             (true, Some(parent)) => location = parent,
             _ => break configs,
         }
     };
-    match configs.as_slice() {
-        [] => Ok(Discovery::Placed(Some(GeneratedFile { path: folder.join("zirbana/resources.ts"), target: Target::TypeScript }))),
-        _ => Ok(Discovery::Configured(Project { folder: folder.into(), configs })),
-    }
+    Ok(match configs.as_slice() {
+        [] => Discovery::Placed(Some(GeneratedFile { path: folder.join("zirbana/resources.ts"), target: Target::TypeScript })),
+        _ => Discovery::Configured(Project { folder: folder.into(), configs }),
+    })
 }
 
 pub(super) async fn locate(requests: &[Project], root: &Path, toolchain: Toolchain<'_>) -> Result<Vec<Result<GeneratedFile, ProjectError>>, ProjectError> {
     let Some(first) = requests.first() else { return Ok(Vec::new()) };
     let compiler = toolchain.compiler_root.unwrap_or(root);
     let mut command = Command::new("node");
-    command.current_dir(root).args(["--input-type=module-typescript", "-e", include_str!("typescript.mts"), "--"]).arg(std::path::absolute(compiler).map_err(on(compiler))?);
-    let input = serde_json::to_vec(requests).map_err(|source| tool(&first.folder, "TypeScript")(ToolFailure::Input(source)))?;
-    let output = run(command, &first.folder, "Node.js", toolchain, Some(&input)).await?;
-    let replies = decode::<Vec<Reply>>(&output.stdout).map_err(|source| tool(&first.folder, "TypeScript")(ToolFailure::Output(source)))?;
-    (replies.len() == requests.len()).then_some(()).ok_or_else(|| tool(&first.folder, "TypeScript")(ToolFailure::Incomplete("project replies")))?;
-    Ok(requests
-        .iter()
-        .zip(replies)
-        .map(|(request, reply)| match reply {
+    command.current_dir(root).args(["--input-type=module-typescript", "-e", include_str!("typescript.mts"), "--"]).arg(std::path::absolute(compiler).map_err(unread(compiler))?);
+    let input = serde_json::to_vec(requests).map_err(|source| unread(&first.folder)(source.into()))?;
+    let replies = decode::<Vec<Reply>>(&run(command, &first.folder, "Node.js", toolchain, &input).await?, &first.folder, "TypeScript")?;
+    Ok(replies
+        .into_iter()
+        .map(|reply| match reply {
             Reply::Ok { path, javascript } => Ok(GeneratedFile { path, target: if javascript { Target::JavaScript } else { Target::TypeScript } }),
-            Reply::Err(Failure::Unavailable { diagnostic }) => Err(tool(&request.folder, "TypeScript")(ToolFailure::Unavailable(diagnostic))),
-            Reply::Err(Failure::Diagnostic { config, diagnostic }) => Err(tool(&config, "TypeScript")(ToolFailure::Diagnostic(diagnostic))),
-            Reply::Err(Failure::Ambiguous { candidates }) => Err(ProjectError::Ambiguous { project: request.folder.clone(), candidates }),
-            Reply::Err(Failure::Excluded { config, root: compiler_root, target }) => Err(ProjectError::TypeScriptExcluded { config, root: compiler_root, target }),
+            Reply::Err { project, reason, unavailable: true } => Err(ProjectError::Unavailable { tool: "TypeScript", project, reason }),
+            Reply::Err { project, reason, unavailable: false } => Err(refused(&project, reason)),
         })
         .collect())
 }

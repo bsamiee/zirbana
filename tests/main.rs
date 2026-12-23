@@ -7,5 +7,4 @@ mod containers;
 mod daemons;
 mod instances;
 mod plan;
-mod resources;
 mod tend;

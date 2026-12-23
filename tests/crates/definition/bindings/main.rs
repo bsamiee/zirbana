@@ -1,10 +1,15 @@
+use core::error::Error;
 use std::path::Path;
 use std::process::Command;
 
 use rstest::rstest;
 use tempfile::TempDir;
 
-use super::{Failure, ROOT, typed};
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 const TYPESCRIPT: &str = "
 route(shop.processes.web);
@@ -20,7 +25,7 @@ queue({ database: invoices });
 queue('invoices', { database: ledger });
 ";
 
-fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Failure> {
+fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Box<dyn Error>> {
     let output = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"))
         .args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--allowImportingTsExtensions", "--types", "node", "--pretty", "false"])
         .arg(file)
@@ -54,6 +59,12 @@ fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+fn python_diagnostics(file: &Path, _: &str) -> Result<(), Box<dyn Error>> {
+    let output = Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(Path::new(ROOT).join("sdks/python/zirbana/python")).arg(file).output()?;
+    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
 const PYTHON: &str = r#"
 from zirbana import Process
 
@@ -71,14 +82,14 @@ queue("invoices", database=ledger)  # ty: ignore[no-matching-overload]
 "#;
 
 #[rstest]
-#[case::typescript(include_str!("../fixtures/definitions/queue-homes/backend.ts"), "backend.ts", TYPESCRIPT, typescript_diagnostics)]
-#[case::python(include_str!("../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, |file: &Path, _: &str| typed(&Path::new(ROOT).join("sdks/python/zirbana/python"), &[file]))]
+#[case::typescript(include_str!("../../../fixtures/definitions/queue-homes/backend.ts"), "backend.ts", TYPESCRIPT, typescript_diagnostics)]
+#[case::python(include_str!("../../../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, python_diagnostics)]
 fn sdk_consumers_distinguish_attached_processes_and_queue_forms(
     #[case] definition: &str,
     #[case] filename: &str,
     #[case] consumer: &str,
-    #[case] compile: fn(&Path, &str) -> Result<(), Failure>,
-) -> Result<(), Failure> {
+    #[case] compile: fn(&Path, &str) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let file = project.path().join(filename);
     let source = format!("{definition}\n{consumer}");

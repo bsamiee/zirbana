@@ -3,9 +3,9 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase};
 use zirbana::app::App;
-use zirbana::resource::connection::{Connection, Encoding};
+use zirbana::resource::connection::{self, Connection, Encoding};
 
-use crate::variables::{PropertyBinding, RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset, valued};
+use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -65,18 +65,18 @@ fn structure(doc: &str, name: &str, fields: &[Field]) -> rust::Tokens {
 #[expect(clippy::literal_string_with_formatting_args, reason = "Each such literal is a `format!` call of the module this writes, which genco prints as its tokens")]
 pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
     fn declared(name: &str, need: &Connection<'_>) -> rust::Tokens {
-        let read = valued(need).map(|PropertyBinding { property, variable: _, read, hidden }| {
+        let read = need.fields.iter().map(|&connection::Field { property, encoding, confidential, .. }| {
             let field = AsSnakeCase(property.to_string()).to_string();
-            let (typed, reading) = match read {
+            let (typed, reading) = match encoding {
                 Encoding::Text | Encoding::Store => (quote!(String), quote!(read.text($(&field)))),
                 Encoding::Port => (quote!(NonZero<u16>), quote!(read.port($(&field)))),
                 Encoding::Flag => (quote!(bool), quote!(read.flag($(&field)))),
             };
-            let held = Field { doc: format!("/// Property `{property}`."), name: field.clone(), typed, built: quote!($(&field)?), hidden };
+            let held = Field { doc: format!("/// Property `{property}`."), name: field.clone(), typed, built: quote!($(&field)?), hidden: confidential };
             (held, Reading { name: field, read: reading })
         });
         let (fields, readings): (Vec<_>, Vec<_>) = read.unzip();
-        let names = valued(need).map(|valued| quoted(valued.property.to_string()));
+        let names = need.fields.iter().map(|field| quoted(field.property.to_string()));
         let count = readings.len().to_string();
         let role = need.request.queue_role().map(|role| quoted(role.to_string()));
         quote! {
@@ -115,7 +115,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
         .map(|(key, need)| {
             let typed = record(need);
             let field = AsSnakeCase(key.as_ref()).to_string();
-            let read = quote!($(&typed)::of(read, [$(for valued in valued(need) join (, ) => $(quoted(valued.variable.to_string())))]));
+            let read = quote!($(&typed)::of(read, [$(for read in &need.fields join (, ) => $(quoted(read.variable.to_string())))]));
             let doc = format!("/// Key `{key}` of `needs`.");
             let fixture = fixture(app, need).map(|request| {
                 let constant = AsShoutySnakeCase(key.as_ref()).to_string();

@@ -7,7 +7,7 @@ use tracing_subscriber::filter::ParseError;
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
-use zirbana_configuration::errors::{ProjectError, ToolFailure};
+use zirbana_configuration::ProjectError;
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::continuity::BackupError;
 use zirbana_deployment::observation::Failure;
@@ -201,11 +201,10 @@ fn state(error: &StateFailure) -> ExitCode {
 
 fn project(error: &ProjectError) -> ExitCode {
     match error {
-        ProjectError::Project { source, .. } => source.kind().into(),
-        ProjectError::Tool { cause: ToolFailure::Unavailable(_), .. } => ExitCode::Unavailable,
-        ProjectError::Tool { cause: ToolFailure::Output(_) | ToolFailure::Input(_) | ToolFailure::Incomplete(_), .. } => ExitCode::Software,
-        ProjectError::Shared { .. } | ProjectError::PythonShadow { .. } => ExitCode::CantCreat,
-        _ => ExitCode::DataErr,
+        ProjectError::Unread { source, .. } => source.kind().into(),
+        ProjectError::Unavailable { .. } => ExitCode::Unavailable,
+        ProjectError::Taken { .. } => ExitCode::CantCreat,
+        ProjectError::Refused { .. } => ExitCode::DataErr,
     }
 }
 

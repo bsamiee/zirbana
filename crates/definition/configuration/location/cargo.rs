@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use cargo_metadata::{DependencyKind, MetadataCommand, Package, Target};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package};
+use itertools::Itertools;
 
-use super::{Toolchain, decode, on, run, tool};
-use crate::errors::{ProjectError, RustModuleHolder, ToolFailure};
+use super::{Toolchain, decode, run};
+use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -21,56 +22,41 @@ impl Projects {
         let requested = folder.join("Cargo.toml");
         let manifest = match fs_err::tokio::canonicalize(&requested).await {
             Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
-            other => other.map_err(on(&requested))?,
+            other => other.map_err(unread(&requested))?,
         };
         let project = manifest.parent().unwrap_or(folder);
-        let package = match self.0.get(&manifest) {
-            Some(package) => package,
-            None => {
-                let mut query = MetadataCommand::new();
-                query.manifest_path(&manifest).current_dir(project).no_deps();
-                toolchain.path.into_iter().for_each(|_| {
-                    query.cargo_path("cargo");
-                });
-                let output = run(query.cargo_command(), &manifest, "Cargo", toolchain, None).await?;
-                let json = output.stdout.split(|byte| *byte == b'\n').find(|line| line.starts_with(b"{")).ok_or_else(|| tool(&manifest, "Cargo")(ToolFailure::Incomplete("metadata document")))?;
-                let metadata: cargo_metadata::Metadata = decode(json).map_err(|source| tool(&manifest, "Cargo")(ToolFailure::Output(source)))?;
-                for package in metadata.packages {
-                    let path = package.manifest_path.as_std_path();
-                    let path = fs_err::tokio::canonicalize(path).await.map_err(on(path))?;
-                    self.0.insert(path, package);
-                }
-                self.0.get(&manifest).ok_or_else(|| ProjectError::CargoPackage { manifest: manifest.clone() })?
+        if !self.0.contains_key(&manifest) {
+            let mut query = MetadataCommand::new();
+            query.manifest_path(&manifest).current_dir(project).no_deps();
+            toolchain.path.into_iter().for_each(|_| {
+                query.cargo_path("cargo");
+            });
+            let printed = run(query.cargo_command(), &manifest, "Cargo", toolchain, &[]).await?;
+            for package in decode::<Metadata>(&printed, &manifest, "Cargo")?.packages {
+                let path = package.manifest_path.as_std_path();
+                self.0.insert(fs_err::tokio::canonicalize(path).await.map_err(unread(path))?, package);
             }
-        };
-        let library = package.targets.iter().find(|target| library(target));
-        let taken = |name: &str| name.replace('-', "_") == MODULE;
-        let conflict = |holder| ProjectError::CargoModule { manifest: manifest.clone(), holder };
-        let dependency = package.dependencies.iter().find(|dependency| dependency.kind == DependencyKind::Normal && taken(dependency.rename.as_deref().unwrap_or(&dependency.name)));
-        let holder = library.filter(|library| taken(&library.name)).map(|_| RustModuleHolder::Library).or_else(|| dependency.map(|dependency| RustModuleHolder::Dependency(dependency.name.clone())));
-        holder.map_or(Ok(()), |holder| Err(conflict(holder)))?;
-
-        let mut binaries = package.targets.iter().filter(|target| target.is_bin());
-        let selected = bin.or(package.default_run.as_deref());
-        let target = match selected {
-            Some(name) => binaries.find(|target| target.name == name),
-            None => library.or_else(|| binaries.next().filter(|_| binaries.next().is_none())),
         }
-        .ok_or_else(|| ProjectError::CargoTarget {
-            manifest: manifest.clone(),
-            bin: selected.map(str::to_owned),
-            available: package.targets.iter().filter(|target| target.is_bin()).map(|target| target.name.clone()).collect(),
-        })?;
+        let package = self.0.get(&manifest).ok_or_else(|| refused(&manifest, "declares no package of its own folder"))?;
+        let library = package.targets.iter().find(|target| target.is_lib() || target.is_rlib() || target.is_dylib());
+        let taken = |name: &str| name.replace('-', "_") == MODULE;
+        let dependency = package.dependencies.iter().find(|dependency| dependency.kind == DependencyKind::Normal && taken(dependency.rename.as_deref().unwrap_or(&dependency.name)));
+        let holder = library.filter(|library| taken(&library.name)).map(|_| "its library".to_owned()).or_else(|| dependency.map(|dependency| format!("its dependency `{}`", dependency.name)));
+
+        let binaries = package.targets.iter().filter(|target| target.is_bin()).collect::<Vec<_>>();
+        let target = match (bin.or(package.default_run.as_deref()), library, binaries.as_slice()) {
+            (Some(name), ..) => binaries.iter().copied().find(|target| target.name == name).ok_or_else(|| format!("has no binary `{name}`")),
+            (None, Some(library), _) => Ok(library),
+            (None, None, [only]) => Ok(*only),
+            (None, None, _) => Err("has no library and no unique binary, so `bin` names one".to_owned()),
+        };
+        let target = target.map_err(|reason| refused(&manifest, format_args!("{reason}. Its binaries are: {}", binaries.iter().map(|binary| &binary.name).format(", "))))?;
         let directory = target.src_path.parent().filter(|parent| !parent.as_str().is_empty()).map_or(project, cargo_metadata::camino::Utf8Path::as_std_path);
-        let existing = directory.join(MODULE).with_extension("rs");
-        match fs_err::tokio::symlink_metadata(&existing).await {
-            Ok(_) => Err(conflict(RustModuleHolder::Module(existing))),
-            Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(Some(directory.join(MODULE).join("mod.rs"))),
-            Err(source) => Err(on(&existing)(source)),
+        let (existing, written) = (directory.join(MODULE).with_extension("rs"), directory.join(MODULE).join("mod.rs"));
+        let module = fs_err::tokio::try_exists(&existing).await.map_err(unread(&existing))?.then(|| format!("its own module `{}`", existing.display()));
+        match holder.or(module) {
+            Some(holder) => Err(ProjectError::Taken { target: written, holder }),
+            None => Ok(Some(written)),
         }
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn library(target: &Target) -> bool { target.is_lib() || target.is_rlib() || target.is_dylib() }

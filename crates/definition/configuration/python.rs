@@ -5,9 +5,9 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::AsSnakeCase;
 use zirbana::app::App;
-use zirbana::resource::connection::{Connection, Encoding, Property};
+use zirbana::resource::connection::{Connection, Encoding, Field, Property};
 
-use crate::variables::{PropertyBinding, RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset, valued};
+use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -23,11 +23,13 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
     let spelled = |property: Property| AsSnakeCase(property.to_string()).to_string();
     let text = |name: &str, hidden: bool| if hidden { quote!($name: str = $field(repr=False)) } else { quote!($name: str) };
     let declared = |class: &str, need: &Connection<'_>| {
-        let lines = valued(need)
-            .map(|PropertyBinding { property, variable: _, read, hidden }| {
+        let lines = need
+            .fields
+            .iter()
+            .map(|&Field { property, encoding, confidential, .. }| {
                 let name = spelled(property);
-                match read {
-                    Encoding::Text | Encoding::Store => text(&name, hidden),
+                match encoding {
+                    Encoding::Text | Encoding::Store => text(&name, confidential),
                     Encoding::Port => quote!($name: int),
                     Encoding::Flag => quote!($name: bool),
                 }
@@ -57,7 +59,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
     let typed = needs.iter().map(|(name, class, _)| quote!($name: $class));
     let typed = typed.chain(settings.iter().map(|(name, _, hidden)| text(name, *hidden))).collect::<Vec<_>>();
     let found = needs.iter().map(|(name, class, need)| {
-        let values = valued(need).map(|PropertyBinding { property, variable, read, hidden: _ }| (spelled(property), reader(variable.as_ref(), read)));
+        let values = need.fields.iter().map(|read| (spelled(read.property), reader(read.variable.as_ref(), read.encoding)));
         quote!($name=$class($(for (property, value) in values join (, ) => $property=$value)),)
     });
     let found = found.chain(settings.iter().map(|(name, variable, _)| quote!($name=read.text($(quoted(variable.as_ref()))),)));
@@ -136,7 +138,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
     let fixture_classes = fixtures.iter().map(|(_, class, need, _)| (class.as_str(), *need)).collect::<BTreeMap<_, _>>();
     let fixture_read = fixture_classes.into_iter().map(|(class, need)| {
         let load = format!("_read_{}", AsSnakeCase(class));
-        let values = valued(need).map(|PropertyBinding { property, read, .. }| (spelled(property), reader(&property.to_string(), read))).collect::<Vec<_>>();
+        let values = need.fields.iter().map(|read| (spelled(read.property), reader(&read.property.to_string(), read.encoding))).collect::<Vec<_>>();
         let parameter = if values.is_empty() { "_values" } else { "values" };
         quote! {
             def $load($parameter: $mapping[str, str], /) -> $class:
@@ -175,7 +177,9 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
             fixtures: $fixed = Fixtures()
         } else {
             fixtures: $fixed = Fixtures(
-                $(for (name, class, _, request) in &fixtures => $(name.as_str())=Fixture(request=$(quoted(request.to_string())), record=$(class.as_str()), read=$(format!("_read_{}", AsSnakeCase(class)))),$['\r'])
+                $(for (name, class, _, request) in &fixtures =>
+                    $(name.as_str())=Fixture(request=$(quoted(request.to_string())), record=$(class.as_str()), read=$(format!("_read_{}", AsSnakeCase(class)))),$['\r']
+                )
             )
         })
     };

@@ -187,7 +187,7 @@ pub struct Instance {
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Instance }>,
     #[schemars(description = "Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its \
-        vendor serves it.")]
+        provider serves it.")]
     pub major: Option<NonZero<u16>> = None,
     #[schemars(description = "Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.")]
     #[schemars(with = "Option<Vec<Serve>>", length(min = 1))]
@@ -251,7 +251,7 @@ pub enum Move {
     Logical,
     #[schemars(description = "A copy of the source taken while its writes are fenced.")]
     Copy,
-    #[schemars(description = "The target vendor's import, which carries what its vendor carries and states each kind of record it loses.")]
+    #[schemars(description = "The target provider's import, which carries what its provider carries and states each kind of record it loses.")]
     Import,
 }
 

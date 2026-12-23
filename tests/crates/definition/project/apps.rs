@@ -232,10 +232,10 @@ fn work_declarations_keep_each_publishing_and_receiving_database() -> Result<(),
         .apps
         .iter()
         .flat_map(|app| {
-            app.needs.iter().filter_map(move |(key, need)| {
-                matches!(need, Request::Queue(_) | Request::Receive(_) | Request::Stream(_))
-                    .then(|| app.publishing_database(key).map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
-            })
+            app.needs
+                .iter()
+                .filter(|(_, need)| matches!(need, Request::Queue(_) | Request::Receive(_) | Request::Stream(_)))
+                .map(move |(key, _)| app.publishing_database(key).map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
         })
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(

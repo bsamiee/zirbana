@@ -252,7 +252,7 @@ BucketS3Compatible = TypedDict("BucketS3Compatible", {"s3.compatible": _BucketS3
 """An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match."""
 
 type Capacity = CapacitySsh | CapacityDigitaloceanServer | CapacityAwsEc2 | CapacityAzureVirtualMachine | CapacityGoogleCompute | CapacityHostingerVps | CapacityIncusMachine
-"""What a machine runs on: a server a vendor rents, or a machine a project owns."""
+"""What a machine runs on: a server a provider rents, or a machine a project owns."""
 
 class CapacitySsh(TypedDict):
     """A machine a project owns, reached over SSH."""
@@ -758,7 +758,7 @@ class Instance(TypedDict):
     id: InstanceId
     """Identity of this instance: `instance:` and the name its writer chose, its part no part of it."""
     major: NotRequired[int | None]
-    """Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it."""
+    """Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its provider serves it."""
     move: NotRequired[Move | None]
     """Method of the move a change of its machine or form takes, in place of the method the plan derives."""
     part: Part
@@ -844,7 +844,7 @@ class Machine(TypedDict):
     """A machine of an environment, and what it runs on."""
 
     capacity: Capacity
-    """What it runs on: a server a vendor rents, or a machine a project owns."""
+    """What it runs on: a server a provider rents, or a machine a project owns."""
     connection: NotRequired[MachineConnection]
     """How SSH to it opens, where it departs from the key of the secret store and a direct route."""
     id: MachineId
@@ -1703,7 +1703,7 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket]
     Args:
         part: Part it runs, by the word of its request's builder.
         name: Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
-        major: Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it.
+        major: Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its provider serves it.
         move: Method of the move a change of its machine or form takes, in place of the method the plan derives.
         serves: Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.
     """
@@ -1731,7 +1731,7 @@ def machine(name: str, capacity: Capacity, /, *, connection: MachineConnection |
 
     Args:
         name: Identity of this machine: `machine:` and the name its writer chose.
-        capacity: What it runs on: a server a vendor rents, or a machine a project owns.
+        capacity: What it runs on: a server a provider rents, or a machine a project owns.
         connection: How SSH to it opens, where it departs from the key of the secret store and a direct route.
         server: An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.
     """

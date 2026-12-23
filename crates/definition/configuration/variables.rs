@@ -6,7 +6,7 @@ use heck::AsUpperCamelCase;
 use zirbana::app::{App, Setting};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::resource::Request;
-use zirbana::resource::connection::{Connection, Encoding, Field, Property};
+use zirbana::resource::connection::{Connection, Encoding};
 use zirbana::resource::queue::Role;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -14,13 +14,6 @@ use zirbana::resource::queue::Role;
 pub(crate) const RESOURCES_HEADING: &str = "--- [RESOURCES] -----------------------------------------------------------------------";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-pub(crate) struct PropertyBinding<'app> {
-    pub(crate) property: Property,
-    pub(crate) variable: &'app VariableName,
-    pub(crate) read: Encoding,
-    pub(crate) hidden: bool,
-}
 
 pub(crate) struct SettingBinding<'app> {
     pub(crate) key: &'app Key,
@@ -37,28 +30,14 @@ pub(crate) struct Variables<'app> {
 impl<'app> From<&'app App> for Variables<'app> {
     fn from(app: &'app App) -> Self {
         let needs = app.connections().collect::<Vec<_>>();
-        let settings = settings(app).collect::<Vec<_>>();
-        let readers = needs.iter().flat_map(|(_, need)| valued(need)).map(|binding| binding.read);
-        let readers = readers.chain((!settings.is_empty()).then_some(Encoding::Text)).collect();
+        let settings = app.exposed_settings().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret) }).collect::<Vec<_>>();
+        let encodings = needs.iter().flat_map(|(_, need)| &need.fields).map(|field| if field.encoding == Encoding::Store { Encoding::Text } else { field.encoding });
+        let readers = encodings.chain(settings.first().map(|_| Encoding::Text)).collect();
         Self { needs, settings, readers }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn valued<'need>(need: &'need Connection<'_>) -> impl Iterator<Item = PropertyBinding<'need>> {
-    need.fields.iter().map(|Field { property, variable, encoding, confidential }| {
-        let read = match *encoding {
-            Encoding::Store => Encoding::Text,
-            encoding => encoding,
-        };
-        PropertyBinding { property: *property, variable, read, hidden: *confidential }
-    })
-}
-
-fn settings(app: &App) -> impl Iterator<Item = SettingBinding<'_>> {
-    app.exposed_settings().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret) })
-}
 
 pub(crate) fn fixture(app: &App, need: &Connection<'_>) -> Option<serde_json::Value> {
     match (&app.source, need.request) {

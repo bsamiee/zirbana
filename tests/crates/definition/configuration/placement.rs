@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
 use zirbana::app::source::Source;
-use zirbana_configuration::errors::ToolFailure;
 use zirbana_configuration::{ProjectError, SourceTree, Toolchain};
 
 use super::{DOTNET_FRAMEWORK, Failure, PORTFOLIO, ROOT, dotnet, stated, write_csproj};
@@ -107,8 +106,7 @@ async fn typescript_preserves_the_compiler_diagnostic_and_config(#[case] files: 
     let config = root.join(PROJECT);
     assert_matches!(
         source_tree(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
-        Err(ProjectError::Tool { tool: "TypeScript", project, cause: ToolFailure::Diagnostic(diagnostic) })
-            if project == config && diagnostic.contains(message),
+        Err(ProjectError::Refused { project, reason }) if project == config && reason.contains(message),
         "compiler should attribute {message:?} to {}", config.display()
     );
     Ok(())
@@ -128,8 +126,8 @@ async fn typescript_refuses_a_root_that_excludes_the_selected_app_file(#[case] f
     let expected_target = root.join(FOLDER).join("zirbana/resources.ts");
     assert_matches!(
         source_tree(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
-        Err(ProjectError::TypeScriptExcluded { config, root, target })
-            if config == expected_config && root == expected_root && target == expected_target,
+        Err(ProjectError::Refused { project, reason })
+            if project == expected_config && [&expected_root, &expected_target].iter().all(|path| reason.contains(&path.display().to_string())),
         "{} cannot emit {}", expected_config.display(), expected_target.display()
     );
     Ok(())
@@ -187,36 +185,20 @@ async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &
 }
 
 #[rstest]
-#[case::missing_project("[build-system]\nbuild-backend = \"hatchling.build\"", |error: &ProjectError, config: &Path| matches!(error, ProjectError::PythonProjectName { config: path } if path == config))]
-#[case::unknown_backend("[project]\nname = \"api\"\n[build-system]\nbuild-backend = \"build.unknown\"", |error: &ProjectError, config: &Path| matches!(error, ProjectError::PythonBackend { config: path, backend } if path == config && backend == "build.unknown"))]
-#[case::wrong_module_type("[project]\nname = \"api\"\n[tool.uv.build-backend]\nmodule-root = 3", |error: &ProjectError, config: &Path| matches!(error, ProjectError::Pyproject { config: path, source } if path == config && source.to_string().contains("expected a string")))]
-#[case::owned_and_shared_import("[project]\nname = \"api\"\nimport-names = [\"company\", \"api\"]\nimport-namespaces = [\"company\", \"api\"]",
-    |error: &ProjectError, config: &Path| matches!(error, ProjectError::PythonImportOverlap { config: path, imports } if path == config && imports == &["api", "company"]))]
+#[case::missing_project("[build-system]\nbuild-backend = \"hatchling.build\"", &["neither a project name"])]
+#[case::unknown_backend("[project]\nname = \"api\"\n[build-system]\nbuild-backend = \"build.unknown\"", &["`build.unknown`"])]
+#[case::wrong_module_type("[project]\nname = \"api\"\n[tool.uv.build-backend]\nmodule-root = 3", &["`tool.uv.build-backend.module-root`", "string"])]
+#[case::owned_and_shared_import("[project]\nname = \"api\"\nimport-names = [\"company\", \"api\"]\nimport-namespaces = [\"company\", \"api\"]", &["api, company"])]
+#[case::pep_794("[project]\nname = \"desk\"\nimport-names = [\"desk.worker\", \"admin\", \"desk\"]", &["admin, desk"])]
+#[case::uv_module_array("[project]\nname = \"desk\"\n[tool.uv.build-backend]\nmodule-name = [\"desk.worker\", \"desk\", \"admin\"]", &["admin, desk"])]
 #[tokio::test]
-async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject: &str, #[case] cause: fn(&ProjectError, &Path) -> bool) -> Result<(), Failure> {
+async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject: &str, #[case] words: &[&str]) -> Result<(), Failure> {
     let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
     let config = root.join(API).join("pyproject.toml");
     let source: Source = serde_path_to_error::deserialize(json!({"python": {"folder": API}}))?;
     assert_matches!(
         source_tree(&root).locate(&source).await,
-        Err(error) if cause(&error, &config),
-        "{pyproject}"
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::pep_794("[project]\nname = \"desk\"\nimport-names = [\"desk.worker\", \"admin\", \"desk\"]")]
-#[case::uv_module_array("[project]\nname = \"desk\"\n[tool.uv.build-backend]\nmodule-name = [\"desk.worker\", \"desk\", \"admin\"]")]
-#[tokio::test]
-async fn python_project_reports_each_declared_import_when_there_is_no_single_owner(#[case] pyproject: &str) -> Result<(), Failure> {
-    let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
-    let config = root.join(API).join("pyproject.toml");
-    let source: Source = serde_path_to_error::deserialize(json!({"python": {"folder": API}}))?;
-    assert_matches!(
-        source_tree(&root).locate(&source).await,
-        Err(ProjectError::PythonPackages { config: refused, packages })
-            if refused == config && packages == ["admin", "desk"],
+        Err(ProjectError::Refused { project, reason }) if project == config && words.iter().all(|word| reason.contains(word)),
         "{pyproject}"
     );
     Ok(())
@@ -256,8 +238,8 @@ async fn csharp_refuses_to_place_a_binding_when_msbuild_excludes_it(#[case] conf
     let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"project": "Api.csproj"}}))?;
     assert_matches!(
         source_tree(&root).locate(&source).await,
-        Err(ProjectError::DotnetExcluded { project: refused, target: excluded, framework })
-            if refused == project && excluded == target && framework.as_deref() == Some(DOTNET_FRAMEWORK),
+        Err(ProjectError::Refused { project: refused, reason })
+            if refused == project && reason.contains(&target.display().to_string()) && reason.contains(DOTNET_FRAMEWORK),
         "{} excludes {} with {configuration}", project.display(), target.display(),
     );
     assert!(!fs_err::exists(&target)?, "placement must leave the excluded output absent");

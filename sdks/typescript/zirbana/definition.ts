@@ -205,7 +205,7 @@ export type Bucket = {
     readonly "s3.compatible": S3Compatible;
 };
 
-/** What a machine runs on: a server a vendor rents, or a machine a project owns. */
+/** What a machine runs on: a server a provider rents, or a machine a project owns. */
 export type Capacity = {
     readonly ssh: Ssh;
 } | {
@@ -689,7 +689,7 @@ export type Ingress = {
 export type Instance = {
     /** Identity of this instance: `instance:` and the name its writer chose, its part no part of it. */
     readonly id: `instance:${string}`;
-    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it. */
+    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its provider serves it. */
     readonly major?: number | null;
     /** Method of the move a change of its machine or form takes, in place of the method the plan derives. */
     readonly move?: Move | null;
@@ -770,7 +770,7 @@ export type Logs = {
 
 /** A machine of an environment, and what it runs on. */
 export type Machine = {
-    /** What it runs on: a server a vendor rents, or a machine a project owns. */
+    /** What it runs on: a server a provider rents, or a machine a project owns. */
     readonly capacity: Capacity;
     /** How SSH to it opens, where it departs from the key of the secret store and a direct route. */
     readonly connection?: MachineConnection;
@@ -1648,7 +1648,7 @@ export function stable(): "stable" {
  * A machine of an environment, and what it runs on.
  *
  * @param name Identity of this machine: `machine:` and the name its writer chose.
- * @param capacity What it runs on: a server a vendor rents, or a machine a project owns.
+ * @param capacity What it runs on: a server a provider rents, or a machine a project owns.
  */
 export function machine(name: string, capacity: Capacity, options: Omit<Machine, "id" | "capacity"> = {}): Machine {
     return written({ ...options, id: named("machine", name, "machine", "name"), capacity: capacity });

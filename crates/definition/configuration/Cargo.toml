@@ -14,9 +14,12 @@ test    = false
 doctest = false
 bench   = false
 
+[[test]]
+name = "configuration"
+path = "../../../tests/crates/definition/configuration/main.rs"
+
 [dependencies]
 cargo_metadata.workspace = true
-derive_more.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 genco.workspace = true
 globset.workspace = true
@@ -32,6 +35,13 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
 toml.workspace = true
 zirbana.workspace = true
 zirbana-filesystem.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+secrecy.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+zirbana-placement.workspace = true
 
 [lints]
 workspace = true

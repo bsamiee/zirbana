@@ -254,7 +254,7 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
     let missing_port = BTreeMap::from([(target.clone(), (observed_host, 0).into())]);
     assert_matches!(
         bindings.connect(&document, app, &BTreeMap::new(), access, &missing_port),
-        Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::Unconnected { subject, .. }] if **subject == Subject::Process(target.clone()))
+        Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::Unconnected { subject, .. }] if **subject == Subject::Process(target))
     );
     Ok(())
 }

@@ -14,18 +14,18 @@ interface Placement {
     javascript: boolean;
 }
 
-type Failure =
-    | { kind: "unavailable"; diagnostic: string }
-    | { kind: "diagnostic"; config: string; diagnostic: string }
-    | { kind: "ambiguous"; candidates: readonly string[] }
-    | { kind: "excluded"; config: string; root: string; target: string };
+interface Failure {
+    project: string;
+    reason: string;
+    unavailable: boolean;
+}
 
 class ProjectError extends Error {
-    readonly reason: Failure;
+    readonly failure: Failure;
 
-    constructor(reason: Failure) {
-        super(reason.kind);
-        this.reason = reason;
+    constructor(project: string, reason: string, unavailable = false) {
+        super(reason);
+        this.failure = { project, reason, unavailable };
     }
 }
 
@@ -110,15 +110,15 @@ function placement(folder: string, loaded: ReturnType<typeof projects>, compiler
     const sorted = owners.toSorted((left, right) => left.priority - right.priority || right.depth - left.depth);
     const winner = sorted[0];
     const peers = new Map(sorted.filter(owner => owner.priority === winner?.priority && owner.depth === winner.depth).map(({ root, config }) => [root, config]));
-    if (peers.size > 1) throw new ProjectError({ kind: "ambiguous", candidates: [...peers.values()] });
+    if (peers.size > 1) throw new ProjectError(folder, "has several candidate projects: " + [...peers.values()].join(", "));
     const path = resource(winner?.root ?? folder);
     for (const [config, { root }] of loaded) {
         const owner = owners.some(candidate => candidate.config === config && candidate.priority <= (winner?.priority ?? candidate.priority));
-        if (!within(root, path) && (owner || compiler.compiles(config, path))) throw new ProjectError({ kind: "excluded", config, root, target: path });
+        if (!within(root, path) && (owner || compiler.compiles(config, path))) throw new ProjectError(config, `sets rootDir \`${root}\`, which holds no \`${path}\``);
     }
     const first = loaded.keys().next();
     if (winner === undefined && first.done !== true) {
-        throw new ProjectError({ kind: "diagnostic", config: first.value, diagnostic: "The project does not compile the generated file " + path });
+        throw new ProjectError(first.value, `does not compile the generated file \`${path}\``);
     }
     return path;
 }
@@ -173,7 +173,7 @@ function compiler(entry: string, session: DisposableStack): Compiler {
         }));
         for (const { config, error, parsed } of parses) {
             const faults = [...error === undefined ? [] : [error], ...parsed?.errors ?? []].filter(fault => fault.code !== 18003);
-            configs.set(config, parsed === undefined || faults.length > 0 ? new ProjectError({ kind: "diagnostic", config, diagnostic: formatDiagnostics(faults, api) }) : {
+            configs.set(config, parsed === undefined || faults.length > 0 ? new ProjectError(config, "is refused by TypeScript: " + formatDiagnostics(faults, api)) : {
                 rootDir: parsed.options.rootDir,
                 raw: parsed.raw,
                 references: (parsed.projectReferences ?? []).map(({ path }) => resolve(dirname(config), path)).map(path => path.endsWith(".json") ? path : join(path, "tsconfig.json")),
@@ -199,7 +199,7 @@ function answer<T>(run: () => T): { ok: T } | { err: Failure } {
     try {
         return { ok: run() };
     } catch (error) {
-        if (error instanceof ProjectError) return { err: error.reason };
+        if (error instanceof ProjectError) return { err: error.failure };
         throw error;
     }
 }
@@ -213,7 +213,7 @@ function evaluate(requests: readonly Request[], compilerRoot: string): readonly 
         const javascript = configs.every(config => basename(config) === "jsconfig.json");
         const file = javascript ? "zirbana/resources.js" : "zirbana/resources.ts";
         const entry = find(folder, "typescript/sync") ?? find(compilerRoot, "typescript/sync");
-        if (entry === undefined) throw new ProjectError({ kind: "unavailable", diagnostic: "No TypeScript compiler is available to evaluate " + configs.join(", ") });
+        if (entry === undefined) throw new ProjectError(folder, "no TypeScript compiler is installed to evaluate " + configs.join(", "), true);
         const opened = compilers.getOrInsertComputed(entry + file, () => compiler(entry, session));
         const loaded = projects({ folder, configs }, opened, javascript);
         const resource = (root: string) => join(root, file);

@@ -10,7 +10,7 @@ use zirbana::app::App;
 use zirbana::app::source::Source;
 use zirbana::resource::connection::{Connection, Encoding};
 
-use crate::variables::{RESOURCES_HEADING, Variables, fixture, form, formatted, record, unread, valued};
+use crate::variables::{RESOURCES_HEADING, Variables, fixture, form, formatted, record, unread};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,8 +41,8 @@ const fn reader(encoding: Encoding) -> (&'static str, &'static str) {
 }
 
 fn resource_fields(need: &Connection<'_>) -> Vec<Field> {
-    let fields = valued(need).map(|binding| {
-        let (read, typed) = reader(binding.read);
+    let fields = need.fields.iter().map(|binding| {
+        let (read, typed) = reader(binding.encoding);
         let property = binding.property.to_string();
         Field {
             name: AsLowerCamelCase(&property).to_string(),
@@ -50,7 +50,7 @@ fn resource_fields(need: &Connection<'_>) -> Vec<Field> {
             reader: Some(read),
             read: quote!($read($(quoted(binding.variable.as_ref())))),
             fixture: quote!($read($(quoted(&property)))),
-            hidden: binding.hidden,
+            hidden: binding.confidential,
         }
     });
     let role = need.request.queue_role().map(|role| role.to_string());
