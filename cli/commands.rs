@@ -89,7 +89,7 @@ fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
         Command::Logs(logs) => access::logs(project, logs),
         Command::Up => up::up(project),
         Command::Generate => project.run("generate", async |run, document, host| {
-            let files = run.bounded(async || configuration::write(&document.apps, host).await).await?;
+            let files = run.bounded(async || configuration::write(&document.backend, &document.apps, host).await).await?;
             text(files.iter().format_with("", |path, line| line(&format_args!("{}\n", path.display()))))
         }),
         Command::Config { schema: true } => Ok(json(&Document::schema())?),

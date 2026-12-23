@@ -33,7 +33,7 @@ use crate::observation::telemetry::APPLICATION;
 
 mod snapshot;
 use snapshot::Snapshot;
-use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana::host::paths::EngineHome;
 
 use crate::host::{Host, Run, processors};
 use crate::plan::Target;
@@ -279,9 +279,9 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
             }
             None => {
                 let environment = literal!(Name, LOCAL);
-                let project = crate::ownership::project(&document.backend, &environment);
+                let project = crate::ownership::checkout(&document.backend, &host.root);
                 let home = EngineHome::User(&host.home);
-                let store = home.path(Location::Directory(Directory::Store));
+                let store = host.records(&project);
                 let deadline = sampling.deadline();
                 let (docker, stored) = tokio::join!(timeout_at(deadline, crate::development::guest::connect(home)), timeout_at(deadline, zirbana_state::file::read(&store, &document.backend)),);
                 let docker =

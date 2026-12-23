@@ -20,11 +20,12 @@ use url::Url;
 use zirbana::container::Logs;
 use zirbana::host::Os;
 use zirbana::host::paths::{EngineHome, Location};
+use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana_build::WorkingTree;
 use zirbana_deployment::development::cleanup::{EngineFiles, LogLimits, Prunable, plan, timer};
 use zirbana_deployment::machines::daemons::manager;
-use zirbana_deployment::ownership::{NAMESPACE, home_identity};
+use zirbana_deployment::ownership::{NAMESPACE, checkout, home_identity};
 use zirbana_docker::expiry::{Deadline, Expired, Observation};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_machine::Machine;
@@ -212,6 +213,21 @@ fn only_identified_activity_renewals_request_traffic_evidence() {
     let observed = Observation { containers: named.into(), ..Observation::default() };
     let read = observed.renewable(&NAMESPACE).map(|(observed, id)| (observed.id.as_deref(), id)).collect::<Vec<_>>();
     assert_eq!(read, [(Some("renewable"), "renewable")], "only the timed, owned Docker ID requests an activity sample across entries with the same logical name");
+}
+
+// --- [CHECKOUTS]
+
+#[rstest]
+#[case::two_words("Shop_v2", "zirbana.tools.local-shop-v2-")]
+#[case::no_letter_a_name_holds("\u{645}\u{63a}\u{627}\u{632}\u{647}", "zirbana.tools.local-")]
+#[case::longer_than_a_name("a-worktree-whose-folder-says-everything-its-branch-is-about-and-more", "zirbana.tools.local-a-worktree-whose-folder-says-everything-its-")]
+fn each_folder_has_a_project_its_containers_name(#[case] folder: &str, #[case] prefix: &str) -> Result<(), Box<dyn Error>> {
+    let backend = Name::try_new("tools")?;
+    let [first, second] = ["/work/one", "/work/two"].map(|parent| checkout(&backend, &Path::new(parent).join(folder)));
+    let [name, other] = [&first, &second].map(|project| project.container_name("web"));
+    let digest = name.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(".web")).ok_or_else(|| name.clone())?;
+    assert_eq!((digest.len(), name == other, first == checkout(&backend, &Path::new("/work/one").join(folder))), (12, false, true), "{name} and {other}");
+    Ok(())
 }
 
 // --- [ENGINE_FILES]

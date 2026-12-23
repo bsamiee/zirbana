@@ -247,7 +247,7 @@ async fn deploy(
                 machines::bootstrap::install_remote(&outcome.connection.clone().into(), id.name(), &work.host.engine, zirbana::daemon::Scope::System).await?;
             }
             let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
-            Box::pin(machines::daemons::reconcile(&outcome.connection, document, named, id, &desired, bound, &work.host.engine)).await?;
+            Box::pin(machines::daemons::reconcile(&outcome.connection, project, target, id, &desired, bound, &work.host.engine)).await?;
             let services = destination
                 .instances
                 .iter()

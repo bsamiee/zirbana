@@ -13,6 +13,7 @@ use tokio::time;
 use zirbana::host::Os;
 use zirbana::names::Name;
 use zirbana_deployment::machines::daemons::{manager, service, service_prefix};
+use zirbana_deployment::ownership::project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::{Action, Plan};
 use zirbana_service_manager::{ProcessState, Scope, ServiceManager};
@@ -54,7 +55,7 @@ impl<'home> Job<'home> {
     fn target(&self) -> String { format!("{}/{}", self.domain, self.label) }
 
     async fn apply(&self, rows: &serde_json::Value) -> io::Result<Plan> {
-        let prefix = service_prefix(&self.backend, &self.environment);
+        let prefix = service_prefix(&project(&self.backend, &self.environment));
         let wanted = daemons(Os::Macos, self.backend.as_ref(), rows)?.iter().map(|daemon| service(&prefix, daemon, self.home)).collect::<Vec<_>>();
         let failed = |errors| io::Error::other(format!("{errors:?}"));
         let bound = NonZero::<usize>::MIN;

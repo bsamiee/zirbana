@@ -1,12 +1,15 @@
 use core::hash::BuildHasher;
+use core::iter;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use hmac_sha256::Hash;
+use itertools::Itertools;
 use zirbana::errors::Refusal;
-use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana::host::paths::{Directory, EngineHome, Location, path_digest};
 use zirbana::names::Name;
+use zirbana::reference::LOCAL;
 use zirbana_docker::projects::{Namespace, Owner};
 use zirbana_docker::{Label, Project};
 
@@ -33,6 +36,16 @@ pub enum WorkloadLabel {
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::new(NAMESPACE, format!("{backend}.{environment}")) }
 
 #[must_use]
+#[expect(clippy::expect_used, reason = "`local` and a digest form a name for every folder")]
+pub fn checkout(backend: &Name, root: &Path) -> Project {
+    let (folder, digest) = (root.file_name().unwrap_or_default().display().to_string(), path_digest(root));
+    let words = folder.split(|character: char| !character.is_ascii_alphanumeric()).filter(|word| !word.is_empty());
+    let spelled = iter::once(LOCAL).chain(words).join("-").to_ascii_lowercase();
+    let environment = (0..=spelled.len()).rev().find_map(|end| Name::try_new(format!("{}-{digest}", spelled.get(..end)?.trim_end_matches('-'))).ok());
+    Project { folder: Some(root.display().to_string()), ..project(backend, &environment.expect("a checkout's name")) }
+}
+
+#[must_use]
 pub fn fixture(owner: Owner, scope: Option<&str>) -> Project {
     let Owner { home, session, engine: _ } = &owner;
     let scope = scope.map_or_default(|scope| format!(".{scope}"));
@@ -48,6 +61,7 @@ where S: BuildHasher {
     NAMESPACE.value(labels, label)
 }
 
+#[must_use]
 pub fn has_same_owner<S>(left: Option<&HashMap<String, String, S>>, right: Option<&HashMap<String, String, S>>) -> bool
 where S: BuildHasher {
     [Label::Session, Label::Home, Label::Engine].into_iter().all(|label| labelled(left, label) == labelled(right, label))

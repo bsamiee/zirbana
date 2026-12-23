@@ -12,7 +12,7 @@ use rand::rngs::SysRng;
 use secrecy::SecretString;
 use tokio::runtime::Handle;
 use validated::Validated;
-use zirbana::host::paths::{EngineHome, Location};
+use zirbana::host::paths::{Directory, EngineHome, Location, path_digest};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::Owner;
@@ -203,9 +203,11 @@ pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
     let home = home.to_owned();
     tokio::task::spawn_blocking(move || {
         let working = fs_err::canonicalize(".")?;
-        let engine = EngineHome::User(&home);
-        let mut named = working.ancestors().map(|ancestor| fs_err::exists(engine.path(Location::Root { root: ancestor })).map(|kept| kept.then_some(ancestor)));
-        let known = named.find_map(Result::transpose).transpose()?.map(Path::to_owned);
+        let checkouts = match fs_err::read_dir(EngineHome::User(&home).path(Location::Directory(Directory::Checkouts))) {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Vec::new(),
+            listed => listed?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<_>>()?,
+        };
+        let known = working.ancestors().find(|ancestor| checkouts.iter().any(|name| name.as_encoded_bytes().ends_with(path_digest(ancestor).as_bytes()))).map(Path::to_owned);
         Ok(known.unwrap_or(working))
     })
     .await

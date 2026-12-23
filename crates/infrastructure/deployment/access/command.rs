@@ -18,9 +18,10 @@ use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
 use crate::development::cleanup::collect_if_due;
-use crate::host::{Host, Run, processors};
 use crate::development::{Session, started};
+use crate::host::{Host, Run, processors};
 use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
+use crate::ownership::checkout;
 use crate::plan::local_resources;
 use crate::{Cancel, DeploymentError, Operation};
 
@@ -36,7 +37,7 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
     let settings = crate::application::settings(app)?;
     let Resources { containers, instances, .. } = local_resources(document)?;
-    crate::configuration::write([app], host).await?;
+    crate::configuration::write(&document.backend, [app], host).await?;
     let bindings = Bindings::new(&instances);
     let parts = bindings.needed(app).into_iter().cloned().collect::<Vec<_>>();
     let bound = processors()?;
@@ -44,6 +45,7 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         collect_if_due(&host.home, bound).await;
         Ok(None)
     } else {
+        host.register(&checkout(&document.backend, &host.root))?;
         Box::pin(started(document, host, &containers, &parts, None, bound)).await.map(Some)
     }?;
     let serving = holding.as_ref().map_or_else(Default::default, |held| crate::services::serving(&held.record));

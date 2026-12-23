@@ -1,38 +1,25 @@
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use nonempty_collections::NEVec;
 use zirbana::app::App;
 use zirbana::names::Name;
 
-use crate::errors::ProjectError;
-use crate::location::SourceTree;
+use crate::location::{GeneratedFile, SourceTree};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const IGNORE_FILE: &str = ".gitignore";
 const IGNORE_TEXT: &[u8] = b"*\n";
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum WriteError {
-    #[error("{}", _0.iter().map(|(app, error)| format!("{app}: {error}")).collect::<Vec<_>>().join("\n"))]
-    Located(NEVec<(Name, ProjectError)>),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl SourceTree<'_> {
-    pub async fn write<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Result<Vec<PathBuf>, WriteError> {
+    pub async fn write(&self, located: &[(&App, GeneratedFile)]) -> io::Result<Vec<PathBuf>> {
         let root = fs_err::tokio::canonicalize(self.root()).await?;
-        let files = self.locate_all(apps).await.map_err(WriteError::Located)?;
-        let rendered = files.into_iter().map(|(app, file)| (app.id.name().clone(), file.render(app), root.join(file.path))).collect::<Vec<_>>();
-        Ok(tokio::task::spawn_blocking(move || write_all(rendered)).await.map_err(io::Error::from)??)
+        let rendered = located.iter().map(|(app, file)| (app.id.name().clone(), file.render(app), root.join(&file.path))).collect();
+        tokio::task::spawn_blocking(move || write_all(rendered)).await?
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn write_all(rendered: Vec<(Name, String, PathBuf)>) -> io::Result<Vec<PathBuf>> {
     let targets = rendered

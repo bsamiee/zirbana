@@ -72,6 +72,7 @@ pub enum Label {
     Home,
     Session,
     Engine,
+    Folder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,6 +95,7 @@ pub struct Project {
     pub namespace: Namespace,
     pub name: String,
     pub owner: Option<Owner>,
+    pub folder: Option<String>,
 }
 
 impl fmt::Display for Project {
@@ -102,7 +104,7 @@ impl fmt::Display for Project {
 
 impl Project {
     #[must_use]
-    pub fn new(namespace: Namespace, name: impl Into<String>) -> Self { Self { namespace, name: name.into(), owner: None } }
+    pub fn new(namespace: Namespace, name: impl Into<String>) -> Self { Self { namespace, name: name.into(), owner: None, folder: None } }
 
     #[must_use]
     pub fn owned_by(self, owner: Owner) -> Self { Self { owner: Some(owner), ..self } }
@@ -116,7 +118,8 @@ impl Project {
     #[must_use]
     pub fn labels(&self) -> HashMap<String, String> {
         let mut labels = self.owner.as_ref().map_or_default(|owner| owner.labels(&self.namespace));
-        labels.insert(self.namespace.key(Label::Project), self.name.clone());
+        let folder = self.folder.iter().map(|folder| (Label::Folder, folder));
+        labels.extend(folder.chain([(Label::Project, &self.name)]).map(|(label, value)| (self.namespace.key(label), value.clone())));
         labels
     }
 

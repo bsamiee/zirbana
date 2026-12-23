@@ -2,10 +2,10 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::ffi::OsStr;
-use std::fs::{FileType, Metadata};
+use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -26,8 +26,7 @@ use zirbana::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SES
 use zirbana::quantities::Size;
 use zirbana_build::{BuildError, WorkingTree};
 use zirbana_docker::projects::removal::Scope;
-use zirbana_docker::{Docker, DockerError};
-use zirbana_filesystem::cache::Entry;
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_machine::files::WriteOptions;
@@ -38,7 +37,7 @@ use crate::application::image::evaluator;
 use crate::development::{guest, sessions};
 use crate::host::{Engine, processors};
 use crate::machines::bootstrap::{current_engine, engine_path};
-use crate::machines::daemons::{manager, scope_of};
+use crate::machines::daemons::{manager, scope_of, service_prefix};
 use crate::ownership::{NAMESPACE, home_identity};
 use crate::{DeploymentError, DriverError};
 
@@ -108,39 +107,69 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
         prune(home, prunable).await
     };
     let caches = async {
-        let (snapshots, readings, roots) = tokio::join!(
-            WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest),
-            async { evaluator(home).prune(now - SignedDuration::from_hours(30 * 24)).await },
-            zirbana_filesystem::cache::prune(home.path(Location::Directory(Directory::Roots)), oldest, root)
-        );
+        let (snapshots, readings) =
+            tokio::join!(WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest), async { evaluator(home).prune(now - SignedDuration::from_hours(30 * 24)).await });
         let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
-        let (roots, unlisted) = roots.unwrap_or_else(|failure| (0, vec![failure]));
-        tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), roots, "removed expired build inputs");
-        unread.into_iter().map(BuildError::from).chain(readings.err()).map(DriverError::from).chain(unlisted.into_iter().map(DriverError::from)).collect::<Vec<_>>()
+        tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed expired build inputs");
+        unread.into_iter().map(BuildError::from).chain(readings.err()).map(DriverError::from).collect::<Vec<_>>()
     };
     let objects = async {
-        match guest::connect(home).await.map_err(DriverError::from)? {
-            Some(docker) => collect_docker(&docker, home, now, bound).await,
-            None => {
-                tracing::info!("Docker does not run");
-                Ok(())
-            }
-        }
+        let docker = guest::connect(home).await.map_err(DriverError::from)?;
+        let collected = OptionFuture::from(docker.as_ref().map(|docker| collect_docker(docker, home, now, bound))).await;
+        let abandoned = match home {
+            EngineHome::User(folder) => collect_checkouts(docker.as_ref(), folder, bound).await,
+            EngineHome::System => Ok(()),
+        };
+        let failures = collected.into_iter().chain([abandoned]).filter_map(Result::err).flatten().collect();
+        NEVec::try_from_vec(failures).map_or(Ok(()), Err)
     };
     let (services, caches, docker) = tokio::join!(services, caches, objects);
     let failures = services.err().into_iter().flatten().map(DriverError::from).chain(caches).chain(docker.err().into_iter().flatten()).collect();
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))
 }
 
-fn root(path: &Path, kind: FileType) -> io::Result<Option<Entry>> {
-    match path.file_name() {
-        _ if !kind.is_file() => Ok(None),
-        Some(name) if name.as_bytes().starts_with(b".") => Ok(Some(Entry::Aging)),
-        _ => {
-            let standing = fs_err::exists(OsStr::from_bytes(&fs_err::read(path)?))?;
-            Ok(Some(if standing { Entry::InUse } else { Entry::Orphaned }))
+async fn collect_checkouts(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+    let mut failures = Vec::new();
+    for (records, _) in entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await.map_err(DriverError::from)? {
+        let Some(name) = records.file_name().and_then(OsStr::to_str) else { continue };
+        failures.extend(collect_checkout(docker, folder, &Project::new(NAMESPACE, name), &records, bound).await.err().into_iter().flatten());
+    }
+    NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+}
+
+async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+    let home = EngineHome::User(folder);
+    let root = match fs_err::read(home.path(Location::CheckoutFolder { project: &project.name })) {
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(()),
+        read => PathBuf::from(OsString::from_vec(read.map_err(DriverError::from)?)),
+    };
+    if fs_err::exists(&root).map_err(DriverError::from)? {
+        return Ok(());
+    }
+    let services = manager(Machine::Local, folder);
+    let prefix = service_prefix(project);
+    let removed = async {
+        services.recover(&prefix, bound).await?;
+        services.apply(&services.plan(&prefix, &[], &services.observe(&prefix, &[], bound).await?)?, bound).await
+    };
+    removed.await.map_err(drivers)?;
+    let Some(docker) = docker else { return Ok(()) };
+    let observed = docker.observe_project(project, bound).await.map_err(drivers)?;
+    let plan = zirbana_docker::projects::plan::Plan::new(project, &[], &[], &observed).map_err(DriverError::from)?;
+    docker.apply_plan(project, plan, Vec::new(), &BTreeSet::new(), bound).await.map_err(drivers)?;
+    match observed.volumes.as_slice() {
+        [] => fs_err::remove_dir_all(records).map_err(|failure| DriverError::from(failure).into()),
+        volumes => {
+            let volumes = volumes.iter().format_with(" ", |volume, write| write(&volume.name)).to_string();
+            tracing::warn!(folder = %root.display(), volumes, "the checkout is gone and its volumes remain until `docker volume rm` removes them");
+            Ok(())
         }
     }
+}
+
+fn drivers<E>(failures: NEVec<E>) -> NEVec<DriverError>
+where DriverError: From<E> {
+    failures.into_nonempty_iter().map(DriverError::from).collect()
 }
 
 async fn collect_docker(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
@@ -173,7 +202,7 @@ async fn collect_expired(docker: &Docker, home: EngineHome<'_>, identity: &str, 
 }
 
 async fn collect_sessions(docker: &Docker, home: EngineHome<'_>, identity: &str, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
-    let engines = docker.engines(&NAMESPACE, identity).await.map_err(|failures| failures.into_nonempty_iter().map(DriverError::from).collect::<NEVec<_>>())?;
+    let engines = docker.engines(&NAMESPACE, identity).await.map_err(drivers)?;
     let sockets = entries(home.path(Location::Directory(Directory::Session))).await.map_err(DriverError::from)?;
     let sockets = sockets.iter().filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock")).map(str::to_owned);
     let mut failures = Vec::new();

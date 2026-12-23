@@ -13,12 +13,12 @@ use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
+use zirbana_configuration::GeneratedFile;
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::DeploymentError;
-use crate::configuration::source_tree;
 use crate::host::Host;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::plan::pulls;
@@ -56,12 +56,11 @@ pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, D
 
 pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }
 
-pub(crate) async fn input<'app>(host: &Host, apps: impl IntoIterator<Item = &'app App>) -> Result<BuildInput, DeploymentError> {
-    let folder = fs_err::tokio::canonicalize(&host.root).await?;
+pub(crate) async fn input<'app>(host: &Host, located: impl Future<Output = Result<Vec<(&'app App, GeneratedFile)>, DeploymentError>>) -> Result<BuildInput, DeploymentError> {
     let home = EngineHome::User(&host.home);
-    let (snapshots, tree) = (home.path(Location::Directory(Directory::Snapshots)), source_tree(&folder, host));
-    let (working, located) = tokio::join!(WorkingTree::capture(&snapshots, &folder), tree.locate_all(apps));
-    let generated = located.map_err(DeploymentError::Resources)?.into_iter().map(|(app, file)| {
+    let snapshots = home.path(Location::Directory(Directory::Snapshots));
+    let (working, located) = tokio::join!(WorkingTree::capture(&snapshots, &host.root), located);
+    let generated = located?.into_iter().map(|(app, file)| {
         let path = file.path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidFilename, file.path.display().to_string()))?;
         Ok((app.id.clone(), (path.to_owned(), file.render(app))))
     });

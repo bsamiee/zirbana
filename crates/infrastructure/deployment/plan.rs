@@ -21,7 +21,6 @@ use zirbana::environment::Environment;
 use zirbana::errors::Subject;
 use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::host::{Os, SYSTEM};
-use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL};
@@ -45,7 +44,7 @@ use crate::development::guest;
 use crate::host::{Host, Run, processors};
 use crate::inventory::{inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
-use crate::ownership::{home_identity, project};
+use crate::ownership::{checkout, home_identity, project};
 use crate::report::{Local, Plan};
 use crate::services::assembly::PartLifetime;
 use crate::services::{Operations, SchemaInputs, Services};
@@ -193,7 +192,7 @@ pub(crate) async fn local_daemons(
     bound: NonZero<usize>,
     mode: Mode,
 ) -> Result<(Vec<Installation>, zirbana_service_manager::plan::Plan), DeploymentError> {
-    let prefix = service_prefix(&document.backend, &literal!(Name, LOCAL));
+    let prefix = service_prefix(&checkout(&document.backend, &host.root));
     let services = manager(Machine::Local, &host.home);
     if matches!(mode, Mode::Apply) {
         services.recover(&prefix, bound).await?;
@@ -203,11 +202,6 @@ pub(crate) async fn local_daemons(
     let supervised = resolve_programs(resources.daemons.clone(), &found, &Subject::Local).map_err(refused)?;
     let scheduled = resources.containers.iter().any(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).then_some(Scope::User);
     let scopes = supervised.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
-    if matches!(mode, Mode::Apply) {
-        for &scope in &scopes {
-            services.recover(&cleanup::service_name(EngineHome::new(scope, &host.home)), bound).await?;
-        }
-    }
     let wanted = supervised.iter().map(|daemon| service(&prefix, daemon, &host.home)).collect::<Vec<_>>();
     let (installed, proposed) = tokio::join!(cleanup::installations(&host.home, &host.engine, scopes), async {
         let observation = services.observe(&prefix, &wanted, bound).await?;
@@ -344,19 +338,20 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
             let (effects, observed) = run
                 .bounded(async || {
                     let (mut effects, reached) = Box::pin(local(document, host, &resources, bound, Mode::Plan)).await?;
-                    let project = project(&document.backend, &literal!(Name, LOCAL));
+                    let project = checkout(&document.backend, &host.root);
                     let services = Services::resolve(&host.root, &project, &resources.instances, &document.local.postgres, bound).await?;
                     effects.services = services.names().cloned().collect();
                     let observed = match reached {
                         Some((docker, daemon)) => {
                             let mut observed = docker.observe_project(&project, bound).await?;
-                            let home = EngineHome::User(&host.home);
-                            observed.home = Some(home_identity(home)?);
+                            observed.home = Some(home_identity(EngineHome::User(&host.home))?);
                             let record = if resources.instances.is_empty() {
                                 Record::default()
                             } else {
-                                let store = home.path(Location::Directory(Directory::Store));
-                                services.credentials(zirbana_state::file::read(&store, &document.backend).await?.place(resources.instances.iter().map(crate::services::state_placement))?, &observed)?
+                                services.credentials(
+                                    zirbana_state::file::read(&host.records(&project), &document.backend).await?.place(resources.instances.iter().map(crate::services::state_placement))?,
+                                    &observed,
+                                )?
                             };
                             let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
                             let (images, plan) = if missing {

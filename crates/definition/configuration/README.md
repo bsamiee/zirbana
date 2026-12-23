@@ -15,6 +15,6 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
 - `SourceTree::locate` asks the app's compiler where the file belongs: TypeScript 7, a Python build backend, MSBuild's compile items or a Cargo target
 - `SourceTree::locate_all` reads a Cargo workspace or a TypeScript project for all apps sharing it together, and reports every fault
-- `SourceTree::write` places the files of all apps beside a `.gitignore`, and leaves a file whose bytes are current untouched
+- `SourceTree::write` places the files `locate_all` found beside a `.gitignore`, and leaves a file whose bytes are current untouched
 - `Toolchain` states the command search path and where to find a TypeScript compiler
 - `ProjectError` names the project file and keeps the tool's own diagnostic

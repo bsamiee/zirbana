@@ -16,7 +16,6 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [03]   | Routes load before their DNS records exist, and the first certificate fails     | `deployment/routes`                         | Records are confirmed before a certificate is requested    |
 |  [04]   | Backup timers run on the computer that applied                                  | `deployment/backups`                        | Timers run where the data is                               |
 |  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
-|  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
 
 ## [02]-[FOUNDATION]
@@ -56,7 +55,7 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [11]   | Telemetry, dashboards, objectives and alerts with the first machine        | `observability/{telemetry,monitoring}`             | Failures reach a person with no client running                        |
 |  [12]   | Encrypted secret store, cloud secret managers, rotation                    | `security/secret-stores`                           | Rotating a credential interrupts no app                               |
 |  [13]   | Drift per field, import, inventory, cost per operation, policy             | `deployment/planning`, `cloud/costs`               | Existing accounts become a definition with an empty plan              |
-|  [14]   | Local session: per-process start, file sync, checkout identity, dashboard  | `deployment/development`                           | Checkouts run side by side and an edit restarts one process           |
+|  [14]   | Local session: per-process start, file sync, copied volumes, dashboard     | `deployment/development`                           | New checkouts start with data and an edit restarts one process        |
 |  [15]   | Reachable buckets: public, signed and browser uploads, real object lock    | `storage/object-storage`, `deployment/routes`      | Browsers upload files and a locked object survives an overwrite       |
 |  [16]   | Scheduled tasks on every compute supplier, daemon schedules                | `deployment/releases`, `hosts/service-manager`     | Each due time runs once and its result is recorded                    |
 |  [17]   | Hung replicas leave traffic and restart                                    | `deployment/agent`, `containers/docker`            | Requests avoid a hung replica within its probe interval               |

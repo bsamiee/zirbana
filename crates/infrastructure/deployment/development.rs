@@ -3,28 +3,30 @@ use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use tokio::net::UnixStream;
+use zirbana::app::App;
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::Container;
 use zirbana::host::paths::EngineHome;
-use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana_configuration::GeneratedFile;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
 use zirbana_state::record::Record;
 
 use crate::application::process::Launch;
+use crate::configuration::{locate, place};
 use crate::development::sessions::held;
 use crate::host::Host;
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
-use crate::ownership::project;
+use crate::ownership::checkout;
 use crate::plan::{Mode, local_daemons, local_resources};
 use crate::rollout::{LocalApply, applied_services, holding_project};
 use crate::services::Services;
@@ -43,6 +45,7 @@ pub mod sessions;
 pub struct Session {
     work: Maintenance,
     lease: Option<Client<UnixStream>>,
+    files: Vec<PathBuf>,
     apps: Vec<Launch>,
     ports: BTreeMap<Name, BTreeMap<NonZero<u16>, PortAssignment>>,
     pub(crate) record: Record,
@@ -63,9 +66,14 @@ impl fmt::Debug for Session {
 impl Session {
     pub async fn start(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let resources = local_resources(document)?;
+        let located = locate(&document.apps, host).await?;
+        let files = place(&document.backend, &located, host).await?;
+        let project = checkout(&document.backend, &host.root);
         let (install, daemons) = local_daemons(document, host, &resources, bound, Mode::Apply).await?;
-        install_local(host, install, &resources.daemons, &service_prefix(&document.backend, &literal!(Name, LOCAL))).await?;
-        Box::pin(started(document, host, &resources.containers, &resources.instances, Some(&daemons), bound)).await
+        host.register(&project)?;
+        install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
+        let session = Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&daemons, &located)), bound)).await?;
+        Ok(Self { files, ..session })
     }
 
     pub async fn wait(&mut self) -> Result<(), DeploymentError> {
@@ -104,6 +112,8 @@ impl Session {
     }
 
     pub fn processes(&self) -> &[Launch] { &self.apps }
+
+    pub fn files(&self) -> &[PathBuf] { &self.files }
 }
 
 pub(crate) async fn started(
@@ -111,13 +121,13 @@ pub(crate) async fn started(
     host: &Host,
     containers: &[Container<Supervision<Start, Restart, NonZero<u16>>>],
     instances: &[Instance],
-    daemons: Option<&zirbana_service_manager::plan::Plan>,
+    served: Option<(&zirbana_service_manager::plan::Plan, &[(&App, GeneratedFile)])>,
     bound: NonZero<usize>,
 ) -> Result<Session, DeploymentError> {
-    let project = project(&document.backend, &literal!(Name, LOCAL));
+    let project = checkout(&document.backend, &host.root);
     let work = routes(instances, &document.backend)?;
     let services = Services::resolve(&host.root, &project, instances, &document.local.postgres, bound).await?;
-    let applications = daemons.filter(|_| !document.apps.is_empty()).map(|_| document);
+    let applications = served.filter(|_| !document.apps.is_empty()).map(|(_, located)| (document, located));
     let needs = applications.is_some() || !containers.is_empty() || !instances.is_empty();
     let home = EngineHome::User(&host.home);
     let (change, guarding) = guest::prepare_guest(document, host, needs, bound).await?;
@@ -128,9 +138,9 @@ pub(crate) async fn started(
     let runtime = OptionFuture::from(needs.then(async || {
         let (docker, daemon) = guest::docker(home).await?.ok_or_else(|| guest::stopped(home))?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
-        let label = LeaseKey::try_new(project.to_string()).expect("a project's text");
+        let label = LeaseKey::try_new(&project.name).expect("a project's text");
         let session = held(&host.home, &host.engine, &label).await?;
-        let holding = holding_project(host, &project).await?;
+        let holding = holding_project(home, &project).await?;
         let (record, replaced) = Box::pin(applied_services((&docker, &daemon), (document, host), (containers, instances), &services, LocalApply::Session, bound)).await?;
         Ok::<_, DeploymentError>(((docker, daemon, holding), session, record, replaced))
     }))
@@ -149,7 +159,7 @@ pub(crate) async fn started(
         })
         .filter_ok(|(_, ports)| !ports.is_empty())
         .collect::<Result<_, zirbana_placement::PlanError>>()?;
-    OptionFuture::from(daemons.map(|planned| supervisor.apply(planned, bound))).await.transpose()?;
+    OptionFuture::from(served.map(|(daemons, _)| supervisor.apply(daemons, bound))).await.transpose()?;
     let work = work.start(&record)?;
     let launched = OptionFuture::from(
         runtime
@@ -164,5 +174,5 @@ pub(crate) async fn started(
         Err(error) => return work.finish(Err(error)).await,
     };
     drop(runtime);
-    Ok(Session { work, lease: session, apps, ports, record })
+    Ok(Session { work, lease: session, files: Vec::new(), apps, ports, record })
 }

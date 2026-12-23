@@ -11,6 +11,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sysexits::ExitCode;
 use tempfile::TempDir;
+use zirbana::literal;
+use zirbana_deployment::ownership::checkout;
 
 use super::Process;
 
@@ -340,7 +342,8 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
         assert_eq!((ExitCode::try_from(output.status), stderr.as_ref()), (Ok(ExitCode::Ok), ""), "planning an executable daemon");
         let report: Value = zirbana::decoding::read(&output.stdout).map_err(io::Error::other)?;
         let actions = report.pointer("/apply/daemons");
-        let effect = |change| serde_json::json!([{"kind":"daemon","name":"zirbana.zirbana-trial-program.local.sync","change":change}]);
+        let checkout = checkout(&literal!(Name, "zirbana-trial-program"), &fs_err::canonicalize(project.root.path())?);
+        let effect = |change| serde_json::json!([{"kind":"daemon","name":format!("zirbana.{checkout}.sync"),"change":change}]);
         assert!(
             actions == Some(&effect("load")) || cfg!(target_os = "linux") && actions == Some(&effect("write")),
             "the only daemon action loads its job or writes the unit for an offline systemd manager: {actions:?}"

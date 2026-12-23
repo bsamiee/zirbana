@@ -14,10 +14,12 @@ use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Signal};
+use zirbana::host::paths::{EngineHome, Location};
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana::provider::ExistingBucket;
 use zirbana::quantities::Duration;
+use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_state::bucket::Store;
 use zirbana_state::errors::StateFailure;
@@ -61,6 +63,13 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) fn register(&self, project: &Project) -> io::Result<()> {
+        let folder = EngineHome::User(&self.home).path(Location::CheckoutFolder { project: &project.name });
+        zirbana_filesystem::replace(&folder, 0o644, self.root.as_os_str().as_encoded_bytes())
+    }
+
+    pub(crate) fn records(&self, project: &Project) -> PathBuf { EngineHome::User(&self.home).path(Location::Checkout { project: &project.name }) }
+
     pub(crate) fn claimant(&self, command: impl Display) -> Result<Holder, io::Error> {
         Ok(Holder {
             user: rustix::process::getuid().as_raw().to_string(),

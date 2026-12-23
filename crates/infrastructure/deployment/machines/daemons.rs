@@ -9,13 +9,12 @@ use nonempty_collections::{NEBTreeSet, NEVec};
 use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start, Supervision};
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope, Supervisor};
-use zirbana::environment::Environment;
 use zirbana::errors::{By, Field, Refusal, Rule, Subject, grouped};
 use zirbana::host::Os;
 use zirbana::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
+use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::readiness::{Check, Readiness};
 use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId, ServiceManager, readiness};
@@ -32,7 +31,7 @@ use crate::host::Engine;
 pub fn service_name(word: &str) -> String { format!("{RESOURCE_PREFIX}{word}") }
 
 #[must_use]
-pub fn service_prefix(backend: &Name, environment: &Name) -> String { format!("{RESOURCE_PREFIX}{backend}.{environment}.") }
+pub fn service_prefix(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.") }
 
 #[must_use]
 pub fn manager(machine: Machine, home: &Path) -> ServiceManager {
@@ -200,15 +199,14 @@ pub(crate) fn dependencies(environment: &Name, daemons: &[Daemon<Supervision<Sta
 
 pub(crate) async fn reconcile(
     connection: &zirbana_ssh::Client,
-    document: &Document,
-    environment: &Environment,
+    project: &Project,
+    environment: &Name,
     machine: &Id<{ Kind::Machine }>,
     daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
     bound: NonZero<usize>,
     engine: &Engine,
 ) -> Result<(), DeploymentError> {
-    let environment = environment.id.name();
-    let prefix = service_prefix(&document.backend, environment);
+    let prefix = service_prefix(project);
     let subject = Subject::from(machine);
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) };
     let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();

@@ -1,27 +1,28 @@
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 use zirbana::app::App;
-use zirbana::host::paths::{EngineHome, Location};
-use zirbana_configuration::{SourceTree, Toolchain, WriteError};
+use zirbana::names::Name;
+use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
 
 use crate::DeploymentError;
 use crate::host::Host;
+use crate::ownership::checkout;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn source_tree<'root>(root: &'root Path, host: &'root Host) -> SourceTree<'root> {
-    SourceTree::new(root).with_toolchain(Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) })
+fn source_tree(host: &Host) -> SourceTree<'_> { SourceTree::new(&host.root).with_toolchain(Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }) }
+
+pub(crate) async fn locate<'app>(apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<(&'app App, GeneratedFile)>, DeploymentError> {
+    source_tree(host).locate_all(apps).await.map_err(DeploymentError::Resources)
 }
 
-pub async fn write<'app>(apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> {
-    let root = fs_err::tokio::canonicalize(&host.root).await?;
-    let files = source_tree(&root, host).write(apps).await.map_err(|error| match error {
-        WriteError::Located(errors) => DeploymentError::Resources(errors),
-        WriteError::Io(source) => source.into(),
-    })?;
-    if !files.is_empty() {
-        let record = EngineHome::User(&host.home).path(Location::Root { root: &root });
-        zirbana_filesystem::replace(&record, 0o666, root.as_os_str().as_encoded_bytes())?;
-    }
+pub(crate) async fn place(backend: &Name, located: &[(&App, GeneratedFile)], host: &Host) -> io::Result<Vec<PathBuf>> {
+    let files = source_tree(host).write(located).await?;
+    (!files.is_empty()).then(|| host.register(&checkout(backend, &host.root))).transpose()?;
     Ok(files)
+}
+
+pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> {
+    Ok(place(backend, &locate(apps, host).await?, host).await?)
 }

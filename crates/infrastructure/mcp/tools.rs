@@ -363,7 +363,7 @@ pub(crate) fn router() -> ToolRouter<Server> {
         .with_route(route!("config", "Evaluate the definition and return its document", inspect(), Definition => Document,
             |server, token, Definition { project: Scope { directory, within } }| server.project("config", directory.as_deref(), within, token, async |_, definition, _| Ok(response(definition.value()?, None)))))
         .with_route(project!("generate", "Write each app's typed interface and list the files", change(), Definition => GeneratedFiles, {}, |run, document, host| {
-            let files = run.bounded(async || configuration::write(&document.apps, host).await).await?;
+            let files = run.bounded(async || configuration::write(&document.backend, &document.apps, host).await).await?;
             report(&GeneratedFiles { files }, None)
         }))
         .with_route(project!("plan", "Observe placement, resources and proposed deployment changes", inspect(), Plan, { environment }, |run, document, host| {

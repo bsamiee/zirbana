@@ -30,13 +30,16 @@ environment('local', {
 
 | [INDEX] | [SUBJECT]             | [RULE]                                                                                                       |
 | :-----: | :-------------------- | :----------------------------------------------------------------------------------------------------------- |
-|  [01]   | Checkout              | Project identity includes the checkout's folder. Checkouts share no container, port, volume or credential    |
+|  [01]   | Checkout              | Folder holding the definition. Checkouts share no container, network, port, volume, daemon or credential     |
 |  [02]   | New checkout          | Volumes are copied once from the main checkout, by reflink on XFS and Btrfs. Queued jobs are not copied      |
 |  [03]   | Port                  | Drawn once on `127.0.0.1`, checked on both loopback families, kept while free. A replaced port is named      |
 |  [04]   | Address               | Host programs receive `127.0.0.1` and the published port, containers a network name and the container's port |
 |  [05]   | Host from a container | `host.docker.internal`                                                                                       |
 
-`127.0.0.1` replaces `localhost`, which Node resolves to `::1` first.
+- Names are `zirbana.<backend>.local-<folder>-<digest>.<name>`, with the digest of the checkout's whole path
+- Label `zirbana.folder` holds that path on containers, networks and volumes
+- Records of a checkout are in `~/.zirbana/checkouts/<backend>.local-<folder>-<digest>`
+- `127.0.0.1` replaces `localhost`, which Node resolves to `::1` first
 
 ## [02]-[EXEC]
 
@@ -115,10 +118,11 @@ Linux laptops use Docker Engine at `/var/run/docker.sock`, installed on first us
 
 ## [06]-[CHANGES]
 
-| [INDEX] | [EVENT]                      | [EFFECT]                                                         |
-| :-----: | :--------------------------- | :--------------------------------------------------------------- |
-|  [01]   | `up` ends                    | Containers stop, volumes and ports stay                          |
-|  [02]   | Resource left the definition | Its access ends at the next session, its data stays              |
-|  [03]   | Service value changed        | New supplier starts empty, and the old volume stays              |
-|  [04]   | Process fails                | It is marked failed with its output, and others run on           |
-|  [05]   | Checkout deleted             | Cleanup removes its containers and lists its volumes for removal |
+| [INDEX] | [EVENT]                      | [EFFECT]                                                                                             |
+| :-----: | :--------------------------- | :--------------------------------------------------------------------------------------------------- |
+|  [01]   | `up` ends                    | Containers stop, volumes and ports stay                                                              |
+|  [02]   | Resource left the definition | Its access ends at the next session, its data stays                                                  |
+|  [03]   | Service value changed        | New supplier starts empty, and the old volume stays                                                  |
+|  [04]   | Process fails                | It is marked failed with its output, and others run on                                               |
+|  [05]   | Checkout deleted             | Cleanup removes its containers, networks and daemons, and names its volumes until they are removed   |
+|  [06]   | Checkout moved               | It starts as a new checkout, and its former path counts as deleted. Moving it back finds its volumes |

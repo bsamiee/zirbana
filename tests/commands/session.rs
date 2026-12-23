@@ -13,7 +13,9 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use tiny_http::{Method, Request, Response, Server};
 use zirbana::host::paths::{EngineHome, Location};
+use zirbana::literal;
 use zirbana_deployment::host::Engine;
+use zirbana_deployment::ownership::checkout;
 
 use super::{DEADLINE, Process, accepted, bounded, engine, receive};
 
@@ -297,7 +299,7 @@ fn fixture_structure_is_resolved_from_the_nearest_recorded_root(#[case] roots: &
         .filter(|candidate| *candidate != folder)
         .try_for_each(fs_err::create_dir_all)?;
     roots.iter().map(|root| tree.join(root)).try_for_each(|root| {
-        let entry = EngineHome::User(home.path()).path(Location::Root { root: &root });
+        let entry = EngineHome::User(home.path()).path(Location::CheckoutFolder { project: &checkout(&literal!(Name, "tools"), &root).name });
         fs_err::create_dir_all(entry.parent().ok_or(ErrorKind::NotFound)?)?;
         fs_err::write(entry, root.as_os_str().as_encoded_bytes())
     })?;

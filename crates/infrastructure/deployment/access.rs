@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana::host::paths::EngineHome;
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
@@ -35,7 +35,7 @@ use zirbana_terminal::process::{ExitStatus, Output};
 
 use crate::application::process::process_name;
 use crate::host::{Host, Run, processors};
-use crate::ownership::{WorkloadLabel, labelled, project};
+use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
 use crate::shares::RecordError;
 use crate::{Cancel, DeploymentError, DriverError, inventory, remote};
@@ -198,10 +198,7 @@ impl Container {
             Client::Postgres(account) | Client::Redis { account, .. } => account.as_ref(),
         };
         let record = match (account, target) {
-            (Some(_), Target::Local) => {
-                let folder = EngineHome::User(&host.home).path(Location::Directory(Directory::Store));
-                zirbana_state::file::read(&folder, &document.backend).await?
-            }
+            (Some(_), Target::Local) => zirbana_state::file::read(&host.records(&checkout(&document.backend, &host.root)), &document.backend).await?,
             _ => snapshot,
         };
         let account = account
@@ -257,7 +254,7 @@ impl Address {
                     return Err(missing(name));
                 }
                 let docker = crate::development::guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
-                (project(&document.backend, &here), vec![(here, Ok(docker))], None, Snapshot::default())
+                (checkout(&document.backend, &host.root), vec![(here, Ok(docker))], None, Snapshot::default())
             }
             Some(named) => {
                 let machines = named.machines.iter().filter(|node| selected.is_none_or(|name| node.id.name() == name));

@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
@@ -20,6 +21,7 @@ use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Owner, ProcessReference};
 use zirbana::service::ServiceKind;
+use zirbana_configuration::GeneratedFile;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::connection::{Access, Bindings, Serving};
 use zirbana_placement::placement::Placement;
@@ -68,7 +70,7 @@ pub(crate) struct Runtime<'deployment> {
 
 pub(crate) async fn launched(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
-    document: &Document,
+    (document, located): (&Document, &[(&App, GeneratedFile)]),
     host: &Host,
     instances: &[Instance],
     record: &Record,
@@ -107,7 +109,7 @@ pub(crate) async fn launched(
     let image = async |app: &App| {
         let input = match app.source {
             Source::Image(_) => None,
-            Source::Base(_) | Source::Files(_) => Some(input.get_or_try_init(|| image::input(host, &document.apps)).await?),
+            Source::Base(_) | Source::Files(_) => Some(input.get_or_try_init(|| image::input(host, ready(Ok(located.to_vec())))).await?),
         };
         image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound)).await
     };

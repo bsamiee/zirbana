@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 use zirbana_deployment::host::Engine;
+use zirbana_deployment::ownership::checkout;
 use zirbana_docker::Label;
 
 use crate::image::bases::ran;
@@ -29,11 +30,11 @@ use crate::support::{home, removed, session, unique};
 #[tokio::test]
 async fn up_serves_a_built_app_exec_reuses_its_database_and_interrupt_releases_the_session() -> Result<(), Box<dyn Error>> {
     let backend = unique("host-up");
-    let checkout = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    let repository = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let home = home()?;
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let app = root.path().join("portfolio");
-    let sdk = Url::from_file_path(checkout.join("sdks/typescript/zirbana/definition.ts")).map_err(|()| "cannot form the SDK module URL")?;
+    let sdk = Url::from_file_path(repository.join("sdks/typescript/zirbana/definition.ts")).map_err(|()| "cannot form the SDK module URL")?;
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
     let definition = format!(
         r#"import {{ app, backend, node, postgres, setting }} from "{sdk}";
@@ -95,7 +96,7 @@ createServer(async ({ url }, response) => {
 
     let docker = local_docker().await?;
     let endpoint = docker_host()?;
-    let project = format!("{backend}.local");
+    let project = checkout(&backend.parse()?, &fs_err::canonicalize(root.path())?).name;
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.clone(), Some(format!("zirbana/{backend}/portfolio:")));
     let filters = || Some([("label".to_owned(), vec![format!("zirbana.project={project}")])].into());
     let containers = async || {

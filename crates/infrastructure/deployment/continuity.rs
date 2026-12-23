@@ -8,11 +8,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::host::paths::{Directory, EngineHome, Location};
-use zirbana::literal;
+use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::{Id, Kind};
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
@@ -27,7 +26,7 @@ use zirbana_state::unit::Revision;
 use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
 use crate::host::{Host, Run, processors};
-use crate::ownership::project;
+use crate::ownership::{checkout, project};
 use crate::plan::Target;
 use crate::remote::environment_store;
 use crate::requests::ArchiveId;
@@ -355,8 +354,9 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
             None => {
                 let resources = crate::plan::local_resources(document)?;
                 let database = selected(document, &resources.instances, request)?;
-                let record = zirbana_state::file::read(&home.path(Location::Directory(Directory::Store)), &document.backend).await?;
-                (local_engine().await?, project(&document.backend, &literal!(Name, LOCAL)), database, record, None, host.auth_config.clone())
+                let project = checkout(&document.backend, &host.root);
+                let record = zirbana_state::file::read(&host.records(&project), &document.backend).await?;
+                (local_engine().await?, project, database, record, None, host.auth_config.clone())
             }
             Some(named) => {
                 let placement = placement(document, named)?;

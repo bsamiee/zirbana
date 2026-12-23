@@ -10,5 +10,4 @@ mod typescript;
 mod variables;
 
 pub use errors::ProjectError;
-pub use files::WriteError;
 pub use location::{CSharpNamespace, GeneratedFile, SourceTree, Target, Toolchain};

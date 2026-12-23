@@ -4,7 +4,6 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use zirbana::app::App;
 use zirbana::app::process::{Once, Process};
-use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
@@ -194,7 +193,7 @@ pub(super) async fn run(
     if seeds.peek().is_none() {
         return Ok(Vec::new());
     }
-    claimed(document, host, async |claim| {
+    claimed((document, project), host, async |claim| {
         let bindings = Bindings::new(instances);
         let values = serving(record);
         let proxy = instances.iter().find(|instance| instance.category == zirbana::service::ServiceKind::ReverseProxy).map(Instance::name);
@@ -275,9 +274,8 @@ pub(crate) fn recorded<'state>(state: &'state Snapshot, target: &OperationTarget
     state.journal().latest_where(target, |id, _| id.action == OperationAction::Run)
 }
 
-pub(crate) async fn claimed<T>(document: &Document, host: &Host, apply: impl AsyncFnOnce(&mut Claim<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let home = EngineHome::User(&host.home).path(Location::Directory(Directory::Store));
-    let store = ClaimStore::File { store: home, backend: document.backend.clone() };
+pub(crate) async fn claimed<T>((document, project): (&Document, &Project), host: &Host, apply: impl AsyncFnOnce(&mut Claim<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    let store = ClaimStore::File { store: host.records(project), backend: document.backend.clone() };
     let mut claim = store.open(&literal!(Name, LOCAL), &host.claimant("record local seed progress")?).await?;
     let outcome = apply(&mut claim).await;
     crate::host::released(claim, outcome).await

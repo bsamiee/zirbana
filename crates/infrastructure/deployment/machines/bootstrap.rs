@@ -8,15 +8,15 @@ use zirbana::daemon::{Daemon, Scope};
 use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::names::Name;
 use zirbana::project::Version;
+use zirbana_filesystem::locks::Access;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::WriteOptions;
-use zirbana_service_manager::plan::Action;
 
 use super::daemons::{manager, scope_of};
 use crate::DeploymentError;
 use crate::development::cleanup::{self, Installation};
-use crate::host::{Engine, Host};
+use crate::host::{Engine, Host, lock};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -36,19 +36,24 @@ async fn select(machine: &Machine, home: EngineHome<'_>, version: &str) -> Resul
 }
 
 pub(crate) async fn install_local<K, O>(host: &Host, installations: Vec<Installation>, daemons: &[Daemon<K, Scope, O>], prefix: &str) -> Result<(), DeploymentError> {
+    if installations.is_empty() {
+        return Ok(());
+    }
     let services = manager(Machine::Local, &host.home);
-    for Installation { version, differs, timer } in installations {
-        let scope = timer.service.scope;
-        let home = match scope {
-            zirbana_service_manager::Scope::User => EngineHome::User(&host.home),
-            zirbana_service_manager::Scope::System => EngineHome::System,
+    let _holding = lock(EngineHome::User(&host.home).path(Location::InstallLock), Access::Exclusive).await?;
+    for planned in installations {
+        let scope = match planned.timer.service.scope {
+            zirbana_service_manager::Scope::User => Scope::User,
+            zirbana_service_manager::Scope::System => Scope::System,
         };
-        if differs {
-            let options = WriteOptions { mode: 0o755, privilege: scope.into(), create_new: false };
-            Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), options).await?;
-            select(&Machine::Local, home, &version).await?;
-        }
-        if !matches!(timer.action, Action::Unchanged) {
+        let home = EngineHome::new(scope, &host.home);
+        services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
+        for Installation { version, differs, timer } in cleanup::installations(&host.home, &host.engine, [scope]).await? {
+            if differs {
+                let options = WriteOptions { mode: 0o755, privilege: timer.service.scope.into(), create_new: false };
+                Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), options).await?;
+                select(&Machine::Local, home, &version).await?;
+            }
             services.apply_change(&timer).await?;
         }
         cleanup::record_log_limits(home, daemons, prefix).await?;

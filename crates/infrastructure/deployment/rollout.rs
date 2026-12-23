@@ -8,7 +8,7 @@ use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::Container;
-use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana::host::paths::{EngineHome, Location};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -29,7 +29,7 @@ use crate::development::guest;
 use crate::host::{Host, Run, lock, processors};
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
-use crate::ownership::{WorkloadLabel, labelled, project, session};
+use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::{Mode, Target, local, local_resources};
 use crate::report::{Local, Plan};
 use crate::services::assembly::PartLifetime;
@@ -132,9 +132,8 @@ pub(crate) enum LocalApply<'plan> {
     Session,
 }
 
-pub(crate) async fn holding_project(host: &Host, project: &Project) -> Result<Lock, DeploymentError> {
-    let file = EngineHome::User(&host.home).path(Location::ProjectLock { project: &project.to_string() });
-    lock(file, Access::Exclusive).await
+pub(crate) async fn holding_project(home: EngineHome<'_>, project: &Project) -> Result<Lock, DeploymentError> {
+    lock(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await
 }
 
 pub(crate) async fn applied_services(
@@ -146,9 +145,8 @@ pub(crate) async fn applied_services(
     bound: NonZero<usize>,
 ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>), DeploymentError> {
     let home = EngineHome::User(&host.home);
-    let store = home.path(Location::Directory(Directory::Store));
-    let backend = &document.backend;
-    let project = services.project;
+    let (backend, project) = (&document.backend, services.project);
+    let store = host.records(project);
     let names = services.names().cloned().collect::<Vec<_>>();
     let owner = session(home, &host.engine.version, &project.name)?;
     let mut replaced = BTreeMap::new();
@@ -201,7 +199,7 @@ pub(crate) async fn applied_services(
     }
     applied.effects?;
     if !names.is_empty() {
-        crate::application::seeds::claimed(document, host, async |claim| {
+        crate::application::seeds::claimed((document, project), host, async |claim| {
             let revision = zirbana_state::unit::Revision::new(host.started);
             let claim = tokio::sync::Mutex::new(claim);
             let effects = services
@@ -223,18 +221,19 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
     let bound = parallel.map_or_else(processors, Ok)?;
     run.bounded(async || {
         let resources = local_resources(document)?;
-        let project = project(&document.backend, &literal!(Name, LOCAL));
+        let project = checkout(&document.backend, &host.root);
         let services = Services::resolve(&host.root, &project, &resources.instances, &document.local.postgres, bound).await?;
         let (mut report, reached) = Box::pin(local(document, host, &resources, bound, Mode::Apply)).await?;
         report.services = services.names().cloned().collect();
         let holding = match reached {
-            Some(_) => Some(holding_project(host, &project).await?),
+            Some(_) => Some(holding_project(EngineHome::User(&host.home), &project).await?),
             None if resources.containers.is_empty() && resources.instances.is_empty() => None,
             None => return Err(guest::stopped(EngineHome::User(&host.home)).into()),
         };
         let mut plan = Plan::local(document, &resources, &report, None);
         let Local { install, daemons, .. } = report;
-        install_local(host, install, &resources.daemons, &service_prefix(&document.backend, &literal!(Name, LOCAL))).await?;
+        host.register(&project)?;
+        install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
         let services = async {
             match reached {
                 Some((docker, daemon)) =>

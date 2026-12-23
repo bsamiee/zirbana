@@ -228,7 +228,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     let read = Command::new("node").arg("read.ts").current_dir(root.path().join("apps/shop")).output()?;
     let request: Value = zirbana::decoding::read(stdout(&read))?;
     assert_eq!(request, json!({"postgres": {"extensions": ["vector"], "structure": {"folder": "apps/shop/sql", "allow": []}}}));
-    let records = fs_err::read_dir(home.path().join(".zirbana/roots"))?.map(|entry| entry.and_then(|held| fs_err::read_to_string(held.path()))).collect::<io::Result<Vec<_>>>()?;
+    let records = fs_err::read_dir(home.path().join(".zirbana/checkouts"))?.map(|entry| entry.and_then(|held| fs_err::read_to_string(held.path().join("folder")))).collect::<io::Result<Vec<_>>>()?;
     assert_eq!(records.iter().map(Path::new).collect::<Vec<_>>(), [fs_err::canonicalize(root.path())?.as_path()]);
     let sql = request.pointer("/postgres/structure/folder").and_then(Value::as_str).ok_or_else(|| io::Error::other("the fixture's SQL folder"))?;
     let registered = records.first().ok_or_else(|| io::Error::other("the fixture's project root"))?;
