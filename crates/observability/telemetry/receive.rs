@@ -47,13 +47,10 @@ pub struct Limits {
     pub timeout: Duration = Duration::from_secs(10),
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct OtlpReceiver(Arc<Shared>);
 
-impl fmt::Debug for OtlpReceiver {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("OtlpReceiver").finish_non_exhaustive() }
-}
-
+#[derive(Debug)]
 struct Shared {
     store: TelemetryStore,
     limits: Limits,
@@ -207,7 +204,7 @@ impl Shared {
             StatusCode::PAYLOAD_TOO_LARGE => Status::resource_exhausted(error.body_text()),
             _ => Status::invalid_argument(error.body_text()),
         })?;
-        self.ingest(Batch::decode(signal, protocol.encoding(), &payload).map_err(|error| Status::invalid_argument(error.to_string()))?).await
+        self.ingest(Batch::decode(signal, protocol, &payload).map_err(|error| Status::invalid_argument(error.to_string()))?).await
     }
 
     async fn ingest(&self, batch: Batch) -> Result<(), Status> {

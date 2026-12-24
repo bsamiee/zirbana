@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use tiny_http::{Response, Server};
 use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::alerts::{Alert, AlertIdentity};
+use zirbana_monitoring::probes::{Answer, Check, ProbeIdentity};
 use zirbana_monitoring::storage::{Webhook, WebhookError};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -85,5 +86,29 @@ async fn a_refused_notification_withholds_the_later_ones_of_its_alert_alone() ->
     store.record_alerts([Alert { identity: mail, firing: Some(false), evidence: () }], &["oncall"], Timestamp::from_second(27)?).await?;
     let unreachable = store.deliver("oncall", &absent).await?;
     assert_matches!(unreachable.failures.as_slice(), [(alert, WebhookError::Transport(_))] if *alert == cart, "an unreachable receiver is tried once");
+    Ok(())
+}
+
+#[tokio::test]
+async fn checks_leave_with_their_age_unless_a_firing_alert_covers_them() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let store = MonitoringStore::new(&directory.path().join("checks.sqlite"));
+    store.retain(Duration::from_secs(60)).await?;
+    let [cart, mail, ship] = ["cart", "mail", "ship"].map(|name| ProbeIdentity { namespace: "shop", environment: "production", name, location: "external" });
+    let record = async |probe, second| {
+        let check = Check { probe, endpoint: "https://shop.example".to_owned(), started: Timestamp::from_second(second)?, elapsed: Duration::from_millis(8), answer: Answer::default() };
+        Ok::<_, Box<dyn Error>>(store.record_check(&check).await?)
+    };
+    for (probe, second) in [(cart, 10), (cart, 20), (mail, 20)] {
+        record(probe, second).await?;
+    }
+    let identity = AlertIdentity { rule: "availability".to_owned(), subject: cart.into() };
+    store.record_alerts([Alert { identity, firing: Some(true), evidence: () }], &["oncall"], Timestamp::from_second(15)?).await?;
+    record(ship, 100).await?;
+    let everything = Timestamp::UNIX_EPOCH..=Timestamp::from_second(200)?;
+    let held = async |probe| Ok::<_, Box<dyn Error>>(store.results(probe, everything.clone()).await?.iter().map(|check| check.started.as_second()).collect::<Vec<_>>());
+    assert_eq!((held(cart).await?, held(mail).await?, held(ship).await?), (vec![20], vec![], vec![100]));
+    record(mail, 110).await?;
+    assert_eq!((held(cart).await?, held(mail).await?), (vec![20], vec![110]), "a probe that returns starts over");
     Ok(())
 }

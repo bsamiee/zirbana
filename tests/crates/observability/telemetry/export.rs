@@ -141,7 +141,7 @@ async fn an_export_past_a_stated_limit_is_refused_before_it_is_sent_or_read() ->
     let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
     let destination = Destination { endpoint: format!("http://{}", server.server_addr()).parse()?, protocol: None };
     let batch = Batch::Metrics(gauge("cart", [(1, 5)]));
-    let whole = NonZero::new(batch.encoded_len()).ok_or("an encoded batch")?;
+    let whole = NonZero::new(batch.encode(Protocol::HttpProtobuf)?.len()).ok_or("an encoded batch")?;
     let reply = ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess { rejected_data_points: 0, error_message: "retention shortened".to_owned() }) }.encode_to_vec();
     let read = NonZero::new(reply.len()).ok_or("an encoded reply")?;
     let less = |bytes: NonZero<usize>| NonZero::new(bytes.get() - 1).ok_or("more than one byte");

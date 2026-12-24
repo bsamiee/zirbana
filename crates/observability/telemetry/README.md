@@ -67,7 +67,7 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 - `severity` and `contains` select log records. `contains` matches consecutive words of the body, the last one by its start
 - `series` returns the latest value when `step` is absent. Rates continue across a counter reset
 - Histograms and summaries become the series `<name>_count` and `<name>_sum`. Naming the metric selects both
-- Error reports give the first occurrence the store holds, which can precede the period asked for
+- Error reports give the first occurrence the store holds, which can precede the period asked for, and the batch of the latest
 - Latency and error reports count a repeated span once
 - `latencies` with a `baseline` deployment adds its timings and the change in p50, p95, p99 and error rate
 

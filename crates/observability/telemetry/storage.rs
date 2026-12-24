@@ -22,7 +22,7 @@ use self::records::Rows;
 pub(crate) use self::records::{Record, RecordRow};
 pub use self::series::{Sample, StoredSeries};
 use crate::metrics::families;
-use crate::signals::{Batch, Encoding, Signal, read};
+use crate::signals::{Batch, Protocol, Signal, read};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -197,7 +197,7 @@ impl TelemetryStore {
             return Ok(None);
         }
         let encoded = |source: serde_json::Error| sqlx::Error::Encode(source.into());
-        let (plain, rows) = (batch.encode(Encoding::Protobuf).map_err(encoded)?, serde_json::to_string(&Rows::new(batch, received)).map_err(encoded)?);
+        let (plain, rows) = (batch.encode(Protocol::HttpProtobuf).map_err(encoded)?, serde_json::to_string(&Rows::new(batch, received)).map_err(encoded)?);
         let payload = read(ZlibEncoder::new(plain.as_slice(), Compression::default())).map_err(sqlx::Error::Io)?;
         let (signal, identity) = (Text(batch.signal()), identity.map(Text));
         let mut transaction = writer.begin().await?;
@@ -324,7 +324,7 @@ impl TelemetryStore {
 
 fn stored_batch(row: &SqliteRow) -> sqlx::Result<Batch> {
     let Text(signal) = row.try_get("signal")?;
-    Batch::decode(signal, Encoding::Protobuf, &read(ZlibDecoder::new(row.try_get::<&[u8], _>("payload")?))?).map_err(sqlx::Error::Decode)
+    Batch::decode(signal, Protocol::HttpProtobuf, &read(ZlibDecoder::new(row.try_get::<&[u8], _>("payload")?))?).map_err(sqlx::Error::Decode)
 }
 
 impl Query {

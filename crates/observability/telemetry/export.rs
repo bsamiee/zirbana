@@ -326,7 +326,7 @@ impl Route {
     }
 
     async fn post(&self, batch: &Batch) -> Result<Reply, DeliveryError> {
-        let plain = batch.encode(self.protocol.encoding()).map_err(io::Error::from)?;
+        let plain = batch.encode(self.protocol).map_err(io::Error::from)?;
         self.sendable(plain.len())?;
         let request = self.client.post(self.endpoint.clone()).headers(self.headers.clone());
         let request = match self.compression {
@@ -350,11 +350,7 @@ impl Route {
     }
 }
 
-fn is_oversized(status: &tonic::Status) -> bool {
-    status.details().is_empty()
-        && Error::source(status).is_none()
-        && ["Error, decoded message length too large:", "Error, encoded message length too large:"].into_iter().any(|prefix| status.message().starts_with(prefix))
-}
+fn is_oversized(status: &tonic::Status) -> bool { status.details().is_empty() && Error::source(status).is_none() && status.message().starts_with("Error, decoded message length too large:") }
 
 fn retry_delay(value: &HeaderValue) -> Option<Duration> {
     let text = value.to_str().ok()?.trim();
