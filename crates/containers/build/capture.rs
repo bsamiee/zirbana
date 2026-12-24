@@ -157,7 +157,7 @@ impl Capture {
 
     async fn pack(&self) -> Result<Layout, BuildError> {
         let (source, definition) = (self.source.clone(), serde_json::to_vec(&self.definition).map_err(io::Error::from)?);
-        Ok(Layout::pack([(Kind::Artifact(MediaType::from(DEFINITION), definition), move |layer: &mut Layer<'_>| source.append(layer).map_err(io::Error::other))]).await?)
+        Ok(Layout::pack([(Kind::Artifact(MediaType::from(DEFINITION), definition), move |layer: &mut Layer<'_>| source.pack(layer).map_err(io::Error::other))]).await?)
     }
 }
 

@@ -17,7 +17,7 @@ use gix::hash::Kind;
 use gix::object::tree::EntryKind;
 use gix::traverse::tree::Recorder;
 use gix::traverse::tree::recorder::Entry;
-use gix::{ObjectId, Repository};
+use gix::{ObjectId, Repository, ThreadSafeRepository};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -82,43 +82,43 @@ impl Snapshot {
     #[must_use]
     pub fn repository(&self) -> &Path { self.storage.path() }
 
-    pub(crate) async fn with(self, files: BTreeMap<String, Vec<u8>>) -> Result<Self, SourceError> {
-        blocking(move || {
-            let repository = gix::open(self.repository())?;
-            let mut editor = repository.edit_tree(self.tree)?;
-            files.into_iter().try_for_each(|(path, bytes)| editor.upsert(path, EntryKind::Blob, repository.write_blob(bytes)?).map(drop).map_err(SourceError::from))?;
-            Ok(Self { tree: editor.write()?.detach(), ..self })
-        })
-        .await
+    pub(crate) async fn open<T: Send + 'static>(&self, work: impl FnOnce(Repository, ObjectId) -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> {
+        let snapshot = self.clone();
+        blocking(move || work(gix::open(snapshot.repository())?, snapshot.tree)).await
     }
 
-    pub(crate) fn append(&self, layer: &mut Layer<'_>) -> Result<(), SourceError> {
-        let repository = gix::open(self.repository())?;
-        for Entry { mode, filepath, oid } in entries(&repository, self.tree)? {
-            let (path, mut header) = (Path::new(OsStr::from_bytes(&filepath)), Header::new_gnu());
-            match mode.kind() {
-                EntryKind::Tree => (),
-                EntryKind::Commit => return Err(SourceError::Refused { paths: NEVec::new((filepath, Refusal::Uninitialized)) }),
-                EntryKind::Link => {
+    pub(crate) async fn with(self, files: BTreeMap<String, Vec<u8>>) -> Result<Self, SourceError> {
+        let written = self.open(|repository, tree| {
+            let mut editor = repository.edit_tree(tree)?;
+            files.into_iter().try_for_each(|(path, bytes)| editor.upsert(path, EntryKind::Blob, repository.write_blob(bytes)?).map(drop).map_err(SourceError::from))?;
+            Ok(editor.write()?.detach())
+        });
+        Ok(Self { tree: written.await?, ..self })
+    }
+
+    pub(crate) fn pack(&self, layer: &mut Layer<'_>) -> Result<(), SourceError> {
+        visit(
+            &gix::open(self.repository())?,
+            self.tree,
+            |_, _| true,
+            |path, kind, blob| {
+                let mut header = Header::new_gnu();
+                header.set_mode(permissions(kind));
+                header.set_size(u64::try_from(blob.len()).map_err(io::Error::other)?);
+                if kind == EntryKind::Link {
                     header.set_entry_type(EntryType::Symlink);
                     header.set_size(0);
-                    layer.append_link(&mut header, path, OsStr::from_bytes(&repository.find_blob(oid)?.data))?;
+                    layer.append_link(&mut header, path, OsStr::from_bytes(blob))
+                } else {
+                    layer.append_data(&mut header, path, blob)
                 }
-                kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => {
-                    let blob = repository.find_blob(oid)?;
-                    header.set_mode(if kind == EntryKind::BlobExecutable { 0o755 } else { 0o644 });
-                    header.set_size(u64::try_from(blob.data.len()).map_err(io::Error::other)?);
-                    layer.append_data(&mut header, path, blob.data.as_slice())?;
-                }
-            }
-        }
-        Ok(())
+            },
+        )
     }
 
     pub(crate) fn unpack(files: &mut Files, hash: Kind) -> Result<Self, SourceError> {
-        let storage = tempfile::tempdir()?;
-        let options = gix::create::Options { object_hash: Some(hash), ..gix::create::Options::default() };
-        let repository = gix::ThreadSafeRepository::init(storage.path(), gix::create::Kind::Bare, options)?.to_thread_local();
+        let (storage, repository) = bare(hash)?;
+        let repository = repository.to_thread_local();
         let mut editor = repository.edit_tree(ObjectId::empty_tree(hash))?;
         for entry in files.entries()? {
             let mut entry = entry?;
@@ -131,16 +131,14 @@ impl Snapshot {
             };
             editor.upsert(entry.path_bytes().as_bstr(), kind, repository.write_blob(bytes)?)?;
         }
-        let tree = editor.write()?.detach();
-        Ok(Self { tree, storage: Arc::new(storage) })
+        Ok(Self { tree: editor.write()?.detach(), storage: Arc::new(storage) })
     }
 }
 
 #[derive(Debug)]
 pub struct WorkingTree {
-    tree: ObjectId,
+    source: Snapshot,
     refused: Vec<(BString, Refusal)>,
-    storage: Arc<TempDir>,
     manifests: OnceCell<BTreeMap<String, Vec<u8>>>,
 }
 
@@ -179,24 +177,30 @@ impl WorkingTree {
             };
             let within = |path: BString| Path::new(OsStr::from_bytes(&path)).strip_prefix(&prefix).ok().map(|path| BString::from(path.as_os_str().as_bytes()));
             let refused = refused.into_iter().filter_map(|(path, reason)| Some((within(path)?, reason))).collect();
-            Ok(Self { tree: project, refused, storage: Arc::new(storage), manifests: OnceCell::new() })
+            Ok(Self { source: Snapshot { tree: project, storage: Arc::new(storage) }, refused, manifests: OnceCell::new() })
         })
         .await
     }
 
     #[must_use]
-    pub const fn tree(&self) -> ObjectId { self.tree }
+    pub const fn tree(&self) -> ObjectId { self.source.tree }
 
     pub async fn manifests(&self) -> Result<&BTreeMap<String, Vec<u8>>, SourceError> {
-        let (storage, tree) = (Arc::clone(&self.storage), self.tree);
         let reading = async || {
-            blocking(move || {
-                let repository = gix::open(storage.path())?;
-                let entries = entries(&repository, tree)?.into_iter().filter(|entry| entry.mode.is_blob());
-                let read = entries.filter_map(|Entry { filepath, oid, .. }| Some((String::from_utf8(filepath.into()).ok().filter(|path| is_manifest(Path::new(path)))?, oid)));
-                read.map(|(path, oid)| if rust::is_source(Path::new(&path)) { Ok((path, Vec::new())) } else { Ok((path, repository.find_blob(oid)?.take_data())) }).collect()
-            })
-            .await
+            let reading = self.source.open(|repository, tree| {
+                let mut read = BTreeMap::new();
+                visit(
+                    &repository,
+                    tree,
+                    |path, kind| kind != EntryKind::Link && is_manifest(path),
+                    |path, _, blob| {
+                        read.extend(path.to_str().map(|named| (named.to_owned(), if rust::is_source(path) { Vec::new() } else { blob.to_vec() })));
+                        Ok(())
+                    },
+                )?;
+                Ok(read)
+            });
+            reading.await
         };
         self.manifests.get_or_try_init(reading).await
     }
@@ -204,27 +208,23 @@ impl WorkingTree {
     pub async fn checkout(&self, projects: Vec<Ecosystem>) -> Result<TempDir, SourceError> {
         let folders = projects.iter().map(|project| normalize(project.folder())).map(PathBuf::from).collect::<BTreeSet<_>>();
         self.admit(&folders)?;
-        let (storage, tree) = (Arc::clone(&self.storage), self.tree);
-        blocking(move || {
-            let (view, repository) = (tempfile::tempdir()?, gix::open(storage.path())?);
-            for Entry { mode, filepath, oid } in entries(&repository, tree)? {
-                let path = Path::new(OsStr::from_bytes(&filepath));
-                let wanted = !projects.is_empty() && (mode.is_link() || folders.iter().any(|folder| path.starts_with(folder)) || projects.iter().any(|project| project.compiler_input(path)));
-                if mode.is_tree() || mode.is_commit() || !wanted {
-                    continue;
-                }
-                let (file, blob) = (view.path().join(path), repository.find_blob(oid)?.take_data());
+        let writing = self.source.open(move |repository, tree| {
+            let view = tempfile::tempdir()?;
+            let wanted = |path: &Path, kind| {
+                !projects.is_empty() && (kind == EntryKind::Link || folders.iter().any(|folder| path.starts_with(folder)) || projects.iter().any(|project| project.compiler_input(path)))
+            };
+            visit(&repository, tree, wanted, |path, kind, blob| {
+                let file = view.path().join(path);
                 file.parent().map_or(Ok(()), fs_err::create_dir_all)?;
-                if mode.is_link() {
-                    fs_err::os::unix::fs::symlink(OsStr::from_bytes(&blob), file)?;
+                if kind == EntryKind::Link {
+                    fs_err::os::unix::fs::symlink(OsStr::from_bytes(blob), file)
                 } else {
-                    let permissions = if mode.is_executable() { 0o755 } else { 0o644 };
-                    fs_err::OpenOptions::new().create_new(true).write(true).mode(permissions).open(file)?.write_all(&blob)?;
+                    fs_err::OpenOptions::new().create_new(true).write(true).mode(permissions(kind)).open(file)?.write_all(blob)
                 }
-            }
+            })?;
             Ok(view)
-        })
-        .await
+        });
+        writing.await
     }
 
     pub async fn scope(&self, inputs: BTreeSet<PathBuf>) -> Result<Snapshot, SourceError> {
@@ -236,29 +236,28 @@ impl WorkingTree {
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
         self.admit(&inputs)?;
-        let (storage, tree) = (Arc::clone(&self.storage), self.tree);
-        if inputs.contains(Path::new("")) {
-            return Ok(Snapshot { tree, storage });
-        }
-        blocking(move || {
-            let repository = gix::open(storage.path())?;
+        let selecting = self.source.open(move |repository, tree| {
+            let whole = inputs.contains(Path::new(""));
             let source = repository.find_tree(tree)?;
             let mut selected = repository.edit_tree(ObjectId::empty_tree(repository.object_hash()))?;
-            for path in inputs.iter().filter(|input| !input.ancestors().skip(1).any(|above| inputs.contains(above))) {
+            for path in inputs.iter().filter(|input| !whole && !input.ancestors().skip(1).any(|above| inputs.contains(above))) {
                 let entry = source.lookup_entry_by_path(path)?.ok_or_else(|| SourceError::Missing { path: path.clone() })?;
                 selected.upsert(path.as_os_str().as_bytes().as_bstr(), entry.mode().kind(), entry.object_id())?;
             }
-            Ok(Snapshot { tree: selected.write()?.detach(), storage })
-        })
-        .await
+            let tree = if whole { tree } else { selected.write()?.detach() };
+            refuse(entries(&repository, tree)?.into_iter().filter(|entry| entry.mode.is_commit()).map(|entry| (entry.filepath, Refusal::Uninitialized)).collect())?;
+            Ok(tree)
+        });
+        Ok(Snapshot { tree: selecting.await?, storage: Arc::clone(&self.source.storage) })
     }
 
     fn admit(&self, inputs: &BTreeSet<PathBuf>) -> Result<(), SourceError> {
         let within = |path: &BString| inputs.iter().any(|input| Path::new(OsStr::from_bytes(path)).starts_with(input));
-        let refused = self.refused.iter().filter(|(path, _)| within(path)).cloned().collect();
-        NEVec::try_from_vec(refused).map_or(Ok(()), |paths| Err(SourceError::Refused { paths }))
+        refuse(self.refused.iter().filter(|(path, _)| within(path)).cloned().collect())
     }
 }
+
+fn refuse(paths: Vec<(BString, Refusal)>) -> Result<(), SourceError> { NEVec::try_from_vec(paths).map_or(Ok(()), |paths| Err(SourceError::Refused { paths })) }
 
 pub(crate) fn entries(repository: &Repository, tree: ObjectId) -> Result<Vec<Entry>, SourceError> {
     let mut seen = Recorder::default();
@@ -266,7 +265,26 @@ pub(crate) fn entries(repository: &Repository, tree: ObjectId) -> Result<Vec<Ent
     Ok(seen.records)
 }
 
-pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> { task::spawn_blocking(work).await.map_err(io::Error::from)? }
+fn visit(repository: &Repository, tree: ObjectId, wanted: impl Fn(&Path, EntryKind) -> bool, mut each: impl FnMut(&Path, EntryKind, &[u8]) -> io::Result<()>) -> Result<(), SourceError> {
+    for Entry { mode, filepath, oid } in entries(repository, tree)? {
+        let (path, kind) = (Path::new(OsStr::from_bytes(&filepath)), mode.kind());
+        if !matches!(kind, EntryKind::Tree | EntryKind::Commit) && wanted(path, kind) {
+            each(path, kind, &repository.find_blob(oid)?.data)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn permissions(kind: EntryKind) -> u32 { if kind == EntryKind::BlobExecutable { 0o755 } else { 0o644 } }
+
+fn bare(hash: Kind) -> Result<(TempDir, ThreadSafeRepository), SourceError> {
+    let storage = tempfile::tempdir()?;
+    let options = gix::create::Options { object_hash: Some(hash), ..gix::create::Options::default() };
+    let repository = ThreadSafeRepository::init(storage.path(), gix::create::Kind::Bare, options)?;
+    Ok((storage, repository))
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> { task::spawn_blocking(work).await.map_err(io::Error::from)? }
 
 // --- [CACHE]
 

@@ -11,14 +11,13 @@ use gix::bstr::ByteSlice;
 use gix::object::tree::EntryKind;
 use gix::traverse::tree::recorder::Entry;
 use gix::{ObjectId, Repository, ThreadSafeRepository};
-use nonempty_collections::NEVec;
 use tokio::sync::Semaphore;
 use tokio::task;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::{Response, Status, Streaming};
 
 use crate::definition::CONTEXT;
-use crate::source::{Refusal, Snapshot, SourceError, blocking, entries};
+use crate::source::{Snapshot, SourceError, entries, permissions};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -40,14 +39,12 @@ pub(crate) struct FileTree {
 
 impl FileTree {
     pub(crate) async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
-        let snapshot = snapshot.clone();
-        blocking(move || {
-            let git = gix::open(snapshot.repository())?;
-            let mut files = entries(&git, snapshot.tree())?.into_iter().map(|entry| file(&git, entry)).collect::<Result<Vec<_>, _>>()?;
+        let listing = snapshot.open(|git, tree| {
+            let mut files = entries(&git, tree)?.into_iter().map(|entry| file(&git, entry)).collect::<Result<Vec<_>, _>>()?;
             files.sort_unstable_by(|left, right| Path::new(&left.stat.path).cmp(Path::new(&right.stat.path)));
             Ok(Self { repository: git.into_sync(), files: files.into() })
-        })
-        .await
+        });
+        listing.await
     }
 
     fn lookup(&self, id: u32) -> Result<(ObjectId, u32), Status> {
@@ -122,13 +119,11 @@ fn file(git: &Repository, Entry { mode, filepath, oid }: Entry) -> Result<Source
     const SYMLINK: u32 = 1 << 27;
     let path = utf8(&filepath)?;
     Ok(match mode.kind() {
-        EntryKind::Commit => return Err(SourceError::Refused { paths: NEVec::new((filepath, Refusal::Uninitialized)) }),
-        EntryKind::Tree => SourceFile { stat: Stat { path, mode: DIRECTORY | 0o755, ..Stat::default() }, content: None },
+        EntryKind::Tree | EntryKind::Commit => SourceFile { stat: Stat { path, mode: DIRECTORY | 0o755, ..Stat::default() }, content: None },
         EntryKind::Link => SourceFile { stat: Stat { path, mode: SYMLINK | 0o777, linkname: utf8(&git.find_blob(oid)?.data)?, ..Stat::default() }, content: None },
         kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => {
-            let permissions = if kind == EntryKind::BlobExecutable { 0o755 } else { 0o644 };
             let size = i64::try_from(git.find_header(oid)?.size()).map_err(io::Error::other)?;
-            SourceFile { stat: Stat { path, mode: permissions, size, ..Stat::default() }, content: Some(oid) }
+            SourceFile { stat: Stat { path, mode: permissions(kind), size, ..Stat::default() }, content: Some(oid) }
         }
     })
 }

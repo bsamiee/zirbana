@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::definition::{Steps, copy, packaged};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, from_repository, in_repository, join, join_within};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, in_repository, join, join_within, listed};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -51,27 +51,23 @@ struct Located {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn read<E: From<EcosystemError>>(application: &Application, workspace: &Workspace<'_>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E> {
-    const SCRIPT: &str = r#"uv workspace list --paths > "$tmp/members"
-cat "$tmp/members"
-if grep -Fxq -- "$1" "$tmp/members"; then
-    uv export --package "$2" --frozen --no-dev --no-hashes --only-emit-local --format pylock.toml > "$tmp/pylock.toml"
-    printf '\0'
-    cat "$tmp/pylock.toml"
-fi"#;
+    const SCRIPT: &str = r#"members=$(uv workspace list --paths)
+echo "$members"
+printf '\0'
+! echo "$members" | grep -Fxq -- "$1" || uv export --package "$2" --frozen --no-dev --no-hashes --only-emit-local --format pylock.toml"#;
     let images = application.images(|| Ok([IMAGES.uv, IMAGES.debian]))?;
     let Workspace { root, folder, held, .. } = workspace;
+    workspace.lock(LOCK)?;
     let manifest = join(folder, MANIFEST);
     let stated = held.get(&manifest).ok_or_else(|| workspace.unlisted())?;
     let Pyproject { project: Project { name } } = toml::from_slice(stated).map_err(EcosystemError::malformed(manifest))?;
-    let version =
-        Path::new(folder).ancestors().take_while(|above| above.starts_with(root)).flat_map(|above| VERSIONS.map(|file| above.join(file).display().to_string())).find(|path| held.contains_key(path));
+    let version = workspace.above(folder, &VERSIONS).into_iter().find(|path| path.starts_with(root));
     let files = workspace.present(&FILES).into_iter().chain(version).collect::<BTreeSet<_>>();
-    let read =
-        held.iter().filter(|(path, _)| Path::new(path).starts_with(root) && (files.contains(*path) || Path::new(path).ends_with(MANIFEST))).map(|(path, bytes)| (path.as_str(), bytes.as_slice()));
-    let printed = run(Evaluation::script(&images.builder, read, in_repository(root), SCRIPT, [in_repository(folder), name.clone()])).await?;
-    let (listed, exported) = printed.split_once_str("\0").map_or((printed.as_slice(), None), |(listed, exported)| (listed, Some(exported)));
-    let members = str::from_utf8(listed).map_err(EcosystemError::malformed("`uv workspace list`"))?.lines().map(|line| from_repository(Path::new(line))).collect::<Result<BTreeSet<_>, _>>()?;
-    let exported = exported.filter(|_| members.contains(folder)).ok_or_else(|| workspace.unlisted())?;
+    let reads = |path: &Path| path.starts_with(root) && (path.ends_with(MANIFEST) || files.iter().any(|file| path == Path::new(file)));
+    let printed = workspace.ask(run, &images.builder, reads, SCRIPT, [in_repository(folder), name.clone()]).await?;
+    let (members, exported) = printed.split_once_str("\0").unwrap_or_default();
+    let members = listed("`uv workspace list`", members)?;
+    members.contains(folder).ok_or_else(|| workspace.unlisted())?;
     let Pylock { packages } = toml::from_slice(exported).map_err(EcosystemError::malformed(format!("`uv export --package {name}`")))?;
     let local = packages.into_iter().flat_map(|Locked { directory, archive, sdist, wheels }| [directory, archive, sdist].into_iter().flatten().chain(wheels));
     let mut sources = local.map(|Located { path }| join_within(root, &path)).collect::<Result<BTreeSet<_>, _>>()?;

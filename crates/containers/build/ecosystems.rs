@@ -72,10 +72,10 @@ impl Application {
     pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
     where E: From<EcosystemError> {
         match &self.ecosystem {
-            Ecosystem::Node { folder } => Ok(node::read(self, &Workspace::find(folder, node::LOCK, manifests)?)?),
-            Ecosystem::Python { folder } => python::read(self, &Workspace::find(folder, python::LOCK, manifests)?, run).await,
-            Ecosystem::Rust { folder, binary } => rust::read(self, binary.as_deref(), &Workspace::find(folder, rust::LOCK, manifests)?, run).await,
-            Ecosystem::Dotnet { project } => dotnet::read(self, project, manifests, run).await,
+            Ecosystem::Node { folder } => Ok(node::read(self, &Workspace::new(folder, node::LOCK, manifests))?),
+            Ecosystem::Python { folder } => python::read(self, &Workspace::new(folder, python::LOCK, manifests), run).await,
+            Ecosystem::Rust { folder, binary } => rust::read(self, binary.as_deref(), &Workspace::new(folder, rust::LOCK, manifests), run).await,
+            Ecosystem::Dotnet { project } => dotnet::read(self, &Workspace::new(project, dotnet::GLOBAL, manifests), run).await,
         }
     }
 
@@ -146,24 +146,44 @@ struct Workspace<'held> {
     root: String,
     folder: String,
     member: String,
-    lock: &'held [u8],
     held: &'held BTreeMap<String, Vec<u8>>,
 }
 
 impl<'held> Workspace<'held> {
-    fn find(folder: &Path, lockfile: &'static str, held: &'held BTreeMap<String, Vec<u8>>) -> Result<Self, EcosystemError> {
-        let folder = normalize(folder);
-        let found = Path::new(&folder).ancestors().find_map(|root| Some((root.to_str()?, held.get(root.join(lockfile).to_str()?)?)));
-        let (root, lock) = found.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
-        let (root, member) = (root.to_owned(), folder.strip_prefix(root).unwrap_or_default().trim_start_matches('/').to_owned());
-        Ok(Self { root, folder, member, lock, held })
+    fn new(path: &Path, marker: &str, held: &'held BTreeMap<String, Vec<u8>>) -> Self {
+        let folder = normalize(path);
+        let root = Path::new(&folder).ancestors().filter_map(Path::to_str).find(|root| held.contains_key(&join(root, marker))).unwrap_or_default().to_owned();
+        let member = folder.strip_prefix(&root).unwrap_or_default().trim_start_matches('/').to_owned();
+        Self { root, folder, member, held }
+    }
+
+    fn lock(&self, lockfile: &'static str) -> Result<&'held [u8], EcosystemError> {
+        self.held.get(&join(&self.root, lockfile)).map(|bytes| text(bytes)).ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.folder), lockfile })
     }
 
     fn unlisted(&self) -> EcosystemError { EcosystemError::Unlisted { folder: PathBuf::from(&self.folder), root: PathBuf::from(&self.root) } }
 
     fn present(&self, names: &[&str]) -> BTreeSet<String> { names.iter().map(|name| join(&self.root, name)).filter(|path| self.held.contains_key(path)).collect() }
 
+    fn above(&self, from: &str, names: &[&str]) -> Vec<String> {
+        let folders = Path::new(from).ancestors().filter_map(Path::to_str);
+        folders.flat_map(|folder| names.iter().map(move |name| join(folder, name))).filter(|path| self.held.contains_key(path)).collect()
+    }
+
     fn quoted(&self) -> Result<Cow<'_, str>, shlex::QuoteError> { shlex::try_quote(if self.member.is_empty() { "." } else { &self.member }) }
+
+    async fn ask<E>(
+        &self,
+        run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
+        image: &str,
+        reads: impl Fn(&Path) -> bool,
+        script: &str,
+        arguments: impl IntoIterator<Item = String>,
+    ) -> Result<Vec<u8>, E> {
+        let files = self.held.iter().filter(|(path, _)| reads(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+        let command = ["sh", "-ec", script, "sh"].map(str::to_owned).into_iter().chain(arguments).collect();
+        run(Evaluation { image, files, folder: in_repository(&self.root), command }).await
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -187,6 +207,10 @@ pub(crate) fn join_within(from: &str, relative: &str) -> Result<String, Ecosyste
 }
 
 pub(crate) fn in_repository(path: &str) -> String { if path.is_empty() { REPOSITORY.to_owned() } else { format!("{REPOSITORY}/{path}") } }
+
+fn listed(tool: &str, printed: &[u8]) -> Result<Vec<String>, EcosystemError> {
+    str::from_utf8(printed).map_err(EcosystemError::malformed(tool))?.lines().map(|line| from_repository(Path::new(line))).collect()
+}
 
 fn from_repository(path: &Path) -> Result<String, EcosystemError> {
     let outside = || EcosystemError::Outside { path: path.to_owned() };

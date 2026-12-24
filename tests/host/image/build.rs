@@ -59,10 +59,10 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     let request = Image { content, platforms: NEVec::new(platform.clone()), labels: BTreeMap::from([("fixture.label".to_owned(), "kept".to_owned())]), .. };
     let cache = home.path().join("snapshots");
     let capture = async || WorkingTree::read(&cache, &project).await?.capture(&request, async |_| Err(Trial::from(io::Error::other("a folder of files needs no evaluation")))).await;
-    let build_tag = async |repository: &Reference, captured: &Capture, body: &[u8]| {
-        let tag = captured.definition().published_in(repository).whole();
+    let build_tag = async |images: &Reference, captured: &Capture, body: &[u8]| {
+        let tag = captured.definition().published_in(images).whole();
         let (name, cleanup) = (tag.as_str(), Cleanup::images(&docker, vec![tag.clone()]));
-        let exported = loaded(&docker, captured, repository).await?.digest;
+        let exported = loaded(&docker, captured, images).await?.digest;
         let inspected = docker.api().inspect_image(name, None::<InspectImageOptions>).await?;
         assert_eq!(
             (inspected.os, inspected.architecture),
@@ -152,7 +152,7 @@ async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag() -> Re
     let named = docker.api().inspect_image(&name, None::<InspectImageOptions>).await.map(drop);
     cleanup.closed().await?;
     assert_matches!(
-        refused.as_ref().map_err(|failures| failures.first()),
+        refused.as_ref().map_err(NEVec::first),
         Err(BuildError::Solve { name: wanted, step: Some(step), output, source: cause })
             if wanted == &name && step.contains("fixture refused the build") && cause.message().contains("exit code: 17") && output.as_ref() == "fixture refused the build",
         "the command's exit and its standard error reach the caller"

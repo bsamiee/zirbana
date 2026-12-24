@@ -32,16 +32,12 @@ pub(super) async fn read<E: From<EcosystemError>>(
 for package in "$@"; do cargo pkgid --offline "$package"; done"#;
     let images = application.images(|| Ok([IMAGES.rust, IMAGES.debian]))?;
     let Workspace { root, folder, held, .. } = workspace;
-    let packages = toml::from_slice::<TomlLockfile>(workspace.lock).map_err(EcosystemError::malformed(join(root, LOCK)))?.package.unwrap_or_default();
+    let packages = toml::from_slice::<TomlLockfile>(workspace.lock(LOCK)?).map_err(EcosystemError::malformed(join(root, LOCK)))?.package.unwrap_or_default();
     let local = packages.iter().enumerate().filter(|(_, package)| package.source.is_none()).collect::<Vec<_>>();
-    let above = |names: &[&str]| {
-        Path::new(root).ancestors().flat_map(|at| names.iter().map(|name| at.join(name).display().to_string()).collect::<Vec<_>>()).filter(|path| held.contains_key(path)).collect::<BTreeSet<_>>()
-    };
-    let (configuration, toolchain) = (above(&CONFIGURATION), above(&TOOLCHAIN));
-    let files = iter::chain(workspace.present(&[MANIFEST, LOCK]), configuration).collect::<BTreeSet<_>>();
-    let read = held.iter().filter(|(path, _)| files.contains(*path) || Path::new(path).ends_with(MANIFEST) || is_source(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice()));
-    let named = local.iter().map(|(_, package)| format!("{}@{}", package.name, package.version));
-    let printed = run(Evaluation::script(&images.builder, read, in_repository(root), SCRIPT, named)).await?;
+    let toolchain = workspace.above(root, &TOOLCHAIN);
+    let files = workspace.present(&[MANIFEST, LOCK]).into_iter().chain(workspace.above(root, &CONFIGURATION)).collect::<BTreeSet<_>>();
+    let reads = |path: &Path| is_source(path) || path.ends_with(MANIFEST) || files.iter().any(|file| path == Path::new(file));
+    let printed = workspace.ask(run, &images.builder, reads, SCRIPT, local.iter().map(|(_, package)| format!("{}@{}", package.name, package.version))).await?;
     let located = |line: &str| {
         let id = PackageIdSpec::parse(line).map_err(EcosystemError::malformed("`cargo pkgid`"))?;
         from_repository(&id.url().and_then(|url| url.to_file_path().ok()).unwrap_or_else(|| PathBuf::from(line)))

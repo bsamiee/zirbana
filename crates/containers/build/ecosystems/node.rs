@@ -8,7 +8,7 @@ use serde::de::Error;
 use serde_with::{OneOrMany, serde_as};
 
 use crate::definition::{Steps, cache_mount, hash, packaged};
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Images, Workspace, decode, in_repository, join, join_within, reachable_from, release, text};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Images, Workspace, decode, in_repository, join, join_within, reachable_from, release};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -103,7 +103,7 @@ impl Dependency {
 pub(super) fn read(application: &Application, workspace: &Workspace<'_>) -> Result<BuildInputs, EcosystemError> {
     let Workspace { root, folder, held, .. } = workspace;
     let locked = join(root, LOCK);
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(text(workspace.lock)).map_err(EcosystemError::malformed(&*locked))?;
+    let documents = serde_saphyr::from_slice_multiple::<Lock>(workspace.lock(LOCK)?).map_err(EcosystemError::malformed(&*locked))?;
     let recorded = documents.first().and_then(|first| first.projects.get(".")?.package_manager_dependencies.get("pnpm")?.target());
     let Lock { projects, packages, snapshots } = documents.last().ok_or_else(|| workspace.unlisted())?;
     let named = projects.iter().filter_map(|(path, project)| Some((project.name.as_deref()?, path.as_str()))).collect::<BTreeMap<_, _>>();
@@ -167,7 +167,7 @@ fn images(application: &Application, workspace: &Workspace<'_>, recorded: Option
 fn steps(application: &Application, workspace: &Workspace<'_>, images: &Images) -> Result<Steps, shlex::QuoteError> {
     const OUT: &str = "/out";
     const STORE: &str = "/store";
-    let Workspace { root, folder, member, held, .. } = workspace;
+    let Workspace { root, folder, member, held } = workspace;
     let filter = shlex::try_quote(&format!("./{member}"))?.into_owned();
     let standalone = member.is_empty() && !held.contains_key(&join(root, WORKSPACE));
     let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };

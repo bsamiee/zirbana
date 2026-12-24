@@ -28,14 +28,7 @@ pub struct Evaluation<'held> {
     pub command: Vec<String>,
 }
 
-impl<'held> Evaluation<'held> {
-    pub(super) fn script(image: &'held str, files: impl IntoIterator<Item = (&'held str, &'held [u8])>, folder: String, script: &str, arguments: impl IntoIterator<Item = String>) -> Self {
-        const PRELUDE: &str = r#"tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT"#;
-        let command = ["sh".to_owned(), "-ec".to_owned(), format!("{PRELUDE}\n{script}"), "sh".to_owned()].into_iter().chain(arguments).collect();
-        Self { image, files: files.into_iter().collect(), folder, command }
-    }
-
+impl Evaluation<'_> {
     #[must_use]
     #[expect(clippy::expect_used, reason = "Text under keys a map holds once is canonical JSON: `serde_jcs` refuses a number it cannot write and a repeated key alone")]
     pub fn key(&self, platform: &Platform) -> String {
