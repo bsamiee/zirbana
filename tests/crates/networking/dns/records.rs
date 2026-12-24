@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
@@ -16,11 +17,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Observation, Operation, Provider, ProviderError, Refusal, Scope, Supplier};
 use zirbana_dns::DnsError;
 use zirbana_dns::changes::{Capabilities, Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
-use zirbana_dns::zones::{Zone, ZoneProvider, Zones};
+use zirbana_dns::zones::{Zone, ZoneClient, ZoneProvider};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -63,14 +64,6 @@ impl Scope for Authority {
 #[async_trait]
 impl Supplier<Zone> for Authority {
     fn list(&self) -> Discovery<'_, Zone> { stream::empty().boxed() }
-
-    async fn find(&self, _: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(None) }
-
-    fn replay(&self) -> Replay { Replay::Never }
-
-    async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { Err(self.provider().refuse(domain, READ_ONLY)) }
-
-    async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().refuse(&found.identity.id, READ_ONLY)) }
 }
 
 #[async_trait]
@@ -216,7 +209,7 @@ async fn a_saved_challenge_adds_its_proof_beside_existing_txt_chunks_at_the_held
     let name = "_acme-challenge.store_eu.xn--bcher-kva.example.";
     let previous = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#])?;
     let proof = RecordSet::parse(name, "TXT", TTL, ["abc"])?;
-    let zone = Zones::from(Authority(previous.clone())).open("xn--bcher-kva.example", None).await?;
+    let zone = ZoneClient::open(Arc::new(Authority(previous.clone())), "xn--bcher-kva.example", None).await?;
     let saved = reload(&zone.present_challenge(SHOP, &proof, false).await?)?;
     let desired = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#, "abc"])?;
     assert_eq!(saved.changes(), [RecordChange::Update { previous, desired }], "{name}");

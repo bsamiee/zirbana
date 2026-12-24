@@ -1,11 +1,11 @@
-use hickory_resolver::proto::rr::rdata::{MX, NS, PTR, SRV};
 use hickory_resolver::proto::rr::{RData, RecordType};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use zirbana_accounts::{Provider, ProviderError};
 
+use super::RecordKey;
 use super::presentation::{caa, parse_value, presentation};
-use super::{RecordKey, absolute};
 use crate::errors::DnsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,13 +27,9 @@ impl Fields {
     pub(crate) fn decode(&self, provider: Provider, key: &RecordKey) -> Result<RData, DnsError> {
         let missing = || ProviderError::incomplete(provider, key);
         let data = self.data.as_deref().ok_or_else(missing)?;
-        let priority = self.priority.ok_or_else(missing);
-        match key.kind {
-            RecordType::MX => Ok(RData::MX(MX::new(priority?, absolute(data)?))),
-            RecordType::SRV => Ok(RData::SRV(SRV::new(priority?, self.weight.ok_or_else(missing)?, self.port.ok_or_else(missing)?, absolute(data)?))),
-            RecordType::CAA => caa(self.flags.ok_or_else(missing)?, self.tag.as_deref().ok_or_else(missing)?, data.as_bytes()),
-            RecordType::NS => absolute(data).map(|target| RData::NS(NS(target))),
-            RecordType::PTR => absolute(data).map(|target| RData::PTR(PTR(target))),
+        match (key.kind, self.flags, &self.tag) {
+            (RecordType::CAA, flags, tag) => caa(flags.ok_or_else(missing)?, tag.as_deref().ok_or_else(missing)?, data.as_bytes()),
+            (RecordType::MX | RecordType::SRV, ..) => parse_value(key, &[self.priority, self.weight, self.port].iter().flatten().map(ToString::to_string).chain([data.to_owned()]).join(" "), true),
             _ => parse_value(key, data, true),
         }
     }

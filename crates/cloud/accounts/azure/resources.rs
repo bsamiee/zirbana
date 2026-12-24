@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use azure_core::http::Url;
-use itertools::Itertools;
+use itertools::{EitherOrBoth, Itertools};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -132,9 +132,10 @@ pub fn resource_url(subscription: &str, segments: &[&str], version: &str) -> Res
 }
 
 pub fn identified_url(subscription: &str, identifier: &str, namespace: &str, kind: &str, version: &str) -> Result<Url, ProviderError> {
-    let expected = [Some(""), Some("subscriptions"), Some(subscription), Some("resourceGroups"), None, Some("providers"), Some(namespace), Some(kind), None];
-    let parts = identifier.split('/').collect_array::<9>().filter(|parts| expected.iter().zip(parts).all(|(expected, part)| expected.is_none_or(|expected| part.eq_ignore_ascii_case(expected))));
+    let expected = [Some(""), Some("subscriptions"), Some(subscription), Some("resourceGroups"), None, Some("providers"), Some(namespace)];
+    let expected = expected.into_iter().chain(kind.split('/').flat_map(|kind| [Some(kind), None]));
+    let is_alike = identifier.split('/').zip_longest(expected).all(|pair| matches!(pair, EitherOrBoth::Both(part, name) if name.is_none_or(|name| part.eq_ignore_ascii_case(name))));
     let invalid = || ProviderError::sdk(Provider::Azure, "resolve the ARM resource ID")(format!("{identifier} does not identify a {namespace}/{kind} resource in subscription {subscription}"));
-    let [_, _, actual, segments @ ..] = parts.ok_or_else(invalid)?;
-    resource_url(actual, &segments, version)
+    is_alike.ok_or_else(invalid)?;
+    resource_url(subscription, &identifier.split('/').skip(3).collect::<Vec<_>>(), version)
 }

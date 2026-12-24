@@ -165,8 +165,6 @@ impl Scope for Team {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.account().await.map(|account| account.team().map(str::to_owned)) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -198,6 +196,8 @@ impl Rest for Team {
     }
 
     async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(endpoint.of(id)?).await.map(|()| None) }
+
+    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

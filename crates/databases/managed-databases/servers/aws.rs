@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use aws_sdk_rds::Client;
+use aws_sdk_rds::config::Builder;
 use aws_sdk_rds::types::{DbInstance, Filter, Tag};
 use aws_smithy_types::DateTime;
 use bytesize::GIB;
@@ -7,8 +8,8 @@ use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, items, read_error, write_error};
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Submission, Supplier, http};
+use zirbana_accounts::aws::{Account, ThrottledAlone, items, read_error, write_error};
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, http};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source, gibibytes, is_standby, reachable};
 
@@ -32,7 +33,7 @@ impl Supplier<Server> for Account {
     fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let client = Client::new(self.config());
+        let client = writer(self, self.location());
         (request.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(request.engine, Refusal::Unsupported("RDS runs no such engine")))?;
         let (groups, standby, storage) = (security_groups(request.sources)?, is_standby(request.capacity, PROVIDER)?, gibibytes(PROVIDER, request.capacity.storage_bytes)?);
         macro_rules! submit {
@@ -65,14 +66,14 @@ impl Supplier<Server> for Account {
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (client, id) = (Client::new(&self.at(&found.location)), &found.identity.id);
+        let (client, id) = (writer(self, &found.location), &found.identity.id);
         let answer = client.describe_db_instances().db_instance_identifier(id).send().await.map_err(read_error("read the RDS instance"))?;
         let arn = answer.db_instances().first().and_then(DbInstance::db_instance_arn).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         client.add_tags_to_resource().resource_name(arn).tags(tag(owner)).send().await.map(|_| None).map_err(write_error("tag the RDS instance with its owner"))
     }
 
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let call = Client::new(&self.at(&found.location)).modify_db_instance().db_instance_identifier(&found.identity.id).apply_immediately(true);
+        let call = writer(self, &found.location).modify_db_instance().db_instance_identifier(&found.identity.id).apply_immediately(true);
         let call = match change {
             Change::Resize(capacity) => call.db_instance_class(&capacity.size).multi_az(is_standby(capacity, PROVIDER)?).set_allocated_storage(gibibytes(PROVIDER, capacity.growth(found))?),
             Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?)),
@@ -81,7 +82,7 @@ impl Supplier<Server> for Account {
     }
 
     async fn delete(&self, found: &Observation<Server>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let call = Client::new(&self.at(&found.location)).delete_db_instance().db_instance_identifier(&found.identity.id);
+        let call = writer(self, &found.location).delete_db_instance().db_instance_identifier(&found.identity.id);
         call.final_db_snapshot_identifier(format!("final-{}", request.simple())).send().await.map(|_| None).map_err(write_error("delete the RDS instance"))
     }
 }
@@ -107,6 +108,8 @@ impl Access for Account {
         described.try_collect().await
     }
 }
+
+fn writer(account: &Account, location: &Location) -> Client { Client::from_conf(Builder::from(&account.at(location)).retry_classifier(ThrottledAlone).build()) }
 
 fn servers<'scope>(account: &'scope Account, id: Option<&str>) -> Discovery<'scope, Server> {
     let filters = [("engine", Some("postgres")), ("db-instance-id", id)].into_iter().filter_map(|(name, value)| Some(Filter::builder().name(name).values(value?).build())).collect::<Vec<_>>();

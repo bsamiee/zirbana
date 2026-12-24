@@ -12,7 +12,7 @@ use hickory_resolver::net::tcp::TcpClientStream;
 use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::{self, DnsHandle, NetError};
 use hickory_resolver::proto::op::{DnsRequestOptions, DnsResponse, Query, ResponseCode};
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use itertools::Itertools;
 use tokio::time::{Instant, timeout_at};
 
@@ -24,14 +24,11 @@ use crate::errors::DnsError;
 
 pub(crate) async fn name_servers(apex: &Name) -> Result<Vec<String>, DnsError> {
     let response = resolver()?.ns_lookup(apex.clone()).await.map_err(DnsError::protocol("resolve NS records"))?;
-    Ok(response
-        .answers()
-        .iter()
-        .filter_map(|record| match &record.data {
-            RData::NS(server) if record.name == *apex => Some(server.0.to_ascii()),
-            _ => None,
-        })
-        .collect())
+    Ok(servers(response.answers(), apex).iter().map(Name::to_ascii).collect())
+}
+
+fn servers<'record>(records: impl IntoIterator<Item = &'record Record>, owner: &Name) -> BTreeSet<Name> {
+    records.into_iter().filter(|record| record.name == *owner).filter_map(|record| if let RData::NS(server) = &record.data { Some(server.0.clone()) } else { None }).collect()
 }
 
 pub(crate) async fn delegation(resolver: &TokioResolver, apex: &Name, deadline: Instant) -> Result<(BTreeSet<Name>, HashMap<Name, BTreeSet<IpAddr>>), String> {
@@ -39,14 +36,7 @@ pub(crate) async fn delegation(resolver: &TokioResolver, apex: &Name, deadline: 
     let names = loop {
         match timeout_at(deadline, resolver.ns_lookup(parent.clone())).await.map_err(|error| error.to_string())? {
             Ok(response) => {
-                let names = response
-                    .answers()
-                    .iter()
-                    .filter_map(|record| match &record.data {
-                        RData::NS(server) if record.name == parent => Some(server.0.clone()),
-                        _ => None,
-                    })
-                    .collect::<BTreeSet<_>>();
+                let names = servers(response.answers(), &parent);
                 if !names.is_empty() {
                     break names;
                 }
@@ -70,15 +60,7 @@ pub(crate) async fn delegation(resolver: &TokioResolver, apex: &Name, deadline: 
         .into_iter()
         .filter_map(|result| result.ok()?.ok())
         .filter_map(|response| {
-            let records = response
-                .authorities
-                .iter()
-                .chain(response.metadata.authoritative.then_some(&response.answers).into_iter().flatten())
-                .filter_map(|record| match &record.data {
-                    RData::NS(server) if &record.name == apex => Some(server.0.clone()),
-                    _ => None,
-                })
-                .collect::<BTreeSet<_>>();
+            let records = servers(response.authorities.iter().chain(response.metadata.authoritative.then_some(&response.answers).into_iter().flatten()), apex);
             match (response.metadata.response_code, records.is_empty()) {
                 (ResponseCode::NoError, false) => Some((records, response.into_message().additionals)),
                 (ResponseCode::NoError | ResponseCode::NXDomain, true)

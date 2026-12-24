@@ -58,8 +58,7 @@ impl Kind for Machine {
         batches.then(move |reservations| describe(account, client.clone(), reservations)).flat_map(stream::iter).boxed()
     }
 
-    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
-        let client = Client::new(account.config());
+    async fn create(account: &Account, client: &Client, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         let launch = request.launch::<Launch>(PROVIDER)?;
         let subnet = request.joins(PROVIDER, launch.subnet.as_deref(), |network| &network.subnet)?;
         let subnet = subnet.ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a subnet or a prepared network"))?;

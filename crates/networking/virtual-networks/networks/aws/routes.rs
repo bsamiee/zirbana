@@ -1,18 +1,20 @@
+use core::future::ready;
 use core::net::{IpAddr, Ipv4Addr};
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_trait::async_trait;
 use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::{self, AttributeBooleanValue, ResourceType, RouteOrigin, RouteState, RouteTableAssociationStateCode};
-use futures::TryStreamExt;
+use aws_sdk_ec2::types::{self, AttributeBooleanValue, Filter, NetworkInterface, ResourceType, RouteOrigin, RouteState, RouteTableAssociationStateCode};
+use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
+use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::aws::write_error;
-use zirbana_accounts::ec2::{filter, observation, owner, owner_tags};
-use zirbana_accounts::{Observation, Owner, ProviderError, Submission};
+use zirbana_accounts::aws::{Account, write_error};
+use zirbana_accounts::ec2::{self, Kind, filter, observation, owner_tags};
+use zirbana_accounts::{Discovery, Observation, Owner, ProviderError};
 
-use super::{PROVIDER, Request, done, missing};
-use crate::networks::Machine;
-use crate::resources::{IpForwarding, NextHop, Resource, Route, RouteTable};
+use super::{PROVIDER, missing};
+use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -20,64 +22,73 @@ pub(super) const INTERNET: IpNet = IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPEC
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [TABLES]
+#[async_trait]
+impl Kind for RouteTable {
+    const FILTER: &'static str = "route-table-id";
 
-pub(super) async fn read(client: &Client, request: &Request<'_>, subnet: &str) -> Result<Option<Observation<Resource>>, ProviderError> {
-    let tables = super::route_tables(client, Some(vec![filter("vpc-id", request.network_id())])).try_collect::<Vec<_>>().await?;
-    let is_own = |table: &&types::RouteTable| owner(table.tags()) == Some(Owner::Request(request.owner));
-    let marked = PROVIDER.unique(request.lookup(), tables.iter().filter(is_own))?;
-    let held = marked.or_else(|| tables.iter().find(|table| is_associated(table, subnet)));
-    held.map(|native| table(native, main_table(&tables))).transpose()
-}
+    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
+        let listed = stream::once(async move { super::route_tables(&client, filters).try_collect::<Vec<_>>().await });
+        let described = listed.map_ok(|tables| {
+            let described = tables.iter().map(|native| table(native, main_table(tables.iter().filter(|other| other.vpc_id() == native.vpc_id()))));
+            stream::iter(described.collect_vec())
+        });
+        described.try_flatten().boxed()
+    }
 
-pub(super) async fn put(
-    client: &Client,
-    request: &Request<'_>,
-    subnet: &str,
-    routes: &BTreeMap<IpNet, Option<NextHop>>,
-    found: Option<&Observation<Resource>>,
-    id: Uuid,
-) -> Result<Submission, ProviderError> {
-    let network = request.network_id();
-    let tables = super::route_tables(client, Some(vec![filter("vpc-id", network)])).try_collect::<Vec<_>>().await?;
-    let main = main_table(&tables).ok_or_else(|| missing(network))?;
-    let held = found.and_then(|found| tables.iter().find(|table| table.route_table_id() == Some(&found.identity.id)));
-    let is_attached = held.is_some_and(|table| is_associated(table, subnet));
-    let added = main.routes().iter().filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable));
-    let (carried, others): (Vec<_>, Vec<_>) = added.partition(|route| matches!(next_hop(route), Some(NextHop::InternetGateway(_))));
-    let is_kept = |route: &&types::Route| destination(route).is_some_and(|destination| routes.get(&destination).is_some_and(Option::is_some));
-    (is_attached || others.iter().all(is_kept)).ok_or_else(|| PROVIDER.refuse(subnet, "associating its own route table would remove inherited routes"))?;
-    let table = match held.and_then(types::RouteTable::route_table_id) {
-        Some(table) => table.to_owned(),
-        None => {
-            let creation = client.create_route_table().client_token(id.to_string()).vpc_id(network).tag_specifications(owner_tags(ResourceType::RouteTable, request.owner));
-            let created = creation.send().await.map_err(write_error("create the subnet's route table"))?;
-            created.route_table.and_then(|table| table.route_table_id).ok_or_else(|| missing(request.owner).unconfirmed())?
-        }
-    };
-    let own = held.into_iter().flat_map(types::RouteTable::routes).filter(|route| route.origin() == Some(&RouteOrigin::CreateRoute));
-    let withdrawn = own.filter_map(destination).map(|destination| (destination, None));
-    let inherited = carried.into_iter().filter_map(|route| Some((destination(route)?, next_hop(route))));
-    let stated = routes.iter().filter(|(_, hop)| hop.is_some()).map(|(destination, hop)| (*destination, hop.clone()));
-    let wanted = BTreeMap::from_iter(withdrawn.chain(inherited).chain(stated));
-    for (destination, hop) in wanted {
-        let current = held.and_then(|held| route_at(held, destination));
-        match (current, hop) {
-            (Some(route), Some(hop)) if route.state() == Some(&RouteState::Active) && next_hop(route).as_ref() == Some(&hop) => {}
-            (current, Some(hop)) => write(client, &table, destination, &hop, current.is_some()).await?,
-            (_, None) => {
-                let (ipv4, ipv6) = blocks(destination);
-                let deletion = client.delete_route().route_table_id(&table).set_destination_cidr_block(ipv4).set_destination_ipv6_cidr_block(ipv6);
-                done(deletion.send().await, &["InvalidRoute.NotFound"], "delete the subnet route")?;
+    async fn recover(account: &Account, wanted: &Routing<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let tables = within(&Client::new(account.config()), wanted.network).await?;
+        let marked = PROVIDER.unique(owner, tables.iter().filter(|table| ec2::owner(table.tags()) == Some(Owner::Request(owner))))?;
+        let held = marked.or_else(|| tables.iter().find(|table| is_associated(table, wanted.subnet)));
+        held.map(|native| table(native, main_table(&tables))).transpose()
+    }
+
+    async fn create(account: &Account, client: &Client, wanted: Routing<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        let tables = within(&Client::new(account.config()), wanted.network).await?;
+        let main = main_table(&tables).ok_or_else(|| missing(wanted.network))?;
+        let added = main.routes().iter().filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable) && !is_carried(route));
+        let is_kept = |route: &types::Route| destination(route).is_some_and(|destination| wanted.routes.get(&destination).is_some_and(Option::is_some));
+        added.into_iter().all(is_kept).ok_or_else(|| PROVIDER.refuse(wanted.subnet, "associating its own route table would remove inherited routes"))?;
+        let creation = client.create_route_table().vpc_id(wanted.network).tag_specifications(owner_tags(ResourceType::RouteTable, owner));
+        creation.send().await.map(|created| created.route_table.and_then(|table| table.route_table_id)).map_err(write_error("create the subnet's route table"))
+    }
+
+    async fn apply(account: &Account, client: &Client, found: &Observation<Self>, wanted: &Routing<'_>) -> Result<(), ProviderError> {
+        let id = found.identity.id.as_str();
+        let tables = within(&Client::new(account.config()), wanted.network).await?;
+        let native = tables.iter().find(|table| table.route_table_id() == Some(id)).ok_or_else(|| missing(id))?;
+        let carried = main_table(&tables).into_iter().flat_map(types::RouteTable::routes).filter(|route| is_carried(route));
+        let withdrawn = native.routes().iter().filter(|route| route.origin() == Some(&RouteOrigin::CreateRoute)).filter_map(destination).map(|destination| (destination, None));
+        let carried = carried.filter_map(|route| Some((destination(route)?, next_hop(route))));
+        let stated = wanted.routes.iter().filter(|(_, hop)| hop.is_some()).map(|(destination, hop)| (*destination, hop.clone()));
+        let routes = BTreeMap::from_iter(withdrawn.chain(carried).chain(stated));
+        for (destination, hop) in routes {
+            match (route_at(native, destination), hop) {
+                (Some(route), Some(hop)) if route.state() == Some(&RouteState::Active) && next_hop(route).as_ref() == Some(&hop) => {}
+                (current, Some(hop)) => write(client, id, destination, &hop, current.is_some()).await?,
+                (_, None) => {
+                    let (ipv4, ipv6) = blocks(destination);
+                    let deletion = client.delete_route().route_table_id(id).set_destination_cidr_block(ipv4).set_destination_ipv6_cidr_block(ipv6);
+                    deletion.send().await.map_err(write_error("delete the subnet route"))?;
+                }
             }
         }
+        if !is_associated(native, wanted.subnet) {
+            client.associate_route_table().route_table_id(id).subnet_id(wanted.subnet).send().await.map_err(write_error("associate the subnet's route table"))?;
+        }
+        Ok(())
     }
-    if !is_attached {
-        let association = client.associate_route_table().route_table_id(&table).subnet_id(subnet).send().await;
-        association.map_err(write_error("associate the subnet's route table"))?;
+
+    async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
+        let id = found.identity.id.as_str();
+        let held = super::route_tables(client, Some(vec![filter("route-table-id", id)])).try_collect::<Vec<_>>().await?;
+        for association in held.iter().flat_map(types::RouteTable::associations).filter_map(|association| association.route_table_association_id()) {
+            client.disassociate_route_table().association_id(association).send().await.map_err(write_error("detach the route table"))?;
+        }
+        client.delete_route_table().route_table_id(id).send().await.map(drop).map_err(write_error("delete the route table"))
     }
-    Ok(Submission::new(table, None))
 }
+
+async fn within(client: &Client, network: &str) -> Result<Vec<types::RouteTable>, ProviderError> { super::route_tables(client, Some(vec![filter("vpc-id", network)])).try_collect().await }
 
 pub(super) async fn write(client: &Client, table: &str, destination: IpNet, hop: &NextHop, is_held: bool) -> Result<(), ProviderError> {
     let (ipv4, ipv6) = blocks(destination);
@@ -94,38 +105,7 @@ pub(super) async fn write(client: &Client, table: &str, destination: IpNet, hop:
     }
 }
 
-pub(super) async fn delete(client: &Client, id: &str) -> Result<(), ProviderError> {
-    let held = super::route_tables(client, Some(vec![filter("route-table-id", id)])).try_collect::<Vec<_>>().await?;
-    for association in held.iter().flat_map(types::RouteTable::associations).filter_map(|association| association.route_table_association_id()) {
-        done(client.disassociate_route_table().association_id(association).send().await, &["InvalidAssociationID.NotFound"], "detach the route table")?;
-    }
-    done(client.delete_route_table().route_table_id(id).send().await, &["InvalidRouteTableID.NotFound"], "delete the route table")
-}
-
-// --- [IP_FORWARDING]
-
-pub(super) async fn ip_forwarding(client: &Client, network: &str, subnet: &str, machine: &Machine) -> Result<Observation<Resource>, ProviderError> {
-    let id = machine.identity.id.as_str();
-    let found = super::interfaces(client, Some(vec![filter("attachment.instance-id", id), filter("vpc-id", network), filter("subnet-id", subnet)])).try_collect::<Vec<_>>().await?;
-    let interface = PROVIDER.unique(id, found)?.ok_or_else(|| PROVIDER.refuse(id, "the machine has no network interface in the subnet"))?;
-    let (interface, is_checked) = interface.network_interface_id().zip(interface.source_dest_check()).ok_or_else(|| missing(id))?;
-    let forwarding = IpForwarding { network: network.to_owned(), enabled: !is_checked, next_hops: BTreeSet::from([NextHop::Interface(interface.to_owned())]) };
-    Ok(Observation::new(interface, interface, None, true, forwarding.into()))
-}
-
-pub(super) async fn forward(client: &Client, found: Option<&Observation<Resource>>, enabled: bool) -> Result<Submission, ProviderError> {
-    let interface = found.map(|found| found.identity.id.as_str()).ok_or_else(|| missing("a gateway's network interface"))?;
-    let network = found.and_then(|found| found.observed.try_as_ip_forwarding_ref()).map_or_default(|forwarding| forwarding.network.as_str());
-    let tables = if enabled { Vec::new() } else { super::route_tables(client, Some(vec![filter("vpc-id", network)])).try_collect::<Vec<_>>().await? };
-    let is_used = tables.iter().flat_map(types::RouteTable::routes).any(|route| route.network_interface_id() == Some(interface));
-    (!is_used).ok_or_else(|| PROVIDER.refuse(interface, "a route still leads to the interface"))?;
-    let checked = AttributeBooleanValue::builder().value(!enabled).build();
-    let request = client.modify_network_interface_attribute().network_interface_id(interface).source_dest_check(checked);
-    request.send().await.map_err(write_error("set the interface's source and destination check"))?;
-    Ok(Submission::new(interface, None))
-}
-
-pub(super) fn table(native: &types::RouteTable, main: Option<&types::RouteTable>) -> Result<Observation<Resource>, ProviderError> {
+fn table(native: &types::RouteTable, main: Option<&types::RouteTable>) -> Result<Observation<RouteTable>, ProviderError> {
     let (id, network) = native.route_table_id().zip(native.vpc_id()).ok_or_else(|| missing("a route table"))?;
     let is_inherited = |route: &types::Route| {
         let mirrored = || main.and_then(|main| route_at(main, destination(route)?)).is_some_and(|held| next_hop(held) == next_hop(route));
@@ -137,8 +117,8 @@ pub(super) fn table(native: &types::RouteTable, main: Option<&types::RouteTable>
         Some(Route { destination, id: format!("{id}/{destination}"), next_hop: next_hop(route), owned: !is_inherited(route), ready })
     };
     let (inherited, routes): (Vec<_>, Vec<_>) = native.routes().iter().partition(|route| is_inherited(route));
-    let opens = main.into_iter().flat_map(types::RouteTable::routes).filter(|route| matches!(next_hop(route), Some(NextHop::InternetGateway(_))));
-    let is_carried = opens.filter_map(destination).all(|destination| route_at(native, destination).is_some());
+    let mut carried = main.into_iter().flat_map(types::RouteTable::routes).filter(|route| is_carried(route)).filter_map(destination);
+    let is_carried = carried.all(|destination| route_at(native, destination).is_some());
     let is_associated = native.associations().iter().all(|held| held.association_state().and_then(|state| state.state()) == Some(&RouteTableAssociationStateCode::Associated));
     let table = RouteTable {
         network: network.to_owned(),
@@ -146,12 +126,16 @@ pub(super) fn table(native: &types::RouteTable, main: Option<&types::RouteTable>
         routes: routes.into_iter().filter_map(read).collect(),
         inherited: inherited.into_iter().filter_map(read).collect(),
     };
-    observation(Some(id), native.tags(), is_associated && is_carried, table.into())
+    observation(Some(id), native.tags(), is_associated && is_carried, table)
 }
 
-pub(super) fn main_table(tables: &[types::RouteTable]) -> Option<&types::RouteTable> { tables.iter().find(|table| table.associations().iter().any(|association| association.main() == Some(true))) }
+pub(super) fn main_table<'table>(tables: impl IntoIterator<Item = &'table types::RouteTable>) -> Option<&'table types::RouteTable> {
+    tables.into_iter().find(|table| table.associations().iter().any(|association| association.main() == Some(true)))
+}
 
 pub(super) fn route_at(table: &types::RouteTable, at: IpNet) -> Option<&types::Route> { table.routes().iter().find(|route| destination(route) == Some(at)) }
+
+fn is_carried(route: &types::Route) -> bool { matches!(next_hop(route), Some(NextHop::InternetGateway(_))) }
 
 fn is_associated(table: &types::RouteTable, subnet: &str) -> bool { table.associations().iter().any(|association| association.subnet_id() == Some(subnet)) }
 
@@ -170,4 +154,46 @@ fn blocks(destination: IpNet) -> (Option<String>, Option<String>) {
         IpNet::V4(prefix) => (Some(prefix.to_string()), None),
         IpNet::V6(prefix) => (None, Some(prefix.to_string())),
     }
+}
+
+#[async_trait]
+impl Kind for IpForwarding {
+    const FILTER: &'static str = "network-interface-id";
+    const MARKS: bool = false;
+
+    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
+        let is_named = filters.is_some();
+        super::interfaces(&client, filters).try_filter(move |native| ready(is_named || native.source_dest_check() == Some(false))).map(|native| forwarding(&native?)).boxed()
+    }
+
+    async fn recover(account: &Account, Forwarder { network, subnet, machine }: &Forwarder<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let id = machine.identity.id.as_str();
+        let place = vec![filter("attachment.instance-id", id), filter("vpc-id", *network), filter("subnet-id", *subnet)];
+        let found = super::interfaces(&Client::new(account.config()), Some(place)).try_collect::<Vec<_>>().await?;
+        let found = PROVIDER.unique(id, found)?.map(|native| forwarding(&native)).transpose()?;
+        Ok(found.map(|found| Observation { owner: Some(Owner::Request(owner)), ..found }))
+    }
+
+    async fn apply(_: &Account, client: &Client, found: &Observation<Self>, _: &Forwarder<'_>) -> Result<(), ProviderError> { forward(client, &found.identity.id, true).await }
+
+    async fn delete(account: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
+        let id = found.identity.id.as_str();
+        let tables = within(&Client::new(account.config()), &found.observed.network).await?;
+        let is_used = tables.iter().flat_map(types::RouteTable::routes).any(|route| route.network_interface_id() == Some(id));
+        (!is_used).ok_or_else(|| PROVIDER.refuse(id, "a route still leads to the interface"))?;
+        forward(client, id, false).await
+    }
+}
+
+async fn forward(client: &Client, interface: &str, enabled: bool) -> Result<(), ProviderError> {
+    let checked = AttributeBooleanValue::builder().value(!enabled).build();
+    let request = client.modify_network_interface_attribute().network_interface_id(interface).source_dest_check(checked);
+    request.send().await.map(drop).map_err(write_error("set the interface's source and destination check"))
+}
+
+fn forwarding(native: &NetworkInterface) -> Result<Observation<IpForwarding>, ProviderError> {
+    let id = native.network_interface_id().unwrap_or_default();
+    let (network, is_checked) = native.vpc_id().zip(native.source_dest_check()).ok_or_else(|| missing(id))?;
+    let forwarding = IpForwarding { network: network.to_owned(), enabled: !is_checked, next_hops: BTreeSet::from([NextHop::Interface(id.to_owned())]) };
+    Ok(Observation::new(id, id, None, true, forwarding))
 }

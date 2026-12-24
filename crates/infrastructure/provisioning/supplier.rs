@@ -40,8 +40,11 @@ enum Wanted<'input, T: Resource> {
 impl<T: Native> Wanted<'_, T> {
     async fn read(&self, supplier: &dyn Supplier<T>, request: Uuid, accepted: Option<&Submission>) -> Result<(Option<Observation<T>>, Standing), ProviderError> {
         Ok(match self {
-            Self::Created(_) => {
-                let found = supplier.read(accepted.and_then(|accepted| accepted.id.as_deref()).map_or(Lookup::Owner(request), Lookup::Id)).await?;
+            Self::Created(input) => {
+                let found = match accepted.and_then(|accepted| accepted.id.as_deref()) {
+                    Some(id) => supplier.read(Lookup::Id(id)).await?,
+                    None => supplier.made(input, request).await?,
+                };
                 let standing = found.as_ref().map_or(Standing::Differs, |found| if found.ready { Standing::Settled } else { Standing::Underway });
                 (found, standing)
             }
@@ -134,7 +137,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                     Progress::Awaiting(step) => return Err(self.refused(Fault::Unfinished(step)).into()),
                     Progress::Failed { reason } => failure = Some(reason),
                     Progress::Expired => is_expired = true,
-                    Progress::Finished => (),
+                    Progress::Finished => acted = None,
                 }
             }
             let accepted = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref());

@@ -2,7 +2,7 @@
 
 `zirbana-virtual-networks` finds, adopts, creates, changes and removes private networks at cloud providers: networks, subnets, firewalls, peerings, NAT gateways, IP forwarding and route tables.
 
-Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. A feature implements `Networks` for the account type of `zirbana-accounts`. Implement it for a type of your own to add another provider. Each account is also a `Supplier<Network>`. AWS and Google Cloud supply a `Subnet` the same way, and DigitalOcean a `Peering` and a `NatGateway`.
+Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. A feature makes the account type of `zirbana-accounts` a `Supplier` of every resource in the table, and `Networks` joins those suppliers. Implement them for a type of your own to add another provider. `Networks::nat_gateways` returns a supplier where the provider has the resource.
 
 | [INDEX] | [RESOURCE]    | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE_CLOUD] |
 | :-----: | :------------ | :---: | :-----: | :------------: | :------------: |
@@ -63,13 +63,13 @@ pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -
 - `Source::Create` makes the resource, `Source::Read` uses one that exists and `Source::Adopt` takes over its management
 - DigitalOcean, Google Cloud and Azure subnets keep no mark on an adopted resource. Record the adoption yourself
 - Every change and removal refuses a resource with another owner
-- `Networks::discover` streams every resource of the account and location, including those of other owners. `adopt` and `remove` take one of them
+- `discover` on `dyn Networks` streams every resource of the account and location, including those of other owners
 
 ## [03]-[STEPS]
 
 Callers that record each step use one `ResourceKey` at a time:
 - `keys` lists the resources of the `Topology` in creation order, and `dependencies` names what each one needs first
-- `observe` reads a set of keys with their dependencies, and `plan` returns the changes that remain with what each one waits for
+- `observe` reads a set of keys with their dependencies, and `changes` returns what remains to do for one network
 - `apply` sends one change and `status` follows its operation. Repeat both until `action` returns nothing
 - `closings` lists firewall rules to close. Remove them once their traffic moved
 - `delete` removes one resource, and `is_absent` answers whether anything of it remains

@@ -4,7 +4,7 @@ use aws_sdk_ec2::types::{self, DomainType, Filter, ResourceType};
 use futures::{StreamExt, TryFutureExt, stream};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
-use zirbana_accounts::ec2::{Kind, observation, once, owner_tags};
+use zirbana_accounts::ec2::{Kind, observation, owner_tags};
 use zirbana_accounts::{Discovery, Observation, ProviderError, Refusal};
 
 use super::{Address, AddressFamily, Change, Request, selected};
@@ -22,10 +22,10 @@ impl Kind for Address {
         answer.map_ok(|answer| stream::iter(answer.addresses.into_iter().flatten().map(|address| describe(&address)))).try_flatten_stream().boxed()
     }
 
-    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn create(_: &Account, client: &Client, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         (request.family == AddressFamily::Ipv4).ok_or_else(|| PROVIDER.refuse("an Elastic IP", Refusal::Unsupported("it is an IPv4 address")))?;
-        let call = Client::new(account.config()).allocate_address().domain(DomainType::Vpc).tag_specifications(owner_tags(ResourceType::ElasticIp, owner));
-        call.customize().config_override(once()).send().await.map(|created| created.allocation_id).map_err(write_error("reserve the Elastic IP"))
+        let call = client.allocate_address().domain(DomainType::Vpc).tag_specifications(owner_tags(ResourceType::ElasticIp, owner));
+        call.send().await.map(|created| created.allocation_id).map_err(write_error("reserve the Elastic IP"))
     }
 
     async fn apply(_: &Account, client: &Client, found: &Observation<Self>, change: &Change<'_>) -> Result<(), ProviderError> {

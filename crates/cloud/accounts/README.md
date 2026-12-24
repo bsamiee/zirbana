@@ -59,17 +59,23 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 | :-----: | :---------- | :------------------------------------------------------------------------------------------------------------ |
 |  [01]   | `discover`  | Every resource in the scope, foreign ones included. A region that cannot be read is a failure beside the rest |
 |  [02]   | `read`      | One resource by native ID, or by the request that owns it                                                     |
-|  [03]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
-|  [04]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
-|  [05]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
-|  [06]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
+|  [03]   | `made`      | Resource an earlier `create` made for its owner, also after a lost answer                                     |
+|  [04]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
+|  [05]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
+|  [06]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
+|  [07]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
+|  [08]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                               |
 
 - `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
 - `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
 - `Resource::compare` states how a resource you read stands against one change. Compare each field you intend to manage before adopting it
 - `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version
-- Implement `Kind` for a type to supply it from every account of a provider. It states the calls and fields that differ. Listing, lookup, marks and submission are shared
-- `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects. `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
+- `Supplier::list` is the one method a resource needs. Creation, marks, changes and removal are refused until a provider supplies them
+- Implement `Kind` for a type to supply it from every account of a provider. It states the calls and fields that differ
+- `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects
+- `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
+- `rest::Kind::delete` erases the object at `ENDPOINT`. Implement `Supplier` directly for a resource that is a part of another object
+- `aws::Account::writer` builds an EC2 client that repeats a throttled write and no other. Send every change that is not idempotent through it
 - `Subscription` accepts a name in place of an ID within its resource group, and `Project` accepts the path of a Compute Engine resource
 - Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
 
@@ -78,6 +84,4 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `ProviderError::rejected` is true when the provider refused a change or never received it. Otherwise read the resource before sending it again
 - `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
 - `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
-- `Scope::status` reports an operation as pending with the provider's delay, awaiting a person, failed with its reason, finished or expired
-- `Scope::location` and `Scope::status` need no implementation for a provider without regions or named operations
 - Store an operation as JSON and follow it from any process

@@ -51,7 +51,9 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
         let hops = table.routes.iter().map(|route| (route.destination, route.next_hop.clone())).collect::<Vec<_>>();
         assert_eq!(hops, [(destination.parse()?, Some(NextHop::Peering(opened.identity.id.clone())))], "{network} routes to its peer");
     }
-    assert_eq!(peered.plan(None, &observed)?, [], "settled networks need no change");
+    for network in ["shop", "warehouse"] {
+        assert_eq!(peered.changes(network, &observed)?, [], "a settled {network} needs no change");
+    }
 
     let apart = declared(&[])?;
     apart.reconcile(Some(&peered), request, SETTLES).await?;

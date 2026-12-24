@@ -2,7 +2,7 @@
 
 `zirbana-dns` manages public zones and their records. It publishes a set of records, follows the provider's change and proves the answer on every authoritative name server.
 
-Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. `Zones` is made from the account type of `zirbana-accounts`, from `cloudflare::Zones` or from any other `Supplier<Zone>` that implements `ZoneProvider`. `ZoneClient::external` proves propagation for a zone whose records are managed elsewhere.
+Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. A feature implements `ZoneProvider` for the account type of `zirbana-accounts`, and `cloudflare` for `cloudflare::Zones`. Implement it for a type of your own to add another provider. `ZoneClient::external` proves propagation for a zone whose records are managed elsewhere.
 
 ## [01]-[USE]
 
@@ -15,15 +15,16 @@ zirbana-dns = { version = "0.0.0", features = ["digitalocean"] }
 
 ```rust
 use core::time::Duration;
+use std::sync::Arc;
 
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::{DnsError, Publication, Zones};
+use zirbana_dns::{DnsError, Publication, ZoneClient};
 
 pub async fn point(token: &str, owner: Uuid) -> Result<(), DnsError> {
-    let zones = Zones::from(Team::new(Client::connect(token)?, None));
-    let zone = zones.open("example.com", None).await?;
+    let team = Arc::new(Team::new(Client::connect(token)?, None));
+    let zone = ZoneClient::open(team, "example.com", None).await?;
     let desired = vec![RecordSet::parse("www.example.com", "A", Ttl::Seconds(300), ["203.0.113.7"])?];
     let publication = Publication { zone: zone.zone().clone(), owner, previous: Vec::new(), desired };
     zone.settle(&publication, false, Duration::from_mins(5)).await
@@ -32,10 +33,10 @@ pub async fn point(token: &str, owner: Uuid) -> Result<(), DnsError> {
 
 ## [02]-[ZONES]
 
-- `Zones` is a `Supplier<Zone>` of [`zirbana-accounts`](../../cloud/accounts/README.md): `discover`, `read`, `create`, `adopt` and `remove`
+- `ZoneProvider` is a `Supplier<Zone>` of [`zirbana-accounts`](../../cloud/accounts/README.md): `discover`, `read`, `create`, `adopt` and `remove`
 - `create` returns the zone the same owner already made, and refuses a domain that has another zone
 - Cloudflare and DigitalOcean record no owner. Record the zone yourself after `create`
-- `open` finds the zone serving a domain, or the one with the given ID
+- `ZoneClient::open` finds the zone serving a domain, or the one with the given ID
 - `Zone::delegation` returns the `NS` records its parent zone needs
 - `remove` refuses a zone its parent still delegates to, and one with records other than its own `NS` and `SOA`
 

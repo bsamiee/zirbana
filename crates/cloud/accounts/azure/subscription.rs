@@ -49,7 +49,7 @@ impl Subscription {
     }
 
     pub async fn put<T: Kind<Self>>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
-        let url = self.named_url(T::ENDPOINT, name)?;
+        let url = self.url(T::ENDPOINT, name)?;
         let operation = self.client.change(Method::Put, &url, Some(Revision::New), owner, Some(&stated(body))).await?;
         Ok(Submission::new(url.path(), operation))
     }
@@ -72,8 +72,6 @@ impl Scope for Subscription {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 impl Resource<Value> {
@@ -123,4 +121,6 @@ impl Rest for Subscription {
     async fn erase(&self, endpoint: ResourceType, id: &str, revision: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.client.change(Method::Delete, &self.url(endpoint, id)?, revision.map(Revision::Match), request, None::<&Value>).await
     }
+
+    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }

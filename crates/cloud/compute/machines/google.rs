@@ -90,7 +90,10 @@ impl Kind for Machine {
         }
     }
 
-    async fn release(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(project, found, None).await }
+    async fn delete(project: &Project, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        check_exclusive(project, found, None).await?;
+        model::Instance::delete(model::Instance::path(project, &found.location, &found.identity.id)?).submit(project, request).await.map(Some)
+    }
 
     async fn observe(project: &Project, native: model::Instance) -> Result<Observation<Self>, ProviderError> {
         let base = native.observation(false, ())?;

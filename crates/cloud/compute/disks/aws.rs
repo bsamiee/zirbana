@@ -8,7 +8,7 @@ use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, items, write_error};
-use zirbana_accounts::ec2::{Kind, observation, once, owner_tags};
+use zirbana_accounts::ec2::{Kind, observation, owner_tags};
 use zirbana_accounts::{Discovery, Location, Observation, ProviderError, Refusal, Replay};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, gibibytes};
@@ -26,9 +26,9 @@ impl Kind for Disk {
         rows.try_filter(|volume| ready(volume.state() != Some(&VolumeState::Deleted))).map(|volume| describe(account, &volume?)).boxed()
     }
 
-    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn create(account: &Account, client: &Client, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         let ((kind, iops, throughput), (zone, zone_id)) = (performance(request.kind), zone(account));
-        let call = Client::new(account.config())
+        let call = client
             .create_volume()
             .set_availability_zone(zone)
             .set_availability_zone_id(zone_id)
@@ -104,9 +104,9 @@ impl Kind for Snapshot {
         described.boxed()
     }
 
-    async fn create(account: &Account, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<String>, ProviderError> {
-        let call = account.client(&disk.location).create_snapshot().volume_id(&disk.identity.id).tag_specifications(owner_tags(ResourceType::Snapshot, owner));
-        call.customize().config_override(once()).send().await.map(|created| created.snapshot_id).map_err(write_error("start the EBS snapshot"))
+    async fn create(account: &Account, _: &Client, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        let call = account.writer(&disk.location).create_snapshot().volume_id(&disk.identity.id).tag_specifications(owner_tags(ResourceType::Snapshot, owner));
+        call.send().await.map(|created| created.snapshot_id).map_err(write_error("start the EBS snapshot"))
     }
 
     async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {

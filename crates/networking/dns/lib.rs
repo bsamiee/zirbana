@@ -12,4 +12,4 @@ pub mod zones;
 
 pub use errors::DnsError;
 pub use publications::Publication;
-pub use zones::{ZoneClient, Zones};
+pub use zones::{ZoneClient, ZoneProvider};
