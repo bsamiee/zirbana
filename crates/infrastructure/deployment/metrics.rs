@@ -35,6 +35,7 @@ use crate::machines::connections::Connections;
 use crate::observation::telemetry::APPLICATION;
 use crate::plan::Target;
 use crate::report::outcomes::Outcome;
+use crate::state::local_services;
 use crate::{DeploymentError, DriverError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -219,10 +220,9 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
 
 async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {
     let project = crate::ownership::checkout(&document.backend, &host.root);
-    let store = host.records(&project);
     let (docker, stored) = tokio::join!(
         sampling.within("reach local Docker", crate::development::guest::connect(EngineHome::User(&host.home))),
-        sampling.within("read local service placements", zirbana_state::file::read(&store, &document.backend)),
+        sampling.within("read local service placements", local_services(host, &project, &document.backend)),
     );
     let docker = docker?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
     let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok(), sampling).await?;

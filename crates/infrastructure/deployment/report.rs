@@ -24,7 +24,7 @@ use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
 use zirbana_placement::services::{DeliveryMode, Hosting, Instance, MessageBinding, Share, ShareKind};
 use zirbana_registry::PinnedImage;
-use zirbana_state::environment::StateBasis;
+use zirbana_state::records::Fingerprint;
 
 use self::local::{Effects, effects, observed};
 use crate::accounts::credentials::app_variable;
@@ -63,7 +63,7 @@ pub enum Scope {
     },
     Named {
         scheduling: Scheduling,
-        basis: Option<StateBasis>,
+        basis: Option<Fingerprint>,
         #[serde(rename = "sourceTree", skip_serializing_if = "Option::is_none")]
         source_tree: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -292,7 +292,7 @@ impl Plan {
         matches!(&self.scope, Scope::Named { backup: Some(Backups { schedule: Some(_), .. }), backup_coverage, .. } if backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
     }
 
-    pub(crate) fn record_inputs(&mut self, state: Option<StateBasis>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
+    pub(crate) fn record_inputs(&mut self, state: Option<Fingerprint>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
         if let Scope::Named { basis, source_tree, schemas, .. } = &mut self.scope {
             *basis = state;
             *source_tree = input.map(|source| source.identity().0);

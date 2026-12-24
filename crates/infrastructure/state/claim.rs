@@ -1,0 +1,149 @@
+use core::any::Any;
+use core::fmt::Display;
+use std::collections::{BTreeMap, BTreeSet};
+
+use bytes::Bytes;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, watch};
+use uuid::Uuid;
+
+use crate::encryption::{Readers, Seal};
+use crate::environment::Environment;
+use crate::errors::StateFailure;
+use crate::records::{Address, Draft, Fingerprint, Snapshot, Value};
+use crate::store::put;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(deny_unknown_fields)]
+#[display("since {started} by {user} on {host}, running `{command}` in {program}")]
+pub struct Holder {
+    pub user: String,
+    pub host: String,
+    pub program: String,
+    pub command: String,
+    pub started: Timestamp,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub write: BTreeSet<String>,
+    pub read: BTreeSet<String>,
+}
+
+impl Scope {
+    #[must_use]
+    pub fn everything() -> Self { Self::write([""]) }
+
+    pub fn write(addresses: impl IntoIterator<Item: Display>) -> Self { Self { write: addresses.into_iter().map(|address| address.to_string()).collect(), read: BTreeSet::new() } }
+
+    #[must_use]
+    pub fn reading(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { read: addresses.into_iter().map(|address| address.to_string()).collect(), ..self } }
+
+    #[must_use]
+    pub fn covers(&self, address: &impl Display) -> bool { [&self.write, &self.read].into_iter().any(|held| within(held, address)) }
+
+    pub(crate) fn contested<'scope>(&'scope self, other: &'scope Self) -> Option<&'scope str> {
+        [(&self.write, &other.write), (&self.write, &other.read), (&self.read, &other.write)].into_iter().find_map(|(ours, theirs)| overlap(ours, theirs))
+    }
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct Claim<A, V> {
+    pub(crate) environment: Environment,
+    pub(crate) id: Uuid,
+    scope: Scope,
+    seal: Seal,
+    state: watch::Sender<Snapshot<A, V>>,
+    log: Mutex<Log<A, V>>,
+    _presence: Box<dyn Any + Send + Sync>,
+}
+
+#[derive(Debug)]
+struct Log<A, V> {
+    next: u64,
+    is_released: bool,
+    unanswered: Option<(Bytes, Snapshot<A, V>)>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl<A: Address, V: Value> Claim<A, V> {
+    pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (state, seal): (&Snapshot<A, V>, Seal), presence: Box<dyn Any + Send + Sync>) -> Self {
+        let state = watch::Sender::new(state.within(&scope));
+        Self { environment, id, scope, seal, state, log: Mutex::new(Log { next: 1, is_released: false, unanswered: None }), _presence: presence }
+    }
+
+    #[must_use]
+    pub fn state(&self) -> Snapshot<A, V> { self.state.borrow().clone() }
+
+    pub async fn set(&self, address: A, value: Option<V>) -> Result<(), StateFailure> { self.update(|draft| draft.set(address, value)).await }
+
+    pub async fn update<T, E>(&self, change: impl FnOnce(&mut Draft<'_, A, V>) -> Result<T, E>) -> Result<T, E>
+    where E: From<StateFailure> {
+        let output = {
+            let mut log = self.log.lock().await;
+            (!log.is_released).ok_or_else(|| self.environment.ended())?;
+            self.append(&mut log).await?;
+            let mut draft = Draft { state: self.state(), changes: Vec::new(), scope: &self.scope };
+            let output = change(&mut draft)?;
+            let Draft { state, changes, .. } = draft;
+            if !changes.is_empty() {
+                let contents = serde_json::to_vec(&changes).map_err(StateFailure::from)?;
+                log.unanswered = Some((self.seal.seal(&self.environment.entry(self.id, log.next), contents)?, state));
+                self.append(&mut log).await?;
+            }
+            output
+        };
+        self.require_current().await?;
+        Ok(output)
+    }
+
+    pub async fn require_current(&self) -> Result<(), StateFailure> {
+        let head = self.environment.open().await?;
+        head.is_some_and(|(_, head)| head.is_held(self.id)).ok_or_else(|| self.environment.ended())
+    }
+
+    pub async fn require_basis(&self, planned: &BTreeMap<A, Fingerprint>, carried: impl Fn(&A, &V) -> bool) -> Result<(), StateFailure> {
+        self.require_current().await?;
+        let state = self.state();
+        let current = state.basis()?;
+        let is_kept = |address: &&A| planned.get(*address) == current.get(*address) || state.get(address).is_some_and(|value| carried(address, value));
+        let changed = planned.keys().chain(current.keys()).find(|address| !is_kept(address));
+        changed.map_or(Ok(()), |address| Err(StateFailure::Changed { environment: self.environment.name(), address: address.to_string() }))
+    }
+
+    pub async fn release(&self) -> Result<(), StateFailure> { self.fold(None).await.map(drop) }
+
+    pub(crate) async fn fold(&self, readers: Option<&Readers>) -> Result<bool, StateFailure> {
+        let mut log = self.log.lock().await;
+        self.append(&mut log).await?;
+        log.is_released = true;
+        self.environment.fold::<A, V>(self.id, readers).await
+    }
+
+    async fn append(&self, log: &mut Log<A, V>) -> Result<(), StateFailure> {
+        let Some((entry, state)) = &log.unanswered else { return Ok(()) };
+        put(&*self.environment.store, &self.environment.entry(self.id, log.next), None, entry).await?.ok_or_else(|| self.environment.ended())?;
+        self.state.send_replace(state.clone());
+        log.next += 1;
+        log.unanswered = None;
+        Ok(())
+    }
+}
+
+pub(crate) fn within<T: Display>(held: &BTreeSet<T>, address: &impl Display) -> bool {
+    let address = address.to_string();
+    held.iter().any(|parent| contains(&parent.to_string(), &address))
+}
+
+fn overlap<'scope>(ours: &'scope BTreeSet<String>, theirs: &'scope BTreeSet<String>) -> Option<&'scope str> {
+    let nested = |held: &'scope String| theirs.iter().find_map(|rival| if contains(held, rival) { Some(rival) } else { contains(rival, held).then_some(held) });
+    ours.iter().find_map(nested).map(String::as_str)
+}
+
+fn contains(parent: &str, address: &str) -> bool { parent.is_empty() || address.strip_prefix(parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }

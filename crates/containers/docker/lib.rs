@@ -18,5 +18,5 @@ pub use client::{Daemon, Docker, Gateway, Host};
 pub use containers::ContainerSpec;
 pub use containers::health::NotReady;
 pub use errors::{Conflict, ConflictOwner, DockerError};
-pub use images::{ImageReference, ImageStore};
+pub use images::ImageReference;
 pub use projects::{Label, Namespace, Owner, Project};

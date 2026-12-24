@@ -13,15 +13,16 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::Instance;
-use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
-use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use super::{LaunchFailure, image, task};
 use crate::DeploymentError;
 use crate::host::Host;
-use crate::record::{Deployed, Record};
+use crate::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
+use crate::record::Record;
 use crate::services::postgres::tools;
 use crate::services::serving;
+use crate::state::{Claim, ClaimStore, Snapshot};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -32,7 +33,7 @@ pub(crate) async fn intend(
     created: &BTreeSet<String>,
     revision: Revision,
     assigned: Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
 ) -> Result<(), DeploymentError> {
     let bindings = Bindings::new(instances);
     let mut operations = BTreeMap::<_, Vec<_>>::new();
@@ -97,7 +98,7 @@ pub(crate) async fn acknowledge(
     instances: &[Instance],
     (created, reconciled): (&BTreeSet<(Name, String)>, bool),
     assigned: Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
 ) -> Result<(), DeploymentError> {
     let bindings = Bindings::new(instances);
     let requested = requests(document).filter(|(app, ..)| assigned.is_none_or(|(apps, _)| apps.contains(&app.id)));
@@ -141,9 +142,10 @@ pub(crate) async fn acknowledge(
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Applications(failures)))
 }
 
-pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let OperationTarget::DatabaseSeed { instance, database: native_name } = &id.target else { return Ok(false) };
-    let Some(operation) = claim.state().journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
+    let held = claim.state();
+    let Some(operation) = held.journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
     let Some(tasks) = latest_tasks(operation, instance)? else { return Ok(false) };
     let machine = operation.machine().cloned();
     let database = database_identity(docker, project, instance, native_name).await?;
@@ -199,7 +201,8 @@ pub(super) async fn run(
                 let database = database_identity(docker, project, instance, native_name).await?;
                 check_cluster(record, instance, native_name, database)?;
                 let seed = OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database };
-                let Some((operation, _)) = recorded(claim.state(), &seed) else { return Ok(()) };
+                let state = claim.state();
+                let Some((operation, _)) = recorded(&state, &seed) else { return Ok(()) };
                 let operation = operation.clone();
                 let prepare = async {
                     let image = image(app).await?;
@@ -266,13 +269,12 @@ pub(crate) fn binding<'instance>(app: &'instance App, bindings: &Bindings<'insta
     }
 }
 
-pub(crate) fn recorded<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+pub(crate) fn recorded<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
     state.journal().latest_where(target, |id, _| id.action == OperationAction::Run)
 }
 
-pub(crate) async fn claimed<T>((document, project): (&Document, &Project), host: &Host, apply: impl AsyncFnOnce(&mut Claim<'_, Deployed>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let store = ClaimStore::File { store: host.records(project), backend: document.backend.clone() };
-    let mut claim = store.open(&literal!(Name, LOCAL), &host.claimant("record local seed progress")?).await?;
-    let outcome = apply(&mut claim).await;
+pub(crate) async fn claimed<T>((document, project): (&Document, &Project), host: &Host, apply: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    let claim = ClaimStore::checkout(host, project, &document.backend).open(&literal!(Name, LOCAL), &host.claimant("record local seed progress")).await?;
+    let outcome = apply(&claim).await;
     crate::host::released(claim, outcome).await
 }

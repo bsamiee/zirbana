@@ -12,9 +12,9 @@ use oci_spec::image::{Arch, Platform};
 use rawzip::ZipArchiveWriter;
 use rstest::rstest;
 use tempfile::TempDir;
+use zirbana_build::ecosystems::Images;
 use zirbana_build::ecosystems::dotnet::RollForward;
 use zirbana_build::ecosystems::evaluation::Evaluation;
-use zirbana_build::ecosystems::{Images, PackageManagerField, Tool};
 use zirbana_build::{Application, BuildInputs, Ecosystem, EcosystemError};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -22,6 +22,8 @@ use zirbana_build::{Application, BuildInputs, Ecosystem, EcosystemError};
 const UV: &str = "ghcr.io/astral-sh/uv:0.14.0-trixie-slim@sha256:0b87012c8205662b20c0bd21ac93d06455e7b1d44a2c9a07ff41c02c397ce7c8";
 
 const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
+
+const PATCHED: &str = "packages:\n  - apps/*\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: patches/left-pad@1.3.0.patch\n";
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -45,7 +47,7 @@ fn set(paths: &[&str]) -> BTreeSet<String> { paths.iter().map(|&path| path.to_ow
 
 fn paired(first: &str, second: &[u8]) -> Vec<u8> { [first.as_bytes(), &[0], second].concat() }
 
-fn read(ecosystem: Ecosystem, snapshot: &BTreeMap<String, Vec<u8>>, answer: fn(&[String]) -> Option<Vec<u8>>) -> Result<(BuildInputs, Vec<(String, BTreeSet<String>)>), Read> {
+fn read(ecosystem: Ecosystem, snapshot: &BTreeMap<String, Vec<u8>>, answer: impl Fn(&[String]) -> Option<Vec<u8>>) -> Result<(BuildInputs, Vec<(String, BTreeSet<String>)>), Read> {
     let offered = RefCell::new(Vec::new());
     let run = async |Evaluation { image, files, folder, command }: Evaluation<'_>| {
         let printed = answer(&command).ok_or_else(|| Read::Ran { command: format!("{command:?} in {image}") })?;
@@ -72,6 +74,13 @@ fn uv(command: &[String]) -> Option<Vec<u8>> {
             };
             Some(paired(MEMBERS, exported.as_bytes()))
         }
+        _ => None,
+    }
+}
+
+fn cargo(command: &[String]) -> Option<Vec<u8>> {
+    match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["sh", "-ec", script, "sh", "tiler@0.1.0"] if script.contains("cargo pkgid") => Some(b"path+file:///repo/apps/tiler#0.1.0\n".to_vec()),
         _ => None,
     }
 }
@@ -310,11 +319,11 @@ snapshots:
 #[rstest]
 #[case::pnpm_links_through_dev_dependencies_and_leaves_dependents_out(
     node("./apps/portfolio"),
-    stated(workspace(), &[("patches/left-pad@1.3.0.patch", "--- a\n"), (".npmrc", "auto-install-peers=true\n")]),
+    stated(workspace(), &[("pnpm-workspace.yaml", PATCHED), (".npmrc", "auto-install-peers=true\n")]),
     ran,
     "",
     [
-        set(&[".npmrc", "package.json", "patches", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
+        set(&[".npmrc", "package.json", "patches/left-pad@1.3.0.patch", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
         set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"]),
         set(&["apps/portfolio", "packages/tokens", "packages/ui"]),
         set(&[]),
@@ -475,9 +484,17 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     let resolved = metadata(&whole, &[])?;
     let lockfile = ("Cargo.lock".to_owned(), fs_err::read(whole.path().join("Cargo.lock"))?);
     let snapshot = iter::chain(snapshot(fixture.iter().map(|(path, text)| (*path, text.as_str()))), [lockfile]).collect();
-    let (read, offered) = read(crate_("./apps/tiler"), &snapshot, ran)?;
     let relative = |path: &cargo_metadata::camino::Utf8Path| path.strip_prefix(&resolved.workspace_root).map(|inner| inner.as_str().to_owned());
     let folder = |package: &cargo_metadata::Package| relative(package.manifest_path.parent().unwrap_or(&package.manifest_path));
+    let answer = |command: &[String]| {
+        let [_, _, _, _, specs @ ..] = command else { return None };
+        let located = specs.iter().map(|spec| {
+            let package = resolved.packages.iter().find(|package| *spec == format!("{}@{}", package.name, package.version))?;
+            Some(format!("path+file:///repo/{}#{spec}\n", folder(package).ok()?))
+        });
+        located.collect::<Option<String>>().map(String::into_bytes)
+    };
+    let (read, offered) = read(crate_("./apps/tiler"), &snapshot, answer)?;
     let packages = resolved.packages.iter().map(|package| Ok((folder(package)?, package))).collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
     let members = resolved.workspace_packages().into_iter().map(folder).collect::<Result<BTreeSet<_>, _>>()?;
     let mut next = vec!["apps/tiler".to_owned()];
@@ -494,7 +511,12 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     let folders = read.manifests.iter().map(|listed| listed.trim_end_matches("/Cargo.toml").to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(read.sources, reached, "the sources are the path packages Cargo reaches from the app, through workspace, dev, and target tables");
     assert_eq!(folders, (&members | &reached).into_iter().filter(|member| !member.is_empty()).collect(), "the manifests are every member's but the root's");
-    assert_eq!((&read.files, offered.as_slice()), (&set(&[".cargo/config.toml", "Cargo.lock", "Cargo.toml"]), &[][..]), "the root files, read with no program run");
+    let evaluated = snapshot.keys().filter(|path| *path != "README.md").cloned().collect();
+    assert_eq!(
+        (&read.files, offered.as_slice()),
+        (&set(&[".cargo/config.toml", "Cargo.lock", "Cargo.toml"]), &[("/repo".to_owned(), evaluated)][..]),
+        "Cargo reads the manifests, its configuration and the names of the sources"
+    );
     let part = TempDir::new()?;
     let kept = snapshot.iter().filter(|(path, _)| read.files.contains(*path) || read.manifests.contains(*path) || read.sources.iter().any(|source| path.starts_with(&format!("{source}/"))));
     written(&part, kept.map(|(path, bytes)| (path.as_str(), bytes.as_slice())).chain(read.placeholders.iter().map(|stub| (stub.as_str(), &b""[..]))).collect())?;
@@ -531,19 +553,19 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     node("./apps/portfolio"),
     stated(workspace(), &[("apps/portfolio/package.json", r#"{ "name": "portfolio", "engines": { "node": ">=1000" } }"#)]),
     ran,
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unsatisfied { path, tool: Tool::Node, range: _ } if path == Path::new("apps/portfolio/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unsatisfied { path, tool: "Node", range: _ } if path == Path::new("apps/portfolio/package.json"))
 )]
 #[case::pnpm_package_manager_with_no_exact_version(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "pnpm@^12" }"#)]),
     ran,
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, field: "packageManager" } if path == Path::new("package.json"))
 )]
-#[case::dev_engines_pnpm_ignores_over_a_package_manager(
+#[case::dev_engines_name_another_manager(
     node("./apps/portfolio"),
-    stated(workspace(), &[("package.json", r#"{ "packageManager": "pnpm@12.23.0", "devEngines": { "packageManager": { "name": "pnpm", "version": "^12", "onFail": "ignore" } } }"#)]),
+    stated(workspace(), &[("package.json", r#"{ "packageManager": "pnpm@12.23.0", "devEngines": { "packageManager": { "name": "npm", "version": "^11" } } }"#)]),
     ran,
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, field: "devEngines.packageManager" } if path == Path::new("package.json"))
 )]
 #[case::dev_engines_range_its_lockfile_records_no_version_of(
     node("./apps/portfolio"),
@@ -551,13 +573,13 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     ran,
     |refused: &EcosystemError| matches!(
         refused,
-        EcosystemError::Unsatisfied { path, tool: Tool::Pnpm, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated)
+        EcosystemError::Unsatisfied { path, tool: "pnpm", range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated)
     )
 )]
 #[case::cargo_crate_its_lockfile_lists_not(
     crate_("./crates/legacy"),
     crates(),
-    ran,
+    cargo,
     |refused: &EcosystemError| matches!(refused, EcosystemError::Unlisted { folder, root } if folder == Path::new("crates/legacy") && root.as_os_str().is_empty())
 )]
 #[case::uv_folder_no_member_holds(
@@ -593,10 +615,10 @@ fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspace
         let tag = reference.tag().ok_or("an image version tag")?;
         Ok(Version::parse(tag.strip_suffix("-trixie-slim").ok_or("the build image's variant")?)?)
     };
-    let newest_node = version(newest.builder)?;
+    let newest_node = version(&newest.builder)?;
     let below = format!("<{}", newest_node.major());
     let older = read(Some(&below), Some(">=0"))?;
-    let older_node = version(older.builder)?;
+    let older_node = version(&older.builder)?;
     assert_eq!(read(Some(">=0"), None)?, older, "a stable range excludes the current alpha");
     assert!(older_node < newest_node && Range::parse(&below)?.satisfies(&older_node), "the app's range over the workspace's: {older:?}");
     assert_eq!(read(None, Some(&below))?, older, "the workspace's range where the app states none");
