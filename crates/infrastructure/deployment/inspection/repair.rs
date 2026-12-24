@@ -11,6 +11,7 @@ use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Origin};
+use zirbana_compute::machines::PowerState;
 use zirbana_docker::{Docker, Project};
 use zirbana_state::Holder;
 use zirbana_state::records::Revision;
@@ -157,7 +158,7 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
                 let observed = server::repair(connections, target, claim, deadline).await?;
                 let connection = match observed.connection {
                     Ok(Some(connection)) => connection,
-                    _ if observed.instance.as_ref().is_some_and(zirbana_compute::machines::Machine::is_stopped) => return Ok(true),
+                    _ if observed.instance.as_ref().is_some_and(|instance| instance.observed.power == PowerState::Stopped) => return Ok(true),
                     Ok(None) => return Err(DeploymentError::Unsupported { target: name.clone(), reason: "awaiting native allocation evidence".to_owned() }),
                     Err(error) => return Err(error),
                 };

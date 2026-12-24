@@ -82,7 +82,7 @@ impl Networks {
         self.submitted(&Location::Global, answer, "delete the network's firewall rule").map(Some)
     }
 
-    async fn firewalls(&self) -> Result<Firewalls, ProviderError> { self.client.open(async |credentials| Firewalls::builder().with_credentials(credentials).build().await).await }
+    async fn firewalls(&self) -> Result<Firewalls, ProviderError> { self.client.open(Firewalls::builder()).await }
 }
 
 fn internal_name(owner: &str) -> String { format!("{owner}-internal") }

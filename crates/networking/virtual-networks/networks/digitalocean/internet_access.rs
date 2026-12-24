@@ -163,18 +163,13 @@ impl Networks {
         match self.client.find::<Single>([PATH, &id]).await?.map(|found| found.firewall.status).as_deref() {
             None => Ok(Progress::Expired),
             Some("succeeded") => Ok(Progress::Finished),
-            Some("waiting") => Ok(Progress::Pending),
-            Some(_) => Err(refused(id, "the firewall did not reach its Droplets")),
+            Some("waiting") => Ok(Progress::Pending { after: None }),
+            Some(status) => Ok(Progress::Failed { reason: format!("firewall {id} is {status}") }),
         }
     }
 
     async fn observe(&self, network: &Network, owner: &str) -> Result<Observation, ProviderError> {
-        #[derive(Deserialize)]
-        struct Listing {
-            firewalls: Vec<Firewall>,
-        }
-
-        let (listed, droplets) = join(self.client.list([PATH], [], |page: Listing| page.firewalls), self.droplets(network)).await;
+        let (listed, droplets) = join(self.client.list::<Firewall>([PATH], []), self.droplets(network)).await;
         let (listed, droplets) = (listed?, droplets?);
         let tag = network_tag(&network.id);
         let (named, others): (Vec<_>, Vec<_>) = listed.into_iter().partition(|firewall| firewall.name == owner);
@@ -193,10 +188,6 @@ impl Networks {
 
     async fn droplets(&self, network: &Network) -> Result<Vec<Droplet>, ProviderError> {
         #[derive(Deserialize)]
-        struct Listing {
-            members: Vec<Member>,
-        }
-        #[derive(Deserialize)]
         struct Member {
             urn: String,
         }
@@ -205,7 +196,7 @@ impl Networks {
             droplet: Droplet,
         }
 
-        let members = self.client.list(["vpcs", &network.id, "members"], [("resource_type", "droplet")], |page: Listing| page.members).await?;
+        let members = self.client.list::<Member>(["vpcs", &network.id, "members"], [("resource_type", "droplet")]).await?;
         let found = join_all(members.iter().filter_map(|member| member.urn.strip_prefix(DROPLET)).map(async |id| self.client.find::<Answer>(["droplets", id]).await)).await;
         found.into_iter().filter_map(Result::transpose).map_ok(|answer| answer.droplet).collect()
     }

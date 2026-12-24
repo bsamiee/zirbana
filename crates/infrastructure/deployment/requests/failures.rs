@@ -2,6 +2,7 @@ use std::io::{self, ErrorKind};
 
 use http::StatusCode;
 use serde::Serialize;
+use zirbana_accounts::Refusal;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_configuration::ProjectError;
@@ -138,6 +139,10 @@ fn most(classes: impl Iterator<Item = FailureClass>) -> FailureClass { classes.m
 fn account(error: &AccountError) -> FailureClass {
     match error {
         AccountError::MissingCredential { .. } => FailureClass::Forbidden,
+        AccountError::Provider(source) if let Some(refusal) = source.refusal() => match refusal {
+            Refusal::State(_) => FailureClass::Retry,
+            Refusal::Absent | Refusal::Replaced | Refusal::Foreign | Refusal::Unsupported(_) | Refusal::Invalid(_) => FailureClass::Refused,
+        },
         AccountError::Unavailable { .. } => FailureClass::Refused,
         _ => error.status().into(),
     }

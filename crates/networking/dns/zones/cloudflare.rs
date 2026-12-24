@@ -53,7 +53,7 @@ impl ZoneProvider for Zones {
     }
 
     async fn create(&self, domain: &str, _: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
-        let account = self.account.as_deref().ok_or_else(|| ProviderError::configuration(PROVIDER, domain, "creating a zone needs the account ID"))?;
+        let account = self.account.as_deref().ok_or_else(|| PROVIDER.refuse(domain, "creating a zone needs the account ID"))?;
         let body = json!({ "name": domain, "account": { "id": account }, "type": "full" });
         let made = self.client.write::<Native>(self.client.request(Method::POST, ["zones"])?.json(&body)).await?;
         named(domain, PROVIDER, &made.name).map_err(ProviderError::unconfirmed)?;

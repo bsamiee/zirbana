@@ -51,7 +51,7 @@ impl Client {
             (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
             (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
                 let body = problems.into_iter().map(|Problem { code, message }| code.map_or_else(|| message.clone(), |code| format!("{code}: {message}"))).join(", ");
-                Err(ProviderError::Answered { call: response.call, status: response.status, body })
+                Err(ProviderError::Answered { call: response.call, status: response.status, after: None, body })
             }
             _ => Err(response.refused()),
         }

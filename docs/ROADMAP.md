@@ -16,7 +16,7 @@ Generalize from those operations. Move shared scheduling, typed outputs, event r
 
 State and concurrency. Narrow the claims of `deployment/` from the environment to the addresses a change writes and reads, so unrelated apps deploy concurrently. Keep each resource's receipt, outputs, inputs and account in its record, and match a resumed plan to those records. Let `definition/project` select Google Cloud Storage, Azure Blob or PostgreSQL for state. Add commands in `cli/` that move state between stores, change its readers and settle a request with a lost reply. Seal saved plans to those readers.
 
-Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Discover objects in bulk and show managed fields and conflicts before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
+Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Show in the plan what `cloud/accounts` discovers in an account, with its owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
 ## [02]-[OPERABLE_RELEASES]
 
@@ -74,7 +74,7 @@ Compute. In `cloud/compute`, price bundled local disks where a supplier reports 
 
 Native clients. In `cloud/accounts` and the owning capability, use maintained SDKs and generate missing clients from published specifications. Keep pagination, asynchronous operations and error classification with the provider. Route account selection independently for each service.
 
-PostgreSQL. In `databases/managed-databases`, match extension versions, prerequisites, preloads and grants to the supplier's offer before ordering. Reconcile the result against the actual server catalog in `databases/postgres`. Cover schema, private access, jobs and recovery on DigitalOcean, then add AWS RDS, Cloud SQL, Azure Flexible Server, Neon and Supabase.
+PostgreSQL. In `databases/managed-databases`, match extension versions, prerequisites, preloads and grants to the supplier's offer before ordering. Reconcile the result against the actual server catalog in `databases/postgres`. Cover schema, private access, jobs and recovery on DigitalOcean. Then let a deployment order RDS, Cloud SQL and Azure Flexible Server through the lifecycle the library has, and add Neon and Supabase.
 
 Extend the [named SQL queries](design/postgresql.md) available to Node and Python apps to Rust and .NET. Use `databases/postgres/statements` for catalog evidence and `definition/configuration` for each driver. Carry custom codecs, schema identity and evidence for nullability through generation. A changed signature, missing privilege or ambiguous overload must identify the app, database, file and offending expression. Cover an extension operator and an overloaded function with a custom result type. Keep the native transaction in the caller's hands.
 

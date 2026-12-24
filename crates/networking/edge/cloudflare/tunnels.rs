@@ -189,4 +189,4 @@ fn routed(mut ingress: Vec<Ingress>, origins: &BTreeMap<String, Url>) -> Result<
 
 fn normalized(host: &str) -> String { host.trim_end_matches('.').to_ascii_lowercase() }
 
-fn refused(resource: impl fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: impl fmt::Display, reason: &'static str) -> ProviderError { PROVIDER.refuse(resource, reason) }

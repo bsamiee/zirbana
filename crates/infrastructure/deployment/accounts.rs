@@ -10,7 +10,6 @@ use tokio::sync::OnceCell;
 use zirbana::names::VariableName;
 use zirbana::provider;
 use zirbana::provider::incus::Endpoint;
-use zirbana_accounts::aws::AccessKey;
 use zirbana_accounts::{ProviderError, aws, azure, cloudflare, digitalocean, google, hostinger, incus};
 use zirbana_dns::DnsError;
 use zirbana_mesh_networks::tailscale;
@@ -28,7 +27,7 @@ mod object_storage;
 pub mod requirements;
 mod secrets;
 
-pub use compute::AssetDetails;
+pub use compute::{AssetDetails, Offering};
 pub use costs::BillingScope;
 pub use secrets::Secrets;
 
@@ -115,13 +114,14 @@ impl Accounts {
     async fn aws_in(&self, region: Option<&str>, target: impl fmt::Display) -> Result<SdkConfig, AccountError> {
         let slot = Arc::clone(self.clients.aws.lock().unwrap_or_else(PoisonError::into_inner).entry(region.map(str::to_owned)).or_default());
         slot.get_or_try_init(async || {
-            let configured = credentials::AWS.iter().flatten().any(|name| self.value(name).is_some());
-            let key = (configured || !self.is_native()).then(|| self.keys(credentials::AWS, target)).transpose()?.map(|[id, secret]| AccessKey {
-                id,
-                secret,
-                session_token: self.value(credentials::AWS_SESSION_TOKEN),
-            });
-            Ok(aws::connect(key, region).await)
+            let credential =
+                match [credentials::AWS_ACCESS_KEY_ID, credentials::AWS_SECRET_ACCESS_KEY, credentials::AWS_ROLE_ARN, credentials::AWS_WEB_IDENTITY_TOKEN_FILE].map(|name| self.value(name)) {
+                    [Some(id), Some(secret), ..] => aws::Credential::Key { id, secret, session_token: self.value(credentials::AWS_SESSION_TOKEN) },
+                    [None, None, Some(role), Some(token_file)] => aws::Credential::WebIdentity { role, token_file: Path::new(token_file) },
+                    [None, None, None, None] if self.is_native() => aws::Credential::Environment,
+                    _ => return Err(self.missing(credentials::AWS, target)),
+                };
+            Ok(Box::pin(aws::connect(credential, region)).await)
         })
         .await
         .cloned()

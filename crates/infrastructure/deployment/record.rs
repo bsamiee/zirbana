@@ -21,7 +21,7 @@ use zirbana::machine::Asset;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana::route::Route;
-use zirbana_compute::machines::Receipt;
+use zirbana_accounts::Submission;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_placement::postgres::Installation;
@@ -118,7 +118,7 @@ pub struct Allocation {
     pub immutable_id: Option<String>,
     pub scope: Option<serde_json::Value>,
     pub operation: Option<OperationId>,
-    pub receipt: Option<Receipt>,
+    pub submission: Option<Submission>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

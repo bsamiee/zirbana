@@ -20,7 +20,6 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Origin};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines;
-use zirbana_compute::offers::Offer;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::BucketState;
@@ -30,7 +29,7 @@ use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_servi
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, Secret};
 use crate::accounts::requirements::{Scope, input_variables, required, unheld};
-use crate::accounts::{AccountError, Accounts, AssetDetails, Secrets};
+use crate::accounts::{AccountError, Accounts, AssetDetails, Offering, Secrets};
 use crate::host::Host;
 use crate::journal::OperationTarget;
 use crate::remote::server::Access;
@@ -77,11 +76,11 @@ pub struct Machine {
     pub capacity: String,
     pub requested: Demand,
     pub constraints: Vec<String>,
-    pub observed: Option<Offer>,
+    pub observed: Option<Offering>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub server: Option<machines::Machine>,
+    pub server: Option<Observation<machines::Machine>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provision: Option<Provision>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,7 +129,7 @@ impl fmt::Display for Inventory {
                 write!(f, ", catalog unavailable ({error})")?;
             }
             if let Some(server) = &machine.server {
-                write!(f, ", server {server}")?;
+                write!(f, ", server {}, {}", server.identity.id, server.observed)?;
             }
             if let Some(provision) = &machine.provision {
                 write!(f, ", {provision}")?;
@@ -232,7 +231,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     let skips_catalog = |machine: &zirbana::machine::Machine| matches!(machine.origin, Origin::Existing(_));
     let requests = named.machines.iter().filter(|machine| !skips_catalog(machine)).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let at = Timestamp::now();
-    let capacities = stream::iter(requests).map(async |capacity| (capacity, accounts.offer(capacity, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
+    let capacities = stream::iter(requests).map(async |capacity| (capacity, accounts.offering(capacity, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
     let authorities = iter::chain(named.zone.iter(), named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
     let dns = stream::iter(authorities)
         .map(async |zone| match accounts.zone_client(zone).await {
@@ -381,7 +380,7 @@ impl Inventory {
                     machine.server = instance;
                     machine.provision = provision;
                     machine.constraints.extend(
-                        (provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(Offer::is_unavailable))
+                        (provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(|offering| offering.offer.is_unavailable()))
                             .then(|| "the provider reports no available location for this allocation".to_owned()),
                     );
                     match evidence {
@@ -422,7 +421,7 @@ impl Inventory {
             || self.machines.values().any(|machine| {
                 !machine.constraints.is_empty()
                     || (machine.server.is_none() || machine.provision == Some(Provision::Resize))
-                        && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|offer| !offer.warnings.is_empty()))
+                        && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|offering| !offering.offer.warnings.is_empty()))
             })
     }
 }
