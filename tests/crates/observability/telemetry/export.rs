@@ -9,8 +9,10 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsPartialSuc
 use prost::Message;
 use reqwest::StatusCode;
 use tiny_http::{Method, Response, Server};
-use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations, Protocol};
-use zirbana_telemetry::{Batch, OtlpExporter};
+use tonic::{Code, Status};
+use tonic_types::{ErrorDetails, StatusExt};
+use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
+use zirbana_telemetry::{Batch, OtlpExporter, Protocol};
 
 use crate::fixtures::{DEADLINE, PROTOBUF, gauge, header, media, request_header};
 
@@ -111,8 +113,18 @@ async fn an_export_past_a_stated_limit_is_refused_before_it_is_sent_or_read() ->
     for answered in peer.await? {
         answered?;
     }
-    assert_matches!(oversized, Err(DeliveryError::Size { direction: "request", limit }) if limit == whole.get() - 1);
+    assert_matches!(oversized, Err(DeliveryError::RequestSize { limit }) if limit == whole.get() - 1);
     assert_matches!(accepted, Ok(Delivery::Accepted { warning: Some(_) }));
-    assert_matches!(unread, Err(DeliveryError::Size { direction: "response", limit }) if limit == read.get() - 1);
+    assert_matches!(unread, Err(DeliveryError::ResponseSize { limit }) if limit == read.get() - 1);
     Ok(())
+}
+
+#[test]
+fn a_batch_is_refused_unless_its_receiver_can_take_it_later() {
+    let limited = Status::with_error_details(Code::ResourceExhausted, "quota", ErrorDetails::with_retry_info(Some(DEADLINE)));
+    let answers =
+        [(Status::new(Code::InvalidArgument, "malformed"), true), (Status::new(Code::ResourceExhausted, "too large"), true), (limited, false), (Status::new(Code::Unavailable, "busy"), false)];
+    for (status, is_refused) in answers {
+        assert_eq!(DeliveryError::from(status.clone()).refuses_batch(), is_refused, "{status}");
+    }
 }

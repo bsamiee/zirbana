@@ -3,80 +3,91 @@ CREATE TABLE IF NOT EXISTS telemetry_batch (
     signal TEXT NOT NULL,
     identity TEXT,
     received INTEGER NOT NULL,
-    first_measurement INTEGER NOT NULL,
-    last_measurement INTEGER NOT NULL,
+    first INTEGER NOT NULL,
+    last INTEGER NOT NULL,
     payload BLOB NOT NULL,
     UNIQUE (signal, identity)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS telemetry_batch_measurement
-    ON telemetry_batch (signal, first_measurement, last_measurement);
-
 CREATE INDEX IF NOT EXISTS telemetry_batch_received
-    ON telemetry_batch (received, sequence);
+    ON telemetry_batch (signal, received);
+
+CREATE TRIGGER IF NOT EXISTS telemetry_batch_evicted AFTER DELETE ON telemetry_batch
+BEGIN
+    DELETE FROM delivery WHERE topic = 'telemetry' AND item = json_array(OLD.signal, OLD.sequence);
+END;
 
 CREATE TABLE IF NOT EXISTS telemetry_resource (
+    id INTEGER PRIMARY KEY,
+    attributes TEXT NOT NULL UNIQUE,
+    namespace TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.namespace', '')),
+    environment TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'deployment.environment.name', '')),
+    service TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.name', '')),
+    host TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'host.name', '')),
+    deployment TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'deployment.id', '')),
+    version TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.version', ''))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS telemetry_record (
+    id INTEGER PRIMARY KEY,
     batch INTEGER NOT NULL REFERENCES telemetry_batch ON DELETE CASCADE,
     position INTEGER NOT NULL,
-    namespace TEXT,
-    environment TEXT,
-    service TEXT,
-    host TEXT,
-    deployment TEXT,
-    version TEXT,
-    PRIMARY KEY (batch, position)
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS telemetry_measurement (
-    batch INTEGER NOT NULL,
-    resource INTEGER NOT NULL,
+    resource INTEGER NOT NULL REFERENCES telemetry_resource,
     first INTEGER NOT NULL,
     last INTEGER NOT NULL,
     trace TEXT,
-    FOREIGN KEY (batch, resource) REFERENCES telemetry_resource ON DELETE CASCADE
-) STRICT;
-
-CREATE INDEX IF NOT EXISTS telemetry_measurement_resource
-    ON telemetry_measurement (batch, resource, trace, first, last);
-
-CREATE TABLE IF NOT EXISTS telemetry_request (
-    batch INTEGER NOT NULL,
-    resource INTEGER NOT NULL,
-    trace TEXT,
     span TEXT,
-    ended INTEGER NOT NULL,
-    kind TEXT NOT NULL,
+    severity INTEGER,
+    kind TEXT,
     route TEXT,
     method TEXT,
-    duration_bucket INTEGER NOT NULL,
-    failed INTEGER NOT NULL,
-    FOREIGN KEY (batch, resource) REFERENCES telemetry_resource ON DELETE CASCADE
+    failed INTEGER,
+    metric TEXT
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS telemetry_request_resource
-    ON telemetry_request (batch, resource);
+CREATE INDEX IF NOT EXISTS telemetry_record_batch
+    ON telemetry_record (batch, position);
 
-CREATE INDEX IF NOT EXISTS telemetry_request_ended
-    ON telemetry_request (ended);
+CREATE INDEX IF NOT EXISTS telemetry_record_resource
+    ON telemetry_record (resource);
+
+CREATE INDEX IF NOT EXISTS telemetry_record_trace
+    ON telemetry_record (trace, span) WHERE trace IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS telemetry_record_request
+    ON telemetry_record (last) WHERE kind IS NOT NULL;
+
+CREATE VIEW IF NOT EXISTS telemetry_latest AS
+SELECT * FROM telemetry_record AS record
+WHERE NOT EXISTS (SELECT 1 FROM telemetry_record AS later WHERE (later.trace, later.span) = (record.trace, record.span) AND later.id > record.id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS telemetry_text
+    USING fts5 (body, content = '', contentless_delete = 1);
 
 CREATE TABLE IF NOT EXISTS telemetry_error (
-    batch INTEGER NOT NULL,
-    resource INTEGER NOT NULL,
-    record INTEGER NOT NULL,
+    id INTEGER PRIMARY KEY,
+    record INTEGER NOT NULL REFERENCES telemetry_record ON DELETE CASCADE,
     event INTEGER,
-    trace TEXT,
-    span TEXT,
     at INTEGER NOT NULL,
-    kind TEXT,
-    function TEXT,
-    file TEXT,
-    frame TEXT,
+    identity TEXT,
     message TEXT,
-    FOREIGN KEY (batch, resource) REFERENCES telemetry_resource ON DELETE CASCADE
+    kind TEXT GENERATED ALWAYS AS (identity ->> 3),
+    function TEXT GENERATED ALWAYS AS (identity ->> 4),
+    file TEXT GENERATED ALWAYS AS (identity ->> 5),
+    frame TEXT GENERATED ALWAYS AS (identity ->> 6)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS telemetry_error_resource
-    ON telemetry_error (batch, resource);
+CREATE INDEX IF NOT EXISTS telemetry_error_record
+    ON telemetry_error (record);
 
 CREATE INDEX IF NOT EXISTS telemetry_error_at
     ON telemetry_error (at);
+
+CREATE INDEX IF NOT EXISTS telemetry_error_identity
+    ON telemetry_error (identity, at) WHERE identity IS NOT NULL;
+
+CREATE TRIGGER IF NOT EXISTS telemetry_record_evicted AFTER DELETE ON telemetry_record
+BEGIN
+    DELETE FROM telemetry_text WHERE rowid = OLD.id AND OLD.severity IS NOT NULL;
+    DELETE FROM telemetry_resource WHERE id = OLD.resource AND NOT EXISTS (SELECT 1 FROM telemetry_record WHERE resource = OLD.resource);
+END;
