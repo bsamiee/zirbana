@@ -70,11 +70,7 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
         };
         Failure::Deployment(DeploymentError::Session { exchange, source })
     });
-    let mut failed = outcome.failed_requests;
-    failed.sort_by(|(first, _), (second, _)| first.cmp(second));
-    let mut unreleased = outcome.unreleased;
-    unreleased.sort_by_key(|(handle, _, _)| *handle);
-    settled(result, failed.into_iter().map(|(_, failure)| failure).chain(unreleased.into_iter().map(|(_, _, failure)| failure)))
+    settled(result, outcome.unreleased.into_iter().map(|(_, _, failure)| failure))
 }
 
 pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
@@ -106,10 +102,10 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     match guard {
         Ok(_guard) => {
             let reaped = docker.remove_scope(removable(&identity, engine, None), bound).await;
-            settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain(reaped.err().map(DeploymentError::from)))
+            settled(stop, outcome.failed_cleanups.into_values().chain(reaped.err().map(DeploymentError::from)))
         }
         Err(source) if stop.is_ok() && outcome.failed_cleanups.is_empty() => Err(Failure::Endpoint(source)),
-        Err(source) => settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
+        Err(source) => settled(stop, outcome.failed_cleanups.into_values().chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
     }
 }
 

@@ -172,14 +172,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     pub async fn release(&mut self, key: &LeaseKey, mode: ReleaseMode) -> Result<(), LeaseError> { self.0.call(Method::Release, Some(&Release { key: key.clone(), mode })).await }
 
-    pub async fn status(&mut self) -> Result<Status, LeaseError> { self.0.call::<(), _>(Method::Status, None).await }
+    pub async fn status(&mut self) -> Result<Status, LeaseError> { self.0.call(Method::Status, None::<&()>).await }
 
-    pub async fn ping(&mut self) -> Result<(), LeaseError> { self.0.call::<(), _>(Method::Ping, None).await }
+    pub async fn ping(&mut self) -> Result<(), LeaseError> { self.0.call(Method::Ping, None::<&()>).await }
 
     pub async fn closed(&mut self) -> LeaseError {
         match self.0.read().await {
             Err(error) => error,
-            Ok(line) => match protocol::answer::<serde::de::IgnoredAny>(&line) {
+            Ok(message) => match protocol::answer::<serde::de::IgnoredAny>(&message) {
                 Ok((Id::Null, Err(error @ LeaseError::Refused(_)))) => error,
                 _ => unsolicited(),
             },
@@ -187,7 +187,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     }
 
     async fn request_hold(&mut self, key: &LeaseKey, ttl_ms: Option<NonZero<u64>>) -> Result<(), LeaseError> {
-        self.0.call::<_, serde::de::IgnoredAny>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms })).await.map(drop)
+        self.0.call::<serde::de::IgnoredAny>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms })).await.map(drop)
     }
 
     pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, request: &LeaseRequest<R>) -> Result<Lease<V>, LeaseError> { self.0.call(Method::Fixture, Some(request)).await }
@@ -196,48 +196,33 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     pub async fn acquire_all<R: Serialize, V: DeserializeOwned>(&mut self, requests: impl IntoIterator<Item = LeaseRequest<R>>) -> Vec<Result<Lease<V>, LeaseError>> {
         let mut requests = requests.into_iter();
-        let mut awaiting = BTreeMap::new();
-        let mut ordered = Vec::new();
-        let failure = loop {
-            while awaiting.len() < protocol::PENDING.get() {
-                match requests.next() {
-                    Some(request) => {
-                        let position = ordered.len();
-                        ordered.push(match self.0.request(Method::Fixture, Some(&request)) {
-                            Ok((id, frame)) => {
-                                self.0.queue(frame);
-                                awaiting.insert(id, position);
-                                None
-                            }
-                            Err(error) => Some(Err(error)),
-                        });
-                    }
-                    None => break,
+        let mut answers = Vec::new();
+        let exchange = async {
+            let mut awaiting = BTreeMap::new();
+            loop {
+                while awaiting.len() < protocol::PENDING.get()
+                    && let Some(request) = requests.next()
+                {
+                    let asked = self.0.request(Method::Fixture, Some(&request)).map(|id| awaiting.insert(id, answers.len()));
+                    answers.push(asked.err().map(Err));
+                }
+                if awaiting.is_empty() {
+                    break Ok(());
+                }
+                match self.0.step(true).await? {
+                    Step::Flushed => (),
+                    Step::Closed => break Err(LeaseError::Closed),
+                    Step::Received(message) => match protocol::answer(&message?)? {
+                        (id, reply) if let Some(answer) = awaiting.remove(&id).and_then(|position| answers.get_mut(position)) => *answer = Some(reply),
+                        (Id::Null, Err(error)) => break Err(error),
+                        _ => break Err(unsolicited()),
+                    },
                 }
             }
-            if awaiting.is_empty() {
-                break None;
-            }
-            let response = match self.0.step(true).await {
-                Ok(Step::Received(Ok(line))) => protocol::answer(&line),
-                Ok(Step::Received(Err(error))) | Err(error) => Err(error),
-                Ok(Step::Closed) => Err(LeaseError::Closed),
-                Ok(Step::Flushed) => continue,
-            };
-            match response {
-                Ok((id, reply)) => match awaiting.remove(&id).and_then(|index| ordered.get_mut(index)) {
-                    Some(slot) => *slot = Some(reply),
-                    None =>
-                        break Some(match (id, reply) {
-                            (Id::Null, Err(error)) => error,
-                            _ => unsolicited(),
-                        }),
-                },
-                Err(error) => break Some(error),
-            }
         };
-        let mut failure = failure.into_iter();
-        ordered.into_iter().map(|result| result.unwrap_or_else(|| Err(failure.next().unwrap_or(LeaseError::Closed)))).chain(requests.map(|_| Err(LeaseError::Closed))).collect()
+        let mut failure = exchange.await.err();
+        let answered = answers.into_iter().map(|answer| answer.unwrap_or_else(|| Err(failure.take().unwrap_or(LeaseError::Closed)))).collect::<Vec<_>>();
+        answered.into_iter().chain(requests.map(|_| Err(LeaseError::Closed))).collect()
     }
 }
 
