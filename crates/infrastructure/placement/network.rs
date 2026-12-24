@@ -5,6 +5,7 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::environment::Environment;
+use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
@@ -155,17 +156,16 @@ impl Routes {
                 })
             })
         });
-        let mut alternatives = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-        for (source, destination, path) in paths.chain(overlays).filter(|(source, destination, path)| path.available(source.name(), destination.name(), evidence, true)) {
-            alternatives.entry(source.clone()).or_default().entry(destination.clone()).or_default().push(path);
-        }
-        for candidates in alternatives.values_mut().flat_map(BTreeMap::values_mut) {
-            candidates.sort_unstable_by(|left, right| {
-                (left.observed.is_none(), &left.kind, &left.network, left.destination, left.source).cmp(&(right.observed.is_none(), &right.kind, &right.network, right.destination, right.source))
-            });
-            candidates.dedup();
-        }
-        Self(alternatives)
+        let paths = paths.chain(overlays).filter(|(source, destination, path)| path.available(source.name(), destination.name(), evidence, true));
+        let preferred = paths.sorted_unstable_by(|(_, _, left), (_, _, right)| {
+            (left.observed.is_none(), &left.kind, &left.network, left.destination, left.source).cmp(&(right.observed.is_none(), &right.kind, &right.network, right.destination, right.source))
+        });
+        let destinations = grouped::<_, _, Vec<_>>(preferred.map(|(source, destination, path)| (source, [(destination, [path])])));
+        let alternatives = destinations.into_iter().map(|(source, reached)| {
+            let reached = grouped::<_, _, Vec<_>>(reached).into_iter().map(|(destination, candidates)| (destination.clone(), candidates.into_iter().dedup().collect()));
+            (source.clone(), reached.collect())
+        });
+        Self(alternatives.collect())
     }
 
     #[must_use]
