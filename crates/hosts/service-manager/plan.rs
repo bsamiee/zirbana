@@ -152,14 +152,9 @@ impl ServiceManager {
     }
 
     fn overrides(&self, UnitSpec { service, files }: &UnitSpec<'_>, loaded: &BTreeMap<ServiceId, ServiceStatus>, timers: &BTreeMap<ServiceId, PathBuf>) -> Option<NEVec<PathBuf>> {
-        let status = loaded.get(&service.id);
-        let folder = format!("{}.service.d", service.id.name);
-        let native = status.into_iter().flat_map(|status| {
-            let drop_ins = status.drop_ins.iter().filter(|path| path.parent().and_then(Path::file_name).is_some_and(|name| name == folder.as_str())).cloned();
-            let fragment = status.fragment.iter().filter(|path| !files.contains_key(*path)).cloned();
-            drop_ins.chain(fragment).chain(status.masked.then(|| self.unit_path(&service.id, service.start))).collect::<Vec<_>>()
-        });
-        NEVec::try_from_vec(native.chain(timers.get(&service.id).cloned()).unique().collect())
+        let unit = self.unit_path(&service.id, service.start);
+        let native = native_overrides(&service.id, loaded.get(&service.id), &unit, |path| files.contains_key(path));
+        NEVec::try_from_vec(native.into_iter().chain(timers.get(&service.id).cloned()).unique().collect())
     }
 
     fn removals(&self, prefix: &str, wanted: &BTreeMap<&str, UnitSpec<'_>>, observation: &Observation, kept: impl Fn(&ServiceId) -> bool) -> BTreeMap<String, Vec<Change>> {
@@ -173,11 +168,21 @@ impl ServiceManager {
             let own = wanted.get(id.name.as_str()).filter(|wanted| wanted.service.id.scope == id.scope);
             let stray = paths.into_iter().filter(|path| own.is_none_or(|owned| !owned.files.contains_key(path))).collect::<BTreeSet<_>>();
             (own.is_none() || !stray.is_empty()).then(|| {
-                let gone = stray.into_iter().chain(self.associated_paths(&id, false)).collect();
-                (id.name.clone(), [Change { service: id, action: Action::Remove(gone), upload: None, readiness: None }])
+                let unit = self.unit_path(&id, Start::Login);
+                let manual = self.unit_path(&id, Start::Manual);
+                let overrides = native_overrides(&id, observation.services.get(&id), &unit, |path| path == &unit || path == &manual);
+                let action = NEVec::try_from_vec(overrides).map_or_else(|| Action::Remove(stray.into_iter().chain(self.associated_paths(&id, false)).collect()), Action::Overridden);
+                (id.name.clone(), [Change { service: id, action, upload: None, readiness: None }])
             })
         }))
     }
+}
+
+fn native_overrides(id: &ServiceId, status: Option<&ServiceStatus>, unit: &Path, owns: impl Fn(&PathBuf) -> bool) -> Vec<PathBuf> {
+    let drop_in = format!("{}.service.d", id.name);
+    let fragments = status.into_iter().filter_map(|status| status.fragment.as_ref()).filter(|path| !owns(path));
+    let drop_ins = status.into_iter().flat_map(|status| &status.drop_ins).filter(|path| path.parent().and_then(Path::file_name).is_some_and(|name| name == drop_in.as_str()));
+    drop_ins.chain(fragments).cloned().chain(status.filter(|status| status.masked).map(|_| unit.to_owned())).unique().collect()
 }
 
 fn dependencies<'service>(wanted: &BTreeMap<&'service str, UnitSpec<'service>>) -> Result<DiGraphMap<&'service str, ()>, ServiceError> {

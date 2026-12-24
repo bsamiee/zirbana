@@ -83,6 +83,7 @@ pub enum Stage {
 pub enum Effect {
     Docker(Removal),
     Machine(ProviderImpact),
+    Supervisor,
     Dns { publication: Box<DnsRetirement>, records: BTreeSet<RecordSet> },
     Recover(OperationId),
     Resource { resource: Option<String> },
@@ -92,7 +93,7 @@ impl Effect {
     pub(super) const fn rank(&self) -> (u8, Option<Stage>) {
         match self {
             Self::Dns { .. } => (0, None),
-            Self::Recover(_) => (1, None),
+            Self::Recover(_) | Self::Supervisor => (1, None),
             Self::Docker(step) => (2, Some(step.stage)),
             Self::Machine(_) => (3, None),
             Self::Resource { .. } => (4, None),
@@ -122,6 +123,7 @@ pub enum Location {
 pub enum Outcome {
     Removed(OperationId),
     Recovered(OperationId),
+    SupervisorRetired(Name),
     Retained { machine: Name, resource: Retained },
     Kept { target: OperationTarget, reason: String },
     Unavailable { location: Location, error: String },
@@ -163,6 +165,7 @@ impl fmt::Display for Effect {
                 write!(out, "retire {} instance {} ({power}) and {storage}", impact.provider, impact.id)
             }
             Self::Dns { records, .. } => write!(out, "withdraw {} DNS record sets", records.len()),
+            Self::Supervisor => out.write_str("stop and remove the project's daemons"),
             Self::Recover(_) => out.write_str("confirm prior retirement"),
             Self::Resource { resource: Some(resource) } => write!(out, "delete {resource}"),
             Self::Resource { resource: None } => out.write_str("forget it, as its provider holds none"),
@@ -175,6 +178,7 @@ impl fmt::Display for Outcome {
         match self {
             Self::Removed(operation) => write!(out, "removed {}", operation.target),
             Self::Recovered(operation) => write!(out, "confirmed prior retirement of {}", operation.target),
+            Self::SupervisorRetired(machine) => write!(out, "{machine} retired the project's daemons"),
             Self::Unavailable { location, error } => write!(out, "{location}: {error}"),
             Self::Kept { target, reason } => write!(out, "kept {target}: {reason}"),
             Self::Retained { machine, resource } => match resource {

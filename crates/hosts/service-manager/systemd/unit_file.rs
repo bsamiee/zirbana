@@ -1,4 +1,4 @@
-use core::{iter, mem};
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,9 @@ enum Position {
 enum Quote {
     Out,
     In,
-    Escaped(bool),
+    End,
+    Escaped,
+    Specifier,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -48,7 +50,7 @@ pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         Some(Readiness::Notify { within: ready_within }) => (format!("Type=notify\nTimeoutStartSec={}", seconds(*ready_within)), None),
         Some(Readiness::Check { within: ready_within, runner, .. }) if let [checker, options @ ..] = runner.as_slice() => {
             let deadline = microseconds(ready_within.saturating_add(*within));
-            ("Type=exec".to_owned(), Some(format!("ExecStartPost=:{}\nTimeoutStartSec={deadline}us", line(checker, options))))
+            ("Type=exec".to_owned(), Some(format!("ExecStartPost=:{}\nTimeoutStartSec={deadline}us", line(manager, name, checker, options)?)))
         }
         Some(Readiness::Check { .. }) | None => ("Type=exec".to_owned(), None),
     };
@@ -59,7 +61,7 @@ pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     };
     let settings = [
         Some(kind),
-        Some(format!("ExecStart=:{}", line(&program, arguments))),
+        Some(format!("ExecStart=:{}", line(manager, name, &program, arguments)?)),
         gate,
         Some(format!("EnvironmentFile={}", path(&held)?)),
         Some(format!("WorkingDirectory={}", path(working_directory.as_deref().unwrap_or(&manager.folders(*scope).working))?)),
@@ -69,6 +71,7 @@ pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         open_files.map(|files| format!("LimitNOFILE={files}")),
         Some("StandardOutput=journal\nStandardError=journal".to_owned()),
         Some(format!("Restart={restarted}")),
+        (*restart != Restart::Never).then(|| "RestartSec=1s\nRestartSteps=5\nRestartMaxDelaySec=32s".to_owned()),
         signal.map(|signal| format!("KillSignal=SIG{signal}")),
         Some(format!("TimeoutStopSec={}", seconds(*within))),
     ];
@@ -105,7 +108,7 @@ pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -
     let [timer, service, _] = super::timer_paths(manager, id);
     let units = [
         (timer, File { kind: FileKind::Timer, bytes: format!("[Timer]\n{timing}\n[Install]\nWantedBy={TIMERS_TARGET}\n").into_bytes() }),
-        (service, File { kind: FileKind::Service, bytes: format!("[Service]\nType=oneshot\nExecStart=:{}\n{}", line(program, arguments), options.into_iter().flatten().format("")).into_bytes() }),
+        (service, File { kind: FileKind::Service, bytes: format!("[Service]\nType=oneshot\nExecStart=:{}\n{}", line(manager, name, program, arguments)?, options.into_iter().flatten().format("")).into_bytes() }),
     ];
     Ok(units.into_iter().chain(held).collect())
 }
@@ -117,7 +120,13 @@ fn variables(environment: &BTreeMap<String, String>) -> File {
     File { kind: FileKind::Environment, bytes: lines.to_string().into_bytes() }
 }
 
-fn line(program: &str, arguments: &[String]) -> String { iter::chain([word(program, Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).join(" ") }
+fn line(manager: &ServiceManager, name: &str, program: &str, arguments: &[String]) -> Result<String, ServiceError> {
+    let invalid = (!executable(program)).then_some(program).or_else(|| arguments.iter().any(|argument| argument.contains('\0')).then_some("argument containing NUL"));
+    invalid.map_or_else(
+        || Ok(iter::chain([word(program, Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).join(" ")),
+        |found| Err(manager.unsupported(name, Field::Text, found.to_owned())),
+    )
+}
 
 fn seconds(within: core::time::Duration) -> u64 { within.as_secs() + u64::from(within.subsec_nanos() > 0) }
 
@@ -136,7 +145,7 @@ fn word(text: &str, position: Position) -> String {
         (Position::Program | Position::Argument, '%') => write(&"%%"),
         (Position::Program | Position::Argument | Position::Variable, other) => write(&other),
     });
-    let safe = text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=-".contains(&byte));
+    let safe = text.chars().all(plain);
     match (position, text.is_empty(), safe) {
         (Position::Argument, true, _) => r#""""#.to_owned(),
         (Position::Program | Position::Variable, true, _) | (Position::Program | Position::Argument | Position::Variable, false, true) => text.to_owned(),
@@ -147,55 +156,61 @@ fn word(text: &str, position: Position) -> String {
 // --- [READING]
 
 pub(super) fn command(unit: &str) -> Option<BTreeSet<String>> {
-    const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
-    fn unquoted(line: &str) -> Option<Vec<String>> {
-        let line = line.trim_start_matches(['@', '-', ':', '+', '!']);
-        let (quote, word, mut words) = line.chars().fold((Quote::Out, None::<String>, Vec::new()), |(quote, mut word, mut words), character| {
-            let (next, letter) = match (quote, character) {
-                (Quote::Out, ' ' | '\t') => {
-                    words.extend(word.take());
-                    return (Quote::Out, None, words);
-                }
-                (Quote::Out, '"') => (Quote::In, None),
-                (Quote::In, '"') => (Quote::Out, None),
-                (Quote::In, '\\') => (Quote::Escaped(true), None),
-                (Quote::Out, '\\') => (Quote::Escaped(false), None),
-                (Quote::Escaped(true), 'n') => (Quote::In, Some('\n')),
-                (Quote::Escaped(true), 'r') => (Quote::In, Some('\r')),
-                (Quote::Escaped(quoted), other) => (if quoted { Quote::In } else { Quote::Out }, Some(other)),
-                (Quote::In | Quote::Out, other) => (quote, Some(other)),
-            };
-            word.get_or_insert_default().extend(letter);
-            (next, word, words)
-        });
-        matches!(quote, Quote::Out).then(|| {
-            words.extend(word);
-            words.into_iter().map(|argument| argument.replace("%%", "%")).collect()
-        })
-    }
-    let mut pending = String::new();
-    let mut physical = unit.lines().filter(|line| !line.trim_start_matches(WHITESPACE).starts_with(['#', ';']));
-    let (_, words) = physical.try_fold((false, BTreeSet::new()), |(service, mut words), segment| {
-        pending.push_str(segment);
-        if continued(&pending) {
-            pending.replace_range(pending.len() - 1.., " ");
-            return Some((service, words));
+    let mut service = false;
+    let mut words = BTreeSet::new();
+    for line in unit.lines().map(str::trim_ascii).filter(|line| !line.is_empty() && !line.starts_with(['#', ';'])) {
+        match line {
+            line if continued(line) || line.contains('\0') => return None,
+            line if let Some(section) = line.strip_prefix('[') => service = section.strip_suffix(']')? == "Service",
+            line if service && let Some((key, value)) = line.split_once('=') => match key.trim_ascii_end() {
+                "ExecStart" | "ExecStartPost" => words.extend(command_words(value.trim_ascii_start())?),
+                key if key.starts_with("Exec") => return None,
+                _ => (),
+            },
+            _ => (),
         }
-        let joined = mem::take(&mut pending);
-        let line = joined.trim_matches(WHITESPACE);
-        let next = match line.strip_prefix('[').and_then(|header| header.strip_suffix(']')) {
-            Some(header) => header == "Service",
-            None => {
-                let directive = line.split_once('=').filter(|(key, _)| service && matches!(key.trim_end_matches(WHITESPACE), "ExecStart" | "ExecStartPost"));
-                if let Some((_, value)) = directive {
-                    words.extend(unquoted(value.trim_start_matches(WHITESPACE))?);
-                }
-                service
-            }
-        };
-        Some((next, words))
-    })?;
-    pending.is_empty().then_some(words)
+    }
+    (!words.is_empty()).then_some(words)
 }
+
+fn command_words(value: &str) -> Option<Vec<String>> {
+    let literal = value.strip_prefix("+:").or_else(|| value.strip_prefix(':'));
+    let text = literal.or_else(|| (!value.contains('$')).then_some(value))?;
+    let mut quote = Quote::Out;
+    let mut current = None::<String>;
+    let mut words = Vec::new();
+    for letter in text.chars() {
+        let (next, decoded) = match (quote, letter) {
+            (Quote::Out | Quote::End, ' ' | '\t') => {
+                words.extend(current.take());
+                quote = Quote::Out;
+                continue;
+            }
+            (Quote::Out, '"') if current.is_none() => (Quote::In, None),
+            (Quote::Out, candidate) if plain(candidate) => (Quote::Out, Some(candidate)),
+            (Quote::In, '"') => (Quote::End, None),
+            (Quote::In, '\\') => (Quote::Escaped, None),
+            (Quote::In, '%') => (Quote::Specifier, None),
+            (Quote::Escaped, 'n') => (Quote::In, Some('\n')),
+            (Quote::Escaped, 'r') => (Quote::In, Some('\r')),
+            (Quote::In, character) | (Quote::Escaped, character @ ('"' | '\\')) | (Quote::Specifier, character @ '%') => (Quote::In, Some(character)),
+            _ => return None,
+        };
+        current.get_or_insert_default().extend(decoded);
+        quote = next;
+    }
+    words.extend(current);
+    (matches!(quote, Quote::Out | Quote::End) && executable(words.first()?)).then_some(words)
+}
+
+fn executable(program: &str) -> bool {
+    (program.starts_with('/') || !program.contains('/'))
+        && !program.ends_with('/')
+        && !program.starts_with(['-', '@', '+', '!', '|'])
+        && !program.contains(char::is_control)
+        && Path::new(program).file_name().is_some()
+}
+
+const fn plain(character: char) -> bool { character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '/' | ':' | '@' | '+' | ',' | '=' | '-') }
 
 fn continued(line: &str) -> bool { !line.bytes().rev().take_while(|&byte| byte == b'\\').count().is_multiple_of(2) }

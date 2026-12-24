@@ -133,7 +133,7 @@ impl Retirement {
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);
-            if let (false, Effect::Docker(_) | Effect::Dns { .. } | Effect::Machine(_) | Effect::Resource { .. }) = (included, observed) {
+            if let (false, Effect::Docker(_) | Effect::Dns { .. } | Effect::Machine(_) | Effect::Resource { .. } | Effect::Supervisor) = (included, observed) {
                 outcomes.push(unavailable(Location::Native(target.clone()), RemovalError::Drift));
             }
         }
@@ -150,6 +150,12 @@ impl Retirement {
                         let proposal = proposals.remove(domain).ok_or(RemovalError::Drift)?;
                         publication.remove((recorded, project), proposal, accounts, claim, deadline.saturating_duration_since(Instant::now())).await?;
                         Ok::<_, DeploymentError>(Outcome::Removed(publication.operation.clone()))
+                    }
+                    (OperationTarget::Machine(machine), Effect::Supervisor) => {
+                        let view = machines.get(machine).ok_or(RemovalError::Drift)?;
+                        (matches!(current, Some(Effect::Supervisor)) && self.engines.get(machine) == Some(&view.engine)).then_some(()).ok_or(RemovalError::Drift)?;
+                        Box::pin(supervisor::retire(&view.docker, machine.name(), project)).await?;
+                        Ok(Outcome::SupervisorRetired(machine.name().clone()))
                     }
                     (OperationTarget::Machine(machine), Effect::Machine(expected)) => {
                         let Some(Effect::Machine(current)) = current else { return Err(RemovalError::Drift.into()) };
@@ -218,6 +224,7 @@ impl Retirement {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(error @ DeploymentError::Store(_)) => return Err(error),
                 Err(error) => {
+                    clients |= matches!(expected, Effect::Supervisor);
                     let location = match target {
                         OperationTarget::Machine(machine) => Location::Machine(machine.name().clone()),
                         _ => Location::Native(target.clone()),
@@ -236,13 +243,17 @@ impl Retirement {
                 }
             }
         }
-        let applied = Applied { outcomes };
-        if matches!(self.selection, Selection::Workloads) && !applied.partial() {
+        if matches!(self.selection, Selection::Workloads) && outcomes.iter().all(|outcome| !outcome.blocks_retirement()) {
             for (machine, runtime) in &machines {
-                if let zirbana_docker::Host::Ssh(connection) = runtime.docker.host() {
-                    crate::continuity::schedule::unschedule((connection, machine.name()), project).await?;
+                if let zirbana_docker::Host::Ssh(connection) = runtime.docker.host()
+                    && let Err(error) = crate::continuity::schedule::unschedule((connection, machine.name()), project).await
+                {
+                    outcomes.push(unavailable(Location::Machine(machine.name().clone()), error));
                 }
             }
+        }
+        let applied = Applied { outcomes };
+        if matches!(self.selection, Selection::Workloads) && !applied.partial() {
             let retired = OperationId { revision: self.revision, target: OperationTarget::Release, action: OperationAction::Retire };
             claim
                 .update(|state| {
@@ -301,3 +312,4 @@ mod observation;
 pub(crate) mod provider;
 pub mod report;
 pub(crate) mod resources;
+mod supervisor;

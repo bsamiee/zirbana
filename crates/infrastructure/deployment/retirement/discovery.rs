@@ -172,6 +172,9 @@ impl Inputs<'_> {
         };
         let mut docker = Vec::new();
         for (machine, runtime) in &machines {
+            if matches!(selection, Selection::Workloads) {
+                actions.push((OperationTarget::Machine(machine.clone()), Effect::Supervisor));
+            }
             let impact = observed(project, machine, runtime, &self.desired, state, (&upstreams, history.get(machine), backends.get(machine.name())), selection);
             actions.extend(impact.settle.into_iter().map(|id| (id.target.clone(), Effect::Recover(id))));
             docker.extend(impact.remove.into_iter().map(|step| (step.stage, target(machine, &runtime.engine, &step.asset.id, step.stage), Effect::Docker(step))));

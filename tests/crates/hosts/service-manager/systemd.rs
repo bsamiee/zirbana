@@ -30,7 +30,8 @@ fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn
     "/home/dev/.example",
     PATH,
     &["StartLimitIntervalSec=0"],
-    &["ExecStart=:/opt/sync/sync --watch", "Restart=on-failure", "TimeoutStopSec=10", "Type=exec", "WorkingDirectory=/home/dev/.example"],
+    &["ExecStart=:/opt/sync/sync --watch", "Restart=on-failure", "RestartMaxDelaySec=32s", "RestartSec=1s", "RestartSteps=5", "TimeoutStopSec=10", "Type=exec",
+        "WorkingDirectory=/home/dev/.example"],
     &["WantedBy=default.target"],
 )]
 #[case::system_service_with_limits_and_order(
@@ -50,8 +51,8 @@ fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn
     "/var/lib/example",
     "LOG=warn\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n",
     &["After=example.net.service", "StartLimitBurst=5", "StartLimitIntervalSec=infinity", "Wants=example.net.service"],
-    &["CPUQuota=200%", "ExecStart=:/opt/sync/sync --watch", "KillSignal=SIGHUP", "LimitNOFILE=4096", "MemoryMax=1073741824", "Restart=always",
-        "TimeoutStartSec=60", "TimeoutStopSec=45", "Type=notify", "User=backup", "WorkingDirectory=/srv/sync"],
+    &["CPUQuota=200%", "ExecStart=:/opt/sync/sync --watch", "KillSignal=SIGHUP", "LimitNOFILE=4096", "MemoryMax=1073741824", "Restart=always", "RestartMaxDelaySec=32s",
+        "RestartSec=1s", "RestartSteps=5", "TimeoutStartSec=60", "TimeoutStopSec=45", "Type=notify", "User=backup", "WorkingDirectory=/srv/sync"],
     &["WantedBy=multi-user.target"],
 )]
 #[case::manual_service(
