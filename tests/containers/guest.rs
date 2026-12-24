@@ -15,6 +15,7 @@ use zirbana_lima::instances::Status;
 use zirbana_lima::{Change, Instance, Lima, LimaError};
 use zirbana_machine::MachineError;
 use zirbana_machine::docker::RELEASE;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -105,10 +106,10 @@ async fn an_unsuccessful_lima_edit_restarts_the_predecessor_and_retains_the_edit
     let machine = Lima::new(runner, lima.clone(), OsStr::new("/usr/bin:/bin"))?;
     let outcome = tokio::time::timeout(Duration::from_secs(10), machine.apply(LIMA_INSTANCE, &configuration(&declared), &planned)).await?;
     match restart {
-        0 => assert_matches!(outcome, Err(LimaError::Machine(MachineError::Exited { status: 23, command, .. })) if command.ends_with("limactl edit")),
+        0 => assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source: CommandError { status: ExitStatus::Exited(23), command, .. }, .. })) if command.ends_with("limactl edit")),
         _ => assert_matches!(outcome, Err(LimaError::Restart { failure, restart: refused })
-            if matches!(failure.as_ref(), LimaError::Machine(MachineError::Exited { status, command, .. }) if *status == 23 && command.ends_with("limactl edit"))
-                && matches!(refused.as_ref(), LimaError::Machine(MachineError::Exited { status, command, .. }) if *status == 37 && command.ends_with("limactl start"))),
+            if matches!(failure.as_ref(), LimaError::Machine(MachineError::Command { source: CommandError { status: ExitStatus::Exited(23), command, .. }, .. }) if command.ends_with("limactl edit"))
+                && matches!(refused.as_ref(), LimaError::Machine(MachineError::Command { source: CommandError { status: ExitStatus::Exited(37), command, .. }, .. }) if command.ends_with("limactl start"))),
     }
     assert_eq!(fs_err::read_to_string(lima.join("arguments"))?, "stop\nzirbana\nedit\n--tty=false\n--set\n. += (\"eyJjcHVzIjoxfQ==\" | @base64d | from_json)\nzirbana\nstart\n--tty=false\nzirbana\n");
     Ok(())
