@@ -39,13 +39,7 @@ pub(crate) struct Operator<'project> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'project> Operator<'project> {
-    pub(crate) async fn open(
-        run: &Run,
-        document: &'project Document,
-        environment: Option<&'project Environment>,
-        host: &'project Host,
-        scope: Scope<'_>,
-    ) -> Result<Self, DeploymentError> {
+    pub(crate) async fn open(run: &Run, document: &'project Document, environment: Option<&'project Environment>, host: &'project Host, scope: Scope<'_>) -> Result<Self, DeploymentError> {
         run.bounded(async || {
             let (project, (held, missing, native)) = match environment {
                 Some(named) => (project(&document.backend, named.id.name()), load_inputs(document, named, required(document, named, scope), host).await),

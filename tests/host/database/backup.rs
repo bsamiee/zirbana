@@ -9,8 +9,8 @@ use serde_json::json;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana_deployment::continuity::schedule::VARIABLE;
 use zirbana_deployment::record::Record;
+use zirbana_deployment::worker::VARIABLE;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
@@ -58,17 +58,17 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
 
     let environment = case.project.name.strip_prefix(&format!("{}.", case.backend)).ok_or("the project names no environment")?;
     let record = Record { instances: BTreeMap::from([(name.clone(), held)]) };
-    let scheduled = json!({
+    let scheduled = json!({"archive": {
         "backend": case.backend, "environment": environment,
         "bucket": {"s3.compatible": {"bucket": "archives", "endpoint": endpoint, "region": "us-east-1"}},
         "policy": {"every": "5m", "keep": 2},
         "databases": [{"instance": name, "name": "docs_db"}],
         "record": record,
         "credentials": {"S3_ACCESS_KEY_ID": KEY.id, "S3_SECRET_ACCESS_KEY": KEY.secret},
-    });
+    }});
     let archived = async || -> Result<String, Box<dyn Error>> {
         let mut engine = Command::new(env!("CARGO_BIN_EXE_zirbana"));
-        engine.args(["internal", "backup"]).env_clear().env(VARIABLE, scheduled.to_string()).env("DOCKER_HOST", docker_host()?).stdin(Stdio::null()).kill_on_drop(true);
+        engine.args(["internal", "maintain"]).env_clear().env(VARIABLE, scheduled.to_string()).env("DOCKER_HOST", docker_host()?).stdin(Stdio::null()).kill_on_drop(true);
         let output = timeout(Duration::from_mins(2), engine.output()).await??;
         let printed = String::from_utf8(output.stdout)?;
         output.status.success().ok_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned())?;

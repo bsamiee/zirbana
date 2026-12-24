@@ -71,7 +71,7 @@ impl Session {
         Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&resources, input.as_ref())), bound)).await
     }
 
-    pub async fn wait(&mut self) -> Result<(), DeploymentError> {
+    pub async fn wait(&mut self) -> DeploymentError {
         let closed = async {
             match &mut self.lease {
                 Some(session) => DeploymentError::Session { exchange: Exchange::Hold, source: session.closed().await },
@@ -79,13 +79,13 @@ impl Session {
             }
         };
         tokio::select! {
-            failure = closed => Err(failure),
-            result = self.work.wait() => result,
+            failure = closed => failure,
+            failure = self.work.wait() => failure,
         }
     }
 
     pub async fn hold(mut self, run: &crate::host::Run) -> Result<(), DeploymentError> {
-        let result = run.held(async || self.wait().await).await;
+        let result = run.held(async || Err(self.wait().await)).await;
         self.finish(result).await
     }
 

@@ -28,12 +28,25 @@ use zirbana_postgres::Endpoints;
 
 use crate::DeploymentError;
 use crate::containers::with_loopback;
+use crate::continuity::Backups;
+use crate::continuity::schedule::{self, Scheduled};
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::services::postgres::{endpoints, recorded_roles};
 
-pub const VARIABLE: &str = "ZIRBANA_OUTBOX_RELAY";
+pub const VARIABLE: &str = "ZIRBANA_MAINTENANCE";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Duty {
+    Relay(Vec<Binding>),
+    Archive(Box<Scheduled>),
+}
+
+impl Duty {
+    pub(crate) fn command() -> Vec<String> { ["internal", "maintain"].map(str::to_owned).into() }
+}
 
 #[derive(Debug)]
 pub(crate) struct Routes {
@@ -58,7 +71,7 @@ impl Database {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Binding {
+pub(crate) struct Binding {
     port: NonZero<u16>,
     database: String,
     #[serde(serialize_with = "expose")]
@@ -287,18 +300,18 @@ impl Routes {
         record: &Record,
         version: &str,
     ) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>>, DeploymentError> {
-        let encoded = self.bound(record)?;
-        if encoded.is_empty() {
+        let bindings = self.bound(record)?;
+        if bindings.is_empty() {
             return Ok(None);
         }
         let executable = EngineHome::System.path(Location::Engine { version });
         let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse()?;
-        let work = serde_json::to_string(&encoded)?;
+        let work = serde_json::to_string(&Duty::Relay(bindings))?;
         let values =
             [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(PlanError::from)).collect::<Result<_, _>>()?;
         let daemon = Daemon {
             id: Id::parse_name(OUTBOX_RELAY)?,
-            command: CommandLine { program, arguments: vec!["internal".to_owned(), OUTBOX_RELAY.to_owned()] },
+            command: CommandLine { program, arguments: Duty::command() },
             scope: Scope::System,
             env: values,
             keep: Supervision { start: Start::Boot, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, .. },
@@ -365,11 +378,14 @@ impl Maintenance {
 
     async fn next(&mut self) -> Option<Result<(), DeploymentError>> { self.tasks.join_next().await.map(|task| task.map_err(|error| io::Error::from(error).into()).flatten()) }
 
-    pub(crate) async fn wait(&mut self) -> Result<(), DeploymentError> {
-        while let Some(result) = self.next().await {
-            result?;
+    pub(crate) async fn wait(&mut self) -> DeploymentError {
+        loop {
+            match self.next().await {
+                Some(Err(failure)) => break failure,
+                Some(Ok(())) => (),
+                None => pending().await,
+            }
         }
-        pending().await
     }
 
     pub(crate) async fn finish<T>(mut self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -389,12 +405,13 @@ impl Drop for Maintenance {
     }
 }
 
-pub async fn run(lifetime: &Run, encoded: &str) -> Result<(), DeploymentError> {
-    let bindings = zirbana::decoding::read::<Vec<Binding>>(encoded.as_bytes())?;
-    if bindings.is_empty() {
-        return Ok(());
+pub async fn maintain(run: &Run, encoded: &str) -> Result<Option<Backups>, DeploymentError> {
+    match zirbana::decoding::read(encoded.as_bytes())? {
+        Duty::Archive(scheduled) => schedule::run(run, *scheduled).await.map(Some),
+        Duty::Relay(bindings) => {
+            let mut work = Maintenance::start(&bindings)?;
+            let result = run.held(async || Err(work.wait().await)).await;
+            work.finish(result).await.map(|()| None)
+        }
     }
-    let mut work = Maintenance::start(&bindings)?;
-    let result = lifetime.held(async || work.wait().await).await;
-    work.finish(result).await
 }

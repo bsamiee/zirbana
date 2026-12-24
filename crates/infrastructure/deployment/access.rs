@@ -29,8 +29,8 @@ use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
 
-use crate::application::container::process_name;
 use crate::accounts::requirements::Scope;
+use crate::application::container::process_name;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};

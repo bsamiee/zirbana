@@ -8,7 +8,6 @@ use clap_verbosity_flag::{Verbosity, WarnLevel};
 use jiff::{SignedDuration, Timestamp};
 use zirbana::app::process::Ready;
 use zirbana::quantities::{Duration, Size};
-use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::host::STARTED;
 use zirbana_deployment::requests::{
     Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, Generate, History, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport,
@@ -197,14 +196,9 @@ pub(crate) enum Internal {
         #[arg(help = "The daemon's `keep.ready` as JSON")]
         ready: Ready<NonZero<u16>>,
     },
-    #[command(about = "Move committed outbox rows of each PostgreSQL database to their home queue")]
-    OutboxRelay {
+    #[command(about = "Relay committed outbox rows or archive the PostgreSQL databases of this machine")]
+    Maintain {
         #[arg(long, env = worker::VARIABLE)]
-        encoded: String,
-    },
-    #[command(about = "Archive the PostgreSQL databases of this machine")]
-    Backup {
-        #[arg(long, env = schedule::VARIABLE)]
         encoded: String,
     },
 }

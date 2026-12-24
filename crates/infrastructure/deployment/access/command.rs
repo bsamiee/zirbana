@@ -136,12 +136,7 @@ async fn finish<T>(holding: Option<Session>, result: Result<T, DeploymentError>)
 
 async fn session_failure(holding: Option<&mut Session>) -> DeploymentError {
     match holding {
-        Some(session) => loop {
-            match session.wait().await {
-                Ok(()) => (),
-                Err(failure) => break failure,
-            }
-        },
+        Some(session) => session.wait().await,
         None => core::future::pending().await,
     }
 }

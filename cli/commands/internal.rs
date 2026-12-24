@@ -5,7 +5,6 @@ use std::process::ExitCode;
 use futures::FutureExt;
 use jiff::Timestamp;
 use tokio::signal::unix::SignalKind;
-use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::development::{cleanup, sessions};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::paths::EngineHome;
@@ -54,13 +53,9 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
         }
         Internal::Work => blocked(jobs::run()),
         Internal::Ready { name, ready } => blocked(async { Ok(wait_ready(&name, &ready).await?) }),
-        Internal::OutboxRelay { encoded } => blocked(async {
-            let run = Run::new("outbox-relay", Timestamp::now()).with_signals()?.within(project.within);
-            Ok(worker::run(&run, &encoded).await?)
-        }),
-        Internal::Backup { encoded } => blocked(async {
-            let run = Run::new("backup", Timestamp::now()).with_signals()?;
-            let backups = schedule::run(&run, &encoded).await?;
+        Internal::Maintain { encoded } => blocked(async {
+            let run = Run::new("maintain", Timestamp::now()).with_signals()?.within(project.within);
+            let Some(backups) = worker::maintain(&run, &encoded).await? else { return Ok(()) };
             Output::Text.send(&backups)?;
             backups.failure().map_or(Ok(()), |failure| Err(failure.into()))
         }),

@@ -32,15 +32,12 @@ use crate::machines::daemons::{manager, service_name};
 use crate::ownership::project;
 use crate::record::Record;
 use crate::services::ServiceTarget;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub const VARIABLE: &str = "ZIRBANA_BACKUP";
+use crate::worker::{Duty, VARIABLE};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Serialize)]
-struct Scheduled {
+pub(crate) struct Scheduled {
     backend: Name,
     environment: Name,
     bucket: ExistingBucket,
@@ -95,7 +92,7 @@ pub(crate) async fn schedule(
             })
         })
         .transpose()?;
-    arrange(machine, &project(backend, environment), scheduled.as_ref()).await
+    arrange(machine, &project(backend, environment), scheduled).await
 }
 
 pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Name), project: &Project) -> Result<(), DeploymentError> {
@@ -103,7 +100,7 @@ pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Na
     arrange((connection, &resolved.home), project, None).await
 }
 
-async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<&Scheduled>) -> Result<(), DeploymentError> {
+async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<Scheduled>) -> Result<(), DeploymentError> {
     let services = manager(Machine::from(connection.clone()), home);
     let id = ServiceId::new(service_name(&format!("backup-{project}")), Scope::System);
     services.recover(&id.name, NonZero::<usize>::MIN).await?;
@@ -113,8 +110,8 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
                 id,
                 schedule: Schedule::Interval(scheduled.policy.every.into()),
                 program: engine_path(EngineHome::System).display().to_string(),
-                arguments: ["internal", "backup"].map(str::to_owned).into(),
-                environment: [(VARIABLE.to_owned(), serde_json::to_string(scheduled)?)].into(),
+                arguments: Duty::command(),
+                environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
                 working_directory: None,
                 background: false,
             };
@@ -125,8 +122,7 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
     Ok(services.apply_change(&change).await?)
 }
 
-pub async fn run(lifetime: &Run, encoded: &str) -> Result<Backups, DeploymentError> {
-    let Scheduled { backend, environment, bucket, policy, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
+pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, bucket, policy, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     if databases.is_empty() {
         return Err(BackupError::NoDatabases(environment).into());
     }
