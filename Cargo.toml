@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["cli", "crates/*/*", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "xtask"]
+members = ["cli", "crates/*/*", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -50,6 +50,7 @@ zirbana-valkey = { path = "crates/databases/valkey", version = "=0.0.0" }
 zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
 zirbana-virtual-networks = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
+zirbana-docker-tests = { path = "tests/crates/containers/docker" }
 zirbana-jobs-tests = { path = "tests/crates/messaging/jobs" }
 zirbana-placement-tests = { path = "tests/crates/infrastructure/placement" }
 zirbana-project-tests = { path = "tests/crates/definition/project" }

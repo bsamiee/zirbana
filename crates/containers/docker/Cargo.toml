@@ -81,6 +81,7 @@ proptest.workspace = true
 rstest.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros"] }
+zirbana-docker-tests.workspace = true
 
 [lints]
 workspace = true

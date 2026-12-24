@@ -1,0 +1,92 @@
+use core::fmt;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
+
+use uuid::Uuid;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub enum Object<'name> {
+    Named(&'name str),
+    Labelled(&'name str, &'name str),
+    Image(&'name str),
+}
+
+impl fmt::Display for Object<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(name) => write!(formatter, r#"{{"name":["^/?{name}$"]}}"#),
+            Self::Labelled(key, value) => write!(formatter, r#"{{"label":["{key}={value}"]}}"#),
+            Self::Image(reference) => write!(formatter, r#"{{"reference":["{reference}"]}}"#),
+        }
+    }
+}
+
+struct Keeper {
+    client: Child,
+    input: ChildStdin,
+    answers: BufReader<ChildStdout>,
+}
+
+impl Keeper {
+    fn start(engine: Option<&str>) -> io::Result<Self> {
+        const SOCKET: &str = "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock";
+        let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../crates/containers/docker/images.toml")).map_err(io::Error::other)?;
+        let image = images.remove("curl").ok_or_else(|| io::Error::other("the catalog names no curl image"))?;
+        let mut client = Command::new("docker")
+            .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--mount", SOCKET, "--entrypoint=sh", &image, "-c", include_str!("keeper.sh")])
+            .envs(engine.map(|engine| ("DOCKER_HOST", engine)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (input, output) = client.stdin.take().zip(client.stdout.take()).ok_or_else(|| io::Error::other("the keeper opened no streams"))?;
+        Ok(Self { client, input, answers: BufReader::new(output) })
+    }
+
+    fn hold(&mut self, object: Object<'_>) -> io::Result<()> {
+        let mut answer = String::new();
+        let asked = writeln!(self.input, "{object}").and_then(|()| self.answers.read_line(&mut answer));
+        match (asked, answer.trim_end()) {
+            (Ok(_), "OK") => Ok(()),
+            (asked, answer) => {
+                self.client.kill()?;
+                let mut reason = String::new();
+                self.client.stderr.take().map(|mut errors| errors.read_to_string(&mut reason)).transpose()?;
+                Err(io::Error::other(format!("nothing keeps {object}: {asked:?} {answer} {reason}")))
+            }
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn own(engine: Option<&str>, objects: &[Object<'_>]) -> io::Result<()> {
+    static KEEPERS: Mutex<BTreeMap<Option<String>, Keeper>> = Mutex::new(BTreeMap::new());
+    let engine = engine.map(str::to_owned);
+    let mut keepers = KEEPERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut keeper = match keepers.remove(&engine) {
+        Some(keeper) => keeper,
+        None => Keeper::start(engine.as_deref())?,
+    };
+    objects.iter().try_for_each(|&object| keeper.hold(object))?;
+    keepers.insert(engine, keeper);
+    Ok(())
+}
+
+pub fn named(purpose: &str) -> io::Result<String> {
+    let name = format!("{purpose}-{}", Uuid::new_v4().simple());
+    own(None, &[Object::Named(&name), Object::Image(&name)])?;
+    Ok(name)
+}
+
+pub fn docker(arguments: &[&str], input: &str) -> io::Result<String> {
+    let mut child = Command::new("docker").args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    child.stdin.take().map(|mut stdin| stdin.write_all(input.as_bytes())).transpose()?;
+    let output = child.wait_with_output()?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_ascii().to_owned();
+    if output.status.success() { Ok(text(&output.stdout)) } else { Err(io::Error::other(format!("docker {}: {}", arguments.join(" "), text(&output.stderr)))) }
+}

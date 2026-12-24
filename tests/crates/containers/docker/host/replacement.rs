@@ -11,6 +11,7 @@ use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::projects::replacement::{Handover, Member, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project};
+use zirbana_docker_tests::{Object, own};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -23,11 +24,8 @@ impl Trial {
     async fn run(purpose: &str, case: impl AsyncFnOnce(&Self) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
         let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?;
         let trial = Self { docker, project: Project::new(Namespace::new("zirbana-docker-replacement"), format!("{purpose}-{}", std::process::id())) };
-        let outcome = case(&trial).await;
-        for id in trial.held().await?.into_values().map(|(id, _)| id) {
-            trial.docker.stop_and_remove(&id).await?;
-        }
-        outcome
+        own(None, &[Object::Labelled(&trial.project.namespace.key(Label::Project), &trial.project.to_string())])?;
+        case(&trial).await
     }
 
     fn name(&self, name: &str) -> String { self.project.container_name(name) }

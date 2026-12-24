@@ -6,7 +6,7 @@ use zirbana_virtual_networks::networks::{Network, NetworkSpec, Networks, SubnetS
 use zirbana_virtual_networks::peerings::{PeeringState, Peerings};
 use zirbana_virtual_networks::routes::{NextHop, RouteChange, Routes};
 
-use crate::cloud::{Cloud, ready};
+use crate::cloud::{ready, started};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -21,7 +21,7 @@ async fn network(networks: &Networks, owner: &str, range: &str, subnet: &str) ->
 
 #[tokio::test]
 async fn peered_networks_route_to_each_other_until_the_route_and_the_peering_are_removed() -> Result<(), Box<dyn Error>> {
-    let (_cloud, config) = Cloud::start().await?;
+    let config = started().await?;
     let networks = Networks::from(aws::Networks::new(config));
     let (left, subnet) = network(&networks, "shop", "10.20.0.0/16", "10.20.1.0/24").await?;
     let (right, _) = network(&networks, "warehouse", "10.30.0.0/16", "10.30.1.0/24").await?;
