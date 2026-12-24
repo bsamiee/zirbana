@@ -9,18 +9,17 @@ use croner::{Cron, CronPattern, Weekday};
 use futures::future;
 use hmac_sha256::Hash;
 use itertools::{Either, Itertools, iproduct};
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use nonempty_collections::NEVec;
-use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::Entry;
 
 use crate::errors::{Field, ServiceError};
-use crate::manager::ServiceManager;
-use crate::plan::{Action, Change, action};
-use crate::service::{FileKind, ServiceId, grouped};
-use crate::status::ProcessState;
-use crate::supervision::{Scope, Start};
+use crate::manager::{Manager, ServiceManager};
+use crate::plan::{Action, Change};
+use crate::service::{ServiceId, grouped};
+use crate::status::{ProcessState, ServiceStatus};
+use crate::supervision::Start;
+use crate::{launchd, systemd};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -43,20 +42,6 @@ pub struct ScheduledService {
     pub environment: BTreeMap<String, String>,
     pub working_directory: Option<PathBuf>,
     pub background: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScheduleStatus {
-    pub active: bool,
-    pub enabled: Option<bool>,
-    pub next: Option<Timestamp>,
-    pub last: Option<Timestamp>,
-    pub last_run: ProcessState,
-}
-
-impl ScheduleStatus {
-    #[must_use]
-    pub const fn is_armed(&self) -> bool { self.active && !matches!(self.enabled, Some(false)) }
 }
 
 impl ScheduledService {
@@ -148,38 +133,33 @@ impl Recurrence {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
-    pub fn schedule_files(&self, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> { self.manager.native().schedule_files(self, scheduled) }
+    pub fn schedule_files(&self, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+        match self.manager {
+            Manager::Launchd => launchd::schedule(self, scheduled),
+            Manager::Systemd => systemd::schedule(self, scheduled),
+        }
+    }
+
+    pub fn schedule_change(&self, scheduled: &ScheduledService, held: &BTreeMap<PathBuf, Entry>, status: Option<&ServiceStatus>) -> Result<Change, ServiceError> {
+        let files = self.schedule_files(scheduled)?;
+        let modified = self.owned_paths(&scheduled.id).iter().any(|path| held.get(path) != files.get(path));
+        Ok(Change::new(scheduled.id.clone(), Action::of(Start::Login, status.map(ServiceStatus::is_armed), modified, false, files)))
+    }
 
     pub async fn plan_schedule(&self, scheduled: &ScheduledService) -> Result<Change, ServiceError> {
         let (held, status) = self.observe_schedule(&scheduled.id).await?;
         self.schedule_change(scheduled, &held, status.as_ref())
     }
 
-    pub fn schedule_change(&self, scheduled: &ScheduledService, held: &BTreeMap<PathBuf, Entry>, status: Option<&ScheduleStatus>) -> Result<Change, ServiceError> {
-        let files = self.schedule_files(scheduled)?;
-        let changed = self.owned_paths(&scheduled.id, true).iter().any(|path| held.get(path) != files.get(path));
-        Ok(Change { service: scheduled.id.clone(), action: action(Start::Login, status.map(ScheduleStatus::is_armed), changed, files), upload: None, readiness: None })
-    }
-
     pub async fn plan_schedule_removal(&self, id: ServiceId) -> Result<Change, ServiceError> {
-        let paths = self.owned_paths(&id, true).into_iter().collect::<BTreeSet<_>>();
         let (held, status) = self.observe_schedule(&id).await?;
-        let present = paths.iter().any(|path| held.contains_key(path)) || status.is_some_and(|status| status.active || status.enabled == Some(true) || status.last_run != ProcessState::NotLoaded);
-        Ok(Change { service: id, action: if present { Action::Remove(paths) } else { Action::Unchanged }, upload: None, readiness: None })
+        let paths = self.owned_paths(&id).into_iter().collect::<BTreeSet<_>>();
+        let present = paths.iter().any(|path| held.contains_key(path)) || status.is_some_and(|status| status.is_active() || status.enabled == Some(true) || status.process != ProcessState::NotLoaded);
+        Ok(Change::new(id, if present { Action::Remove(paths) } else { Action::Unchanged }))
     }
 
-    pub async fn schedule_status(&self, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError> {
-        match self.connect(scope, Privilege::User).await? {
-            Some(supervisor) => supervisor.schedule(name).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    #[must_use]
-    pub fn schedule_paths(&self, id: &ServiceId) -> Vec<PathBuf> { self.owned_paths(id, true).into_iter().filter(|path| FileKind::of(path) != Some(FileKind::Environment)).collect() }
-
-    async fn observe_schedule(&self, id: &ServiceId) -> Result<(BTreeMap<PathBuf, Entry>, Option<ScheduleStatus>), ServiceError> {
-        let (held, status) = future::join(self.read_units(id.scope, &id.name), self.schedule_status(id.scope, &id.name)).await;
+    async fn observe_schedule(&self, id: &ServiceId) -> Result<(BTreeMap<PathBuf, Entry>, Option<ServiceStatus>), ServiceError> {
+        let (held, status) = future::join(self.read_units(id.scope, &id.name), self.status(id.scope, &id.name)).await;
         Ok((held?, status?))
     }
 }

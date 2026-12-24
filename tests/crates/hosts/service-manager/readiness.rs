@@ -74,9 +74,8 @@ async fn tcp_readiness_preserves_connection_refused_until_its_deadline() -> Resu
     let outcome = time::timeout(Duration::from_secs(3), wait(&Machine::Local, Scope::User, NAME, &ready)).await?;
     assert_matches!(
         outcome,
-        Err(ServiceError::NotReady { service, within: elapsed, source })
-            if service == NAME && elapsed == within && matches!(source.as_ref(), CheckError::Connect { check: Check::Tcp(attempted), source }
-                if *attempted == port && source.kind() == ErrorKind::ConnectionRefused)
+        Err(ServiceError::NotReady { service, check: Check::Tcp(attempted), within: elapsed, source })
+            if service == NAME && attempted == port && elapsed == within && matches!(source.as_ref(), CheckError::Connect(source) if source.kind() == ErrorKind::ConnectionRefused)
     );
     assert!(started.elapsed() >= within);
     Ok(())
@@ -134,12 +133,11 @@ async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_respons
     served?;
     assert!(started.elapsed() >= within);
     let failure = outcome.err().ok_or_else(|| io::Error::other("an unanswered request passed readiness"))?;
-    let ServiceError::NotReady { service, within: elapsed, source } = failure else { return Err(failure.into()) };
-    assert_eq!((service.as_str(), elapsed), (NAME, within));
+    let ServiceError::NotReady { service, check: attempted, within: elapsed, source } = failure else { return Err(failure.into()) };
+    assert_eq!((service.as_str(), attempted, elapsed), (NAME, check, within));
     match completed {
-        None => assert_matches!(source.as_ref(), CheckError::Stalled { check: attempted, within: remaining } if *attempted == check && *remaining == elapsed),
-        Some((_, received, diagnostic)) =>
-            assert_matches!(source.as_ref(), CheckError::Answered { check: attempted, status, body } if *attempted == check && status.as_u16() == received && body == diagnostic),
+        None => assert_matches!(source.as_ref(), CheckError::Stalled),
+        Some((_, received, diagnostic)) => assert_matches!(source.as_ref(), CheckError::Answered { status, body } if status.as_u16() == received && body == diagnostic),
     }
     Ok(())
 }
@@ -196,7 +194,7 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
     let _reaped = DropGuard::dismiss(cleanup);
     assert_matches!(
         outcome?,
-        Err(ServiceError::NotReady { service, within: elapsed, source }) if service == NAME && elapsed == within
+        Err(ServiceError::NotReady { service, within: elapsed, source, .. }) if service == NAME && elapsed == within
             && matches!(source.as_ref(), CheckError::Machine(MachineError::Command { source: CommandError { command: failed, status: ExitStatus::Exited(17), stderr }, .. })
                 if failed.contains("/bin/sh") && failed.contains(script_name) && stderr == "index is rebuilding\n")
     );

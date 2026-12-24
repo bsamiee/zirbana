@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use futures::future::{OptionFuture, join_all};
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Serialize;
 use validated::Validated;
@@ -54,12 +55,20 @@ pub struct ServiceStatus {
     pub restarts: Option<u32>,
     pub needs_reload: bool,
     pub masked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<Timestamp>,
     pub fragment: Option<PathBuf>,
     pub drop_ins: Vec<PathBuf>,
 }
 
 impl ServiceStatus {
-    pub(crate) const fn is_active(&self) -> bool { matches!(self.active, Some(ActiveState::Active | ActiveState::Activating | ActiveState::Reloading)) }
+    #[must_use]
+    pub fn is_active(&self) -> bool { self.active.map_or(self.process != ProcessState::NotLoaded, |state| matches!(state, ActiveState::Active | ActiveState::Activating | ActiveState::Reloading)) }
+
+    #[must_use]
+    pub fn is_armed(&self) -> bool { self.is_active() && self.enabled != Some(false) }
 }
 
 #[derive(Debug, Default)]
@@ -74,11 +83,8 @@ pub struct Observation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
-    pub async fn status(&self, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError> {
-        match self.connect(scope, Privilege::User).await? {
-            Some(supervisor) => supervisor.status(name).await,
-            None => Ok(ServiceStatus::default()),
-        }
+    pub async fn status(&self, scope: Scope, name: &str) -> Result<Option<ServiceStatus>, ServiceError> {
+        OptionFuture::from(self.connect(scope, Privilege::User).await?.as_deref().map(|supervisor| supervisor.status(name))).await.transpose()
     }
 
     pub async fn observe(&self, prefix: &str, services: &[Service]) -> Result<Observation, NEVec<ServiceError>> {
@@ -94,7 +100,7 @@ impl ServiceManager {
             let (files, supervisor) = (files?, supervisor?);
             let observed = Observation { digests: iter::chain(held?, stated?).collect(), ..Observation::default() };
             let Some(supervisor) = supervisor else { return Ok(Observation { files, offline: BTreeSet::from([scope]), ..observed }) };
-            let units = files.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Service | FileKind::PropertyList)));
+            let units = files.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Service | FileKind::Plist)));
             let installed = units.filter_map(|path| path.file_stem()?.to_str().map(str::to_owned)).collect();
             let limited = scope == Scope::User && wanted().any(|service| service.limits.files.is_some());
             let limit = OptionFuture::from(limited.then(|| supervisor.open_file_limit()));

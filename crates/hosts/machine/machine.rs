@@ -74,7 +74,8 @@ impl Machine {
         }
     }
 
-    pub(crate) fn malformed(&self, subject: impl Into<String>, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
+    #[must_use]
+    pub fn malformed(&self, subject: impl Into<String>, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
         MachineError::Malformed { host: self.host().into_owned(), subject: subject.into(), source }
     }
 

@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -7,27 +6,26 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use futures::{StreamExt, future};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf};
 use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{self, PrimaryHeader};
-use zbus::{Connection, DeserializeDict, DynamicType, MatchRule, Message, MessageStream, OwnedObjectPath, Type};
+use zbus::proxy::CacheProperties;
+use zbus::{DeserializeDict, MatchRule, Message, MessageStream, OwnedObjectPath, Type};
+use zbus_systemd::systemd1::ManagerProxy;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_terminal::process::{ExitStatus, Process};
 
 use crate::errors::ServiceError;
 use crate::manager::{Control, Supervisor};
-use crate::schedule::ScheduleStatus;
 use crate::status::{ActiveState, ProcessState, ServiceStatus};
-use crate::supervision::{Scope, Signal};
+use crate::supervision::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const NAME: &str = "org.freedesktop.systemd1";
-
-const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -74,11 +72,9 @@ impl ReadHalf for Reader {
 
 impl Reader {
     async fn fill(&mut self, held: &mut Vec<u8>, length: usize) -> io::Result<()> {
-        while let Some(missing) = length.checked_sub(held.len()).and_then(NonZero::new) {
-            let read = (&mut self.0).take(u64::try_from(missing.get()).unwrap_or(u64::MAX)).read_buf(held).await?;
-            (read > 0).ok_or(ErrorKind::UnexpectedEof)?;
-        }
-        Ok(())
+        let start = held.len();
+        held.resize(length.max(start), 0);
+        self.0.read_exact(held.split_at_mut(start).1).await.map(drop)
     }
 }
 
@@ -159,6 +155,8 @@ impl From<Unit> for ServiceStatus {
             restarts: unit.restarts,
             needs_reload: unit.need_daemon_reload,
             masked: unit.load_state == "masked",
+            next: unit.next(),
+            last: unit.last_trigger.and_then(instant),
             fragment: Some(unit.fragment_path).filter(|path| !path.is_empty()).map(PathBuf::from),
             drop_ins: unit.drop_in_paths,
         }
@@ -167,13 +165,13 @@ impl From<Unit> for ServiceStatus {
 
 // --- [MANAGER]
 
-pub(super) struct Bus {
-    connection: Connection,
+pub(crate) struct Bus {
+    manager: ManagerProxy<'static>,
     scope: Scope,
 }
 
 impl Bus {
-    pub(super) async fn connect(machine: &Machine, scope: Scope, privilege: Privilege) -> Result<Option<Self>, ServiceError> {
+    pub(crate) async fn connect(machine: &Machine, scope: Scope, privilege: Privilege) -> Result<Option<Self>, ServiceError> {
         const PRIVATE: u8 = b'p';
         const OFFLINE: ExitStatus = ExitStatus::Exited(3);
         const BRIDGE: &str = r#"
@@ -187,30 +185,33 @@ impl Bus {
             let ended = bridge.output(tokio::io::empty()).await?;
             return if ended.status == OFFLINE { Ok(None) } else { Ok(machine.require_success(ended, || "systemd-stdio-bridge".to_owned()).map(|_| None)?) };
         };
-        let builder = Builder::socket(Bridge(bridge));
-        let connection = if route == PRIVATE { builder.p2p() } else { builder }.build().await.map_err(failed("answer its message interface"))?;
-        Ok(Some(Self { connection, scope }))
-    }
-
-    async fn call(&self, member: &'static str, body: &(impl serde::Serialize + DynamicType + Sync)) -> zbus::Result<Message> {
-        self.connection.call_method(Some(NAME), "/org/freedesktop/systemd1", Some(MANAGER), member, body).await
+        let connecting = async {
+            let builder = Builder::socket(Bridge(bridge));
+            let connection = if route == PRIVATE { builder.p2p() } else { builder }.build().await?;
+            ManagerProxy::builder(&connection).cache_properties(CacheProperties::No).build().await
+        };
+        Ok(Some(Self { manager: connecting.await.map_err(failed("answer its message interface"))?, scope }))
     }
 
     async fn unit(&self, unit: &str) -> Result<Unit, ServiceError> {
         let read = async {
-            let path = self.call("LoadUnit", &(unit,)).await?.body().deserialize::<OwnedObjectPath>()?;
-            self.connection.call_method(Some(NAME), path.as_ref(), Some("org.freedesktop.DBus.Properties"), "GetAll", &("",)).await?.body().deserialize()
+            let path = self.manager.load_unit(unit.to_owned()).await?;
+            self.manager.inner().connection().call_method(Some(NAME), path.as_ref(), Some("org.freedesktop.DBus.Properties"), "GetAll", &("",)).await?.body().deserialize()
         };
         read.await.map_err(failed(format!("read {unit}")))
     }
 
-    async fn job(&self, member: &'static str, unit: &str) -> Result<(), ServiceError> {
+    async fn job(&self, operation: Operation, unit: &str) -> Result<(), ServiceError> {
         const PENDING: NonZero<usize> = NonZero::new(256).unwrap();
-        let operation = || format!("run {member} on {unit}");
         let run = async {
-            let ended = MatchRule::builder().msg_type(message::Type::Signal).interface(MANAGER).member("JobRemoved").arg(2, unit).build()?;
-            let mut ended = MessageStream::for_match_rule(ended, &self.connection, Some(PENDING)).await?;
-            let queued = self.call(member, &(unit, "replace")).await?.body().deserialize::<OwnedObjectPath>()?;
+            let (manager, name, mode) = (self.manager.inner(), unit.to_owned(), "replace".to_owned());
+            let rule = MatchRule::builder().msg_type(message::Type::Signal).interface(manager.interface()).member("JobRemoved").arg(2, unit).build()?;
+            let mut ended = MessageStream::for_match_rule(rule, manager.connection(), Some(PENDING)).await?;
+            let queued = match operation {
+                Operation::Start => self.manager.start_unit(name, mode).await,
+                Operation::Restart => self.manager.restart_unit(name, mode).await,
+                Operation::Stop => self.manager.stop_unit(name, mode).await,
+            }?;
             while let Some(signal) = ended.next().await {
                 let (_, job, _, result) = signal?.body().deserialize::<(u32, OwnedObjectPath, String, String)>()?;
                 if job == queued {
@@ -219,127 +220,98 @@ impl Bus {
             }
             Err(io::Error::from(ErrorKind::UnexpectedEof).into())
         };
-        match run.await {
-            Ok(result) if matches!(result.as_str(), "done" | "skipped") => Ok(()),
-            Ok(result) => {
-                let status = self.unit(unit).await?;
-                Err(ServiceError::Job { operation: operation(), result, cause: status.result.clone().unwrap_or_default(), process: status.process() })
-            }
-            Err(source) => Err(failed(operation())(source)),
+        let result = run.await.map_err(failed(format!("{operation} {unit}")))?;
+        if matches!(result.as_str(), "done" | "skipped") {
+            return Ok(());
         }
+        let status = self.unit(unit).await?;
+        Err(ServiceError::Job { operation: format!("{operation} {unit}"), result, process: status.process(), cause: status.result.unwrap_or_default() })
     }
 
     async fn reset(&self, unit: &str, always: bool) -> Result<(), ServiceError> {
         if always || self.unit(unit).await?.active() == ActiveState::Failed {
-            loaded(self.call("ResetFailedUnit", &(unit,)).await).map_err(failed(format!("reset {unit}")))?;
+            match self.manager.reset_failed_unit(unit.to_owned()).await {
+                Err(absent) if is_unloaded(&absent) => (),
+                reset => reset.map_err(failed(format!("reset {unit}")))?,
+            }
         }
         Ok(())
     }
 }
 
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+enum Operation {
+    Start,
+    Restart,
+    Stop,
+}
+
 #[async_trait]
 impl Supervisor for Bus {
     async fn services(&self, prefix: &str, installed: BTreeSet<String>) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
-        type Listed = (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
-        let pattern = format!("{prefix}*.service");
-        let listing = async { self.call("ListUnitsByPatterns", &(Vec::<&str>::new(), [pattern.as_str()].as_slice())).await?.body().deserialize::<Vec<Listed>>() };
-        let listed = listing.await.map_err(failed("list its services"))?;
+        let listed = self.manager.list_units_by_patterns(Vec::new(), vec![format!("{prefix}*.service")]).await.map_err(failed("list its services"))?;
         let names = listed.into_iter().filter_map(|(unit, ..)| unit.strip_suffix(".service").map(str::to_owned)).chain(installed).collect::<BTreeSet<_>>();
         let read = names.into_iter().map(async |name| self.status(&name).await.map(|status| (name, status)));
         future::join_all(read).await.into_iter().collect()
     }
 
-    async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError> { self.unit(&format!("{name}.service")).await.map(ServiceStatus::from) }
-
-    async fn schedule(&self, name: &str) -> Result<ScheduleStatus, ServiceError> {
-        let timer = format!("{name}.timer");
-        let (scheduled, run) = future::join(self.unit(&timer), self.status(name)).await;
-        let (scheduled, run) = (scheduled?, run?);
-        Ok(ScheduleStatus {
-            active: scheduled.active() == ActiveState::Active,
-            enabled: Some(scheduled.enabled() == Some(true)),
-            next: scheduled.next(),
-            last: scheduled.last_trigger.filter(|&time| time > 0).and_then(instant),
-            last_run: run.process,
-        })
+    async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError> {
+        let (service, timer) = (format!("{name}.service"), format!("{name}.timer"));
+        let (service, timer) = future::join(self.unit(&service), self.unit(&timer)).await;
+        let (service, timer) = (service?, timer?);
+        let (process, restarts) = (service.process(), service.restarts);
+        Ok(ServiceStatus { process, restarts, ..ServiceStatus::from(if timer.load_state == "not-found" { service } else { timer }) })
     }
 
     async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> {
-        #[derive(DeserializeDict, Type)]
-        #[zbus(signature = "a{sv}")]
-        struct Defaults {
-            #[zbus(rename = "DefaultLimitNOFILE")]
-            files: u64,
-        }
-        let reading = async { self.connection.call_method(Some(NAME), "/org/freedesktop/systemd1", Some("org.freedesktop.DBus.Properties"), "GetAll", &(MANAGER,)).await?.body().deserialize() };
-        let Defaults { files } = reading.await.map_err(failed("read its limits"))?;
+        let files = self.manager.default_limit_nofile().await.map_err(failed("read its limits"))?;
         Ok(Some(files).filter(|&files| files < u64::MAX))
     }
 
-    async fn reload(&self) -> Result<(), ServiceError> { self.call("Reload", &()).await.map(drop).map_err(failed("reload its units")) }
+    async fn reload(&self) -> Result<(), ServiceError> { self.manager.reload().await.map_err(failed("reload its units")) }
 
     async fn start(&self, name: &str, timer: bool, restart: bool) -> Result<(), ServiceError> {
-        let unit = unit_name(name, timer);
+        let unit = format!("{name}.{}", if timer { "timer" } else { "service" });
         self.reset(&unit, restart).await?;
-        self.job(if restart { "RestartUnit" } else { "StartUnit" }, &unit).await
+        self.job(if restart { Operation::Restart } else { Operation::Start }, &unit).await
     }
 
-    async fn stop(&self, name: &str, timer: bool, retired: bool) -> Result<(), ServiceError> {
-        for unit in [timer.then(|| unit_name(name, true)), Some(unit_name(name, false))].into_iter().flatten() {
-            match self.job("StopUnit", &unit).await {
+    async fn stop(&self, name: &str, retired: bool) -> Result<(), ServiceError> {
+        let (timer, service) = (format!("{name}.timer"), format!("{name}.service"));
+        for unit in [&timer, &service] {
+            match self.job(Operation::Stop, unit).await {
                 Err(ServiceError::Bus { source, .. }) if is_unloaded(&source) => (),
                 stopped => stopped?,
             }
             if retired {
-                if timer {
-                    drop(self.call("CleanUnit", &(&unit, ["state"].as_slice())).await);
-                }
-                self.reset(&unit, false).await?;
+                self.reset(unit, false).await?;
             }
+        }
+        if retired {
+            drop(self.manager.clean_unit(timer, vec!["state".to_owned()]).await);
         }
         Ok(())
     }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
-        let unit = unit_name(name, false);
-        let changed = match action {
+        let unit = format!("{name}.service");
+        let enrolled = failed(format!("change the enrollment of {unit} in {} scope", self.scope));
+        match action {
             Control::Start | Control::Restart => return self.start(name, false, action == Control::Restart).await,
-            Control::Stop => return self.job("StopUnit", &unit).await,
-            Control::Signal(signal) => return self.call("KillUnit", &(&unit, "main", number(signal))).await.map(drop).map_err(failed(format!("signal {unit}"))),
-            Control::Enable => self.call("EnableUnitFiles", &([unit.as_str()].as_slice(), false, true)).await,
-            Control::Disable => self.call("DisableUnitFiles", &([unit.as_str()].as_slice(), false)).await,
-        };
-        changed.map_err(failed(format!("change the enrollment of {unit} in {} scope", self.scope)))?;
+            Control::Stop => return self.job(Operation::Stop, &unit).await,
+            Control::Signal(signal) => return self.manager.kill_unit(unit.clone(), "main".to_owned(), signal as i32).await.map_err(failed(format!("signal {unit}"))),
+            Control::Enable => self.manager.enable_unit_files(vec![unit], false, true).await.map(drop).map_err(enrolled)?,
+            Control::Disable => self.manager.disable_unit_files(vec![unit], false).await.map(drop).map_err(enrolled)?,
+        }
         self.reload().await
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn unit_name(name: &str, timer: bool) -> String { format!("{name}.{}", if timer { "timer" } else { "service" }) }
-
 fn failed(operation: impl Into<String>) -> impl FnOnce(zbus::Error) -> ServiceError { move |source| ServiceError::Bus { operation: operation.into(), source: Box::new(source) } }
 
 fn is_unloaded(failure: &zbus::Error) -> bool { matches!(failure, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit") }
 
-fn loaded(reply: zbus::Result<Message>) -> zbus::Result<()> {
-    match reply {
-        Err(absent) if is_unloaded(&absent) => Ok(()),
-        reply => reply.map(drop),
-    }
-}
-
-fn instant(microseconds: u64) -> Option<Timestamp> { Timestamp::UNIX_EPOCH.checked_add(SignedDuration::try_from(Duration::from_micros(microseconds)).ok()?).ok() }
-
-const fn number(signal: Signal) -> i32 {
-    match signal {
-        Signal::Hup => 1,
-        Signal::Int => 2,
-        Signal::Quit => 3,
-        Signal::Kill => 9,
-        Signal::Usr1 => 10,
-        Signal::Usr2 => 12,
-        Signal::Term => 15,
-        Signal::Winch => 28,
-    }
-}
+fn instant(microseconds: u64) -> Option<Timestamp> { i64::try_from(microseconds).ok().and_then(|time| Timestamp::from_microsecond(time).ok()).filter(|time| *time > Timestamp::UNIX_EPOCH) }

@@ -68,7 +68,7 @@ impl<'home> Job<'home> {
 
     async fn bootstrap(&self, file: &Path) -> io::Result<()> { succeeded(launchctl([OsStr::new("bootstrap"), OsStr::new(&self.domain), file.as_os_str()]).await?).map(drop) }
 
-    async fn status(&self) -> io::Result<ProcessState> { Ok(self.services.status(Scope::User, &self.label).await.map_err(io::Error::other)?.process) }
+    async fn status(&self) -> io::Result<ProcessState> { Ok(self.services.status(Scope::User, &self.label).await.map_err(io::Error::other)?.unwrap_or_default().process) }
 
     async fn settled(&self, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> { settled(&self.services, Scope::User, &self.label, holds).await }
 

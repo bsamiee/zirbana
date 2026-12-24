@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
@@ -24,7 +23,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Change;
-use zirbana_service_manager::supervision::Logs;
+use zirbana_service_manager::supervision::{Logs, Start};
 use zirbana_service_manager::{InstalledService, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
 
 use crate::application::image::evaluator;
@@ -64,7 +63,7 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> { coll
 
 pub(crate) async fn collect_if_due(folder: &Path, bound: NonZero<usize>) {
     let home = EngineHome::User(folder);
-    let timer = manager(Machine::Local, folder).schedule_status(zirbana_service_manager::supervision::Scope::User, &service_name(home)).await.unwrap_or_else(|failure| {
+    let timer = manager(Machine::Local, folder).status(zirbana_service_manager::supervision::Scope::User, &service_name(home)).await.unwrap_or_else(|failure| {
         tracing::warn!(error = %Report::new(failure), "could not observe the cleanup timer");
         None
     });
@@ -247,24 +246,23 @@ pub fn service_name(home: EngineHome<'_>) -> String { crate::machines::daemons::
 pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<ScheduledService, ServiceError> {
     let id = ServiceId::new(service_name(home), scope_of(home.scope()));
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string())));
-    let units = services.schedule_paths(&id);
-    let (retired, owned) = match services.manager {
+    let unit = services.unit_path(&id, Start::Login);
+    let (script, owned) = match services.manager {
         Manager::Launchd => (
-            r#"rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0""#,
-            units.into_iter().chain([services.log_path(&id), home.path(Location::Directory(Directory::Logs)), home.path(Location::Data)]).collect::<Vec<_>>(),
+            r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#,
+            vec![unit, services.log_path(&id), home.path(Location::Directory(Directory::Logs)), home.path(Location::Data)],
         ),
         Manager::Systemd => (
-            r#"systemctl "$1" stop "$0.timer"; systemctl "$1" clean --what=state "$0.timer"; rm -f "$2" "$3" "$4"; exec systemctl "$1" daemon-reload"#,
-            iter::chain([PathBuf::from(format!("--{}", home.scope()))], units).collect(),
+            r#"test -e "$4" || { systemctl "$1" disable --now "$0.timer"; systemctl "$1" clean --what=state "$0.timer"; rm -f "$2" "$3"; exec systemctl "$1" daemon-reload; }; shift 3; exec "$@""#,
+            vec![PathBuf::from(format!("--{}", home.scope())), unit.with_extension("timer"), unit],
         ),
     };
-    let script = format!(r#"test -e "$5" || {{ {retired}; }}; shift 4; exec "$@""#);
     let selection = match home {
         EngineHome::User(folder) => vec!["--home".to_owned(), text(folder)?],
         EngineHome::System => vec!["--system".to_owned()],
     };
     let paths = owned.iter().map(PathBuf::as_path).chain([engine_path(home).as_path()]).map(text).collect::<Result<Vec<_>, _>>()?;
-    let arguments = ["-c".to_owned(), script, id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
+    let arguments = ["-c".to_owned(), script.to_owned(), id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
     let every = core::time::Duration::from_mins(INTERVAL_MINUTES.into());
     Ok(ScheduledService { id, schedule: Schedule::Interval(every), program: "/bin/sh".to_owned(), arguments, environment: BTreeMap::new(), working_directory: None, background: true })
 }

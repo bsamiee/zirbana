@@ -2,32 +2,32 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use tokio::time;
-use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
+use zirbana_machine::{Machine, MachineError};
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
-use super::property_list::exit_timeout;
+use super::exit_timeout;
 use crate::errors::ServiceError;
 use crate::manager::{Control, ServiceManager, Supervisor};
-use crate::schedule::ScheduleStatus;
 use crate::service::ServiceId;
 use crate::status::{ProcessState, ServiceStatus};
 use crate::supervision::{Scope, Start};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Domain<'manager> {
+pub(crate) struct Domain<'manager> {
     manager: &'manager ServiceManager,
     scope: Scope,
     name: String,
 }
 
 impl<'manager> Domain<'manager> {
-    pub(super) async fn connect(manager: &'manager ServiceManager, scope: Scope) -> Result<Self, ServiceError> {
+    pub(crate) async fn connect(manager: &'manager ServiceManager, scope: Scope) -> Result<Self, ServiceError> {
         const USER: &str = r#"uid=$(id -u) && if launchctl print "gui/$uid" >/dev/null 2>&1; then printf 'gui/%s' "$uid"; else printf 'user/%s' "$uid"; fi"#;
         let name = match scope {
             Scope::System => "system".to_owned(),
@@ -56,7 +56,7 @@ impl<'manager> Domain<'manager> {
             let process = pid.parse::<NonZero<u32>>().ok().map(|running| ProcessState::Running { pid: running }).or_else(|| ended().map(ProcessState::Ended));
             Some((label.to_owned(), process?))
         };
-        listed.lines().skip(1).map(|line| job(line).ok_or_else(|| ServiceError::Listing { line: line.to_owned() })).collect()
+        listed.lines().skip(1).map(|line| job(line).ok_or_else(|| self.manager.machine.malformed(format!("launchd job `{line}`"), None).into())).collect()
     }
 
     async fn disabled(&self) -> Result<BTreeSet<String>, ServiceError> {
@@ -68,35 +68,30 @@ impl<'manager> Domain<'manager> {
     async fn unload(&self, service: &str) -> Result<(), ServiceError> {
         const GRACE: Duration = Duration::from_secs(10);
         const ABSENT: [ExitStatus; 3] = [ExitStatus::Exited(3), ExitStatus::Exited(112), ExitStatus::Exited(113)];
-        const USAGE: ExitStatus = ExitStatus::Exited(64);
         const IN_PROGRESS: ExitStatus = ExitStatus::Exited(36);
+        let within = self.lists(service).await?.values().filter_map(|list| exit_timeout(list)).max().unwrap_or(GRACE).saturating_add(GRACE);
+        let arguments = ["bootout", &self.target(service)];
+        let leaving = async {
+            match self.run(&arguments).await? {
+                output if ABSENT.contains(&output.status) => return Ok(()),
+                output if output.status == IN_PROGRESS => (),
+                output => drop(self.success(&arguments, output)?),
+            }
+            for delay in ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(within / 20).without_max_times().build() {
+                if !self.jobs().await?.contains_key(service) {
+                    break;
+                }
+                time::sleep(delay).await;
+            }
+            Ok(())
+        };
+        time::timeout(within, leaving).await.map_err(|_| MachineError::Timeout { host: self.manager.machine.host().into_owned(), operation: format!("launchctl {}", arguments.join(" ")) })?
+    }
+
+    async fn lists(&self, service: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, ServiceError> {
         let id = ServiceId::new(service.to_owned(), self.scope);
         let lists = [Start::Login, Start::Manual].map(|start| self.manager.unit_path(&id, start));
-        let held = self.manager.machine.read_all(lists.iter().map(AsRef::as_ref), self.scope.into()).await?;
-        let within = held.values().filter_map(|list| exit_timeout(list)).max().unwrap_or(GRACE).saturating_add(GRACE);
-        let target = self.target(service);
-        let leaving = async {
-            let (plain, waiting) = (["bootout", &target], ["bootout", "--wait", &target]);
-            let (arguments, output, waited) = match self.run(&waiting).await? {
-                output if output.status == USAGE => (plain.as_slice(), self.run(&plain).await?, false),
-                output => (waiting.as_slice(), output, true),
-            };
-            match output.status {
-                ExitStatus::Exited(0) if waited => Ok(()),
-                ExitStatus::Exited(0) | IN_PROGRESS => {
-                    for delay in ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(within / 20).without_max_times().build() {
-                        if !self.jobs().await?.contains_key(service) {
-                            break;
-                        }
-                        time::sleep(delay).await;
-                    }
-                    Ok(())
-                }
-                status if ABSENT.contains(&status) => Ok(()),
-                _ => self.success(arguments, output).map(drop),
-            }
-        };
-        time::timeout(within, leaving).await.map_err(|_| ServiceError::Stalled { action: format!("launchctl bootout {target}"), within })?
+        Ok(self.manager.machine.read_all(lists.iter().map(AsRef::as_ref), self.scope.into()).await?)
     }
 }
 
@@ -116,18 +111,7 @@ impl Supervisor for Domain<'_> {
 
     async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError> { Ok(ServiceStatus { process: self.jobs().await?.remove(name).unwrap_or_default(), ..ServiceStatus::default() }) }
 
-    async fn schedule(&self, name: &str) -> Result<ScheduleStatus, ServiceError> {
-        let last_run = self.status(name).await?.process;
-        Ok(ScheduleStatus { active: last_run != ProcessState::NotLoaded, last_run, ..ScheduleStatus::default() })
-    }
-
-    async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> { Ok(None) }
-
-    async fn reload(&self) -> Result<(), ServiceError> { Ok(()) }
-
     async fn start(&self, name: &str, _: bool, restart: bool) -> Result<(), ServiceError> {
-        let id = ServiceId::new(name.to_owned(), self.scope);
-        let lists = [Start::Login, Start::Manual].map(|start| self.manager.unit_path(&id, start));
         let machine = &self.manager.machine;
         machine.exec(["mkdir", "-p", "--"].map(OsStr::new).into_iter().chain([self.manager.folders(self.scope).logs.as_os_str()]), &[], self.scope.into()).await?;
         if self.disabled().await?.contains(name) {
@@ -138,12 +122,13 @@ impl Supervisor for Domain<'_> {
             ProcessState::NotLoaded => (),
             ProcessState::Running { .. } | ProcessState::Ended(_) => self.unload(name).await?,
         }
-        let held = machine.read_all(lists.iter().map(AsRef::as_ref), self.scope.into()).await?;
-        let list = lists.iter().find(|list| held.contains_key(*list)).unwrap_or(&lists[0]);
+        let agent = self.manager.unit_path(&ServiceId::new(name.to_owned(), self.scope), Start::Login);
+        let held = self.lists(name).await?;
+        let list = if held.contains_key(&agent) { &agent } else { held.keys().next().unwrap_or(&agent) };
         Ok(machine.exec(["launchctl", "bootstrap", &self.name].map(OsStr::new).into_iter().chain([list.as_os_str()]), &[], self.scope.into()).await.map(drop)?)
     }
 
-    async fn stop(&self, name: &str, _: bool, _: bool) -> Result<(), ServiceError> { self.unload(name).await }
+    async fn stop(&self, name: &str, _: bool) -> Result<(), ServiceError> { self.unload(name).await }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
         const UNLOADED: ExitStatus = ExitStatus::Exited(113);

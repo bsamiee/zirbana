@@ -34,7 +34,7 @@ use zirbana_placement::scheduling::{Evidence, Limits};
 use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
-use zirbana_service_manager::{FileKind, Manager, ProcessState, ScheduleStatus, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::{ActiveState, FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -121,7 +121,7 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
         };
         Some((path.clone(), entry))
     });
-    let status = active.map(|active| ScheduleStatus { active, enabled: Some(active), ..ScheduleStatus::default() });
+    let status = active.map(|active| ServiceStatus { active: Some(if active { ActiveState::Active } else { ActiveState::Inactive }), enabled: Some(active), ..ServiceStatus::default() });
     let change = services.schedule_change(&timer(&services, home)?, &held.collect(), status.as_ref())?;
     let install = Installation { version: env!("CARGO_PKG_VERSION").to_owned(), differs: engine == Action::Write, timer: change };
     let wanted = match expected {

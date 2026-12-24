@@ -75,7 +75,7 @@ async fn a_unit_starts_once_returns_from_drift_and_a_failed_change_and_leaves_no
     let (container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let web = sleeper(scope, "600");
-    let status = async || services.status(scope, &web.id.name).await.map(|status| status.process);
+    let status = async || services.status(scope, &web.id.name).await.map(|status| status.unwrap_or_default().process);
     let unit = services.unit_path(&web.id, web.start);
     let written = async || services.machine.read(&unit, scope.into()).await;
 
@@ -121,7 +121,7 @@ async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn
     timeout(Duration::from_secs(10), seen("started")).await??;
     services.control(&web.id, Control::Signal(Signal::Hup)).await?;
     timeout(Duration::from_secs(10), seen("hangup")).await??;
-    let process = async || services.status(Scope::System, &web.id.name).await.map(|status| status.process);
+    let process = async || services.status(Scope::System, &web.id.name).await.map(|status| status.unwrap_or_default().process);
     let running = process().await?;
     services.control(&web.id, Control::Restart).await?;
     assert_ne!(process().await?, running);
@@ -146,7 +146,7 @@ async fn an_abandoned_change_is_settled_and_a_user_unit_returns_with_the_next_lo
 
     container.exec(&["systemctl", "stop", "user@1000.service"])?;
     let next = manager(Machine::from(container.connect().await?)).await?;
-    assert_matches!(next.status(Scope::User, &web.id.name).await?.process, ProcessState::Running { .. });
+    assert_matches!(next.status(Scope::User, &web.id.name).await?.unwrap_or_default().process, ProcessState::Running { .. });
     Ok(())
 }
 
@@ -167,7 +167,7 @@ async fn a_timer_is_armed_once_and_removed_with_its_units() -> Result<(), Box<dy
     let change = services.plan_schedule(&scheduled).await?;
     assert_matches!(change.action, Action::Start(_));
     services.apply_change(&change).await.map_err(first)?;
-    let armed = services.schedule_status(Scope::System, &id.name).await?.ok_or("systemd runs in the container")?;
+    let armed = services.status(Scope::System, &id.name).await?.ok_or("systemd runs in the container")?;
     assert!(armed.is_armed() && armed.next.is_some(), "{armed:?}");
     assert_eq!(services.plan_schedule(&scheduled).await?.action, Action::Unchanged);
     let removal = services.plan_schedule_removal(id.clone()).await?;

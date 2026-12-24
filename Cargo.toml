@@ -219,6 +219,7 @@ rlimit = { version = "0.12.0", default-features = false }
 rustix = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
 sysctl = { version = "0.7.1", default-features = false }
 zbus = { version = "6.8.0", default-features = false, features = ["p2p", "tokio"] }
+zbus_systemd = { version = "0.26201.0", default-features = false }
 
 # --- [RANDOM]
 

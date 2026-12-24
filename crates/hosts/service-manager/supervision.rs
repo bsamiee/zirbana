@@ -63,14 +63,14 @@ pub enum Attempts {
 #[serde(rename_all = "UPPERCASE")]
 #[display(rename_all = "UPPERCASE")]
 pub enum Signal {
-    Hup,
-    Int,
-    Quit,
-    Kill,
-    Usr1,
-    Usr2,
-    Term,
-    Winch,
+    Hup = 1,
+    Int = 2,
+    Quit = 3,
+    Kill = 9,
+    Usr1 = 10,
+    Usr2 = 12,
+    Term = 15,
+    Winch = 28,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

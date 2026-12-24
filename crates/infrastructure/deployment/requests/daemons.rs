@@ -241,7 +241,7 @@ impl Installation {
     async fn answer(self, action: DaemonAction) -> Result<DaemonInstance, DeploymentError> {
         let Self { machine, manager, id, unit } = self;
         let act = async {
-            let status = manager.status(id.scope, &id.name).await?;
+            let status = manager.status(id.scope, &id.name).await?.unwrap_or_default();
             if let (false, Some(loaded)) = (status.masked, &status.fragment)
                 && loaded != &unit
             {

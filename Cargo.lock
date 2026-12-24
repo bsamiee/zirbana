@@ -9468,6 +9468,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zbus_systemd"
+version = "0.26201.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "670a53e453e8c9f29ed81e109cace34f4d9d30aedca4c40d5f1c83937c03a5fd"
+dependencies = [
+ "serde",
+ "zbus",
+]
+
+[[package]]
 name = "zbus_utils"
 version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10554,6 +10564,7 @@ dependencies = [
  "tokio-util",
  "validated",
  "zbus",
+ "zbus_systemd",
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-ssh",

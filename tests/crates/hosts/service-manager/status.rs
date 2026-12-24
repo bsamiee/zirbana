@@ -20,7 +20,7 @@ async fn answered(exit: u32, output: &str) -> Result<Result<ServiceStatus, Servi
         move |_| (exit, output.clone()),
         async |host| {
             let services = ServiceManager { machine: Machine::from(host), ..services(Manager::Launchd, Path::new(home(Manager::Launchd))) };
-            Ok(services.status(Scope::System, SYNC).await)
+            Ok(services.status(Scope::System, SYNC).await.map(Option::unwrap_or_default))
         },
     )
     .await
@@ -41,7 +41,7 @@ async fn a_status_tells_a_running_exited_signalled_and_unloaded_job_apart(#[case
 
 #[tokio::test]
 async fn an_unreadable_listing_fails_with_its_line() -> Result<(), Box<dyn Error>> {
-    assert_matches!(answered(0, "PID\tStatus\tLabel\n-\tunknown\texample.sync\n").await?, Err(ServiceError::Listing { line }) if line == "-\tunknown\texample.sync");
+    assert_matches!(answered(0, "PID\tStatus\tLabel\n-\tunknown\texample.sync\n").await?, Err(ServiceError::Machine(MachineError::Malformed { subject, .. })) if subject.contains("-\tunknown\texample.sync"));
     assert_matches!(answered(5, "denied").await?, Err(ServiceError::Machine(MachineError::Command { source: CommandError { status: ExitStatus::Exited(5), .. }, .. })));
     Ok(())
 }

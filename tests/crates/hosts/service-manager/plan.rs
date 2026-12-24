@@ -77,24 +77,16 @@ fn assert_unsupported(manager: Manager, wanted: &[Service], observed: &Observati
 #[case::launchd_parent(Manager::Launchd, PREFIX, service("x", Scope::User, &["/opt/worker"]), service("x.api-2", Scope::System, &["/opt/api"]))]
 #[case::launchd_nested(Manager::Launchd, "example.x.", service("x.api-2", Scope::System, &["/opt/api"]), service("x", Scope::User, &["/opt/worker"]))]
 #[case::systemd_parent(
-    Manager::Systemd, PREFIX, service("x", Scope::User, &["/opt/worker"]), service("x.api-2", Scope::System, &["/opt/api"]),
-    "/home/dev/.config/systemd/user/default.target.wants/example.x.service"
+    Manager::Systemd, PREFIX, service("x", Scope::User, &["/opt/worker"]), service("x.api-2", Scope::System, &["/opt/api"])
 )]
 #[case::systemd_nested(
-    Manager::Systemd, "example.x.", service("x.api-2", Scope::System, &["/opt/api"]), service("x", Scope::User, &["/opt/worker"]),
-    "/etc/systemd/system/multi-user.target.wants/example.x.api-2.service"
+    Manager::Systemd, "example.x.", service("x.api-2", Scope::System, &["/opt/api"]), service("x", Scope::User, &["/opt/worker"])
 )]
-fn a_project_changes_its_own_service_beside_a_parent_or_nested_one(
-    #[case] manager: Manager,
-    #[case] prefix: &str,
-    #[case] own: Service,
-    #[case] other: Service,
-    #[case(opt)] link: Option<&str>,
-) -> Result<(), NEVec<ServiceError>> {
+fn a_project_changes_its_own_service_beside_a_parent_or_nested_one(#[case] manager: Manager, #[case] prefix: &str, #[case] own: Service, #[case] other: Service) -> Result<(), NEVec<ServiceError>> {
     let native = supervisor(manager);
     let files = native.files(&own)?;
     let (before, after) = (installed(manager, &[&other])?, installed(manager, &[&own, &other])?);
-    let retired = change(own.id.clone(), Action::Remove(files.keys().cloned().chain(link.map(PathBuf::from)).collect()));
+    let retired = change(own.id.clone(), Action::Remove(files.keys().cloned().collect()));
     let wanted = slice::from_ref(&own);
     assert_eq!(stages(&native.plan(prefix, wanted, &before)?), [[&change(own.id.clone(), Action::Start(files))]]);
     assert_eq!(stages(&native.plan(prefix, wanted, &after)?), [[&change(own.id.clone(), Action::Unchanged)]]);
@@ -111,7 +103,7 @@ fn a_project_changes_its_own_service_beside_a_parent_or_nested_one(
 )]
 #[case::manual_unit(
     Manager::Systemd, Service { start: Start::Manual, ..service("sync", Scope::System, &["/opt/sync"]) },
-    &["/etc/systemd/system/example.sync.service", "/var/lib/example/services/example.sync.env", "/etc/systemd/system/multi-user.target.wants/example.sync.service"],
+    &["/etc/systemd/system/example.sync.service", "/var/lib/example/services/example.sync.env"],
     _, active(ProcessState::NotLoaded, ActiveState::Inactive, false)
 )]
 fn withdrawal_finds_an_installation_before_its_first_start(
@@ -132,11 +124,11 @@ fn withdrawal_finds_an_installation_before_its_first_start(
 }
 
 #[rstest]
-#[case::launchd(Manager::Launchd, &[])]
-#[case::systemd(Manager::Systemd, &["/home/dev/.config/systemd/user/default.target.wants/example.sync.service"])]
-fn withdrawal_stops_a_loaded_service_even_after_its_files_disappear(#[case] manager: Manager, #[case] links: &[&str]) -> Result<(), NEVec<ServiceError>> {
+#[case::launchd(Manager::Launchd)]
+#[case::systemd(Manager::Systemd)]
+fn withdrawal_stops_a_loaded_service_even_after_its_files_disappear(#[case] manager: Manager) -> Result<(), NEVec<ServiceError>> {
     let observed = Observation { files: BTreeMap::new(), ..installed(manager, &[&sync()])? };
-    assert_eq!(changes(manager, &[], &observed)?, [removal("sync", Scope::User, links)]);
+    assert_eq!(changes(manager, &[], &observed)?, [removal("sync", Scope::User, &[])]);
     Ok(())
 }
 
@@ -165,7 +157,7 @@ fn a_request_reports_each_unowned_name_and_its_prefix(#[case] manager: Manager, 
 }
 
 #[rstest]
-#[case::units_and_variables_with_their_link(
+#[case::units_and_variables(
     Manager::Systemd,
     &[
         "/home/dev/.config/systemd/user/example.old.service",
@@ -174,7 +166,7 @@ fn a_request_reports_each_unowned_name_and_its_prefix(#[case] manager: Manager, 
         "/home/dev/.config/systemd/user/example.web.api.service",
         "/etc/systemd/system/example.old.env",
     ],
-    &["/home/dev/.config/systemd/user/example.old.service", "/home/dev/.example/services/example.old.env", "/home/dev/.config/systemd/user/default.target.wants/example.old.service"]
+    &["/home/dev/.config/systemd/user/example.old.service", "/home/dev/.example/services/example.old.env"]
 )]
 #[case::automatic_and_manual_property_lists(
     Manager::Launchd,
@@ -263,7 +255,7 @@ fn overrides_block_replacement_and_retirement_without_blocking_other_units() -> 
     let restart = change(scan.id.clone(), Action::Restart(files));
     assert_eq!(stages(&proposed), [[&mask, &vendor, &install, &restart, &operator]]);
     let retired = native.plan(PREFIX, &[scan], &observed)?;
-    let user = removal("sync", Scope::User, &["/home/dev/.config/systemd/user/example.sync.service", "/home/dev/.config/systemd/user/default.target.wants/example.sync.service"]);
+    let user = removal("sync", Scope::User, &["/home/dev/.config/systemd/user/example.sync.service"]);
     assert_eq!(stages(&retired), [vec![&mask, &vendor, &user, &operator], vec![&restart]]);
     Ok(())
 }
@@ -333,7 +325,7 @@ fn a_changed_or_missing_program_restarts_with_the_installed_copy_and_its_readine
     Manager::Systemd,
     service("sync", Scope::System, &["/opt/sync/sync"]),
     &["/home/dev/.config/systemd/user/example.sync.service", VARIABLES],
-    &["/home/dev/.config/systemd/user/example.sync.service", VARIABLES, "/home/dev/.config/systemd/user/default.target.wants/example.sync.service"],
+    &["/home/dev/.config/systemd/user/example.sync.service", VARIABLES],
     Action::Start
 )]
 #[case::turned_manual_while_running(
@@ -365,7 +357,7 @@ fn retirement_precedes_start_and_each_dependency_precedes_its_dependents() -> Re
     let plan = native.plan(PREFIX, &wanted, &observed)?;
     let start = |stated: &Service| native.files(stated).map(|files| change(stated.id.clone(), Action::Start(files)));
     let [api, cache, db, web] = wanted;
-    let old = removal("old", Scope::User, &["/home/dev/.config/systemd/user/example.old.service", "/home/dev/.config/systemd/user/default.target.wants/example.old.service"]);
+    let old = removal("old", Scope::User, &["/home/dev/.config/systemd/user/example.old.service"]);
     assert_eq!(stages(&plan), [vec![&old], vec![&start(&db)?, &start(&web)?], vec![&start(&api)?], vec![&start(&cache)?]]);
     Ok(())
 }

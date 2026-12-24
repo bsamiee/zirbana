@@ -46,7 +46,7 @@ Units are started, stopped and observed through systemd's D-Bus interface, and a
 
 ## [05]-[TIMERS]
 
-`ScheduledService` runs a command on calendar patterns or an interval. Linux takes a time zone. launchd follows its host's clock and whole minutes. `schedule_status` returns whether it is armed, its next and last times and the outcome of the last run.
+`ScheduledService` runs a command on calendar patterns or an interval. Linux takes a time zone. launchd follows its host's clock and whole minutes. `status` returns its next and last times and the outcome of the last run, and `ServiceStatus::is_armed` tells whether it will run again.
 
 ## [06]-[LOGS]
 

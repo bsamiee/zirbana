@@ -11,7 +11,7 @@ use zirbana_machine::files::Entry;
 
 use crate::errors::ServiceError;
 use crate::manager::{Manager, ServiceManager};
-use crate::service::{FileKind, grouped};
+use crate::service::{FileKind, ServiceId, grouped};
 use crate::supervision::{Logs, Scope};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -21,17 +21,13 @@ impl ServiceManager {
         if self.manager == Manager::Systemd {
             return Ok(());
         }
-        let mut limits = BTreeMap::<String, Logs>::new();
-        for (path, entry) in self.read_units(scope, prefix).await? {
-            match (path.file_stem().and_then(|name| name.to_str()), FileKind::of(&path), entry) {
-                (Some(name), Some(FileKind::PropertyList), _) => drop(limits.entry(name.to_owned()).or_default()),
-                (Some(name), Some(FileKind::Logs), Entry::File(bytes)) => {
-                    let stated = self.machine.decode(&path.display().to_string(), &bytes).map_err(ServiceError::from)?;
-                    limits.insert(name.to_owned(), stated);
-                }
-                _ => (),
-            }
-        }
+        let units = self.read_units(scope, prefix).await?;
+        let installed = units.keys().filter(|path| FileKind::of(path) == Some(FileKind::Plist)).filter_map(|path| path.file_stem()?.to_str());
+        let limits = installed.map(|name| match units.get(&self.state_path(&ServiceId::new(name.to_owned(), scope), "logs")) {
+            Some(Entry::File(bytes)) => Ok((name.to_owned(), self.machine.decode(&format!("log limits of `{name}`"), bytes)?)),
+            _ => Ok((name.to_owned(), Logs::default())),
+        });
+        let limits = limits.collect::<Result<BTreeMap<_, _>, ServiceError>>()?;
         let (folder, prefix) = (self.folders(scope).logs.clone(), prefix.to_owned());
         let rotating = spawn_blocking(move || {
             let owned = generations(&folder).map_err(ServiceError::from)?.into_iter().filter(|(name, _)| name.starts_with(&prefix));

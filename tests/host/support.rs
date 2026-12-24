@@ -61,7 +61,7 @@ pub(crate) async fn settled(services: &ServiceManager, scope: zirbana_service_ma
     let mut last = None;
     let observing = async {
         loop {
-            match services.status(scope, name).await.map_err(io::Error::other)?.process {
+            match services.status(scope, name).await.map_err(io::Error::other)?.unwrap_or_default().process {
                 observed if holds(&observed) => break Ok(observed),
                 observed => last = Some(observed),
             }

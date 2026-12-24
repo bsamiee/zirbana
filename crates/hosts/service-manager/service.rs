@@ -18,7 +18,7 @@ impl From<Scope> for Privilege {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize, derive_more::Display)]
 #[display("`{name}` in {scope} scope")]
 pub struct ServiceId {
     pub name: String,
@@ -58,18 +58,13 @@ pub enum Readiness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "lowercase")]
 pub enum FileKind {
-    #[strum(serialize = "plist")]
-    PropertyList,
-    #[strum(serialize = "service")]
+    Plist,
     Service,
-    #[strum(serialize = "timer")]
     Timer,
-    #[strum(serialize = "env")]
-    Environment,
-    #[strum(serialize = "logs")]
+    Env,
     Logs,
-    #[strum(serialize = "journal")]
     Journal,
 }
 
@@ -80,14 +75,12 @@ impl FileKind {
     pub(crate) const fn mode(self) -> u32 {
         match self {
             Self::Service | Self::Timer | Self::Logs => 0o644,
-            Self::PropertyList | Self::Environment | Self::Journal => 0o600,
+            Self::Plist | Self::Env | Self::Journal => 0o600,
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn has_timer<'path>(paths: impl IntoIterator<Item = &'path PathBuf>) -> bool { paths.into_iter().any(|path| FileKind::of(path) == Some(FileKind::Timer)) }
 
 pub(crate) fn grouped<Key: Ord, Values: IntoIterator, Group: Default + Extend<Values::Item>>(pairs: impl IntoIterator<Item = (Key, Values)>) -> BTreeMap<Key, Group> {
     pairs.into_iter().fold(BTreeMap::new(), |mut groups, (key, values)| {
