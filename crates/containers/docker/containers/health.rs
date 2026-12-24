@@ -21,6 +21,7 @@ use validated::Validated;
 use crate::client::{Docker, Host};
 use crate::containers::connections::{probe_image, seconds};
 use crate::containers::exec::Limits;
+use crate::containers::ports::binding_rows;
 use crate::containers::temporary::Temporary;
 use crate::containers::{ContainerSpec, id_of, is_running, labels, name_of};
 use crate::errors::{DockerError, decode};
@@ -154,7 +155,7 @@ impl Waiting<'_> {
                                 held = current;
                                 continue;
                             }
-                            if !matches!(self.docker.host(), Host::VirtualMachine(_)) || publishes(&id, &current, ends).await? {
+                            if !matches!(self.docker.host(), Host::VirtualMachine(_)) || publishes(&current, ends).await? {
                                 return Ok(());
                             }
                             self.last = NotReady::Unpublished;
@@ -312,30 +313,22 @@ fn address(held: &ContainerInspectResponse, project: &str, mode: &str) -> Result
     stated.map(|text| text.parse().map_err(|source| DockerError::malformed(format!("address of container {}", name_of(held).unwrap_or_default()), source))).transpose()
 }
 
-async fn publishes(id: &str, held: &ContainerInspectResponse, ends: Instant) -> Result<bool, DockerError> {
-    let expected = held.host_config.as_ref().and_then(|host| host.port_bindings.as_ref());
-    let published = held.network_settings.as_ref().and_then(|network| network.ports.as_ref());
-    let bindings = expected.into_iter().flatten().filter(|(port, _)| port.ends_with("/tcp")).flat_map(|(port, bindings)| {
-        let configured = bindings.iter().flatten().count();
-        let live = published.and_then(|published| published.get(port)).and_then(Option::as_ref).into_iter().flatten();
-        live.map(Some).chain(iter::repeat_n(None, configured)).take(configured)
-    });
-    let answers = bindings.map(async |binding| {
-        let Some(port) = binding.and_then(|binding| binding.host_port.as_deref()).and_then(|port| port.parse::<NonZero<u16>>().ok()) else { return Ok(false) };
-        let stated = binding.and_then(|binding| binding.host_ip.as_deref()).filter(|ip| !ip.is_empty());
-        let address = stated.map(str::parse::<IpAddr>).transpose().map_err(|source| DockerError::malformed(format!("address of port {port} of container {id}"), source))?;
+async fn publishes(held: &ContainerInspectResponse, ends: Instant) -> Result<bool, DockerError> {
+    let tcp = |ports| binding_rows(ports).filter(|(target, ..)| target.ends_with("/tcp"));
+    let stated = tcp(held.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())).count();
+    let live = tcp(held.network_settings.as_ref().and_then(|network| network.ports.as_ref())).filter_map(|(_, address, port)| Some((address, port?))).collect::<Vec<_>>();
+    let answers = live.iter().map(async |(address, port)| {
         let address = match address {
             Some(IpAddr::V6(address)) if address.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            Some(address) if !address.is_unspecified() => address,
+            Some(address) if !address.is_unspecified() => *address,
             _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
         };
         match timeout_at(ends, TcpStream::connect((address, port.get()))).await {
             Ok(Ok(_)) => Ok(true),
             Ok(Err(refused)) if refused.kind() == io::ErrorKind::AddrNotAvailable => Ok(!address.is_loopback()),
-            Ok(Err(refused)) if refused.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
-            Err(_) => Ok(false),
-            Ok(Err(source)) => Err(DockerError::Io(source)),
+            Ok(Err(refused)) if refused.kind() != io::ErrorKind::ConnectionRefused => Err(DockerError::Io(refused)),
+            Ok(Err(_)) | Err(_) => Ok(false),
         }
     });
-    future::join_all(answers).await.into_iter().try_fold(true, |all, answered| answered.map(|answered| all && answered))
+    future::join_all(answers).await.into_iter().try_fold(live.len() >= stated, |all, answered| answered.map(|answered| all && answered))
 }

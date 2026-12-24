@@ -13,7 +13,7 @@ pub fn bindings(ports: Option<&PortMap>) -> impl Iterator<Item = (&str, Option<I
     binding_rows(ports).map(|(target, address, port)| (target, address.filter(|address| !address.is_unspecified()), port))
 }
 
-fn binding_rows(ports: Option<&PortMap>) -> impl Iterator<Item = (&str, Option<IpAddr>, Option<NonZero<u16>>)> {
+pub(super) fn binding_rows(ports: Option<&PortMap>) -> impl Iterator<Item = (&str, Option<IpAddr>, Option<NonZero<u16>>)> {
     ports.into_iter().flatten().flat_map(|(target, bindings)| {
         bindings.iter().flatten().map(move |binding| {
             let address = binding.host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok()).map(|address| address.to_canonical());
