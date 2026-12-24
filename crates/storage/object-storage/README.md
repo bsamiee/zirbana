@@ -22,18 +22,18 @@ pub async fn uploads(buckets: &dyn Supplier<Bucket>, owner: Uuid) -> Result<(), 
 
 ## [02]-[STORES]
 
-`ObjectStorage` follows the `Supplier` contract of [`zirbana-accounts`](../../cloud/accounts/README.md) for every store: `discover`, `read`, `create`, `adopt`, `change` and `remove`.
+Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/README.md): `discover`, `read`, `create`, `made`, `adopt`, `change` and `remove`. `ObjectStorage` covers stores that S3 calls manage. R2 and B2 have suppliers of their own, with their object operations in the field `storage`.
 
-| [INDEX] | [STORE]         | [SUPPLIER]                    | [OWNER]     | [PUBLIC]        | [LOCK]      |
-| :-----: | :-------------- | :---------------------------- | :---------- | :-------------- | :---------- |
-|  [01]   | Amazon S3       | `ObjectStorage::aws`          | Tag         | Bucket policy   | Object Lock |
-|  [02]   | Cloudflare R2   | `ObjectStorage::cloudflare`   | None        | `r2.dev` domain | Bucket lock |
-|  [03]   | Spaces          | `ObjectStorage::digitalocean` | None        | Bucket policy   | None        |
-|  [04]   | Backblaze B2    | `ObjectStorage::backblaze`    | Bucket info | Bucket type     | Object Lock |
-|  [05]   | Other S3 stores | `ObjectStorage::compatible`   | None        | Bucket policy   | Object Lock |
+| [INDEX] | [STORE]         | [SUPPLIER]                     | [OWNER]     | [PUBLIC]        | [LOCK]      |
+| :-----: | :-------------- | :----------------------------- | :---------- | :-------------- | :---------- |
+|  [01]   | Amazon S3       | `ObjectStorage::aws`           | Tag         | Bucket policy   | Object Lock |
+|  [02]   | Cloudflare R2   | `buckets::cloudflare::Buckets` | None        | `r2.dev` domain | Bucket lock |
+|  [03]   | Spaces          | `ObjectStorage::digitalocean`  | None        | Bucket policy   | None        |
+|  [04]   | Backblaze B2    | `buckets::backblaze::Buckets`  | Bucket info | Bucket type     | Object Lock |
+|  [05]   | Other S3 stores | `ObjectStorage::compatible`    | None        | Bucket policy   | Object Lock |
 
-- `managed_through` gives an R2 store the Cloudflare API, which public access and locks of R2 need
-- Stores without an owner mark refuse to create a bucket that exists. Adopt it instead
+- `cloudflare::Buckets` joins `ObjectStorage::cloudflare` with a Cloudflare client and account ID, and `backblaze::Buckets::open` takes one application key
+- `made` finds a bucket by its name after a lost answer. A store without an owner mark cannot tell who made it, so look at the bucket and adopt it
 - `change` keeps policy statements, lifecycle rules and locks of others, and refuses a statement that already decides anonymous access
 - `Bucket` holds each setting as a `Result`. `unread` lists settings the store refused to show, and a change that needs one is refused
 - Settings a store lacks refuse only the request that needs them

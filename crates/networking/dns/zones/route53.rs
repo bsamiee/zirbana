@@ -14,7 +14,8 @@ use hickory_resolver::proto::rr::Name;
 use itertools::Itertools;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, ThrottledAlone, read_error, write_error};
+use zirbana_accounts::aws::{Account, read_error, write_error};
+use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Submission, Supplier};
 

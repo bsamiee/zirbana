@@ -10,8 +10,6 @@ use aws_types::SdkConfig;
 use http::StatusCode;
 use zirbana_accounts::{Location, Provider, ProviderError, Refusal, aws_sdk};
 
-use crate::buckets::{backblaze, cloudflare};
-
 // --- [VALUES] --------------------------------------------------------------------------
 
 const AUTOMATIC: &str = "auto";
@@ -40,16 +38,8 @@ pub struct ObjectStorage {
     pub(crate) s3: Client,
     pub(crate) provider: Provider,
     pub(crate) location: Location,
-    pub(crate) management: Management,
     #[cfg(feature = "transfers")]
     pub(crate) transfers: Arc<tokio::sync::OnceCell<aws_s3_transfer::Client>>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum Management {
-    S3,
-    Cloudflare(cloudflare::Account),
-    Backblaze(Arc<backblaze::Session>),
 }
 
 impl From<Client> for ObjectStorage {
@@ -67,7 +57,6 @@ impl ObjectStorage {
             s3,
             provider,
             location: Location { region, zone: None },
-            management: Management::S3,
             #[cfg(feature = "transfers")]
             transfers: Arc::default(),
         }
@@ -82,16 +71,6 @@ impl ObjectStorage {
 
     #[must_use]
     pub fn cloudflare(endpoint: &str, key: AccessKey<'_>) -> Self { Self::of(Provider::Cloudflare, endpoint, AUTOMATIC, key, AddressingStyle::Path) }
-
-    #[must_use]
-    pub fn managed_through(self, client: zirbana_accounts::cloudflare::Client, account: String) -> Self {
-        Self { management: Management::Cloudflare(cloudflare::Account { client, id: account }), ..self }
-    }
-
-    pub async fn backblaze(key: AccessKey<'_>) -> Result<Self, ProviderError> {
-        let (session, endpoint, region) = backblaze::Session::open(key).await?;
-        Ok(Self { management: Management::Backblaze(Arc::new(session)), ..Self::of(Provider::Backblaze, endpoint.as_str(), &region, key, AddressingStyle::Path) })
-    }
 
     #[must_use]
     pub fn digitalocean(region: &str, key: AccessKey<'_>) -> Self { Self::of(Provider::Digitalocean, &format!("https://{region}.digitaloceanspaces.com"), region, key, AddressingStyle::VirtualHosted) }
@@ -109,7 +88,7 @@ impl ObjectStorage {
 
     pub(crate) fn at(&self, location: &Location) -> Self {
         match &location.region {
-            Some(region) if matches!(self.management, Management::S3) && self.s3.config().region().is_some_and(|held| held.as_ref() != region) =>
+            Some(region) if self.s3.config().region().is_some_and(|held| held.as_ref() != region) =>
                 Self::new(Client::from_conf(self.s3.config().to_builder().region(Region::new(region.clone())).build()), self.provider),
             _ => self.clone(),
         }
