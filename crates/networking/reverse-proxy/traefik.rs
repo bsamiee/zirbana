@@ -1,9 +1,6 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-
-use jiff::SignedDuration;
 
 use self::configuration::{LoadBalancer, Router, Server, Service, Timeouts, Tls, Transport, literal, segment_rule};
 use self::runtime::LoadedConfiguration;
@@ -93,12 +90,6 @@ impl Routes {
 
     #[must_use]
     pub fn are_loaded(&self, loaded: &LoadedConfiguration) -> bool { loaded.has(self, |id, _| self.routers.contains_key(id)) }
-
-    #[must_use]
-    pub fn response_timeout(&self) -> Option<Duration> {
-        let timeouts = self.transports.values().filter_map(|transport| transport.forwarding_timeouts.as_ref());
-        timeouts.filter_map(|timeouts| Duration::try_from(timeouts.response_header_timeout.parse::<SignedDuration>().ok()?).ok()).filter(|timeout| !timeout.is_zero()).max()
-    }
 
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.services.values().flat_map(|service| service.load_balancer.upstreams()) }
 }
