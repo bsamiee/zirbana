@@ -50,6 +50,7 @@ async fn with_server(
             clean.send(Cleanup { label: label.clone(), finish }).map_err(|_| io::Error::other("the cleanup listener closed"))?;
             result.await.map_err(io::Error::other)?
         },
+        async || Ok(()),
         async {
             match requested.await {
                 Ok(()) => (),
@@ -109,7 +110,7 @@ async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[
         Ok::<_, Failure>(())
     };
     let requests = async move {
-        client.hold(&requested).await?;
+        client.hold(&requested, None).await?;
         client.release(&requested, ReleaseMode::Grace).await?;
         ended(client.closed().await);
         Ok::<_, Failure>(())
@@ -137,7 +138,7 @@ async fn client_keeps_the_peer_failure(#[case] reply: Value, #[case] refused: fn
     let mut client = Client::new(client);
     let mut peer = BufReader::new(peer);
     send(&mut peer, &reply).await?;
-    refused(timeout(DEADLINE, client.hold(&requested)).await?);
+    refused(timeout(DEADLINE, client.hold(&requested, None)).await?);
     Ok(())
 }
 
@@ -222,9 +223,9 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
     let outcome = with_server(POLICY, async |listener, cleaning, _| {
         let mut first = Client::new(connect(listener).await?);
         let mut last = Client::new(connect(listener).await?);
-        first.hold(&shared).await?;
-        first.hold(&separate).await?;
-        last.hold(&shared).await?;
+        first.hold(&shared, None).await?;
+        first.hold(&separate, None).await?;
+        last.hold(&shared, None).await?;
         assert_eq!(
             last.status().await?.leases,
             BTreeMap::from([(shared.clone(), LeaseState::Held { holders: 2, expires_in_ms: None }), (separate.clone(), LeaseState::Held { holders: 1, expires_in_ms: None }),])
@@ -241,7 +242,7 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
         let within_grace = GRACE.saturating_sub(TICK);
         assert_matches!(timeout(within_grace, cleaning.recv()).await, Err(_), "the shared label is still in grace");
         let mut returned = Client::new(connect(listener).await?);
-        returned.hold(&shared).await?;
+        returned.hold(&shared, None).await?;
         drop(last);
         assert_matches!(timeout(GRACE + TICK, cleaning.recv()).await, Err(_), "the previous deadline no longer owns the label");
 
@@ -265,9 +266,9 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
     let cause = "fixture directory remained busy";
     let outcome = with_server(POLICY, async |listener, cleaning, _| {
         let mut owner = Client::new(connect(listener).await?);
-        owner.hold(&fixture).await?;
+        owner.hold(&fixture, None).await?;
         let mut independent = Client::new(connect(listener).await?);
-        independent.hold(&unrelated).await?;
+        independent.hold(&unrelated, None).await?;
 
         let release = async {
             assert_matches!(owner.release(&fixture, ReleaseMode::Immediate).await,
@@ -327,8 +328,8 @@ async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> 
     let outcome = with_server(POLICY, async |listener, cleaning, _| {
         let mut first = Client::new(connect(listener).await?);
         let mut observer = Client::new(connect(listener).await?);
-        assert_matches!(first.hold_for(&timed, Duration::ZERO).await, Err(LeaseError::InvalidLifetime { ttl }) if ttl.is_zero());
-        first.hold_for(&timed, lifetime).await?;
+        assert_matches!(first.hold(&timed, Some(Duration::ZERO)).await, Err(LeaseError::InvalidLifetime { ttl }) if ttl.is_zero());
+        first.hold(&timed, Some(lifetime)).await?;
         let opened = Instant::now();
         drop(first);
         assert_matches!(timeout(phase, cleaning.recv()).await, Err(_), "disconnect does not retire a timed hold");
@@ -340,7 +341,7 @@ async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> 
         assert_eq!((&expired.label, Instant::now().duration_since(opened)), (&timed, phase + lifetime));
         expired.settle(Ok(()))?;
 
-        observer.hold_for(&timed, lifetime).await?;
+        observer.hold(&timed, Some(lifetime)).await?;
         let stopped = Instant::now();
         let stopping = observer.release(&timed, ReleaseMode::Timed);
         let finishing = async {
@@ -368,10 +369,10 @@ async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owner
         let mut active = Client::new(connect(listener).await?);
         let mut retiring = Client::new(connect(listener).await?);
         let mut earlier = Client::new(connect(listener).await?);
-        active.hold(&live).await?;
-        retiring.hold(&queued).await?;
-        earlier.hold(&alpha).await?;
-        earlier.hold(&beta).await?;
+        active.hold(&live, None).await?;
+        retiring.hold(&queued, None).await?;
+        earlier.hold(&alpha, None).await?;
+        earlier.hold(&beta, None).await?;
         drop(earlier);
         let mut started = [next_cleanup(cleaning).await?, next_cleanup(cleaning).await?].into_iter().map(|cleanup| (cleanup.label.clone(), cleanup)).collect::<BTreeMap<_, _>>();
         assert_eq!(started.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from([alpha.clone(), beta.clone()]));
@@ -420,7 +421,7 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
             assert_eq!(Instant::now().duration_since(connected), wait);
         };
         let admission = async {
-            admitted.hold(&label).await?;
+            admitted.hold(&label, None).await?;
             assert_eq!(Instant::now().duration_since(connected), wait, "the live stream waits for the occupied connection slot");
             assert_eq!(admitted.status().await?.connections, 1);
             Ok::<_, Failure>(())

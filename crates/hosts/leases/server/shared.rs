@@ -1,24 +1,17 @@
-use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use jsonrpsee_types::ErrorObjectOwned;
+use jsonrpsee_types::{ErrorCode, ErrorObjectOwned};
+use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::Policy;
 use crate::client::{Hold, Release, ReleaseMode};
-use crate::{LeaseKey, LeaseState, Status, protocol};
+use crate::protocol::{self, Method};
+use crate::{LeaseKey, LeaseState, Status};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-pub(super) enum Command {
-    Hold(Hold),
-    Renew(Hold),
-    Release(Release),
-    Status,
-    Ping,
-}
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
@@ -28,220 +21,201 @@ pub(super) enum Reply {
     Done,
 }
 
-pub(super) struct Call {
-    pub(super) connection: usize,
-    pub(super) command: Command,
-    pub(super) answer: oneshot::Sender<Result<Reply, ErrorObjectOwned>>,
-}
-
 struct Waiter {
     connection: usize,
-    hold: Hold,
+    hold: Option<Hold>,
     answer: oneshot::Sender<Result<Reply, ErrorObjectOwned>>,
 }
 
 #[derive(Default)]
-struct Waiters {
-    acquiring: Vec<Waiter>,
-    releasing: Option<oneshot::Sender<Result<Reply, ErrorObjectOwned>>>,
+struct Lease {
+    phase: Phase,
+    holders: BTreeSet<usize>,
+    until: Option<Instant>,
+    attempts: u32,
+    waiters: Vec<Waiter>,
 }
 
-enum SharedLease {
-    Held { holders: BTreeSet<usize>, until: Option<Instant> },
-    Grace(Option<Instant>),
-    Queued { since: Instant, attempts: u32, required: bool, waiters: Waiters },
-    Cleaning { attempts: u32, waiters: Waiters },
-    Failed { attempts: u32, retry: Option<Instant>, reason: String },
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Held,
+    Grace,
+    Queued(Instant),
+    Cleaning,
+    Failed(String),
 }
 
-impl SharedLease {
-    const FREE: Self = Self::Held { holders: BTreeSet::new(), until: None };
+impl Lease {
+    const fn is_free(&self) -> bool { matches!(self.phase, Phase::Held) && self.holders.is_empty() && self.until.is_none() }
 
-    fn queued(since: Instant, attempts: u32, required: bool) -> Self { Self::Queued { since, attempts, required, waiters: Waiters::default() } }
-
-    const fn is_free(&self) -> bool { matches!(self, Self::Held { holders, until: None } if holders.is_empty()) }
-
-    fn admit(self, Waiter { connection, hold: Hold { key, ttl_ms }, answer }: Waiter, now: Instant) -> Self {
-        match (answer.send(Ok(Reply::Held(key))), self) {
-            (Err(_), state) => state,
-            (Ok(()), state) => {
-                let (mut holders, until) = match state {
-                    Self::Held { holders, until } => (holders, until),
-                    _ => (BTreeSet::new(), None),
-                };
-                holders.extend(ttl_ms.is_none().then_some(connection));
-                Self::Held { holders, until: until.max(ttl_ms.map(|ttl| after(now, ttl))) }
-            }
+    fn retire(&mut self, until: Option<Instant>) {
+        if self.is_free() {
+            self.enter(Phase::Grace, until);
         }
     }
+
+    fn enter(&mut self, phase: Phase, until: Option<Instant>) { (self.phase, self.until) = (phase, until); }
+
+    fn hold(&mut self, connection: usize, hold: Hold, answer: oneshot::Sender<Result<Reply, ErrorObjectOwned>>, now: Instant) {
+        if matches!(self.phase, Phase::Failed(_)) {
+            self.enter(Phase::Queued(now), None);
+        }
+        let waits = match self.phase {
+            Phase::Cleaning => true,
+            Phase::Queued(_) => self.attempts > 0 || !self.waiters.is_empty(),
+            Phase::Held | Phase::Grace | Phase::Failed(_) => false,
+        };
+        let until = hold.ttl_ms.map(|ttl| now + Duration::from_millis(ttl.get()));
+        if waits {
+            self.waiters.push(Waiter { connection, hold: Some(hold), answer });
+        } else if answer.send(Ok(Reply::Held(hold.key))).is_ok() {
+            self.holders.extend(until.is_none().then_some(connection));
+            self.enter(Phase::Held, self.until.filter(|_| matches!(self.phase, Phase::Held)).max(until));
+        }
+    }
+}
+
+pub(super) struct Due {
+    pub(super) wake: Option<Instant>,
+    pub(super) idle: Option<Instant>,
+    pub(super) drained: bool,
 }
 
 pub(super) struct SharedLeases {
     policy: Policy,
     connections: usize,
-    keys: BTreeMap<LeaseKey, SharedLease>,
-    pub(super) idle_at: Option<Instant>,
+    leases: BTreeMap<LeaseKey, Lease>,
+    idle_at: Option<Instant>,
 }
 
 impl SharedLeases {
-    pub(super) const fn new(policy: Policy) -> Self { Self { policy, connections: 0, keys: BTreeMap::new(), idle_at: None } }
+    pub(super) const fn new(policy: Policy) -> Self { Self { policy, connections: 0, leases: BTreeMap::new(), idle_at: None } }
 
     pub(super) const fn connect(&mut self) { self.connections += 1; }
 
-    pub(super) fn disconnect(&mut self, connection: usize, now: Instant) {
+    pub(super) fn disconnect(&mut self, connection: usize) {
+        let grace = Instant::now().checked_add(self.policy.grace);
         self.connections -= 1;
-        self.keys.values_mut().for_each(|state| match state {
-            SharedLease::Held { holders, .. } => {
-                holders.remove(&connection);
-                if state.is_free() {
-                    *state = SharedLease::Grace(now.checked_add(self.policy.grace));
-                }
-            }
-            SharedLease::Queued { waiters, .. } | SharedLease::Cleaning { waiters, .. } => waiters.acquiring.retain(|waiter| waiter.connection != connection),
-            SharedLease::Grace(_) | SharedLease::Failed { .. } => (),
+        self.leases.values_mut().for_each(|lease| {
+            lease.waiters.retain(|waiter| waiter.connection != connection || waiter.hold.is_none());
+            lease.holders.remove(&connection);
+            lease.retire(grace);
         });
     }
 
-    pub(super) fn command(&mut self, Call { connection, command, answer }: Call, now: Instant) {
-        self.expire(now);
-        match command {
-            _ if answer.is_closed() => (),
-            Command::Hold(hold) => self.hold(Waiter { connection, hold, answer }, now),
-            Command::Renew(hold) => drop(answer.send(self.renew(hold, now))),
-            Command::Release(release) => self.release(connection, release, answer, now),
-            Command::Status => drop(answer.send(Ok(Reply::Status(Status { connections: self.connections, leases: self.snapshot(now) })))),
-            Command::Ping => drop(answer.send(Ok(Reply::Done))),
-        }
-    }
-
-    fn change(&mut self, key: &LeaseKey, step: impl FnOnce(SharedLease) -> SharedLease) {
-        let changed = step(self.keys.remove(key).unwrap_or(SharedLease::FREE));
-        if !changed.is_free() {
-            self.keys.insert(key.clone(), changed);
-        }
-    }
-
-    fn hold(&mut self, waiter: Waiter, now: Instant) {
-        match self.keys.get_mut(&waiter.hold.key) {
-            Some(SharedLease::Cleaning { waiters, .. } | SharedLease::Queued { required: true, waiters, .. }) => waiters.acquiring.push(waiter),
-            _ => self.change(&waiter.hold.key.clone(), |state| match state {
-                SharedLease::Failed { attempts, .. } => SharedLease::Queued { since: now, attempts, required: true, waiters: Waiters { acquiring: vec![waiter], releasing: None } },
-                state => state.admit(waiter, now),
-            }),
-        }
-    }
-
-    fn renew(&mut self, Hold { key, ttl_ms }: Hold, now: Instant) -> Result<Reply, ErrorObjectOwned> {
-        let deadline = after(now, ttl_ms.ok_or_else(|| protocol::invalid("ttl_ms"))?);
-        match self.keys.get_mut(&key) {
-            Some(SharedLease::Held { until: Some(until), .. }) => {
-                *until = deadline.max(*until);
-                Ok(Reply::Done)
+    pub(super) fn call(&mut self, connection: usize, method: Method, params: Option<&RawValue>, answer: oneshot::Sender<Result<Reply, ErrorObjectOwned>>) -> Result<(), ErrorObjectOwned> {
+        let now = Instant::now();
+        self.expire();
+        let reply = match method {
+            Method::Hold => {
+                let hold = protocol::fields::<Hold>(params)?;
+                self.leases.entry(hold.key.clone()).or_default().hold(connection, hold, answer, now);
+                return Ok(());
             }
-            _ => Err(protocol::invalid("key")),
-        }
-    }
-
-    fn release(&mut self, connection: usize, Release { key, mode }: Release, answer: oneshot::Sender<Result<Reply, ErrorObjectOwned>>, now: Instant) {
-        let released = match (self.keys.get_mut(&key), mode) {
-            (Some(SharedLease::Held { until, .. }), ReleaseMode::Timed) => until.take().is_some(),
-            (Some(SharedLease::Held { holders, .. }), ReleaseMode::Grace | ReleaseMode::Immediate) => holders.remove(&connection),
-            _ => false,
+            Method::Release => {
+                let Release { key, mode } = protocol::fields(params)?;
+                let held = self.leases.get_mut(&key).filter(|lease| matches!(lease.phase, Phase::Held));
+                let released = held.and_then(|lease| if mode == ReleaseMode::Timed { lease.until.take().is_some() } else { lease.holders.remove(&connection) }.then_some(lease));
+                let lease = released.ok_or_else(|| protocol::invalid("key"))?;
+                if lease.is_free() && mode != ReleaseMode::Grace {
+                    lease.enter(Phase::Queued(now), None);
+                    lease.waiters.push(Waiter { connection, hold: None, answer });
+                    return Ok(());
+                }
+                lease.retire(now.checked_add(self.policy.grace));
+                Reply::Done
+            }
+            Method::Renew => {
+                let Hold { key, ttl_ms } = protocol::fields(params)?;
+                let ttl = ttl_ms.ok_or_else(|| protocol::invalid("ttl_ms"))?;
+                let held = self.leases.get_mut(&key).filter(|lease| matches!(lease.phase, Phase::Held));
+                let until = held.and_then(|lease| lease.until.as_mut()).ok_or_else(|| protocol::invalid("key"))?;
+                *until = (*until).max(now + Duration::from_millis(ttl.get()));
+                Reply::Done
+            }
+            Method::Status | Method::Ping if params.is_some() => return Err(protocol::invalid(".")),
+            Method::Status => Reply::Status(Status { connections: self.connections, leases: self.snapshot() }),
+            Method::Ping => Reply::Done,
+            Method::Fixture | Method::Cancel => return Err(ErrorCode::MethodNotFound.into()),
         };
-        match (self.keys.get_mut(&key).filter(|_| released), mode) {
-            (None, _) => drop(answer.send(Err(protocol::invalid("key")))),
-            (Some(state), ReleaseMode::Immediate | ReleaseMode::Timed) if state.is_free() =>
-                *state = SharedLease::Queued { since: now, attempts: 0, required: true, waiters: Waiters { acquiring: Vec::new(), releasing: Some(answer) } },
-            (Some(state), _) => {
-                if state.is_free() {
-                    *state = SharedLease::Grace(now.checked_add(self.policy.grace));
-                }
-                drop(answer.send(Ok(Reply::Done)));
-            }
-        }
+        answer.send(Ok(reply)).map_err(|_| ErrorCode::InternalError.into())
     }
 
-    pub(super) fn expire(&mut self, now: Instant) {
-        self.keys.values_mut().for_each(|state| match state {
-            SharedLease::Held { holders, until: Some(at) } if *at <= now && holders.is_empty() => *state = SharedLease::queued(*at, 0, false),
-            SharedLease::Held { until, .. } => *until = until.filter(|at| *at > now),
-            SharedLease::Grace(Some(at)) if *at <= now => *state = SharedLease::queued(*at, 0, false),
-            SharedLease::Failed { attempts, retry: Some(at), .. } if *at <= now => *state = SharedLease::queued(*at, *attempts, true),
-            SharedLease::Grace(_) | SharedLease::Queued { .. } | SharedLease::Cleaning { .. } | SharedLease::Failed { .. } => (),
+    pub(super) fn expire(&mut self) -> Due {
+        let now = Instant::now();
+        self.leases.values_mut().for_each(|lease| {
+            if let Some(at) = lease.until.take_if(|at| *at <= now)
+                && lease.holders.is_empty()
+            {
+                lease.enter(Phase::Queued(at), None);
+            }
         });
-        let quiet = self.connections == 0 && self.keys.values().all(|state| matches!(state, SharedLease::Failed { retry: None, .. }));
+        let quiet = self.connections == 0 && self.leases.values().all(|lease| matches!(lease.phase, Phase::Failed(_)) && lease.until.is_none());
         self.idle_at = self.policy.idle.filter(|_| quiet).and_then(|idle| self.idle_at.or_else(|| now.checked_add(idle)));
+        Due {
+            wake: self.leases.values().filter_map(|lease| lease.until).min(),
+            idle: self.idle_at,
+            drained: self.connections == 0 && self.leases.values().all(|lease| matches!(lease.phase, Phase::Grace | Phase::Failed(_)) && lease.until.is_none()),
+        }
     }
 
     pub(super) fn schedule(&mut self, capacity: usize) -> Vec<LeaseKey> {
-        let queued = self.keys.iter().filter_map(|(key, state)| match state {
-            SharedLease::Queued { since, .. } => Some((*since, key.clone())),
-            _ => None,
+        let mut queued = self.leases.iter_mut().filter_map(|(key, lease)| if let Phase::Queued(since) = lease.phase { Some((since, key, lease)) } else { None }).collect::<Vec<_>>();
+        queued.sort_by_key(|(since, ..)| *since);
+        let started = queued.into_iter().take(capacity).map(|(_, key, lease)| {
+            lease.phase = Phase::Cleaning;
+            key.clone()
         });
-        let due = queued.collect::<BTreeSet<_>>().into_iter().take(capacity).map(|(_, key)| key).collect::<Vec<_>>();
-        due.iter().for_each(|key| {
-            self.change(key, |state| match state {
-                SharedLease::Queued { attempts, waiters, .. } => SharedLease::Cleaning { attempts, waiters },
-                state => state,
+        started.collect()
+    }
+
+    pub(super) fn cleaned(&mut self, key: &LeaseKey, failure: Option<String>) {
+        let now = Instant::now();
+        let mut lease = self.leases.remove(key).unwrap_or_default();
+        let waiters = core::mem::take(&mut lease.waiters);
+        if let Some(reason) = failure {
+            let refusal = protocol::internal(format_args!("could not clean `{key}`: {reason}"));
+            waiters.into_iter().for_each(|waiter| drop(waiter.answer.send(Err(refusal.clone()))));
+            let retry = (lease.attempts < self.policy.cleanup_retries).then(|| self.policy.retry_delay.saturating_mul(1 << lease.attempts.min(16)));
+            lease = Lease { phase: Phase::Failed(reason), until: retry.and_then(|delay| now.checked_add(delay)), attempts: lease.attempts.saturating_add(1), ..Lease::default() };
+        } else {
+            lease = Lease::default();
+            waiters.into_iter().for_each(|Waiter { connection, hold, answer }| match hold {
+                Some(hold) => lease.hold(connection, hold, answer, now),
+                None => drop(answer.send(Ok(Reply::Done))),
             });
-        });
-        due
+        }
+        if !lease.is_free() {
+            self.leases.insert(key.clone(), lease);
+        }
     }
 
-    pub(super) fn cleaned(&mut self, key: &LeaseKey, failure: Option<String>, now: Instant) {
-        let Policy { cleanup_retries, retry_delay, .. } = self.policy;
-        self.change(key, |state| match (state, failure) {
-            (SharedLease::Cleaning { attempts, waiters: Waiters { acquiring, releasing } }, Some(reason)) => {
-                let refusal = protocol::internal(format_args!("could not clean `{key}`: {reason}"));
-                acquiring.into_iter().map(|waiter| waiter.answer).chain(releasing).for_each(|answer| drop(answer.send(Err(refusal.clone()))));
-                let retry = (attempts < cleanup_retries).then(|| retry_delay.saturating_mul(1 << attempts.min(16))).and_then(|delay| now.checked_add(delay));
-                SharedLease::Failed { attempts: attempts.saturating_add(1), retry, reason }
-            }
-            (SharedLease::Cleaning { waiters: Waiters { acquiring, releasing }, .. }, None) => {
-                releasing.into_iter().for_each(|answer| drop(answer.send(Ok(Reply::Done))));
-                acquiring.into_iter().fold(SharedLease::FREE, |held, waiter| held.admit(waiter, now))
-            }
-            (state, _) => state,
-        });
-    }
-
-    pub(super) fn wake(&self) -> Option<Instant> {
-        let deadlines = self.keys.values().filter_map(|state| match state {
-            SharedLease::Held { until, .. } | SharedLease::Grace(until) | SharedLease::Failed { retry: until, .. } => *until,
-            SharedLease::Queued { .. } | SharedLease::Cleaning { .. } => None,
-        });
-        deadlines.min()
-    }
-
-    pub(super) fn drained(&self) -> bool { self.connections == 0 && self.keys.values().all(|state| matches!(state, SharedLease::Grace(None) | SharedLease::Failed { retry: None, .. })) }
-
-    pub(super) fn drain(&mut self, now: Instant) {
+    pub(super) fn drain(&mut self) {
+        let now = Instant::now();
         self.policy.cleanup_retries = 0;
         let clean = self.policy.clean_on_shutdown;
-        self.keys.values_mut().for_each(|state| match state {
-            SharedLease::Failed { attempts, .. } if clean => *state = SharedLease::queued(now, *attempts, true),
-            SharedLease::Held { .. } | SharedLease::Grace(_) if clean => *state = SharedLease::queued(now, 0, true),
-            SharedLease::Failed { retry, .. } => *retry = None,
-            SharedLease::Held { .. } | SharedLease::Grace(_) | SharedLease::Queued { .. } | SharedLease::Cleaning { .. } => (),
+        self.leases.values_mut().for_each(|lease| match lease.phase {
+            Phase::Held | Phase::Grace | Phase::Failed(_) if clean => lease.enter(Phase::Queued(now), None),
+            Phase::Failed(_) => lease.until = None,
+            Phase::Held | Phase::Grace | Phase::Queued(_) | Phase::Cleaning => (),
         });
     }
 
-    pub(super) fn snapshot(&self, now: Instant) -> BTreeMap<LeaseKey, LeaseState> {
-        let remaining = |until: Instant| u64::try_from(until.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX);
-        let states = self.keys.iter().map(|(key, state)| {
-            let state = match state {
-                SharedLease::Held { holders, until } => LeaseState::Held { holders: holders.len(), expires_in_ms: until.map(remaining) },
-                SharedLease::Grace(until) => LeaseState::Grace { expires_in_ms: until.map(remaining) },
-                SharedLease::Queued { waiters, .. } => LeaseState::Queued { waiters: waiters.acquiring.len() },
-                SharedLease::Cleaning { waiters, .. } => LeaseState::Cleaning { waiters: waiters.acquiring.len() },
-                SharedLease::Failed { attempts, retry, reason } => LeaseState::Failed { attempts: *attempts, retry_in_ms: retry.map(remaining), reason: reason.clone() },
+    pub(super) fn snapshot(&self) -> BTreeMap<LeaseKey, LeaseState> {
+        let now = Instant::now();
+        let states = self.leases.iter().map(|(key, lease)| {
+            let remaining = lease.until.map(|until| u64::try_from(until.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX));
+            let waiters = lease.waiters.iter().filter(|waiter| waiter.hold.is_some()).count();
+            let state = match &lease.phase {
+                Phase::Held => LeaseState::Held { holders: lease.holders.len(), expires_in_ms: remaining },
+                Phase::Grace => LeaseState::Grace { expires_in_ms: remaining },
+                Phase::Queued(_) => LeaseState::Queued { waiters },
+                Phase::Cleaning => LeaseState::Cleaning { waiters },
+                Phase::Failed(reason) => LeaseState::Failed { attempts: lease.attempts, retry_in_ms: remaining, reason: reason.clone() },
             };
             (key.clone(), state)
         });
         states.collect()
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn after(now: Instant, ttl: NonZero<u64>) -> Instant { now + Duration::from_millis(ttl.get()) }
