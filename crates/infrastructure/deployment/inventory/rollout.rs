@@ -152,9 +152,12 @@ impl Machine<'_> {
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);
         let parameters = answer(parameters.transpose(), &mut failures).flatten();
-        let (extensions, outdated) = answer(proposed.transpose(), &mut failures)
-            .flatten()
-            .map(|live| (live.extension_changes, live.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect()))
+        let proposed = answer(proposed.transpose(), &mut failures).flatten();
+        let (extensions, outdated) = proposed
+            .map(|(live, unread)| {
+                failures.extend(unread.into_values().map(DeploymentError::from));
+                (live.extension_changes, live.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect())
+            })
             .unzip();
         Ok((Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, outdated_collations: outdated.unwrap_or_default() }, failures))
     }

@@ -144,11 +144,11 @@ impl Record {
         self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
     }
 
-    pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> Result<Self, RecordError> {
+    pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> (Self, Vec<(Address, RecordError)>) {
         let placed = placed.into_iter().collect::<Vec<_>>();
         let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?))).collect::<BTreeMap<_, _>>();
         let holders = stored.iter().flat_map(|(&name, held)| held.shares.values().map(move |owner| (owner, name))).collect::<BTreeMap<_, _>>();
-        RecordError::retained(placed.iter().flat_map(|&(instance, requested)| {
+        let refused = placed.iter().filter_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
             let identity = (instance.category, requested, instance.declared().is_some());
             let changed = held
@@ -160,9 +160,11 @@ impl Record {
                 let moved = holders.get(owner).filter(|&&holder| holder != name).map(|holder| format!("{owner} is stored on {holder}, requested on {name}"));
                 [taken, moved].into_iter().flatten()
             });
-            changed.into_iter().chain(claimed).collect::<Vec<_>>()
-        }))?;
-        placed.into_iter().filter(|(instance, engine)| requirements(instance.category, *engine).is_some_and(|service| service.volume.is_some())).for_each(|(instance, engine)| {
+            Some((instance.address(), RecordError::retained(changed.into_iter().chain(claimed)).err()?))
+        });
+        let refused = refused.collect::<Vec<_>>();
+        let accepted = placed.into_iter().filter(|(instance, _)| refused.iter().all(|(address, _)| *address != instance.address()));
+        accepted.filter(|(instance, engine)| requirements(instance.category, *engine).is_some_and(|service| service.volume.is_some())).for_each(|(instance, engine)| {
             let ownership = self
                 .instances
                 .entry(instance.name().clone())
@@ -171,7 +173,7 @@ impl Record {
                 .get_or_insert_with(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared().is_some(), shares: BTreeMap::new() }));
             ownership.shares.extend(instance.shares.iter().map(|share| (share.native_name.clone(), share.owner.clone())));
         });
-        Ok(self)
+        (self, refused)
     }
 }
 

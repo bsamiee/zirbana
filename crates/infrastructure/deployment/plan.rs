@@ -270,7 +270,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
     let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.contents.volumes), run.deadline()).await;
     if let Some(accepted) = &assigned {
-        inventory.settle(&named.id, crate::ingress::preflight(named, accepted));
+        inventory.failures.extend(crate::ingress::unreachable(named, accepted).into_iter().map(|(subject, error)| error.at(subject)));
         if let Some(state) = &state {
             if !matches!(review, Review::Direct) {
                 inventory.rollout(project, accepted, &named.postgres, &machines, state, bound).await;
