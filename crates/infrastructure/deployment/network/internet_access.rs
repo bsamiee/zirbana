@@ -1,15 +1,11 @@
 use core::fmt;
-use core::net::{IpAddr, Ipv4Addr};
+use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
-use zirbana::environment::Environment;
-use zirbana::machine::Machine;
+use serde::Serialize;
 use zirbana::names::Name;
-use zirbana::network::Vpc;
 use zirbana_compute::Observation;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
@@ -17,7 +13,7 @@ use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::{internet_access, networks};
 
 use super::provider_network::ProviderNetwork;
-use super::{Topology, allocated, refuse};
+use super::{Topology, allocated};
 use crate::DeploymentError;
 use crate::provisioning::{Provisioning, Steps, intent, submission};
 use crate::record::Deployed;
@@ -51,45 +47,18 @@ impl fmt::Display for InternetAccess {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, instance: Option<&networks::Network>, caller: &OnceCell<IpNet>) -> Result<Option<InternetAccess>, DeploymentError> {
+pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, instance: Option<&networks::Network>) -> Result<Option<InternetAccess>, DeploymentError> {
     if vpc.existing().is_some() {
         return Ok(None);
     }
     let observed = vpc.networks.internet_access(instance.filter(|instance| instance.ready), &vpc.spec, &vpc.owner).await?;
-    let ssh = ssh_ports(topology.environment, vpc.declared);
-    let operators = match vpc.declared.operators.as_slice() {
-        _ if ssh.is_empty() => BTreeSet::new(),
-        [] => BTreeSet::from([*caller.get_or_try_init(async || public_address(&vpc.declared.name).await).await?]),
-        stated => stated.iter().map(IpNet::trunc).collect(),
-    };
+    let ssh = topology.environment.public_ssh_ports(vpc.declared).map(NonZero::get).collect::<BTreeSet<_>>();
+    let operators = if ssh.is_empty() { BTreeSet::new() } else { vpc.declared.operators.iter().map(IpNet::trunc).collect() };
     let everyone = [IpNet::V4(Ipv4Net::default()), IpNet::V6(Ipv6Net::default())];
     let public = crate::ingress::public_ports(topology.environment, vpc.declared).into_iter().cartesian_product(everyone);
     let desired = ssh.iter().copied().cartesian_product(operators.iter().copied()).chain(public).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, port, source });
     let desired = desired.collect();
     Ok(Some(InternetAccess { operators, desired, observed }))
-}
-
-fn ssh_ports(environment: &Environment, network: &Vpc) -> BTreeSet<u16> {
-    let members = network.subnets.iter().flat_map(|subnet| &subnet.machines).collect::<BTreeSet<_>>();
-    let connections = environment.machines.iter().filter(|machine| members.contains(&machine.id)).filter_map(Machine::server_connection);
-    connections.filter(|connection| !connection.private).map(|connection| connection.port.get()).collect()
-}
-
-async fn public_address(network: &Name) -> Result<IpNet, DeploymentError> {
-    #[derive(Deserialize)]
-    struct Answer {
-        data: Data,
-    }
-    #[derive(Deserialize)]
-    struct Data {
-        ip: Ipv4Addr,
-    }
-    let asked = async {
-        let client = reqwest::Client::builder().local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).no_proxy().build()?;
-        client.get("https://stat.ripe.net/data/whats-my-ip/data.json").send().await?.error_for_status()?.json::<Answer>().await
-    };
-    let answer = asked.await.map_err(|error| refuse(network, format!("the public address of this computer is unknown ({error}). State who reaches SSH in the network's `operators`")))?;
-    Ok(IpAddr::V4(answer.data.ip).into())
 }
 
 pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {

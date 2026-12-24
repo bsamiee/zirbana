@@ -57,7 +57,7 @@ pub struct Vpc {
     #[schemars(description = "Other networks in this environment to peer with. Declare each peering once.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<Name>,
-    #[schemars(description = "Source CIDRs for public SSH on a virtual network this environment creates. Defaults to the caller's address when a machine exposes SSH.")]
+    #[schemars(description = "Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<IpNet>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,7 +242,12 @@ pub(crate) fn check(environment_at: &Site, environment: &Environment) -> Vec<Ref
         let root = list.index(position);
         let provider = network.provider.as_ref();
         let managed = provider.is_some_and(|provider| provider.existing().is_none());
-        let unfiltered = (!managed && !network.operators.is_empty()).then(|| root.key("operators").refuse("public SSH ranges require a provider network this environment creates"));
+        let access = match (managed, network.operators.as_slice()) {
+            (false, [_, ..]) => Some("public SSH ranges require a provider network this environment creates"),
+            (true, []) if environment.public_ssh_ports(network).next().is_some() => Some("a machine in this network exposes SSH. State the source ranges that reach it"),
+            _ => None,
+        };
+        let access = access.map(|reason| root.key("operators").refuse(reason));
         let ranges = |field: &str, ranges: &[IpNet]| ranges.iter().enumerate().map(|(index, &range)| (range, root.key(field).index(index))).collect_vec();
         let (blocks, operators) = (ranges("blocks", network.blocks.as_ref()), ranges("operators", &network.operators));
         let subnets = network.subnets.iter().enumerate().map(|(index, subnet)| (subnet.cidr, root.key("subnets").index(index).key("cidr"))).collect_vec();
@@ -252,7 +257,7 @@ pub(crate) fn check(environment_at: &Site, environment: &Environment) -> Vec<Ref
             peer_faults(network, peer, topology).into_iter().map(move |reason| at.clone().refuse(reason)).collect_vec()
         });
         let members = network.subnets.iter().enumerate().flat_map(|(index, subnet)| check_subnet(network, subnet, &root.key("subnets").index(index), machines));
-        unfiltered.into_iter().chain(spelled).chain(disjoint(&blocks)).chain(disjoint(&subnets)).chain(peers).chain(members).collect_vec()
+        access.into_iter().chain(spelled).chain(disjoint(&blocks)).chain(disjoint(&subnets)).chain(peers).chain(members).collect_vec()
     });
     listed(&list, environment.networks.iter().map(|network| &network.name)).into_iter().chain(networks).chain(peered).collect()
 }

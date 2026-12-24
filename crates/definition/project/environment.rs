@@ -126,6 +126,11 @@ impl Environment {
         self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.machines.contains(machine)).map(move |subnet| (network, subnet)))
     }
 
+    pub fn public_ssh_ports<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = NonZero<u16>> + 'environment {
+        let members = self.machines.iter().filter(|machine| network.subnets.iter().any(|subnet| subnet.machines.contains(&machine.id)));
+        members.filter_map(Machine::server_connection).filter(|connection| !connection.private).map(|connection| connection.port)
+    }
+
     pub(crate) fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
 
     pub(crate) fn app<'document>(&self, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&'document App>>, app: &Id<{ Kind::App }>) -> Result<Option<&'document App>, String> {

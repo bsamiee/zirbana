@@ -14,6 +14,12 @@ fn backend(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend"
 
 fn production(fields: &str) -> String { backend(&format!(r#""environments":[{{"id":"environment:production",{fields}}}]"#)) }
 
+const CREATED: &str = r#"{"digitalocean.vpc":{"region":"sfo3"}}"#;
+const ADOPTED: &str = r#"{"digitalocean.vpc":{"region":"sfo3","existing":"5a4981aa-9653-4bd1-bef5-d6bff52042e4"}}"#;
+const UNMANAGED: &str = "null";
+const RANGES: &str = r#"["203.0.113.0/24"]"#;
+const OPERATORS: &str = "`environment:production` networks[0].operators";
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
@@ -54,17 +60,27 @@ fn zone_identity_refuses_an_invalid_kind_or_domain(#[case] zone: &str) {
 }
 
 #[rstest]
-#[case::adopted(r#"{"aws.vpc":{"region":"us-west-2","existing":"vpc-0a1b2c3d"}}"#, false)]
-#[case::digitalocean(r#"{"digitalocean.vpc":{"region":"sfo3"}}"#, true)]
-fn operator_ranges_require_a_managed_network(#[case] provider: &str, #[case] managed: bool) -> Result<(), DocumentError> {
-    let text = production(&format!(r#""networks":[{{"name":"main","blocks":["10.20.0.0/16"],"operators":["203.0.113.0/24"],"provider":{provider}}}]"#));
-    if managed {
-        let project = project(&text)?;
-        let operators = project.document().environments.iter().flat_map(|environment| &environment.networks).flat_map(|network| &network.operators).map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(operators, ["203.0.113.0/24"]);
-    } else {
-        assert_refused(checked(&text)?, &["`environment:production` networks[0].operators"], "the operator range needs a managed firewall");
-    }
+#[case::created_with_public_ssh_and_ranges(CREATED, RANGES, false, true, &[])]
+#[case::created_with_public_ssh_and_no_ranges(CREATED, "[]", false, true, &[OPERATORS])]
+#[case::created_with_private_ssh_alone(CREATED, "[]", true, true, &[])]
+#[case::created_beside_a_public_machine_outside_it(CREATED, "[]", false, false, &[])]
+#[case::adopted_with_public_ssh(ADOPTED, "[]", false, true, &[])]
+#[case::adopted_with_ranges(ADOPTED, RANGES, false, true, &[OPERATORS])]
+#[case::without_a_provider(UNMANAGED, "[]", false, true, &[])]
+#[case::without_a_provider_and_with_ranges(UNMANAGED, RANGES, false, true, &[OPERATORS])]
+fn operator_ranges_accompany_public_ssh_on_a_created_network(
+    #[case] provider: &str,
+    #[case] operators: &str,
+    #[case] is_private: bool,
+    #[case] is_member: bool,
+    #[case] want: &[&str],
+) -> Result<(), Box<dyn core::error::Error>> {
+    let members = if is_member { r#""machine:web""# } else { "" };
+    let text = production(&format!(
+        r#""machines":[{{"id":"machine:web","capacity":{{"digitalocean.server":{{"size":"s-1vcpu-1gb","region":"sfo3"}}}},"server":{{"existing":{{"id":"57259","private":{is_private}}}}}}}],
+        "networks":[{{"name":"main","blocks":["10.20.0.0/16"],"subnets":[{{"cidr":"10.20.1.0/24","machines":[{members}]}}],"operators":{operators},"provider":{provider}}}]"#
+    ));
+    assert_refused(checked(&text)?, want, &format!("private SSH: {is_private}, member: {is_member}, operators {operators} at {provider}"));
     Ok(())
 }
 

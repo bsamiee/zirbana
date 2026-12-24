@@ -8,7 +8,6 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
-use tokio::sync::OnceCell;
 use validated::Validated;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
@@ -88,14 +87,13 @@ impl<'deployment> Topology<'deployment> {
     // --- [OBSERVATION]
 
     pub(crate) async fn observe(&self, state: Option<&Snapshot<Deployed>>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
-        let caller = OnceCell::new();
-        stream::iter(&self.environment.networks).map(async |declared| (declared.name.clone(), self.observe_network(declared, state, &caller).await)).buffer_unordered(bound.get()).collect().await
+        stream::iter(&self.environment.networks).map(async |declared| (declared.name.clone(), self.observe_network(declared, state).await)).buffer_unordered(bound.get()).collect().await
     }
 
-    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot<Deployed>>, caller: &OnceCell<IpNet>) -> Result<Network, DeploymentError> {
+    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot<Deployed>>) -> Result<Network, DeploymentError> {
         let Some(vpc) = Box::pin(self.open(declared)).await? else { return Ok(Network::default()) };
         let instance = vpc.read().await?;
-        let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref(), caller));
+        let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref()));
         let policies = Validated::from(policies.0).map3(policies.1.into(), policies.2.into(), |nat, peerings, internet_access| (nat, peerings, internet_access));
         let (nat, peerings, internet_access) = policies.ok().map_err(DeploymentError::observations)?;
         let retirements = state.map_or_default(|state| routes::undeclared(self.environment, &vpc, state));
