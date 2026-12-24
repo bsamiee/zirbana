@@ -16,7 +16,7 @@ use zirbana_monitoring::{MonitoringStore, Probe, ServiceLevelObjective};
 async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Error>> {
     let minute = Duration::from_secs(60);
     let identity = ProbeIdentity { namespace: "shop", environment: "production", name: "storefront", location: "frankfurt" };
-    let store = MonitoringStore::open(Path::new("observations.sqlite3")).await?;
+    let store = MonitoringStore::new(Path::new("observations.sqlite3"));
     let probe = Probe::new(identity, Target::try_from(endpoint)?, &[], minute)?;
     store.record_check(&probe.check().await).await?;
 

@@ -55,10 +55,9 @@ receive = [
     "dep:tower-http",
     "dep:tracing",
     "tokio/net",
-    "tokio/sync",
     "tokio/time",
 ]
-storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:sqlx-sqlite", "dep:uuid", "fs-err/tokio"]
+storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/sync"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
