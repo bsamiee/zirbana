@@ -166,7 +166,8 @@ fn value(scope: &Scope<'_, '_>, positional: &[Argument<'_, '_>], options: &[Argu
                 let id = scope.built.naming().map(|naming| named_call(scope, naming));
                 quote!(, target=($(quoted(attach.field)), {$(quoted(attach.identity)): $id, $(quoted(attach.name)): $(quoted(attach.implied))}))
             });
-            quote!($(value_import(scope.module, "written"))($tagged$(if scope.built.root { , $(value_import(scope.module, "Declared")) })$reference))
+            let declaration = scope.read.singletons.contains(scope.built.shape).then(|| quote!(, declaration=$(quoted(scope.built.name))));
+            quote!($(value_import(scope.module, "written"))($tagged$(if scope.built.root { , $(value_import(scope.module, "Declared")) })$reference$declaration))
         }
     }
 }

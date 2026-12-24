@@ -1,4 +1,4 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+# --- [DECLARATIONS] --------------------------------------------------------------------
 
 """Builders of a definition, and the shapes they return."""
 
@@ -1621,20 +1621,19 @@ def adopt_disk(id: str, /, *, size: Size | None | EllipsisType = ...) -> DiskSou
 def restore_disk(snapshot: str, size: Size, /) -> DiskSourceRestoreDisk:
     return zirbana._values.written({"restoreDisk": {"snapshot": snapshot, "size": size}})
 
-def backend(backend: str, /, *declarations: App | Environment, delivery: github.Delivery | None | EllipsisType = ..., hosted: Sequence[HostedService] | None = None, local: Local | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
+def backend(backend: str, /, *declarations: App | Environment | Local, delivery: github.Delivery | None | EllipsisType = ..., hosted: Sequence[HostedService] | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
     """Backend definition containing apps, environments, and defaults shared across deployments.
 
     Args:
         backend: Backend name used to identify its deployments and resources.
         delivery: How a code host promotes revisions and manages previews for this backend.
         hosted: Default hosted services by resource category. Named environments can override individual categories.
-        local: Configuration for running the backend on the development computer.
         network: Private connectivity shared across machines and CI.
         state: Existing dedicated bucket for remote state. It must support conditional object writes and be separate from the backup bucket.
         telemetry: Default OpenTelemetry export destination for application processes.
         timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
     """
-    return zirbana._values.written({**zirbana._values.compose(declarations, {"app": "apps", "environment": "environments"}, "backend"), "backend": backend, **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana._values.Declared)
+    return zirbana._values.written({**zirbana._values.compose(declarations, {"app": "apps", "environment": "environments", "local": "local"}, "backend"), "backend": backend, **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana._values.Declared)
 
 def environment(name: str, /, *declarations: Container | Daemon | Instance | Machine, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., hosted: Sequence[HostedService] | None = None, ingress: Ingress | None | EllipsisType = ..., label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, prometheus: Sequence[Scrape] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., self_hosted: Sequence[SelfHostedService] | None = None, settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
     """Deployment environment with its own machines, services, application settings, and routes.
@@ -1707,7 +1706,7 @@ def local(*declarations: Container | Daemon | Instance, docker: Docker | None = 
         postgres: Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default.
         self_hosted: Overrides for default self-hosted service implementations on the development computer.
     """
-    return zirbana._values.written({**zirbana._values.compose(declarations, {"container": "containers", "daemon": "daemons", "instance": "instances"}, "local"), **({"docker": docker} if not (docker is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"selfHosted": self_hosted} if not (self_hosted is None) else {})})
+    return zirbana._values.written({**zirbana._values.compose(declarations, {"container": "containers", "daemon": "daemons", "instance": "instances"}, "local"), **({"docker": docker} if not (docker is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"selfHosted": self_hosted} if not (self_hosted is None) else {})}, declaration="local")
 
 def machine(name: str, capacity: Capacity, /, *, connection: MachineConnection | None = None, server: Server | None | EllipsisType = ...) -> Machine:
     """Machine available for deployment in an environment.

@@ -103,9 +103,9 @@ fn entries(directory: &Path) -> io::Result<Vec<OsString>> { fs_err::read_dir(dir
 #[test]
 fn unsupported_container_start_names_the_declaration_site() -> io::Result<()> {
     let project = Project::new(
-        r#"import { backend, container } from "zirbana";
+        r#"import { backend, container, local } from "zirbana";
 const web = container("web", { image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6", keep: { start: "login" } });
-export default backend("tools", { local: { containers: [web] } });"#,
+export default backend("tools", local(web));"#,
     )?;
     let output = Process::captured(&mut project.command(&["plan"]))?;
     assert_eq!(

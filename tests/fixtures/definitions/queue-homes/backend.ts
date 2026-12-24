@@ -1,4 +1,4 @@
-import { app, backend, environment, machine, node, place, postgres, queue, receive, route, setting } from 'zirbana';
+import { app, backend, environment, instance, local, machine, node, place, postgres, queue, receive, route, setting } from 'zirbana';
 import { aws } from 'zirbana/aws';
 import { azure } from 'zirbana/azure';
 import { cloudflare } from 'zirbana/cloudflare';
@@ -34,7 +34,8 @@ const production = environment('production', primary, {
     routes: [route(shop)],
 });
 
-export default backend('studio', billing, shop, production, {
+const development = local(instance(postgres, 'development', { serves: [billing, shop] }));
+export default backend('studio', billing, shop, production, development, {
     state: cloudflare.r2('studio-state'),
     hosted: [aws.objectStorage({ region: 'eu-west-1' })],
 });

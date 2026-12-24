@@ -61,6 +61,7 @@ pub struct Document {
     pub hosted: Vec<HostedService> = Vec::new(),
     #[schemars(description = "Configuration for running the backend on the development computer.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub local: Local = Local { .. },
     #[schemars(description = "Apps defined in this backend. Named environments run every app by default.")]
     #[serde(default)]

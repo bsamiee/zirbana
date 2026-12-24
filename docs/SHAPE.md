@@ -35,12 +35,11 @@ Put the Node project in `api` and its desired schema in `api/sql`. Removing the 
 
 Pass machines, instances, containers and daemons to a named environment. Its `apps` option selects existing apps. Omit it to deploy all apps. Use `instance(postgres, 'primary', { serves: [api] })` to assign databases to a server. Sharing a server keeps databases distinct. Sharing a named resource gives consumers access to the same data.
 
-Use `local` to choose instances, standalone containers and daemons for the development computer. The deployment machine stays in `production`.
+Use one `local` declaration for instances, standalone containers and daemons on the development computer. Pass it alongside named environments. The deployment machine stays in `production`.
 
 ```ts
-export default backend('guestbook', api, production, {
-    local: local(instance(postgres, 'development', { serves: [api] })),
-});
+const development = local(instance(postgres, 'development', { serves: [api] }));
+export default backend('guestbook', api, development, production);
 ```
 
 - Sources include Node, Python, .NET, Rust, files and existing images. A .NET source names its project file

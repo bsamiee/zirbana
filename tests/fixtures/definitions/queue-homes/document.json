@@ -1,6 +1,7 @@
 {
     "schema": "<version>",
     "backend": "studio",
+    "local": { "instances": [{ "id": "instance:development", "service": "postgres", "serves": ["app:billing", "app:shop"] }] },
     "state": { "cloudflare.r2": { "bucket": "studio-state" } },
     "hosted": [{ "aws.objectStorage": { "region": "eu-west-1" } }],
     "apps": [

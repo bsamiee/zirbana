@@ -26,12 +26,14 @@ class _Builder(Protocol):
 
 
 class _Written(dict[str, object]):
-    __slots__ = ("site", "target")
+    __slots__ = ("declaration", "site", "target")
+    declaration: str | None
     site: tuple[str, int] | None
     target: tuple[str, object] | None
 
     def __init__(self, record: Mapping[Any, object], /) -> None:
         super().__init__(record)
+        self.declaration = None
         self.target = None
         frames = ((frame.f_code.co_filename, line) for frame, line in traceback.walk_stack(None))
         self.site = next(((file, line) for file, line in frames if Path(file).is_absolute() and not PurePath(file).is_relative_to(_OWN)), None)
@@ -107,12 +109,13 @@ def _listed(items: Sequence[str], /) -> str:
             return "".join(items)
 
 
-def written[V](value: V, kind: type[_Written] = _Written, /, *, target: tuple[str, object] | None = None) -> V:
+def written[V](value: V, kind: type[_Written] = _Written, /, *, target: tuple[str, object] | None = None, declaration: str | None = None) -> V:
     """Hold the line that wrote a record or a word."""
     match value:
         case dict():
             record = kind(value)
             record.target = target
+            record.declaration = declaration
             return cast("V", record)
         case str():
             return cast("V", _Word(value))
@@ -127,16 +130,21 @@ def named(word: str, name: object, builder: str, part: str, /) -> str:
     return f"{word}:{name}"
 
 
-def compose(declarations: Sequence[object], fields: Mapping[str, str], builder: str, /) -> dict[str, list[_Written]]:
-    """Group declarations by the kind of their persistent identifier."""
+def compose(declarations: Sequence[object], fields: Mapping[str, str], builder: str, /) -> dict[str, object]:
+    """Group named declarations and keep each unnamed declaration once."""
     groups = defaultdict[str, list[_Written]](list)
+    singles: dict[str, _Written] = {}
     for declaration in declarations:
         match declaration:
+            case _Written(declaration=str(kind)) if (field := fields.get(kind)) is not None:
+                if field in singles:
+                    raise TypeError(f"{builder}() takes one {kind} declaration")
+                singles[field] = declaration
             case {"id": str(identity)} if isinstance(declaration, _Written) and (field := fields.get(identity.partition(":")[0])) is not None:
                 groups[field].append(declaration)
             case _:
                 raise _refused(builder, "declarations", _listed(tuple(fields)), declaration)
-    return groups
+    return {**singles, **groups}
 
 
 def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, Row[R]]:
@@ -159,7 +167,7 @@ def _reference(value: _Written, /) -> object:
                         case [Row(reference=reference)]:
                             return reference
                         case _:
-                            raise TypeError(f"{value['id']} has multiple {field}. Choose {_listed(tuple(rows))}")
+                            raise TypeError(f"{value['id']} has multiple {field}. Choose {_listed(tuple(map(str, rows)))}")
                 case _:
                     return implied
         case _:

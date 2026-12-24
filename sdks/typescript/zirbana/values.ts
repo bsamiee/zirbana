@@ -12,6 +12,7 @@ export const version: string = manifest.version;
 export const reference: unique symbol = Symbol('reference');
 
 export const position: unique symbol = Symbol.for(`${manifest.name}.position`);
+const declaration = Symbol('declaration');
 
 const alternatives = new Intl.ListFormat('en', { type: 'disjunction' });
 
@@ -57,7 +58,7 @@ const identity = (value: unknown, word: string): string | undefined => {
     return typeof id === 'string' && id.startsWith(`${word}:`) ? id : undefined;
 };
 
-export function written<Value>(value: Value, field?: string, implied?: object): Value {
+export function written<Value>(value: Value, role?: string | { readonly field: string; readonly implied: object }): Value {
     if (!held(value)) return value;
     const site = getCallSites({ sourceMap: true }).values().map(({ scriptName, lineNumber }) => [
         scriptName.startsWith('file:') ? fileURLToPath(scriptName) : scriptName,
@@ -67,7 +68,9 @@ export function written<Value>(value: Value, field?: string, implied?: object): 
         return line > 0 && isAbsolute(file) && (isAbsolute(path) || path.startsWith(`..${sep}`));
     });
     Object.defineProperty(value, position, { value: site });
-    if (field === undefined) return value;
+    if (role === undefined) return value;
+    if (typeof role === 'string') return Object.defineProperty(value, declaration, { value: role });
+    const { field, implied } = role;
     return Object.defineProperty(value, reference, {
         get() {
             const rows = value[field];
@@ -94,11 +97,18 @@ export function compose<Options extends object>(declarations: readonly unknown[]
     const misplaced = Object.values(fields).find((field) => options && Object.hasOwn(options, field));
     if (misplaced) throw new TypeError(`${builder}() takes ${misplaced} as positional declarations`);
     const groups = Object.groupBy(options ? declarations.slice(0, -1) : declarations, (item) => {
-        const match = Object.entries(fields).find(([word]) => identity(item, word));
+        const kind = held(item) && declaration in item ? item[declaration] : undefined;
+        const match = Object.entries(fields).find(([word]) => kind === word || identity(item, word));
         if (!match) throw refused(builder, 'declarations', alternatives.format(Object.keys(fields)), item);
         return match[1];
     });
-    return { ...options, ...groups } as Options;
+    const entries = Object.entries(groups).map(([field, items]) => {
+        const first = items?.[0];
+        if (!held(first) || !(declaration in first)) return [field, items];
+        if (items?.length !== 1) throw new TypeError(`${builder}() takes one ${field} declaration`);
+        return [field, first];
+    });
+    return { ...options, ...Object.fromEntries(entries) };
 }
 
 export function attach<Rows extends { readonly [key: string]: object }, Reference>(

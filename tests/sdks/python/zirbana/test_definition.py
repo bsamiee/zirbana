@@ -55,7 +55,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 "backend.py": """\
                     from collections import UserList
                     from types import MappingProxyType
-                    from zirbana import app, backend, container, daemon, ephemeral, files, node, secret
+                    from zirbana import app, backend, container, daemon, ephemeral, files, local, node, secret
                     primary, fallback = secret(), secret()
                     build = node("./catalog", env={"PRIMARY": primary, "FALLBACK": fallback})
                     shop = app(
@@ -71,7 +71,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                     keep = MappingProxyType({"attempts": 0, "restart": None})
                     scratch = eval('container("scratch", image="busybox:1.37.0", command=(), env=env, keep=keep, lifetime=ephemeral())')
                     retained = container("retained", image="busybox:1.37.0", command=None, env=env)
-                    project = backend("studio", shop, preview, local=MappingProxyType({"containers": [scratch, retained], "daemons": [ingest, finish]}))
+                    project = backend("studio", shop, preview, local(scratch, retained, ingest, finish))
                     prototype = backend("prototype")
                     """
             },
@@ -107,6 +107,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 (("apps", 0, "processes", "web"), "backend.py", 6),
                 (("apps", 1), "backend.py", 12),
                 (("apps", 1, "source"), "backend.py", 5),
+                (("local",), "backend.py", 19),
                 (("local", "containers", 0), "backend.py", 17),
                 (("local", "containers", 1), "backend.py", 18),
                 (("local", "daemons", 0), "backend.py", 13),

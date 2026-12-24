@@ -100,12 +100,12 @@ fn each_declaration_host_preserves_the_owners_and_targets_on_the_wire(#[case] fi
 #[case::typescript(
     "backend.ts",
     r#"
-    import { backend, container } from "zirbana";
-    export default backend("studio", { local: { containers: [
+    import { backend, container, local } from "zirbana";
+    export default backend("studio", local(
         container("api", { image: "busybox:1.37.0", keep: { restart: null } }),
         container("jobs", { image: "busybox:1.37.0", keep: {} }),
         container("worker", { image: "busybox:1.37.0" }),
-    ] } });
+    ));
 "#
 )]
 fn hosts_preserve_explicit_nested_null_and_omit_unsupplied_builder_fields(#[case] file: &str, #[case] source: &str) -> Result<(), Failure> {
@@ -268,8 +268,8 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
 )]
 #[case::python_backend_json_cannot_hold(
     &[("backend.py", concat!(
-        "from zirbana import backend, container\n\n",
-        "project = backend(\"tools\", local={\"containers\": [container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})]})\n",
+        "from zirbana import backend, container, local\n\n",
+        "project = backend(\"tools\", local(container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})))\n",
     ))],
     ExitCode::DataErr,
     &["`backend.py` declares a backend JSON cannot hold: ", "Out of range float values", FAILED_PYTHON],
@@ -295,8 +295,8 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
 #[case::field_of_a_record_a_builder_returned(
     &[
         ("backend.ts", concat!(
-            "import { backend, daemon } from 'zirbana';\nimport { second } from './jobs.ts';\n",
-            "const first = daemon('first', { command: ['first'] });\nexport default backend('tools', { local: { daemons: [first, second] } });\n",
+            "import { backend, daemon, local } from 'zirbana';\nimport { second } from './jobs.ts';\n",
+            "const first = daemon('first', { command: ['first'] });\nexport default backend('tools', local(first, second));\n",
         )),
         ("jobs.ts", "import { daemon } from 'zirbana';\n\nexport const second = daemon('Second', { command: ['second'] });\n"),
     ],
@@ -304,15 +304,15 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
 )]
 #[case::field_the_writer_passed_beside_records_of_builders(
     &[("backend.ts", concat!(
-        "import { backend, daemon } from \"zirbana\";\nconst first = daemon(\"first\", { command: [\"first\"] });\n",
-        "export default backend(\"tools\", { local: { daemons: [first, { id: \"daemon:Second\", command: [\"second\"] }] } });\n",
+        "import { backend, daemon, local } from \"zirbana\";\nconst first = daemon(\"first\", { command: [\"first\"] });\n",
+        "const services = local(first); services.daemons.push({ id: \"daemon:Second\", command: [\"second\"] });\nexport default backend(\"tools\", services);\n",
     ))],
     &["refuses, written at backend.ts:3: local.daemons[1].id:", "`Second`"],
 )]
 #[case::rule_across_records_of_builders(
     &[("backend.ts", concat!(
-        "import { backend, daemon } from \"zirbana\";\nconst first = daemon(\"api\", { command: [\"a\"] });\n",
-        "const second = daemon(\"api\", { command: [\"b\"] });\nexport default backend(\"tools\", { local: { daemons: [first, second] } });\n",
+        "import { backend, daemon, local } from \"zirbana\";\nconst first = daemon(\"api\", { command: [\"a\"] });\n",
+        "const second = daemon(\"api\", { command: [\"b\"] });\nexport default backend(\"tools\", local(first, second));\n",
     ))],
     &["refuses, written at backend.ts:3: `local` daemons[1]"],
     &["backend.ts:2"],
@@ -320,9 +320,9 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
 #[case::rule_across_records_of_an_environment_whose_identity_local_also_holds(
     &[
         ("backend.ts", concat!(
-            "import { backend, container, environment } from 'zirbana';\nimport { first, second } from './production.ts';\n",
+            "import { backend, container, environment, local } from 'zirbana';\nimport { first, second } from './production.ts';\n",
             "const here = container('web', { image: 'busybox:1.37.0' });\n",
-            "export default backend('tools', environment('production', first, second), { local: { containers: [here] } });\n",
+            "export default backend('tools', environment('production', first, second), local(here));\n",
         )),
         ("production.ts", concat!(
             "import { container } from 'zirbana';\nexport const first = container('web', { image: 'busybox:1.37.0' });\n",
@@ -334,8 +334,8 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
 )]
 #[case::python_field_of_a_record_a_builder_returned(
     &[("backend.py", concat!(
-        "from zirbana import backend, daemon\nfirst = daemon(\"first\", command=[\"first\"])\nsecond = daemon(\"Second\", command=[\"second\"])\n",
-        "project = backend(\"tools\", local={\"daemons\": [first, second]})\n",
+        "from zirbana import backend, daemon, local\nfirst = daemon(\"first\", command=[\"first\"])\nsecond = daemon(\"Second\", command=[\"second\"])\n",
+        "project = backend(\"tools\", local(first, second))\n",
     ))],
     &["refuses, written at backend.py:3: local.daemons[1].id:", "`Second`"],
 )]

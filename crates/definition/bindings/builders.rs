@@ -212,6 +212,7 @@ impl<'read, 'description> Accepted<'read, 'description> {
 
 #[derive(Debug)]
 pub struct Bindings<'description> {
+    pub(crate) singletons: BTreeSet<&'description str>,
     pub(crate) shapes: BTreeMap<&'description str, (Module<'description>, SchemaNode<'description>)>,
     pub(crate) modules: BTreeMap<Module<'description>, Vec<Builder<'description>>>,
     pub(crate) identities: BTreeMap<&'description str, Kind<'description>>,
@@ -249,6 +250,14 @@ impl<'description> Bindings<'description> {
             _ => None,
         });
         let built = built.map(Validated::from).collect::<Validated<Vec<_>, _>>().ok()?;
+        let singletons = built
+            .iter()
+            .flat_map(|(_, builder, _)| builder.parameters())
+            .filter_map(|parameter| match parameter.kind {
+                ParameterKind::Declarations { .. } => parameter.field.node.shape.named(),
+                _ => None,
+            })
+            .collect();
         let homes = grouped::<_, _, BTreeSet<_>>(built.iter().map(|(module, builder, _)| (builder.shape, [module.clone()])));
         let first = built.iter().map(|(module, ..)| module).min_by_key(|module| module.segments.len()).cloned();
         let keys = built.iter().rev().flat_map(|(_, _, served)| served.iter().map(|&Served { key, values, tag }| (key, (values.clone(), tag)))).collect();
@@ -261,7 +270,7 @@ impl<'description> Bindings<'description> {
             let home = homes.get(name).filter(|homes| homes.len() == 1).and_then(BTreeSet::first).or(first.as_ref())?;
             Some((name, (home.clone(), node)))
         });
-        Ok(Self { shapes: shapes.collect(), modules, identities, attached, narrowed, keys })
+        Ok(Self { singletons, shapes: shapes.collect(), modules, identities, attached, narrowed, keys })
     }
 
     #[must_use]
@@ -386,7 +395,7 @@ impl<'shape, 'description> Scope<'shape, 'description> {
             let (argument, (&key, field)) = entry?;
             let kind = match (field.node.role.as_ref(), field.node.shape.named().and_then(|identity| self.kinds.get(identity))) {
                 (Some(Annotation::Identity), Some(&(word, part))) => ParameterKind::Name { word, part },
-                (Some(Annotation::Declarations), _) => self.declarations(&field.node).ok_or_else(|| refused(format!("`{key}` must be a list of named declarations")))?,
+                (Some(Annotation::Declarations), _) => self.declarations(&field.node).ok_or_else(|| refused(format!("`{key}` must accept one declaration or a list of named declarations")))?,
                 (Some(Annotation::Version), _) => ParameterKind::Version,
                 _ if argument => ParameterKind::Argument,
                 _ => ParameterKind::Option,
@@ -404,11 +413,20 @@ impl<'shape, 'description> Scope<'shape, 'description> {
     }
 
     fn declarations(self, node: &SchemaNode<'description>) -> Option<ParameterKind<'description>> {
-        let SchemaType::List { item, .. } = &node.shape else { return None };
-        let shape = item.shape.named()?;
-        let fields = self.shapes.get(shape)?.shape.record()?;
-        let identity = fields.values().find(|field| matches!(field.node.role, Some(Annotation::Identity)))?;
-        let &(word, _) = self.kinds.get(identity.node.shape.named()?)?;
+        let (word, shape) = match &node.shape {
+            SchemaType::List { item, .. } => {
+                let shape = item.shape.named()?;
+                let fields = self.shapes.get(shape)?.shape.record()?;
+                let identity = fields.values().find(|field| matches!(field.node.role, Some(Annotation::Identity)))?;
+                let &(word, _) = self.kinds.get(identity.node.shape.named()?)?;
+                (word, shape)
+            }
+            SchemaType::Named { name, .. } => {
+                let Some(Annotation::Builder { name: word, .. }) = self.shapes.get(name)?.role else { return None };
+                (word, *name)
+            }
+            _ => return None,
+        };
         Some(ParameterKind::Declarations { word, shape })
     }
 

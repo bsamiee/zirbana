@@ -1,4 +1,4 @@
-// --- [DECLARATIONS] --------------------------------------------------------------------
+// --- [DECLARATIONS] -------------------------------------------------------------------
 
 import {attach, compose, distinct, keyed, named, project, refer, reference, shared, version, written} from "#/values";
 
@@ -1378,7 +1378,7 @@ export function app(name: string, source: Source, options: Omit<App, "id" | "sou
     readonly resources?: { readonly [key: string]: Request | ((Process | App) & { readonly [reference]: ProcessReference }) };
 } = {}): App {
     const { processes: _0, resources: _1, ..._options } = options;
-    return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { processes: attach(keyed(_0, options.resources, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }), ...(_1 !== undefined && { resources: keyed(project(_1), options.resources, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"]]) }) }, "processes", { app: named("app", name, "app", "name"), process: "web" });
+    return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { processes: attach(keyed(_0, options.resources, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }), ...(_1 !== undefined && { resources: keyed(project(_1), options.resources, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"]]) }) }, { field: "processes", implied: { app: named("app", name, "app", "name"), process: "web" } });
 }
 
 /** @param scope Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine. */
@@ -1535,15 +1535,15 @@ export function restoreDisk(snapshot: string, size: Size): {
     return written({ restoreDisk: { snapshot: snapshot, size: size } });
 }
 
-type BackendOptions = Omit<Document, "backend" | "apps" | "environments" | "schema">;
+type BackendOptions = Omit<Document, "backend" | "apps" | "environments" | "local" | "schema">;
 
 /**
  * Backend definition containing apps, environments, and defaults shared across deployments.
  *
  * @param backend Backend name used to identify its deployments and resources.
  */
-export function backend(backend: string, ...declarations: (App | Environment)[] | [...(App | Environment)[], options: BackendOptions]): Document {
-    const options = compose<BackendOptions>(declarations, { app: "apps", environment: "environments" }, "backend");
+export function backend(backend: string, ...declarations: (App | Environment | Local)[] | [...(App | Environment | Local)[], options: BackendOptions]): Document {
+    const options = compose<BackendOptions>(declarations, { app: "apps", environment: "environments", local: "local" }, "backend");
     return written({ ...options, backend: backend, schema: version });
 }
 
@@ -1629,7 +1629,7 @@ type LocalOptions = Omit<Local, "containers" | "daemons" | "instances">;
 /** Development configuration for the computer running the engine. */
 export function local(...declarations: (Container | Daemon | Instance)[] | [...(Container | Daemon | Instance)[], options: LocalOptions]): Local {
     const options = compose<LocalOptions>(declarations, { container: "containers", daemon: "daemons", instance: "instances" }, "local");
-    return written({ ...options });
+    return written({ ...options }, "local");
 }
 
 /**

@@ -297,11 +297,18 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js::Tok
     }
 
     fn changed<'built>(site: Site<'_, '_>, built: &'built Builder<'_>) -> Vec<&'built str> {
-        built.options().filter(|entry| {
-            let node = &entry.field.node;
-            matches!(node.role, Some(Annotation::Shared { .. })) || site.read.accepted(node).is_some() || !site.read.projected_map(node).is_empty()
-                || built.keyed_by(entry.key).next().is_some() || built.attach(entry.key).is_some()
-        }).map(|entry| entry.key).collect()
+        built
+            .options()
+            .filter(|entry| {
+                let node = &entry.field.node;
+                matches!(node.role, Some(Annotation::Shared { .. }))
+                    || site.read.accepted(node).is_some()
+                    || !site.read.projected_map(node).is_empty()
+                    || built.keyed_by(entry.key).next().is_some()
+                    || built.attach(entry.key).is_some()
+            })
+            .map(|entry| entry.key)
+            .collect()
     }
 
     fn entry(site: Site<'_, '_>, built: &Builder<'_>, entry: &Parameter<'_>, value: &js::Tokens) -> js::Tokens {
@@ -362,9 +369,10 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js::Tok
             let record = quote!({ $(for held in iter::chain(options.first().map(|_| quote!(...$rest)), entries) join (, ) => $held) });
             let reference = built.attached.first().map(|attach| {
                 let id = built.naming().map(|naming| named_call(site, built, naming.word, naming.part));
-                quote!(, $(quoted(attach.field)), { $(key(attach.identity)): $id, $(key(attach.name)): $(quoted(attach.implied)) })
+                quote!(, { field: $(quoted(attach.field)), implied: { $(key(attach.identity)): $id, $(key(attach.name)): $(quoted(attach.implied)) } })
             });
-            let written = |object: &js::Tokens| quote!($(js::import(VALUES, "written"))($object$reference));
+            let declaration = site.read.singletons.contains(built.shape).then(|| quote!(, $(quoted(built.name))));
+            let written = |object: &js::Tokens| quote!($(js::import(VALUES, "written"))($object$reference$declaration));
             let tagged = match (tag, arguments.first()) {
                 (Some(Tag { key: tag, said: Some(_) }), Some(argument)) => {
                     let absent = iter::once(quote!($(argument.key))).chain(options.iter().filter(|_| !argument.field.required).map(|entry| option(entry.key)));

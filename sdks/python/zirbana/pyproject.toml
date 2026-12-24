@@ -30,7 +30,7 @@ cache-keys = [
     { file = "../../../Cargo.lock" },
     { file = "../../../rust-toolchain.toml" },
     { file = "../../../.cargo/config.toml" },
-    { file = "../../../crates/**/*.{rs,toml,sql,mts,html}" },
+    { file = "../../../crates/**/*.{rs,toml,sql,mts,html,cs}" },
     { file = "../../../cli/**/*.{rs,toml}" },
 ]
 
