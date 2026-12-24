@@ -1,11 +1,21 @@
 use core::assert_matches;
 use core::error::Error;
+use core::net::Ipv4Addr;
+use core::time::Duration;
 use std::collections::BTreeMap;
+use std::io;
 
 use jiff::Timestamp;
+use reqwest::StatusCode;
 use tempfile::TempDir;
+use tiny_http::{Response, Server};
 use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::alerts::{Alert, AlertIdentity};
+use zirbana_monitoring::storage::{Webhook, WebhookError};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const BUDGET: Duration = Duration::from_secs(8);
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -27,5 +37,53 @@ async fn an_alert_change_queues_one_notification_until_it_is_acknowledged() -> R
     assert_eq!(reader.pending(None).await?, pending);
     writer.acknowledge(notification).await?;
     assert_matches!(reader.pending(None).await?.as_slice(), []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_acknowledged_recovery_settles_the_firing_notification_before_it() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let store = MonitoringStore::new(&directory.path().join("checks.sqlite"));
+    let [cart, mail] = ["cart", "mail"].map(|name| AlertIdentity { rule: "availability".to_owned(), subject: BTreeMap::from([("name".to_owned(), name.to_owned())]) });
+    let alert = |identity: &AlertIdentity, firing| Alert { identity: identity.clone(), firing: Some(firing), evidence: () };
+    store.record_alerts([alert(&cart, true), alert(&mail, true)], &["oncall"], Timestamp::from_second(24)?).await?;
+    store.record_alerts([alert(&cart, false)], &["oncall"], Timestamp::from_second(25)?).await?;
+    let pending = store.pending(Some("oncall")).await?;
+    let recovery = pending.iter().find(|notification| !notification.item.firing).ok_or("a recovery")?;
+    store.acknowledge(recovery).await?;
+    store.record_alerts([alert(&cart, false), alert(&mail, true)], &["oncall"], Timestamp::from_second(26)?).await?;
+    let left = store.pending(None).await?.into_iter().map(|notification| (notification.item.alert, notification.item.firing)).collect::<Vec<_>>();
+    assert_eq!(left, [(mail, true)], "the receiver that knows of the recovery hears nothing more of that alert");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_notification_withholds_the_later_ones_of_its_alert_alone() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let store = MonitoringStore::new(&directory.path().join("checks.sqlite"));
+    let [cart, mail] = ["cart", "mail"].map(|name| AlertIdentity { rule: "availability".to_owned(), subject: BTreeMap::from([("name".to_owned(), name.to_owned())]) });
+    for (at, identity, firing) in [(24, &cart, true), (25, &cart, false), (26, &mail, true)] {
+        store.record_alerts([Alert { identity: identity.clone(), firing: Some(firing), evidence: () }], &["oncall"], Timestamp::from_second(at)?).await?;
+    }
+    let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
+    let webhook = Webhook::new(format!("http://{}/alerts", server.server_addr()).parse()?, BUDGET)?;
+    let peer = tokio::task::spawn_blocking(move || {
+        [503, 200].map(|status| {
+            let request = server.recv_timeout(BUDGET)?.ok_or_else(|| io::Error::other("missing notification"))?;
+            request.respond(Response::empty(status))
+        })
+    });
+    let deliveries = store.deliver("oncall", &webhook).await?;
+    for answered in peer.await? {
+        answered?;
+    }
+    assert_eq!(deliveries.accepted, 1);
+    assert_matches!(deliveries.failures.as_slice(), [(alert, WebhookError::Status(StatusCode::SERVICE_UNAVAILABLE))] if *alert == cart);
+    assert_eq!(store.pending(None).await?.iter().map(|held| (&held.item.alert, held.item.firing)).collect::<Vec<_>>(), [(&cart, true), (&cart, false)]);
+
+    let absent = Webhook::new("http://127.0.0.1:1/alerts".parse()?, BUDGET)?;
+    store.record_alerts([Alert { identity: mail, firing: Some(false), evidence: () }], &["oncall"], Timestamp::from_second(27)?).await?;
+    let unreachable = store.deliver("oncall", &absent).await?;
+    assert_matches!(unreachable.failures.as_slice(), [(alert, WebhookError::Transport(_))] if *alert == cart, "an unreachable receiver is tried once");
     Ok(())
 }

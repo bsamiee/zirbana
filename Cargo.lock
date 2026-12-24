@@ -10383,6 +10383,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
+ "tiny_http",
  "tokio",
  "tokio-rustls",
  "url",
