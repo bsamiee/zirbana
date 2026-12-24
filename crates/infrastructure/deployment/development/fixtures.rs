@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::{io, slice};
 
 use futures::future::OptionFuture;
-use nonempty_collections::NEVec;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -78,7 +77,7 @@ impl Lease {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let postgres = match &asked.request {
             Request::Postgres(postgres) => postgres,
-            other => return Err(DeploymentError::Unfixed { category: ServiceKind::from(other) }),
+            other => return Err(DeploymentError::Unsupported { target: instance(other.into()), reason: "no fixture engine serves this resource".to_owned() }),
         };
         let (category, engine) = SERVICE;
         let instance = instance(category);
@@ -104,7 +103,7 @@ impl Lease {
             let request = DatabaseRequest { schema: schema.as_ref(), ..DatabaseRequest::new((&backend, &database), (&postgres.extensions, &postgres.settings), postgres.limits, 1) };
             let target = ServiceTarget { docker, project: &project, stored: record.stored(&instance)?, bound };
             let (_, failures) = postgres::reconcile(target, &[request], &BTreeMap::new(), async |_| Ok(())).await?;
-            NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
+            DeploymentError::all(failures)?;
             record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(PlanError::unrecorded(&instance)))
         };
         let mut lease = Self { allocation: None, docker: docker.clone(), runtime, bound };
@@ -261,6 +260,6 @@ async fn fixture_server(
         Ok((record, Operations { images: plan.images([&image])?, plan, ..Operations::default() }))
     });
     let (mut record, failed) = applying.await?;
-    NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+    DeploymentError::all(failed)?;
     record.instances.remove(instance).ok_or_else(|| PlanError::unrecorded(instance).into())
 }

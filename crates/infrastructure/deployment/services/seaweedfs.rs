@@ -12,8 +12,8 @@ use zirbana_placement::catalog::{Generated, REGION};
 use zirbana_placement::services::{BucketPolicy, ShareKind};
 
 use super::containers::ServiceContainer;
-use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, raised};
-use crate::{DeploymentError, DriverError};
+use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
+use crate::DeploymentError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -65,7 +65,7 @@ impl Service for Seaweedfs {
         target: ServiceTarget<'_>,
         shares: ServiceShares<'_>,
         _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
         let wanted = shares.requests.iter().filter_map(|request| {
             let ShareKind::Bucket(BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
             let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
@@ -77,19 +77,19 @@ impl Service for Seaweedfs {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn reconcile_buckets(target: ServiceTarget<'_>, wanted: &BTreeMap<&str, BucketSpec>) -> Result<Vec<DriverError>, DriverError> {
+async fn reconcile_buckets(target: ServiceTarget<'_>, wanted: &BTreeMap<&str, BucketSpec>) -> Result<Vec<DeploymentError>, DeploymentError> {
     const RULES: RuleNames<'static> = RuleNames { public_statement: "ZirbanaPublicRead", expiration_rule: "zirbana-expire" };
     let stored = target.stored;
     let administrator = AccessKey { id: stored.secret(Generated::AccessKeyId)?.expose_secret(), secret: stored.secret(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
     let server = Server::connect(&format!("http://{}:{}", Ipv4Addr::LOCALHOST, stored.port(PORT)?), REGION, administrator, Ready::within().into());
     let observed = server.observe(target.shares(wanted.keys().copied()), target.bound).await;
     let planned = observed.into_iter().map(|(bucket, observed)| {
-        let key = wanted.get(bucket).map(|&spec| stored.credential(bucket, Generated::AccessKeyId).map(|key| (key.expose_secret(), spec))).transpose().map_err(DriverError::from)?;
-        observed.map_err(raised)?.plan(bucket, key, RULES).map_err(raised)
+        let key = wanted.get(bucket).map(|&spec| stored.credential(bucket, Generated::AccessKeyId).map(|key| (key.expose_secret(), spec))).transpose()?;
+        Ok(observed?.plan(bucket, key, RULES)?)
     });
-    let (changes, refused): (Vec<_>, Vec<NEVec<DriverError>>) = planned.partition_result();
+    let (changes, refused): (Vec<_>, Vec<DeploymentError>) = planned.partition_result();
     let changes = changes.into_iter().flatten().collect::<Vec<_>>();
     let keys = |user: &str| stored.credential(user, Generated::AccessKeyId).ok().zip(stored.credential(user, Generated::SecretAccessKey).ok());
-    let failed = server.apply(&changes, keys, target.bound).await.into_values().filter_map(|outcome| outcome.failed).map(|(_, error)| DriverError::from(error));
-    Ok(refused.into_iter().flatten().chain(failed).collect())
+    let failed = server.apply(&changes, keys, target.bound).await.into_values().filter_map(|outcome| outcome.failed).map(|(_, error)| DeploymentError::from(error));
+    Ok(refused.into_iter().chain(failed).collect())
 }

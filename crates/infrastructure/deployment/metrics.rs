@@ -35,7 +35,7 @@ use crate::machines::connections::Connections;
 use crate::observation::telemetry::APPLICATION;
 use crate::plan::Target;
 use crate::report::outcomes::Outcome;
-use crate::{DeploymentError, DriverError, inventory, remote};
+use crate::{DeploymentError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -226,7 +226,7 @@ async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) ->
         sampling.within("reach local Docker", crate::development::guest::connect(EngineHome::User(&host.home))),
         sampling.within("read local service placements", zirbana_state::file::read(&store, &document.backend)),
     );
-    let docker = docker?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
+    let docker = docker?;
     let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok(), sampling).await?;
     containers.failures.extend(stored.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
     Ok(MachineSample { containers: Ok(containers), host: Some(Ok(facts::Host::local().into())) })
@@ -261,7 +261,7 @@ async fn remote_machines(document: &Document, environment: &Environment, control
                     ContainerSamples::observe(&docker, &project, Some(record), sampling).await
                 };
                 let sampled = connection.clone().into();
-                let host = async { sampling.within("sample machine host", async { facts::Host::observe(&sampled).await.map_err(DriverError::from) }).await.map(HostSample::from) };
+                let host = async { sampling.within("sample machine host", async { facts::Host::observe(&sampled).await.map_err(DeploymentError::from) }).await.map(HostSample::from) };
                 let (containers, host) = tokio::join!(containers, host);
                 MachineSample { containers: containers.map_err(Arc::new), host: Some(host) }
             }

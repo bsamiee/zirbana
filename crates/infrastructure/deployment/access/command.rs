@@ -3,14 +3,13 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::{env, process};
 
-use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
 use zirbana::app::process::Stop;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
 use zirbana_terminal::process::{ExitStatus, Group, Output};
@@ -79,11 +78,11 @@ async fn captured(
 async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Option<Session>), DeploymentError> {
     let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
     let (program, arguments) = command.split_first().ok_or_else(|| failed(Operation::Run)(ErrorKind::InvalidInput.into()))?;
-    let app = document
-        .apps
-        .iter()
-        .find(|held| held.id.name() == app)
-        .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
+    let app = document.apps.iter().find(|held| held.id.name() == app).ok_or_else(|| DeploymentError::Undeclared {
+        kind: Kind::App,
+        name: app.clone(),
+        held: document.apps.iter().map(|held| held.id.name().clone()).collect(),
+    })?;
     let settings = crate::application::configuration::settings(app)?;
     let resources = local_resources(document)?;
     let (dependencies, Resources { containers, instances, .. }) = (resources.dependencies(document), &resources);

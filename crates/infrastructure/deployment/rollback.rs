@@ -4,7 +4,6 @@ use core::num::NonZero;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
@@ -102,9 +101,9 @@ impl Rollback {
                     .await;
                 let (succeeded, failed): (Vec<_>, Vec<_>) = restaged.into_iter().partition_result();
                 let rollback_undo = succeeded.into_iter().flatten().collect::<Vec<_>>();
-                if let Some(failed) = NEVec::try_from_vec(failed) {
+                if let Err(failed) = DeploymentError::each(Kind::Machine, failed) {
                     let undone = undo_restaged(&rollback_undo, prepared.bound).await;
-                    return DeploymentError::cleaned(Err(DeploymentError::Machines(failed)), undone);
+                    return DeploymentError::cleaned(Err(failed), undone);
                 }
                 if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &mut claim, prepared.within).await {
                     let undone = if ingress_dispatched(claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };

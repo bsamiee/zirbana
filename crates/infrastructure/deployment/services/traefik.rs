@@ -18,9 +18,9 @@ use zirbana_reverse_proxy::traefik::{Administration, configuration};
 
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
+use crate::DeploymentError;
 use crate::containers::{read_file, write_file};
 use crate::ingress::observed;
-use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -62,7 +62,7 @@ impl Service for Traefik {
         target: ServiceTarget<'_>,
         shares: ServiceShares<'_>,
         _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
         let buckets = shares.overwritable.iter().map(|(front, bucket)| (front, bucket.as_str()));
         Ok((BTreeSet::new(), load_buckets(target, overwritable(buckets)).await.err().into_iter().collect()))
     }
@@ -104,7 +104,7 @@ fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
 
 fn is_loaded(held: &LoadedConfiguration, wanted: &Http) -> bool { held.has_routers(&wanted.routers, |id| id.contains(BUCKET)) }
 
-pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DriverError> {
+pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DeploymentError> {
     let proxy = target.container(None)?;
     let previous = read_file(target.docker, &proxy, BUCKETS).await?;
     let active = observed(target.docker, &proxy).await?;
@@ -118,21 +118,21 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
     Ok(retained)
 }
 
-async fn load_buckets(target: ServiceTarget<'_>, wanted: Http) -> Result<(), DriverError> {
+async fn load_buckets(target: ServiceTarget<'_>, wanted: Http) -> Result<(), DeploymentError> {
     let proxy = target.container(None)?;
     let written = read_file(target.docker, &proxy, BUCKETS).await?;
     let active = observed(target.docker, &proxy).await?;
     update_buckets(target, &proxy, written.as_deref(), &active, &wanted).await
 }
 
-async fn update_buckets(target: ServiceTarget<'_>, proxy: &str, written: Option<&[u8]>, active: &LoadedConfiguration, wanted: &Http) -> Result<(), DriverError> {
+async fn update_buckets(target: ServiceTarget<'_>, proxy: &str, written: Option<&[u8]>, active: &LoadedConfiguration, wanted: &Http) -> Result<(), DeploymentError> {
     let rendered = wanted.render()?;
     let same = written.map_or(wanted.routers.is_empty(), |file| file == rendered.as_slice());
     if same && is_loaded(active, wanted) {
         return Ok(());
     }
     write_file(target.docker, proxy, BUCKETS, USER, &rendered).await?;
-    let unloaded = || DriverError::from(io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")));
+    let unloaded = || DeploymentError::from(io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")));
     let loading = async || is_loaded(&observed(target.docker, proxy).await?, wanted).ok_or_else(unloaded);
     let polling = loading.retry(ConstantBuilder::default().without_max_times());
     timeout(Duration::from(Ready::within()), polling).await.unwrap_or_else(|_| Err(unloaded()))

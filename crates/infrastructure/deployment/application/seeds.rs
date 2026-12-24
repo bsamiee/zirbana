@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use zirbana::app::App;
 use zirbana::app::process::{Once, Process};
 use zirbana::literal;
@@ -16,7 +15,7 @@ use zirbana_placement::services::Instance;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
 use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget, Revision};
 
-use super::{LaunchFailure, image, task};
+use super::{image, task};
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::record::{Deployed, Record};
@@ -109,7 +108,7 @@ pub(crate) async fn acknowledge(
                 owners.entry(database).or_insert(app.id.name());
             }
             Ok(None) => (),
-            Err(source) => failures.push(LaunchFailure { app: app.id.name().clone(), source: Box::new(source) }),
+            Err(source) => failures.push((app.id.name().clone(), source)),
         }
     }
     let machine = assigned.map(|(_, machine)| machine);
@@ -134,11 +133,11 @@ pub(crate) async fn acknowledge(
     for (known, owner) in pending {
         match repair(docker, project, claim, &known).await {
             Err(error @ DeploymentError::Store(_)) => return Err(error),
-            Err(source) => failures.push(LaunchFailure { app: owner, source: Box::new(source) }),
+            Err(source) => failures.push((owner, source)),
             Ok(_) => (),
         }
     }
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Applications(failures)))
+    DeploymentError::each(Kind::App, failures)
 }
 
 pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
@@ -178,7 +177,7 @@ pub(super) async fn run(
     record: &Record,
     image: &impl AsyncFn(&App) -> Result<image::Runnable, DeploymentError>,
     selected: &[Id<{ Kind::App }>],
-) -> Result<Vec<LaunchFailure>, DeploymentError> {
+) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
     let mut seeds = requests(document).filter(|(app, ..)| selected.contains(&app.id)).peekable();
     if seeds.peek().is_none() {
         return Ok(Vec::new());
@@ -194,7 +193,7 @@ pub(super) async fn run(
                 continue;
             }
             let outcome = async {
-                let failure = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
+                let failure = |reason| DeploymentError::Unsupported { target: app.id.name().clone(), reason };
                 let (instance, native_name) = binding(app, &bindings, request)?.ok_or_else(|| failure(format!("{name} has no bound database request {request}")))?;
                 let database = database_identity(docker, project, instance, native_name).await?;
                 check_cluster(record, instance, native_name, database)?;
@@ -213,7 +212,7 @@ pub(super) async fn run(
                 Err(error @ DeploymentError::Store(_)) => return Err(error),
                 Err(source) => {
                     blocked.insert(app.id.clone());
-                    failures.push(LaunchFailure { app: app.id.name().clone(), source: Box::new(source) });
+                    failures.push((app.id.name().clone(), source));
                 }
                 Ok(()) => (),
             }
@@ -238,7 +237,7 @@ fn latest_tasks(entry: &Operation, instance: &Name) -> Result<Option<Vec<Process
 
 pub(crate) async fn database_identity(docker: &Docker, project: &Project, instance: &Name, database: &str) -> Result<DatabaseIdentity, DeploymentError> {
     let unit = crate::ownership::unit(project, instance, None).map_err(PlanError::from)?;
-    Ok(tools::database_identity(docker, &unit, database).await?)
+    tools::database_identity(docker, &unit, database).await
 }
 
 pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {

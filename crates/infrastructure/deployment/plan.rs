@@ -44,6 +44,7 @@ use crate::application::image::{BuildInput, registry_client};
 use crate::containers::{declared, expiry};
 use crate::development::cleanup::{self, Installation};
 use crate::development::guest;
+use crate::errors::both;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, SYSTEM, processors};
 use crate::inventory::{inputs, inventory};
@@ -166,7 +167,11 @@ pub(crate) struct Deployment<'project> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn environment<'document>(document: &'document Document, name: &Name) -> Result<&'document Environment, DeploymentError> {
-    document.environment(name).ok_or_else(|| DeploymentError::absent(document, name))
+    document.environment(name).ok_or_else(|| DeploymentError::Undeclared {
+        kind: Kind::Environment,
+        name: name.clone(),
+        held: document.environments.iter().map(|item| item.id.name().clone()).collect(),
+    })
 }
 
 pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> { resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None }) }
@@ -185,15 +190,8 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
     let (install, daemons, lock, change) = match mode {
         Mode::Plan => {
             let (units, change) = tokio::join!(local_daemons(document, host, resources, bound, Mode::Plan), guest::needed(document, host, needs));
-            match (units, change) {
-                (Ok((install, daemons)), Ok(change)) => (install, daemons, None, change),
-                (Err(DeploymentError::Driver(mut errors)), Err(error)) => {
-                    errors.push(error);
-                    return Err(DeploymentError::Driver(errors));
-                }
-                (Err(error), _) => return Err(error),
-                (_, Err(error)) => return Err(error.into()),
-            }
+            let ((install, daemons), change) = both(units, change)?;
+            (install, daemons, None, change)
         }
         Mode::Apply => {
             let (install, daemons) = local_daemons(document, host, resources, bound, Mode::Apply).await?;
@@ -218,7 +216,7 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
         };
     let reached = match (mode, held) {
         (Mode::Plan, Some(answered)) => Some(answered),
-        (Mode::Apply, _) if reach && needs => guest::docker(EngineHome::User(home)).await?,
+        (Mode::Apply, _) if needs => Some(guest::docker(EngineHome::User(home)).await?),
         (Mode::Plan | Mode::Apply, _) if reach => guest::observe(EngineHome::User(home)).await?,
         (Mode::Plan | Mode::Apply, _) => None,
     };

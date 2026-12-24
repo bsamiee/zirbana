@@ -13,7 +13,7 @@ use futures::future;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -25,13 +25,14 @@ use zirbana::quantities::Size;
 use zirbana_build::{BuildError, WorkingTree};
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
-use zirbana_docker::{Docker, Project};
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_machine::files::WriteOptions;
 use zirbana_service_manager::plan::Change;
 use zirbana_service_manager::{InstalledService, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
 
+use crate::DeploymentError;
 use crate::application::image::evaluator;
 use crate::development::{guest, sessions};
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME, path_digest};
@@ -39,7 +40,6 @@ use crate::host::{Engine, processors};
 use crate::machines::bootstrap::{current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of, service_prefix};
 use crate::ownership::{CheckoutDocker, CheckoutError, NAMESPACE, home_identity};
-use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -121,12 +121,13 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
             tokio::join!(WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest), async { evaluator(home).prune(now - SignedDuration::from_hours(30 * 24)).await });
         let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
         tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed expired build inputs");
-        unread.into_iter().map(BuildError::from).chain(readings.err()).map(DriverError::from).collect::<Vec<_>>()
+        unread.into_iter().map(BuildError::from).chain(readings.err()).map(DeploymentError::from).collect::<Vec<_>>()
     };
     let objects = async {
         let (docker, unreachable) = match guest::connect(home).await {
-            Ok(docker) => (docker, None),
-            Err(failure) => (None, Some(DriverError::from(failure))),
+            Ok(docker) => (Some(docker), None),
+            Err(DockerError::Stopped { .. }) => (None, None),
+            Err(failure) => (None, Some(DeploymentError::from(failure))),
         };
         let collected = match &docker {
             Some(docker) => collect_docker(docker, home, now, bound).await,
@@ -136,33 +137,31 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
             EngineHome::User(folder) => collect_checkouts(docker.as_ref(), folder, bound).await,
             EngineHome::System => Ok(()),
         };
-        let failures = unreachable.into_iter().chain([collected, abandoned].into_iter().filter_map(Result::err).flatten()).collect();
-        NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+        DeploymentError::all(unreachable.into_iter().chain([collected, abandoned].into_iter().filter_map(Result::err)))
     };
     let (services, caches, docker) = tokio::join!(services, caches, Box::pin(objects));
-    let failures = services.err().into_iter().flatten().map(DriverError::from).chain(caches).chain(docker.err().into_iter().flatten()).collect();
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))
+    DeploymentError::all(services.err().map(DeploymentError::from).into_iter().chain(caches).chain(docker.err()))
 }
 
-async fn collect_checkouts(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+async fn collect_checkouts(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
-    let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await.map_err(DriverError::from)?;
+    let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
     for (records, name) in recorded.iter().filter(|(_, metadata)| metadata.is_dir()).filter_map(|(path, _)| Some((path, path.file_name()?.to_str()?))) {
-        failures.extend(collect_checkout(docker, folder, &Project::new(NAMESPACE, name), records, bound).await.err().into_iter().flatten());
+        failures.extend(collect_checkout(docker, folder, &Project::new(NAMESPACE, name), records, bound).await.err());
     }
-    NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+    DeploymentError::all(failures)
 }
 
-async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let home = EngineHome::User(folder);
     let path = home.path(Location::CheckoutLock { project: &project.name });
-    let locking = task::spawn_blocking(move || Lock::try_acquire(&path, Access::Exclusive)).await.map_err(|failure| DriverError::from(io::Error::from(failure)))?;
-    let Some(holding) = locking.map_err(DriverError::from)? else { return Ok(()) };
+    let locking = task::spawn_blocking(move || Lock::try_acquire(&path, Access::Exclusive)).await.map_err(io::Error::from)?;
+    let Some(holding) = locking? else { return Ok(()) };
     let root = match fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(()),
-        read => PathBuf::from(OsString::from_vec(read.map_err(DriverError::from)?)),
+        read => PathBuf::from(OsString::from_vec(read?)),
     };
-    if fs_err::tokio::try_exists(&root).await.map_err(DriverError::from)? {
+    if fs_err::tokio::try_exists(&root).await? {
         return Ok(());
     }
     let services = manager(Machine::Local, folder);
@@ -171,18 +170,18 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
         services.recover(&prefix, bound).await?;
         services.apply(&services.plan(&prefix, &[], &services.observe(&prefix, &[], bound).await?)?, bound).await
     };
-    removed.await.map_err(drivers)?;
-    let owner = CheckoutDocker::read(records).await.map_err(DriverError::from)?;
+    removed.await?;
+    let owner = CheckoutDocker::read(records).await?;
     if matches!(owner, CheckoutDocker::Empty) {
         return forget_checkout(records, holding).await;
     }
-    let Some(docker) = docker else { return owner.require(&root, None).map_err(|failure| DriverError::from(failure).into()) };
-    let incomplete = |source| DriverError::from(CheckoutError::Cleanup { root: root.clone(), source: Box::new(source) });
-    let native = docker.api().info().await.map_err(|source| incomplete(DriverError::from(source).into()))?;
-    owner.require(&root, native.id.as_deref()).map_err(DriverError::from)?;
+    let Some(docker) = docker else { return Ok(owner.require(&root, None)?) };
+    let incomplete = |source| DeploymentError::from(CheckoutError::Cleanup { root: root.clone(), source: Box::new(source) });
+    let native = docker.api().info().await.map_err(|source| incomplete(source.into()))?;
+    owner.require(&root, native.id.as_deref())?;
     let inspection = async {
         let observed = docker.observe_project(project, bound).await?;
-        let plan = zirbana_docker::projects::plan::Plan::new(project, &[], &[], &observed).map_err(DriverError::from)?;
+        let plan = zirbana_docker::projects::plan::Plan::new(project, &[], &[], &observed)?;
         docker.apply_plan(project, plan, Vec::new(), &BTreeSet::new(), bound).await?;
         Ok::<_, DeploymentError>(observed)
     };
@@ -192,7 +191,7 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
         tracing::warn!(folder = %root.display(), volumes, "the checkout is gone and its volumes remain until `docker volume rm` removes them");
     }
     if !observed.volumes_complete {
-        return Err(DriverError::from(CheckoutError::Volumes { root, records: records.to_owned() }).into());
+        return Err(CheckoutError::Volumes { root, records: records.to_owned() }.into());
     }
     match (owner, observed.volumes.as_slice()) {
         (CheckoutDocker::Bound { legacy: false, .. }, []) => forget_checkout(records, holding).await,
@@ -204,41 +203,32 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
     }
 }
 
-async fn forget_checkout(records: &Path, holding: Lock) -> Result<(), NEVec<DriverError>> {
+async fn forget_checkout(records: &Path, holding: Lock) -> Result<(), DeploymentError> {
     let directory = records.to_owned();
-    task::spawn_blocking(move || {
+    let removing = task::spawn_blocking(move || {
         let _holding = holding;
         fs_err::remove_dir_all(directory)
-    })
-    .await
-    .map_err(io::Error::from)
-    .and_then(core::convert::identity)
-    .map_err(|source| DriverError::from(source).into())
+    });
+    Ok(removing.await.map_err(io::Error::from)??)
 }
 
-fn drivers<E>(failures: NEVec<E>) -> NEVec<DriverError>
-where DriverError: From<E> {
-    failures.into_nonempty_iter().map(DriverError::from).collect()
-}
-
-async fn collect_docker(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
-    let identity = home_identity(home).map_err(DriverError::from)?;
+async fn collect_docker(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let identity = home_identity(home)?;
     let deadlines = home.path(Location::Directory(Directory::Deadlines));
     let helpers_before = now - SignedDuration::from_mins(INTERVAL_MINUTES.into());
     let sweep = Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before, bound };
     let (expired, sessions) = future::join(docker.remove_expired(sweep), collect_sessions(Some((docker, &identity)), home, bound)).await;
-    let failures = expired.err().into_iter().flatten().map(DriverError::from).chain(sessions.err().into_iter().flatten()).collect();
-    NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+    DeploymentError::all(expired.err().map(DeploymentError::from).into_iter().chain(sessions.err()))
 }
 
-async fn collect_sessions(docker: Option<(&Docker, &str)>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+async fn collect_sessions(docker: Option<(&Docker, &str)>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let labels = OptionFuture::from(docker.map(|(docker, identity)| docker.engines(const { &NAMESPACE }, identity)));
     let (sockets, labels) = future::join(entries(home.path(Location::Directory(Directory::Session))), labels).await;
-    let sockets = sockets.map_err(DriverError::from)?;
+    let sockets = sockets?;
     let sockets = sockets.iter().filter(|(_, metadata)| metadata.file_type().is_socket()).filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock"));
     let (engines, mut failures) = match labels {
         Some(Ok(engines)) => (engines, Vec::new()),
-        Some(Err(failures)) => (BTreeSet::new(), Vec::from(drivers(failures))),
+        Some(Err(failures)) => (BTreeSet::new(), vec![failures.into()]),
         None => (BTreeSet::new(), Vec::new()),
     };
     let abandoned = engines.iter().map(String::as_str).chain(sockets).filter(|version| Version::parse(version).is_ok()).collect::<BTreeSet<_>>();
@@ -246,13 +236,13 @@ async fn collect_sessions(docker: Option<(&Docker, &str)>, home: EngineHome<'_>,
         match sessions::endpoint(home, engine).try_reclaim() {
             Ok(Some(_locks)) if let Some((docker, identity)) = docker.filter(|_| engines.contains(engine)) => {
                 let removed = docker.remove_scope(Scope { namespace: &NAMESPACE, home: identity, engine, session: None, project: None }, bound).await;
-                failures.extend(removed.err().into_iter().flatten().map(DriverError::from));
+                failures.extend(removed.err().map(DeploymentError::from));
             }
             Ok(_) => (),
             Err(source) => failures.push(io::Error::other(source).into()),
         }
     }
-    NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+    DeploymentError::all(failures)
 }
 
 // --- [TIMER]

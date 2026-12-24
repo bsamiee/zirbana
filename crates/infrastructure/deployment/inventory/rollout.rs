@@ -151,9 +151,12 @@ impl Machine<'_> {
         let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
         let requests = databases.iter().map(|(database, _, (extensions, settings))| (*database, ExtensionRequest { extensions, settings })).collect();
         let (parameters, proposed) = tokio::join!(
-            OptionFuture::from(identity.zip(desired.as_ref()).zip(stored).map(async |((id, settings), record)| {
-                Ok::<_, DeploymentError>(changes(&self.docker, id, record.secret(Generated::Password)?, settings, record.instance.system_identifier).await?)
-            })),
+            OptionFuture::from(
+                identity
+                    .zip(desired.as_ref())
+                    .zip(stored)
+                    .map(async |((id, settings), record)| { changes(&self.docker, id, record.secret(Generated::Password)?, settings, record.instance.system_identifier).await })
+            ),
             OptionFuture::from(known.map(|record| self.extensions(record, &requests))),
         );
         let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);

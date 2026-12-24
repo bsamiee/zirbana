@@ -21,7 +21,7 @@ use zirbana_postgres::tools::ToolSession;
 
 use super::queues::SCHEMA;
 use super::tools::{HelperMode, PostgresTools, with_helper};
-use crate::DriverError;
+use crate::DeploymentError;
 use crate::record::draw;
 use crate::services::ServiceTarget;
 
@@ -55,7 +55,7 @@ impl SchemaInput {
 pub(crate) struct SchemaInputs(BTreeMap<Name, BTreeMap<Owner, Arc<SchemaInput>>>);
 
 impl SchemaInputs {
-    pub(crate) async fn capture<'placement, P: 'placement>(root: &Path, instances: impl IntoIterator<Item = &'placement Instance<P>>, bound: NonZero<usize>) -> (Self, Vec<DriverError>) {
+    pub(crate) async fn capture<'placement, P: 'placement>(root: &Path, instances: impl IntoIterator<Item = &'placement Instance<P>>, bound: NonZero<usize>) -> (Self, Vec<DeploymentError>) {
         let requested = instances
             .into_iter()
             .flat_map(|instance| {
@@ -67,7 +67,7 @@ impl SchemaInputs {
             .collect::<Vec<_>>();
         let folders = requested.iter().map(|&(_, _, sql)| sql.folder.as_path()).collect::<BTreeSet<_>>();
         let (files, failed): (BTreeMap<_, _>, Vec<_>) = stream::iter(folders)
-            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(DriverError::from))
+            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(DeploymentError::from))
             .buffered(bound.get())
             .collect::<Vec<_>>()
             .await
@@ -94,8 +94,8 @@ pub(super) async fn with_plan<T>(
     (database, owner): (&str, &str),
     administrator: &SecretString,
     (files, allowed_hazards): (&[(PathBuf, Vec<u8>)], &BTreeSet<HazardKind>),
-    run: impl AsyncFnOnce(PostgresTools<'_>, Vec<SchemaPlan>) -> Result<T, DriverError>,
-) -> Result<T, DriverError> {
+    run: impl AsyncFnOnce(PostgresTools<'_>, Vec<SchemaPlan>) -> Result<T, DeploymentError>,
+) -> Result<T, DeploymentError> {
     let [secret, fence] = [(); 2].map(|()| draw(Generated::Password, &mut UnwrapErr(SysRng)));
     with_helper(target, HelperMode::Shadow { password: &secret, database }, async |helper| {
         let live = helper.administrator(target.stored.name.as_ref(), database, administrator);
@@ -112,10 +112,10 @@ pub(super) async fn apply(
     (administrator, password): (&SecretString, &SecretString),
     comparison: &schema::Comparison,
     lock_timeout: Duration,
-) -> Result<(), DriverError> {
+) -> Result<(), DeploymentError> {
     let execute = async |helper: PostgresTools<'_>, plans: &[SchemaPlan]| {
         let session = ToolSession { user: owner, ..helper.administrator(target.stored.name.as_ref(), database, password) };
-        schema::apply(session, plans, lock_timeout, &[SCHEMA]).await.map_err(|InterruptedApply { schema, completed, source }| DriverError::SchemaApply {
+        schema::apply(session, plans, lock_timeout, &[SCHEMA]).await.map_err(|InterruptedApply { schema, completed, source }| DeploymentError::SchemaApply {
             database: database.to_owned(),
             schema,
             completed,

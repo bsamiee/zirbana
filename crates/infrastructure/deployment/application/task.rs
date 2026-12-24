@@ -32,7 +32,7 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
     operation: &OperationId,
     claim: &mut Claim<'_, Deployed>,
 ) -> Result<(), DeploymentError> {
-    let failed = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
+    let failed = |reason| DeploymentError::Unsupported { target: app.id.name().clone(), reason };
     let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
     let held = claim.state().journal().get(operation);
     held.is_none_or(|entry| entry.machine() == machine).ok_or_else(|| failed(format!("{operation} was recorded on a different machine")))?;

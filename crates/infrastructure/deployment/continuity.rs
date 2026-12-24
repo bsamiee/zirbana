@@ -35,7 +35,7 @@ use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::requests::ArchiveId;
 use crate::services::ServiceTarget;
-use crate::{DeploymentError, DriverError, inventory, remote};
+use crate::{DeploymentError, inventory, remote};
 
 pub(super) mod postgres;
 pub mod schedule;
@@ -287,7 +287,7 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
             ArchiveId::Latest => storage.list(Some(&subject)).await?.first().map(|latest| latest.id).ok_or_else(|| BackupError::NoArchive(database.clone()))?,
         };
         let destination = match declared {
-            None => itertools::Either::Left(guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?),
+            None => itertools::Either::Left(guest::connect(EngineHome::User(&host.home)).await?),
             Some(declared) => itertools::Either::Right(declared),
         };
         let file = NamedTempFile::new()?;
@@ -407,7 +407,7 @@ async fn repository((backend, environment): (&Name, &Name), bucket: &ExistingBuc
 
 fn unreached(machine: &Name) -> DeploymentError { DeploymentError::Unsupported { target: machine.clone(), reason: "no reachable recorded host for the PostgreSQL backup".to_owned() } }
 
-fn unrecorded(database: &Database) -> DriverError { DriverError::from(PlanError::unrecorded(&database.instance)) }
+fn unrecorded(database: &Database) -> DeploymentError { DeploymentError::from(PlanError::unrecorded(&database.instance)) }
 
 // --- [RECOVERY]
 
@@ -421,7 +421,7 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let database = selected(document, &resources.instances, request)?;
                 let project = checkout(&document.backend, &host.root);
                 let record = zirbana_state::file::read(&host.records(&project), &document.backend).await?;
-                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.auth_config.clone(), None)
+                (guest::connect(home).await?, project, database, record, host.auth_config.clone(), None)
             }
             Some(named) => {
                 let placement = placement(document, named)?;
@@ -451,7 +451,7 @@ fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>],
     let (app, key) = subject.split_once('.').ok_or_else(missing)?;
     let app = document.apps.iter().find(|declared| declared.id.name().as_ref() == app).ok_or_else(missing)?;
     let key = key.parse().map_err(|_| missing())?;
-    match Bindings::new(instances).get(app, &key).map_err(DriverError::from)?.ok_or_else(missing)? {
+    match Bindings::new(instances).get(app, &key)?.ok_or_else(missing)? {
         Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
             database(binding.instance, binding.share).ok_or_else(|| BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()),
         _ => Err(missing()),

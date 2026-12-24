@@ -23,9 +23,9 @@ use zirbana_machine::facts::storage::Filesystem;
 use zirbana_placement::resources::Run;
 use zirbana_placement::scheduling::Limits;
 
+use crate::DeploymentError;
 use crate::application::container::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::{DeploymentError, DriverError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -173,7 +173,7 @@ impl<'placement> GpuWorkloads<'placement> {
     }
 
     pub(crate) fn claim(self, target: &Name, inventory: &zirbana_docker::devices::Accelerators) -> Result<BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>, DeploymentError> {
-        let mut claimed = inventory.claim(&self.requests()).map_err(DriverError::from)?;
+        let mut claimed = inventory.claim(&self.requests())?;
         self.0
             .into_iter()
             .map(|(name, GpuWorkload { process, replica, .. })| {
@@ -372,7 +372,7 @@ async fn collect(
     let (machine, docker, interfaces) = tokio::join!(Host::observe(&host), Box::pin(docker), Interface::observe(&host));
     let (docker, accelerators) = docker.unwrap_or_else(|error| (Docker::Unavailable { error }, None));
     let connectivity = interfaces.map_err(Arc::new);
-    Ok(Observation { machine: machine.map_err(DriverError::from)?, docker, connectivity, accelerators, running: BTreeMap::new(), running_error: None, containers: None, bootstrap: false })
+    Ok(Observation { machine: machine?, docker, connectivity, accelerators, running: BTreeMap::new(), running_error: None, containers: None, bootstrap: false })
 }
 
 fn interfaces<S: serde::Serializer>(reading: &Result<Vec<Interface>, Arc<MachineError>>, serializer: S) -> Result<S::Ok, S::Error> {

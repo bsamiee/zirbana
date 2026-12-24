@@ -3,7 +3,6 @@ use core::num::NonZero;
 use std::io;
 
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -15,7 +14,7 @@ use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::{Instance, Record};
-use zirbana_deployment::{DeploymentError, DriverError, rollout};
+use zirbana_deployment::{DeploymentError, rollout};
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
@@ -96,9 +95,4 @@ pub(crate) fn endpoints(held: &Instance) -> io::Result<Endpoints<'_>> {
     Ok(Endpoints { server: recorded_port(held, PORT)?, pooler: Some(recorded_port(held, POOLER_PORT)?), password: secret(held, Generated::Password)?, .. })
 }
 
-pub(crate) fn driver(outcome: Result<(), Box<dyn Error>>) -> Option<NEVec<DriverError>> {
-    match *outcome.err()?.downcast::<DeploymentError>().ok()? {
-        DeploymentError::Driver(errors) => Some(errors),
-        _ => None,
-    }
-}
+pub(crate) fn deployment_failure(outcome: Result<(), Box<dyn Error>>) -> Option<DeploymentError> { outcome.err()?.downcast::<DeploymentError>().ok().map(|failure| *failure) }

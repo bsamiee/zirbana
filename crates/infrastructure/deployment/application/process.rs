@@ -12,7 +12,7 @@ use oci_spec::image::Digest;
 use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana::reference::ProcessReference;
+use zirbana::reference::{Kind, ProcessReference};
 use zirbana_docker::containers::health::probe_image;
 use zirbana_docker::containers::ports::bindings;
 use zirbana_docker::containers::{id_of, is_completed, is_running, labels};
@@ -20,7 +20,6 @@ use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::{Failure, Member, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label};
 
-use super::LaunchFailure;
 use super::container::{ProcessContainer, SITE_FILE, attributed};
 use super::task::{exit_message, exit_reason, exited};
 use crate::DeploymentError;
@@ -157,7 +156,7 @@ impl Launcher<'_> {
             let served = OptionFuture::from((!member.uploads.is_empty()).then(|| docker.file_status(created, SITE_FILE))).await.transpose()?.flatten();
             served
                 .is_none()
-                .ok_or_else(|| DeploymentError::AppOption { app: reference.app.name().clone(), reason: format!("already serves its own {SITE_FILE}, which supplies the app's public settings") })
+                .ok_or_else(|| DeploymentError::Unsupported { target: reference.app.name().clone(), reason: format!("already serves its own {SITE_FILE}, which supplies the app's public settings") })
         };
         let ready = async |member: &ContainerSpec, candidate: &str| {
             drop(preparing.take());
@@ -266,10 +265,9 @@ async fn is_recorded(receipt: Option<&(PathBuf, String)>) -> std::io::Result<boo
 }
 
 fn unrecovered(reference: &ProcessReference, failure: DeploymentError, recovery: Result<(), DeploymentError>) -> DeploymentError {
-    let failed = |source| LaunchFailure { app: reference.app.name().clone(), source: Box::new(source) };
     match recovery {
         Ok(()) => failure,
-        Err(recovery) => DeploymentError::Applications(nev![failed(failure), failed(recovery)]),
+        Err(recovery) => failure.cleanup(recovery).at((Kind::App, reference.app.name().clone())),
     }
 }
 

@@ -6,7 +6,6 @@ use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use sqlx::error::DatabaseError;
@@ -27,12 +26,12 @@ use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind, resource_name};
 use zirbana_postgres::Endpoints;
 
+use crate::DeploymentError;
 use crate::containers::with_loopback;
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::services::postgres::{endpoints, recorded_roles};
-use crate::{DeploymentError, DriverError};
 
 pub const VARIABLE: &str = "ZIRBANA_OUTBOX_RELAY";
 
@@ -105,8 +104,8 @@ fn historical<'record>(instances: impl IntoIterator<Item = &'record Name>, recor
 async fn observed<'record>(
     databases: impl Iterator<Item = (InstanceRecord<'record>, Vec<String>)>,
     bound: NonZero<usize>,
-    read: impl AsyncFn(InstanceRecord<'record>, Vec<String>) -> Result<Vec<(Database, Option<RelayWork>)>, DriverError>,
-) -> Result<BTreeMap<Database, Option<RelayWork>>, DriverError> {
+    read: impl AsyncFn(InstanceRecord<'record>, Vec<String>) -> Result<Vec<(Database, Option<RelayWork>)>, DeploymentError>,
+) -> Result<BTreeMap<Database, Option<RelayWork>>, DeploymentError> {
     let read = &read;
     let databases = stream::iter(databases).map(async |(stored, names)| read(stored, names).await).buffered(bound.get()).try_collect::<Vec<_>>().await?;
     Ok(databases.into_iter().flatten().collect())
@@ -310,7 +309,7 @@ impl Routes {
     }
 }
 
-async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, Option<RelayWork>)>, DriverError> {
+async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, Option<RelayWork>)>, DeploymentError> {
     let schema = Schema::default();
     let mut observed = Vec::new();
     for database in databases {
@@ -324,7 +323,7 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
         }))
         .await;
         let work = match found {
-            Ok(work) => work.map_err(|source| DriverError::Queues { database: database.clone(), source })?,
+            Ok(work) => work.map_err(|source| DeploymentError::Queues { database: database.clone(), source })?,
             Err(source) if source.query().and_then(sqlx::Error::as_database_error).and_then(DatabaseError::code).as_deref() == Some("3D000") => None,
             Err(source) => return Err(source.into()),
         };
@@ -335,7 +334,7 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
 
 pub(crate) struct Maintenance {
     stop: CancellationToken,
-    tasks: JoinSet<Result<(), DriverError>>,
+    tasks: JoinSet<Result<(), DeploymentError>>,
 }
 
 impl Maintenance {
@@ -344,7 +343,7 @@ impl Maintenance {
             .iter()
             .map(|bound| {
                 let role = engine_role(&bound.database, EngineRole::Mover);
-                let options = Endpoints { server: bound.port, administrator: &role, superuser: false, password: &bound.password, .. }.options(&bound.database).map_err(DriverError::from)?;
+                let options = Endpoints { server: bound.port, administrator: &role, superuser: false, password: &bound.password, .. }.options(&bound.database)?;
                 Ok(((bound.port, bound.database.as_str()), OutboxRelay::new(options, Schema::default())))
             })
             .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
@@ -358,13 +357,13 @@ impl Maintenance {
                 let source = load((binding.port, binding.database.as_str()))?;
                 let homes = binding.homes.iter().map(|home| load((home.port, &home.database)).map(|relay| relay.destination(home.queues.iter().map(String::as_str)))).collect::<Result<Vec<_>, _>>()?;
                 let (database, shutdown) = (binding.database.clone(), stop.child_token());
-                Ok(async move { source.run(&homes, shutdown).await.map_err(|source| DriverError::Queues { database, source }) })
+                Ok(async move { source.run(&homes, shutdown).await.map_err(|source| DeploymentError::Queues { database, source }) })
             })
             .collect::<Result<Vec<_>, io::Error>>()?;
         Ok(Self { stop, tasks: tasks.into_iter().collect() })
     }
 
-    async fn next(&mut self) -> Option<Result<(), DriverError>> { self.tasks.join_next().await.map(|task| task.map_err(|error| DriverError::Io(error.into())).flatten()) }
+    async fn next(&mut self) -> Option<Result<(), DeploymentError>> { self.tasks.join_next().await.map(|task| task.map_err(|error| io::Error::from(error).into()).flatten()) }
 
     pub(crate) async fn wait(&mut self) -> Result<(), DeploymentError> {
         while let Some(result) = self.next().await {
@@ -379,7 +378,7 @@ impl Maintenance {
         while let Some(settled) = self.next().await {
             failures.extend(settled.err());
         }
-        DeploymentError::cleaned(result, NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors))))
+        DeploymentError::cleaned(result, DeploymentError::all(failures))
     }
 }
 

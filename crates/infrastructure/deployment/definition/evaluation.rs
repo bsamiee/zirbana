@@ -13,6 +13,7 @@ use zirbana_terminal::process::Group;
 use super::languages::{Language, Runtime};
 use super::{Definition, DefinitionError, DefinitionOutput};
 use crate::DeploymentError;
+use crate::errors::both;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -35,11 +36,8 @@ pub(super) async fn evaluate(folder: &Path, path: &OsStr) -> Result<Definition, 
             _ => DefinitionError::Read(source).into(),
         })
     };
-    let (bytes, positions) = match tokio::join!(read("document.json", DefinitionOutput::Document), read("positions.json", DefinitionOutput::Positions)) {
-        (Ok(bytes), Ok(positions)) => Ok((bytes, positions)),
-        (Err(first), Err(second)) => Err(DeploymentError::Observations(nonempty_collections::nev![first, second])),
-        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
-    }?;
+    let (bytes, positions) = tokio::join!(read("document.json", DefinitionOutput::Document), read("positions.json", DefinitionOutput::Positions));
+    let (bytes, positions) = both(bytes, positions)?;
     let source = SourceMap::read(&positions).map_err(|failure| DefinitionError::Positions { language, source: failure })?;
     let project = Project::from_json(&bytes).map_err(|error| match error {
         DocumentError::Shape(failure) => DefinitionError::Malformed { position: source.shape(&failure).cloned(), source: failure },

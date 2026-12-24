@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use petgraph::algo::toposort;
 use petgraph::graph::DiGraph;
 use serde::Serialize;
@@ -429,10 +428,10 @@ pub(crate) async fn prepare(
         match preparing.await {
             Ok(()) => _ = prepared.insert(key),
             Err(error @ DeploymentError::Store(_)) => return Err(error),
-            Err(error) => failures.push((key.into(), error)),
+            Err(error) => failures.push(error.at(OperationTarget::from(key))),
         }
     }
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Provisioning(failures)))
+    DeploymentError::all(failures)
 }
 
 fn ordered(environment: &Environment) -> Result<Vec<&Asset>, DeploymentError> {

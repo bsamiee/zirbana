@@ -6,7 +6,6 @@ use std::sync::Arc;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::sync::OnceCell;
 use zirbana::app::process::Once;
@@ -427,17 +426,12 @@ async fn deploy(
     for (id, crate::network::connectivity::Bindings { values, refused }) in bindings {
         let Some(outcome) = prepared.get_mut(id.name()) else { continue };
         outcome.values = values;
-        let refused = refused
-            .into_iter()
-            .map(|(app, error)| {
-                let name = app.name().clone();
-                outcome.blocked.insert(app);
-                crate::application::LaunchFailure { app: name, source: Box::new(error) }
-            })
-            .collect();
-        if let Some(refused) = NEVec::try_from_vec(refused) {
-            failures.push((id.name().clone(), DeploymentError::Applications(refused)));
-        }
+        let refused = refused.into_iter().map(|(app, error)| {
+            let name = app.name().clone();
+            outcome.blocked.insert(app);
+            (name, error)
+        });
+        failures.extend(DeploymentError::each(Kind::App, refused).err().map(|refused| (id.name().clone(), refused)));
     }
     if approved.is_some() && !failures.is_empty() {
         return Ok((release.identity, ready, failures));
@@ -476,18 +470,12 @@ async fn deploy(
             let id = &machine.id;
             let (Some(running), Some(outcome)) = (ready.get(id.name()), prepared.get_mut(id.name())) else { continue };
             let assigned = placement.runs_on(id).map(|(run, _)| &run.process.app).collect::<BTreeSet<_>>();
-            let rejected = wave
-                .iter()
-                .filter(|app| assigned.contains(app))
-                .filter_map(|app| {
-                    let failure = crate::application::missing_producer(app, placement.dependencies.producers(app), &running.processes)?;
-                    outcome.blocked.insert(app.clone());
-                    Some(failure)
-                })
-                .collect();
-            if let Some(rejected) = NEVec::try_from_vec(rejected) {
-                failures.push((id.name().clone(), DeploymentError::Applications(rejected)));
-            }
+            let rejected = wave.iter().filter(|app| assigned.contains(app)).filter_map(|app| {
+                let failure = crate::application::missing_producer(app, placement.dependencies.producers(app), &running.processes)?;
+                outcome.blocked.insert(app.clone());
+                Some(failure)
+            });
+            failures.extend(DeploymentError::each(Kind::App, rejected).err().map(|rejected| (id.name().clone(), rejected)));
         }
         let failed_tasks = Box::pin(tasks(rollout, wave, &release, &targets, &prepared, claim, &mut failures)).await?;
         let empty = BTreeMap::new();
@@ -567,9 +555,7 @@ async fn deploy(
                     if let Some(report) = ready.get_mut(id.name()) {
                         report.processes.extend(launched);
                     }
-                    if let Some(failures_here) = NEVec::try_from_vec(rejected) {
-                        failures.push((id.name().clone(), DeploymentError::Applications(failures_here)));
-                    }
+                    failures.extend(DeploymentError::each(Kind::App, rejected).err().map(|rejected| (id.name().clone(), rejected)));
                 }
                 Err(error) => failed(id.name(), error, &mut failures)?,
             }
@@ -818,7 +804,7 @@ async fn tasks(
                     Once::Seed { database: key } => {
                         let target = targets.get(id).ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
                         let (instance, native_name) = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&target.instances), key)?
-                            .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("{reference} has no bound database request {key} on {machine}") })?;
+                            .ok_or_else(|| DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("{reference} has no bound database request {key} on {machine}") })?;
                         let database = seeds::database_identity(&outcome.docker, rollout.project, instance, native_name).await?;
                         seeds::check_cluster(&claim.state().contents.record, instance, native_name, database)?;
                         let seed = OperationTarget::Seed { app: app.id.clone(), process: reference.process.clone(), database };

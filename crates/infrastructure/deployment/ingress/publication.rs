@@ -246,7 +246,7 @@ pub(super) fn backend_locations<'release>(machine: &Name, sources: impl Iterator
         })
         .collect::<Validated<_, _>>()
         .ok()
-        .map_err(DeploymentError::observations)
+        .map_err(DeploymentError::from)
 }
 
 fn active_publications(state: &Snapshot<Deployed>) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Operation)> {
@@ -315,6 +315,6 @@ pub(crate) fn occupied(state: &Snapshot<Deployed>, machine: &Id<{ Kind::Machine 
 pub(crate) async fn live_backends(docker: &Docker, project: &Project) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(BTreeSet::new()) };
     let (routes, sockets) = tokio::join!(observed(docker, &proxy), docker.tcp_peers(&proxy));
-    let (routes, sockets) = (routes.map_err(DeploymentError::from), sockets.map_err(DeploymentError::from));
-    Validated::from(sockets).map2(Validated::from(routes), |sockets, routes| sockets.into_iter().chain(routes.upstreams()).collect()).ok().map_err(DeploymentError::observations)
+    let (routes, sockets) = (routes, sockets.map_err(DeploymentError::from));
+    Validated::from(sockets).map2(Validated::from(routes), |sockets, routes| sockets.into_iter().chain(routes.upstreams()).collect()).ok().map_err(DeploymentError::from)
 }

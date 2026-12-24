@@ -10,7 +10,6 @@ use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ExecConfig};
 use bollard::query_parameters::LogsOptions;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use secrecy::ExposeSecret;
 use serde_with::DeserializeFromStr;
@@ -38,7 +37,7 @@ use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
 use crate::record::{Deployed, Record};
 use crate::requests::{Connect, Logs, Moment, defined};
-use crate::{Cancel, DeploymentError, DriverError, RecordError, inventory, remote};
+use crate::{Cancel, DeploymentError, RecordError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -260,7 +259,7 @@ impl Address {
                 if let Some(name) = selected.filter(|&name| explicit.is_some() || name != &here) {
                     return Err(missing(name));
                 }
-                let docker = crate::development::guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
+                let docker = crate::development::guest::connect(EngineHome::User(&host.home)).await?;
                 (checkout(&document.backend, &host.root), vec![(here, Ok(docker))], None, Snapshot::default())
             }
             Some(named) => {
@@ -316,7 +315,7 @@ impl Address {
             .map(async |(machine, docker)| {
                 let targets = async {
                     let docker = docker?;
-                    let containers = docker.project_containers(&project).await.map_err(DriverError::from)?;
+                    let containers = docker.project_containers(&project).await?;
                     let task = (intent == Intent::Logs).then(|| self.task_log(&state, &machine, referenced)).flatten();
                     Ok::<_, DeploymentError>(
                         containers
@@ -342,12 +341,12 @@ impl Address {
             }
             Err(choices) => {
                 let choices = choices.map(|choice| choice.choice()).sorted().join(", ");
-                match (choices.is_empty(), NEVec::try_from_vec(unread), services) {
+                match (choices.is_empty(), DeploymentError::each(Kind::Machine, unread), services) {
                     (false, _, _) => Err(unavailable(&self.written, format!("choose one of {choices}"))),
                     (true, _, Err(error)) if explicit_resource => Err(error),
-                    (true, Some(unread), _) => Err(DeploymentError::Machines(unread)),
-                    (true, None, Err(part)) => Err(part),
-                    (true, None, Ok(_)) => Err(unavailable(&self.written, format!("no matching deployed resource in {project}"))),
+                    (true, Err(unread), _) => Err(unread),
+                    (true, Ok(()), Err(part)) => Err(part),
+                    (true, Ok(()), Ok(_)) => Err(unavailable(&self.written, format!("no matching deployed resource in {project}"))),
                 }
             }
         }

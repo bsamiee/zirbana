@@ -13,7 +13,7 @@ use zirbana_terminal::console::{Console, OutputStreams};
 use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
 
-use crate::{DeploymentError, DriverError};
+use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,7 +32,7 @@ pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>
 async fn relay(messages: impl Stream<Item = Result<LogOutput, Error>>, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>, mode: Mode) -> Result<(), DeploymentError> {
     let mut messages = pin!(messages);
     while let Some(frame) = messages.next().await {
-        let written = match frame.map_err(DriverError::from)? {
+        let written = match frame? {
             LogOutput::StdErr { message } => output.stderr(&message).await,
             LogOutput::StdOut { message } | LogOutput::Console { message } => output.stdout(&message).await,
             LogOutput::StdIn { message: _ } => continue,

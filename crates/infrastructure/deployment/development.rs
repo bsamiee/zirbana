@@ -144,7 +144,7 @@ pub(crate) async fn started(
     let supervisor = manager(Machine::Local, &host.home);
     supervisor.apply(&guest::agent(host, document.local.docker.start).await?, bound).await?;
     let runtime = OptionFuture::from(needs.then(async || {
-        let (docker, daemon) = guest::docker(home).await?.ok_or_else(|| guest::stopped(home))?;
+        let (docker, daemon) = guest::docker(home).await?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
         let label = LeaseKey::try_new(&project.name).expect("a project's text");
         let session = held(&host.home, &host.engine, &label).await?;

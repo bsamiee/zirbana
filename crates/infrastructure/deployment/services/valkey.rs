@@ -13,7 +13,7 @@ use zirbana_valkey::Server;
 
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
-use crate::{DeploymentError, DriverError, RecordError};
+use crate::{DeploymentError, RecordError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -64,7 +64,7 @@ impl Service for Valkey {
         target: ServiceTarget<'_>,
         shares: ServiceShares<'_>,
         _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
         let wanted = shares.requests.iter().map(|request| request.share.native_name.as_str()).collect();
         Ok((BTreeSet::new(), reconcile_users(target, &wanted).await.unwrap_or_else(|failure| vec![failure])))
     }
@@ -84,7 +84,7 @@ pub(crate) const fn client_auth(engine: ServiceEngine) -> Option<&'static str> {
     }
 }
 
-async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> Result<Vec<DriverError>, DriverError> {
+async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> Result<Vec<DeploymentError>, DeploymentError> {
     let server = Server::connect(target.stored.port(PORT)?, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;
     let users = server.observe().await?;
     let planned = target.shares(wanted.iter().copied()).into_iter().map(|user| {
@@ -93,5 +93,5 @@ async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> 
     });
     let (changes, unrecorded): (Vec<_>, Vec<_>) = planned.partition_result();
     let refused = server.apply(&changes.into_iter().flatten().collect::<Vec<_>>()).await.err();
-    Ok(unrecorded.into_iter().map(DriverError::from).chain(refused.into_iter().flatten().map(DriverError::from)).collect())
+    Ok(unrecorded.into_iter().map(DeploymentError::from).chain(refused.into_iter().flatten().map(DeploymentError::from)).collect())
 }

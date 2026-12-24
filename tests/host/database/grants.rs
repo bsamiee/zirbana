@@ -6,13 +6,12 @@ use std::collections::BTreeSet;
 use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tokio::time::{sleep, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana_deployment::DriverError;
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
 use zirbana_docker::DockerError;
 use zirbana_placement::catalog::Generated;
@@ -20,7 +19,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::hazards::HazardKind;
 
 use super::server::{login, sqlstate};
-use crate::support::services::{LocalServices, credential, driver, endpoints, shared};
+use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -183,10 +182,10 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     assert_eq!(sqlx::query_as::<_, (String, String, bool)>(saved).fetch_one(&mut schema).await?, data, "a dropped index returns");
     fs_err::write(&note, "CREATE TABLE note (body text NOT NULL);")?;
     fs_err::remove_file(&source)?;
-    let declined = driver(both(&[]).await);
+    let declined = deployment_failure(both(&[]).await);
     assert_matches!(
-        declined.as_ref().map(NEVec::split_first),
-        Some((DriverError::Postgres(PostgresError::Hazards { database, hazards }), []))
+        declined,
+        Some(DeploymentError::Postgres(PostgresError::Hazards { database, hazards }))
             if database == PORTFOLIO && [HazardKind::DropColumn, HazardKind::DropSchema].iter().all(|kind| hazards.iter().any(|hazard| hazard.kind == *kind))
     );
     assert_eq!(sqlx::query_as::<_, (String, String, bool)>(saved).fetch_one(&mut schema).await?, data);
@@ -207,10 +206,10 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     fs_err::write(sql.join("half.sql"), "CREATE TABLE half (x int);")?;
     fs_err::write(sql.join("wrong.sql"), "CREATE TABLE unresolvable (x nonexistent_type);")?;
     let blog = async || case.apply(json!({"blog": {"db": {"postgres": {"extensions": ["postgis"], "structure": {"folder": "sql"}}}}}), shared(ResourceKind::Postgres, &[])).await;
-    let failed = driver(blog().await);
+    let failed = deployment_failure(blog().await);
     assert_matches!(
-        failed.as_ref().map(NEVec::split_first),
-        Some((DriverError::Docker(DockerError::Exited { command, status: 3, stderr, .. }), [])) if command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
+        failed,
+        Some(DeploymentError::Docker(DockerError::Exited { command, status: 3, stderr, .. })) if command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
     );
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;

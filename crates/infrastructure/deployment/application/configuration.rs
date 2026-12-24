@@ -2,21 +2,20 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Subject};
+use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::Owner;
 use zirbana_placement::connection::{Access, Bindings, Serving};
 use zirbana_placement::services::Instance;
 
+use crate::DeploymentError;
 use crate::accounts::credentials::{Secret, app_variable};
 use crate::accounts::requirements::unset;
-use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,7 +42,7 @@ pub(crate) fn deployed(app: &App, environment: &Environment, provided: Vec<(Vari
     }
     let provided = provided.into_iter().collect::<BTreeMap<_, _>>();
     let missing = app.settings.iter().filter(|(key, setting)| matches!(setting, Setting::Secret {}) && !provided.contains_key(&VariableName::from(*key))).map(|(key, _)| unstated(app, key));
-    NEVec::try_from_vec(missing.collect()).map_or(Ok(()), |missing| Err(DeploymentError::Unset(missing)))?;
+    DeploymentError::all(missing.map(DeploymentError::from))?;
     let stated = plain(app, Some(environment)).into_iter().map(|(key, value)| (VariableName::from(key), value.to_owned()));
     Ok(Configuration::from_variables(iter::chain(provided.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), stated)))
 }
@@ -51,14 +50,14 @@ pub(crate) fn deployed(app: &App, environment: &Environment, provided: Vec<(Vari
 pub(crate) fn local(document: &Document, app: &App, instances: &[Instance], serving: &BTreeMap<Name, Serving<'_>>, proxy: Option<&Name>) -> Result<Configuration, DeploymentError> {
     let connected = |access| {
         let values = Bindings::new(instances).connect(document, app, serving, access, &BTreeMap::new());
-        values.map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(DriverError::from).collect()))
+        values.map_err(DeploymentError::from)
     };
     if matches!(app.source, Source::Files(_)) {
         return Ok(Configuration { variables: BTreeMap::new(), site: Some(site_configuration(app, None, connected(Access::Loopback)?)?) });
     }
     let stated = settings(app)?.into_iter().map(|(name, value)| match value.into_string() {
         Ok(value) => Ok((name, value)),
-        Err(_) => Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("Docker needs UTF-8 text for `{name}`") }),
+        Err(_) => Err(DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("Docker needs UTF-8 text for `{name}`") }),
     });
     let stated = stated.collect::<Result<Vec<_>, _>>()?;
     Ok(Configuration::from_variables(iter::chain(connected(Access::Bridge { proxy })?.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), stated)))
@@ -80,14 +79,14 @@ pub(crate) fn settings(app: &App) -> Result<BTreeMap<VariableName, OsString>, De
             None => missing.push(unstated(app, key)),
         }
     }
-    NEVec::try_from_vec(missing).map_or(Ok(values), |missing| Err(DeploymentError::Unset(missing)))
+    DeploymentError::all(missing.into_iter().map(DeploymentError::from)).map(|()| values)
 }
 
 fn unstated(app: &App, key: &Key) -> Refusal { unset(&Secret::Named(app_variable(&app.id, key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })) }
 
 pub fn site_configuration(app: &App, environment: Option<&Environment>, values: impl IntoIterator<Item = (VariableName, SecretString)>) -> Result<Vec<u8>, DeploymentError> {
     if let Some((key, _)) = app.settings.iter().find(|(_, setting)| matches!(setting, Setting::Secret {})) {
-        return Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("cannot publish the secret setting `{key}` from a file server") });
+        return Err(Site::from(&app.id).key("settings").key(key).refuse("is a secret, which a file server would publish").into());
     }
     let public = app.connections().flat_map(|(_, connection)| connection.fields.into_iter().filter_map(|field| (!field.confidential).then_some(field.variable))).collect::<BTreeSet<_>>();
     let stated = plain(app, environment).into_iter().map(|(key, value)| (VariableName::from(key).to_string(), value.to_owned()));

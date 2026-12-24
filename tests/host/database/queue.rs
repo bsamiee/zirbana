@@ -13,8 +13,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
-use zirbana_deployment::{DeploymentError, DriverError};
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::postgres::{OutboxRelay, RelayDestination};
 use zirbana_jobs::statistics::ConsumerGroup;
@@ -26,7 +26,7 @@ use zirbana_postgres::{Endpoints, PostgresError};
 
 use super::server::{login, options, sqlstate};
 use super::worker::{leased, relay};
-use crate::support::services::{LocalServices, credential, driver, endpoints, shared};
+use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -323,8 +323,8 @@ async fn an_unreachable_home_stops_a_move_until_postgres_accepts_connections_aga
     sqlx::query("ALTER DATABASE media_db ALLOW_CONNECTIONS true").execute(&mut admin).await?;
     admin.close().await?;
     assert_eq!(queues.rows().await?, before, "apply returned {outcome:?}");
-    let errors = driver(outcome).ok_or("expected a database failure")?;
-    assert_matches!(errors.split_first(), (DriverError::Postgres(PostgresError::Session { database, source, .. }), [])
+    let failure = deployment_failure(outcome);
+    assert_matches!(failure, Some(DeploymentError::Postgres(PostgresError::Session { database, source, .. }))
         if database == "media_db" && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55000"));
     queues.move_to_archive().await?;
     let sent = queues.source.send("uploads", 29).await?;

@@ -26,7 +26,6 @@ use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, Operatio
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
-use crate::application::LaunchFailure;
 use crate::application::configuration::plain;
 use crate::application::container::process_name;
 use crate::application::image::{self, BuildInput, Runnable};
@@ -346,4 +345,4 @@ async fn resident<'docker, 'digest>(platform: &Platform, sources: impl IntoItera
     unobserved.map_or(Ok(None), Err)
 }
 
-pub(crate) fn app_failure(app: &App, source: DeploymentError) -> DeploymentError { DeploymentError::Applications(NEVec::new(LaunchFailure { app: app.id.name().clone(), source: Box::new(source) })) }
+pub(crate) fn app_failure(app: &App, source: DeploymentError) -> DeploymentError { source.at((Kind::App, app.id.name().clone())) }

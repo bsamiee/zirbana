@@ -1,22 +1,25 @@
+use core::num::NonZero;
 use core::{fmt, iter};
 use std::error::Report;
 use std::io;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
-use zirbana::errors::Refusal;
-use zirbana::hosting::ServiceKind;
+use zirbana::errors::{Refusal, Subject};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Kind, Owner, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
+use zirbana_configuration::ProjectError;
 use zirbana_dns::DnsError;
 use zirbana_docker::DockerError;
 use zirbana_jobs::JobsError;
+use zirbana_leases::LeaseError;
 use zirbana_lima::LimaError;
 use zirbana_machine::docker::GROUP;
 use zirbana_object_storage::StorageError;
@@ -31,7 +34,6 @@ use zirbana_state::journal::OperationTarget;
 use zirbana_valkey::ValkeyError;
 
 use crate::accounts::AccountError;
-use crate::application::LaunchFailure;
 use crate::definition::DefinitionError;
 use crate::definition::packages::PackageError;
 use crate::delivery::errors::DeliveryError;
@@ -39,6 +41,7 @@ use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
 use crate::metrics::CollectionError;
 use crate::network::connectivity::PathError;
+use crate::ownership::CheckoutError;
 use crate::report::Plan;
 use crate::{continuity, retirement, rollback};
 
@@ -96,31 +99,117 @@ impl RecordError {
     pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> { NEVec::try_from_vec(reasons.into_iter().collect()).map_or(Ok(()), |reasons| Err(Self::Retained(reasons))) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, derive_more::From)]
+pub enum FailedSubject {
+    #[display("{_0}")]
+    Declaration(Subject),
+    #[display("{_0}")]
+    Resource(Box<OperationTarget>),
+}
+
+impl From<(Kind, Name)> for FailedSubject {
+    fn from((kind, name): (Kind, Name)) -> Self { Self::Declaration(Subject::Named { kind, name }) }
+}
+
+impl From<OperationTarget> for FailedSubject {
+    fn from(target: OperationTarget) -> Self { Self::Resource(Box::new(target)) }
+}
+
 #[derive(Debug, thiserror::Error)]
-pub enum DriverError {
+pub enum DeploymentError {
+    #[error("{subject}")]
+    At { subject: FailedSubject, source: Box<Self> },
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Failed(NEVec<Self>),
+    #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
+    Cleanup { source: Box<Self>, cleanup: Box<Self> },
+    #[error("{}", refusals.iter().format("\n"))]
+    Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
+    #[error("the definition holds no {kind} `{name}`{}", listed(*kind, held))]
+    Undeclared { kind: Kind, name: Name, held: Vec<Name> },
+    #[error("`{command}` {cancel}, so it stopped waiting on each call it held and started no other")]
+    Ended { command: &'static str, cancel: Cancel },
+    #[error("restart the process under group `{GROUP}` to use Docker")]
+    Regroup,
+    #[error("could not {operation}")]
+    Io { operation: Operation, source: io::Error },
     #[error(transparent)]
-    Checkout(#[from] crate::ownership::CheckoutError),
+    File(#[from] io::Error),
+    #[error("could not write a value as JSON")]
+    Encode(#[from] serde_json::Error),
+    #[error("could not read the recorded JSON value")]
+    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error("cannot resolve a deployment machine for `{environment}`")]
+    Unplaced { environment: Name },
+    #[error("cannot select `{name}`: {reason}")]
+    Destination { name: String, reason: String },
+    #[error("{target}: {reason}")]
+    Unsupported { target: Name, reason: String },
+    #[error("{target} {reason}")]
+    Resource { target: Box<OperationTarget>, reason: String },
+    #[error("some {0} remain unresolved")]
+    Unresolved(&'static str),
+    #[error("one or more machines, containers or endpoints could not be sampled")]
+    PartialMetrics,
+    #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
+    PartialPlan(Box<Plan>),
+    #[error("the session process failed during {exchange}")]
+    Session { exchange: Exchange, source: LeaseError },
+    #[error("backend `{backend}` has no remote state bucket")]
+    FileState { backend: Name },
+    #[error("cannot generate SQL for app `{app}`")]
+    Queries { app: Name, source: Box<zirbana_configuration::queries::QueryError> },
+    #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
+    QueryFiles { app: Name, resource: zirbana::names::Key, directory: std::path::PathBuf, source: Box<Self> },
+    #[error("the PostgreSQL fixture returned no direct application connection")]
+    FixtureConnection,
+    #[error("the record for `{instance}` lacks the required credentials {}", secrets.iter().format(", "))]
+    Undrawn { instance: Name, secrets: NEVec<Generated> },
+    #[error("no running container of `{instance}` holds its {secret}")]
+    Unexposed { instance: Name, secret: Generated },
     #[error("{queue} has no receiving database on the same machine as {database}")]
     MissingReceiver { queue: Owner, database: String },
-    #[error("{owner} requests a {category} without a provisioning driver")]
-    Unshared { owner: Owner, category: ServiceKind },
     #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
         [] => String::new(),
         names => format!(" after applying {}", names.iter().format(", ")),
     })]
-    SchemaApply {
-        database: String,
-        schema: String,
-        completed: Vec<String>,
-        #[source]
-        source: Box<Self>,
-    },
-    #[error("the PostgreSQL helper also failed to close: {}", Report::new(cleanup.as_ref()))]
-    HelperCleanup {
-        #[source]
-        source: Box<Self>,
-        cleanup: Box<DockerError>,
-    },
+    SchemaApply { database: String, schema: String, completed: Vec<String>, source: Box<Self> },
+    #[error("could not reconcile the queues of database `{database}`")]
+    Queues { database: String, source: JobsError },
+    #[error(transparent)]
+    Terminal(#[from] zirbana_terminal::TerminalError),
+    #[error(transparent)]
+    Daemon(Box<crate::requests::DaemonError>),
+    #[error(transparent)]
+    Definition(Box<DefinitionError>),
+    #[error(transparent)]
+    Packages(#[from] PackageError),
+    #[error(transparent)]
+    Configuration(#[from] ProjectError),
+    #[error(transparent)]
+    Delivery(Box<DeliveryError>),
+    #[error(transparent)]
+    Observation(#[from] crate::observation::Failure),
+    #[error(transparent)]
+    Metrics(Box<CollectionError>),
+    #[error(transparent)]
+    Store(#[from] StateFailure),
+    #[error(transparent)]
+    Ssh(#[from] zirbana_ssh::SshError),
+    #[error(transparent)]
+    Account(#[from] AccountError),
+    #[error(transparent)]
+    Private(#[from] std::sync::Arc<PathError>),
+    #[error(transparent)]
+    Backup(#[from] continuity::BackupError),
+    #[error(transparent)]
+    Retirement(Box<retirement::RemovalError>),
+    #[error(transparent)]
+    Rollback(Box<rollback::RestoreError>),
+    #[error(transparent)]
+    DescribeStatement(#[from] zirbana_postgres::statements::DescribeError),
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
@@ -139,8 +228,6 @@ pub enum DriverError {
     Device(#[from] zirbana_docker::devices::DeviceError),
     #[error(transparent)]
     Postgres(#[from] PostgresError),
-    #[error("could not reconcile the queues of database `{database}`")]
-    Queues { database: String, source: JobsError },
     #[error(transparent)]
     Valkey(#[from] ValkeyError),
     #[error(transparent)]
@@ -150,126 +237,7 @@ pub enum DriverError {
     #[error(transparent)]
     Record(#[from] RecordError),
     #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
     Plan(Box<PlanError>),
-}
-
-impl From<bollard::errors::Error> for DriverError {
-    fn from(value: bollard::errors::Error) -> Self { Self::Docker(value.into()) }
-}
-
-impl From<PlanError> for DriverError {
-    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
-}
-
-impl From<DriverError> for NEVec<DriverError> {
-    fn from(value: DriverError) -> Self { Self::new(value) }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum DeploymentError {
-    #[error("restart the process under group `{GROUP}` to use Docker")]
-    Regroup,
-    #[error("could not {operation}")]
-    Io { operation: Operation, source: io::Error },
-    #[error(transparent)]
-    File(#[from] io::Error),
-    #[error(transparent)]
-    Terminal(#[from] zirbana_terminal::TerminalError),
-    #[error("{}", refusals.iter().format("\n"))]
-    Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
-    #[error("the definition holds no environment `{environment}`, where it holds {}",
-        iter::chain(reserved(Kind::Environment), held.iter().map(AsRef::<str>::as_ref)).format_with(", ", |name, out| out(&format_args!("`{name}`"))))]
-    Absent { environment: Name, held: Vec<Name> },
-    #[error("cannot resolve a deployment machine for `{environment}`")]
-    Unplaced { environment: Name },
-    #[error("cannot select `{name}`: {reason}")]
-    Destination { name: String, reason: String },
-    #[error(transparent)]
-    Daemon(Box<crate::requests::DaemonError>),
-    #[error("Docker is unavailable for project `{backend}`")]
-    NoDocker { backend: Name },
-    #[error(transparent)]
-    Definition(Box<DefinitionError>),
-    #[error(transparent)]
-    Packages(#[from] PackageError),
-    #[error(transparent)]
-    Delivery(Box<DeliveryError>),
-    #[error(transparent)]
-    Observation(#[from] crate::observation::Failure),
-    #[error("some {0} remain unresolved")]
-    Unresolved(&'static str),
-    #[error(transparent)]
-    Metrics(Box<CollectionError>),
-    #[error("one or more machines, containers or endpoints could not be sampled")]
-    PartialMetrics,
-    #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
-    PartialPlan(Box<Plan>),
-    #[error("the session process failed during {exchange}")]
-    Session { exchange: Exchange, source: zirbana_leases::LeaseError },
-    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Driver(NEVec<DriverError>),
-    #[error("could not write a value as JSON")]
-    Encode(#[from] serde_json::Error),
-    #[error("could not read the recorded JSON value")]
-    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("app `{app}` {reason}")]
-    AppOption { app: Name, reason: String },
-    #[error("{target}: {reason}")]
-    Unsupported { target: Name, reason: String },
-    #[error("{target} {reason}")]
-    Resource { target: Box<OperationTarget>, reason: String },
-    #[error("{}", .0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Applications(NEVec<LaunchFailure>),
-    #[error("{}", .0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Observations(NEVec<Self>),
-    #[error("{}", _0.iter().format_with("\n", |(machine, error), line| line(&format_args!("machine {machine}: {}", Report::new(error)))))]
-    Machines(NEVec<(Name, Self)>),
-    #[error("{}", _0.iter().format_with("\n", |(resource, error), line| line(&format_args!("{resource}: {}", Report::new(error)))))]
-    Provisioning(NEVec<(OperationTarget, Self)>),
-    #[error("{}", _0.iter().format_with("\n", |(app, failure), line| line(&format_args!("app `{app}`: {}", Report::new(failure)))))]
-    Resources(NEVec<(Name, zirbana_configuration::ProjectError)>),
-    #[error(transparent)]
-    Store(#[from] StateFailure),
-    #[error(transparent)]
-    Ssh(#[from] zirbana_ssh::SshError),
-    #[error(transparent)]
-    Account(#[from] AccountError),
-    #[error(transparent)]
-    Private(#[from] std::sync::Arc<PathError>),
-    #[error(transparent)]
-    Backup(#[from] continuity::BackupError),
-    #[error(transparent)]
-    Retirement(Box<retirement::RemovalError>),
-    #[error(transparent)]
-    Rollback(Box<rollback::RestoreError>),
-    #[error("backend `{backend}` has no remote state bucket")]
-    FileState { backend: Name },
-    #[error("this engine makes no fixture of a {category} yet")]
-    Unfixed { category: ServiceKind },
-    #[error("cannot generate SQL for app `{app}`")]
-    Queries { app: Name, source: Box<zirbana_configuration::queries::QueryError> },
-    #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
-    QueryFiles { app: Name, resource: zirbana::names::Key, directory: std::path::PathBuf, source: Box<Self> },
-    #[error("the PostgreSQL fixture returned no direct application connection")]
-    FixtureConnection,
-    #[error(transparent)]
-    DescribeStatement(#[from] zirbana_postgres::statements::DescribeError),
-    #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
-    Cleanup { source: Box<Self>, cleanup: Box<Self> },
-    #[error(fmt = stranger)]
-    Stranger { app: Name, held: Option<NEVec<Name>> },
-    #[error("{}", _0.iter().format("\n"))]
-    Unset(NEVec<Refusal>),
-    #[error("cannot run {engine} on a machine for {category}")]
-    UnsupportedEngine { category: ServiceKind, engine: ServiceEngine },
-    #[error("the record for `{instance}` lacks the required credentials {}", secrets.iter().format(", "))]
-    Undrawn { instance: Name, secrets: NEVec<Generated> },
-    #[error("no running container of `{instance}` holds its {secret}")]
-    Unexposed { instance: Name, secret: Generated },
-    #[error("`{command}` {cancel}, so it stopped waiting on each call it held and started no other")]
-    Ended { command: &'static str, cancel: Cancel },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,19 +251,12 @@ pub enum Recovery<'error> {
 }
 
 impl DeploymentError {
-    pub fn into_refusals(self) -> Result<(Option<Name>, NEVec<Refusal>), Self> {
+    fn leaves(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
         match self {
-            Self::Refused { environment, refusals } => Ok((environment, refusals)),
-            Self::Driver(errors) => {
-                let mut refusals = Vec::new();
-                for error in &errors {
-                    let DriverError::Plan(plan) = error else { return Err(Self::Driver(errors)) };
-                    let PlanError::Refused(found) = plan.as_ref() else { return Err(Self::Driver(errors)) };
-                    refusals.extend(found.iter().cloned());
-                }
-                NEVec::try_from_vec(refusals).map(|found| (None, found)).ok_or(Self::Driver(errors))
-            }
-            other => Err(other),
+            Self::Failed(errors) => Box::new(errors.iter().flat_map(Self::leaves)),
+            Self::Cleanup { source, cleanup } => Box::new(source.leaves().chain(cleanup.leaves())),
+            Self::At { source, .. } | Self::QueryFiles { source, .. } | Self::SchemaApply { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) => source.leaves(),
+            leaf => Box::new(iter::once(leaf)),
         }
     }
 
@@ -310,7 +271,7 @@ impl DeploymentError {
                 _ => None,
             }
         }
-        match self {
+        self.leaves().find_map(|leaf| match leaf {
             Self::Store(error) => store(error),
             Self::Retirement(error) => match error.as_ref() {
                 retirement::RemovalError::ProviderPending => Some(Recovery::ResumeRetirement),
@@ -320,42 +281,28 @@ impl DeploymentError {
             },
             Self::Backup(continuity::BackupError::Repository(RepositoryError::Missing { .. }) | continuity::BackupError::NoArchive(_) | continuity::BackupError::Independent(_)) =>
                 Some(Recovery::VerifyBackup),
-            Self::Applications(errors) => errors.iter().find_map(|error| error.source.recovery()),
-            Self::Machines(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
-            Self::Provisioning(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
-            Self::Observations(errors) => errors.iter().find_map(Self::recovery),
-            Self::Cleanup { source, cleanup } => source.recovery().or_else(|| cleanup.recovery()),
             _ => None,
-        }
+        })
     }
 
     #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        match self {
-            Self::Ended { cancel: Cancel::Requested, .. } => true,
-            Self::Observations(errors) => errors.iter().all(Self::is_cancelled),
-            _ => false,
-        }
-    }
+    pub fn is_cancelled(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Ended { cancel: Cancel::Requested, .. })) }
 
     #[must_use]
     pub fn positions(&self) -> Vec<(&SourcePosition, bool)> {
-        match self {
-            Self::Definition(error) => error.positions(),
-            Self::Observations(errors) => errors.iter().flat_map(Self::positions).collect(),
-            Self::Cleanup { source, cleanup } => source.positions().into_iter().chain(cleanup.positions()).collect(),
-            _ => Vec::new(),
-        }
+        self.leaves()
+            .flat_map(|leaf| match leaf {
+                Self::Definition(error) => error.positions(),
+                _ => Vec::new(),
+            })
+            .collect()
     }
 
-    pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(Self::observations(errors))) }
+    pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
 
-    pub(crate) fn observations(errors: NEVec<Self>) -> Self {
-        match errors.len() {
-            core::num::NonZero::<usize>::MIN => errors.into_nonempty_iter().next().0,
-            _ => Self::Observations(errors),
-        }
-    }
+    pub(crate) fn each(kind: Kind, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> { Self::all(failures.into_iter().map(|(name, error)| error.at((kind, name)))) }
+
+    pub(crate) fn at(self, subject: impl Into<FailedSubject>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
 
     pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { Self::Cleanup { source: Box::new(self), cleanup: Box::new(cleanup.into()) } }
 
@@ -366,62 +313,26 @@ impl DeploymentError {
             (Ok(_), Err(failure)) => Err(failure),
         }
     }
-
-    pub(crate) fn absent(document: &zirbana::project::Document, name: &Name) -> Self {
-        Self::Absent { environment: name.clone(), held: document.environments.iter().map(|item| item.id.name().clone()).collect() }
-    }
 }
 
-impl From<crate::development::sessions::Failure> for DeploymentError {
-    fn from(value: crate::development::sessions::Failure) -> Self {
-        match value {
-            crate::development::sessions::Failure::Deployment(source) => source,
-            crate::development::sessions::Failure::Endpoint(source) => Self::Session { exchange: Exchange::Serve, source },
-            crate::development::sessions::Failure::Operations { preceding: None, failures } => Self::observations(failures),
-            crate::development::sessions::Failure::Operations { preceding: Some(first), failures } => {
-                let mut all = NEVec::new(Self::from(*first));
-                all.extend(failures);
-                Self::Observations(all)
-            }
+impl<E> From<NEVec<E>> for DeploymentError
+where Self: From<E>
+{
+    fn from(failures: NEVec<E>) -> Self {
+        match failures.len() {
+            NonZero::<usize>::MIN => failures.into_nonempty_iter().next().0.into(),
+            _ => Self::Failed(failures.into_nonempty_iter().map(Self::from).collect()),
         }
     }
 }
 
-impl From<GitHubError> for DeploymentError {
-    fn from(value: GitHubError) -> Self { DeliveryError::GitHub(value).into() }
-}
-
-impl From<PreviewError> for DeploymentError {
-    fn from(value: PreviewError) -> Self {
+impl From<PlanError> for DeploymentError {
+    fn from(value: PlanError) -> Self {
         match value {
-            PreviewError::Deployment(source) => source,
-            failure => DeliveryError::Preview(failure).into(),
+            PlanError::Refused(refusals) => Self::Refused { refusals, environment: None },
+            value => Self::Plan(Box::new(value)),
         }
     }
-}
-
-impl From<DriverError> for DeploymentError {
-    fn from(value: DriverError) -> Self { Self::Driver(NEVec::new(value)) }
-}
-
-impl From<SourceError> for DeploymentError {
-    fn from(value: SourceError) -> Self { BuildError::from(value).into() }
-}
-
-impl From<EcosystemError> for DeploymentError {
-    fn from(value: EcosystemError) -> Self { BuildError::from(value).into() }
-}
-
-impl From<RepositoryError> for DeploymentError {
-    fn from(value: RepositoryError) -> Self { Self::Backup(value.into()) }
-}
-
-impl From<DnsError> for DeploymentError {
-    fn from(value: DnsError) -> Self { Self::Account(value.into()) }
-}
-
-impl From<ProviderError> for DeploymentError {
-    fn from(value: ProviderError) -> Self { Self::Account(value.into()) }
 }
 
 macro_rules! converted {
@@ -433,36 +344,34 @@ macro_rules! converted {
 }
 
 converted! {
+    bollard::errors::Error => |value| DockerError::from(value).into(),
     CollectionError => |value| Self::Metrics(Box::new(value)),
-    crate::ownership::CheckoutError => |value| DriverError::from(value).into(),
     crate::requests::DaemonError => |value| Self::Daemon(Box::new(value)),
     DefinitionError => |value| Self::Definition(Box::new(value)),
     DeliveryError => |value| Self::Delivery(Box::new(value)),
-    PlanError => |value| DriverError::from(value).into(),
-    DockerError => |value| DriverError::from(value).into(),
-    BuildError => |value| DriverError::from(value).into(),
-    RegistryError => |value| DriverError::from(value).into(),
-    LimaError => |value| DriverError::from(value).into(),
-    ServiceError => |value| DriverError::from(value).into(),
-    zirbana_machine::MachineError => |value| DriverError::from(value).into(),
-    PostgresError => |value| DriverError::from(value).into(),
-    StorageError => |value| DriverError::from(value).into(),
-    RouteError => |value| DriverError::from(value).into(),
-    RecordError => |value| DriverError::from(value).into(),
-}
-
-impl<E> From<NEVec<E>> for DeploymentError
-where DriverError: From<E>
-{
-    fn from(value: NEVec<E>) -> Self { Self::Driver(value.into_nonempty_iter().map(DriverError::from).collect()) }
+    DnsError => |value| AccountError::from(value).into(),
+    EcosystemError => |value| BuildError::from(value).into(),
+    GitHubError => |value| DeliveryError::from(value).into(),
+    PreviewError => |value| DeliveryError::from(value).into(),
+    Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
+    (Name, ProjectError) => |value| Self::from(value.1).at((Kind::App, value.0)),
+    ProviderError => |value| AccountError::from(value).into(),
+    RepositoryError => |value| continuity::BackupError::from(value).into(),
+    SourceError => |value| BuildError::from(value).into(),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[expect(clippy::ref_option, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
-fn stranger(app: &Name, held: &Option<NEVec<Name>>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match held {
-        Some(names) => write!(out, "the definition holds no app `{app}`, where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),
-        None => write!(out, "the definition holds no app, so none named `{app}`"),
-    }
+pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, DeploymentError>) -> Result<(A, B), DeploymentError> {
+    Validated::from(first).map2(Validated::from(second), |first, second| (first, second)).ok().map_err(DeploymentError::from)
+}
+
+fn listed(kind: Kind, held: &[Name]) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).collect::<Vec<_>>();
+        match names.as_slice() {
+            [] => Ok(()),
+            names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),
+        }
+    })
 }

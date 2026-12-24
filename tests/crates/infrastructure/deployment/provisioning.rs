@@ -11,7 +11,6 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytesize::ByteSize;
 use futures::stream;
-use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use serde::{Deserialize, Serialize};
@@ -230,10 +229,9 @@ impl Studio {
 #[track_caller]
 fn failure(result: Result<Applied, DeploymentError>, target: &OperationTarget) -> Result<DeploymentError, Box<dyn Error>> {
     match result {
-        Err(DeploymentError::Provisioning(errors)) => {
-            let (resource, source) = errors.into_iter().exactly_one()?;
-            assert_eq!(&resource, target, "{source:?}");
-            Ok(source)
+        Err(DeploymentError::At { subject, source }) => {
+            assert_eq!(subject, target.clone().into(), "{source:?}");
+            Ok(*source)
         }
         other => Err(format!("expected a failure for {target}, got {other:?}").into()),
     }

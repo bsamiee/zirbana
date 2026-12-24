@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zirbana::app::App;
+use zirbana::errors::Site;
 use zirbana::names::{Key, Name};
 use zirbana::resource::Request;
 use zirbana_configuration::queries::Query;
@@ -24,7 +25,7 @@ pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app Ap
 
 pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
-    let located = tree.locate_all(apps).await.map_err(DeploymentError::Resources)?;
+    let located = tree.locate_all(apps).await?;
     let generated = render(host, &host.root, located, bound).await?;
     let files = tree.write_rendered(generated.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await?;
     if !files.is_empty() {
@@ -40,7 +41,7 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
         for (key, request) in &app.resources {
             let Request::Postgres(database) = request else { continue };
             let Some(folder) = &database.queries else { continue };
-            let folder_root = app.source.folder().ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("needs source files for {key} queries") })?;
+            let folder_root = app.source.folder().ok_or_else(|| Site::from(&app.id).keys(&["resources", key.as_ref(), "queries"]).refuse("needs an app with source files"))?;
             let directory = root.join(&*folder_root.join(folder));
             let statements = statements(app, key, &directory).await?;
             let described = Box::pin(describe(root, host, &app.fixture(database), statements, bound)).await.map_err(|source| DeploymentError::QueryFiles {
@@ -59,7 +60,8 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
 
 async fn statements(app: &App, resource: &Key, directory: &Path) -> Result<BTreeMap<String, String>, DeploymentError> {
     let files = read(directory).await?;
-    let invalid = |reason: String| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("cannot read queries for {resource} in {}. {reason}", directory.display()) };
+    let invalid =
+        |reason: String| DeploymentError::from(Site::from(&app.id).keys(&["resources", resource.as_ref(), "queries"]).refuse(format!("cannot be read from {}. {reason}", directory.display())));
     if files.is_empty() {
         return Err(invalid("Expected a SQL file for each named query".to_owned()));
     }

@@ -10,6 +10,7 @@ use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::environment::Environment;
+use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, ProcessReference};
@@ -80,8 +81,11 @@ impl ProcessContainer {
         let app_name = app.id.name();
         let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
         let once = stated.once.is_task();
-        let invalid = |reason: &str| DeploymentError::AppOption { app: app_name.clone(), reason: format!("{reference} {reason}") };
-        let memory = stated.memory.map(|bytes| i64::try_from(bytes.0.get()).map_err(|_| invalid("declares more memory than Docker can represent"))).transpose()?;
+        let invalid = |reason: &str| DeploymentError::Unsupported { target: app_name.clone(), reason: format!("{reference} {reason}") };
+        let memory = stated
+            .memory
+            .map(|bytes| i64::try_from(bytes.0.get()).map_err(|_| Site::from(&app.id).keys(&["processes", process.as_ref(), "memory"]).refuse("exceeds the memory Docker can represent")))
+            .transpose()?;
         let nano_cpus = stated.cpus.map(|cores| i64::from(cores.get()) * 1_000_000_000);
         let device = stated.gpus.map(|devices| {
             let assigned = match mode {

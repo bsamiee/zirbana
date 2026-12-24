@@ -23,8 +23,9 @@ use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
 use crate::observation::Failure;
+use crate::ownership::CheckoutError;
 use crate::retirement::RemovalError;
-use crate::{DefinitionError, DeploymentError, DriverError, Exchange, Recovery};
+use crate::{DefinitionError, DeploymentError, Exchange, Recovery};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,14 +86,16 @@ impl DeploymentError {
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
-            Self::Io { source, .. } | Self::File(source) | Self::Terminal(TerminalError { source, .. }) => source.into(),
-            Self::Observations(errors) => most(errors.iter().map(Self::class)),
-            Self::Machines(errors) => most(errors.iter().map(|(_, error)| error.class())),
-            Self::Provisioning(errors) => most(errors.iter().map(|(_, error)| error.class())),
-            Self::Applications(errors) => most(errors.iter().map(|failure| failure.source.class())),
-            Self::Resources(errors) => most(errors.iter().map(|(_, error)| project(error))),
-            Self::Driver(errors) => most(errors.iter().map(driver)),
-            Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } => source.class(),
+            Self::Io { source, .. }
+            | Self::File(source)
+            | Self::Terminal(TerminalError { source, .. })
+            | Self::Checkout(CheckoutError::Record { source, .. })
+            | Self::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
+            | Self::Machine(MachineError::Io(source))
+            | Self::Postgres(PostgresError::Io(source)) => source.into(),
+            Self::Failed(errors) => most(errors.iter().map(Self::class)),
+            Self::At { source, .. } | Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } | Self::SchemaApply { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) =>
+                source.class(),
             Self::Definition(error) => match error.as_ref() {
                 DefinitionError::Read(source) | DefinitionError::Workspace(source) => source.into(),
                 DefinitionError::Start { .. } => FailureClass::Unavailable,
@@ -107,7 +110,12 @@ impl DeploymentError {
                 _ => FailureClass::Unavailable,
             },
             Self::Store(error) => state(error),
-            Self::Backup(BackupError::Repository(RepositoryError::Storage(source))) => storage(source),
+            Self::Backup(BackupError::Repository(RepositoryError::Storage(source))) | Self::ObjectStorage(source) => storage(source),
+            Self::Configuration(ProjectError::Unread { source, .. }) => source.as_ref().into(),
+            Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_)) | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_)) =>
+                FailureClass::Refused,
+            Self::Docker(source) => docker(source),
+            Self::Registry(source) => registry(source),
             Self::Account(error) => account(error),
             Self::Retirement(error) => match error.as_ref() {
                 RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
@@ -115,20 +123,32 @@ impl DeploymentError {
                 RemovalError::Docker(source) => docker(source),
                 _ => FailureClass::Refused,
             },
-            Self::Ssh(error) => ssh(error),
-            Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
+            Self::Ssh(error) | Self::Machine(MachineError::Ssh(error)) => ssh(error),
+            Self::Ended { .. } | Self::Machine(MachineError::Timeout { .. }) | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
             Self::Backup(BackupError::Independent(_) | BackupError::Repository(_))
+            | Self::Checkout(CheckoutError::Volumes { .. })
+            | Self::Configuration(ProjectError::Unavailable { .. })
             | Self::DescribeStatement(zirbana_postgres::statements::DescribeError::Unavailable { .. })
+            | Self::Device(_)
+            | Self::DockerPreparation(_)
             | Self::FixtureConnection
+            | Self::Image(_)
+            | Self::Lima(_)
+            | Self::Machine(_)
             | Self::Metrics(_)
-            | Self::NoDocker { .. }
+            | Self::MissingReceiver { .. }
             | Self::PartialMetrics
             | Self::PartialPlan(_)
+            | Self::Postgres(_)
             | Self::Private(_)
+            | Self::Queues { .. }
             | Self::Regroup
+            | Self::ReverseProxy(_)
+            | Self::Service(_)
             | Self::Session { .. }
-            | Self::Unresolved(_) => FailureClass::Unavailable,
+            | Self::Unresolved(_)
+            | Self::Valkey(_) => FailureClass::Unavailable,
             _ => FailureClass::Refused,
         }
     }
@@ -162,14 +182,6 @@ fn state(error: &StateFailure) -> FailureClass {
         StateFailure::Request { status, .. } => (*status).into(),
         StateFailure::Held { .. } | StateFailure::FileHeld { .. } | StateFailure::Changed { .. } | StateFailure::Release { .. } => FailureClass::Retry,
         _ => FailureClass::Refused,
-    }
-}
-
-fn project(error: &ProjectError) -> FailureClass {
-    match error {
-        ProjectError::Unread { source, .. } => source.as_ref().into(),
-        ProjectError::Unavailable { .. } => FailureClass::Unavailable,
-        ProjectError::Refused { .. } | ProjectError::Taken { .. } => FailureClass::Refused,
     }
 }
 
@@ -208,30 +220,6 @@ fn docker(error: &DockerError) -> FailureClass {
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
         DockerError::Conflict(_) | DockerError::DependencyCycle { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
         DockerError::Encode(_) => FailureClass::Defect,
-        _ => FailureClass::Unavailable,
-    }
-}
-
-fn driver(error: &DriverError) -> FailureClass {
-    match error {
-        DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => driver(source),
-        DriverError::Checkout(crate::ownership::CheckoutError::Cleanup { source, .. }) => source.class(),
-        DriverError::Checkout(crate::ownership::CheckoutError::Record { source, .. })
-        | DriverError::Io(source)
-        | DriverError::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
-        | DriverError::Machine(MachineError::Io(source))
-        | DriverError::Postgres(PostgresError::Io(source)) => source.into(),
-        DriverError::Docker(source) => docker(source),
-        DriverError::Registry(source) => registry(source),
-        DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
-        DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
-        DriverError::Checkout(crate::ownership::CheckoutError::Daemon { .. } | crate::ownership::CheckoutError::Identity { .. } | crate::ownership::CheckoutError::Legacy { .. })
-        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
-        | DriverError::Plan(_)
-        | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
-        | DriverError::Record(_)
-        | DriverError::Unshared { .. } => FailureClass::Refused,
-        DriverError::ObjectStorage(source) => storage(source),
         _ => FailureClass::Unavailable,
     }
 }

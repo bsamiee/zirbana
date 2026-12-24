@@ -21,9 +21,9 @@ use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 
 use super::ServiceMode;
 use super::traefik::listeners;
+use crate::DeploymentError;
 use crate::containers::spec;
 use crate::ownership::{NAMESPACE, WorkloadLabel, unit_name};
-use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -113,7 +113,7 @@ pub(crate) fn specs(
         .map(|instance| {
             let ServiceInstance { name, image, category, engine, containers, ports } = instance;
             let (units, refused): (Vec<_>, Vec<_>) = containers.into_iter().map(|container| unit(&name, category, ports, container)).partition_result();
-            failures.extend(refused.into_iter().map(DriverError::from));
+            failures.extend(refused.into_iter().map(DeploymentError::from));
             (name, engine, image, units)
         })
         .collect::<Vec<_>>();
@@ -126,8 +126,8 @@ pub(crate) fn specs(
     });
     let clashes: Vec<Refusal> =
         iter::chain(repeated(claims, |alias| format!("another container is named `{alias}`")), repeated(listening, |port| format!("port {port} is recorded for more than one container"))).collect();
-    failures.extend(NEVec::try_from_vec(clashes).map(|refusals| DriverError::from(PlanError::Refused(refusals))));
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
+    failures.extend(NEVec::try_from_vec(clashes).map(|refusals| DeploymentError::from(PlanError::Refused(refusals))));
+    DeploymentError::all(failures)?;
     let fronts = units
         .iter()
         .filter_map(|&(name, unit)| match unit.exposure {

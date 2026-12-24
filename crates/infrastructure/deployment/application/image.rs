@@ -4,12 +4,13 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::App;
 use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
+use zirbana::errors::Site;
 use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
@@ -92,7 +93,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
     let located = crate::configuration::source_tree(host, &view_root, bound)
         .locate_all(apps)
         .await
-        .map_err(|errors| DeploymentError::Resources(errors.into_nonempty_iter().map(|(name, error)| (name, rewrite_error(error, &view_root, &canonical_root))).collect()))?;
+        .map_err(|errors| errors.into_nonempty_iter().map(|(name, error)| (name, rewrite_error(error, &view_root, &canonical_root))).collect::<NEVec<_>>())?;
     let rendered = Box::pin(crate::configuration::render(host, &view_root, located, bound)).await?;
     drop(view);
     let generated = rendered.into_iter().map(|(app, file, text)| {
@@ -180,7 +181,7 @@ pub(crate) async fn image(
             plain
                 .get(key)
                 .map(|value| (variable.to_string(), (*value).to_owned()))
-                .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("build variable {variable} requires the plain setting `{key}`") })
+                .ok_or_else(|| Site::from(&app.id).key("source").refuse(format!("build variable {variable} requires the plain setting `{key}`")))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let generated = generated.get(&app.id).map(|(path, text)| (path.as_str(), text.as_str()));

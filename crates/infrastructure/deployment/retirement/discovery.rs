@@ -21,6 +21,7 @@ use super::observation::{Desired, observed, protected};
 use super::report::{Effect, Location, Outcome, Retained, Stage};
 use super::resources::Resources;
 use super::{RemovalError, Selection, provider, unavailable};
+use crate::DeploymentError;
 use crate::accounts::Secrets;
 use crate::host::Host;
 use crate::ingress::dns;
@@ -28,7 +29,6 @@ use crate::inventory::access_inputs;
 use crate::machines::connections::Connections;
 use crate::record::Deployed;
 use crate::remote::server;
-use crate::{DeploymentError, DriverError};
 
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
@@ -90,7 +90,7 @@ impl Inputs<'_> {
                     let docker = Docker::connect(zirbana_docker::Host::from(&access.connected(machine.id.name())?))?;
                     let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), crate::ingress::live_backends(&docker, project));
                     let engine = identity
-                        .map_err(|error| DeploymentError::from(DriverError::from(error)))
+                        .map_err(DeploymentError::from)
                         .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::refused("Docker engine did not provide an identity").into()));
                     Validated::from(engine)
                         .map3(Validated::from(view.map_err(DeploymentError::from)), Validated::from(live), |engine, view, live| Runtime {
@@ -100,7 +100,7 @@ impl Inputs<'_> {
                             upstreams: live.into_iter().map(|address| SocketAddr::new(address.ip().to_canonical(), address.port())).collect(),
                         })
                         .ok()
-                        .map_err(DeploymentError::observations)
+                        .map_err(DeploymentError::from)
                 }
                 .await;
                 (machine.id.clone(), runtime)

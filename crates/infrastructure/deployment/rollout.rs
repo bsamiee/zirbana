@@ -4,7 +4,6 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use nonempty_collections::NEVec;
 use serde::Serialize;
 use serde_with::serde_as;
 use zirbana::app::process::{Restart, Start, Supervision};
@@ -12,7 +11,7 @@ use zirbana::container::Container;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Kind, LOCAL};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::{Daemon, Docker, Label};
@@ -25,7 +24,6 @@ use zirbana_state::journal::{ReleaseSource, Revision};
 use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::application::seeds;
-use crate::development::guest;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::machines::bootstrap::install_local;
@@ -93,7 +91,7 @@ impl ApplyReport {
     #[must_use]
     pub fn into_failure(self) -> Option<DeploymentError> {
         match self {
-            Self::Applied(applied) => NEVec::try_from_vec(applied.failures).map(DeploymentError::Machines),
+            Self::Applied(applied) => DeploymentError::each(Kind::Machine, applied.failures).err(),
             Self::PartialPlan(plan) => Some(DeploymentError::PartialPlan(plan)),
         }
     }
@@ -182,7 +180,7 @@ pub(crate) async fn applied_services(
     })
     .await?;
     let kept = OptionFuture::from((!names.is_empty()).then(|| update(&store, backend, |_: Record| Ok::<_, DeploymentError>((record.clone(), ()))))).await.transpose()?;
-    NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+    DeploymentError::all(failed)?;
     if kept.is_some() {
         seeds::claimed((document, project), host, async |claim| {
             let revision = Revision::new(host.started);
@@ -190,7 +188,7 @@ pub(crate) async fn applied_services(
             let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, *claim.lock().await).await;
             let (created, failures) = services.reconcile(docker, &record, &BTreeSet::new(), recording).await?;
             let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim.into_inner()).await;
-            DeploymentError::all(failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()))
+            DeploymentError::all(failures.into_iter().chain(acknowledged.err()))
         })
         .await?;
     }
@@ -209,9 +207,6 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         let holding = host.register(&project).await?;
         let (mut report, reached) = Box::pin(local(document, host, &resources, bound, Mode::Apply)).await?;
         report.services = services.names().cloned().collect();
-        if reached.is_none() && !(resources.containers.is_empty() && resources.instances.is_empty()) {
-            return Err(guest::stopped(EngineHome::User(&host.home)).into());
-        }
         let mut plan = Plan::local(document, &resources, &report, None);
         let Local { install, daemons, .. } = report;
         install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;

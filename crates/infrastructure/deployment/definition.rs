@@ -51,14 +51,13 @@ impl Definition {
     pub fn with_source(&self, error: DeploymentError) -> DeploymentError {
         match error {
             DeploymentError::Cleanup { source, cleanup } => DeploymentError::Cleanup { source: Box::new(self.with_source(*source)), cleanup: Box::new(self.with_source(*cleanup)) },
-            DeploymentError::Observations(errors) => DeploymentError::Observations(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
-            error => match error.into_refusals() {
-                Ok((environment, refusals)) => {
-                    let scope = environment.as_ref().and_then(|name| self.document().environment(name));
-                    DefinitionError::Refused(self.source.locate(self.document(), scope, refusals)).into()
-                }
-                Err(other) => other,
-            },
+            DeploymentError::Failed(errors) => DeploymentError::Failed(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
+            DeploymentError::At { subject, source } => DeploymentError::At { subject, source: Box::new(self.with_source(*source)) },
+            DeploymentError::Refused { refusals, environment } => {
+                let scope = environment.as_ref().and_then(|name| self.document().environment(name));
+                DefinitionError::Refused(self.source.locate(self.document(), scope, refusals)).into()
+            }
+            other => other,
         }
     }
 }

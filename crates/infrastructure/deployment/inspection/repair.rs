@@ -164,7 +164,7 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
                 claim.require_current().await?;
                 let recovered = docker.recover_replacements(&project, None).await;
                 engines.insert(name.clone(), docker);
-                recovered.map(|()| true).map_err(|failures| DeploymentError::Machines(nonempty_collections::nev![(name.clone(), failures.into())]))
+                recovered.map(|()| true).map_err(DeploymentError::from)
             }
             .await;
             machines.insert(name.clone(), isolated(connected)?);

@@ -18,12 +18,12 @@ use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
 use zirbana_postgres::{Endpoints, PostgresError};
 
 use super::{BackupError, Database, Recovery};
+use crate::DeploymentError;
 use crate::application::image::registry_client;
 use crate::containers::with_loopback;
 use crate::record::draw;
 use crate::services::ServiceTarget;
 use crate::services::postgres::tools::{HelperMode, WORKING_DIRECTORY, with_helper, with_restoration};
-use crate::{DeploymentError, DriverError};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Metadata {
@@ -45,8 +45,8 @@ pub(crate) async fn capture(target: ServiceTarget<'_>, database: &str, deadline:
     let expected = stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(stored.name))?;
     let password = stored.secret(Generated::Password)?;
     let container = target.container(None)?;
-    let held = docker.api().inspect_container(&container, None).await.map_err(DriverError::from)?.image.ok_or(BackupError::Image(container))?;
-    let image = docker.api().inspect_image(&held, None::<InspectImageOptions>).await.map_err(DriverError::from)?;
+    let held = docker.api().inspect_container(&container, None).await?.image.ok_or(BackupError::Image(container))?;
+    let image = docker.api().inspect_image(&held, None::<InspectImageOptions>).await?;
     let image = image.repo_digests.into_iter().flatten().find(|value| portable_reference(value).is_ok()).unwrap_or(held);
     let file = NamedTempFile::new()?;
     let captured = Box::pin(with_loopback(docker, stored.port(PORT)?, async |port| {
@@ -58,7 +58,7 @@ pub(crate) async fn capture(target: ServiceTarget<'_>, database: &str, deadline:
                     reason: format!("is cluster {} in place of the recorded cluster {expected}", snapshot.system),
                 })?;
                 snapshot.dump(session).await?;
-                Ok::<_, DriverError>(snapshot.captured)
+                Ok::<_, DeploymentError>(snapshot.captured)
             })
             .await?;
             let mut archive = tokio::fs::File::from_std(file.reopen()?);
@@ -106,5 +106,4 @@ pub(crate) async fn restore(
         })
     })
     .await
-    .map_err(DeploymentError::from)
 }

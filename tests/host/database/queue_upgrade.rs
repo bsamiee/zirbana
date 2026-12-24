@@ -3,13 +3,12 @@ use core::error::Error;
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana_deployment::DriverError;
+use zirbana_deployment::DeploymentError;
 use zirbana_jobs::postgres::schema::{Definition, Privileges, Schema};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_placement::catalog::Generated;
@@ -18,7 +17,7 @@ use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::schema::comparison::{SchemaChange, reconcile};
 
 use super::server::{login, sqlstate};
-use crate::support::services::{LocalServices, credential, driver, endpoints, shared};
+use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -128,10 +127,10 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     assert_eq!(sqlstate(schedule(&mut worker, NAMED, digest).await)?.as_deref(), Some(unsupported), "the previous declaration has no named schedules");
 
     let (catalog, serving) = (observed(&mut admin, CATALOG).await?, observed(&mut admin, ROWS).await?);
-    let failure = driver(apply().await);
+    let failure = deployment_failure(apply().await);
     assert_matches!(
-        failure.as_ref().map(NEVec::split_first),
-        Some((DriverError::Queues { database, source: JobsError::Store { code: ErrorCode::Refused, source } }, []))
+        failure,
+        Some(DeploymentError::Queues { database, source: JobsError::Store { code: ErrorCode::Refused, source } })
             if database == DATABASE && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("ZG001"),
         "deployment reports the refusal of the grant that completes the declared catalog"
     );

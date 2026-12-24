@@ -7,7 +7,6 @@ use bollard::models::DeviceRequest;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::SecretString;
 use tokio::time::Instant;
@@ -38,6 +37,7 @@ use zirbana_ssh::forwarding::Forward;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::Revision;
 
+use crate::DeploymentError;
 use crate::accounts::{AccountError, Accounts};
 use crate::host::Host;
 use crate::host::paths::{EngineHome, Location};
@@ -46,7 +46,6 @@ use crate::record::{Deployed, Record};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::apply_with_ports;
-use crate::{DeploymentError, DriverError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -245,7 +244,7 @@ impl Target {
                 Ok::<_, DeploymentError>(())
             })
             .await?;
-        NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+        DeploymentError::all(failed)?;
         let mut tunnels = Vec::new();
         let reconciled = async {
             let mut managed = Record::default();
@@ -276,7 +275,7 @@ impl Target {
             Err(error) => return after_close(Err(error), tunnels, bound).await,
         };
         let closed = after_close(Ok(()), tunnels, bound).await;
-        let failures = failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).chain(closed.err()).collect();
+        let failures = failures.into_iter().chain(acknowledged.err()).chain(closed.err()).collect();
         Ok(Outcome { connection: reached, docker, daemon, values: BTreeMap::new(), devices, blocked: BTreeSet::new(), failures, replaced })
     }
 }
@@ -308,7 +307,7 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
                             let daemon = docker.daemon().await.map_err(|_| error)?;
                             Ok((connection, docker, daemon))
                         } else {
-                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await.map_err(DriverError::from)?;
+                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await?;
                             let client = machine.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
                             let prepared = Docker::connect(zirbana_docker::Host::from(&client))?;
                             let daemon = prepared.daemon().await?;
@@ -324,5 +323,5 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
 
 async fn after_close<T>(result: Result<T, DeploymentError>, forwards: Vec<Forward>, bound: NonZero<usize>) -> Result<T, DeploymentError> {
     let failed = stream::iter(forwards).map(Forward::close).buffered(bound.get()).filter_map(async |answer| answer.err().map(DeploymentError::from)).collect::<Vec<_>>().await;
-    DeploymentError::cleaned(result, NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors))))
+    DeploymentError::cleaned(result, DeploymentError::all(failed))
 }

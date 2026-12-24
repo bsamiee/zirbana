@@ -7,7 +7,6 @@ use std::{io, thread};
 
 use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
-use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::sync::OnceCell;
@@ -254,7 +253,7 @@ pub(crate) async fn store(backend: &Name, bucket: &ExistingBucket, held: &std::c
         .config()
         .region()
         .filter(|region| !region.as_ref().is_empty())
-        .ok_or_else(|| DeploymentError::Unset(NEVec::new(Site::from(Subject::Backend).key("state").refuse(format!("needs `AWS_REGION` for bucket `{name}`, which is not set")))))?;
+        .ok_or_else(|| Site::from(Subject::Backend).key("state").refuse(format!("needs `AWS_REGION` for bucket `{name}`, which is not set")))?;
     Ok(Store::from_client(backend.clone(), name.to_owned(), &client))
 }
 

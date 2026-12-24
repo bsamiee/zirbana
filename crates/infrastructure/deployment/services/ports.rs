@@ -15,7 +15,7 @@ use zirbana_registry::PinnedImage;
 use super::postgres::configuration::Reload;
 use super::postgres::tools::system;
 use crate::record::{Record, created};
-use crate::{DeploymentError, DriverError, RecordError};
+use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,7 +43,7 @@ pub(crate) async fn apply_with_ports(
     mut refused: BTreeSet<NonZero<u16>>,
     mut record: Record,
     mut prepare: impl AsyncFnMut(&Docker, &Daemon, &BTreeSet<NonZero<u16>>, Record) -> Result<(Record, Operations), DeploymentError>,
-) -> Result<(Record, Vec<DriverError>), DeploymentError> {
+) -> Result<(Record, Vec<DeploymentError>), DeploymentError> {
     loop {
         let (mut next, Operations { images, plan, reloads, volumes, handovers }) = prepare(docker, daemon, &refused, record).await?;
         let mut failed = match docker.apply_plan(project, plan, images, &handovers, bound).await {
@@ -62,7 +62,7 @@ pub(crate) async fn apply_with_ports(
                     record = next;
                     continue;
                 }
-                errors.into_iter().map(DriverError::from).collect()
+                errors.into_iter().map(DeploymentError::from).collect()
             }
         };
         let complete = failed.is_empty();
@@ -71,7 +71,7 @@ pub(crate) async fn apply_with_ports(
     }
 }
 
-async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<Volume>, bound: NonZero<usize>, complete: bool) -> Vec<DriverError> {
+async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<Volume>, bound: NonZero<usize>, complete: bool) -> Vec<DeploymentError> {
     let held = &*record;
     let observing = stream::iter(volumes)
         .map(async |Volume { instance, unit, postgres }| {
@@ -84,7 +84,7 @@ async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<Volum
             };
             stored.volume_conflict(&unit, Some(&observed)).map_or(Ok(()), |reason| Err(RecordError::Retained(NEVec::new(reason))))?;
             let cluster = OptionFuture::from(postgres.as_ref().map(|_| system(docker, &unit, stored.system_identifier))).await.transpose();
-            Ok::<_, DriverError>(Some((instance, created(&observed), postgres, cluster)))
+            Ok::<_, DeploymentError>(Some((instance, created(&observed), postgres, cluster)))
         })
         .buffered(bound.get())
         .collect::<Vec<_>>()
