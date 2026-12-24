@@ -1,11 +1,10 @@
 use futures::TryStreamExt;
 use google_cloud_billing_v1::client::CloudCatalog;
 use google_cloud_billing_v1::model::{PricingInfo, geo_taxonomy};
-use google_cloud_gax::paginator::ItemPaginator;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
-use zirbana_accounts::google::Client;
+use zirbana_accounts::google::{Client, items};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Price, Sku, Tier};
@@ -20,12 +19,8 @@ pub struct Skus {
 impl Skus {
     pub async fn list(&self, service: &str, region: Option<&str>, currency: &str) -> Result<Vec<Sku>, ProviderError> {
         let catalog = self.client.open(async |credentials| CloudCatalog::builder().with_credentials(credentials).build().await).await?;
-        catalog
-            .list_skus()
-            .set_parent(if service.starts_with("services/") { service.to_owned() } else { format!("services/{service}") })
-            .set_currency_code(currency)
-            .by_item()
-            .into_stream()
+        let parent = if service.starts_with("services/") { service.to_owned() } else { format!("services/{service}") };
+        items(catalog.list_skus().set_parent(parent).set_currency_code(currency).by_item())
             .map_err(ProviderError::sdk(Provider::Google, "read the Cloud Billing catalog"))
             .try_filter_map(async |sku| {
                 let regional = region.is_none_or(|region| {

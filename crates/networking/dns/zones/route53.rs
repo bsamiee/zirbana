@@ -43,7 +43,7 @@ impl Zones {
     pub fn new(config: &SdkConfig, hosted_zone: Option<&str>) -> Self { Self { client: Client::new(config), hosted_zone: hosted_zone.map(|id| identifier(id).to_owned()) } }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ZoneProvider for Zones {
     fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
 
@@ -107,7 +107,7 @@ impl ZoneProvider for Zones {
             let records = || batch.iter().chain(group).filter_map(Change::resource_record_set).flat_map(ResourceRecordSet::resource_records);
             records().count() <= BATCH_RECORDS && records().map(|record| record.value().chars().count()).sum::<usize>() <= BATCH_CHARACTERS
         };
-        sequence(batched(rows, fits)?, async |batch| {
+        sequence(batched(rows, fits)?.map(async |batch| {
             let batch = ChangeBatch::builder().comment(owner).set_changes(Some(batch)).build().map_err(refused)?;
             let request = self.client.change_resource_record_sets().hosted_zone_id(&zone.id).change_batch(batch);
             let answer = (async || request.clone().send().await)
@@ -116,7 +116,7 @@ impl ZoneProvider for Zones {
                 .await;
             let answer = answer.map_err(write_error("change Route 53 record sets"))?;
             answer.change_info().map(submitted).map(Some).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the DNS change").unconfirmed().into())
-        })
+        }).collect())
         .await
     }
 

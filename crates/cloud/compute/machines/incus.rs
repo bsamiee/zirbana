@@ -78,7 +78,7 @@ impl Project {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl Scope for Project {
     fn provider(&self) -> Provider { PROVIDER }
 
@@ -119,7 +119,7 @@ pub struct Launch {
     pub user: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl MachineProvider for Machines {
     fn create_is_idempotent(&self) -> bool { true }
 

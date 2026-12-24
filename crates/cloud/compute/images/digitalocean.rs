@@ -11,7 +11,7 @@ use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ImageProvider for Region {
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         match lookup {

@@ -72,7 +72,7 @@ struct SecurityRule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl IngressProvider for Networks {
     async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let Observation { gateway, routes, rules, unassigned, .. } = self.observe(network, spec, owner).await?;

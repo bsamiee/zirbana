@@ -35,7 +35,7 @@
 - State whether method futures support spawning across threads
 - Require `Send` in the method's return contract or use return type notation to constrain the future at the caller
 
-`Zones` holds a `ZoneProvider` chosen by the caller. Its `#[async_trait(?Send)]` methods erase the future's type and keep the future local, even though the trait requires `Send + Sync` of the provider itself.
+`Zones` holds a `ZoneProvider` chosen by the caller. Its `#[async_trait]` methods erase the future's type and require `Send`, so a caller can spawn an operation on any runtime. The trait requires `Send + Sync` of the provider itself.
 
 [Trait objects](https://doc.rust-lang.org/nightly/reference/items/traits.html#dyn-compatibility) · [Opaque return types](https://doc.rust-lang.org/nightly/reference/types/impl-trait.html) · [Closure traits](https://doc.rust-lang.org/nightly/reference/types/closure.html) · [Async trait futures](https://docs.rs/async-trait/latest/async_trait/#non-threadsafe-futures) · [Return type notation](https://doc.rust-lang.org/nightly/unstable-book/language-features/return-type-notation.html)
 

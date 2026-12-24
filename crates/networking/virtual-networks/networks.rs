@@ -78,7 +78,7 @@ impl<'network> Lookup<'network> {
 
 // --- [PROVIDERS]
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait NetworkProvider: IngressProvider + Any + Debug + Send + Sync {
     fn provider(&self) -> Provider;
 
@@ -142,7 +142,8 @@ impl Networks {
 
     pub async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         match self.read(Lookup::Owner(owner)).await? {
-            Some(held) => Ok(Outcome::Ready(held)),
+            Some(held) if self.matches(spec, &held) => Ok(Outcome::Ready(held)),
+            Some(_) => Err(ProviderError::configuration(self.provider(), owner, "its owner holds a network of other address ranges")),
             None => self.0.create(spec, owner, request).await,
         }
     }
@@ -166,7 +167,8 @@ impl Networks {
 
     pub async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         match self.read_subnet(spec, Lookup::Owner(owner)).await? {
-            Some(held) => Ok(Outcome::Ready(held)),
+            Some(held) if held.prefixes.contains(&spec.prefix.trunc()) => Ok(Outcome::Ready(held)),
+            Some(_) => Err(ProviderError::configuration(self.provider(), owner, "its owner holds a subnet of another address range")),
             None => self.0.create_subnet(spec, owner, request).await,
         }
     }

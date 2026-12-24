@@ -62,7 +62,7 @@ impl Region {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl Scope for Region {
     fn provider(&self) -> Provider { PROVIDER }
 
@@ -90,7 +90,7 @@ pub struct Launch {
     pub ipv6: bool,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl MachineProvider for Machines {
     fn scope(&self) -> &dyn Scope { &self.region }
 

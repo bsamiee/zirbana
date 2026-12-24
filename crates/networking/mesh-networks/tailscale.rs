@@ -118,7 +118,7 @@ impl Tailnet {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl MeshProvider for Tailnet {
     async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
         #[derive(Deserialize)]

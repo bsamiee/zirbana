@@ -5,14 +5,13 @@ use google_cloud_compute_v1::client::Regions;
 use google_cloud_compute_v1::model;
 use google_cloud_compute_v1::model::MachineType;
 use google_cloud_compute_v1::model::quota::Metric;
-use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_monitoring_v3::client::MetricService;
 use google_cloud_monitoring_v3::model::TimeInterval;
 use google_cloud_monitoring_v3::model::list_time_series_request::TimeSeriesView;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
-use zirbana_accounts::google::Client;
+use zirbana_accounts::google::{Client, items};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Quota, QuotaScope};
@@ -101,17 +100,14 @@ async fn family_quota(client: &Client, project: &str, region: &str, demand: Dema
             "project={project:?} AND resource.type=\"compute.googleapis.com/Location\" AND resource.labels.location={region:?} \
              AND metric.type=\"compute.googleapis.com/quota/{metric}/{measurement}\" AND metric.labels.{dimension}={name:?}",
         );
-        let rows = metrics
+        let listed = metrics
             .list_time_series()
             .set_name(&resource)
             .set_filter(filter)
             .set_interval(interval.clone())
             .set_view(TimeSeriesView::Full)
-            .by_item()
-            .into_stream()
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(ProviderError::sdk(provider, "read Compute Engine family quota metrics"))?;
+            .by_item();
+        let rows = items(listed).try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(provider, "read Compute Engine family quota metrics"))?;
         let samples = rows
             .into_iter()
             .filter_map(|mut row| {

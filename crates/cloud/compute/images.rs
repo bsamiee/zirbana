@@ -22,7 +22,7 @@ pub mod incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait ImageProvider: Scope {
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError>;
 

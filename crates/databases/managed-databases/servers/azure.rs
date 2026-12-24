@@ -18,7 +18,7 @@ pub struct Servers {
     pub region: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ServerProvider for Servers {
     async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
         let endpoint = identified_url(&self.subscription, id, "Microsoft.DBforPostgreSQL", "flexibleServers", API_VERSION)?;

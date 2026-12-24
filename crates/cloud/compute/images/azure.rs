@@ -21,7 +21,7 @@ struct Image {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ImageProvider for ResourceGroup {
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         let found = self.find::<Image>(ResourceType::IMAGES, lookup).await?;

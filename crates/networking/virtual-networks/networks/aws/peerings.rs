@@ -12,7 +12,7 @@ use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl PeeringProvider for Pair<Networks> {
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> { self.find().await?.map(|(native, ..)| self.link(&native)).transpose().map(|link| vec![link]) }
 

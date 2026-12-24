@@ -15,7 +15,7 @@ use crate::resource::{Lookup, Observation, Submission, recorded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl AddressProvider for Zone {
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Address>>, ProviderError> {
         let Some(held) = self.native_address(lookup).await? else { return Ok(None) };

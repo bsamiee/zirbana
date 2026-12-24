@@ -9775,7 +9775,6 @@ dependencies = [
  "azure_core",
  "futures",
  "google-cloud-billing-v1",
- "google-cloud-gax",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",

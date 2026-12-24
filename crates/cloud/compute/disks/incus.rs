@@ -79,7 +79,7 @@ impl VolumeSnapshot {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl DiskProvider for Project {
     fn size_step(&self) -> NonZero<u64> { NonZero::<u64>::MIN }
 

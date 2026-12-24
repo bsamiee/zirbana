@@ -30,7 +30,7 @@ pub(crate) struct PublicIp {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl AddressProvider for ResourceGroup {
     fn supports_adoption(&self) -> bool { true }
 

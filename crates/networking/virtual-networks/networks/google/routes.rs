@@ -8,11 +8,11 @@ use google_cloud_compute_v1::model::instance::Status;
 use google_cloud_compute_v1::model::route::{RouteStatus, RouteType};
 use google_cloud_compute_v1::model::{self, Instance, NetworkInterface, Tags};
 use google_cloud_gax::options::RequestOptionsBuilder;
-use google_cloud_gax::paginator::ItemPaginator;
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path};
+use zirbana_accounts::google::items;
 use zirbana_accounts::{Operation, Provider, ProviderError};
 
 use super::{Networks, PROVIDER, missing, refused};
@@ -34,7 +34,7 @@ pub(super) struct SubnetRoutes {
     pub tag: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl RouteProvider for SubnetRoutes {
     fn provider(&self) -> Provider { PROVIDER }
 
@@ -117,7 +117,7 @@ impl RouteProvider for SubnetRoutes {
 impl SubnetRoutes {
     async fn candidates(&self) -> Result<Vec<(Route, u32)>, ProviderError> {
         let call = self.routes().await?.list().set_project(&self.networks.project);
-        let listed = call.by_item().into_stream().try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list VPC routes"))?;
+        let listed = items(call.by_item()).try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list VPC routes"))?;
         let of_subnet = listed.into_iter().filter(|native| {
             native.network.as_deref().is_some_and(|link| resource_path(link) == self.network) && (native.tags.contains(&self.tag) || native.description.as_ref() == Some(&self.owner))
         });

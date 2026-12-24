@@ -51,7 +51,7 @@ impl ReservedAddressIp {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl AddressProvider for Region {
     fn marks_owners(&self) -> bool { false }
 

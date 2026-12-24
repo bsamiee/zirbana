@@ -47,7 +47,7 @@ pub struct Networks {
     pub region: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl NetworkProvider for Networks {
     fn provider(&self) -> Provider { PROVIDER }
 
@@ -162,7 +162,7 @@ struct Vpc {
 
 // --- [NAT_GATEWAYS]
 
-#[async_trait(?Send)]
+#[async_trait]
 impl NatGatewayProvider for Networks {
     fn provider(&self) -> Provider { PROVIDER }
 

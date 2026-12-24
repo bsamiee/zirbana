@@ -43,7 +43,7 @@ struct SecurityRule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl IngressProvider for Networks {
     async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let Some(group) = self.security_group(&self.security_group_url(owner)?, owner).await? else { return Ok(InternetAccess::default()) };

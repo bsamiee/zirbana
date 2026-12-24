@@ -4,8 +4,8 @@ use futures::TryStreamExt;
 use google_cloud_compute_v1::client::Reservations;
 use google_cloud_compute_v1::model::machine_type::Accelerators;
 use google_cloud_compute_v1::model::reservation;
-use google_cloud_gax::paginator::ItemPaginator;
 use jiff::Timestamp;
+use zirbana_accounts::google::items;
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::Reservation;
@@ -19,12 +19,7 @@ pub(crate) async fn read(zone: &Zone, machine_type: &str, expected_accelerators:
     };
     let provider = Provider::Google;
     let reservations = zone.client.open(async |credentials| Reservations::builder().with_credentials(credentials).build().await).await?;
-    let rows = reservations
-        .list()
-        .set_project(&zone.project)
-        .set_zone(&zone.name)
-        .by_item()
-        .into_stream()
+    let rows = items(reservations.list().set_project(&zone.project).set_zone(&zone.name).by_item())
         .try_collect::<Vec<_>>()
         .await
         .map_err(ProviderError::sdk(provider, "observe available Compute Engine reservation slots"))?;

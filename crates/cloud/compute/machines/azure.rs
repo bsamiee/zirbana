@@ -127,7 +127,7 @@ impl ResourceGroup {
     async fn native_interface(&self, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> { self.client.get(self.url(ResourceType::NETWORK_INTERFACES, Lookup::Id(id))?).await }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl Scope for ResourceGroup {
     fn provider(&self) -> Provider { PROVIDER }
 
@@ -163,7 +163,7 @@ pub enum Image {
     Marketplace { publisher: String, offer: String, sku: String, version: String },
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl MachineProvider for Machines {
     fn create_is_idempotent(&self) -> bool { true }
 
@@ -183,12 +183,12 @@ impl MachineProvider for Machines {
         let addresses = interfaces.iter().filter_map(|interface| interface.properties.as_ref()).flat_map(|properties| &properties.ip_configurations).filter_map(|held| held.properties.as_ref());
         let addresses = addresses.sorted_by_key(|held| held.primary != Some(true)).collect::<Vec<_>>();
         let undecoded = || ProviderError::sdk(PROVIDER, "read an assigned IP address");
-        let private = addresses.iter().filter_map(|held| held.private_ip_address.as_deref()).filter(|address| !address.contains('/')).unique().map(str::parse::<IpAddr>);
         let public = join_all(addresses.iter().filter_map(|held| held.public_ip_address.as_ref()?.id.as_deref()).map(async |address| {
             let found = self.group.client.get::<Resource<PublicIp>>(self.group.url(ResourceType::PUBLIC_ADDRESSES, Lookup::Id(address))?).await?;
             found.properties.and_then(|properties| properties.ip_address).map(|ip| ip.parse::<IpAddr>()).transpose().map_err(undecoded())
         }))
         .await;
+        let private = addresses.iter().filter_map(|held| held.private_ip_address.as_deref()).filter(|address| !address.contains('/')).unique().map(str::parse::<IpAddr>);
         let hardware = sku.as_ref().map_or_else(Hardware::unknown, |sku| offers::azure::hardware(sku, &region, zone.as_deref()).0);
         let vcpus = machine.hardware_profile.and_then(|profile| profile.details?.vcpus_available).map_or(hardware.vcpus, |count| (count > 0).then_some(count));
         Ok(Some(Machine {

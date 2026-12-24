@@ -65,7 +65,7 @@ struct VolumeAnswer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl DiskProvider for Region {
     async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
         let mut body = json!({ "name": volume_name(owner), "region": self.slug()?, "tags": [owner_tag(owner)], "size_gigabytes": gibibytes(PROVIDER, bytes)? });

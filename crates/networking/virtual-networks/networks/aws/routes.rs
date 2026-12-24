@@ -39,7 +39,7 @@ enum Target {
     InternetGateway(String),
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl RouteProvider for SubnetRoutes {
     fn provider(&self) -> Provider { PROVIDER }
 

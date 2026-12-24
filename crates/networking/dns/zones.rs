@@ -88,7 +88,7 @@ impl fmt::Display for Zone {
 
 // --- [PROVIDERS]
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait ZoneProvider: Debug + Send + Sync {
     fn capabilities(&self) -> Capabilities;
     async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError>;
@@ -144,7 +144,7 @@ impl ZoneClient {
 #[derive(Debug, Clone, Copy)]
 pub struct External;
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ZoneProvider for External {
     fn capabilities(&self) -> Capabilities { Capabilities::default() }
 

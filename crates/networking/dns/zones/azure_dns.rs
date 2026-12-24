@@ -38,7 +38,7 @@ pub struct Zones {
     pub resource_group: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ZoneProvider for Zones {
     fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
@@ -111,12 +111,12 @@ impl ZoneProvider for Zones {
             let body = change.desired().map(|set| encode(set, &metadata.into_iter().chain(mark).collect())).transpose()?;
             Ok((key, self.url(&zone.domain, &[key.kind.into(), &relative(&key.name, &apex)?])?, current.map(|native| native.etag), body))
         });
-        sequence(requests.collect::<Result<Vec<_>, DnsError>>()?, async |(key, url, etag, body)| {
+        sequence(requests.collect::<Result<Vec<_>, DnsError>>()?.into_iter().map(async |(key, url, etag, body)| {
             let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
             let revision = etag.as_deref().map_or(Revision::New, Revision::Match);
             let answer = self.client.change("change the DNS record set", method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
             answer.map_err(|source| if source.status() == Some(StatusCode::PRECONDITION_FAILED) { DnsError::Stale(key.to_string()) } else { source.into() })
-        })
+        }).collect())
         .await
     }
 

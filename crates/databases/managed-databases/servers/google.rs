@@ -20,7 +20,7 @@ pub struct Servers {
     pub region: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ServerProvider for Servers {
     async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
         let instances = self.client.open(async |credentials| SqlInstancesService::builder().with_credentials(credentials).build().await).await?;

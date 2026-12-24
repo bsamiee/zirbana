@@ -30,7 +30,7 @@ pub struct Zones {
     pub client: Client,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ZoneProvider for Zones {
     fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
@@ -101,7 +101,7 @@ impl ZoneProvider for Zones {
                 ids.zip_longest(wanted.get(key).into_iter().flatten()).map(move |pair| (key, pair))
             })
             .sorted_by_key(|(key, pair)| !(pair.is_left() && clears_name(key)));
-        sequence(requests, async |(_, pair)| {
+        sequence(requests.map(async |(_, pair)| {
             let records = ["domains", zone.domain.as_str(), "records"];
             let written = match pair {
                 EitherOrBoth::Left(id) => return self.client.delete(records.into_iter().chain([id.as_str()])).await.map(|()| None).map_err(DnsError::from),
@@ -109,7 +109,7 @@ impl ZoneProvider for Zones {
                 EitherOrBoth::Both(id, record) => self.client.submit(Method::PUT, records.into_iter().chain([id.as_str()]), Some(record)).await,
             };
             written.map(|()| None).map_err(DnsError::from)
-        })
+        }).collect())
         .await
     }
 }

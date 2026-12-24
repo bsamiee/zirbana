@@ -10,7 +10,7 @@ use crate::networks::{Network, NetworkSpec, Networks};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait IngressProvider {
     async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError>;
 

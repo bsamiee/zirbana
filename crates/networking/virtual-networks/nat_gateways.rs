@@ -84,7 +84,7 @@ pub struct NatSpec {
     pub timeouts: TimeoutSeconds,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait NatGatewayProvider: Debug + Send + Sync {
     fn provider(&self) -> Provider;
 

@@ -26,7 +26,7 @@ pub struct Servers {
     pub region: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ServerProvider for Servers {
     async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> { self.cluster(id).await?.map(|cluster| self.server(cluster)).transpose() }
 }

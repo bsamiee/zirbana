@@ -77,7 +77,7 @@ pub struct IpForwarding {
     pub enabled: bool,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait RouteProvider: Debug + Send + Sync {
     fn provider(&self) -> Provider;
 

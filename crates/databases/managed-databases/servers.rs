@@ -18,8 +18,8 @@ pub mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait(?Send)]
-pub trait ServerProvider {
+#[async_trait]
+pub trait ServerProvider: Send + Sync {
     async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError>;
 }
 

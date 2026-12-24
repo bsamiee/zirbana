@@ -20,7 +20,7 @@ pub struct Offers {
     pub config: SdkConfig,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl OfferProvider for Offers {
     async fn list(&self, class: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let config = &self.config;

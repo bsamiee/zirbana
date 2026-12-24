@@ -10,7 +10,7 @@ use crate::machines::{Instance, MachineIdentity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait Scope: Debug + Send + Sync {
     fn provider(&self) -> Provider;
 

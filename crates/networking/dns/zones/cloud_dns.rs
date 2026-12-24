@@ -7,11 +7,10 @@ use google_cloud_dns_v1::client::{Changes, ManagedZones, ResourceRecordSets};
 use google_cloud_dns_v1::model::change::Status;
 use google_cloud_dns_v1::model::{Change, ManagedZone, ResourceRecordSet, managed_zone};
 use google_cloud_gax::options::RequestOptionsBuilder;
-use google_cloud_gax::paginator::ItemPaginator;
 use hickory_resolver::proto::rr::RecordType;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::google::{Client, optional, write_error};
+use zirbana_accounts::google::{Client, items, optional, write_error};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{Visibility, Zone, ZoneProvider, named};
@@ -33,7 +32,7 @@ pub struct Zones {
     pub managed_zone: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ZoneProvider for Zones {
     fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
 
@@ -46,7 +45,7 @@ impl ZoneProvider for Zones {
     async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
         let client = self.managed_zones().await?;
         let name = absolute(domain)?.to_ascii();
-        let serving = client.list().set_project(&self.project).set_dns_name(&name).by_item().into_stream().try_collect::<Vec<_>>().await;
+        let serving = items(client.list().set_project(&self.project).set_dns_name(&name).by_item()).try_collect::<Vec<_>>().await;
         let is_free = serving.map_err(ProviderError::sdk(PROVIDER, "look up the Cloud DNS domain"))?.iter().all(|zone| zone.visibility == Some(managed_zone::Visibility::Private));
         is_free.ok_or_else(|| DnsError::refused(domain, "the project already has a public zone for it"))?;
         let body = ManagedZone::new().set_name(&self.managed_zone).set_dns_name(name).set_description(request).set_visibility(managed_zone::Visibility::Public);
@@ -58,7 +57,7 @@ impl ZoneProvider for Zones {
     async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
         let client = self.client.open(async |credentials| ResourceRecordSets::builder().with_credentials(credentials).build().await).await?;
         let names = keys.iter().map(|key| key.name.to_ascii()).collect::<BTreeSet<_>>();
-        let lists = names.into_iter().map(|name| client.list().set_project(&self.project).set_managed_zone(&zone.id).set_name(name).by_item().into_stream().try_collect::<Vec<_>>());
+        let lists = names.into_iter().map(|name| items(client.list().set_project(&self.project).set_managed_zone(&zone.id).set_name(name).by_item()).try_collect::<Vec<_>>());
         let rows = join_all(lists).await.into_iter().collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS record sets"))?;
         observations(
             rows.into_iter().flatten(),

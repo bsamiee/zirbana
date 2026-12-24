@@ -180,7 +180,7 @@ impl Receipt {
 
 // --- [PROVIDERS]
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait MachineProvider: fmt::Debug + Send + Sync {
     fn scope(&self) -> &dyn Scope;
 

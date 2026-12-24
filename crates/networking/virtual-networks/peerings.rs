@@ -65,7 +65,7 @@ impl<T> Pair<T> {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait PeeringProvider: Debug + Send + Sync {
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError>;
 

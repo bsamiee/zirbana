@@ -1,8 +1,11 @@
 use core::error;
 
+use futures::{Stream, stream};
 use google_cloud_auth::credentials::{self, Credentials, external_account, service_account};
 use google_cloud_gax::client_builder;
 use google_cloud_gax::error::rpc::Code;
+use google_cloud_gax::paginator::ItemPaginator;
+use google_cloud_gax::paginator::internal::PageableResponse;
 use reqwest::StatusCode;
 
 use crate::cache::Cache;
@@ -60,6 +63,11 @@ pub fn optional<T>(answer: Result<T, google_cloud_gax::error::Error>, operation:
         Err(error) if status(&error) == Some(StatusCode::NOT_FOUND) => Ok(None),
         Err(error) => Err(ProviderError::sdk(Provider::Google, operation)(error)),
     }
+}
+
+pub fn items<Page>(pages: impl ItemPaginator<Page, google_cloud_gax::error::Error>) -> impl Stream<Item = Result<Page::PageItem, google_cloud_gax::error::Error>> + Send
+where Page: PageableResponse {
+    stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held)))
 }
 
 pub fn write_error(operation: &'static str) -> impl Fn(google_cloud_gax::error::Error) -> ProviderError { move |source| ProviderError::sdk(Provider::Google, operation)(source).mutation() }

@@ -24,7 +24,7 @@ pub struct Offers {
     pub tier: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl OfferProvider for Offers {
     async fn list(&self, size: &str, _: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let Self { client, subscription, region, tier } = self;

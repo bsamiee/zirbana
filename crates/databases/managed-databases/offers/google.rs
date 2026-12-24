@@ -18,7 +18,7 @@ pub struct Offers {
     pub region: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl OfferProvider for Offers {
     async fn list(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let provider = Provider::Google;

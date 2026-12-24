@@ -22,8 +22,8 @@ pub mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait(?Send)]
-pub trait OfferProvider {
+#[async_trait]
+pub trait OfferProvider: Send + Sync {
     async fn list(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError>;
 
     async fn read(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {

@@ -44,7 +44,7 @@ pub struct Attachment {
 
 // --- [PROVIDERS]
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait DiskProvider: Scope {
     fn size_step(&self) -> NonZero<u64> { GIBIBYTE }
 

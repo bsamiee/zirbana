@@ -18,7 +18,7 @@ bench = false
 aws = ["dep:aws-sdk-costexplorer", "dep:aws-types", "zirbana-accounts/aws"]
 azure = ["dep:azure_core", "dep:serde_json", "zirbana-accounts/azure"]
 digitalocean = ["dep:futures", "dep:serde_json", "zirbana-accounts/digitalocean"]
-google = ["dep:futures", "dep:google-cloud-billing-v1", "dep:google-cloud-gax", "zirbana-accounts/google"]
+google = ["dep:futures", "dep:google-cloud-billing-v1", "zirbana-accounts/google"]
 hostinger = ["dep:reqwest", "zirbana-accounts/hostinger"]
 
 [dependencies]
@@ -28,7 +28,6 @@ aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 futures = { workspace = true, features = ["async-await", "std"], optional = true }
 google-cloud-billing-v1 = { workspace = true, optional = true }
-google-cloud-gax = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, optional = true }

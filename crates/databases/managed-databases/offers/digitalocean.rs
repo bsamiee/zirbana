@@ -18,7 +18,7 @@ pub struct Offers {
     pub at: Timestamp,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl OfferProvider for Offers {
     async fn list(&self, size: &str, _: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
         let Self { client, region, at } = self;

@@ -21,7 +21,7 @@ struct VpcPeering {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl PeeringProvider for Pair<Networks> {
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> {
         #[derive(Deserialize)]

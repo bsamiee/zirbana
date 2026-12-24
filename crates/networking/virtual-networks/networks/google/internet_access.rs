@@ -7,10 +7,10 @@ use google_cloud_compute_v1::client::Firewalls;
 use google_cloud_compute_v1::model::Firewall;
 use google_cloud_compute_v1::model::firewall::{Allowed, Direction};
 use google_cloud_gax::options::RequestOptionsBuilder;
-use google_cloud_gax::paginator::ItemPaginator;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path};
+use zirbana_accounts::google::items;
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Networks, PROVIDER};
@@ -23,7 +23,7 @@ type Traffic = (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl IngressProvider for Networks {
     async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let held = self.rules(&self.firewalls().await?, network).await?;
@@ -71,7 +71,7 @@ impl IngressProvider for Networks {
 
 impl Networks {
     async fn rules(&self, firewalls: &Firewalls, network: &Network) -> Result<Vec<Firewall>, ProviderError> {
-        let listed = firewalls.list().set_project(&self.project).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list the network's firewall rules"))?;
+        let listed = items(firewalls.list().set_project(&self.project).by_item()).try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list the network's firewall rules"))?;
         Ok(listed.into_iter().filter(|rule| rule.network.as_deref().is_some_and(|link| resource_path(link) == network.id)).collect())
     }
 

@@ -14,7 +14,7 @@ use crate::resource::{Identity, Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl DiskProvider for Region {
     async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
         let zone = self.zone.as_deref().ok_or_else(|| refused("an EBS volume", "creating it needs an Availability Zone"))?;

@@ -31,7 +31,7 @@ impl Client {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl MeshProvider for Client {
     async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
         let listed = self.api.get::<Vec<Native>>(["peers"], &[]).await?;

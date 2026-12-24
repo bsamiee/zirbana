@@ -30,7 +30,7 @@ struct ManagedDisk {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl DiskProvider for ResourceGroup {
     async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
         let source = match snapshot {

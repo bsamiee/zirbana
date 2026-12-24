@@ -41,7 +41,7 @@ pub enum AddressFamily {
 
 // --- [PROVIDERS]
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait AddressProvider: Scope {
     fn marks_owners(&self) -> bool { true }
 

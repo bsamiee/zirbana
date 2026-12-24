@@ -216,10 +216,10 @@ pub(crate) fn observations<T>(
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-pub(crate) async fn sequence<T>(requests: impl IntoIterator<Item = T>, apply: impl AsyncFn(T) -> Result<Option<Operation>, DnsError>) -> Result<Vec<Operation>, DnsError> {
+pub(crate) async fn sequence(requests: Vec<impl Future<Output = Result<Option<Operation>, DnsError>>>) -> Result<Vec<Operation>, DnsError> {
     let mut operations = Vec::new();
     for (completed, request) in requests.into_iter().enumerate() {
-        match apply(request).await {
+        match request.await {
             Ok(operation) => operations.extend(operation),
             Err(source) if completed == 0 => return Err(source),
             Err(source) => return Err(DnsError::Partial { completed, operations, source: Box::new(source) }),

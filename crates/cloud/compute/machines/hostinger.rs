@@ -76,7 +76,7 @@ impl From<PendingOrder> for Operation {
     fn from(submission: PendingOrder) -> Self { Self::new(PROVIDER, json!(submission)) }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl Scope for Machines {
     fn provider(&self) -> Provider { PROVIDER }
 
@@ -101,7 +101,7 @@ impl Scope for Machines {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl MachineProvider for Machines {
     fn scope(&self) -> &dyn Scope { self }
 

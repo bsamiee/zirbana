@@ -18,7 +18,7 @@ pub struct Servers {
     pub config: SdkConfig,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ServerProvider for Servers {
     async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError> {
         let response = match Client::new(&self.config).describe_db_instances().db_instance_identifier(id).send().await {

@@ -12,7 +12,7 @@ use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl AddressProvider for Region {
     fn supports_adoption(&self) -> bool { true }
 

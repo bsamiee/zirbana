@@ -77,7 +77,7 @@ impl EnrollmentKeySpec<'_> {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait MeshProvider: Debug + Send + Sync {
     async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError>;
     async fn delete(&self, peer: &Peer) -> Result<(), ProviderError>;

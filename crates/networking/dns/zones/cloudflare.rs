@@ -37,7 +37,7 @@ pub struct Zones {
     pub account: Option<String>,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ZoneProvider for Zones {
     fn capabilities(&self) -> Capabilities { Capabilities { conditional: false, proxies: true, marks_records: true, unsupported: &UNSUPPORTED } }
 
@@ -100,11 +100,11 @@ impl ZoneProvider for Zones {
         } else {
             FREE_BATCH_CHANGES
         };
-        sequence(batched(rows, |batch, group| batch.len() + group.len() <= limit)?, async |batch| {
+        sequence(batched(rows, move |batch, group| batch.len() + group.len() <= limit)?.map(async |batch| {
             let (deletes, posts): (Vec<_>, Vec<_>) = batch.into_iter().partition_map(|row| row);
             let request = self.client.request(Method::POST, ["zones", &zone.id, "dns_records", "batch"])?.json(&json!({ "deletes": deletes, "posts": posts }));
             Ok(self.client.write::<IgnoredAny>(request).await.map(|_| None)?)
-        })
+        }).collect())
         .await
     }
 }

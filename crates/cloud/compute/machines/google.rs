@@ -1,6 +1,7 @@
 use core::convert::identity;
 use core::future::ready;
 use core::net::IpAddr;
+use core::pin::pin;
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -12,12 +13,11 @@ use google_cloud_compute_v1::model::{
     self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetLabelsRequest, InstancesSetMachineTypeRequest, Metadata, access_config, attached_disk, metadata,
 };
 use google_cloud_gax::options::RequestOptionsBuilder;
-use google_cloud_gax::paginator::ItemPaginator;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path, submitted};
-use zirbana_accounts::google::{Client, optional};
+use zirbana_accounts::google::{Client, items, optional};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
@@ -81,7 +81,7 @@ impl Zone {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl Scope for Zone {
     fn provider(&self) -> Provider { PROVIDER }
 
@@ -110,7 +110,7 @@ pub struct Launch {
     pub user: String,
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl MachineProvider for Machines {
     fn create_is_idempotent(&self) -> bool { true }
 
@@ -185,8 +185,8 @@ impl MachineProvider for Machines {
         let operations = self.zone.client.open(async |credentials| ZoneOperations::builder().with_credentials(credentials).build().await).await?;
         let request = owner.to_string();
         let filter = format!("clientOperationId = {request:?}");
-        let found = operations.list().set_project(&self.zone.project).set_zone(&self.zone.name).set_filter(filter).by_item().into_stream();
-        let found = found.try_filter(|held| ready(held.operation_type.as_deref() == Some("insert") && held.client_operation_id.as_ref() == Some(&request))).try_next().await;
+        let found = items(operations.list().set_project(&self.zone.project).set_zone(&self.zone.name).set_filter(filter).by_item());
+        let found = pin!(found.try_filter(|held| ready(held.operation_type.as_deref() == Some("insert") && held.client_operation_id.as_ref() == Some(&request)))).try_next().await;
         let Some(held) = found.map_err(ProviderError::sdk(PROVIDER, "find the instance's creation"))? else { return Ok(None) };
         submitted(&self.zone.project, &self.zone.location(), held).map(|operation| Some(Receipt::new(name_of("vm", Lookup::Owner(owner)), None, owner, operation)))
     }

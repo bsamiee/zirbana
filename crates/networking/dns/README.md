@@ -32,7 +32,9 @@ pub async fn point(token: &str) -> Result<bool, DnsError> {
 
 ## [02]-[ZONES]
 
-`Zones` selects a provider, its account and its place. `read` returns the zone or its absence, `create` makes a public zone and recognizes one made by the same request ID after a lost reply, and `open` returns a `ZoneClient` for its records.
+`Zones` selects a provider, its account and its place. `read` returns the zone or its absence, `create` makes a public zone, and `open` returns a `ZoneClient` for its records.
+
+`create` takes a request ID. Route 53, Azure DNS and Cloud DNS keep it with the zone, so the same ID returns the zone after a lost reply. Cloudflare and DigitalOcean keep none. There, `create` refuses a domain that already has a zone, and `open` uses it.
 
 ## [03]-[RECORDS]
 

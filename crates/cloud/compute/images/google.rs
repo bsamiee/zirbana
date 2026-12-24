@@ -14,7 +14,7 @@ use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ImageProvider for Zone {
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         let answer = self.images().await?.get().set_project(&self.project).set_image(name_of("resource", lookup)).send().await;

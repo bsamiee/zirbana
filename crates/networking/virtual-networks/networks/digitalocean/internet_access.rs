@@ -114,7 +114,7 @@ struct Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl IngressProvider for Networks {
     async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let Observation { held, others, exposed } = self.observe(network, owner).await?;

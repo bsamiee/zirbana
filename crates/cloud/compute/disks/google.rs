@@ -19,7 +19,7 @@ use crate::resource::{Identity, Lookup, Observation, Submission, recorded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait(?Send)]
+#[async_trait]
 impl DiskProvider for Zone {
     async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
         if let Some(source) = snapshot {
