@@ -38,7 +38,7 @@ impl Container {
             install -m 600 -o trial /dev/stdin /home/trial/.ssh/authorized_keys
             cat /etc/ssh/ssh_host_ed25519_key.pub";
         let name = named("zirbana-ssh")?;
-        docker(&["build", "--quiet", "--label", &name, "--tag", &name, "-"], IMAGE)?;
+        docker(&["build", "--progress=plain", "--label", &name, "--tag", &name, "-"], IMAGE)?;
         docker(&["run", "--detach", "--name", &name, "--privileged", "--cgroupns=private", "--tmpfs=/run", "--tmpfs=/run/lock", "--tmpfs=/tmp", "--publish=127.0.0.1::22", &name], "")?;
         let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
         let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-c", ENROLL], &login.public_key().to_openssh()?)?)?;

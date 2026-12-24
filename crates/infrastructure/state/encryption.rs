@@ -2,7 +2,7 @@ use core::fmt;
 use core::str::FromStr;
 use std::io::{Read, Write};
 
-use age::{Decryptor, Encryptor, Identity, IdentityFile, Recipient, pq};
+use age::{DecryptError, Decryptor, Encryptor, Identity, IdentityFile, Recipient, pq};
 use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, Generate, Payload};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
@@ -31,8 +31,12 @@ impl StateKey {
     pub const fn readers(&self) -> &Readers { &self.readers }
 
     pub fn open(&self, sealed: &[u8]) -> Result<SecretSlice<u8>, StateFailure> {
+        let refused = |source| match source {
+            DecryptError::NoMatchingKeys => StateFailure::key("is not among the readers. One of them can add its public key"),
+            source => StateFailure::key(source),
+        };
         let mut bytes = Vec::new();
-        let mut contents = Decryptor::new_buffered(sealed).and_then(|sealed| sealed.decrypt(self.identities.iter().map(|identity| identity.as_ref() as &dyn Identity))).map_err(StateFailure::key)?;
+        let mut contents = Decryptor::new_buffered(sealed).and_then(|sealed| sealed.decrypt(self.identities.iter().map(|identity| identity.as_ref() as &dyn Identity))).map_err(refused)?;
         contents.read_to_end(&mut bytes).map_err(StateFailure::key)?;
         Ok(bytes.into())
     }
@@ -78,6 +82,10 @@ impl Readers {
         });
         written.map_err(StateFailure::key)
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> { self.0.iter().map(String::as_str) }
+
+    pub(crate) fn shares(&self, key: &StateKey) -> bool { key.readers.0.iter().any(|reader| self.0.contains(reader)) }
 
     fn encryptor(&self) -> Result<Encryptor, StateFailure> {
         let parse = |(line, reader): (usize, &String)| reader.parse::<pq::Recipient>().map_err(|_| StateFailure::key(format_args!("names no post-quantum age recipient on line {line}")));

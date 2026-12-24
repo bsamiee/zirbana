@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -138,7 +137,7 @@ impl Docker {
         let (id, labels) = (summary_id(container)?, container.labels.as_ref());
         if namespace.value(labels, Label::Time).is_none() {
             let ended = matches!(container.state, Some(ContainerSummaryStateEnum::CREATED | ContainerSummaryStateEnum::STOPPED | ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD));
-            let stale = due(namespace, None, labels).is_some_and(|at| at < now) || ended && container.created.is_some_and(|created| created < helpers_before.as_second());
+            let stale = ended && container.created.is_some_and(|created| created < helpers_before.as_second());
             return if stale { Ok(self.stop_and_remove(id).await.map(|()| true)?) } else { Ok(false) };
         }
         if namespace.value(labels, Label::Renew).is_some() {
@@ -174,11 +173,6 @@ async fn recorded(deadlines: &Path) -> Result<Vec<String>, DockerError> {
         ids.extend(entry.file_name().into_string().ok().filter(|name| regular && !name.starts_with('.')));
     }
     Ok(ids)
-}
-
-pub(crate) fn helper_labels(namespace: &Namespace, within: Duration) -> Result<HashMap<String, String>, DockerError> {
-    let deadline = Timestamp::now().checked_add(SignedDuration::try_from(within)?)?;
-    Ok(Project::helper(namespace.clone()).labels().into_iter().chain([(namespace.key(Label::Deadline), deadline.to_string())]).collect())
 }
 
 fn present<T>(answer: io::Result<T>) -> Result<Option<T>, DockerError> {

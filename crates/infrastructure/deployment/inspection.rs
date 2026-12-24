@@ -1,29 +1,31 @@
 use core::fmt;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
+use secrecy::SecretSlice;
 use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::reference::Address;
+use zirbana::project::{Document, DocumentError};
+use zirbana::provider::Store;
+use zirbana::reference::{Address, Segment};
 use zirbana_placement::services::hosted_service;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
-use zirbana_state::{Holder, StateFailure};
+use zirbana_state::{Holder, Readers, StateFailure};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
-use crate::apply::environment_store;
-use crate::host::{Host, Run, store};
+use crate::host::{Host, Run};
 use crate::journal::{Journal, OperationOutcome};
 use crate::record::{Deployed, Ownership};
-use crate::state::{ClaimStore, DeploymentIdentity, OBJECT, Snapshot};
+use crate::state::{ClaimStore, DeploymentIdentity, OBJECT, Snapshot, state_key};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -38,6 +40,8 @@ pub use repair::{Adoption, RepairReport, adopt, repair};
 pub struct Inspection {
     pub backend: Name,
     pub environment: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readers: Option<Readers>,
     pub state: State,
 }
 
@@ -98,6 +102,7 @@ fn object(record: &Record<Address>) -> Option<&str> { record.outputs()?.values.g
 impl fmt::Display for Inspection {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "State of {}.{}", self.backend, self.environment)?;
+        self.readers.iter().try_for_each(|readers| write!(out, "{}", recipients(readers)))?;
         let (recorded, holder) = match &self.state {
             State::Absent { holder } => (None, holder),
             State::Recorded(recorded) => (Some(recorded.as_ref()), &recorded.holder),
@@ -162,16 +167,61 @@ impl fmt::Display for ClaimRemoval {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct Transfer {
+    pub backend: Name,
+    pub from: String,
+    pub to: String,
+    pub state: Option<Store>,
+    pub environments: BTreeSet<Name>,
+}
+
+impl fmt::Display for Transfer {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { backend, from, to, state, environments } = self;
+        if environments.is_empty() {
+            return writeln!(out, "No state of {backend} moved from {from} to {to}");
+        }
+        writeln!(out, "State of {backend} moved from {from} to {to}")?;
+        environments.iter().try_for_each(|environment| writeln!(out, "  {environment}"))?;
+        match state {
+            Some(store) => writeln!(out, "Set `state` in the definition to {}", serde_json::to_string(store).map_err(|_| fmt::Error)?),
+            None => writeln!(out, "Remove `state` from the definition"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Shared {
+    pub backend: Name,
+    pub readers: Readers,
+    pub environments: BTreeSet<Name>,
+}
+
+impl fmt::Display for Shared {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.environments.is_empty() {
+            return writeln!(out, "No state of {} was sealed again", self.backend);
+        }
+        writeln!(out, "State of {} sealed again", self.backend)?;
+        self.environments.iter().try_for_each(|environment| writeln!(out, "  {environment}"))?;
+        write!(out, "{}", recipients(&self.readers))
+    }
+}
+
+fn recipients(readers: &Readers) -> impl fmt::Display { fmt::from_fn(|out| readers.iter().try_for_each(|reader| writeln!(out, "Reader {}…", reader.get(..24).unwrap_or(reader)))) }
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment).await?;
+        let readers = OptionFuture::from(document.state.as_ref().map(|_| storage.readers(environment))).await.transpose()?.flatten();
         let state = match storage.inspect(environment).await? {
             (Some(state), holder) => State::Recorded(Box::new(StateRecord::from_state(state, holder)?)),
             (None, holder) => State::Absent { holder },
         };
-        Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), state })
+        Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), readers, state })
     })
     .await
 }
@@ -186,7 +236,7 @@ pub async fn history(run: &Run, document: &Document, host: &Host, environment: &
 }
 
 async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
-    environment_store(document, host, &state_inputs(document, host, environment).await?).await
+    ClaimStore::declared(document, host, &state_inputs(document, host, environment).await?).await
 }
 
 async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
@@ -215,13 +265,75 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
 
 pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
     run.bounded(async || {
-        let held = state_inputs(document, host, &environment).await?;
-        let storage = match &document.state {
-            Some(bucket) => ClaimStore::new(store(bucket, &held.names).await?, &document.backend, None),
-            None => environment_store(document, host, &held).await?,
-        };
+        let storage = ClaimStore::unread(document, host, &state_inputs(document, host, &environment).await?).await?;
         let removed = storage.unlock(&environment).await?;
         Ok(ClaimRemoval { environment, removed })
     })
     .await
 }
+
+pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<Store>) -> Result<(Transfer, Option<DeploymentError>), DeploymentError> {
+    if document.state == to {
+        let reason = "the definition already keeps its state there. Move with the definition that names the previous store".to_owned();
+        return Err(DeploymentError::Destination { name: placed(to.as_ref()), reason });
+    }
+    let target = Document { state: to, ..document.clone() }.compile().map_err(|error| match error {
+        DocumentError::Rules { refusals, .. } => DeploymentError::Refused { refusals, environment: None },
+        DocumentError::Shape(source) => source.into(),
+    })?;
+    let target = target.into_document();
+    run.bounded(async || ClaimStore::declared(&target, host, &state_inputs(document, host, leading(document)).await?).await).await?;
+    let (environments, failure) = each(run, document, host, async |origin, environment, held| {
+        let destination = ClaimStore::declared(&target, host, held).await?;
+        Ok(origin.transfer(environment, &destination, &host.claimant("state move")).await?)
+    })
+    .await?;
+    Ok((Transfer { backend: document.backend.clone(), from: placed(document.state.as_ref()), to: placed(target.state.as_ref()), state: target.state, environments }, failure))
+}
+
+pub async fn share(run: &Run, document: &Document, host: &Host, readers: Readers) -> Result<(Shared, Option<DeploymentError>), DeploymentError> {
+    let local = || DeploymentError::Destination { name: placed(None), reason: "its files are open to this user alone. Move the state to a shared store first".to_owned() };
+    document.state.as_ref().ok_or_else(local)?;
+    let (environments, failure) = each(run, document, host, async |store, environment, _| Ok(store.share(environment, &readers, &host.claimant("state share")).await?)).await?;
+    Ok((Shared { backend: document.backend.clone(), readers, environments }, failure))
+}
+
+async fn each(
+    run: &Run,
+    document: &Document,
+    host: &Host,
+    change: impl AsyncFn(&ClaimStore, &Name, &Secrets) -> Result<(), DeploymentError>,
+) -> Result<(BTreeSet<Name>, Option<DeploymentError>), DeploymentError> {
+    let shared = run.bounded(async || state_inputs(document, host, leading(document)).await).await?;
+    let listing = run.bounded(async || ClaimStore::declared(document, host, &shared).await).await?;
+    let mut changed = BTreeSet::new();
+    loop {
+        let next = run.bounded(async || Ok(listing.stored().await?.difference(&changed).next().cloned())).await;
+        let environment = match next {
+            Ok(None) => return Ok((changed, None)),
+            Ok(Some(environment)) => environment,
+            Err(ended) => return Ok((changed, Some(ended))),
+        };
+        let attempted = async {
+            let own = OptionFuture::from(document.environment(&environment).map(|_| state_inputs(document, host, &environment))).await.transpose()?;
+            let held = own.as_ref().unwrap_or(&shared);
+            change(&ClaimStore::declared(document, host, held).await?, &environment, held).await
+        };
+        match attempted.await {
+            Ok(()) => changed.insert(environment),
+            Err(error) => return Ok((changed, Some(error.at(Segment::Environment(environment))))),
+        };
+    }
+}
+
+pub(crate) async fn readers(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Option<Readers>, DeploymentError> {
+    run.bounded(async || Ok(stored(document, host, environment).await?.readers(environment).await?)).await
+}
+
+pub(crate) async fn unsealed(run: &Run, document: &Document, host: &Host, environment: &Name, sealed: &[u8]) -> Result<SecretSlice<u8>, DeploymentError> {
+    run.bounded(async || Ok(state_key(&state_inputs(document, host, environment).await?, "this saved plan")?.open(sealed)?)).await
+}
+
+fn leading(document: &Document) -> &Name { document.environments.first().map_or(&document.backend, |environment| environment.id.name()) }
+
+fn placed(store: Option<&Store>) -> String { store.map_or_else(|| "the files of this computer".to_owned(), ToString::to_string) }

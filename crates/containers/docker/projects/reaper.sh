@@ -8,8 +8,12 @@ remove() {
         engine --get "http://engine/$collection" --data all=1 --data-urlencode "filters=$filter"
     done | grep -o "\"$key\"[^\"]*" | sed 's/.*"//' | sort -u | {
         while read -r name; do
+            case $name in "${HOSTNAME:?}"*) continue ;; esac
             echo "$name"
-            engine --request DELETE "http://engine/${collection%/json}/$name?force=1&v=1" >/dev/null &
+            {
+                case $collection in containers/json) engine --request POST "http://engine/containers/$name/stop${STOP:+?t=$STOP}" ;; esac
+                engine --request DELETE "http://engine/${collection%/json}/$name?force=1&v=1"
+            } >/dev/null &
         done
         wait
     }
@@ -17,10 +21,11 @@ remove() {
 
 while read -r filter; do
     set -- "$@" "$filter"
-    engine --write-out '\n' http://engine/_ping
+    engine --fail --output /dev/null "http://engine/containers/${HOSTNAME:?}/json"
+    echo $?
 done
 
-until [ "$quiet" = ... ]; do
+until [ "$still" = ... ]; do
     found=$(
         remove containers/json 'Id":' "$@"
         remove networks 'Id":' "$@"
@@ -28,8 +33,9 @@ until [ "$quiet" = ... ]; do
         remove images/json 'RepoTags":\[' "$@"
     )
     case $found in
-        "") quiet=$quiet. ;;
-        *) quiet= ;;
+        "$last") still=$still. ;;
+        *) still= ;;
     esac
+    last=$found
     sleep 1
 done

@@ -2,7 +2,7 @@
 
 import {build} from "#/values";
 
-/** Existing Azure Blob Storage container for remote state. */
+/** Existing Azure Blob Storage container. A token stated in `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`. */
 export type Blob = {
     /** Storage account name. */
     readonly account: string;
@@ -102,7 +102,7 @@ function virtualNetwork(...stated: unknown[]): unknown {
 }
 
 /**
- * Existing Azure Blob Storage container for remote state. State and backups on it are unavailable.
+ * Existing Azure Blob Storage container.
  *
  * @param account Storage account name.
  */

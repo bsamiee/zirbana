@@ -62,4 +62,16 @@ Templates key by service version and effective schema, extensions and settings. 
 
 Local lease processes track holders by connection and allocations by handle. Exit or disconnection releases that holder's references. Transient cleanup begins after the last release. Allocations that finish after cancellation return to their owner for release. Retain identity for failed releases. Delete transient allocations only after observing release or expiry.
 
+One lease process serves each home and engine version. It removes a session's containers, networks and session volumes 10 seconds after the last holder leaves, however that holder ended. A starting lease process first removes what earlier sessions left, those of other engine versions included.
+
+Each lease process starts one reaper container, which removes the same objects once Docker closes the connection to its lease process. A killed process closes it at once. A laptop that sleeps with its own engine or guest keeps it, so its sessions continue after it wakes. An engine on another machine keeps it until the network connection expires. Sessions do not wait for the reaper to start.
+
+Each reaper holds the Docker socket as root, has no network, and stops and removes only objects labeled with its home, its engine version and a session. Sessions end with their lease process and with its reaper, a session that is still starting included. Volumes that `up` keeps, applied services and expiring containers carry no session label.
+
+Set `ZIRBANA_REAPER=false` to run without the reaper. When Docker cannot run it, the lease process logs the cause and continues. Without a reaper, a killed lease process leaves its objects until the next session of that home or `zirbana prune`.
+
+Each reaper mounts the socket its lease process uses, and `/var/run/docker.sock` where the engine has no such socket. It starts once the engine behind the mounted socket lists the reaper itself. This covers Docker Engine, rootless Docker, Docker Desktop and the managed guest. Local environments run on this computer. When `DOCKER_HOST` or the Docker context names an engine on another machine over `tcp://` or `ssh://`, they use this computer's own engine, or the managed guest on macOS.
+
+Helper containers of readiness probes, file changes, connection counts, dependency readings and PostgreSQL programs end when the command that started them does, also when it is killed. A command killed while Docker creates a helper leaves a container that never ran, which cleanup removes after 15 minutes.
+
 Linux uses Docker Engine through a configured or local socket. macOS uses the selected Docker Engine or an engine-managed Lima guest. A managed guest owns its socket, ports and storage, and keeps existing user-managed guests separate. Changes to its CPU, memory, engine version or scripts report workloads that stop for a restart. Readiness on a Mac includes reachability through the guest's forwarded endpoint.

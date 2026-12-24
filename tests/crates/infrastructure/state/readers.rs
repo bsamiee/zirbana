@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
+use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use secrecy::ExposeSecret;
 use zirbana_state::{Environment, Readers, Scope, StateFailure, StateKey};
@@ -33,5 +34,22 @@ async fn readers_hold_their_own_keys_and_can_change() -> Result<(), StateFailure
     assert_eq!(held(&seen_by(&bob).inspect().await?.state), [("database", "correct horse")]);
     let plan = both.seal(b"reviewed plan")?;
     assert_eq!([&ann, &bob].map(|key| key.open(&plan).map(|plan| plan.expose_secret().to_vec()).ok()), [Some(b"reviewed plan".to_vec()), Some(b"reviewed plan".to_vec())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_environment_starts_with_the_readers_of_one_its_key_opens() -> Result<(), StateFailure> {
+    let (memory, ann, bob, eve) = (Arc::new(InMemory::new()), key()?, key()?, key()?);
+    let named = |name: &str, key: &Arc<StateKey>| Environment { key: Some(Arc::clone(key)), root: Path::from("shop").join(name), ..over(Arc::clone(&memory)) };
+    let both = format!("{}{}", ann.readers(), bob.readers()).parse::<Readers>()?;
+    assert_matches!(named("staging", &ann).share::<String, String>(bob.readers(), &holder("ann")).await, Err(StateFailure::Key { .. }), "a reader cannot lock itself out");
+    named("staging", &ann).share::<String, String>(&both, &holder("ann")).await?;
+    for (name, opened, expected) in [("production", &bob, &both), ("preview", &eve, eve.readers())] {
+        let claim: Claim = named(name, opened).claim(Scope::everything(), &holder("bob")).await?;
+        claim.release().await?;
+        assert_eq!(named(name, opened).readers().await?.as_ref(), Some(expected), "readers of {name}");
+    }
+    let stored = Environment { root: Path::from("shop"), ..over(Arc::clone(&memory)) }.stored().await?;
+    assert_eq!(stored.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["shop/preview", "shop/production", "shop/staging"]);
     Ok(())
 }

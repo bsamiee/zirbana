@@ -14,7 +14,6 @@ use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
-use secrecy::ExposeSecret;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
@@ -36,14 +35,11 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::{ChangeError, Event, Execution, Failure, Fault, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_registry::PinnedImage;
+use zirbana_state::StateFailure;
 use zirbana_state::records::Fingerprint;
-use zirbana_state::{Files, StateFailure, StateKey};
 
 use self::releases::AppRelease;
-use crate::accounts::Secrets;
-use crate::accounts::credentials::ROOT_KEY;
-use crate::host::paths::{Directory, EngineHome, Location};
-use crate::host::{Host, Run, store};
+use crate::host::{Host, Run};
 use crate::ingress::Ingress;
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, ReleaseSource};
 use crate::machines::connections::Connections;
@@ -55,7 +51,7 @@ use crate::release::Release;
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Claim, ClaimStore, DeploymentIdentity, Snapshot};
+use crate::state::{Claim, DeploymentIdentity, Snapshot};
 use crate::suppliers::{Suppliers, change, expected, failed};
 use crate::{Cancel, DeploymentError};
 
@@ -86,23 +82,6 @@ struct Deploying<'run> {
     databases: BTreeMap<&'run Name, OnceCell<HostedEndpoint>>,
     ingress: OnceCell<Ingress<'run>>,
     checksums: OnceCell<Vec<u8>>,
-}
-
-// --- [SERVICES] ------------------------------------------------------------------------
-
-pub(crate) async fn environment_store(document: &Document, host: &Host, held: &Secrets) -> Result<ClaimStore, DeploymentError> {
-    let backend = &document.backend;
-    match &document.state {
-        None => Ok(ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), backend, None)),
-        Some(bucket) => {
-            let root = held
-                .names
-                .get(ROOT_KEY)
-                .and_then(|value| value.expose_secret().trim().parse::<StateKey>().ok())
-                .ok_or_else(|| DeploymentError::Unsupported { target: backend.clone(), reason: format!("{ROOT_KEY} must contain a post-quantum age identity to open the state bucket") })?;
-            Ok(ClaimStore::new(store(bucket, &held.names).await?, backend, Some(root)))
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

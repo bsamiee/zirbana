@@ -27,6 +27,7 @@ Captures hold one Git tree rooted at the project and an image definition. The de
 
 - Scope the capture to the application's inputs, including workspace manifests, inherited configuration and local dependencies
 - Resolve npm, pnpm, Yarn, Bun and Python lockfiles, MSBuild imports and Cargo workspace paths under their ecosystem's own rules
+- Read dependency graphs through the ecosystem's own tool in a container with no network, which ends with the build that started it
 - Run custom commands with declared input paths or the whole workspace. Exclude paths outside the recorded build context
 - Files outside version control can build from a filesystem capture. Their provenance records the tree identity without a source revision
 
@@ -55,4 +56,4 @@ Machines without a registry receive an OCI image by digest over the engine's SSH
 
 Self-hosted registries include Distribution and Zot. Hosted choices include ECR, Artifact Registry, Azure Container Registry, GitHub Container Registry and DigitalOcean Container Registry. The registry reports accepted media types, supported authentication, digest readback and referrer support. Transfer preserves image indexes, manifests, layers, attestations and referrers. Publish a tag after its referenced content is available. Resume an interrupted push from native upload or blob receipts.
 
-Builder changes leave accepted artifacts usable. Registry changes copy retained release content by digest. Retention preserves all artifacts required by active and retained releases, and garbage collection deletes content only after its final reference leaves. On a machine, `prune_images` removes built images that no container uses and no retained release names. Artifacts in foreign repositories remain under their owner.
+Builder changes leave accepted artifacts usable. Registry changes copy retained release content by digest. Retention preserves all artifacts required by active and retained releases, and garbage collection deletes content only after its final reference leaves. Cleanup removes a built image once no container uses it and its tag is 30 days old. It does not yet read which releases a machine retains. Artifacts in foreign repositories remain under their owner.

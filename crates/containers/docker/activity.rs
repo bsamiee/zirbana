@@ -5,7 +5,7 @@ use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig};
 use ipnet::IpNet;
 use itertools::Itertools;
 use serde_json::Value;
-use zirbana_registry::{PinnedImage, platforms};
+use zirbana_registry::PinnedImage;
 
 use crate::client::Docker;
 use crate::containers::connections::IMAGES;
@@ -13,7 +13,6 @@ use crate::containers::exec::Limits;
 use crate::containers::is_running;
 use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, decode};
-use crate::expiry::helper_labels;
 use crate::projects::Namespace;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -41,14 +40,12 @@ impl Docker {
         let body = ContainerCreateBody {
             image: Some(image.id.to_string()),
             env: Some(vec![format!("RULES={}", rules(id, &networks)?)]),
-            entrypoint: Some(["sh", "-c", COUNT].map(str::to_owned).to_vec()),
-            labels: Some(helper_labels(namespace, limits.within)?),
             host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), cap_add: Some(vec!["NET_ADMIN".to_owned()]), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let helper = Temporary::create(self, body, Some(platforms::display(&platform).to_string())).await?;
+        let helper = Temporary::start(self, namespace, body, Some(&platform)).await?;
         let counted = async {
-            let listing = helper.run(limits).await?.success(helper.id(), "nft --json --file -".to_owned())?;
+            let listing = helper.run(["sh", "-c", COUNT].map(str::to_owned).into(), limits).await?.success(helper.id(), "nft --json --file -".to_owned())?;
             let subject = format!("connection counter of container {id}");
             decode::<Value>(&subject, &listing)?.pointer("/nftables/1/counter/packets").and_then(Value::as_u64).ok_or_else(|| DockerError::missing(subject))
         }

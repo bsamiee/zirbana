@@ -1,6 +1,6 @@
 # [LEASES]
 
-`zirbana-leases` holds resources for the processes using them and cleans up after the last one, even when a process is killed. A shared lease has a key and many holders. An exclusive lease has a handle, one holder and the values its provider returned.
+`zirbana-leases` holds resources for the processes using them and cleans up after the last one, even when a holder is killed. Cleanup runs in the server, so a caller that must survive a killed server gives the resources a second owner. A shared lease has a key and many holders. An exclusive lease has a handle, one holder and the values its provider returned.
 
 ```rust
 use core::time::Duration;

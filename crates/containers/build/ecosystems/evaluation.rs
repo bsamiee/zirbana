@@ -11,9 +11,9 @@ use validated::Validated;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::temporary::Temporary;
-use zirbana_docker::{Docker, Namespace, Project};
+use zirbana_docker::{Docker, Namespace};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{AuthConfig, PinnedImage, platforms};
+use zirbana_registry::{AuthConfig, PinnedImage};
 
 use crate::ecosystems::{EcosystemError, in_repository};
 use crate::errors::BuildError;
@@ -62,17 +62,15 @@ impl Evaluator {
         let id = docker.acquire(&image, Some(platform)).await.map_err(BuildError::from)?.id;
         let body = ContainerCreateBody {
             image: Some(id.to_string()),
-            cmd: Some(command),
             working_dir: Some(folder),
-            labels: Some(Project::helper(self.namespace.clone()).labels()),
             host_config: Some(HostConfig { network_mode: Some("none".to_owned()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let container = Temporary::create(docker, body, Some(platforms::display(platform).to_string())).await.map_err(BuildError::from)?;
+        let container = Temporary::start(docker, &self.namespace, body, Some(platform)).await.map_err(BuildError::from)?;
         let evaluated = async {
             let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
-            container.run(Limits { .. }).await?.success(container.id(), invocation)
+            container.run(command, Limits { .. }).await?.success(container.id(), invocation)
         }
         .await;
         let closed = container.close().await;

@@ -4,20 +4,25 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use clap::ValueHint;
+use futures::future::OptionFuture;
 use itertools::Either;
 use schemars::JsonSchema;
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
+use serde_with::base64::Base64;
+use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
+use zirbana_state::Readers;
 
 use super::{Answer, Effect, Reply, Request, defined};
 use crate::host::{Host, Run};
 use crate::plan::{Executable, Target};
 use crate::retirement::{Retirement, Selection};
 use crate::rollout::{Applied, ApplyReport};
-use crate::{DeploymentError, delivery, report, rollback};
+use crate::{DeploymentError, delivery, inspection, report, rollback};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -71,10 +76,11 @@ impl Request for Plan {
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let plan = crate::plan::inspect(run, definition.document(), &self.environment, host).await?;
+            let readers = sealing(self.out.as_deref().zip(self.environment.name()), run, definition.document(), host).await;
             reply.send_partial(plan, |plan| match (self.out, plan) {
                 (_, plan) if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
                 (None, _) => None,
-                (Some(path), report::Plan { executable: Some(executable), .. }) => Saved::Deployment(executable).write(host, &path).err(),
+                (Some(path), report::Plan { executable: Some(executable), .. }) => readers.and_then(|readers| Saved::Deployment(executable).write(host, &path, readers.as_ref())).err(),
                 (Some(_), report::Plan { environment, .. }) => Some(DeploymentError::Unsupported {
                     target: environment,
                     reason: "saving a plan requires existing SSH machines, digest-pinned apps and PostgreSQL. \
@@ -147,7 +153,7 @@ impl Request for Rollback {
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             let plan = rollback::plan(run, document, &self.environment, host, self.to).await?;
-            Box::pin(self.review.complete(plan, None, run, document, host, reply)).await
+            Box::pin(self.review.complete(plan, None, run, document, (host, &self.environment), reply)).await
         })
         .await
     }
@@ -187,7 +193,7 @@ impl Request for Destroy {
             let document = definition.document();
             let plan = run.bounded(async || crate::retirement::plan(run, document, &self.environment, host, selection).await).await?;
             let unresolved = plan.partial().then_some(DeploymentError::Unresolved("removal observations"));
-            Box::pin(self.review.complete(plan, unresolved, run, document, host, reply)).await
+            Box::pin(self.review.complete(plan, unresolved, run, document, (host, &self.environment), reply)).await
         })
         .await
     }
@@ -203,21 +209,38 @@ pub struct Review {
 }
 
 impl Review {
-    async fn complete(self, plan: impl Answer + Into<Saved>, unresolved: Option<DeploymentError>, run: &Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn complete(
+        self,
+        plan: impl Answer + Into<Saved>,
+        unresolved: Option<DeploymentError>,
+        run: &Run,
+        document: &Document,
+        (host, environment): (&Host, &Name),
+        reply: &mut dyn Reply,
+    ) -> Result<(), DeploymentError> {
         if self.apply {
             plan.into().apply(run, document, host, None, reply).await
         } else {
-            reply.send_partial(plan, |plan| self.out.and_then(|path| plan.into().write(host, &path).err()).into_iter().chain(unresolved))
+            let readers = sealing(self.out.as_deref().map(|path| (path, environment)), run, document, host).await;
+            let write = |saved: Saved, path: &Path| readers.and_then(|readers| saved.write(host, path, readers.as_ref())).err();
+            reply.send_partial(plan, |plan| self.out.and_then(|path| write(plan.into(), &path)).into_iter().chain(unresolved))
         }
     }
 }
 
+#[serde_as]
 #[derive(Serialize, Deserialize, derive_more::From)]
 #[serde(rename_all = "lowercase")]
 enum Saved {
     Deployment(Box<Executable>),
     Rollback(rollback::Rollback),
     Removal(Retirement),
+    #[from(skip)]
+    Sealed {
+        environment: Name,
+        #[serde_as(as = "Base64")]
+        contents: Vec<u8>,
+    },
 }
 
 impl Saved {
@@ -226,11 +249,20 @@ impl Saved {
         Ok(zirbana::decoding::read(&bytes)?)
     }
 
-    fn write(&self, host: &Host, path: &Path) -> Result<(), DeploymentError> { Ok(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(self)?.as_slice())?) }
+    fn write(&self, host: &Host, path: &Path, shared: Option<&Readers>) -> Result<(), DeploymentError> {
+        let plain = serde_json::to_vec_pretty(self)?;
+        let sealed = |readers: &Readers| Ok::<_, DeploymentError>(serde_json::to_vec_pretty(&Self::Sealed { environment: self.environment().clone(), contents: readers.seal(&plain)? })?);
+        let written = shared.map(sealed).transpose()?;
+        Ok(zirbana_filesystem::replace(&host.root.join(path), 0o600, written.as_deref().unwrap_or(&plain))?)
+    }
 
     async fn apply(self, run: &Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let environment = self.environment().clone();
+        let named = self.environment().clone();
         let applied = match self {
+            Self::Sealed { environment, contents } => {
+                let plain = inspection::unsealed(run, document, host, &environment, &contents).await?;
+                Box::pin(zirbana::decoding::read::<Self>(plain.expose_secret())?.apply(run, document, host, parallel, reply)).await
+            }
             Self::Rollback(_) | Self::Removal(_) if parallel.is_some() =>
                 Err(DeploymentError::Destination { name: "parallel".into(), reason: "only a deployment takes a limit of concurrent operations".into() }),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
@@ -240,7 +272,7 @@ impl Saved {
                 Err(error) => Err(error),
             },
         };
-        applied.map_err(|error| error.within(Some(environment)))
+        applied.map_err(|error| error.within(Some(named)))
     }
 
     const fn environment(&self) -> &Name {
@@ -248,8 +280,13 @@ impl Saved {
             Self::Deployment(plan) => &plan.environment,
             Self::Rollback(plan) => &plan.environment,
             Self::Removal(plan) => &plan.environment,
+            Self::Sealed { environment, .. } => environment,
         }
     }
+}
+
+async fn sealing(saved: Option<(&Path, &Name)>, run: &Run, document: &Document, host: &Host) -> Result<Option<Readers>, DeploymentError> {
+    OptionFuture::from(saved.map(|(_, environment)| inspection::readers(run, document, host, environment))).await.transpose().map(Option::flatten)
 }
 
 pub(crate) fn deployed(result: Result<Applied, DeploymentError>, reply: &mut dyn Reply) -> Result<(), DeploymentError> { reply.send_partial(ApplyReport::of(result)?, ApplyReport::into_failure) }

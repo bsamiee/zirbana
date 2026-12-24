@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{Result, UpdateVersion};
-use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions, Connection, PgPool};
 use uuid::Uuid;
 
 use super::{Store, Stored, failed};
@@ -19,12 +20,12 @@ pub struct Postgres {
 impl fmt::Display for Postgres {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let options = self.pool.connect_options();
-        write!(out, "PostgreSQL {}/{}", options.get_host(), options.get_database().unwrap_or_else(|| options.get_username()))
+        write!(out, "PostgreSQL {}:{}/{}", options.get_host(), options.get_port(), options.get_database().unwrap_or_else(|| options.get_username()))
     }
 }
 
 impl Postgres {
-    pub async fn open(pool: PgPool) -> Result<Self> {
+    pub async fn open(options: PgConnectOptions) -> Result<Self> {
         const TABLE: &str = "
             SELECT pg_advisory_xact_lock(hashtextextended('state_records', 0));
             CREATE TABLE IF NOT EXISTS state_records (
@@ -33,8 +34,13 @@ impl Postgres {
                 modified timestamptz NOT NULL DEFAULT clock_timestamp(),
                 contents bytea NOT NULL
             )";
-        sqlx::raw_sql(TABLE).execute(&pool).await.map_err(unanswered)?;
-        Ok(Self { pool })
+        let mut connection = options.connect().await.map_err(unanswered)?;
+        let is_new = sqlx::query_scalar::<_, bool>("SELECT to_regclass('state_records') IS NULL").fetch_one(&mut connection).await.map_err(unanswered)?;
+        if is_new {
+            sqlx::raw_sql(TABLE).execute(&mut connection).await.map_err(unanswered)?;
+        }
+        connection.close().await.map_err(unanswered)?;
+        Ok(Self { pool: PgPoolOptions::new().connect_lazy_with(options) })
     }
 }
 

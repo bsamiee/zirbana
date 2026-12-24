@@ -24,8 +24,8 @@ use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
 use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
-use crate::accounts::Accounts;
 use crate::accounts::requirements::Scope;
+use crate::accounts::{AccountError, Accounts};
 use crate::host::{Host, Run};
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 use crate::operator::Operator;
@@ -39,7 +39,7 @@ pub mod schedule;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const FORMAT: ArchiveFormat = ArchiveFormat { content_type: "application/x-tar", metadata_name: "zirbana-postgresql-snapshot" };
+const FORMAT: ArchiveFormat = ArchiveFormat { content_type: "application/x-tar", metadata_name: "snapshot" };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -261,7 +261,8 @@ async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Reposit
 }
 
 async fn repository((backend, environment): (&Name, &Name), bucket: &Store, accounts: &Accounts) -> Result<Repository<Snapshot>, DeploymentError> {
-    Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), format!("{backend}/{environment}/backups/"), FORMAT))
+    let archives = accounts.open(bucket).await?.archives.ok_or_else(|| AccountError::Unavailable { target: bucket.to_string(), missing: "files, so it holds no archives" })?;
+    Ok(Repository::new(archives, format!("{backend}/{environment}/backups/"), FORMAT))
 }
 
 // --- [RECOVERY]

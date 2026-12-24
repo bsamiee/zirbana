@@ -2,6 +2,8 @@ use core::assert_matches;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::{env, io};
@@ -15,6 +17,8 @@ use zirbana::literal;
 use zirbana_deployment::ownership::checkout;
 
 use super::Process;
+#[cfg(target_os = "linux")]
+use super::accepted;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -135,6 +139,21 @@ fn usage_errors_precede_loading_the_definition() -> io::Result<()> {
     assert!(stderr.starts_with("error: `ZIRBANA_LOG` holds no filter of events: error parsing level filter:"), "{stderr}");
     assert!(!stderr.contains("unexpected declaration evaluation"), "argument handling must precede the declaration host: {stderr}");
     project.assert_unchanged()
+}
+
+// --- [LOCAL_ENGINE] --------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::tcp("tcp://engine.invalid:2375")]
+#[case::ssh("ssh://engine.invalid")]
+fn an_engine_on_another_machine_leaves_local_work_on_this_computer(#[case] elsewhere: &str) -> io::Result<()> {
+    let project = Project::new(r#"export default { schema: "<version>", backend: "tools", local: { containers: [{ id: "container:web", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] } };"#)?;
+    let runtime = TempDir::new_in("/tmp")?;
+    let listener = UnixListener::bind(runtime.path().join("docker.sock"))?;
+    listener.set_nonblocking(true)?;
+    let _engine = Process::start(project.command(&["plan"]).env("DOCKER_HOST", elsewhere).env("XDG_RUNTIME_DIR", runtime.path()), None)?;
+    accepted(&listener).map(drop)
 }
 
 // --- [NAMED_REPORT] --------------------------------------------------------------------
@@ -304,7 +323,7 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
     );
     let failures = diagnostics("failures")?;
     let state = failures.iter().filter(|failure| failure.starts_with("`environment:production`: ")).collect::<Vec<_>>();
-    assert_matches!(state.as_slice(), [failure] if failure.ends_with("ZIRBANA_ROOT_KEY must contain a post-quantum age identity to open the state bucket"), "state refusal: {failures:?}");
+    assert_matches!(state.as_slice(), [failure] if failure.ends_with("Cloudflare R2 bucket `deployment-journal` needs secret `ZIRBANA_ROOT_KEY`, which is not set"), "state refusal: {failures:?}");
     project.assert_unchanged()
 }
 

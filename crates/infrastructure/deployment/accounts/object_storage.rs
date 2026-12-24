@@ -1,3 +1,5 @@
+use core::error::Error;
+use core::iter;
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -5,19 +7,43 @@ use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use jiff::Timestamp;
-use object_store::aws::{AmazonS3, AmazonS3Builder, AwsCredential};
-use object_store::{CredentialProvider, StaticCredentialProvider};
+use object_store::aws::{AmazonS3Builder, AwsCredential, AwsCredentialProvider, resolve_bucket_region};
+use object_store::azure::{AzureCredential, MicrosoftAzureBuilder};
+use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
+use object_store::{ClientOptions, CredentialProvider, ObjectStore, StaticCredentialProvider};
+use sqlx::postgres::PgConnectOptions;
 use tokio::sync::Mutex;
-use zirbana::errors::{Site, Subject};
 use zirbana::hosting::HostedService;
 use zirbana::provider::Store;
-use zirbana_accounts::Location;
+use zirbana_accounts::{Location, Provider, ProviderError, azure, google};
+use zirbana_backup::{Objects, S3};
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
-use zirbana_state::StateFailure;
+use zirbana_state::{Postgres, StateFailure};
 
-use super::credentials::{BACKBLAZE, R2, R2_SESSION_TOKEN, S3, S3_SESSION_TOKEN, SPACES};
+use super::credentials::{self, BACKBLAZE, CredentialSets, R2, R2_SESSION_TOKEN, S3_SESSION_TOKEN, SPACES, Secret};
 use super::{AccountError, Accounts};
 use crate::DeploymentError;
+
+// --- [STORES] --------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub(crate) struct Opened {
+    pub state: Option<Arc<dyn zirbana_state::Store>>,
+    pub archives: Option<Arc<dyn zirbana_backup::Store>>,
+}
+
+impl Opened {
+    fn bucket(name: &str, storage: ObjectStorage, (endpoint, region): (Option<&str>, &str), credentials: AwsCredentialProvider) -> Result<Self, StateFailure> {
+        let builder = AmazonS3Builder::new().with_bucket_name(name).with_region(region).with_allow_http(true).with_credentials(credentials);
+        let state = endpoint.into_iter().fold(builder, AmazonS3Builder::with_endpoint).build()?;
+        Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) })
+    }
+
+    fn objects(provider: Provider, store: impl ObjectStore) -> Self {
+        let store: Arc<dyn ObjectStore> = Arc::new(store);
+        Self { state: Some(Arc::new(Arc::clone(&store))), archives: Some(Arc::new(Objects { store, provider })) }
+    }
+}
 
 // --- [CREDENTIALS] ---------------------------------------------------------------------
 
@@ -46,6 +72,31 @@ impl CredentialProvider for SharedCredentials {
     }
 }
 
+#[derive(Debug)]
+struct Issued<Client>(Client);
+
+#[async_trait]
+impl CredentialProvider for Issued<google::Client> {
+    type Credential = GcpCredential;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<GcpCredential>> { self.0.token().await.map(|bearer| Arc::new(GcpCredential { bearer })).map_err(unissued) }
+}
+
+#[async_trait]
+impl CredentialProvider for Issued<azure::Client> {
+    type Credential = AzureCredential;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<AzureCredential>> {
+        self.0.token("https://storage.azure.com/.default").await.map(|token| Arc::new(AzureCredential::BearerToken(token))).map_err(unissued)
+    }
+}
+
+fn unissued(source: ProviderError) -> object_store::Error { object_store::Error::Generic { store: "account", source: source.into() } }
+
+fn fixed(AccessKey { id, secret, session_token }: AccessKey<'_>) -> AwsCredentialProvider {
+    Arc::new(StaticCredentialProvider::new(AwsCredential { key_id: id.to_owned(), secret_key: secret.to_owned(), token: session_token.map(str::to_owned) }))
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
@@ -57,62 +108,79 @@ impl Accounts {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
                 ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })
             }
-            HostedService::CloudflareR2 {} => accounts.r2(offering)?,
+            HostedService::CloudflareR2 {} => {
+                let (endpoint, key) = accounts.r2(offering)?;
+                ObjectStorage::cloudflare(endpoint, key)
+            }
             HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) | HostedService::DopplerProject {} =>
                 return Ok(None),
         };
         Ok(Some(storage))
     }
 
-    pub(crate) async fn bucket_storage(&self, bucket: &Store) -> Result<ObjectStorage, DeploymentError> {
-        let accounts = self.scope(bucket.credential_scope());
-        let name = bucket.name();
-        match bucket {
-            Store::Aws(spec) => Ok(ObjectStorage::aws(&accounts.aws_in(spec.region.as_deref(), name).await?, Location { region: spec.region.clone(), zone: None })),
-            Store::Cloudflare(_) => accounts.r2(name),
-            Store::Compatible(spec) => {
-                let [id, secret] = accounts.keys(S3, name)?;
-                let key = AccessKey { id, secret, session_token: accounts.value(S3_SESSION_TOKEN) };
-                Ok(ObjectStorage::compatible(spec.endpoint.as_ref().as_str(), &spec.region, key, AddressingStyle::Path))
-            }
-            Store::Backblaze(_) => {
-                let [id, secret] = accounts.keys(BACKBLAZE, name)?;
-                Ok(ObjectStorage::backblaze(AccessKey { id, secret, session_token: None }).await?)
-            }
-            Store::Google(_) | Store::Azure(_) | Store::Postgres(_) => Err(AccountError::Unavailable { target: name.to_owned(), missing: "a store this engine can open" }.into()),
-        }
-    }
-
-    pub(crate) async fn state_bucket(&self, bucket: &Store) -> Result<AmazonS3, DeploymentError> {
-        let accounts = self.scope(bucket.credential_scope());
-        let name = bucket.name();
-        let builder = AmazonS3Builder::new().with_bucket_name(name).with_allow_http(true);
-        let keyed = |[id, secret]: [&str; 2], token: Option<&str>| {
-            let credential = AwsCredential { key_id: id.to_owned(), secret_key: secret.to_owned(), token: token.map(str::to_owned) };
-            builder.clone().with_credentials(Arc::new(StaticCredentialProvider::new(credential)))
-        };
-        let builder = match bucket {
+    pub(crate) async fn open(&self, store: &Store) -> Result<Opened, DeploymentError> {
+        let accounts = self.scope(store.credential_scope());
+        let name = store.name();
+        let opened = match store {
             Store::Aws(spec) => {
-                let config = accounts.aws_in(spec.region.as_deref(), name).await?;
-                let missing = || Site::from(Subject::Backend).key("state").refuse(format!("needs `AWS_REGION` for bucket `{name}`, which is not set"));
-                let region = config.region().filter(|region| !region.as_ref().is_empty()).ok_or_else(missing)?.to_string();
-                let credentials = config.credentials_provider().map(|provider| SharedCredentials { provider, held: Mutex::default() });
-                let builder = config.endpoint_url().map_or_else(|| builder.clone(), |endpoint| builder.clone().with_endpoint(endpoint)).with_region(region);
-                credentials.into_iter().fold(builder, |builder, credentials| builder.with_credentials(Arc::new(credentials)))
+                let config = accounts.aws_in(spec.region.as_deref(), store).await?;
+                let provider = config.credentials_provider().ok_or_else(|| accounts.missing(credentials::AWS, store))?;
+                let credentials = accounts.issuing(SharedCredentials { provider, held: Mutex::default() }, credentials::AWS, store).await?;
+                let region = match config.region().filter(|region| !region.as_ref().is_empty()) {
+                    Some(region) => region.to_string(),
+                    None => resolve_bucket_region(name, &ClientOptions::new()).await.map_err(StateFailure::from)?,
+                };
+                let storage = ObjectStorage::aws(&config, Location { region: Some(region.clone()), zone: None });
+                Opened::bucket(name, storage, (config.endpoint_url(), &region), credentials)?
             }
             Store::Cloudflare(_) => {
-                let [id, secret, endpoint] = accounts.keys(R2, name)?;
-                keyed([id, secret], accounts.value(R2_SESSION_TOKEN)).with_endpoint(endpoint).with_region("auto")
+                let (endpoint, key) = accounts.r2(store)?;
+                Opened::bucket(name, ObjectStorage::cloudflare(endpoint, key), (Some(endpoint), "auto"), fixed(key))?
             }
-            Store::Compatible(spec) => keyed(accounts.keys(S3, name)?, accounts.value(S3_SESSION_TOKEN)).with_endpoint(spec.endpoint.as_ref().as_str()).with_region(&spec.region),
-            Store::Backblaze(_) => return Err(StateFailure::Unconditional { store: format!("Backblaze B2 bucket `{name}`") }.into()),
-            Store::Google(_) | Store::Azure(_) | Store::Postgres(_) => return Err(AccountError::Unavailable { target: name.to_owned(), missing: "a store this engine can open" }.into()),
+            Store::Compatible(spec) => {
+                let [id, secret] = accounts.keys(credentials::S3, store)?;
+                let (key, endpoint) = (AccessKey { id, secret, session_token: accounts.value(S3_SESSION_TOKEN) }, spec.endpoint.as_ref().as_str());
+                Opened::bucket(name, ObjectStorage::compatible(endpoint, &spec.region, key, AddressingStyle::Path), (Some(endpoint), &spec.region), fixed(key))?
+            }
+            Store::Backblaze(_) => {
+                let [id, secret] = accounts.keys(BACKBLAZE, store)?;
+                let storage = ObjectStorage::backblaze(AccessKey { id, secret, session_token: None }).await?;
+                Opened { state: None, archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) }
+            }
+            Store::Google(_) => {
+                let credentials = accounts.issuing(Issued(accounts.google(store)?), credentials::GOOGLE, store).await?;
+                let bucket = GoogleCloudStorageBuilder::new().with_bucket_name(name).with_credentials(credentials).build();
+                Opened::objects(Provider::Google, bucket.map_err(StateFailure::from)?)
+            }
+            Store::Azure(spec) => {
+                let client = accounts.azure(store)?;
+                let endpoint = client.blob_endpoint(&spec.account);
+                let credentials = accounts.issuing(Issued(client), credentials::AZURE, store).await?;
+                let container = MicrosoftAzureBuilder::new().with_account(&spec.account).with_container_name(name).with_endpoint(endpoint).with_credentials(credentials).build();
+                Opened::objects(Provider::Azure, container.map_err(StateFailure::from)?)
+            }
+            Store::Postgres(spec) => {
+                let password = accounts.token(credentials::POSTGRES, store)?;
+                let options = spec.url.as_ref().as_str().parse::<PgConnectOptions>().map_err(|source| AccountError::Unusable { target: store.to_string(), source: source.into() })?;
+                let database = Postgres::open(options.password(password)).await.map_err(StateFailure::from)?;
+                Opened { state: Some(Arc::new(database)), archives: None }
+            }
         };
-        Ok(builder.build().map_err(StateFailure::from)?)
+        Ok(opened)
     }
 
-    fn r2(&self, target: impl core::fmt::Display) -> Result<ObjectStorage, DeploymentError> {
+    async fn issuing<C: CredentialProvider>(&self, credentials: C, sets: CredentialSets, store: &Store) -> Result<Arc<C>, AccountError> {
+        let refused = |source: object_store::Error| {
+            let causes = iter::successors(source.source(), |&cause| cause.source()).map(ToString::to_string);
+            let reason = causes.reduce(|held, cause| if held.contains(&cause) { held } else { format!("{held}: {cause}") }).unwrap_or_else(|| source.to_string());
+            AccountError::Unissued { target: store.to_string(), credential: Secret::credential(self.prefix(), sets), reason }
+        };
+        credentials.get_credential().await.map_err(refused)?;
+        Ok(Arc::new(credentials))
+    }
+
+    fn r2(&self, target: impl core::fmt::Display) -> Result<(&str, AccessKey<'_>), AccountError> {
         let [id, secret, endpoint] = self.keys(R2, target)?;
-        Ok(ObjectStorage::cloudflare(endpoint, AccessKey { id, secret, session_token: self.value(R2_SESSION_TOKEN) }))
+        Ok((endpoint, AccessKey { id, secret, session_token: self.value(R2_SESSION_TOKEN) }))
     }
 }

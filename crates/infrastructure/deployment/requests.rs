@@ -32,7 +32,7 @@ pub use daemons::{Daemon, DaemonAction, DaemonError, DaemonInstance, DaemonRepor
 pub use failures::FailureClass;
 pub(crate) use releases::deployed;
 pub use releases::{Apply, Delivery, Destroy, Generate, Plan, Review, Rollback};
-pub use state::{Adopt, Inspect, Repair, Revisions, Unlock};
+pub use state::{Adopt, Inspect, Move, Repair, Revisions, Share, StateLocation, Unlock};
 pub use telemetry::{BillingPeriod, Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -164,6 +164,8 @@ pub fn each(visitor: &mut impl Visitor) {
     visitor.visit::<Repair>();
     visitor.visit::<Adopt>();
     visitor.visit::<Unlock>();
+    visitor.visit::<Move>();
+    visitor.visit::<Share>();
     visitor.visit::<BackupCreate>();
     visitor.visit::<BackupList>();
     visitor.visit::<BackupTest>();

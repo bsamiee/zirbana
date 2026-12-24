@@ -75,7 +75,7 @@ impl Machine {
         fs_err::write(folder.join("authorized_keys"), login.public_key().to_openssh()?)?;
         let socket = folder.join("docker.sock");
         let (api, ssh) = (UnixListener::bind(&socket)?, TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?);
-        native(&["build", "--quiet", "--label", container, "--tag", container, "-"], MACHINE).await?;
+        native(&["build", "--progress=plain", "--label", container, "--tag", container, "-"], MACHINE).await?;
         let keys = format!("--volume={}:/etc/release:ro", folder.display());
         let relay_socket = format!("--volume={}:/var/run/docker.sock", socket.display());
         native(&["run", "--detach", "--init", "--network=host", "--name", container, &keys, &relay_socket, container, "sleep", "infinity"], "").await?;

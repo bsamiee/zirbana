@@ -15,7 +15,7 @@ use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
-use zirbana::provider::{DnsZone, Store};
+use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
@@ -193,15 +193,8 @@ fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal>
         let at = if named.registry.is_some() { root.key("registry") } else { Site::from(Subject::Backend).key("registry") };
         at.refuse(format!("publishing built images to `{repository}` is unavailable"))
     });
-    let backup = named
-        .backup
-        .as_ref()
-        .filter(|backups| matches!(backups.store, Store::Google(_) | Store::Azure(_)))
-        .map(|backups| root.keys(&["backup", "store"]).refuse(format!("archiving databases to `{}` is unavailable", backups.store.name())));
-    let state = document.state.as_ref().filter(|store| matches!(store, Store::Google(_) | Store::Azure(_) | Store::Postgres(_)));
-    let state = state.map(|store| Site::from(Subject::Backend).key("state").refuse(format!("keeping state in `{}` is unavailable", store.name())));
     let declared = document.declarations(Some(named)).into_iter().flat_map(|declaration| unavailable(&declaration));
-    declared.chain(zones).chain(instances).chain(overrides).chain(registry).chain(backup).chain(state).collect()
+    declared.chain(zones).chain(instances).chain(overrides).chain(registry).collect()
 }
 
 async fn observe<'project>(run: &Run, document: &'project Document, named: &'project Environment, host: &'project Host, review: Review<'_>) -> Result<Proposal<'project>, DeploymentError> {
