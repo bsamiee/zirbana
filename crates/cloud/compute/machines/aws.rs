@@ -12,7 +12,6 @@ use aws_sdk_ec2::types::{
     VolumeType,
 };
 use base64::Engine;
-use bytesize::ByteSize;
 use futures::future::{OptionFuture, join};
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::Ipv6Net;
@@ -147,8 +146,6 @@ pub(crate) fn performance(kind: Option<&DiskKind>) -> (VolumeType, Option<i32>, 
     let count = |rate: Option<NonZero<u32>>| rate.and_then(|rate| rate.get().try_into().ok());
     (kind.map_or(VolumeType::Gp3, |kind| kind.name.as_str().into()), count(kind.and_then(|kind| kind.iops)), count(kind.and_then(|kind| kind.throughput)))
 }
-
-pub(crate) fn bytes(size: Option<i32>) -> Option<u64> { size?.try_into().ok().map(|size| ByteSize::gib(size).as_u64()) }
 
 // --- [INSTANCES]
 

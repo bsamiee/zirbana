@@ -4,7 +4,6 @@ use core::num::NonZero;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytesize::MIB;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -279,11 +278,7 @@ impl Kind<Account> for Machine {
             state,
             power,
             size,
-            hardware: Hardware {
-                vcpus: server.cpus.filter(|&cpus| cpus > 0),
-                memory_bytes: server.memory.filter(|&memory| memory > 0).and_then(|memory| memory.checked_mul(MIB)),
-                ..Hardware::default()
-            },
+            hardware: Hardware::sized(server.cpus, server.memory),
             disks: vec![MachineDisk::ephemeral()],
             interfaces: Vec::new(),
             public: server.ipv4.into_iter().chain(server.ipv6).flatten().filter_map(|interface| interface.address).unique().collect(),

@@ -2,7 +2,6 @@ use core::num::NonZero;
 
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
-use bytesize::ByteSize;
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -14,7 +13,7 @@ use zirbana_accounts::http::stated;
 use zirbana_accounts::rest::Kind;
 use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Submission, Supplier, is_same};
 
-use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, gibibytes};
+use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, gibibytes};
 use crate::machines::Machine;
 use crate::machines::azure::{PROVIDER, command};
 
@@ -33,10 +32,6 @@ struct ManagedDisk {
     #[serde(rename = "diskMBpsReadWrite")]
     throughput: Option<NonZero<u32>>,
     creation_data: Option<CreationData>,
-}
-
-impl ManagedDisk {
-    fn bytes(&self) -> Option<u64> { self.gibibytes.map(|size| ByteSize::gib(size).as_u64()) }
 }
 
 #[derive(Deserialize)]
@@ -60,7 +55,7 @@ impl Kind<Subscription> for Disk {
             Ok(Attachment { machine: machine.clone(), interface: held.and_then(|disk| disk.interface) })
         }));
         let kind = native.sku.as_ref().and_then(|sku| Some(DiskKind { name: sku.name.clone()?, iops: managed.iops, throughput: managed.throughput }));
-        let observed = Self { bytes: managed.bytes(), kind, attached: attached.await.into_iter().collect::<Result<_, ProviderError>>()? };
+        let observed = Self { bytes: bytes(managed.gibibytes), kind, attached: attached.await.into_iter().collect::<Result<_, ProviderError>>()? };
         native.observe(managed.unique_id, managed.provisioning_state.as_ref(), observed)
     }
 
@@ -109,7 +104,7 @@ impl Kind<Subscription> for Snapshot {
 
     async fn observe(_: &Subscription, _: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let taken = native.decode::<ManagedDisk>()?;
-        let observed = Self { bytes: taken.bytes(), source: taken.creation_data.and_then(|data| data.source_resource_id), created_at: taken.time_created };
+        let observed = Self { bytes: bytes(taken.gibibytes), source: taken.creation_data.and_then(|data| data.source_resource_id), created_at: taken.time_created };
         native.observe(taken.unique_id, taken.provisioning_state.as_ref(), observed)
     }
 

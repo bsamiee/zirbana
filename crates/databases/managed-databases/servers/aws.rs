@@ -1,5 +1,3 @@
-use core::num::NonZero;
-
 use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::types::{DbInstance, Filter, Tag};
@@ -12,7 +10,7 @@ use uuid::Uuid;
 use zirbana_accounts::aws::{Account, items, read_error, write_error};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Submission, Supplier, http};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source, is_standby, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source, gibibytes, is_standby, reachable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -36,7 +34,7 @@ impl Supplier<Server> for Account {
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let client = Client::new(self.config());
         (request.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(request.engine, Refusal::Unsupported("RDS runs no such engine")))?;
-        let (groups, standby, storage) = (security_groups(request.sources)?, is_standby(request.capacity, PROVIDER)?, storage(request.capacity)?);
+        let (groups, standby, storage) = (security_groups(request.sources)?, is_standby(request.capacity, PROVIDER)?, gibibytes(PROVIDER, request.capacity.storage_bytes)?);
         macro_rules! submit {
             ($call:expr, $operation:literal) => {{
                 let call = $call.db_instance_class(&request.capacity.size).multi_az(standby).publicly_accessible(request.network.is_none()).tags(tag(owner));
@@ -76,10 +74,7 @@ impl Supplier<Server> for Account {
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = Client::new(&self.at(&found.location)).modify_db_instance().db_instance_identifier(&found.identity.id).apply_immediately(true);
         let call = match change {
-            Change::Resize(capacity) => {
-                let grows = capacity.storage_bytes > found.observed.capacity.as_ref().and_then(|held| held.storage_bytes);
-                call.db_instance_class(&capacity.size).multi_az(is_standby(capacity, PROVIDER)?).set_allocated_storage(storage(capacity)?.filter(|_| grows))
-            }
+            Change::Resize(capacity) => call.db_instance_class(&capacity.size).multi_az(is_standby(capacity, PROVIDER)?).set_allocated_storage(gibibytes(PROVIDER, capacity.growth(found))?),
             Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?)),
         };
         call.send().await.map(|_| None).map_err(write_error("change the RDS instance"))
@@ -131,12 +126,7 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
         let port = u16::try_from(endpoint.port()?).ok().filter(|&port| port > 0)?;
         Some(Endpoint { host, port, role, private: native.publicly_accessible().map(|public| !public), tls: None })
     });
-    let nodes = if native.multi_az() == Some(true) { const { NonZero::new(2).unwrap() } } else { NonZero::<u32>::MIN };
-    let capacity = native.db_instance_class().map(|size| Capacity {
-        size: size.to_owned(),
-        nodes,
-        storage_bytes: native.allocated_storage().and_then(|held| u64::try_from(held).ok()?.checked_mul(GIB)).and_then(NonZero::new),
-    });
+    let capacity = native.db_instance_class().map(|size| Capacity::observed(size.to_owned(), native.multi_az() == Some(true), native.allocated_storage()));
     let is_failed =
         native.db_instance_status().is_some_and(|status| matches!(status, "failed" | "restore-error" | "storage-full") || status.starts_with("incompatible-") || status.starts_with("inaccessible-"));
     let observed = Server {
@@ -160,10 +150,6 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
 }
 
 fn tag(owner: Uuid) -> Tag { Tag::builder().key(Owner::KEY).value(owner.to_string()).build() }
-
-fn storage(capacity: &Capacity) -> Result<Option<i32>, ProviderError> {
-    capacity.storage_bytes.map(|bytes| i32::try_from(bytes.get().div_ceil(GIB))).transpose().map_err(ProviderError::sdk(PROVIDER, "represent the storage size in GiB"))
-}
 
 fn security_groups(sources: &std::collections::BTreeSet<Source>) -> Result<Vec<String>, ProviderError> {
     let of = |source: &Source| match source {

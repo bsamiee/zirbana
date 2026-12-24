@@ -11,8 +11,8 @@ use zirbana_accounts::aws::{Account, items, write_error};
 use zirbana_accounts::ec2::{Kind, observation, once, owner_tags};
 use zirbana_accounts::{Discovery, Location, Observation, ProviderError, Refusal, Replay};
 
-use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, gibibytes};
-use crate::machines::aws::{PROVIDER, TOKEN, bytes, performance, zone};
+use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, gibibytes};
+use crate::machines::aws::{PROVIDER, TOKEN, performance, zone};
 
 // --- [DISKS] ---------------------------------------------------------------------------
 

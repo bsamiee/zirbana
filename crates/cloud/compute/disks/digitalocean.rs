@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use bytesize::{ByteSize, GIB};
+use bytesize::GIB;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -10,7 +10,7 @@ use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
 use zirbana_accounts::rest::Kind;
 use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission};
 
-use super::{Attachment, Change, Disk, Request, Snapshot, gibibytes};
+use super::{Attachment, Change, Disk, Request, Snapshot, bytes, gibibytes};
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,7 +58,7 @@ impl Kind<Team> for Disk {
     async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let volume = PROVIDER.decode::<Volume>(native)?;
         let attached = volume.droplet_ids.into_iter().flatten().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
-        let observed = Self { bytes: Some(ByteSize::gib(volume.size_gigabytes).as_u64()), kind: None, attached };
+        let observed = Self { bytes: bytes(Some(volume.size_gigabytes)), kind: None, attached };
         let location = Location { region: Some(volume.region.slug), zone: None };
         Ok(Some(Observation { name: Some(volume.name), location, ..Observation::new(volume.id.clone(), volume.id, marked(volume.tags.iter().flatten()), true, observed) }))
     }

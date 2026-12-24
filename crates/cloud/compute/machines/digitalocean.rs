@@ -4,7 +4,6 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use bytesize::MIB;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -88,12 +87,7 @@ impl Kind<Team> for Machine {
             state: droplet.status,
             power,
             size: droplet.size_slug,
-            hardware: Hardware {
-                vcpus: droplet.vcpus.filter(|&cpus| cpus > 0),
-                memory_bytes: droplet.memory.and_then(|memory| memory.checked_mul(MIB)),
-                gpus: droplet.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)),
-                ..Hardware::default()
-            },
+            hardware: Hardware { gpus: droplet.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)), ..Hardware::sized(droplet.vcpus, droplet.memory) },
             disks: iter::once(MachineDisk::ephemeral()).chain(data).collect(),
             interfaces: Vec::new(),
             public: addresses("public"),

@@ -1,7 +1,6 @@
 use core::num::NonZero;
 
 use async_trait::async_trait;
-use bytesize::ByteSize;
 use futures::future::join_all;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, disk, disks, instances, snapshot};
 use itertools::Itertools;
@@ -10,7 +9,7 @@ use zirbana_accounts::compute_engine::{Kind, Mutation, Native, Path, last, marks
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Refusal, Supplier};
 
-use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, gibibytes};
+use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, gibibytes};
 use crate::machines::google::PROVIDER;
 
 // --- [DISKS] ---------------------------------------------------------------------------
@@ -99,10 +98,6 @@ impl Kind for Snapshot {
         })
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn bytes(size: Option<i64>) -> Option<u64> { size?.try_into().ok().map(|size| ByteSize::gib(size).as_u64()) }
 
 pub(crate) fn source(project: &Project, zone: &str, disk: &str) -> String { format!("projects/{}/zones/{zone}/disks/{disk}", project.id) }
 

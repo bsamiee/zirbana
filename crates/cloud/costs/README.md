@@ -37,9 +37,11 @@ pub async fn november(token: &str) -> Result<Statement, ProviderError> {
 
 ## [02]-[READ_PRICES]
 
-`prices::Price` is one rate: its amount and currency, what it measures and the period it covers.
+`prices::Price` is one rate: its amount and currency, what it measures and the period it covers. A `Listing` holds the products a catalog returned, each with its attributes and prices, and the failure that ended the read early. `Listing::quote` returns the prices of the products a caller selects, with what is missing.
 
 - `prices::aws::on_demand` reads the on-demand products of an AWS service
 - `prices::azure::hourly` reads the hourly meters of an Azure service
-- `prices::digitalocean::skus` reads the billing SKUs of an account
-- `prices::google::Skus` lists the SKUs of a Google Cloud service with their price tiers, by region and in a chosen currency
+- `prices::digitalocean::skus` reads the billing SKUs of DigitalOcean product groups
+- `prices::google::skus` returns the SKUs of a Google Cloud service with every tier, as `google-cloud-billing-v1` models them
+
+Each Google client keeps the SKUs it read for its lifetime. `covers` selects those of a region, and `price` reads the single public rate of one.

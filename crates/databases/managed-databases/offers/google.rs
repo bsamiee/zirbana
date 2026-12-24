@@ -1,80 +1,56 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
+use futures::future::join;
 use google_cloud_sql_v1::client::{SqlFlagsService, SqlTiersService};
-use google_cloud_sql_v1::model::SqlFlagType;
+use google_cloud_sql_v1::model::{Flag, SqlFlagType};
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Provider, ProviderError, Scope};
 
-use super::{Catalog, Offer, Parameter, Terms, not_offered};
-use crate::servers::Engine;
+use super::{Catalog, Offer, Parameter, Terms};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Catalog for Project {
-    async fn list(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
-        let (provider, client, project, size, major) = (Provider::Google, &self.client, &self.id, terms.size, terms.major);
+    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let region = self.location().region.as_deref().unwrap_or_default();
-        let missing = || not_offered(provider, terms, &format!("{project}/{region}"));
-        (terms.engine == Engine::Postgres).ok_or_else(missing)?;
-        let catalog = client.open(SqlTiersService::builder()).await?;
-        let tiers = async { catalog.list().set_project(project).send().await.map_err(ProviderError::sdk(provider, "list Cloud SQL tiers")) };
-        let flags = async {
-            let flags = client.open(SqlFlagsService::builder()).await?;
-            let request = flags.list();
-            let request = match major {
-                Some(major) => request.set_database_version(format!("POSTGRES_{major}")),
-                None => request,
-            };
-            request.send().await.map_err(ProviderError::sdk(provider, "list Cloud SQL PostgreSQL parameters"))
-        };
-        let (response, flags) = futures::join!(tiers, flags);
-        let response = response?;
-        let (tier, regional) = response
-            .items
-            .iter()
-            .filter(|tier| tier.tier == size)
-            .filter_map(|tier| {
-                let regional = tier.region.iter().any(|listed| listed == region);
-                (regional || tier.region.is_empty()).then_some((tier, regional))
-            })
-            .max_by_key(|(_, regional)| *regional)
-            .ok_or_else(missing)?;
-        let mut warnings: Vec<_> = [
-            Some("The Cloud SQL tier catalog omits PostgreSQL release compatibility, zones, storage classes, vCPU count, price, extensions, high availability and replica support"),
-            (!regional).then_some("The Cloud SQL tier catalog omitted the available regions for this tier"),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::to_owned)
-        .collect();
-        warnings.extend(flags.as_ref().err().map(ToString::to_string));
-        let parameters = flags
-            .into_iter()
-            .flat_map(|flags| flags.items)
-            .filter_map(|flag| {
-                let versions = flag.applies_to.iter().filter_map(|code| code.name()?.strip_prefix("POSTGRES_").map(str::to_owned)).collect::<BTreeSet<_>>();
-                (!versions.is_empty()).then(|| {
-                    (
-                        flag.name,
-                        Parameter {
-                            kind: match flag.r#type {
-                                SqlFlagType::Unspecified => None,
-                                kind => kind.name().map(str::to_owned),
-                            },
-                            versions,
-                            allowed_strings: flag.allowed_string_values.into_iter().collect(),
-                            allowed_integers: flag.allowed_int_values.into_iter().collect(),
-                            minimum: flag.min_value,
-                            maximum: flag.max_value,
-                            restart_required: flag.requires_restart,
-                        },
-                    )
-                })
-            })
-            .collect::<BTreeMap<_, _>>();
-        let versions = parameters.values().flat_map(|parameter: &Parameter| parameter.versions.iter().cloned()).collect();
-        Ok(Offer { versions, memory_bytes: u64::try_from(tier.ram).ok().filter(|bytes| *bytes > 0), parameters, warnings, ..Offer::new(terms.engine) })
+        let (tiers, flags) = join(self.client.open(SqlTiersService::builder()), self.client.open(SqlFlagsService::builder())).await;
+        let (tiers, flags) = (tiers?, flags?);
+        let versions = terms.major.map_or_default(|major| format!("POSTGRES_{major}"));
+        let (tiers, flags) = futures::join!(tiers.list().set_project(&self.id).send(), flags.list().set_database_version(versions).send());
+        let tiers = tiers.map_err(ProviderError::sdk(Provider::Google, "list Cloud SQL tiers"))?;
+        let flags = flags.map_err(ProviderError::sdk(Provider::Google, "list Cloud SQL PostgreSQL parameters"));
+        let is_regional = |regions: &[String]| regions.iter().any(|listed| listed == region);
+        let offered = tiers.items.iter().filter(|tier| tier.tier == terms.size && (tier.region.is_empty() || is_regional(&tier.region))).max_by_key(|tier| is_regional(&tier.region));
+        Ok(offered.map(|tier| {
+            let missing = "The Cloud SQL tier catalog omits PostgreSQL release compatibility, zones, storage classes, vCPU count, price, extensions, high availability and replica support";
+            let unplaced = tier.region.is_empty().then(|| "The Cloud SQL tier catalog omitted the available regions for this tier".to_owned());
+            let warnings = iter::once(missing.to_owned()).chain(unplaced).chain(flags.as_ref().err().map(ToString::to_string)).collect();
+            let parameters = flags.into_iter().flat_map(|flags| flags.items).filter_map(parameter).collect::<BTreeMap<_, _>>();
+            Offer {
+                engine: terms.engine,
+                versions: parameters.values().flat_map(|parameter| parameter.versions.iter().cloned()).collect(),
+                memory_bytes: u64::try_from(tier.ram).ok().filter(|bytes| *bytes > 0),
+                parameters,
+                warnings,
+                ..
+            }
+        }))
     }
+}
+
+fn parameter(flag: Flag) -> Option<(String, Parameter)> {
+    let versions = flag.applies_to.iter().filter_map(|code| code.name()?.strip_prefix("POSTGRES_").map(str::to_owned)).collect::<BTreeSet<_>>();
+    let parameter = Parameter {
+        kind: Some(flag.r#type).filter(|kind| *kind != SqlFlagType::Unspecified).and_then(|kind| kind.name().map(str::to_owned)),
+        versions,
+        allowed_strings: flag.allowed_string_values.into_iter().collect(),
+        allowed_integers: flag.allowed_int_values.into_iter().collect(),
+        minimum: flag.min_value,
+        maximum: flag.max_value,
+        restart_required: flag.requires_restart,
+    };
+    (!parameter.versions.is_empty()).then_some((flag.name, parameter))
 }

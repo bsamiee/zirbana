@@ -10,8 +10,9 @@ use zirbana_accounts::ec2::{Kind, observation, once, owner_tags};
 use zirbana_accounts::{Discovery, Lookup, Observation, ProviderError, Refusal};
 
 use super::Image;
+use crate::disks::bytes;
 use crate::hardware::architecture;
-use crate::machines::aws::{PROVIDER, bytes};
+use crate::machines::aws::PROVIDER;
 use crate::machines::{Machine, PowerState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

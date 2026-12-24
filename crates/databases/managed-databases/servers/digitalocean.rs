@@ -155,8 +155,7 @@ impl Kind<Team> for Server {
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (setting, body) = match change {
             Change::Resize(capacity) => {
-                let held = found.observed.capacity.as_ref().and_then(|held| held.storage_bytes);
-                let grown = capacity.storage_bytes.filter(|bytes| Some(*bytes) > held).map(|bytes| bytes.get().div_ceil(MIB));
+                let grown = capacity.growth(found).map(|bytes| bytes.get().div_ceil(MIB));
                 ("resize", json!({ "size": capacity.size, "num_nodes": capacity.nodes, "storage_size_mib": grown }))
             }
             Change::Admit(sources) => ("firewall", json!({ "rules": rules(sources)? })),

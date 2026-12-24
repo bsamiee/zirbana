@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
-use bytesize::ByteSize;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -9,6 +8,7 @@ use zirbana_accounts::rest::Kind;
 use zirbana_accounts::{Lookup, Observation, Owner, ProviderError, Refusal, Submission};
 
 use super::Image;
+use crate::disks::bytes;
 use crate::machines::Machine;
 use crate::machines::azure::{InstanceView, PROVIDER, instance_view};
 
@@ -42,7 +42,7 @@ impl Kind<Subscription> for Image {
     async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let image = native.decode::<ManagedImage>()?;
         let size = image.storage_profile.and_then(|storage| storage.os_disk?.size);
-        let observed = Self { architecture: None, minimum_disk_bytes: size.map(|size| ByteSize::gib(size).as_u64()), created_at: None };
+        let observed = Self { architecture: None, minimum_disk_bytes: bytes(size), created_at: None };
         native.observe(Some(id), image.provisioning_state.as_ref(), observed)
     }
 

@@ -11,8 +11,7 @@ use zirbana_compute::disks::{Attachment, Disk, Snapshot};
 use zirbana_compute::images;
 use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Machine, Size, hostinger};
 use zirbana_compute::offers::{Catalog, Offer};
-use zirbana_compute::quotas::Quota;
-use zirbana_compute::reservations::Reservation;
+use zirbana_compute::quotas::{Quota, Reservation};
 
 use super::{AccountError, Accounts};
 
@@ -153,10 +152,14 @@ impl Accounts {
         let catalog = account.catalog();
         let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(&size, at), catalog.reservations(&size, at));
         let unread = |subject: &str, error: &zirbana_accounts::ProviderError| format!("{subject} could not be read: {error}");
-        let (quotas, uncounted) = quotas.unwrap_or_else(|error| (Vec::new(), vec![unread("quotas", &error)]));
+        let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
-        Ok(Some(Offering { offer: Offer { warnings: offer.warnings.into_iter().chain(uncounted).chain(unreserved).collect(), ..offer }, quotas, reservations }))
+        Ok(Some(Offering {
+            offer: Offer { warnings: offer.warnings.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer },
+            quotas,
+            reservations,
+        }))
     }
 }
 

@@ -129,6 +129,9 @@ impl Resource for Snapshot {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+pub(crate) fn bytes(gibibytes: Option<impl TryInto<u64>>) -> Option<u64> { gibibytes?.try_into().ok()?.checked_mul(GIB) }
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 pub(crate) fn gibibytes<Count>(provider: Provider, bytes: NonZero<u64>) -> Result<Count, ProviderError>
 where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
     bytes.get().div_ceil(GIB).try_into().map_err(ProviderError::sdk(provider, "represent the disk size in GiB"))

@@ -6,7 +6,8 @@ use zirbana_accounts::google::Project;
 use zirbana_accounts::{Observation, ProviderError, Refusal};
 
 use super::Image;
-use crate::disks::google::{bytes, source};
+use crate::disks::bytes;
+use crate::disks::google::source;
 use crate::hardware::architecture;
 use crate::machines::Machine;
 use crate::machines::google::PROVIDER;

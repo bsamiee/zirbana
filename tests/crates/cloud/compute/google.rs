@@ -19,15 +19,14 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use zirbana_accounts::google::{Client, Credential};
-use zirbana_accounts::{Provider, ProviderError};
 use zirbana_compute::machines::Size;
 use zirbana_compute::offers::{Availability, Catalog, Location, LocationKind, Offer};
-use zirbana_costs::prices::google::Skus;
+use zirbana_costs::prices::google::{covers, price, skus};
 use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const COMPUTE_ENGINE: &str = "services/6F81-5844-456A";
+const COMPUTE_ENGINE: &str = "6F81-5844-456A";
 const PROJECT: &str = "media-prod";
 
 const BELGIUM: (&str, &str) = ("europe-west1-b", "europe-west1");
@@ -142,7 +141,7 @@ impl google_cloud_compute_v1::stub::Reservations for Cloud {
 
 impl google_cloud_billing_v1::stub::CloudCatalog for Cloud {
     fn list_skus(&self, req: ListSkusRequest, _: RequestOptions) -> impl Future<Output = google_cloud_gax::Result<Response<ListSkusResponse>>> {
-        answer((req.parent == COMPUTE_ENGINE && req.currency_code == "USD").then(|| self.skus.clone()))
+        answer((req.parent.strip_prefix("services/") == Some(COMPUTE_ENGINE) && req.currency_code == "USD").then(|| self.skus.clone()))
     }
 }
 
@@ -258,22 +257,23 @@ async fn a_missing_tier_amount_affects_only_machines_using_that_meter() -> Resul
 }
 
 #[tokio::test]
-async fn regional_catalogs_keep_every_tier_and_report_decode_errors_in_scope() -> Result<(), Box<dyn Error>> {
+async fn a_regional_catalog_keeps_every_tier_and_reports_an_unreadable_rate_with_its_sku() -> Result<(), Box<dyn Error>> {
     let regional = Meter { geography: Some(("MULTI_REGIONAL", &[BELGIUM.1, TURIN.1])), tiers: &[(20, Some(40_000_000)), (100, Some(20_000_000))], ..M_CORE };
-    let catalog = Skus { client: client([], catalog([regional, UNPRICED_M2_RAM])?).await? };
-    let listed = catalog.list(COMPUTE_ENGINE, Some(TURIN.1), "USD").await?;
-    assert_matches!(listed.as_slice(), [sku] if sku.regions.iter().map(String::as_str).collect::<BTreeSet<_>>() == BTreeSet::from([BELGIUM.1, TURIN.1]), "{regional:?}");
-    let rates = listed.iter().flat_map(|sku| &sku.rates).flat_map(|rate| &rate.tiers).map(|tier| (tier.usage_start, tier.unit_price, tier.currency.as_str()));
-    assert_eq!(rates.collect::<Vec<_>>(), [(20.into(), Decimal::new(4, 2), "USD"), (100.into(), Decimal::new(2, 2), "USD")], "{regional:?}");
-    let strict = catalog.list(COMPUTE_ENGINE, Some(BELGIUM.1), "USD").await;
-    assert_matches!(strict, Err(ProviderError::Sdk { provider: Provider::Google, source, .. }) if source.to_string().contains(UNPRICED), "{UNPRICED_M2_RAM:?}");
+    let client = client([], catalog([regional, UNPRICED_M2_RAM])?).await?;
+    let listed = skus(&client, COMPUTE_ENGINE, "USD").await?;
+    let within = |region| listed.iter().filter(|sku| covers(sku, region)).collect::<Vec<_>>();
+    assert_matches!(within(TURIN.1).as_slice(), [sku] if sku.description == M_CORE.description, "{regional:?}");
+    let tiers = within(TURIN.1).into_iter().flat_map(|sku| &sku.pricing_info).filter_map(|info| info.pricing_expression.as_ref()).flat_map(|pricing| &pricing.tiered_rates);
+    assert_eq!(tiers.filter_map(|tier| tier.unit_price.as_ref()).map(|rate| rate.nanos).collect::<Vec<_>>(), [40_000_000, 20_000_000], "{regional:?}");
+    let unreadable = within(BELGIUM.1).into_iter().filter_map(|sku| price(sku).err()).map(|error| error.to_string()).collect::<Vec<_>>();
+    assert_matches!(unreadable.as_slice(), [graduated, unpriced] if graduated.contains(M_CORE.description) && unpriced.contains(UNPRICED), "{UNPRICED_M2_RAM:?}");
     Ok(())
 }
 
 #[rstest]
 #[case::missing_premium(&[Meter { usage: "Preemptible", ..M2_RAM }, Meter { regions: &[TURIN.1], ..M2_RAM }])]
 #[case::empty_schedule(&[Meter { tiers: &[], ..M2_RAM }], M2_RAM.description)]
-#[case::unknown_conversion(&[Meter { unit: Unit { factor: 0.0, ..GB_HOUR }, ..M2_RAM }], M2_RAM.description)]
+#[case::unknown_unit(&[Meter { unit: Unit { usage: "count", ..GB_HOUR }, ..M2_RAM }], M2_RAM.description)]
 #[case::competing_premiums(&[M2_RAM, Meter { tiers: &[(0, Some(50_000_000))], ..M2_RAM }])]
 #[case::competing_base_rates(&[M2_RAM, Meter { tiers: &[(0, Some(50_000_000))], ..M_CORE }])]
 #[case::unreadable_competitor(&[M2_RAM, UNPRICED_M2_RAM])]

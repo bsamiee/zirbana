@@ -1,7 +1,4 @@
-use core::num::NonZero;
-
 use async_trait::async_trait;
-use bytesize::GIB;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use google_cloud_sql_v1::client::{SqlBackupRunsService, SqlConnectService, SqlInstancesService};
 use google_cloud_sql_v1::model::database_instance::SqlInstanceState;
@@ -20,7 +17,7 @@ use zirbana_accounts::cloud_sql::submit;
 use zirbana_accounts::google::{Project, items, optional};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Submission, Supplier};
 
-use super::{Access, Backup, Capacity, Change, Connection, Engine, Request, Restore, Role, Server, Source, is_standby, networks, postgres_endpoint, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Engine, Request, Restore, Role, Server, Source, gibibytes, is_standby, networks, postgres_endpoint, reachable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -59,7 +56,7 @@ impl Supplier<Server> for Project {
             .set_tier(&request.capacity.size)
             .set_edition(edition(&request.capacity.size))
             .set_availability_type(availability(request.capacity)?)
-            .set_or_clear_data_disk_size_gb(gibibytes(request.capacity)?)
+            .set_or_clear_data_disk_size_gb(gibibytes::<i64>(PROVIDER, request.capacity.storage_bytes)?)
             .set_user_labels([(Owner::KEY, owner.to_string())])
             .set_ip_configuration(addresses)
             .set_or_clear_location_preference(self.location.zone.as_ref().map(|zone| LocationPreference::new().set_zone(zone)))
@@ -96,8 +93,7 @@ impl Supplier<Server> for Project {
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let changed = |settings: Settings| match change {
             Change::Resize(capacity) => {
-                let grows = capacity.storage_bytes > found.observed.capacity.as_ref().and_then(|held| held.storage_bytes);
-                let size = if grows { gibibytes(capacity)? } else { settings.data_disk_size_gb };
+                let size = gibibytes(PROVIDER, capacity.growth(found))?.or(settings.data_disk_size_gb);
                 Ok(settings.set_tier(&capacity.size).set_edition(edition(&capacity.size)).set_availability_type(availability(capacity)?).set_or_clear_data_disk_size_gb(size))
             }
             Change::Admit(sources) => {
@@ -173,14 +169,13 @@ fn describe(native: DatabaseInstance) -> Option<Result<Observation<Server>, Prov
     let endpoints = addresses.chain(names).filter(|(host, _)| !host.is_empty()).map(|(host, private)| postgres_endpoint(host, role, Some(private))).collect();
     let settings = native.settings.unwrap_or_default();
     let owner = Owner::among(settings.user_labels.iter().map(|(key, value)| (key.as_str(), value.as_str())));
-    let nodes = if settings.availability_type == SqlAvailabilityType::Regional { const { NonZero::new(2).unwrap() } } else { NonZero::<u32>::MIN };
-    let storage_bytes = settings.data_disk_size_gb.and_then(|size| u64::try_from(size).ok()?.checked_mul(GIB)).and_then(NonZero::new);
+    let has_standby = settings.availability_type == SqlAvailabilityType::Regional;
     let access = settings.ip_configuration.unwrap_or_default();
     let state = native.state.name().filter(|_| native.state != SqlInstanceState::Unspecified).map(str::to_owned);
     let observed = Server {
         engine: Engine::Postgres,
         version: Some(version),
-        capacity: present(settings.tier).map(|size| Capacity { size, nodes, storage_bytes }),
+        capacity: present(settings.tier).map(|size| Capacity::observed(size, has_standby, settings.data_disk_size_gb)),
         state,
         role,
         network: present(access.private_network),
@@ -203,10 +198,6 @@ fn edition(tier: &str) -> Edition { if tier.starts_with("db-custom-") || matches
 
 fn availability(capacity: &Capacity) -> Result<SqlAvailabilityType, ProviderError> {
     is_standby(capacity, PROVIDER).map(|standby| if standby { SqlAvailabilityType::Regional } else { SqlAvailabilityType::Zonal })
-}
-
-fn gibibytes(capacity: &Capacity) -> Result<Option<i64>, ProviderError> {
-    capacity.storage_bytes.map(|bytes| i64::try_from(bytes.get().div_ceil(GIB))).transpose().map_err(ProviderError::sdk(PROVIDER, "represent the storage size in GiB"))
 }
 
 fn admitted(networks: &[&IpNet]) -> Vec<AclEntry> { networks.iter().map(|network| AclEntry::new().set_value(network.to_string())).collect() }
