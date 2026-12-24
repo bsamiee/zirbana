@@ -25,7 +25,8 @@ async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Error>> 
     let report = store.evaluate(identity, &objective, now, now).await?;
     println!("{report}");
 
-    store.record_alerts(report.alerts(), &["oncall"], now).await?;
+    let rules = report.rules().collect::<Vec<_>>();
+    store.record_alerts("storefront", &rules, report.alerts(), &["oncall"], now).await?;
     let deliveries = store.deliver("oncall", &Webhook::new(receiver, Duration::from_secs(10))?).await?;
     deliveries.failures.iter().for_each(|(alert, error)| eprintln!("{} is still pending: {error}", alert.rule));
     Ok(())
@@ -56,7 +57,7 @@ Rule name and subject identify an alert. Subjects are a probe or a metric series
 - Destinations added during an incident learn that it is firing. Destinations removed during it still learn that it ended
 - Callers name each destination, and the store never holds its address
 - Undecided evidence leaves an alert as it was
-- Alerts that no evaluation covered for 48 hours resolve when `record_alerts` next runs. Removing or renaming a rule has that effect
+- Callers name the definition that states the rules, and all rules it states now. An alert of a rule that left it ends with the next `record_alerts`. Without rules, all alerts of that definition end
 - `deliver` posts notifications in order with `delivery` as the `Idempotency-Key`. Failed ones stay pending
 - `pending` and `acknowledge` serve any other transport. Acknowledging a notification settles the earlier ones of its alert
 - `BurnRateRule` alerts on how fast an objective spends its error budget

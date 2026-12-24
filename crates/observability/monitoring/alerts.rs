@@ -107,6 +107,8 @@ impl BurnRateRule {
 }
 
 impl ObjectiveReport<'_> {
+    pub fn rules(&self) -> impl Iterator<Item = &str> { self.alerts.iter().map(|state| state.rule.name.as_str()) }
+
     pub fn alerts(&self) -> impl Iterator<Item = Alert<&Self>> {
         self.alerts.iter().map(move |state| Alert { identity: AlertIdentity { rule: state.rule.name.clone(), subject: self.probe.into() }, firing: state.firing, evidence: self })
     }
