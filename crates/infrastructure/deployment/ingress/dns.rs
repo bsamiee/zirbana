@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::names::Domain;
@@ -19,6 +20,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::{Outputs, Step};
 
 use crate::accounts::Accounts;
+use crate::release::evidence;
 use crate::state::Snapshot;
 use crate::storage::refused;
 use crate::{DeploymentError, ownership};
@@ -96,6 +98,22 @@ pub(crate) async fn confirm(environment: &Environment, accounts: &Accounts, step
 }
 
 fn published(state: &Snapshot, address: &Address) -> Result<Option<Published>, DeploymentError> { state.output(address, PUBLISHED) }
+
+pub(super) fn earlier(state: &Snapshot, address: &Address) -> Result<Option<Vec<RecordSet>>, DeploymentError> {
+    Ok(published(state, address)?.map(|held| held.publication.desired).filter(|records| !records.is_empty()))
+}
+
+pub(crate) fn outdated(state: &Snapshot) -> Result<Option<Timestamp>, DeploymentError> {
+    const AUTOMATIC: SignedDuration = SignedDuration::from_mins(5);
+    let changed = state.records.values().filter_map(|record| Some((record.standing.as_ref()?.ended?, evidence::<Published>(record.standing.as_ref()?, PUBLISHED).transpose()?)));
+    let expiries = changed.map(|(ended, held)| {
+        let Publication { previous, desired, .. } = held?.publication;
+        let replaced = previous.iter().filter(|records| !records.is_proxied() && !desired.contains(records));
+        let lifetime = replaced.map(|records| if let Ttl::Seconds(seconds) = records.ttl() { SignedDuration::from_secs(seconds.into()) } else { AUTOMATIC }).max();
+        Ok(lifetime.map(|lifetime| ended + lifetime))
+    });
+    expiries.filter_map(Result::transpose).process_results(|expiries| expiries.max())
+}
 
 async fn zone_holds(bound: &ZoneClient, publication: &Publication, resumed: bool) -> Result<bool, DeploymentError> {
     let is_external = bound.zone().observed.provider.is_none();

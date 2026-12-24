@@ -21,7 +21,7 @@ use zirbana_provisioning::graph::{Action, Change, Graph, Invalid, Reason};
 use super::Deploying;
 use super::releases::ReleaseRecord;
 use crate::application::application;
-use crate::ingress::{Publication, ROUTES, published, retained_backends, routed};
+use crate::ingress::{Publication, ROUTES, publications, retained_backends, routed};
 use crate::machines::servers;
 use crate::release::{Running, evidence, is_resumed};
 use crate::state::Snapshot;
@@ -312,13 +312,14 @@ impl Deploying<'_> {
     fn routes(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let owners = routed(self.placement);
         let withdrawn = match self.gateway.as_ref().filter(|_| self.is_complete) {
-            Some(gateway) => published(&self.claim.state(), gateway)?.into_iter().filter(|owner| !owners.contains_key(owner)).collect(),
-            None => Vec::new(),
+            Some(_) => publications(&self.claim.state())?.into_iter().filter(|(owner, held)| !held.is_empty() && !owners.contains_key(owner)).map(|(owner, _)| owner).collect(),
+            None => BTreeSet::new(),
         };
         let Some(gateway) = self.gateway.as_ref().map(Id::name).filter(|_| !owners.is_empty() || !withdrawn.is_empty()) else { return Ok(()) };
         let proxy = machine(gateway, Some(Segment::Ingress));
         let opened = changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Ingress] if self.joins(network, gateway)));
         changes.add(proxy.clone(), Action::Update, iter::once(machine(gateway, Some(Segment::Runtime))).chain(opened));
+        changes.follow(&proxy, self.leaving()?.into_iter().map(|left| machine(left, Some(Segment::Runtime))));
         for (tunnel, (zone, _)) in crate::ingress::edge::tunnels(self.named) {
             if self.placement.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && route.address.zone == *zone.id()) {
                 changes.supply(tunnel.clone(), Action::Create, [], Value::Null);
@@ -418,6 +419,12 @@ impl Deploying<'_> {
         }
         for network in changes.all(|segments| matches!(segments, [Segment::Network(_), Segment::Ingress])) {
             changes.add(network.child(Segment::Release), Action::Remove, published.iter().cloned().chain([network]));
+        }
+        let moved = changes.all(|segments| matches!(segments, [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]));
+        for left in self.leaving()? {
+            let entrance = machine(left, Some(Segment::Ingress));
+            changes.add(entrance.clone(), Action::Remove, moved.iter().cloned().chain([machine(left, Some(Segment::Runtime))]));
+            changes.all(|segments| matches!(segments, [Segment::App(_) | Segment::Machine(_), Segment::Release])).iter().for_each(|release| changes.follow(release, [entrance.clone()]));
         }
         Ok(())
     }

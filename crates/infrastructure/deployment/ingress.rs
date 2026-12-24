@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 use backon::{ConstantBuilder, Retryable};
 use bollard::models::ContainerInspectResponse;
+use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
@@ -42,8 +43,8 @@ pub(crate) mod edge;
 mod gateway;
 mod publication;
 
-pub(crate) use gateway::{Gateway, ProxyContainer};
-pub(crate) use publication::{Publication, Published, ROUTES, detach, live_backends, occupied, publications, published, retained_backends};
+pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
+pub(crate) use publication::{Publication, Published, ROUTES, detach, live_backends, occupied, publications, retained_backends};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -147,11 +148,9 @@ pub(crate) fn origin(paths: &Paths<'_>, machine: &Id<{ Kind::Machine }>) -> Resu
 
 pub(crate) fn owner(environment: &Environment, placement: &Placement, state: &Snapshot) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
     let held = publications(state)?.into_iter().find(|(_, held)| !held.is_empty()).map(|(_, held)| held.gateway);
-    match (placement.ingress.as_ref(), held) {
-        (Some(assigned), Some(held)) if *assigned != held =>
-            Err(refused(assigned.name(), format!("ingress is owned by {}; its listener and certificate state must move before changing the owner", held.name()))),
-        (None, _) if !placement.routes.is_empty() => Err(refused(environment.id.name(), "no ingress gateway has been assigned")),
-        (assigned, held) => Ok(assigned.cloned().or(held)),
+    match &placement.ingress {
+        None if !placement.routes.is_empty() => Err(refused(environment.id.name(), "no ingress gateway has been assigned")),
+        assigned => Ok(assigned.clone().or(held)),
     }
 }
 
@@ -187,10 +186,10 @@ impl<'deployment> Ingress<'deployment> {
         if subnets.is_empty() { Ok(BTreeSet::new()) } else { Ok(paths.active(self.gateway.owner)?.filter(|address| subnets.iter().any(|subnet| subnet.contains(address))).collect()) }
     }
 
-    pub(crate) async fn open(&self, private: &BTreeSet<IpAddr>, connected: &str) -> Result<(), DeploymentError> {
+    pub(crate) async fn open(&self, private: &BTreeSet<IpAddr>, connected: &str, account: Option<&[u8]>) -> Result<(), DeploymentError> {
         let is_direct = self.direct()?.next().is_some();
         let public = if is_direct { self.addresses(connected)? } else { Vec::new() };
-        let opened = self.gateway.listening(self.observed, (&public, private), self.certificates().filter(|_| is_direct)).await?;
+        let opened = self.gateway.listening(self.observed, (&public, private), self.certificates().filter(|_| is_direct), account).await?;
         drop(self.proxy.set(opened));
         Ok(())
     }
@@ -236,11 +235,20 @@ impl<'deployment> Ingress<'deployment> {
         }
         let (origins, ttl) = (self.addresses(connected)?, self.environment.ingress.as_ref().and_then(|entry| entry.ttl));
         let published = dns::publish((project, owner), (host, zone), dns::Destination::Direct { origins: &origins, ttl }, accounts, (step, state), within).await?;
-        if self.certificates().is_some() {
-            let held = serving(self.gateway.docker, &self.opened()?.0).certificates(&BTreeSet::from([host.to_string()]), within).await?;
-            held.map(drop).ok_or_else(|| refused(owner.name(), format!("the proxy holds no certificate for {host} yet")))?;
+        if self.certificates().is_none() {
+            return Ok(published);
         }
-        Ok(published)
+        let held = serving(self.gateway.docker, &self.opened()?.0).certificates(&BTreeSet::from([host.to_string()]), within).await;
+        match held.and_then(|held| held.map(drop).ok_or_else(|| refused(owner.name(), format!("the proxy holds no certificate for {host} yet")))) {
+            Ok(()) => Ok(published),
+            Err(error) => {
+                let earlier = OptionFuture::from(
+                    dns::earlier(state, &step.change.address)?
+                        .map(async |records| dns::publish((project, owner), (host, zone), dns::Destination::Records(records), accounts, (step, state), within).await),
+                );
+                DeploymentError::cleaned(Err(error), earlier.await.transpose().map(drop))
+            }
+        }
     }
 
     fn opened(&self) -> Result<&(String, LoadedConfiguration), DeploymentError> { self.proxy.get().ok_or_else(|| refused(self.gateway.owner.name(), "the ingress proxy is not running")) }

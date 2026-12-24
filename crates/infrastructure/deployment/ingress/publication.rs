@@ -132,7 +132,7 @@ pub(crate) fn publications(state: &Snapshot) -> Result<Vec<(Address, Publication
     held.filter_map(Result::transpose).collect()
 }
 
-pub(crate) fn published(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> Result<BTreeSet<Address>, DeploymentError> {
+fn published(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> Result<BTreeSet<Address>, DeploymentError> {
     Ok(publications(state)?.into_iter().filter(|(_, held)| held.gateway == *on && !held.is_empty()).map(|(owner, _)| owner).collect())
 }
 

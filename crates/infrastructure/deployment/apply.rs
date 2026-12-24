@@ -276,13 +276,16 @@ impl Deploying<'_> {
         if let [Segment::App(name), Segment::Release] = address.segments() {
             return Box::pin(self.release_app(name, step.incomplete().into_iter().cloned().collect())).await;
         }
+        if let ([Segment::Machine(name), Segment::Ingress], Action::Remove) = (address.segments(), step.change.action) {
+            return Box::pin(self.leave_gateway(name, step)).await;
+        }
         let performed = match address.segments() {
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
             [Segment::Machine(name), Segment::Artifacts] => step.bounded(Box::pin(self.discard(name))).await?,
             [Segment::Machine(name), Segment::Release] => step.bounded(Box::pin(self.finish_containers(name))).await?,
-            [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
+            [Segment::Machine(name), Segment::Ingress] if step.change.action != Action::Remove => step.bounded(Box::pin(self.open_gateway(name))).await?,
             [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address)).await?,
             [Segment::Instance(name)] => step.bounded(self.database(name, step)).await?,
             [Segment::Instance(name), Segment::Release] => step.bounded(Box::pin(self.release_shares(name))).await?,

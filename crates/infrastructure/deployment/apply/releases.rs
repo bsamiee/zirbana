@@ -1,14 +1,17 @@
 use core::net::IpAddr;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
+use jiff::Timestamp;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
 use serde_json::Value;
 use tokio::sync::OnceCell;
+use tokio::time::sleep;
 use zirbana::app::App;
 use zirbana::app::process::Trigger;
 use zirbana::names::{Domain, Name};
@@ -28,8 +31,9 @@ use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Attempt, Purpose};
 use crate::application::{Runtime, deployed, finish, seeds, task, withdraw};
-use crate::ingress::{Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, routed};
+use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
 use crate::network::connectivity::Connectivity;
+use crate::ownership::{WorkloadLabel, labelled};
 use crate::release::{Contents, Replica, Running, is_resumed};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
@@ -234,9 +238,31 @@ impl<'run> Deploying<'run> {
         let observed = host.settled.get().ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() })?;
         let ingress = Ingress { gateway, observed, environment: self.named, placement: self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
         let private = self.paths(|paths| ingress.private(paths))?;
-        ingress.open(&private, runtime.connection.host()).await?;
+        let has_moved = publications(&self.claim.state())?.iter().all(|(_, held)| held.gateway != host.machine.id);
+        let mut account = None;
+        for left in self.leaving()?.into_iter().filter(|_| has_moved).filter_map(|earlier| self.host(earlier).ok()?.runtime.get()) {
+            account = account.or(ingress::account(&left.docker, &self.operator.project).await?);
+        }
+        ingress.open(&private, runtime.connection.host(), account.as_deref()).await?;
         drop(self.ingress.set(ingress));
         Ok(())
+    }
+
+    pub(super) fn leaving(&self) -> Result<BTreeSet<&'run Name>, DeploymentError> {
+        let Some(gateway) = &self.gateway else { return Ok(BTreeSet::new()) };
+        let published = publications(&self.claim.state())?.into_iter().map(|(_, held)| held.gateway.name().clone()).collect::<BTreeSet<_>>();
+        let serves = |host: &Host<'_>| {
+            let observed = host.planned.as_ref().and_then(|planned| planned.engine.as_ref());
+            observed
+                .is_some_and(|(_, _, observed)| observed.listed.iter().any(|held| self.operator.project.owns(held.labels.as_ref()) && labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some()))
+        };
+        Ok(self.hosts.iter().filter(|(name, host)| **name != gateway.name() && (published.contains(**name) || serves(host))).map(|(&name, _)| name).collect())
+    }
+
+    pub(super) async fn leave_gateway(&self, name: &Name, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
+        let remaining = dns::outdated(&self.claim.state())?.and_then(|expiry| Duration::try_from(expiry.duration_since(Timestamp::now())).ok());
+        OptionFuture::from(remaining.map(|remaining| step.idle(sleep(remaining)))).await.transpose()?;
+        ingress::close(&self.host(name)?.ready()?.docker, &self.operator.project, self.bound).await.map(|()| Outputs::default())
     }
 
     fn entrance(&self) -> Result<&Ingress<'run>, DeploymentError> {
