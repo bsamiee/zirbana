@@ -7,7 +7,7 @@ use std::{io, thread};
 
 use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
-use nonempty_collections::NEVec;
+use object_store::aws::AmazonS3;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::sync::OnceCell;
@@ -15,20 +15,17 @@ use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Signal};
-use zirbana::errors::{Site, Subject};
-use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana::quantities::Duration;
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
-use zirbana_state::bucket::Store;
-use zirbana_state::environment::Holder;
-use zirbana_state::errors::StateFailure;
+use zirbana_state::Holder;
+use zirbana_registry::AuthConfig;
 
 use crate::accounts::credentials::Secret;
 use crate::host::paths::{EngineHome, Location};
-use crate::record::Deployed;
+use crate::state::Claim;
 use crate::{Cancel, DeploymentError, Operation};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -85,6 +82,8 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
+
     pub(crate) async fn register(&self, project: &Project) -> Result<Lock, DeploymentError> {
         let home = EngineHome::User(&self.home);
         let guard = Lock::acquire_async(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await?;
@@ -102,14 +101,14 @@ impl Host {
 
     pub(crate) fn records(&self, project: &Project) -> PathBuf { EngineHome::User(&self.home).path(Location::Checkout { project: &project.name }) }
 
-    pub(crate) fn claimant(&self, command: impl Display) -> Result<Holder, io::Error> {
-        Ok(Holder {
+    pub(crate) fn claimant(&self, command: impl Display) -> Holder {
+        Holder {
             user: rustix::process::getuid().as_raw().to_string(),
             host: rustix::system::uname().nodename().to_string_lossy().into_owned(),
-            engine: semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(io::Error::other)?,
+            program: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).to_owned(),
             command: command.to_string(),
             started: self.started,
-        })
+        }
     }
 }
 
@@ -228,11 +227,7 @@ async fn stop(token: Option<&CancellationToken>, signals: Option<&mut Signals>, 
     }
 }
 
-pub(crate) async fn store(backend: &Name, bucket: &zirbana::provider::Store, held: &std::collections::BTreeMap<String, SecretString>) -> Result<Store, DeploymentError> {
-    if !bucket.supports_conditional_writes() {
-        return Err(StateFailure::Unconditional { bucket: bucket.name().to_owned() }.into());
-    }
-
+pub(crate) async fn store(bucket: &zirbana::provider::Store, held: &std::collections::BTreeMap<String, SecretString>) -> Result<AmazonS3, DeploymentError> {
     let secret = Secret::from(bucket);
     let credentials = secret
         .variables()
@@ -246,19 +241,9 @@ pub(crate) async fn store(backend: &Name, bucket: &zirbana::provider::Store, hel
             Some((variable.into_owned(), value))
         })
         .collect();
-    let accounts = crate::accounts::Accounts::new(&credentials, true);
-    let client = accounts.bucket_storage(bucket).await?.s3().clone();
-    let name = bucket.name();
-    client
-        .config()
-        .region()
-        .filter(|region| !region.as_ref().is_empty())
-        .ok_or_else(|| DeploymentError::Unset(NEVec::new(Site::from(Subject::Backend).key("state").refuse(format!("needs `AWS_REGION` for bucket `{name}`, which is not set")))))?;
-    Ok(Store::from_client(backend.clone(), name.to_owned(), &client))
+    crate::accounts::Accounts::new(&credentials, true).state_bucket(bucket).await
 }
 
 pub fn processors() -> Result<NonZero<usize>, DeploymentError> { thread::available_parallelism().map_err(|source| DeploymentError::Io { operation: Operation::Count, source }) }
 
-pub(crate) async fn released<T>(claim: zirbana_state::environment::Claim<'_, Deployed>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    claim.release_after(result, DeploymentError::cleanup).await
-}
+pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { claim.release_after(result, DeploymentError::cleanup).await }

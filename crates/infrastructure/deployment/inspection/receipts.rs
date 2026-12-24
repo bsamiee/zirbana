@@ -6,13 +6,12 @@ use jiff::Timestamp;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::{Docker, DockerError, Label, Project};
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use crate::DeploymentError;
 use crate::application::container::process_name;
+use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::record::Deployed;
+use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,14 +26,8 @@ enum Evidence {
 
 // --- [SETTLEMENT]
 
-pub(super) async fn settle(
-    project: &Project,
-    claim: &mut Claim<'_, Deployed>,
-    docker: Option<&Docker>,
-    id: &OperationId,
-    entry: &Operation,
-) -> Result<Result<OperationOutcome, String>, DeploymentError> {
-    let (receipt, outcome) = match evidence(project, claim.state(), docker, id, entry).await {
+pub(super) async fn settle(project: &Project, claim: &Claim, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
+    let (receipt, outcome) = match evidence(project, &claim.state(), docker, id, entry).await {
         Err(error) => return Ok(Err(Report::new(error).to_string())),
         Ok(Evidence::Pending(reason)) => return Ok(Err(reason.to_owned())),
         Ok(Evidence::Lost) => {
@@ -54,7 +47,7 @@ pub(super) async fn settle(
     Ok(Ok(outcome))
 }
 
-pub(super) fn recorded(state: &Snapshot<Deployed>, id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
+pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
     match (&id.target, id.action, entry.receipts().last()) {
         (_, OperationAction::Retire, Some(NativeReceipt::Removed))
         | (OperationTarget::Artifact { .. }, OperationAction::Build, Some(NativeReceipt::Artifact { .. }))
@@ -84,7 +77,7 @@ fn exit_outcome(code: i64, message: Option<&str>) -> OperationOutcome {
     }
 }
 
-async fn evidence(project: &Project, state: &Snapshot<Deployed>, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Evidence, DockerError> {
+async fn evidence(project: &Project, state: &Snapshot, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Evidence, DockerError> {
     match (&id.target, id.action) {
         (OperationTarget::Artifact { .. }, OperationAction::Build) => Ok(Evidence::Pending("resume the release build to acquire the immutable image")),
         (OperationTarget::ArtifactReplica { .. }, OperationAction::Adopt) => Ok(Evidence::Pending("resume artifact acquisition on its recorded host to establish the native image identity")),
@@ -105,7 +98,7 @@ async fn evidence(project: &Project, state: &Snapshot<Deployed>, docker: Option<
 
 async fn task(
     project: &Project,
-    state: &Snapshot<Deployed>,
+    state: &Snapshot,
     docker: Option<&Docker>,
     id: &OperationId,
     entry: &Operation,
@@ -127,14 +120,14 @@ async fn task(
     let at = entry.machine().map(Id::name);
     let is_seed = matches!(id.target, OperationTarget::Seed { .. });
     let matches_image = |image: &Operation| image.receipts().iter().any(|receipt| matches!(receipt, NativeReceipt::Artifact { digest } if Some(digest.as_ref()) == final_image));
-    let matches_revision = |entries: &[(OperationId, Operation)]| {
+    let matches_revision = |entries: &[(&OperationId, &Operation)]| {
         let mut replicas = entries.iter().filter(|(key, _)| matches!(&key.target, OperationTarget::ArtifactReplica { app: owner, at: machine, .. } if owner == app && Some(machine) == at)).peekable();
         match replicas.peek() {
-            Some(_) => replicas.any(|(_, image)| matches_image(image)),
-            None => entries.iter().filter(|(key, _)| matches!(&key.target, OperationTarget::Artifact { app: owner, .. } if owner == app)).any(|(_, image)| matches_image(image)),
+            Some(_) => replicas.any(|&(_, image)| matches_image(image)),
+            None => entries.iter().filter(|(key, _)| matches!(&key.target, OperationTarget::Artifact { app: owner, .. } if owner == app)).any(|&(_, image)| matches_image(image)),
         }
     };
-    let artifact = state.journal().releases().filter(|(revision, _)| *revision == id.revision || (is_seed && revision.at >= id.revision.at)).any(|(_, entries)| matches_revision(entries));
+    let artifact = state.journal().revisions().iter().filter(|(revision, _)| **revision == id.revision || (is_seed && revision.at >= id.revision.at)).any(|(_, entries)| matches_revision(entries));
     match (matches_owner, expected, container.id, artifact, container.state) {
         (true, expected, Some(container), artifact, Some(status)) if expected.map_or(artifact, |expected| expected == container) => match (status.status, status.exit_code) {
             (Some(ContainerStateStatusEnum::EXITED), Some(code)) => {

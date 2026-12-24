@@ -22,11 +22,13 @@ use zirbana::reference::Id;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::record::{Allocation, Deployed};
+use zirbana_deployment::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_deployment::record::Allocation;
 use zirbana_deployment::retirement::report::{self, Outcome, Retained};
 use zirbana_deployment::retirement::{self, Applied, Selection};
-use zirbana_state::environment::{ClaimStore, Holder, Snapshot};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_deployment::state::{ClaimStore, Snapshot};
+use zirbana_state::records::Revision;
+use zirbana_state::{Files, Holder};
 
 use crate::incus::{found, refused, serve, submitted};
 
@@ -121,10 +123,10 @@ impl Fleet {
         let spare = retire("spare", "reserve")?;
         let environment = Name::try_new("production")?;
         let backend = Name::try_new("tools")?;
-        let store = ClaimStore::File { store: EngineHome::User(home.path()).path(Location::Directory(Directory::Store)), backend: backend.clone() };
+        let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &backend, None);
         let started = Timestamp::now();
-        let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), engine: semver::Version::new(1, 0, 0), command: "create".to_owned(), started };
-        let mut claim = store.open::<Deployed>(&environment, &holder).await?;
+        let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".into(), command: "create".to_owned(), started };
+        let claim = store.open(&environment, &holder).await?;
         let owner = claim
             .update(|state| {
                 let mut record = |Retirement { machine, capacity, provider_id, .. }: &Retirement, immutable: Uuid| {
@@ -173,7 +175,7 @@ impl Fleet {
 
     async fn apply(&self, plan: &retirement::Retirement, host: &Host) -> Result<Applied, DeploymentError> { Box::pin(plan.apply(&mut Run::new("retire", host.started), &self.document, host)).await }
 
-    async fn state(&self) -> Result<Snapshot<Deployed>, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
+    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
 }
 
 #[track_caller]

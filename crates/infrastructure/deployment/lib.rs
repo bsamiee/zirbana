@@ -1,4 +1,4 @@
-#![feature(array_try_map, default_field_values, deref_patterns, error_reporter, exit_status_error, iter_next_chunk, once_cell_try, try_blocks, type_changing_struct_update)]
+#![feature(array_try_map, default_field_values, deref_patterns, error_reporter, exit_status_error, once_cell_try, try_blocks, type_changing_struct_update)]
 
 pub mod access;
 pub mod accounts;
@@ -15,6 +15,7 @@ mod hosted;
 pub mod ingress;
 pub mod inspection;
 pub mod inventory;
+pub mod journal;
 pub mod machines;
 pub mod metrics;
 pub mod network;
@@ -31,6 +32,7 @@ pub mod retirement;
 pub mod rollback;
 pub mod rollout;
 mod services;
+pub mod state;
 mod storage;
 pub mod worker;
 

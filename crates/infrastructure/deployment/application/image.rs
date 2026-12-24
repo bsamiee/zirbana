@@ -4,25 +4,24 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
-use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::App;
 use zirbana::app::source::{Base, Crate, Files, Package, Source};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
-use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
+use zirbana_build::{Application, Build, Content, Destination, Ecosystem, WorkingTree};
 use zirbana_configuration::{ProjectError, SourceTree};
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
-use zirbana_registry::{Client, PinnedImage};
+use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
+use crate::ownership::{NAMESPACE, WorkloadLabel};
 use crate::plan::resolve_images;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,10 +41,7 @@ impl BuildInput {
         SourceTree::new(&host.root).write_rendered(files).await
     }
 
-    pub(crate) fn identity(&self) -> (String, &Path, &BTreeMap<Id<{ Kind::App }>, (String, String)>) {
-        let (tree, prefix) = self.working.identity();
-        (tree.to_string(), prefix, &self.generated)
-    }
+    pub(crate) fn identity(&self) -> (String, &BTreeMap<Id<{ Kind::App }>, (String, String)>) { (self.working.tree().to_string(), &self.generated) }
 }
 
 #[derive(Clone)]
@@ -60,15 +56,13 @@ impl From<Image> for Runnable {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, DeploymentError> { Ok(Client::new(config.map(ExposeSecret::expose_secret))?) }
-
-pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }
+pub(crate) fn evaluator(home: EngineHome<'_>, credentials: AuthConfig) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE, credentials) }
 
 pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'app App>, bound: NonZero<usize>) -> Result<BuildInput, DeploymentError> {
     let apps = apps.into_iter().collect::<Vec<_>>();
     let home = EngineHome::User(&host.home);
     let snapshots = home.path(Location::Directory(Directory::Snapshots));
-    let working = WorkingTree::capture(&snapshots, &host.root).await?;
+    let working = WorkingTree::read(&snapshots, &host.root).await?;
     let projects = apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect();
     let view = working.checkout(projects).await?;
     let view_root = fs_err::tokio::canonicalize(view.path()).await?;
@@ -99,7 +93,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
         let path = file.into_os_string().into_string().map_err(|value| io::Error::new(ErrorKind::InvalidFilename, value.display().to_string()))?;
         Ok((app.id.clone(), (path, text)))
     });
-    Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home) })
+    Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home, host.registries(None)) })
 }
 
 fn rewrite_path(path: PathBuf, from: &Path, to: &Path) -> PathBuf {
@@ -144,11 +138,12 @@ fn ecosystem(base: &Base) -> Ecosystem {
 fn application(project: &Project, base: &Base) -> Application {
     let Package { build, cache, env, .. } = base.package();
     Application {
+        project: project.name.clone(),
+        ecosystem: ecosystem(base),
         command: build.clone(),
         cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),
         arguments: env.iter().map(|(variable, value)| (variable.to_string(), value.clone())).collect(),
-        project: project.name.clone(),
-        ecosystem: ecosystem(base),
+        ..
     }
 }
 
@@ -162,48 +157,28 @@ pub(crate) async fn image(
 ) -> Result<Runnable, DeploymentError> {
     let platform = &daemon.platform;
     let missing = |subject: String| DockerError::Missing { subject };
-    let (base, served) = match &app.source {
+    let content = match &app.source {
         Source::Image(source) => {
             let reference = source.reference();
             let image = match planned {
                 Some(images) => images.get(reference).cloned(),
-                None => resolve_images((docker, platform), [reference], host.auth_config.as_ref(), bound).await?.remove(reference),
+                None => resolve_images((docker, platform), [reference], host, bound).await?.remove(reference),
             };
             return Ok(docker.acquire(&image.ok_or_else(|| missing(reference.to_string()))?, Some(platform)).await?.into());
         }
-        Source::Base(base) => (Some(base), None),
-        Source::Files(Files { folder, from }) => (from.as_ref(), Some(folder.as_path())),
+        Source::Base(base) => Content::Application(application(project, base)),
+        Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)) },
     };
     let BuildInput { working, generated, evaluator } = input.ok_or_else(|| missing(app.id.to_string()))?;
-    let generated = generated.get(&app.id).map(|(path, text)| (path.as_str(), text.as_str()));
-    let application = base.map(|base| application(project, base));
-    let inputs = match &application {
-        Some(application) => Some(application.inputs(working.manifests().await?, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?),
-        None => None,
+    let request = zirbana_build::Image {
+        content,
+        platforms: NEVec::new(platform.clone()),
+        generated: generated.get(&app.id).cloned().into_iter().collect(),
+        labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), app.id.name().to_string())]),
     };
-    let content = match (application.as_ref().zip(inputs.as_ref()), served) {
-        (Some((application, inputs)), served) => ImageContent::Application { application, inputs, generated, served },
-        (None, Some(folder)) => ImageContent::Files { folder, generated },
-        (None, None) => return Err(missing(app.id.to_string()).into()),
-    };
-    let source = working.scope(content.paths()).await?;
-    let definition = ImageDefinition::try_from(&content)?;
-    let identity = definition.identity(&source, platform, platform);
-    let name = format!("{NAMESPACE}/{backend}/{}:{}", app.id.name(), identity.digest());
-    let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), identity.digest().to_owned()), (NAMESPACE.key(WorkloadLabel::Tree), source.tree().to_string())]);
-    let observe = async |reference: &str| {
-        let held = docker.image(reference, Some(platform)).await?;
-        Ok::<_, DockerError>(held.filter(|held| labelled(held.config.as_ref().and_then(|config| config.labels.as_ref()), WorkloadLabel::Build) == Some(identity.digest())))
-    };
-    if let Some(held) = observe(&name).await? {
-        return Ok(held.into());
-    }
-    let built = build(docker, &ImageBuild { name: &name, definition: &definition, source: &source, builder: platform, platform, labels: &labels }).await;
-    match (built, observe(&name).await) {
-        (Ok(digest), Ok(Some(held))) if held.manifest.is_some() && !held.has_digest(&digest) => Err(DockerError::ImageChanged { image: name, digest }.into()),
-        (_, Ok(Some(held))) => Ok(held.into()),
-        (Ok(digest), Ok(None)) => Ok(observe(digest.as_ref()).await?.ok_or_else(|| missing(name))?.into()),
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Err(error), Ok(None) | Err(_)) => Err(error.into()),
-    }
+    let capture = working.capture(&request, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?;
+    let repository = Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{backend}/{}", app.id.name()), String::new());
+    let registry = Client::new(host.registries(None))?;
+    let built = Box::pin(capture.build(&Build { registry: &registry, repository: &repository, destination: Destination::Engine(docker), .. })).await?;
+    Ok(docker.acquire(&built, Some(platform)).await?.into())
 }

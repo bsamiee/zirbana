@@ -15,7 +15,7 @@ use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::plan::Target;
-use zirbana_deployment::requests::{BackupList, History, Inspect, Metrics, Plan, Request, defined};
+use zirbana_deployment::requests::{BackupList, Inspect, Metrics, Plan, Request, defined};
 
 use crate::server::{Session, internal};
 use crate::tools::{Failure, Scope, Values};
@@ -97,7 +97,7 @@ impl Session {
                 let environment = selector.parse::<Target>().map_err(invalid)?;
                 let text = match (kind, environment) {
                     (EnvironmentResource::Plan, environment) => self.read(Plan { environment, out: None }, context.ct).await,
-                    (EnvironmentResource::Metrics, environment) => self.read(Metrics { environment, otlp: false, retain: false, history: History::default() }, context.ct).await,
+                    (EnvironmentResource::Metrics, environment) => self.read(Metrics { environment, otlp: false, retain: false, history: None }, context.ct).await,
                     (EnvironmentResource::State, Target::Named(environment)) => self.read(Inspect { environment }, context.ct).await,
                     (EnvironmentResource::Backups, Target::Named(environment)) => self.read(BackupList { environment, database: None }, context.ct).await,
                     (EnvironmentResource::State | EnvironmentResource::Backups, Target::Local) => Err(invalid("a named environment is required")),

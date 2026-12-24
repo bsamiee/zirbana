@@ -1,63 +1,68 @@
 use core::assert_matches;
 
+use docker_credential::CredentialRetrievalError;
 use rstest::rstest;
-use secrecy::ExposeSecret;
-use serde_json::error::Category;
-use zirbana_registry::credentials::{CredentialError, InvalidCredential, InvalidHost};
-use zirbana_registry::{AuthConfig, Host};
+use tempfile::TempDir;
+use zirbana_registry::credentials::InvalidHost;
+use zirbana_registry::{AuthConfig, Credential, Host, RegistryError};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const DOCUMENT: &str = r#"{"auths":{"https://index.docker.io/v1/":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"U2luYmFkOnNldmVuOnZveWFnZXM="},"quay.io":{}},"psFormat":"table"}"#;
+
+fn stated(document: &str) -> AuthConfig { AuthConfig { document: Some(document.into()), ..AuthConfig::default() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn docker_s_own_form_gives_each_host_its_user_and_token() -> Result<(), Box<dyn core::error::Error>> {
-    let text = r#"{"auths":{"https://index.docker.io/v1/":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"U2luYmFkOnNldmVuOnZveWFnZXM="}}}"#;
-    let (held, hub, ghcr) = (text.parse::<AuthConfig>()?, Host::DOCKER_HUB, "ghcr.io".parse::<Host>()?);
-    let read = held.auths.iter().map(|(host, credential)| (host, credential.user(), credential.token().expose_secret())).collect::<Vec<_>>();
-    assert_eq!(read, [(&hub, Some("Aladdin"), "open sesame"), (&ghcr, Some("Sinbad"), "seven:voyages")]);
+#[rstest]
+#[case::docker_hub(Host::DOCKER_HUB, Some(Credential::Password("Aladdin".to_owned(), "open sesame".into())))]
+#[case::token_with_a_colon("ghcr.io".parse()?, Some(Credential::Password("Sinbad".to_owned(), "seven:voyages".into())))]
+#[case::entry_docker_login_leaves_empty("quay.io".parse()?, None)]
+#[case::host_with_no_entry("registry.example".parse()?, None)]
+#[tokio::test]
+async fn docker_s_own_form_gives_each_host_its_user_and_token(#[case] host: Host, #[case] expected: Option<Credential>) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(stated(DOCUMENT).find(&host).await?.map(|held| held.credential), expected, "{host}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_identity_token_stays_distinct_from_a_password() -> Result<(), Box<dyn core::error::Error>> {
+    let held = stated(r#"{"auths":{"team.azurecr.io":{"auth":"MDAwMDAwMDA6","identitytoken":"refresh"}}}"#).find(&"team.azurecr.io".parse()?).await?;
+    assert_eq!(held.map(|held| held.credential), Some(Credential::Identity("refresh".into())));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_stated_document_precedes_the_file_docker_login_writes() -> Result<(), Box<dyn core::error::Error>> {
+    let home = TempDir::new()?;
+    let file = home.path().join("config.json");
+    let (hub, ghcr) = (Host::DOCKER_HUB, "ghcr.io".parse::<Host>()?);
+    let config = AuthConfig { file: Some(file.clone()), ..stated(r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#) };
+    assert_eq!(config.find(&hub).await?, None, "an absent file holds no credential");
+    fs_err::write(&file, DOCUMENT)?;
+    let expected = Some(Credential::Password("Aladdin".to_owned(), "open sesame".into()));
+    let found = async |host| Ok::<_, RegistryError>(config.find(host).await?.map(|held| held.credential));
+    assert_eq!((found(&ghcr).await?, found(&hub).await?), (expected.clone(), expected), "the document answers for its own host and the file for the rest");
     Ok(())
 }
 
 #[rstest]
-#[case::creds_store_beside_auths(r#"{"auths":{},"credsStore":"desktop"}"#, "credsStore")]
-#[case::credential_helper_beside_auths(r#"{"auths":{},"credHelpers":{"ghcr.io":"desktop"}}"#, "credHelpers")]
-#[case::two_keys_of_one_host(r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuOnNlc2FtZQ=="}}}"#, "auths")]
-fn unsupported_credential_sources_and_duplicate_hosts_report_their_wire_paths(#[case] text: &str, #[case] path: &str) {
-    assert_matches!(text.parse::<AuthConfig>(), Err(CredentialError::Document { path: at, category: Category::Data }) if at.to_string() == path, "{text}");
+#[case::no_colon(r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbg=="}}}"#, CredentialRetrievalError::CredentialDecodingError)]
+#[case::no_base64(r#"{"auths":{"ghcr.io":{"auth":"Aladdin:open sesame"}}}"#, CredentialRetrievalError::CredentialDecodingError)]
+#[case::no_utf8(r#"{"auths":{"ghcr.io":{"auth":"//46/Q=="}}}"#, CredentialRetrievalError::CredentialDecodingError)]
+#[case::helper_that_is_not_installed(r#"{"credHelpers":{"ghcr.io":"zirbana-fixture-absent"}}"#, CredentialRetrievalError::HelperCommunicationError)]
+#[case::text_that_is_no_document(r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#, CredentialRetrievalError::ConfigReadError)]
+#[tokio::test]
+async fn a_credential_that_cannot_be_read_names_its_registry_and_not_the_text(#[case] document: &str, #[case] reason: CredentialRetrievalError) -> Result<(), Box<dyn core::error::Error>> {
+    let refused = stated(document).find(&"ghcr.io".parse()?).await;
+    assert_matches!(&refused, Err(RegistryError::Credential { host, source }) if host.to_string() == "ghcr.io" && *source == reason, "{document}");
+    assert!(!format!("{refused:?}").contains("sesame"), "the failure keeps the secret out");
+    Ok(())
 }
 
 #[rstest]
-#[case::docker_hub_by_its_registry("docker.io")]
 #[case::host_with_a_scheme("https://ghcr.io")]
-fn an_entry_keyed_by_no_registry_host_is_refused_as_written(#[case] key: &str) {
-    let text = format!(r#"{{"auths":{{"{key}":{{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}}}}"#);
-    let want = vec![(key.to_owned(), InvalidCredential::Host(InvalidHost(key.to_owned())))];
-    assert_matches!(text.parse::<AuthConfig>(), Err(CredentialError::Entries(refused)) if Vec::from(refused.clone()) == want, "{text}");
-}
-
-#[rstest]
-#[case::no_colon("QWxhZGRpbg==", InvalidCredential::Pair)]
-#[case::empty_user("OnBhc3M=", InvalidCredential::Pair)]
-#[case::empty_token("dXNlcjo=", InvalidCredential::Pair)]
-#[case::no_base64("Aladdin:open sesame", InvalidCredential::Base64)]
-#[case::no_utf8("//46/Q==", InvalidCredential::Utf8)]
-fn an_auth_that_is_no_user_and_token_is_refused_by_its_key(#[case] auth: &str, #[case] reason: InvalidCredential) {
-    let text = format!(r#"{{"auths":{{"ghcr.io":{{"auth":"{auth}"}}}}}}"#);
-    assert_matches!(text.parse::<AuthConfig>(), Err(CredentialError::Entries(refused)) if Vec::from(refused.clone()) == vec![("ghcr.io".to_owned(), reason)], "{text}");
-}
-
-#[test]
-fn every_refused_entry_is_named_where_another_is_held() {
-    let text = r#"{"auths":{"docker.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"QWxhZGRpbg=="},"quay.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#;
-    let want = vec![("docker.io".to_owned(), InvalidCredential::Host(InvalidHost("docker.io".to_owned()))), ("ghcr.io".to_owned(), InvalidCredential::Pair)];
-    assert_matches!(text.parse::<AuthConfig>(), Err(CredentialError::Entries(refused)) if Vec::from(refused.clone()) == want, "{text}");
-}
-
-#[test]
-fn invalid_entries_report_only_the_kind_of_error_and_the_path() {
-    let first = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
-    let second = r#"{"auths":{"ghcr.io":"Sinbad:seven voyages"}}"#.parse::<AuthConfig>();
-    assert_matches!((first, second), (
-        Err(first @ CredentialError::Document { category: Category::Data, .. }),
-        Err(second @ CredentialError::Document { category: Category::Data, .. })
-    ) if first.to_string() == second.to_string() && first.to_string().ends_with("at `auths.ghcr.io`"));
+#[case::upper_case("GHCR.io")]
+fn text_that_is_no_registry_host_is_refused_as_written(#[case] text: &str) {
+    assert_eq!(text.parse::<Host>(), Err(InvalidHost(text.to_owned())));
 }
