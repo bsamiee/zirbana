@@ -10,5 +10,5 @@ CREATE TABLE IF NOT EXISTS delivery (
     UNIQUE (topic, item, destination)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS delivery_pending
-    ON delivery (topic, destination, sequence) WHERE NOT settled;
+CREATE INDEX IF NOT EXISTS delivery_destination
+    ON delivery (topic, destination, sequence);

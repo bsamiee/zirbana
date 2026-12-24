@@ -175,7 +175,12 @@ async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<(), 
         "
         DELETE FROM telemetry_batch WHERE sequence IN (
             SELECT sequence FROM retention CROSS JOIN telemetry_batch AS batch ON signal = subject AND received < ?1 - age
-            WHERE NOT EXISTS (SELECT 1 FROM delivery WHERE topic = 'telemetry' AND item = json_array(signal, batch.sequence) AND NOT settled)
+            WHERE NOT EXISTS (
+                    SELECT 1 FROM delivery AS owed WHERE topic = 'telemetry' AND item = json_array(signal, batch.sequence) AND NOT settled AND ?1 - age <= (
+                        SELECT latest.received FROM delivery AS named JOIN telemetry_batch AS latest ON latest.sequence = named.item ->> 1
+                        WHERE (named.topic, named.destination) = (owed.topic, owed.destination) ORDER BY named.sequence DESC LIMIT 1
+                    )
+                )
                 AND NOT EXISTS (
                     SELECT 1 FROM telemetry_record AS record JOIN telemetry_error AS error ON error.record = record.id
                     WHERE record.batch = batch.sequence AND at = (SELECT min(at) FROM telemetry_error WHERE identity = error.identity)
@@ -203,7 +208,6 @@ impl TelemetryStore {
         ZlibEncoder::new(plain.as_slice(), Compression::default()).read_to_end(&mut payload).map_err(sqlx::Error::Io)?;
         let (signal, identity) = (Text(batch.signal()), identity.map(Text));
         let mut transaction = writer.begin().await?;
-        evict(&mut transaction, received).await?;
         sqlx::query("DELETE FROM telemetry_batch WHERE (signal, identity) = (?, ?) AND payload <> ?").bind(signal).bind(identity).bind(&payload).execute(&mut *transaction).await?;
         let sequence = sqlx::query_scalar::<_, i64>(
             "
@@ -235,6 +239,7 @@ impl TelemetryStore {
         .bind(identity)
         .execute(&mut *transaction)
         .await?;
+        evict(&mut transaction, received).await?;
         transaction.commit().await?;
         Ok(sequence)
     }

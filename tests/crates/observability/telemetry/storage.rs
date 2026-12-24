@@ -128,6 +128,24 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
 }
 
 #[tokio::test]
+async fn an_owed_batch_outlives_its_age_while_its_destination_is_still_named() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let history = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
+    let at = Timestamp::from_second;
+    history.retain(Signal::Metrics, Duration::from_secs(60), at(0)?).await?;
+    let owed = history.record(&Batch::Metrics(gauge("cart", [(20 * SECOND, 1)])), at(20)?, None, &["shop/production"]).await?;
+    history.record(&Batch::Metrics(gauge("cart", [(21 * SECOND, 1)])), at(21)?, None, &["shop/removed"]).await?;
+    history.record(&Batch::Metrics(gauge("cart", [(22 * SECOND, 1)])), at(22)?, None, &[]).await?;
+    let named = history.record(&Batch::Metrics(gauge("cart", [(200 * SECOND, 1)])), at(200)?, None, &["shop/production"]).await?;
+    history.record(&Batch::Metrics(gauge("cart", [(201 * SECOND, 1)])), at(201)?, None, &[]).await?;
+
+    let page = history.batches(&Query { since: Some(at(0)?), until: Some(at(200)?), ..Query::default() }, at(201)?).await?;
+    let held = page.records.iter().map(|batch| Some(batch.sequence)).collect::<Vec<_>>();
+    assert_eq!(held, [named, owed]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measurement_window() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
     let history = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;

@@ -42,7 +42,8 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 `TelemetryStore` keeps each batch once, compressed, in one SQLite file beside the keys its queries look up.
 
 - Each signal keeps its batches for an age of its own, 7 days by default. `retain` changes it and `retention` reports every age in the file
-- Batches stay past that age while a destination has yet to receive them. The first occurrence of an exception stays while the exception recurs
+- Batches stay past that age while a destination has yet to receive them. Once nothing has been recorded for a destination within the age, what it was owed goes too
+- The first occurrence of an exception stays while the exception recurs
 - Expired batches leave whole, and the file shrinks with them. A full disk fails the write, and the receiver asks its sender to retry
 - `record` names the destinations owed a batch. Repeating an identity with the same content stores and sends nothing
 - `deliver` sends each destination what it is owed, oldest first within a signal
