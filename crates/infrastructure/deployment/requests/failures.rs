@@ -179,7 +179,7 @@ fn state(error: &StateFailure) -> FailureClass {
         StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
         StateFailure::Store(_) => FailureClass::Unavailable,
         StateFailure::Encode(_) => FailureClass::Defect,
-        StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } => FailureClass::Retry,
+        StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } | StateFailure::Arriving { .. } => FailureClass::Retry,
         _ => FailureClass::Refused,
     }
 }

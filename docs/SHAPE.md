@@ -120,19 +120,20 @@ with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as conn, psycopg.R
 
 Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/) use the engine's request types. Reports preserve partial observations and the failures that prevented a complete answer.
 
-| [INDEX] | [OPERATION]                                             | [RESULT]                                                               |
-| :-----: | :------------------------------------------------------ | :--------------------------------------------------------------------- |
-|  [01]   | `up`                                                    | Start a local session and release its transient resources when it ends |
-|  [02]   | `apply`                                                 | Reconcile persistent local services and daemons                        |
-|  [03]   | `plan production`                                       | Observe resources and describe placement, changes and unresolved work  |
-|  [04]   | `apply production`                                      | Plan from current inputs and deploy the definition                     |
-|  [05]   | `connect`, `exec`, `logs`                               | Reach a resource or run a command with app settings                    |
-|  [06]   | `state inspect`, `history`, `repair`, `adopt`, `unlock` | Inspect ownership and releases, adopt machines, repair or unlock state |
-|  [07]   | `rollback`, `destroy`                                   | Review a change, save it with `--out` or execute it with `--apply`     |
-|  [08]   | `backup create`, `backup list`, `backup test`           | Capture, list and rehearse recovery of supported databases             |
-|  [09]   | `cost`, `metrics`, `telemetry`                          | Read provider charges and runtime observations                         |
-|  [10]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit             |
-|  [11]   | `prune`                                                 | Remove what ended sessions, expired containers and unused engines left |
+| [INDEX] | [OPERATION]                                             | [RESULT]                                                                       |
+| :-----: | :------------------------------------------------------ | :----------------------------------------------------------------------------- |
+|  [01]   | `up`                                                    | Start a local session and release its transient resources when it ends         |
+|  [02]   | `apply`                                                 | Reconcile persistent local services and daemons                                |
+|  [03]   | `plan production`                                       | Observe resources and describe placement, changes and unresolved work          |
+|  [04]   | `apply production`                                      | Plan from current inputs and deploy the definition                             |
+|  [05]   | `connect`, `exec`, `logs`                               | Reach a resource or run a command with app settings                            |
+|  [06]   | `state inspect`, `history`, `repair`, `adopt`, `unlock` | Inspect ownership and releases, adopt machines, repair or unlock state         |
+|  [07]   | `state move`, `state share`                             | Move the state of all environments to another store, or change who can read it |
+|  [08]   | `rollback`, `destroy`                                   | Review a change, save it with `--out` or execute it with `--apply`             |
+|  [09]   | `backup create`, `backup list`, `backup test`           | Capture, list and rehearse recovery of supported databases                     |
+|  [10]   | `cost`, `metrics`, `telemetry`                          | Read provider charges and runtime observations                                 |
+|  [11]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit                     |
+|  [12]   | `prune`                                                 | Remove what ended sessions, expired containers and unused engines left         |
 
 For a named environment with published app images (`image(...)`), existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
 

@@ -39,8 +39,8 @@ use self::credentials::{CredentialSets, Secret, credential_variable};
 pub enum AccountError {
     #[error("{target} needs {credential}, which is not set")]
     MissingCredential { target: String, credential: Secret },
-    #[error("{target} needs a usable {credential}, or a login on this computer. The one found gave no access")]
-    Unissued { target: String, credential: Secret, source: Box<object_store::Error> },
+    #[error("{target} needs a usable {credential}, or a login on this computer. The one found gave no access: {reason}")]
+    Unissued { target: String, credential: Secret, reason: String },
     #[error("{target} cannot be opened")]
     Unusable { target: String, source: Box<dyn core::error::Error + Send + Sync> },
     #[error("{target} has no {missing}")]

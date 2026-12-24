@@ -18,8 +18,10 @@ pub enum StateFailure {
     Changed { environment: String, address: String },
     #[error("{subject} {reason}")]
     Conflict { subject: String, reason: String },
-    #[error("the state of `{environment}` moved to {to}")]
+    #[error("the state of `{environment}` moved to {to}. Open it there")]
     Moved { environment: String, to: String },
+    #[error("the state of `{environment}` is still moving from {from}. Run that move again to finish it")]
+    Arriving { environment: String, from: String },
     #[error("{store} writes without checking the stated condition, so it cannot hold a claim")]
     Unconditional { store: String },
     #[error("{at} was written in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or start from an empty store and adopt what exists")]

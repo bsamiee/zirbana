@@ -1,10 +1,17 @@
 use core::num::NonZero;
+use core::str::FromStr;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
+use clap::ValueHint;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_with::DeserializeFromStr;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
+use zirbana::provider::Store;
+use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana_state::Readers;
 
 use super::{Effect, Reply, Request, defined};
 use crate::host::{Host, Run};
@@ -119,5 +126,63 @@ impl Request for Unlock {
 
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::unlock(run, definition.document(), host, self.environment).await?)).await
+    }
+}
+
+#[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
+#[schemars(with = "String", description = r#"`local` for the files of this computer, or a store in JSON as `state` holds it, such as {"aws.s3":{"bucket":"studio-state"}}"#)]
+pub struct StateLocation(pub Option<Store>);
+
+impl FromStr for StateLocation {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let refused = |reason| InvalidValue::new(format!(r#"`{LOCAL}` or a store such as {{"aws.s3":{{"bucket":"studio-state"}}}} ({reason})"#), text);
+        if text == LOCAL { Ok(Self(None)) } else { zirbana::decoding::read(text.as_bytes()).map(|store| Self(Some(store))).map_err(refused) }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Move {
+    #[arg(long, value_name = "STORE", help = r#"The new store as the definition's `state` holds it, such as '{"aws.s3":{"bucket":"studio-state"}}', or local"#)]
+    pub to: StateLocation,
+}
+
+#[async_trait(?Send)]
+impl Request for Move {
+    const NAME: &'static str = "state move";
+    const ABOUT: &'static str = "Move the state of every environment from the declared store to another one and close the old store";
+    const EFFECT: Effect = Effect::Replace;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let (moved, failure) = Box::pin(inspection::transfer(run, definition.document(), host, self.to.0)).await?;
+            reply.send_partial(moved, |_| failure)
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Share {
+    #[arg(value_name = "FILE", value_hint = ValueHint::FilePath, help = "The age recipients of every reader, one on each line, as `age-keygen -y` prints them")]
+    pub readers: PathBuf,
+}
+
+#[async_trait(?Send)]
+impl Request for Share {
+    const NAME: &'static str = "state share";
+    const ABOUT: &'static str = "Seal the state of every environment, and the plans saved after it, to the readers in a file";
+    const EFFECT: Effect = Effect::Replace;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        let readers = fs_err::tokio::read_to_string(host.root.join(self.readers)).await?.parse::<Readers>()?;
+        defined(lifetime, host, async |run, definition| {
+            let (shared, failure) = Box::pin(inspection::share(run, definition.document(), host, readers)).await?;
+            reply.send_partial(shared, |_| failure)
+        })
+        .await
     }
 }
