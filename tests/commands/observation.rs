@@ -1,12 +1,11 @@
 use core::error::Error;
+use core::time::Duration;
 
-use jiff::Timestamp;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana_telemetry::signals::{Encoding, unix_nanos};
-use zirbana_telemetry::storage::Retention;
-use zirbana_telemetry::{Batch, Signal, TelemetryStore};
+use zirbana_monitoring::MonitoringStore;
+use zirbana_monitoring::probes::{Answer, Check, Failure, ProbeIdentity};
 
 use super::{Process, engine};
 
@@ -23,10 +22,7 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
                 .args(args),
         )?;
         assert_eq!((ExitCode::try_from(output.status), output.stderr.as_slice()), (Ok(ExitCode::Ok), b"".as_slice()), "{args:?}");
-        let mut report: serde_json::Map<String, Value> = zirbana::decoding::read(&output.stdout)?;
-        let evaluated: Timestamp = serde_path_to_error::deserialize(report.remove("evaluated_at").ok_or("the report omitted its evaluation time")?)?;
-        assert!(evaluated >= through.parse()?, "a historical objective was evaluated at {evaluated}");
-        Ok(Value::Object(report))
+        Ok(zirbana::decoding::read(&output.stdout)?)
     };
     let probe = json!({ "name": "health", "location": "external", "namespace": "shop", "environment": "production" });
     assert_eq!(
@@ -48,18 +44,20 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
     );
 
     let (began, recovered) = ("2001-03-27T19:49:00Z", "2001-03-27T19:50:00Z");
-    let attribute = |key: &str, value: &str| json!({"key": key, "value": {"stringValue": value}});
-    let logs = [(began, "external", Some("503")), (recovered, "external", None), ("2001-03-27T19:51:00Z", "internal", Some("timeout"))]
-        .into_iter()
-        .map(|(at, location, failure)| {
-            let attributes = core::iter::once(attribute("probe.location", location)).chain(failure.map(|cause| attribute("error.type", cause))).collect::<Vec<_>>();
-            Ok::<_, jiff::Error>(json!({"timeUnixNano": unix_nanos(at.parse()?).to_string(), "eventName": "probe.http", "attributes": attributes}))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let identity = [attribute("service.namespace", "shop"), attribute("service.name", "health"), attribute("deployment.environment.name", "production")];
-    let request = json!({"resourceLogs": [{"resource": {"attributes": identity}, "scopeLogs": [{"logRecords": logs}]}]});
-    let batch = Batch::decode(Signal::Logs, Encoding::Json, &serde_json::to_vec(&request)?).map_err(std::io::Error::other)?;
-    TelemetryStore::open(&path, Retention::default()).await?.record(&batch, Timestamp::now(), None).await?;
+    let store = MonitoringStore::open(&path).await?;
+    for (at, location, failure) in [(began, "external", Some("503")), (recovered, "external", None), ("2001-03-27T19:51:00Z", "internal", Some("timeout"))] {
+        let identity = ProbeIdentity { namespace: "shop", environment: "production", name: "health", location };
+        let failure = failure.map(|kind| Failure { kind: kind.to_owned(), message: String::new() });
+        store
+            .record_check(&Check {
+                probe: identity,
+                endpoint: "https://shop.example/health".to_owned(),
+                started: at.parse()?,
+                elapsed: Duration::from_millis(8),
+                answer: Answer { failure, ..Answer::default() },
+            })
+            .await?;
+    }
 
     let uncertain = objective(&["--target", "0.75", "--window", "4m"])?;
     assert_eq!(

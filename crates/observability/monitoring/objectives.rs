@@ -1,12 +1,16 @@
+use core::fmt;
 use core::ops::{Range, RangeInclusive};
+use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use jiff::Timestamp;
+use jiff::fmt::friendly::SpanPrinter;
+use jiff::{Span, SpanRelativeTo, Timestamp};
 use serde::Serialize;
 
+use crate::alerts::{Alert, AlertIdentity};
 use crate::errors::InvalidSetting;
-use crate::probes::CheckResult;
+use crate::probes::{CheckResult, ProbeIdentity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,7 +23,9 @@ pub struct ServiceLevelObjective {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ObjectiveReport {
+pub struct ObjectiveReport<'probe> {
+    pub probe: ProbeIdentity<'probe>,
+    pub through: Timestamp,
     pub target: f64,
     pub window: Duration,
     pub interval: Duration,
@@ -46,14 +52,31 @@ pub struct Outage {
     pub causes: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AlertRule {
+    pub name: String,
     pub budget: f64,
-    pub long: Duration,
     pub short: Duration,
+    pub long: Duration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+impl FromStr for AlertRule {
+    type Err = InvalidSetting;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let refused = || InvalidSetting::new("alert", format!("`{text}` is no name=budget:short-window:long-window, such as page=0.02:5m:1h"));
+        let (name, windows) = text.split_once('=').filter(|(name, _)| !name.is_empty()).ok_or_else(refused)?;
+        let [budget, short, long] = windows.split(':').collect::<Vec<_>>().try_into().map_err(|_| refused())?;
+        let window = |stated: &str| stated.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).and_then(Duration::try_from).map_err(|_| refused());
+        Ok(Self { name: name.to_owned(), budget: budget.parse().map_err(|_| refused())?, short: window(short)?, long: window(long)? })
+    }
+}
+
+impl fmt::Display for AlertRule {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}={}:{}:{}", self.name, self.budget, shown(self.short), shown(self.long)) }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AlertState {
     pub rule: AlertRule,
     pub limit: f64,
@@ -89,15 +112,21 @@ impl ServiceLevelObjective {
         let objective = Self { target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
         (0.0 < target && target < 1.0).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
         (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
-        objective.alerts.iter().try_for_each(|AlertRule { budget, short, long }| {
+        objective.alerts.iter().try_for_each(|AlertRule { name, budget, short, long }| {
             [interval, *short, *long, window]
                 .is_sorted()
-                .ok_or_else(|| InvalidSetting::new("alert", format!("has windows {short:?} and {long:?} out of order between {interval:?} and {window:?}")))?;
+                .ok_or_else(|| InvalidSetting::new("alert", format!("{name} has windows {} and {} out of order between {} and {}", shown(*short), shown(*long), shown(interval), shown(window))))?;
             let maximum = f64::from(objective.interval.count(*long)) / (f64::from(objective.interval.count(window)) * objective.error_budget());
-            (0.0 < *budget && *budget <= 1.0 && *budget < maximum).ok_or_else(|| InvalidSetting::new("alert", format!("spends {budget} of the budget, where {long:?} spends less than {maximum}")))
+            (0.0 < *budget && *budget <= 1.0 && *budget < maximum)
+                .ok_or_else(|| InvalidSetting::new("alert", format!("{name} spends {budget} of the budget, where {} spends less than {maximum}", shown(*long))))
         })?;
+        let names = objective.alerts.iter().map(|rule| &rule.name).collect::<BTreeSet<_>>();
+        (names.len() == objective.alerts.len()).ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
         Ok(objective)
     }
+
+    #[must_use]
+    pub const fn window(&self) -> Duration { self.window }
 
     #[must_use]
     pub fn range(&self, through: Timestamp) -> RangeInclusive<Timestamp> {
@@ -107,16 +136,14 @@ impl ServiceLevelObjective {
         time(start)..=time(end - 1)
     }
 
-    pub fn evaluate(&self, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport {
+    pub fn evaluate<'probe>(&self, probe: ProbeIdentity<'probe>, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport<'probe> {
         let intervals = self.interval.count(self.window);
         let origin = self.interval.index(through) - i128::from(intervals);
         let mut results = results
             .into_iter()
             .filter_map(|result| u32::try_from(self.interval.index(result.started) - origin).ok().filter(|index| *index < intervals).map(|index| (index, result)))
             .collect::<Vec<_>>();
-        results.sort_unstable_by(|(left_index, left), (right_index, right)| {
-            (left_index, left.failure.is_none(), left.started, left.failure.as_deref()).cmp(&(right_index, right.failure.is_none(), right.started, right.failure.as_deref()))
-        });
+        results.sort_by_key(|(index, result)| (*index, result.failure.is_none(), result.started));
         results.dedup_by_key(|(index, _)| *index);
         let measure = |range: Range<u32>| {
             let edge = |bound| results.partition_point(|(index, _)| *index < bound);
@@ -149,11 +176,13 @@ impl ServiceLevelObjective {
                     [Some(true), _] | [_, Some(true)] => Some(false),
                     _ => None,
                 };
-                AlertState { rule: *rule, limit, burn_rate: self.burn_rate(long).min(self.burn_rate(short)), long, short, firing }
+                AlertState { rule: rule.clone(), limit, burn_rate: self.burn_rate(long).min(self.burn_rate(short)), long, short, firing }
             })
             .collect();
         let measured = recent(self.window);
         ObjectiveReport {
+            probe,
+            through,
             target: self.target,
             window: self.window,
             interval: self.interval.0,
@@ -171,6 +200,12 @@ impl ServiceLevelObjective {
     fn error_budget(&self) -> f64 { 1.0 - self.target }
 }
 
+impl ObjectiveReport<'_> {
+    pub fn alerts(&self) -> impl Iterator<Item = Alert<&Self>> {
+        self.alerts.iter().map(move |state| Alert { identity: AlertIdentity { rule: state.rule.name.clone(), subject: self.probe.into() }, firing: state.firing, evidence: self })
+    }
+}
+
 impl Availability {
     #[must_use]
     pub const fn unobserved(self) -> u32 { self.expected.saturating_sub(self.available.saturating_add(self.failed)) }
@@ -183,5 +218,32 @@ impl Availability {
     fn meets(self, floor: f64) -> Option<bool> {
         let [proven, possible] = [self.available, self.expected - self.failed].map(|count| f64::from(count) / f64::from(self.expected) >= floor);
         (proven == possible).then_some(proven)
+    }
+}
+
+// --- [PRESENTATION]
+
+pub(crate) fn shown(length: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&length) }
+
+impl fmt::Display for ObjectiveReport<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let decided = |state, held, missed| match state {
+            Some(true) => held,
+            Some(false) => missed,
+            None => "undetermined",
+        };
+        let met = decided(self.met, "met", "missed");
+        writeln!(out, "{} through {} · objective {:.3}% {met} over {}", self.probe, self.through, 100.0 * self.target, shown(self.window))?;
+        writeln!(out, "{} available, {} failed, {} unobserved", self.measured.available, self.measured.failed, self.measured.unobserved())?;
+        self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", 100.0 * availability))?;
+        self.outages.iter().try_for_each(|outage| {
+            write!(out, "Outage from {}", outage.began)?;
+            outage.recovered.iter().try_for_each(|recovered| write!(out, " through {recovered}"))?;
+            outage.causes.iter().try_for_each(|cause| write!(out, " · {cause}"))?;
+            writeln!(out)
+        })?;
+        self.alerts.iter().try_for_each(|AlertState { rule, burn_rate, firing, .. }| {
+            writeln!(out, "Alert {} over {} and {} · {} · burn {burn_rate:.2}×", rule.name, shown(rule.short), shown(rule.long), decided(*firing, "firing", "clear"))
+        })
     }
 }

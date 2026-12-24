@@ -108,7 +108,6 @@ zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true
 zirbana-state.workspace = true
-zirbana-telemetry = { workspace = true, features = ["prometheus"] }
 zirbana-valkey.workspace = true
 
 [lints]
