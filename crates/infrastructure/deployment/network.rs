@@ -95,7 +95,7 @@ impl<'deployment> Topology<'deployment> {
         let instance = vpc.read().await?;
         let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref(), ingress));
         let policies = Validated::from(policies.0).map3(policies.1.into(), policies.2.into(), |nat, peerings, internet_access| (nat, peerings, internet_access));
-        let (nat, peerings, internet_access) = policies.ok().map_err(DeploymentError::from)?;
+        let (nat, peerings, internet_access) = policies.ok()?;
         let retirements = state.map_or_default(|state| routes::undeclared(self.environment, &vpc, state));
         let (mut subnets, mut routes) = (BTreeMap::new(), BTreeMap::new());
         for subnet in &declared.subnets {

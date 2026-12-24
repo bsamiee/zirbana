@@ -31,7 +31,6 @@ pub(crate) struct Operator<'project> {
     pub project: Project,
     pub held: Secrets,
     pub missing: Vec<String>,
-    pub native: bool,
     pub accounts: Accounts,
 }
 
@@ -45,7 +44,7 @@ impl<'project> Operator<'project> {
                 None => (checkout(&document.backend, &host.root), (Secrets::default(), Vec::new(), false)),
             };
             let accounts = Accounts::new(&held.names, native);
-            Ok(Self { document, environment, host, project, held, missing, native, accounts })
+            Ok(Self { document, environment, host, project, held, missing, accounts })
         })
         .await
     }
@@ -70,7 +69,7 @@ impl<'project> Operator<'project> {
         released(claim, outcome).await
     }
 
-    pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.project, named, &self.accounts, &self.held.names) }
+    pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names) }
 
     pub(crate) async fn docker(&self, machine: Option<&Name>, state: &Snapshot) -> Result<Docker, DeploymentError> {
         match self.environment.zip(machine) {

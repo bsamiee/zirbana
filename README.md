@@ -76,8 +76,8 @@ export GUESTBOOK_HOST=203.0.113.7 GUESTBOOK_USER=root
 export ZIRBANA_MACHINE_WEB_KEY="$(cat ~/.ssh/id_ed25519)"
 zirbana plan production
 zirbana apply production
-zirbana logs api.web production --tail 20
-zirbana connect api.db production
+zirbana logs app:api/process:web production --tail 20
+zirbana connect app:api/database:db production
 ```
 
 SSH users need Docker access or passwordless `sudo`. This example keeps deployment state in the operator’s home directory. Teams can select a dedicated remote state bucket. See [the CLI](cli/README.md) for deployment, recovery and removal.

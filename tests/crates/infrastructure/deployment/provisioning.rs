@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 use zirbana::decoding::read;
+use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
@@ -48,7 +49,7 @@ const CREATED: Timestamp = Timestamp::constant(1_795_592_607, 0);
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Config {
-    #[serde(rename = "user.owner")]
+    #[serde(rename = "user.owning-request")]
     owner: Uuid,
     size: String,
 }
@@ -111,6 +112,10 @@ impl Incus {
                 self.volume.answer()
             }
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Reply::Absent.answer(),
+            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=2") => match &self.volume {
+                Reply::Found(volume) => incus::found(&json!([volume])),
+                held => held.answer(),
+            },
             (Method::GET, _) => incus::refused(StatusCode::NOT_IMPLEMENTED, "Unexpected read"),
             (change, _) => {
                 let receipt = self.operation.filter(|_| self.writes.is_empty());
@@ -229,11 +234,11 @@ impl Studio {
 #[track_caller]
 fn failure(result: Result<Applied, DeploymentError>, target: &OperationTarget) -> Result<DeploymentError, Box<dyn Error>> {
     match result {
-        Err(DeploymentError::At { subject, source }) => {
-            let resource = match subject.segments() {
+        Err(DeploymentError::At { subject: Subject::Declared(address), source }) => {
+            let resource = match address.segments() {
                 [Segment::Disk(name)] => OperationTarget::Disk(name.clone()),
                 [Segment::Snapshot(name)] => OperationTarget::Snapshot(name.clone()),
-                _ => return Err(format!("{subject} is neither a disk nor a snapshot").into()),
+                _ => return Err(format!("{address} is neither a disk nor a snapshot").into()),
             };
             assert_eq!(&resource, target, "{source:?}");
             Ok(*source)

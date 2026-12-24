@@ -31,7 +31,7 @@ Sessions can reuse compatible durable resources while holding their dependencies
 
 Planned source synchronization starts with a development image containing the app's dependencies. A source edit reloads or restarts the processes that read it. A dependency or build input change produces a new image. A failed rebuild preserves the prior runnable process where possible and prints the build result. Changes to the definition use the same resolution and dependency relationships as apply.
 
-`zirbana exec <app> -- <command>` runs on the laptop with the app's connection values and holds missing dependencies for the command's lifetime. Stdout and stderr retain their separate streams. The exit status comes from the command, and completion closes its session even when descendants keep a descriptor open.
+`zirbana exec app:<name> -- <command>` runs on the laptop with the app's connection values and holds missing dependencies for the command's lifetime. Stdout and stderr retain their separate streams. The exit status comes from the command, and completion closes its session even when descendants keep a descriptor open.
 
 ## [03]-[CHECKOUTS]
 
@@ -41,7 +41,6 @@ Each checkout has independent ports, containers, service names, volumes and cred
 - Use the service move contract for local supplier changes or explicitly request a separate empty service
 - Use the checkout's recorded Docker daemon for apply, development sessions and removal. Set `DOCKER_HOST` if its socket changes
 - Retire checkout workloads and list retained volumes on removal. Prune keeps records when volume listings are incomplete
-- Resume a legacy checkout with its original Docker daemon. Use a separate checkout to start with fresh state
 - Recover a moved checkout's local ownership by moving its recorded identity
 
 ## [04]-[FIXTURES]
@@ -63,4 +62,4 @@ Templates key by service version and effective schema, extensions and settings. 
 
 Local lease processes track holders by connection and allocations by handle. Exit or disconnection releases that holder's references. Transient cleanup begins after the last release. Allocations that finish after cancellation return to their owner for release. Retain identity for failed releases. Delete transient allocations only after observing release or expiry.
 
-Linux uses Docker Engine through a configured or local socket. macOS uses the selected Docker Engine or an engine-managed Lima guest. A managed guest owns its socket, ports and storage, and keeps existing user-managed guests separate. Changes to CPU, memory or engine version report workloads that stop for a restart. Readiness on a Mac includes reachability through the guest's forwarded endpoint.
+Linux uses Docker Engine through a configured or local socket. macOS uses the selected Docker Engine or an engine-managed Lima guest. A managed guest owns its socket, ports and storage, and keeps existing user-managed guests separate. Changes to its CPU, memory, engine version or scripts report workloads that stop for a restart. Readiness on a Mac includes reachability through the guest's forwarded endpoint.

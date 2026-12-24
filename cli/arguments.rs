@@ -2,25 +2,26 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand, ValueHint};
+use clap::error::ErrorKind;
+use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueHint};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use jiff::{SignedDuration, Timestamp};
 use zirbana::app::process::Ready;
 use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::host::STARTED;
-use zirbana_deployment::requests::{
-    Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, Generate, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport, Repair,
-    Request, Retention, Review, Revisions, Rollback, Unlock,
-};
+use zirbana_deployment::requests::{Connect, Exec, Logs, Request, Visitor, each};
 use zirbana_deployment::worker;
 use zirbana_telemetry::receive::Limits;
 
+use crate::commands::serve;
+use crate::errors::CliError;
 use crate::output::Output;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(about = "Plan, deploy and operate a backend from one definition", long_about = None)]
 #[command(name = env!("CARGO_BIN_NAME"), version)]
 pub(crate) struct Arguments {
@@ -50,14 +51,6 @@ pub(crate) struct Project {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct Report<R: Args> {
-    #[command(flatten)]
-    pub(crate) request: R,
-    #[command(flatten)]
-    pub(crate) format: Format,
-}
-
-#[derive(Debug, Args)]
 pub(crate) struct Format {
     #[arg(long, global = true, help = "Print each result as compact JSON")]
     json: bool,
@@ -69,46 +62,24 @@ impl From<Format> for Output {
 
 // --- [COMMANDS]
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 #[command(about = "Each command of the engine", long_about = None)]
 pub(crate) enum Command {
     #[command(about = "Run apps and their services locally until interrupted")]
     Up,
-    #[command(about = Generate::ABOUT)]
-    Generate(Report<Generate>),
+    #[command(flatten)]
+    Request(Requested),
+    #[command(about = Connect::ABOUT)]
+    Connect(Connect),
+    #[command(about = Logs::ABOUT)]
+    Logs(Logs),
+    #[command(about = Exec::ABOUT)]
+    Exec(Exec),
     #[command(about = "Print the evaluated definition as JSON")]
     Config {
         #[arg(long, help = "Print the engine's definition schema")]
         schema: bool,
     },
-    #[command(about = Plan::ABOUT)]
-    Plan(Report<Plan>),
-    #[command(about = Apply::ABOUT)]
-    Apply(Report<Apply>),
-    #[command(about = Review::<Rollback>::ABOUT)]
-    Rollback(Report<Review<Rollback>>),
-    #[command(about = Review::<Destroy>::ABOUT)]
-    Destroy(Report<Review<Destroy>>),
-    #[command(about = Connect::ABOUT)]
-    Connect(Connect),
-    #[command(about = Logs::ABOUT)]
-    Logs(Logs),
-    #[command(about = Daemon::ABOUT)]
-    Daemon(Report<Daemon>),
-    #[command(about = Exec::ABOUT)]
-    Exec(Exec),
-    #[command(subcommand, about = "Inspect and recover named deployment state")]
-    State(State),
-    #[command(subcommand, about = "Archive PostgreSQL databases and test their recovery")]
-    Backup(Backup),
-    #[command(about = Delivery::ABOUT)]
-    Delivery(Report<Delivery>),
-    #[command(about = Metrics::ABOUT)]
-    Metrics(Report<Metrics>),
-    #[command(subcommand, about = "Collect, query and explore deployment telemetry")]
-    Telemetry(Telemetry),
-    #[command(about = Cost::ABOUT)]
-    Cost(Report<Cost>),
     #[command(about = "Renew active lifetimes and remove expired resources and abandoned sessions")]
     Prune {
         #[arg(long, help = "Prune the engine's system folder instead of the user's")]
@@ -120,44 +91,69 @@ pub(crate) enum Command {
     Internal(Internal),
 }
 
-#[derive(Debug, Subcommand)]
-pub(crate) enum State {
-    #[command(about = Inspect::ABOUT)]
-    Inspect(Report<Inspect>),
-    #[command(about = Revisions::ABOUT)]
-    History(Report<Revisions>),
-    #[command(about = Repair::ABOUT)]
-    Repair(Report<Repair>),
-    #[command(about = Adopt::ABOUT)]
-    Adopt(Report<Adopt>),
-    #[command(about = Unlock::ABOUT)]
-    Unlock(Report<Unlock>),
+pub(crate) struct Requested(pub(crate) Box<dyn FnOnce(Project) -> Result<ExitCode, CliError>>);
+
+impl Subcommand for Requested {
+    fn augment_subcommands(command: clap::Command) -> clap::Command {
+        let groups = [
+            ("daemon", "Inspect and restart installed daemons"),
+            ("state", "Inspect and recover named deployment state"),
+            ("backup", "Archive PostgreSQL databases and test their recovery"),
+            ("telemetry", "Collect, query and explore deployment telemetry"),
+        ];
+        let groups = groups.map(|(name, about)| clap::Command::new(name).about(about).subcommand_required(true).arg_required_else_help(true));
+        Operation::all().into_iter().fold(command.subcommands(groups), |held, Operation { path, about, arguments, .. }| match path.split_once(' ') {
+            Some((group, name)) => held.mut_subcommand(group, |group| group.subcommand(arguments(clap::Command::new(name).about(about)))),
+            None => held.subcommand(arguments(clap::Command::new(path).about(about))),
+        })
+    }
+
+    fn augment_subcommands_for_update(command: clap::Command) -> clap::Command { Self::augment_subcommands(command) }
+
+    fn has_subcommand(name: &str) -> bool { Operation::all().iter().any(|operation| operation.path.split(' ').next() == Some(name)) }
 }
 
-#[derive(Debug, Subcommand)]
-pub(crate) enum Backup {
-    #[command(about = BackupCreate::ABOUT)]
-    Create(Report<BackupCreate>),
-    #[command(about = BackupList::ABOUT)]
-    List(Report<BackupList>),
-    #[command(about = BackupTest::ABOUT)]
-    Test(Report<BackupTest>),
+impl FromArgMatches for Requested {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let selected = |operation: Operation| Some((operation.read)(operation.path.split(' ').try_fold(matches, |held, name| held.subcommand_matches(name))?));
+        Operation::all().into_iter().find_map(selected).unwrap_or_else(|| Err(clap::Error::new(ErrorKind::MissingSubcommand)))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> { Self::from_arg_matches(matches).map(|selected| *self = selected) }
 }
 
-#[derive(Debug, Subcommand)]
-pub(crate) enum Telemetry {
-    #[command(about = Query::ABOUT)]
-    Query(Box<Report<Query>>),
-    #[command(about = Probe::ABOUT)]
-    Probe(Box<Report<Probe>>),
-    #[command(about = Objective::ABOUT)]
-    Slo(Box<Report<Objective>>),
-    #[command(about = "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver")]
-    Serve(Serve),
-    #[command(about = ReleaseImport::ABOUT)]
-    Releases(Report<ReleaseImport>),
-    #[command(about = Retention::ABOUT)]
-    Retention(Report<Retention>),
+struct Operation {
+    path: &'static str,
+    about: &'static str,
+    arguments: fn(clap::Command) -> clap::Command,
+    read: Box<dyn Fn(&ArgMatches) -> Result<Requested, clap::Error>>,
+}
+
+impl Operation {
+    fn new<A: Args + 'static>(path: &'static str, about: &'static str, run: fn(Project, A) -> Result<ExitCode, CliError>) -> Self {
+        let read = move |matches: &ArgMatches| A::from_arg_matches(matches).map(|arguments| Requested(Box::new(move |project| run(project, arguments))));
+        Self { path, about, arguments: A::augment_args, read: Box::new(read) }
+    }
+
+    fn all() -> Vec<Self> {
+        let mut listed = Listed(vec![Self::new("telemetry serve", "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver", serve::telemetry)]);
+        each(&mut listed);
+        listed.0
+    }
+}
+
+struct Listed(Vec<Operation>);
+
+impl Visitor for Listed {
+    fn visit<R: Request>(&mut self) { self.0.push(Operation::new(R::NAME, R::ABOUT, Project::answer::<R>)); }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Report<R: Args> {
+    #[command(flatten)]
+    pub(crate) request: R,
+    #[command(flatten)]
+    pub(crate) format: Format,
 }
 
 #[derive(Debug, Args)]

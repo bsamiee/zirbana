@@ -55,7 +55,7 @@ impl ZoneProvider for Zones {
     }
 
     async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
-        let client = self.client.open(async |credentials| ResourceRecordSets::builder().with_credentials(credentials).build().await).await?;
+        let client = self.client.open(ResourceRecordSets::builder()).await?;
         let names = keys.iter().map(|key| key.name.to_ascii()).collect::<BTreeSet<_>>();
         let lists = names.into_iter().map(|name| items(client.list().set_project(&self.project).set_managed_zone(&zone.id).set_name(name).by_item()).try_collect::<Vec<_>>());
         let rows = join_all(lists).await.into_iter().collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS record sets"))?;
@@ -94,16 +94,16 @@ impl ZoneProvider for Zones {
         match optional(answer, "read the Cloud DNS change")?.map(|change| change.status) {
             None => Ok(Progress::Expired),
             Some(Some(Status::Done)) => Ok(Progress::Finished),
-            Some(Some(Status::Pending)) => Ok(Progress::Pending),
+            Some(Some(Status::Pending)) => Ok(Progress::Pending { after: None }),
             Some(status) => Err(ProviderError::sdk(PROVIDER, "read the Cloud DNS change")(format!("{id} reported {status:?}")).into()),
         }
     }
 }
 
 impl Zones {
-    async fn managed_zones(&self) -> Result<ManagedZones, ProviderError> { self.client.open(async |credentials| ManagedZones::builder().with_credentials(credentials).build().await).await }
+    async fn managed_zones(&self) -> Result<ManagedZones, ProviderError> { self.client.open(ManagedZones::builder()).await }
 
-    async fn changes(&self) -> Result<Changes, ProviderError> { self.client.open(async |credentials| Changes::builder().with_credentials(credentials).build().await).await }
+    async fn changes(&self) -> Result<Changes, ProviderError> { self.client.open(Changes::builder()).await }
 
     fn zone(&self, domain: &str, found: &ManagedZone) -> Result<Zone, ProviderError> {
         let missing = || ProviderError::incomplete(PROVIDER, format_args!("managed zone {}", self.managed_zone));

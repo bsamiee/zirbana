@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use futures::FutureExt;
+use jiff::Timestamp;
 use tokio::net::TcpListener;
 use tokio::signal::unix::SignalKind;
 use zirbana::app::process::Stop;
@@ -28,11 +29,12 @@ pub(super) fn mcp(project: Project) -> Result<ExitCode, CliError> {
     })
 }
 
-pub(super) fn telemetry(project: Project, Serve { history, bind, request_bytes, in_flight, request_timeout, format }: Serve) -> Result<ExitCode, CliError> {
+pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, in_flight, request_timeout, format }: Serve) -> Result<ExitCode, CliError> {
     let host = project.host()?;
     serving(async {
         let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
-        let store = TelemetryStore::open(&history_path(&host, history)).await.map_err(DeploymentError::from)?;
+        let store = TelemetryStore::new(&history_path(&host, history));
+        store.expire(Timestamp::now()).await.map_err(DeploymentError::from)?;
         let listening = |source| CliError::Io { action: Action::Listen, source };
         let listener = TcpListener::bind(bind).await.map_err(listening)?;
         let address = listener.local_addr().map_err(listening)?;

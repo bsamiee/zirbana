@@ -13,4 +13,4 @@ def b2(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreBackbla
         bucket: Provider-assigned bucket name.
         credential: Credential variable prefix for the bucket's account.
     """
-    return cast(zirbana.StoreBackblazeB2, zirbana._values.written("Store", {"bucket": bucket, "credential": credential}, tag="backblaze.b2"))
+    return cast(zirbana.StoreBackblazeB2, zirbana._values.build({"builder":"backblaze.b2","kind":"Store","tag":"backblaze.b2","arguments":["bucket"]}, {"bucket": bucket, "credential": credential}))

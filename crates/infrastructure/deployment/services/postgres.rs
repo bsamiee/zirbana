@@ -34,7 +34,6 @@ use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, ShareRequest};
 use crate::containers::write_file;
 use crate::record::{Instance, InstanceRecord};
-use crate::worker::QueueActivity;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -104,7 +103,7 @@ impl Service for Postgres {
         shares: ServiceShares<'_>,
         before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
-        reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), shares.queue_activity, before).await
+        reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), shares.draining, before).await
     }
 }
 
@@ -181,10 +180,10 @@ fn created<'change>(changes: impl IntoIterator<Item = &'change DatabaseChange>) 
 pub(crate) async fn reconcile(
     target: ServiceTarget<'_>,
     desired: &[DatabaseRequest<'_>],
-    activity: &BTreeMap<String, QueueActivity>,
+    draining: &BTreeSet<String>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
 ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
-    let (plan, work, mut refused) = match review(target, desired, activity).await {
+    let (plan, work, mut refused) = match review(target, desired, draining).await {
         Ok(reviewed) => reviewed,
         Err(failure) => return Ok((BTreeSet::new(), vec![failure])),
     };
@@ -194,11 +193,7 @@ pub(crate) async fn reconcile(
     Ok((created, refused))
 }
 
-async fn review(
-    target: ServiceTarget<'_>,
-    desired: &[DatabaseRequest<'_>],
-    activity: &BTreeMap<String, QueueActivity>,
-) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DeploymentError>), DeploymentError> {
+async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>], draining: &BTreeSet<String>) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DeploymentError>), DeploymentError> {
     let ServiceTarget { stored, bound, .. } = target;
     let server = server(endpoints(stored)?, bound);
     let (open_files, free_bytes) = tokio::join!(open_files(target), free_bytes(target));
@@ -214,10 +209,9 @@ async fn review(
         let recorded_relay = roles.additional.first().is_some_and(|relay| stored.instance.share_secret(relay, Generated::Password).is_some());
         (!wanted.is_empty() || recorded_relay && held.is_some_and(|state| state.is_marked)).then_some((database, roles, wanted, held.is_some()))
     });
-    let empty = &QueueActivity::default();
     let queueing = stream::iter(homes)
         .map(async |(database, roles, wanted, exists)| {
-            queues::plan(&server, roles, wanted, exists, activity.get(database).unwrap_or(empty)).await.map(|work| (database, roles, work)).map_err(|source| Box::new((database.clone(), source)))
+            queues::plan(&server, roles, wanted, exists, draining.contains(database.as_str())).await.map(|work| (database, roles, work)).map_err(|source| Box::new((database.clone(), source)))
         })
         .buffered(bound.get())
         .collect::<Vec<_>>();

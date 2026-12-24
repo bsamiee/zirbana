@@ -21,7 +21,7 @@ use zirbana::machine::Asset;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana::route::Route;
-use zirbana_compute::machines::Receipt;
+use zirbana_accounts::Submission;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_placement::postgres::Installation;
@@ -118,7 +118,7 @@ pub struct Allocation {
     pub immutable_id: Option<String>,
     pub scope: Option<serde_json::Value>,
     pub operation: Option<OperationId>,
-    pub receipt: Option<Receipt>,
+    pub submission: Option<Submission>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,8 +204,6 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub(crate) fn share_owner(&self, share: &str) -> Option<&Address> { self.ownership.as_ref()?.shares.get(share) }
-
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
         match (observed.map(created), self.volume_created_at) {
@@ -269,13 +267,6 @@ pub struct CredentialRequest<'part> {
     pub secrets: &'part [Generated],
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Replaced {
-    pub instance: Name,
-    pub port: NonZero<u16>,
-    pub was: NonZero<u16>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
@@ -326,7 +317,7 @@ pub fn assign_ports<'wanted>(
     wanted: impl IntoIterator<Item = (&'wanted Name, NonZero<u16>)>,
     published: &BTreeSet<NonZero<u16>>,
     refused: &BTreeSet<NonZero<u16>>,
-) -> io::Result<(Record, BTreeSet<Replaced>)> {
+) -> io::Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>)> {
     let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
     let owners = record.instances.iter().flat_map(|(name, held)| held.ports.iter().map(move |(&port, &native)| (native, (name, port)))).into_grouping_map().min();
     let unavailable = owners.keys().chain(published).chain(refused).copied().collect::<BTreeSet<_>>();
@@ -344,7 +335,7 @@ pub fn assign_ports<'wanted>(
         .into_iter()
         .filter_map(|((instance, port), (native, _))| {
             let was = record.instances.entry(instance.clone()).or_default().ports.insert(port, native)?;
-            Some(Replaced { instance: instance.clone(), port, was })
+            Some(((instance.clone(), port), was))
         })
         .collect();
     Ok((record, replaced))

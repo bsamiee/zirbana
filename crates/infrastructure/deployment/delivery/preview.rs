@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,8 +18,9 @@ use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run, released};
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
 use crate::operator::Operator;
-use crate::retirement::{self, Applied, Selection};
-use crate::rollout::Promotion;
+use crate::plan::Proposal;
+use crate::retirement::{self, Selection};
+use crate::rollout::{Applied, Promotion};
 use crate::state::{ClaimStore, Snapshot};
 
 // --- [RECORDS] -------------------------------------------------------------------------
@@ -61,14 +63,12 @@ pub enum PreviewError {
 pub(crate) async fn state(run: &Run, document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, DeploymentError> {
     let index = index(document, environment, repository)?;
     let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?;
-    let (release, previews) = tokio::join!(storage.read(environment), storage.read(&index));
-    let release = release?;
-    let applied = applied_source(&release);
-    let recorded = previews?;
+    let (release, recorded) = tokio::join!(storage.read(environment), storage.read(&index));
+    let (release, recorded) = (release?, recorded?);
     let entries = preview_index(&recorded, repository);
     let generations = entries.iter().map(|(&pull, entry)| (pull, entry.revision)).collect();
-    let active = entries.into_iter().filter_map(|(pull, entry)| entry.active.map(|(active, _)| (pull, active))).collect();
-    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied, previews: active, generations, storage })
+    let previews = entries.into_iter().filter_map(|(pull, entry)| entry.active.map(|(active, _)| (pull, active))).collect();
+    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied: applied_source(&release), previews, generations, storage })
 }
 
 fn applied_source(release: &Snapshot) -> Option<ReleaseSource> {
@@ -87,33 +87,19 @@ struct Entry<'state> {
 }
 
 fn preview_index(state: &Snapshot, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
-    let mut latest = BTreeMap::new();
-    for (id, operation) in state.journal().iter() {
-        let OperationTarget::Preview { repository: origin, pull, environment } = &id.target else { continue };
-        let value = match (*origin == repository, id.action, operation.outcome(), operation.receipts().first()) {
+    let entries = state.journal().iter().filter_map(|(id, operation)| {
+        let OperationTarget::Preview { repository: origin, pull, environment } = &id.target else { return None };
+        let active = match (*origin == repository, id.action, operation.outcome(), operation.receipts().first()) {
             (true, OperationAction::Retire, Some(OperationOutcome::Applied), _) => None,
-            (true, OperationAction::Apply, _, Some(NativeReceipt::Preview { commit, expires, declaration })) => Some((
-                ActivePreview {
-                    template: environment.name().clone(),
-                    preview: Preview { source: ReleaseSource { repository, commit: *commit }, pull: *pull, expires: *expires },
-                    revision: id.revision,
-                },
-                declaration.as_ref(),
-            )),
-            _ => continue,
+            (true, OperationAction::Apply, _, Some(NativeReceipt::Preview { commit, expires, declaration })) => {
+                let preview = Preview { source: ReleaseSource { repository, commit: *commit }, pull: *pull, expires: *expires };
+                Some((ActivePreview { template: environment.name().clone(), preview, revision: id.revision }, declaration.as_ref()))
+            }
+            _ => return None,
         };
-        let observed = Entry { revision: id.revision, at: operation.at(), active: value };
-        match latest.entry(*pull) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(observed);
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) if (observed.at, observed.revision.id) > (entry.get().at, entry.get().revision.id) => {
-                entry.insert(observed);
-            }
-            std::collections::btree_map::Entry::Occupied(_) => (),
-        }
-    }
-    latest
+        Some((*pull, Entry { revision: id.revision, at: operation.at(), active }))
+    });
+    entries.into_grouping_map().max_by_key(|_, entry| (entry.at, entry.revision.id)).into_iter().collect()
 }
 
 // --- [DEPLOYMENT] ----------------------------------------------------------------------
@@ -126,24 +112,20 @@ pub(crate) async fn apply_preview(
     template: &Name,
     preview: Preview,
     basis: Option<Revision>,
-) -> Result<crate::rollout::Applied, DeploymentError> {
+) -> Result<Applied, DeploymentError> {
     let expires = preview.expires;
-    (Timestamp::now() < expires).ok_or(PreviewError::Expired(expires))?;
     let index = index(&document, environment, preview.source.repository)?;
-    let holder = host.claimant(format_args!("preview {environment}"));
-    let claim = storage.open(&index, &holder).await?;
+    let claim = storage.open(&index, &host.claimant(format_args!("preview {environment}"))).await?;
     let result = Box::pin(async {
         let now = Timestamp::now();
-        (now < expires).then_some(()).ok_or(PreviewError::Expired(expires))?;
+        (now < expires).ok_or(PreviewError::Expired(expires))?;
         let state = claim.state();
         let entries = preview_index(&state, preview.source.repository);
         let current = entries.get(&preview.pull);
-        (current.map(|entry| entry.revision) == basis).then_some(()).ok_or(PreviewError::Changed(preview.pull))?;
+        (current.map(|entry| entry.revision) == basis).ok_or(PreviewError::Changed(preview.pull))?;
         if let Some((active, _)) = current.and_then(|entry| entry.active.as_ref()).filter(|(active, _)| active.template != *template) {
-            return Err(DeploymentError::Unsupported {
-                target: template.clone(),
-                reason: format!("pull request {} has an active preview from template {}; retire it before switching templates", preview.pull, active.template),
-            });
+            let reason = format!("pull request {} has an active preview from template {}; retire it before switching templates", preview.pull, active.template);
+            return Err(DeploymentError::Unsupported { target: template.clone(), reason });
         }
         if crate::plan::environment(&document, template)?.routes.iter().any(|route| route.visibility == Visibility::Public)
             && let Some((active, _)) = entries.values().filter_map(|entry| entry.active.as_ref()).find(|(active, _)| active.template == *template && active.preview.pull != preview.pull)
@@ -152,16 +134,12 @@ pub(crate) async fn apply_preview(
         }
         let receipt = NativeReceipt::Preview { commit: preview.source.commit, expires, declaration: Some(declaration) };
         let (target, operation) = scope(&mut document, environment, template, preview, OperationAction::Apply, now)?;
-        let id = current
-            .and_then(|entry| {
-                let id = OperationId { revision: entry.revision, ..operation.clone() };
-                claim.state().journal().get(&id).filter(|prior| prior.receipts().contains(&receipt)).map(|_| id)
-            })
-            .unwrap_or(operation);
+        let resumed = current.map(|entry| OperationId { revision: entry.revision, ..operation.clone() });
+        let id = resumed.filter(|id| state.journal().get(id).is_some_and(|prior| prior.receipts().contains(&receipt))).unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
-        let applied = Box::pin(crate::plan::Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
+        let applied = Box::pin(Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
         if applied.failures.is_empty() {
-            claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?
+            claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?;
         }
         Ok(applied)
     })
@@ -175,41 +153,27 @@ pub(crate) async fn retire_preview(
     (environment, storage): (&Name, &ClaimStore),
     host: &Host,
     active: &ActivePreview,
-) -> Result<Option<Applied>, DeploymentError> {
+) -> Result<Option<retirement::Applied>, DeploymentError> {
     let index = index(document, environment, active.preview.source.repository)?;
-    let holder = host.claimant(format_args!("retire preview {environment}"));
-    let claim = storage.open(&index, &holder).await?;
-    let current = preview_index(&claim.state(), active.preview.source.repository)
-        .remove(&active.preview.pull)
-        .and_then(|entry| entry.active)
-        .filter(|(current, _)| current == active)
-        .map(|(_, original)| serde_path_to_error::deserialize::<_, Box<Document>>(original.unwrap_or(declaration)));
-    let result = match current {
-        Some(original) =>
-            async {
-                let mut preview_document = original?;
-                let now = Timestamp::now();
-                let (target, operation) = scope(&mut preview_document, environment, &active.template, active.preview, OperationAction::Retire, now)?;
-                let operation = claim
-                    .state()
-                    .journal()
-                    .iter()
-                    .filter(|(id, prior)| id.target == operation.target && id.action == operation.action && prior.outcome().is_none() && prior.at() >= active.revision.at)
-                    .max_by_key(|(id, prior)| (prior.at(), id.revision.id))
-                    .map_or(operation, |(id, _)| id.clone());
-                let _request = claim.intend(&operation, now, None).await?;
-                detach(run, &preview_document, &target, host, operation.revision).await?;
-                preview_document.environments.iter_mut().filter(|candidate| candidate.id.name() == &target).for_each(|preview| preview.routes.clear());
-                let planned = run.bounded(async || retirement::plan(&preview_document, &target, host, Selection::Workloads).await).await?;
-                let applied = Box::pin(planned.apply(run, &preview_document, host)).await?;
-                if !applied.partial() {
-                    claim.complete(&operation, NativeReceipt::Removed, Timestamp::now()).await?;
-                }
-                Ok(Some(applied))
-            }
-            .await,
-        None => Ok(None),
-    };
+    let claim = storage.open(&index, &host.claimant(format_args!("retire preview {environment}"))).await?;
+    let result = async {
+        let state = claim.state();
+        let recorded = preview_index(&state, active.preview.source.repository).remove(&active.preview.pull).and_then(|entry| entry.active);
+        let Some((_, original)) = recorded.filter(|(current, _)| current == active) else { return Ok(None) };
+        let mut retained = serde_path_to_error::deserialize::<_, Box<Document>>(original.unwrap_or(declaration)).map_err(PreviewError::from)?;
+        let now = Timestamp::now();
+        let (target, operation) = scope(&mut retained, environment, &active.template, active.preview, OperationAction::Retire, now)?;
+        let prior = state.journal().unsettled_for(&operation.target, operation.action).filter(|(_, prior)| prior.at() >= active.revision.at);
+        let operation = prior.map_or(operation, |(id, _)| id.clone());
+        claim.intend(&operation, now, None).await?;
+        let planned = run.bounded(async || retirement::plan(run, &retained, &target, host, Selection::Workloads).await).await?;
+        let applied = Box::pin(planned.apply(run, &retained, host)).await?;
+        if !applied.partial() {
+            claim.complete(&operation, NativeReceipt::Removed, Timestamp::now()).await?;
+        }
+        Ok(Some(applied))
+    }
+    .await;
     released(claim, result).await
 }
 
@@ -243,18 +207,4 @@ fn index(document: &Document, environment: &Name, repository: NonZero<u64>) -> R
     let name = Name::try_new(format!("previews-{}", preview_namespace(repository, environment)))?;
     document.environment(&name).is_none().ok_or_else(|| PreviewError::Conflict(name.clone()))?;
     Ok(name)
-}
-
-async fn detach(run: &Run, document: &Document, environment: &Name, host: &Host, revision: Revision) -> Result<(), DeploymentError> {
-    let preview = crate::plan::environment(document, environment)?;
-    let Some(ingress) = preview.ingress.as_ref().filter(|_| !preview.routes.is_empty()) else { return Ok(()) };
-    let operator = Operator::open(run, document, Some(preview), host, Scope::Access).await?;
-    let deadline = run.readiness_deadline(document.timeout);
-    operator
-        .claimed(run, format_args!("drain preview {environment}"), async |claim| {
-            let docker = operator.docker(Some(ingress.machine.name()), &claim.state()).await?;
-            let within = deadline.saturating_duration_since(tokio::time::Instant::now());
-            crate::ingress::detach(&operator.project, &docker, &ingress.machine, claim, revision, within).await
-        })
-        .await
 }

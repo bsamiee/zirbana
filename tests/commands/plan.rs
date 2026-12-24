@@ -150,7 +150,7 @@ struct PartialPlan {
     failures: Vec<String>,
     unscheduled: String,
     applications: BTreeMap<String, Application>,
-    instances: Vec<Assignment>,
+    instances: BTreeMap<String, Service>,
     daemons: Vec<Assignment>,
     private_paths: BTreeMap<String, Value>,
     images: Vec<Value>,
@@ -186,22 +186,27 @@ struct Application {
 struct Resource {
     instance: String,
     owner: String,
-    unresolved: Value,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct ProcessPlan {
     entry: Vec<String>,
     cpus: u16,
-    memory: u64,
+    memory: String,
     on: BTreeMap<String, usize>,
-    unavailable: String,
+    unavailable: Value,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Assignment {
-    name: String,
+    id: String,
     on: Value,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct Service {
+    declared: String,
+    placed: Value,
 }
 
 #[rstest]
@@ -231,7 +236,7 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     machines.sort_unstable();
     assert_eq!(machines, ["machine:aws", "machine:azure", "machine:edge", "machine:google", "machine:vps", "machine:web"], "{verb} identifies every machine affected by unavailable credentials");
     assert!(plan.missing.iter().any(|reason| reason.contains("DOPPLER_TOKEN") && reason.contains("production")), "{verb} identifies the environment's secret store credential");
-    let unreached = plan.failures.iter().filter(|failure| failure.starts_with("web: ")).collect::<Vec<_>>();
+    let unreached = plan.failures.iter().filter(|failure| failure.starts_with("`machine:web`: ")).collect::<Vec<_>>();
     assert_matches!(unreached.as_slice(), [failure] if failure.ends_with(": ZIRBANA_MACHINE_WEB_KEY is unavailable"), "{verb} reports the direct SSH failure once: {:?}", plan.failures);
 
     let reasons = [
@@ -246,19 +251,20 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     let app = plan.applications.get("api").ok_or_else(|| io::Error::other("the report omitted app api"))?;
     assert_eq!(
         app.resources,
-        BTreeMap::from([("db".to_owned(), Resource { instance: "main".to_owned(), owner: "app:api/database:db".to_owned(), unresolved: Value::Null })]),
+        BTreeMap::from([("db".to_owned(), Resource { instance: "main".to_owned(), owner: "app:api/database:db".to_owned() })]),
         "{verb} preserves the explicit service binding despite unavailable placement",
     );
     assert_eq!(
         app.processes,
         BTreeMap::from([(
             "web".to_owned(),
-            ProcessPlan { entry: vec!["node".to_owned(), "server.ts".to_owned()], cpus: 2, memory: 512 * 1024 * 1024, on: BTreeMap::new(), unavailable: reasons.join("\n") }
+            ProcessPlan { entry: vec!["node".to_owned(), "server.ts".to_owned()], cpus: 2, memory: "536870912".to_owned(), on: BTreeMap::new(), unavailable: Value::Null }
         )]),
-        "{verb} preserves process intent and the refusal while omitting all assignments",
+        "{verb} preserves process intent while omitting all assignments",
     );
-    assert_eq!(plan.instances, [Assignment { name: "main".to_owned(), on: Value::Null }], "{verb} service placement");
-    assert_eq!(plan.daemons, [Assignment { name: "sync".to_owned(), on: Value::Null }], "{verb} daemon placement");
+    let main = Service { declared: "instance:main".to_owned(), placed: serde_json::json!({ "machine": { "engine": "postgres", "on": null }, "major": 19 }) };
+    assert_eq!(plan.instances, BTreeMap::from([("main".to_owned(), main)]), "{verb} service placement");
+    assert_eq!(plan.daemons, [Assignment { id: "daemon:sync".to_owned(), on: Value::Null }], "{verb} daemon placement");
     project.assert_unchanged()
 }
 
@@ -297,7 +303,7 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
         "deployment state and recovery storage retain separate owners and input names",
     );
     let failures = diagnostics("failures")?;
-    let state = failures.iter().filter(|failure| failure.starts_with("environment state: ")).collect::<Vec<_>>();
+    let state = failures.iter().filter(|failure| failure.starts_with("`environment:production`: ")).collect::<Vec<_>>();
     assert_matches!(state.as_slice(), [failure] if failure.ends_with("ZIRBANA_ROOT_KEY must contain a post-quantum age identity to open the state bucket"), "state refusal: {failures:?}");
     project.assert_unchanged()
 }

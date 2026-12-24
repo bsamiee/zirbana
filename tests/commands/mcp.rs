@@ -69,8 +69,8 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
     let tools = listing.pointer("/result/tools").and_then(Value::as_array).ok_or(ErrorKind::InvalidData)?;
     let tool = |name: &str| tools.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(name));
     assert_eq!(
-        ["state-inspect", "exec", "session-attach", "backup-list", "backup-test", "destroy", "mcp", "leases", "maintain"].map(|name| tool(name).is_some()),
-        [true, true, true, true, true, true, false, false, false],
+        ["state-inspect", "daemon-status", "daemon-restart", "telemetry-retention", "mcp", "leases", "maintain"].map(|name| tool(name)?.pointer("/annotations/readOnlyHint")?.as_bool()),
+        [Some(true), Some(true), Some(false), Some(false), None, None, None],
         "{listing}"
     );
     assert!(listing.pointer("/result/nextCursor").is_none_or(Value::is_null), "{listing}");
@@ -78,8 +78,8 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
     let script = "IFS= read -r line; printf 'ran\\n' > ran; printf '%s|%s|%s\\n' \"$1\" \"$line\" \"$ZIRBANA_GREETING\"; printf 'diagnostic\\n' >&2; exit 23";
     let command = ["/bin/sh", "-c", script, "worker", "--verbatim argument"];
     [
-        ("unknown argument", json!({"app":"web", "command":command, "stdni":"wrong"}), "unknown field `stdni`"),
-        ("typed input", json!({"app":"web", "command":command, "stdin":3}), "invalid type: number"),
+        ("unknown argument", json!({"app":"app:web", "command":command, "stdni":"wrong"}), "unknown field `stdni`"),
+        ("typed input", json!({"app":"app:web", "command":command, "stdin":3}), "invalid type: number"),
     ]
     .into_iter()
     .try_for_each(|(id, arguments, reason)| {
@@ -89,7 +89,7 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
         Ok::<_, io::Error>(())
     })?;
 
-    let done = client.request("exec", "tools/call", &json!({"name":"exec", "arguments":{"app":"web", "command":command, "stdin":"piped line\n"}}))?;
+    let done = client.request("exec", "tools/call", &json!({"name":"exec", "arguments":{"app":"app:web", "command":command, "stdin":"piped line\n"}}))?;
     let execution = done.pointer("/result/structuredContent").ok_or_else(|| io::Error::other(format!("no execution in {done}")))?;
     assert_eq!(
         (done.pointer("/result/isError"), execution),
@@ -122,7 +122,7 @@ fn structured_tools_return_json_and_large_streams_keep_both_ends() -> io::Result
     );
 
     let command = ["/bin/sh", "-c", "printf 'begin\\n'; yes café€ | head -n 610007; printf 'end\\n'; printf 'separate\\n' >&2"];
-    let done = client.request("long", "tools/call", &json!({"name":"exec","arguments":{"app":"web", "command":command}}))?;
+    let done = client.request("long", "tools/call", &json!({"name":"exec","arguments":{"app":"app:web", "command":command}}))?;
     let stdout = done.pointer("/result/structuredContent/stdout").ok_or(ErrorKind::InvalidData)?;
     let first = stdout.pointer("/value/first").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?;
     let last = stdout.pointer("/value/last").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?;
@@ -148,13 +148,13 @@ fn cancellation_reaches_the_running_command_and_leaves_the_server_available() ->
         "-c",
         concat!("trap 'printf \"terminated\\n\" > stopped; exit 19' TERM; ", "printf 'ready\\n' > starting; mv starting running; ", "flag=$PWD/running; while test -f \"$flag\"; do sleep 1; done"),
     ];
-    client.send(&json!({"jsonrpc":"2.0", "id":"running", "method":"tools/call", "params":{"name":"exec", "arguments":{"app":"web", "command":command}}}))?;
+    client.send(&json!({"jsonrpc":"2.0", "id":"running", "method":"tools/call", "params":{"name":"exec", "arguments":{"app":"app:web", "command":command}}}))?;
     let running = root.path().join("running");
     until(|| fs_err::exists(&running).map(|exists| exists.then_some(())), "the exec child to install its TERM handler")?;
     let holding = root.path().join("keep-sibling");
     fs_err::write(&holding, b"hold")?;
     let sibling = ["/bin/sh", "-c", "touch sibling-started; while test -f keep-sibling; do sleep 1; done; printf 'survived\\n'"];
-    client.send(&json!({"jsonrpc":"2.0", "id":"sibling", "method":"tools/call", "params":{"name":"exec", "arguments":{"app":"web", "command":sibling}}}))?;
+    client.send(&json!({"jsonrpc":"2.0", "id":"sibling", "method":"tools/call", "params":{"name":"exec", "arguments":{"app":"app:web", "command":sibling}}}))?;
     until(|| fs_err::exists(root.path().join("sibling-started")).map(|exists| exists.then_some(())), "the sibling exec to start")?;
     client.send(&json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":"running", "reason":"consumer finished"}}))?;
     let stopped = root.path().join("stopped");

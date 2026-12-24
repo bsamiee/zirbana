@@ -15,25 +15,30 @@ doctest = false
 bench = false
 
 [features]
-aws = ["dep:aws-sdk-costexplorer", "dep:aws-types", "zirbana-accounts/aws"]
-azure = ["dep:azure_core", "dep:serde_json", "zirbana-accounts/azure"]
+aws = ["dep:aws-sdk-costexplorer", "dep:futures", "zirbana-accounts/aws"]
+aws-prices = ["dep:aws-types", "dep:futures", "zirbana-accounts/aws-pricing"]
+azure = ["dep:backon", "dep:futures", "dep:reqwest", "dep:serde_json", "dep:serde_path_to_error", "zirbana-accounts/azure"]
 digitalocean = ["dep:futures", "dep:serde_json", "zirbana-accounts/digitalocean"]
-google = ["dep:futures", "dep:google-cloud-billing-v1", "zirbana-accounts/google"]
-hostinger = ["dep:reqwest", "zirbana-accounts/hostinger"]
+google = ["dep:futures", "dep:google-cloud-bigquery-v2", "dep:google-cloud-billing-v1", "dep:google-cloud-wkt", "zirbana-accounts/google"]
+hostinger = ["zirbana-accounts/hostinger"]
 
 [dependencies]
 async-trait.workspace = true
 aws-sdk-costexplorer = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
-azure_core = { workspace = true, optional = true }
+backon = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["async-await", "std"], optional = true }
+google-cloud-bigquery-v2 = { workspace = true, optional = true }
 google-cloud-billing-v1 = { workspace = true, optional = true }
+google-cloud-wkt = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, optional = true }
 rust_decimal = { workspace = true, features = ["std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"], optional = true }
+serde_path_to_error = { workspace = true, optional = true }
 zirbana-accounts.workspace = true
 
 [lints]

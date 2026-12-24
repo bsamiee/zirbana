@@ -36,7 +36,7 @@ const PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
 #[tokio::test]
 async fn receiver_scrape_distinguishes_accepted_points_from_refused_batches() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let history = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
+    let history = TelemetryStore::new(&directory.path().join("events.sqlite"));
     history.retain(Signal::Metrics, Duration::ZERO, Timestamp::now()).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let base = format!("http://{}", listener.local_addr()?);

@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -19,7 +20,8 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::PORT;
 use zirbana_placement::services::Instance;
-use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
+use zirbana_service_manager::supervision::{Scope, Stop};
+use zirbana_service_manager::{Schedule, Service, ServiceId};
 
 use super::{Backups, Coverage, Database, archive, databases, repository, saved};
 use crate::DeploymentError;
@@ -102,25 +104,20 @@ pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Na
 }
 
 async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<Scheduled>) -> Result<(), DeploymentError> {
-    let services = manager(Machine::from(connection.clone()), home);
-    let id = ServiceId::new(service_name(&format!("backup-{project}")), Scope::System);
-    services.recover(&id.name, NonZero::<usize>::MIN).await?;
-    let change = match wanted {
-        Some(scheduled) => {
-            let service = ScheduledService {
-                id,
-                schedule: Schedule::Interval(scheduled.schedule.every.into()),
-                program: engine_path(EngineHome::System).display().to_string(),
-                arguments: Duty::command(),
-                environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
-                working_directory: None,
-                background: false,
-            };
-            services.plan_schedule(&service).await?
-        }
-        None => services.plan_schedule_removal(id).await?,
-    };
-    Ok(services.apply_change(&change).await?)
+    let name = service_name(&format!("backup-{project}"));
+    let wanted = wanted.map(|scheduled| {
+        let every = scheduled.schedule.every;
+        Ok::<_, DeploymentError>(Service {
+            id: ServiceId::new(name.clone(), Scope::System),
+            program: engine_path(EngineHome::System).display().to_string(),
+            arguments: Duty::command(),
+            environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
+            schedule: Some(Schedule::Interval(every.into())),
+            stop: Stop { signal: None, within: Duration::from_secs(90) },
+            ..
+        })
+    });
+    Ok(manager(Machine::from(connection.clone()), home).reconcile(&name, wanted.transpose()?.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {

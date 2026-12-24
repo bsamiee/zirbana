@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** Purchase and set up a prepaid VPS in the selected data center. */
 export type HostingerOrder = {
@@ -25,8 +25,9 @@ export type HostingerVps = {
 /** A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing. */
 function vps(options: HostingerVps): {
     readonly "hostinger.vps": HostingerVps;
-} {
-    return written("Capacity", { "hostinger.vps": { ...options } });
+};
+function vps(...stated: unknown[]): unknown {
+    return build({"builder":"hostinger.vps","kind":"Capacity","tag":"hostinger.vps"}, stated);
 }
 
 export const hostinger: { readonly vps: typeof vps } = { vps };

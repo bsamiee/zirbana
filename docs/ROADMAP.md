@@ -16,7 +16,7 @@ Generalize from those operations. Move shared scheduling, typed outputs, event r
 
 State and concurrency. Narrow the claims of `deployment/` from the environment to the addresses a change writes and reads, so unrelated apps deploy concurrently. Keep each resource's receipt, outputs, inputs and account in its record, and match a resumed plan to those records. Let `definition/project` select Google Cloud Storage, Azure Blob or PostgreSQL for state. Add commands in `cli/` that move state between stores, change its readers and settle a request with a lost reply. Seal saved plans to those readers.
 
-Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Discover objects in bulk and show managed fields and conflicts before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
+Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Show in the plan what `cloud/accounts` discovers in an account, with its owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
 ## [02]-[OPERABLE_RELEASES]
 
@@ -26,7 +26,7 @@ Install a matching engine and create a project. Finish the npm, PyPI, NuGet and 
 
 Continue deployment after the laptop disconnects. Run a controller and machine agent through `deployment/worker` and `hosts/service-manager`. Persist schedules, event cursors, deadlines and missed occurrences. Select a hosted controller when there is no machine.
 
-Keep unrelated deliveries moving through a destination outage. In `deployment/worker` and `messaging/jobs/postgres`, isolate connection failures and backoff per destination. Report pending work, conflicting receipts and the last durable position per source. A machine restart must resume each route independently. Extend `deployment/requests/daemons` beyond status and restart to show versions, logs, restart history and partial changes across machines.
+Report deliveries through a destination outage. In `deployment/worker` and `messaging/jobs/postgres`, show each relay's current failure, pending work, conflicting receipts and last durable position per source. A machine restart must resume each route independently. Extend `deployment/requests/daemons` beyond status and restart to show versions, logs, restart history and partial changes across machines.
 
 Replace a replica while serving traffic. Share replacement and recovery in `containers/docker`. Use native health and exit events, readiness, restart limits and separate traffic drain and termination budgets. Honor ordering and limits under launchd and systemd.
 
@@ -40,7 +40,7 @@ Apply network access grants. Derive cloud firewalls and host nftables rules in `
 
 Change a busy database safely. In `databases/postgres/schema`, add explicit renames, per-change hazards, resumable backfills and hosted execution. Carry the current `structure.lockTimeout` into the final schema API. Reobserve interrupted DDL and explain incompatible application versions.
 
-Recover to a selected time. Add physical backup and WAL archiving in `databases/postgres`, restore into a separate destination in `deployment/continuity`, verify recovery against declared targets and switch writers explicitly. Schedule rehearsals and retention locks in `storage/backup`.
+Recover to a selected time. Add physical backup and WAL archiving in `databases/postgres`, archive key-value stores through the `databases/valkey` snapshot, restore into a separate destination in `deployment/continuity`, verify recovery against declared targets and switch writers explicitly. Schedule rehearsals and retention locks in `storage/backup`.
 
 Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo.
 
@@ -74,7 +74,7 @@ Compute. In `cloud/compute`, price bundled local disks where a supplier reports 
 
 Native clients. In `cloud/accounts` and the owning capability, use maintained SDKs and generate missing clients from published specifications. Keep pagination, asynchronous operations and error classification with the provider. Route account selection independently for each service.
 
-PostgreSQL. In `databases/managed-databases`, match extension versions, prerequisites, preloads and grants to the supplier's offer before ordering. Reconcile the result against the actual server catalog in `databases/postgres`. Cover schema, private access, jobs and recovery on DigitalOcean, then add AWS RDS, Cloud SQL, Azure Flexible Server, Neon and Supabase.
+PostgreSQL. In `databases/managed-databases`, match extension versions, prerequisites, preloads and grants to the supplier's offer before ordering. Reconcile the result against the actual server catalog in `databases/postgres`. Cover schema, private access, jobs and recovery on DigitalOcean. Then let a deployment order RDS, Cloud SQL and Azure Flexible Server through the lifecycle the library has, and add Neon and Supabase.
 
 Extend the [named SQL queries](design/postgresql.md) available to Node and Python apps to Rust and .NET. Use `databases/postgres/statements` for catalog evidence and `definition/configuration` for each driver. Carry custom codecs, schema identity and evidence for nullability through generation. A changed signature, missing privilege or ambiguous overload must identify the app, database, file and offending expression. Cover an extension operator and an overloaded function with a custom result type. Keep the native transaction in the caller's hands.
 

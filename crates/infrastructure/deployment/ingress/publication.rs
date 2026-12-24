@@ -233,7 +233,11 @@ pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind
     gateway.resume_drain(claim, revision).await?;
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
     let release = Release { configuration: Routes::new([])?.render()?, backends: BTreeMap::new(), names: BTreeSet::new(), domains: BTreeSet::new() };
-    let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
+    let target = OperationTarget::Ingress(owner.clone());
+    let state = claim.state();
+    let interrupted =
+        state.journal().unsettled_for(&target, OperationAction::Publish).filter(|(_, held)| Publication::recorded(held).is_ok_and(|held| held.is_none_or(|held| held.release == release)));
+    let id = interrupted.map_or(OperationId { revision, target, action: OperationAction::Publish }, |(id, _)| id.clone());
     gateway.switch(proxy, release, None, (claim, id), (observation_deadline(within)?, within, crate::host::processors()), async |_, _| Ok(())).await
 }
 
@@ -291,7 +295,7 @@ pub(crate) fn recreated(operation: &Operation, project: &Project, owner: &Name, 
     if publication.release.backends.is_empty() {
         return Ok(false);
     }
-    let containers = |name: &Name| inventory.machines.get(name)?.host.as_ref()?.containers.as_ref();
+    let containers = |name: &Name| inventory.machines.get(name)?.host.as_ref()?.containers();
     let proxy_changed = containers(owner).is_some_and(|containers| containers.get(&proxy_name(project)).map(|held| &held.id) != Some(&publication.proxy));
     let backend_changed = publication.release.backends.iter().any(|(address, backend)| {
         containers(&backend.machine).is_some_and(|containers| {

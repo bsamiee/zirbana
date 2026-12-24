@@ -11,7 +11,7 @@ use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host};
+use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_deployment::retirement::report::{self, Outcome};
 use zirbana_deployment::retirement::{Retirement, Selection, plan};
@@ -75,7 +75,7 @@ async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Re
         })
         .await?;
     claim.release().await?;
-    Ok(Box::pin(plan(document, &environment, &host, Selection::Obsolete { data: BTreeSet::new() })).await?)
+    Ok(Box::pin(plan(&Run::new("retire", started), document, &environment, &host, Selection::Obsolete { data: BTreeSet::new() })).await?)
 }
 
 fn endpoints(target: &OperationTarget) -> Option<(&str, Option<&str>)> {

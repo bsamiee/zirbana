@@ -19,10 +19,10 @@ use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::DeploymentError;
+use crate::containers::resolve_images;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
-use crate::plan::resolve_images;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +38,7 @@ impl BuildInput {
             let (path, text) = self.generated.get(&app.id)?;
             Some((app.id.name(), Path::new(path), text.clone()))
         });
-        SourceTree::new(&host.root).write_rendered(files).await
+        SourceTree { root: &host.root, .. }.write(files).await
     }
 
     pub(crate) fn identity(&self) -> (String, &BTreeMap<Id<{ Kind::App }>, (String, String)>) { (self.working.tree().to_string(), &self.generated) }

@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Permissions;
 use std::io::{self, Read};
@@ -5,8 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use tempfile::TempDir;
-use zirbana_service_manager::plan::{Action, Change};
-use zirbana_service_manager::{File, FileKind, Manager, Scope, ServiceId};
+use zirbana_machine::files::Entry;
+use zirbana_service_manager::plan::{Action, Change, Plan};
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{Manager, ServiceId};
 
 use super::fixtures::services;
 
@@ -31,12 +34,12 @@ async fn systemd_without_a_manager_replaces_and_removes_only_the_requested_files
     fs_err::write(&environment, "REGION=previous\n")?;
     fs_err::set_permissions(&environment, Permissions::from_mode(0o644))?;
     let changes = [
-        ("example.sync", vec![(service, FileKind::Service, 0o644, b"[Service]\nExecStart=/bin/true\n".as_slice()), (environment, FileKind::Environment, 0o600, b"REGION=central\n".as_slice())]),
+        ("example.sync", vec![(service, 0o644, b"[Service]\nExecStart=/bin/true\n".as_slice()), (environment, 0o600, b"REGION=central\n".as_slice())]),
         (
             "example.prune",
             vec![
-                (units.join("example.prune.service"), FileKind::Service, 0o644, b"[Service]\nType=oneshot\nExecStart=/bin/true\n".as_slice()),
-                (units.join("example.prune.timer"), FileKind::Timer, 0o644, b"[Timer]\nOnCalendar=hourly\n".as_slice()),
+                (units.join("example.prune.service"), 0o644, b"[Service]\nType=oneshot\nExecStart=/bin/true\n".as_slice()),
+                (units.join("example.prune.timer"), 0o644, b"[Timer]\nOnCalendar=hourly\n".as_slice()),
             ],
         ),
     ];
@@ -57,13 +60,13 @@ async fn systemd_without_a_manager_replaces_and_removes_only_the_requested_files
     let change = |name: &str, action| Change { service: ServiceId::new(name.to_owned(), Scope::User), action, upload: None, readiness: None };
     let services = services(Manager::Systemd, path);
     for (name, files) in &changes {
-        let files = files.iter().map(|(file, kind, _, contents)| (file.clone(), File { kind: *kind, bytes: contents.to_vec() })).collect();
-        services.apply_change(&change(name, Action::Install(files))).await.map_err(|failures| failures.first().to_string())?;
+        let files = files.iter().map(|(file, _, contents)| (file.clone(), Entry::File(contents.to_vec()))).collect();
+        services.apply(&Plan::from(change(name, Action::Install(files))), NonZero::<usize>::MIN).await.map_err(|failures| failures.first().to_string())?;
     }
     let mut written = changes
         .iter()
         .flat_map(|(_, files)| files)
-        .map(|(file, _, mode, contents)| (file.clone(), (*mode, contents.to_vec())))
+        .map(|(file, mode, contents)| (file.clone(), (*mode, contents.to_vec())))
         .chain([(foreign, (foreign_mode, b"other owner\n".to_vec()))])
         .collect::<BTreeMap<_, _>>();
     assert_eq!(observed()?, written);
@@ -71,9 +74,9 @@ async fn systemd_without_a_manager_replaces_and_removes_only_the_requested_files
     prior_reader.read_to_string(&mut prior_contents)?;
     assert_eq!(prior_contents, "old values\n");
     for (name, files) in changes {
-        let paths = files.into_iter().map(|(file, _, _, _)| file).collect::<BTreeSet<_>>();
+        let paths = files.into_iter().map(|(file, _, _)| file).collect::<BTreeSet<_>>();
         written.retain(|file, _| !paths.contains(file));
-        services.apply_change(&change(name, Action::Remove(paths))).await.map_err(|failures| failures.first().to_string())?;
+        services.apply(&Plan::from(change(name, Action::Remove(paths))), NonZero::<usize>::MIN).await.map_err(|failures| failures.first().to_string())?;
         assert_eq!(observed()?, written);
     }
     Ok(())

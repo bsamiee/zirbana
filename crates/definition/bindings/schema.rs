@@ -1,6 +1,7 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
 use serde::Deserialize;
 use zirbana::schema::Annotation;
 
@@ -15,16 +16,19 @@ pub(crate) struct Root<'description> {
     pub(crate) node: SchemaNode<'description>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "Keywords<'description>")]
 pub(crate) struct SchemaNode<'description> {
     pub(crate) doc: Option<&'description str>,
     pub(crate) role: Option<Annotation<'description>>,
+    pub(crate) name: Option<(&'description str, String)>,
     pub(crate) shape: SchemaType<'description>,
 }
 
 impl<'description> SchemaNode<'description> {
-    pub(crate) const fn bare(shape: SchemaType<'description>) -> Self { Self { doc: None, role: None, shape } }
+    pub(crate) const fn bare(shape: SchemaType<'description>) -> Self { Self { doc: None, role: None, name: None, shape } }
+
+    pub(crate) fn union(members: impl IntoIterator<Item = Self>) -> Self { members.into_iter().unique().exactly_one().unwrap_or_else(|members| Self::bare(SchemaType::Union(members.collect()))) }
 
     pub(crate) fn members(&self) -> &[Self] { if let SchemaType::Union(members) = &self.shape { members } else { &[] } }
 
@@ -33,7 +37,8 @@ impl<'description> SchemaNode<'description> {
             SchemaType::List { item, .. } | SchemaType::Map(item) => vec![item],
             SchemaType::Record(fields) => fields.values().map(|field| &field.node).collect(),
             SchemaType::Union(members) => members.iter().collect(),
-            SchemaType::String | SchemaType::Integer | SchemaType::Number | SchemaType::Boolean | SchemaType::Word(_) | SchemaType::Named(_) => Vec::new(),
+            SchemaType::String | SchemaType::Integer | SchemaType::Number | SchemaType::Boolean | SchemaType::Word(_) | SchemaType::Named(_) | SchemaType::Handle(_) | SchemaType::Identifier(_) =>
+                Vec::new(),
         }
     }
 
@@ -75,11 +80,11 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
             SchemaType::Union(mut members) if matches!(members.as_slice(), [Self { doc: None, role: None, .. }]) => members.swap_remove(0).shape,
             shape => shape,
         };
-        Ok(Self { doc, role, shape })
+        Ok(Self { doc, role, name: None, shape })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum SchemaType<'description> {
     String,
     Integer,
@@ -91,6 +96,8 @@ pub(crate) enum SchemaType<'description> {
     Record(BTreeMap<&'description str, Field<'description>>),
     Union(Vec<SchemaNode<'description>>),
     Named(&'description str),
+    Handle(&'description str),
+    Identifier(&'description str),
 }
 
 impl<'description> SchemaType<'description> {
@@ -99,7 +106,7 @@ impl<'description> SchemaType<'description> {
     pub(crate) const fn record(&self) -> Option<&BTreeMap<&'description str, Field<'description>>> { if let Self::Record(fields) = self { Some(fields) } else { None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Field<'description> {
     pub(crate) required: bool,
     pub(crate) node: SchemaNode<'description>,

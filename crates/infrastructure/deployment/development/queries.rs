@@ -14,7 +14,7 @@ use zirbana::app::process::Ready;
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
 use zirbana::resource::postgres::Postgres;
-use zirbana_leases::{LeaseKey, LeaseRequest, Process, ReleaseMode};
+use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, Process, ReleaseMode};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::statements::{self, DescribeError, Description};
 
@@ -40,7 +40,7 @@ pub async fn describe(root: &Path, host: &Host, postgres: &Postgres, statements:
     let key = LeaseKey::from(Process::current().map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?);
     let owner = ownership::session(home, &host.engine.version, key.as_ref())?;
     let mut holding = sessions::held(&host.home, &host.engine, &key).await?;
-    let request = LeaseRequest::shared(Request::Postgres(postgres.clone()));
+    let request = LeaseRequest::new(Request::Postgres(postgres.clone()), Isolation::Shared);
     let result = async {
         let (mut fixture, values) = Box::pin(Lease::acquire(&docker, home, &owner, root, request, bound)).await?;
         let result = describe_in_fixture(&values, postgres, statements).await;

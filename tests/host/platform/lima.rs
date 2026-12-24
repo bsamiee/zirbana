@@ -133,7 +133,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     prepare(&home).await?;
     let script = String::from_utf8(INSTALLER.read(&reqwest::Client::new()).await?)?;
     home.apply(&initial, &script).await?;
-    let docker = connect(EngineHome::User(home.path())).await?.ok_or_else(|| io::Error::other("no Docker answers in the guest"))?.with_request_timeout(Duration::from_secs(20));
+    let docker = connect(EngineHome::User(home.path())).await?.with_request_timeout(Duration::from_secs(20));
     assert_eq!(home.size().await?, "Running 2 2147483648");
     assert_eq!(home.shell(&["getconf", "_NPROCESSORS_ONLN"]).await?, "2");
     assert_eq!(home.text(["list", "--format", "{{len .Config.Mounts}}", LIMA_INSTANCE]).await?, "0");

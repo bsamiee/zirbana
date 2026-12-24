@@ -1,6 +1,6 @@
 use core::time::Duration;
 
-use bollard::models::{ContainerBlkioStatEntry, ContainerNetworkStats, ContainerThrottlingData};
+use bollard::models::{ContainerNetworkStats, ContainerThrottlingData};
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
@@ -11,7 +11,7 @@ use opentelemetry_semantic_conventions::metric::{
 };
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 
-use crate::statistics::{ContainerState, ContainerUsage, Measurements, device};
+use crate::statistics::{ContainerState, ContainerUsage, Cores, Measurements, device};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -51,7 +51,7 @@ impl Measurements {
         let seconds = |nanos: Option<u64>| nanos.map(|nanos| Value::AsDouble(Duration::from_nanos(nanos).as_secs_f64()));
         let throttling = |count: fn(&ContainerThrottlingData) -> Option<u64>| self.throttling.as_ref().and_then(count).map(number);
         let available = container.and_then(|held| held.memory_limit_bytes).zip(self.working_set_bytes).map(|(limit, used)| limit.saturating_sub(used));
-        let cores = |cores: Option<f64>| cores.map(Value::AsDouble);
+        let cores = |part: fn(Cores) -> Option<f64>| self.cores.and_then(part).map(Value::AsDouble);
         let split = |whole, instrument, key: &'static str, parts: [(&'static str, Option<Value>); 2]| metric(whole, instrument, parts.map(|(part, value)| ([KeyValue::new(key, part)], value)));
         let network = |name, unit, counts: fn(&ContainerNetworkStats) -> [(&'static str, Option<u64>); 2]| {
             let points = self.networks.iter().flatten().flat_map(move |(interface, io)| {
@@ -59,13 +59,16 @@ impl Measurements {
             });
             metric(Series { start: None, ..series(name, unit) }, Instrument::Counter, points)
         };
-        let disk = |name, unit, rows: &Option<Vec<ContainerBlkioStatEntry>>| {
-            let points = rows.iter().flatten().filter_map(|row| Some(([KeyValue::new(SYSTEM_DEVICE, device(row)?), KeyValue::new(DISK_IO_DIRECTION, row.op.clone()?)], row.value.map(number))));
-            metric(series(name, unit), Instrument::Counter, points)
-        };
+        let transfers =
+            self.disk_bytes.iter().flatten().filter_map(|row| Some(([KeyValue::new(SYSTEM_DEVICE, device(row)?), KeyValue::new(DISK_IO_DIRECTION, row.op.clone()?)], row.value.map(number))));
         let attributed = [
-            split(series(CONTAINER_CPU_TIME, "s"), Instrument::Counter, CPU_MODE, [("user", seconds(self.cpu_user_ns)), ("system", seconds(self.cpu_system_ns))]),
-            split(Series { start: self.cores_since, ..series(CONTAINER_CPU_USAGE, "{cpu}") }, Instrument::Gauge, CPU_MODE, [("user", cores(self.user_cores)), ("system", cores(self.system_cores))]),
+            split(series(CONTAINER_CPU_TIME, "s"), Instrument::Counter, CPU_MODE, [("user", seconds(self.cpu.usage_in_usermode)), ("system", seconds(self.cpu.usage_in_kernelmode))]),
+            split(
+                Series { start: self.cores.map(|used| used.since), ..series(CONTAINER_CPU_USAGE, "{cpu}") },
+                Instrument::Gauge,
+                CPU_MODE,
+                [("user", cores(|cores| cores.user)), ("system", cores(|cores| cores.system))],
+            ),
             split(
                 series(CONTAINER_MEMORY_PAGING_FAULTS, "{fault}"),
                 Instrument::Counter,
@@ -75,8 +78,7 @@ impl Measurements {
             network(CONTAINER_NETWORK_IO, "By", |io| [("receive", io.rx_bytes), ("transmit", io.tx_bytes)]),
             network("container.network.packet.count", "{packet}", |io| [("receive", io.rx_packets), ("transmit", io.tx_packets)]),
             network("container.network.packet.dropped", "{packet}", |io| [("receive", io.rx_dropped), ("transmit", io.tx_dropped)]),
-            disk(CONTAINER_DISK_IO, "By", &self.disk_bytes),
-            disk("container.disk.operations", "{operation}", &self.disk_operations),
+            metric(series(CONTAINER_DISK_IO, "By"), Instrument::Counter, transfers),
         ];
         let readings = [
             (CONTAINER_UPTIME, "s", Instrument::Gauge, started.map(|at| Value::AsDouble(self.time.duration_since(at).as_secs_f64()))),

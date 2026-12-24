@@ -13,7 +13,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use tokio::time::timeout;
 use zirbana::hosting::ServiceKind;
-use zirbana::names::Name;
+use zirbana::reference::Kind;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::{Connect, Exec, defined};
@@ -109,7 +109,7 @@ const entries = Object.entries(resources()).map(([key, {{ url, poolUrl, name, st
     ['{app}.' + key, {{ url, pool_url: poolUrl, queue: role && {{ store, name, role }} }}]);
 process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         );
-        let exec = Exec { app: Name::try_new(app)?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
+        let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
         let ended = Box::pin(exec.capture(&Run::new(Exec::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
         match ended.status {
@@ -147,8 +147,10 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
 
     async fn connect<const N: usize>(&self, request: &str, statements: [String; N]) -> Result<[Result<String, String>; N], Box<dyn Error>> {
         let input = statements.iter().format_with("", |statement, out| out(&format_args!("{statement};\n\\echo = :SQLSTATE\n")));
+        let (app, key) = request.split_once('.').ok_or("a request names its app and key")?;
+        let kind = if self.resources.get(request).is_none_or(|resource| resource.queue.is_some()) { Kind::Queue } else { Kind::Database };
         let connect = Connect {
-            name: format!("request:{request}").parse()?,
+            name: format!("app:{app}/{kind}:{key}").parse()?,
             environment: Target::Local,
             command: Vec::new(),
             stdin: Some(format!("\\set QUIET on\n\\pset format unaligned\n\\pset tuples_only on\n{input}")),
@@ -323,7 +325,7 @@ async fn sends_commit_and_roll_back_with_writes_to_the_selected_database(#[value
         let pending = sqlx::query_as::<_, (String, String, String)>("SELECT queue, message->>'from', id::text FROM jobs.outbox WHERE acknowledged_at IS NULL").fetch_all(&source).await?;
         assert_eq!(pending, [(queue.to_owned(), sender.to_owned(), saved?)], "{database} and {sender} agree on a single commit on {route}");
         assert_eq!(relay(&source, other).await?, Vec::<String>::new(), "{sender} cannot deliver to another receiver");
-        assert_eq!(relay(&source, destination).await?, ["job"], "{sender} delivers to {queue}");
+        assert_eq!(relay(&source, destination).await?, ["accepted"], "{sender} delivers to {queue}");
         source.close().await;
     }
     let tasks = backend.queue("api.tasks", "api_tasks", "private")?;

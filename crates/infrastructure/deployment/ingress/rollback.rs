@@ -88,8 +88,7 @@ pub(crate) async fn rollback(
         .await
         .into_iter()
         .collect::<Validated<Vec<_>, _>>()
-        .ok()
-        .map_err(DeploymentError::from)?;
+        .ok()?;
     let backends = backend_locations(owner.name(), resolved.iter().map(|(_, live)| live))?;
     let addresses = resolved.into_iter().map(|(archived, (live, _))| (archived, live)).collect();
     let routes = prior.release.routes()?.with_upstreams(&addresses)?;

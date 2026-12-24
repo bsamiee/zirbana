@@ -88,7 +88,7 @@ impl Peerings {
         ends.sort_unstable();
         let name = format!("peer-{}", Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{}/{}", source.provider(), ends.join("/")).as_bytes()).simple());
         let pair = (source.provider() == target.provider() && local.id != remote.id).then(|| source.0.peering(&name, local, (&*target.0, remote))).flatten();
-        let pair = pair.ok_or_else(|| ProviderError::configuration(source.provider(), &local.id, "a peering connects two distinct networks of one provider"))?;
+        let pair = pair.ok_or_else(|| source.provider().refuse(&local.id, "a peering connects two distinct networks of one provider"))?;
         Ok(Self { pair, sides: [(source.clone(), local.clone()), (target.clone(), remote.clone())], name, recorded: Vec::new() })
     }
 
@@ -150,7 +150,7 @@ impl Peerings {
         Operation::new(left.0.provider(), json!((&self.name, &network.id, operation)))
     }
 
-    fn refused(&self, reason: &'static str) -> ProviderError { ProviderError::configuration(self.sides[0].0.provider(), &self.name, reason) }
+    fn refused(&self, reason: &'static str) -> ProviderError { self.sides[0].0.provider().refuse(&self.name, reason) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

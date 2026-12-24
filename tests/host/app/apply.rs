@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::errors::Error::DockerResponseServerError;
 use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
 use serde_json::json;
-use zirbana_docker::projects::plan::Change;
+use zirbana_docker::projects::plan::{Change, Run};
 use zirbana_docker::{DockerError, NotReady};
 use zirbana_registry::PinnedImage;
 
-use super::fixture::{BASE, changes, id, images, native, running, trial};
+use super::fixture::{BASE, changes, id, native, running, trial};
 use crate::support::removed;
 
 #[tokio::test]
@@ -53,18 +53,20 @@ async fn apply_changes_only_declared_containers_and_converges_to_an_empty_projec
         assert_eq!(case.containers().await?, BTreeSet::from([search_name.clone(), cache_name.clone()]));
 
         let plan = case.plan(next).await?;
-        assert!(images(&plan)?.is_empty(), "{plan:?}");
         let changes = changes(&plan);
         assert_eq!(changes.len(), 2, "{plan:?}");
-        assert!(changes.iter().any(|change| matches!(change, Change::Probe { spec, id: target } if spec.name == search_name && replacement.id.as_ref() == Some(target))), "{plan:?}");
-        assert!(changes.iter().any(|change| matches!(change, Change::Unchanged { name } if name == &cache_name)), "{plan:?}");
+        assert!(
+            changes.iter().any(|change| matches!(change, Change::Keep { spec, id: target, run: Some(Run::Probe), .. } if spec.name == search_name && replacement.id.as_ref() == Some(target))),
+            "{plan:?}"
+        );
+        assert!(changes.iter().any(|change| matches!(change, Change::Keep { spec, update: None, run: None, .. } if spec.name == cache_name)), "{plan:?}");
         case.execute(plan).await.map_err(|errors| format!("{errors:?}"))?;
         let (kept, stopped) = tokio::join!(case.inspect("search"), case.inspect("cache"));
         assert_eq!((id(&kept?)?, id(&stopped?)?), (id(&replacement)?, id(&manual)?));
 
         case.apply(json!([])).await?;
         let empty = case.plan(json!([])).await?;
-        assert!(images(&empty)?.is_empty() && super::fixture::changes(&empty).is_empty() && case.containers().await?.is_empty(), "{empty:?}");
+        assert!(super::fixture::changes(&empty).is_empty() && case.containers().await?.is_empty(), "{empty:?}");
         let bridge = case.docker.api().inspect_network(&case.bridge(), None).await;
         assert!(matches!(bridge, Err(DockerResponseServerError { status_code: 404, .. })), "the retired project's bridge: {bridge:?}");
         Ok(())
@@ -143,7 +145,7 @@ async fn a_stale_plan_recreates_an_auto_removed_container_and_leaves_its_deleted
         let (changed, dropped) = tokio::join!(case.inspect("changed"), case.inspect("dropped"));
         let (changed, dropped) = (changed?, dropped?);
         let (changed_id, dropped_id) = (id(&changed)?, id(&dropped)?);
-        assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Recreate { id, .. } if id == changed_id)), "{plan:?}");
+        assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Install(members) if members.first().predecessor.as_deref() == Some(changed_id))), "{plan:?}");
         assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Remove { id, .. } if id == dropped_id)), "{plan:?}");
         case.docker.api().start_container(changed_id, None).await?;
         case.docker.api().start_container(dropped_id, None).await?;
@@ -157,7 +159,7 @@ async fn a_stale_plan_recreates_an_auto_removed_container_and_leaves_its_deleted
         assert!(held.config.and_then(|config| config.env).is_some_and(|env| env.iter().any(|value| value == "REVISION=indigo")));
         assert_eq!(case.containers().await?, BTreeSet::from([case.name("changed")]), "the removed sibling remains absent");
         let retry = case.plan(declaration).await?;
-        assert!(matches!(changes(&retry).as_slice(), [Change::Unchanged { name }] if name == &case.name("changed")), "{retry:?}");
+        assert!(matches!(changes(&retry).as_slice(), [Change::Keep { spec, update: None, run: None, .. }] if spec.name == case.name("changed")), "{retry:?}");
         Ok(())
     }))
     .await

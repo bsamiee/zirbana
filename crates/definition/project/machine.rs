@@ -581,10 +581,9 @@ pub struct Image {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn check_assets(environment: &Environment) -> Vec<Refusal> {
-    let machines = environment.machines.iter().map(|machine| (&machine.id, machine)).collect::<BTreeMap<_, _>>();
     let assets = &environment.assets().map(|asset| (asset.address(), asset)).collect::<BTreeMap<_, _>>();
     let origin = |asset: Asset<'_>| {
-        let machine = machines.get(asset.machine()?).filter(|machine| asset.supported_by(&machine.capacity))?;
+        let machine = environment.machine(asset.machine()?).filter(|machine| asset.supported_by(&machine.capacity))?;
         let ProviderScope { credential, location } = machine.capacity.provider_scope()?;
         Some((&machine.capacity, asset.credential_scope().or(credential).cloned(), location))
     };
@@ -592,13 +591,10 @@ pub(crate) fn check_assets(environment: &Environment) -> Vec<Refusal> {
     let refused = environment.asset_sites().flat_map(|(at, asset)| {
         let address = asset.address();
         let located = origin(asset);
-        let unheld = asset.machine().and_then(|id| match machines.get(id) {
-            None => Some(format!("`{}` holds no `{id}`", environment.id)),
-            Some(machine) if !asset.supported_by(&machine.capacity) => Some(format!("{} has no `{address}`", machine.capacity)),
-            Some(_) => None,
-        });
+        let unsupported = |machine: &Machine| (!asset.supported_by(&machine.capacity)).then(|| format!("{} has no `{address}`", machine.capacity));
+        let unheld = asset.machine().and_then(|id| environment.absent(id).or_else(|| unsupported(environment.machine(id)?)));
         let source = asset.dependency().and_then(|dependency| {
-            let Some(&source) = assets.get(&dependency) else { return Some(format!("`{}` holds no `{dependency}`", environment.id)) };
+            let Some(&source) = assets.get(&dependency) else { return environment.absent(dependency) };
             let place = source.dependency().map_or(Some(source), |target| assets.get(&target).copied());
             let apart = located.as_ref().zip(place.and_then(origin)).is_some_and(|((_, credential, location), (_, held, from))| *credential != held || !source.compatible_with(from, *location));
             let circular = looped.contains(&address).then(|| format!("`{address}` is made from itself"));
@@ -617,11 +613,7 @@ pub(crate) fn check_jumps(environment: &Environment) -> impl Iterator<Item = Ref
     let jumps = || environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
     let looped = cycles(jumps());
     jumps().filter_map(move |(id, jump)| {
-        let reason = match environment.machines.iter().any(|machine| machine.id == *jump) {
-            false => format!("`{}` holds no `{jump}`", environment.id),
-            true if looped.contains(&id) => "its jump machines lead back to itself".to_owned(),
-            true => return None,
-        };
-        Some(Site::from(id).keys(&["connection", "jump"]).refuse(reason))
+        let circular = || looped.contains(&id).then(|| "its jump machines lead back to itself".to_owned());
+        Some(Site::from(id).keys(&["connection", "jump"]).refuse(environment.absent(jump).or_else(circular)?))
     })
 }

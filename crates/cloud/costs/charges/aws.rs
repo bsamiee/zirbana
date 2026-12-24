@@ -2,79 +2,90 @@ use core::ops::Range;
 
 use async_trait::async_trait;
 use aws_sdk_costexplorer::Client;
-use aws_sdk_costexplorer::operation::get_cost_and_usage::builders::GetCostAndUsageFluentBuilder;
-use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, GroupDefinition, GroupDefinitionType};
-use aws_types::SdkConfig;
+use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, Group, GroupDefinition, GroupDefinitionType, ResultByTime};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use jiff::civil::Date;
-use zirbana_accounts::aws::{account_id, read_error};
-use zirbana_accounts::http::{gather, pages};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
+use rust_decimal::Decimal;
+use zirbana_accounts::aws::{Account, account_id, read_error};
+use zirbana_accounts::http::pages;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{BillingProvider, Charge, Statement};
+use super::{Billing, Charge, Statement};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const METRIC: &str = "UnblendedCost";
+const PROVIDER: Provider = Provider::Aws;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct BillingAccount {
-    pub config: SdkConfig,
-}
-
-#[async_trait]
-impl BillingProvider for BillingAccount {
-    fn provider(&self) -> Provider { Provider::Aws }
-
-    async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
-        let provider = Provider::Aws;
-        let account = account_id(&self.config).await?;
-        let interval = DateInterval::builder().start(period.start.to_string()).end(period.end.to_string()).build().map_err(ProviderError::sdk(provider, "form the Cost Explorer date range"))?;
-        let filter = Expression::builder().dimensions(DimensionValues::builder().key(Dimension::LinkedAccount).values(&account).build()).build();
-        let group = |dimension: Dimension| GroupDefinition::builder().r#type(GroupDefinitionType::Dimension).key(dimension.as_str()).build();
-        let request = Client::new(&self.config)
-            .get_cost_and_usage()
-            .time_period(interval)
-            .granularity(Granularity::Daily)
-            .filter(filter)
-            .group_by(group(Dimension::Service))
-            .group_by(group(Dimension::Region))
-            .metrics(METRIC);
-        let rows = pages(provider, None::<String>, |token| read_page(request.clone(), token));
-        Ok(Statement::new(provider, Some(account), period, gather(rows).await))
-    }
-}
+const COST: &str = "UnblendedCost";
+const QUANTITY: &str = "UsageQuantity";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn read_page(request: GetCostAndUsageFluentBuilder, token: Option<String>) -> Result<(Vec<Result<Charge, String>>, Result<Option<Option<String>>, ProviderError>), ProviderError> {
-    let response = request.set_next_page_token(token).send().await.map_err(read_error("read Cost Explorer daily usage"))?;
-    let charges = response.results_by_time().iter().flat_map(|time| {
-        time.groups().iter().map(move |dimension| {
-            let missing = || format!("AWS returned an incomplete Cost Explorer charge for {:?}", dimension.keys());
-            let period_start = time.time_period().ok_or_else(missing)?.start().parse::<Date>().map_err(|error| error.to_string())?;
-            let [service, region] = dimension.keys() else { return Err(missing()) };
-            let value = dimension.metrics().and_then(|metrics| metrics.get(METRIC)).ok_or_else(missing)?;
-            let billed_cost = value.amount().ok_or_else(missing)?.parse().map_err(|error: rust_decimal::Error| error.to_string())?;
-            Ok(Charge {
-                period_start,
-                billed_cost,
-                billing_currency: value.unit().filter(|unit| !unit.is_empty()).ok_or_else(missing)?.to_owned(),
-                service_name: (!service.is_empty()).then(|| service.clone()),
-                region_id: (!region.is_empty()).then(|| region.clone()),
-                sku_id: None,
-                resource_id: None,
-                resource_group: None,
-                sub_account_id: None,
-                description: None,
-                estimated: time.estimated(),
-            })
-        })
-    });
-    let next = match response.next_page_token() {
-        Some("") => Err(ProviderError::sdk(Provider::Aws, "read the next Cost Explorer page")("AWS returned an empty continuation token")),
-        following => Ok(following.map(|cursor| Some(cursor.to_owned()))),
+#[async_trait]
+impl Billing for Account {
+    async fn statement(&self, period: Range<Date>, at: Timestamp) -> Result<Statement, ProviderError> {
+        let account = account_id(self.config()).await?;
+        let client = Client::new(self.config());
+        let recent = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).clamp(period.start, period.end);
+        let (detailed, split) = match charges(&client, &account, &Dimension::ResourceId, recent..period.end).try_collect::<Vec<_>>().await {
+            Ok(rows) => (rows.into_iter().map(Ok).collect(), recent),
+            Err(error) => (vec![Err(error)], period.end),
+        };
+        let grouped = charges(&client, &account, &Dimension::Region, period.start..split).collect::<Vec<_>>().await;
+        Ok(Statement::new(PROVIDER, Some(account), period, detailed.into_iter().chain(grouped)))
+    }
+}
+
+fn charges<'query>(client: &'query Client, account: &'query str, detail: &'query Dimension, period: Range<Date>) -> impl Stream<Item = Result<Charge, ProviderError>> + 'query {
+    let listed = (!period.is_empty()).then(|| pages(PROVIDER, None, move |token| page(client, account, detail, period.clone(), token)));
+    stream::iter(listed).flatten().map_ok(stream::iter).try_flatten()
+}
+
+async fn page(
+    client: &Client,
+    account: &str,
+    detail: &Dimension,
+    period: Range<Date>,
+    token: Option<String>,
+) -> Result<(Vec<Result<Charge, ProviderError>>, Result<Option<Option<String>>, ProviderError>), ProviderError> {
+    let interval = DateInterval::builder().start(period.start.to_string()).end(period.end.to_string()).build().map_err(ProviderError::sdk(PROVIDER, "form the Cost Explorer date range"))?;
+    let filter = Expression::builder().dimensions(DimensionValues::builder().key(Dimension::LinkedAccount).values(account).build()).build();
+    let groups = [&Dimension::Service, detail].map(|dimension| GroupDefinition::builder().r#type(GroupDefinitionType::Dimension).key(dimension.as_str()).build()).to_vec();
+    let metrics = [COST, QUANTITY].map(str::to_owned).to_vec();
+    let (days, next) = if *detail == Dimension::ResourceId {
+        let request = client.get_cost_and_usage_with_resources().time_period(interval).granularity(Granularity::Daily).filter(filter);
+        let answer = request.set_group_by(Some(groups)).set_metrics(Some(metrics)).set_next_page_token(token).send().await.map_err(read_error("read Cost Explorer usage by resource"))?;
+        (answer.results_by_time, answer.next_page_token)
+    } else {
+        let request = client.get_cost_and_usage().time_period(interval).granularity(Granularity::Daily).filter(filter);
+        let answer = request.set_group_by(Some(groups)).set_metrics(Some(metrics)).set_next_page_token(token).send().await.map_err(read_error("read Cost Explorer daily usage"))?;
+        (answer.results_by_time, answer.next_page_token)
     };
-    Ok((charges.collect(), next))
+    Ok((days.iter().flatten().flat_map(|day| day.groups().iter().map(|group| charge(detail, day, group))).collect(), Ok(next.map(Some))))
+}
+
+fn charge(detail: &Dimension, day: &ResultByTime, group: &Group) -> Result<Charge, ProviderError> {
+    let unreadable = || ProviderError::sdk(PROVIDER, "read a Cost Explorer charge")(format!("incomplete row for {:?}", group.keys()));
+    let metric = |name| {
+        let value = group.metrics()?.get(name)?;
+        Some((value.amount()?.parse::<Decimal>().ok()?, value.unit().filter(|unit| !matches!(*unit, "" | "N/A"))?.to_owned()))
+    };
+    let named = |position: usize| group.keys().get(position).filter(|key| !matches!(key.as_str(), "" | "NoResourceId")).cloned();
+    let (billed_cost, billing_currency) = metric(COST).ok_or_else(unreadable)?;
+    let (quantity, unit) = metric(QUANTITY).unzip();
+    let (region_id, resource_id) = if *detail == Dimension::ResourceId { (None, named(1)) } else { (named(1), None) };
+    Ok(Charge {
+        period_start: day.time_period().and_then(|period| period.start().parse().ok()).ok_or_else(unreadable)?,
+        billed_cost,
+        billing_currency,
+        quantity,
+        unit,
+        service_name: named(0),
+        region_id,
+        resource_id,
+        estimated: day.estimated(),
+        ..
+    })
 }

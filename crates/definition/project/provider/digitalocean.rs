@@ -2,8 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
-use crate::reference::{Origin, ResourceOptions, ZoneId};
-use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,14 +39,6 @@ pub struct Postgres {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "DigitaloceanZone")]
-pub struct Zone {
-    #[schemars(transform = Annotation::Identity)]
-    pub id: ZoneId,
-    pub credential: Option<VariableName>,
-    #[serde(flatten)]
-    pub origin: Origin,
-    #[serde(flatten)]
-    pub options: ResourceOptions,
-}
+#[schemars(rename = "Digitalocean")]
+#[expect(clippy::empty_structs_with_brackets, reason = "A record without fields flattens into the zone that holds it")]
+pub struct Zone {}

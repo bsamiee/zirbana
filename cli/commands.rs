@@ -10,18 +10,18 @@ use zirbana::project::Document;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::Session;
 use zirbana_deployment::host::{Engine, Host, Run, STARTED};
-use zirbana_deployment::requests::{Connect, Exec, Logs, Request, defined};
+use zirbana_deployment::requests::{Connect, Exec, Logs, Request, answer, defined};
 use zirbana_machine::docker::{GROUP, with_group};
 use zirbana_terminal::program::{Runtime, log};
 
-use crate::arguments::{Arguments, Backup, Command, Project, Report, State, Telemetry};
+use crate::arguments::{Arguments, Command, Project, Report, Requested};
 use crate::errors::{Action, CliError};
 use crate::output::{Output, print};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod internal;
-mod serve;
+pub(crate) mod serve;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -48,8 +48,8 @@ impl Project {
         })
     }
 
-    fn answer<R: Request + clap::Args>(self, Report { request, format }: Report<R>) -> Result<ExitCode, CliError> {
-        self.run(R::NAME, async |run, host| request.answer(run, host, &mut Output::from(format)).await).map(|()| ExitCode::SUCCESS)
+    pub(crate) fn answer<R: Request>(self, Report { request, format }: Report<R>) -> Result<ExitCode, CliError> {
+        self.run(R::NAME, async |run, host| answer(request, run, host, &mut Output::from(format)).await).map(|()| ExitCode::SUCCESS)
     }
 }
 
@@ -64,35 +64,13 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
 
 fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
     match command {
-        Command::Generate(report) => project.answer(report),
-        Command::Plan(report) => project.answer(report),
-        Command::Apply(report) => project.answer(report),
-        Command::Rollback(report) => project.answer(report),
-        Command::Destroy(report) => project.answer(report),
-        Command::State(State::Inspect(report)) => project.answer(report),
-        Command::State(State::History(report)) => project.answer(report),
-        Command::State(State::Repair(report)) => project.answer(report),
-        Command::State(State::Adopt(report)) => project.answer(report),
-        Command::State(State::Unlock(report)) => project.answer(report),
-        Command::Backup(Backup::Create(report)) => project.answer(report),
-        Command::Backup(Backup::List(report)) => project.answer(report),
-        Command::Backup(Backup::Test(report)) => project.answer(report),
-        Command::Delivery(report) => project.answer(report),
-        Command::Daemon(report) => project.answer(report),
-        Command::Metrics(report) => project.answer(report),
-        Command::Cost(report) => project.answer(report),
-        Command::Telemetry(Telemetry::Query(report)) => project.answer(*report),
-        Command::Telemetry(Telemetry::Probe(report)) => project.answer(*report),
-        Command::Telemetry(Telemetry::Slo(report)) => project.answer(*report),
-        Command::Telemetry(Telemetry::Releases(report)) => project.answer(report),
-        Command::Telemetry(Telemetry::Retention(report)) => project.answer(report),
+        Command::Request(Requested(request)) => request(project),
         Command::Connect(connect) => project.run(Connect::NAME, async |run, host| connect.attach(run, host).await).map(Into::into),
         Command::Exec(exec) => project.run(Exec::NAME, async |run, host| exec.attach(run, host).await).map(Into::into),
         Command::Logs(logs) => project.run(Logs::NAME, async |run, host| logs.read(run, host, (tokio::io::stdout(), tokio::io::stderr())).await).map(|()| ExitCode::SUCCESS),
         Command::Up => up(project),
         Command::Config { schema: true } => Ok(print(format!("{}\n", serde_json::json!(Document::schema())).as_bytes())?).map(|()| ExitCode::SUCCESS),
         Command::Config { schema: false } => project.run("config", async |lifetime, host| defined(lifetime, host, async |_, definition| print(definition.bytes())).await).map(|()| ExitCode::SUCCESS),
-        Command::Telemetry(Telemetry::Serve(receiver)) => serve::telemetry(project, receiver),
         Command::Mcp => serve::mcp(project),
         Command::Prune { system } => internal::prune(project, system),
         Command::Internal(command) => internal::execute(project, command),
@@ -104,8 +82,8 @@ fn up(project: Project) -> Result<ExitCode, CliError> {
         .run("up", async |lifetime, host| {
             defined(lifetime, host, async |run, definition| {
                 let session = run.bounded(async || Session::start(definition.document(), host, run.parallel).await).await?;
-                let files = session.files().iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
-                let processes = session.processes().iter().format_with("", |process, line| line(&format_args!("{process}\n")));
+                let files = session.files.iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
+                let processes = session.processes.iter().format_with("", |process, line| line(&format_args!("{process}\n")));
                 print(format!("{}{files}{processes}", session.services()).as_bytes())?;
                 session.hold(run).await
             })

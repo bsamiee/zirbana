@@ -2,7 +2,7 @@
 
 Provider resources use native identities, fields and lifecycle receipts. Account selection happens independently for each resource, including compute, state, backups and access.
 
-See [accounts](../../crates/cloud/accounts/README.md) and [compute](../../crates/cloud/compute/README.md) for published client operations. General raw resources, adoption and import use the target contract below.
+[Accounts](../../crates/cloud/accounts/README.md) states one contract to discover, adopt, change and remove a resource. [Compute](../../crates/cloud/compute/README.md) and [managed databases](../../crates/databases/managed-databases/README.md) follow it. Raw resources and import use the target contract below.
 
 ## [01]-[ACCOUNTS]
 

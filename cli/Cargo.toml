@@ -42,7 +42,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zirbana.workspace = true
 zirbana-deployment.workspace = true
-zirbana-jobs = { workspace = true, features = ["bindings", "postgres"] }
+zirbana-jobs = { workspace = true, features = ["bindings"] }
 zirbana-leases.workspace = true
 zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
@@ -104,7 +104,7 @@ zirbana-placement-tests.workspace = true
 zirbana-postgres.workspace = true
 zirbana-project-tests.workspace = true
 zirbana-reverse-proxy.workspace = true
-zirbana-service-manager.workspace = true
+zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true
 zirbana-state.workspace = true

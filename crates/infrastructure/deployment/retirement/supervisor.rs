@@ -13,9 +13,5 @@ pub(super) async fn retire(docker: &Docker, name: &Name, project: &Project) -> R
     };
     let (host, prefix, bound) = (Machine::from(connection.clone()), service_prefix(project), processors());
     let home = host.home().await?;
-    let manager = manager(host, &home);
-    manager.recover(&prefix, bound).await?;
-    let observation = manager.observe(&prefix, &[], bound).await?;
-    let plan = manager.plan(&prefix, &[], &observation)?;
-    Ok(manager.apply(&plan, bound).await?)
+    Ok(manager(host, &home).reconcile(&prefix, &[], bound).await?)
 }

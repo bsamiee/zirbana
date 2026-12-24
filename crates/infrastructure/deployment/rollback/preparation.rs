@@ -19,15 +19,13 @@ use zirbana_state::records::Revision;
 use super::history::{evidence, guard, history, slot, workloads};
 use super::{Change, RestoreError, Rollback, Slot};
 use crate::DeploymentError;
-use crate::accounts::Accounts;
+use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
-use crate::host::{Host, processors};
-use crate::inventory::access_inputs;
+use crate::host::{Host, Run};
 use crate::journal::{OperationAction, OperationOutcome, OperationTarget};
-use crate::machines::connections::Connections;
-use crate::ownership::{WorkloadLabel, labelled, project};
+use crate::operator::Operator;
+use crate::ownership::{WorkloadLabel, labelled};
 use crate::release::lineage;
-use crate::remote::{environment_store, server};
 use crate::state::{ClaimStore, DeploymentIdentity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -43,10 +41,17 @@ pub(super) struct Preparation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>, proposed: Option<Revision>) -> Result<(Rollback, Option<Preparation>), DeploymentError> {
+pub(super) async fn prepare(
+    run: &Run,
+    document: &Document,
+    environment: &Name,
+    host: &Host,
+    requested: Option<Uuid>,
+    proposed: Option<Revision>,
+) -> Result<(Rollback, Option<Preparation>), DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
-    let (held, native) = access_inputs(document, named, host).await;
-    let storage = environment_store(document, host, &held).await?;
+    let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
+    let storage = operator.store().await?;
     let store = &storage;
     let state = store.inspect(environment).await?.0.ok_or(RestoreError::Unapplied)?;
     let revisions = state.history().map(|release| release.revision).collect::<Vec<_>>();
@@ -126,29 +131,26 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
         .filter_map(|(id, operation)| (operation.outcome() != Some(&OperationOutcome::Applied)).then(|| slot(id)).flatten());
     let slots = running.keys().chain(retained.keys()).cloned().chain(unsettled).collect::<BTreeSet<_>>();
     let required = slots.iter().map(|slot| slot.machine.name()).chain(&ingress_hosts).collect::<BTreeSet<_>>();
-    let project = project(&document.backend, environment);
-    let bound = processors();
-    let accounts = Accounts::new(&held.names, native);
+    let bound = run.parallel;
     let machines = named.machines.iter().filter(|machine| machine.uses_ssh()).map(|machine| (machine.id.name(), machine)).collect::<BTreeMap<_, _>>();
-    let connections = Connections::new(&project, named, &accounts, &held.names);
+    let connections = operator.connections(named);
     let engines = gathered(required.into_iter().map(|name| (name, ())), bound, async |name, ()| {
         let machine = machines.get(name).ok_or_else(|| RestoreError::MissingMachine(name.clone()))?;
-        let connection = server::observe(&connections, machine, &state).await?.connected(name)?;
-        Ok((name.clone(), Docker::connect(zirbana_docker::Host::from(&connection))?))
+        Ok((name.clone(), connections.docker(machine, &state).await?))
     })
     .await?
     .into_iter()
     .collect();
     let changes = gathered(slots.iter().map(|slot| (slot.machine.name(), slot)), bound, async |machine, slot| {
         let mut change = Change { slot: slot.clone(), current: running.get(slot).cloned(), retained: retained.get(slot).cloned(), stop_first: false };
-        let (_, live, previous) = observe(&change, engine(&engines, machine)?, &project).await?;
+        let (_, live, previous) = observe(&change, engine(&engines, machine)?, &operator.project).await?;
         change.stop_first = stops_before(live.as_ref(), previous.as_ref());
         change.current = live.and_then(|container| container.id);
         Ok(change)
     })
     .await?;
     let changes = changes.into_iter().filter(|change| change.current.is_some() || change.retained.is_some()).collect();
-    let prepared = Preparation { storage, identity, project, engines, within: document.timeout.unwrap_or_else(Ready::within).into(), bound };
+    let prepared = Preparation { storage, identity, project: operator.project, engines, within: document.timeout.unwrap_or_else(Ready::within).into(), bound };
     Ok((Rollback { backend, environment: environment.clone(), current, active, ingress, target, revision, basis, changes, completed: false }, Some(prepared)))
 }
 

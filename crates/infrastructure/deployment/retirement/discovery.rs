@@ -21,23 +21,23 @@ use super::report::{Effect, Location, Outcome, Retained, Stage};
 use super::resources::Resources;
 use super::{RemovalError, Selection, provider, unavailable};
 use crate::DeploymentError;
-use crate::accounts::Secrets;
-use crate::host::Host;
+use crate::accounts::requirements::Scope;
+use crate::host::{Host, Run};
 use crate::ingress::dns;
-use crate::inventory::access_inputs;
 use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::machines::connections::Connections;
+use crate::operator::Operator;
 use crate::remote::server;
 use crate::state::Snapshot;
 
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
-    pub(super) held: Secrets,
+    pub(super) operator: Operator<'definition>,
     desired: Desired,
 }
 
 impl<'definition> Inputs<'definition> {
-    pub(super) async fn read(document: &'definition Document, environment: &Name, host: &Host, selection: &Selection) -> Result<Self, DeploymentError> {
+    pub(super) async fn read(run: &Run, document: &'definition Document, environment: &Name, host: &'definition Host, selection: &Selection) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
         let desired = match (selection, named.machines.as_slice()) {
             (Selection::Obsolete { .. }, []) if !named.routes.is_empty() || !named.daemons.is_empty() =>
@@ -45,23 +45,19 @@ impl<'definition> Inputs<'definition> {
             (Selection::Obsolete { .. }, []) if named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty() => Desired::default(),
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
-                let placed = zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) })?;
-                match selection {
-                    Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() =>
-                        return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
-                    Selection::Obsolete { .. } | Selection::Workloads => (),
-                }
+                let placed = crate::plan::placement(document, named)?;
+                let published = placed.routes.iter().filter(|route| matches!(selection, Selection::Obsolete { .. }) && route.route.visibility == Visibility::Public);
                 Desired {
-                    applications: placed.processes.into_iter().map(|run| run.process).collect(),
+                    applications: placed.processes.into_iter().map(|placed| placed.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
                     instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).collect(),
                     hosted: placed.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect(),
-                    public_domains: placed.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| route.address.fqdn.clone()).collect(),
+                    public_domains: published.map(|route| route.address.fqdn.clone()).collect(),
                 }
             }
         };
-        let (held, _) = access_inputs(document, named, host).await;
-        Ok(Self { named, held, desired })
+        let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
+        Ok(Self { named, operator, desired })
     }
 }
 
@@ -82,13 +78,19 @@ pub(super) struct Discovery {
 impl Inputs<'_> {
     pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let (named, Resources { project, accounts, recorded, .. }) = (self.named, *removal);
-        let connections = Connections::new(project, named, accounts, &self.held.names);
+        let connections = Connections::new(&self.operator.host.home, project, named, accounts, &self.operator.held.names);
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
                 let runtime = async {
                     let access = server::observe(&connections, machine, state).await?;
                     let docker = Docker::connect(zirbana_docker::Host::from(&access.connected(machine.id.name())?))?;
-                    let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), crate::ingress::live_backends(&docker, project));
+                    let live = async {
+                        match selection {
+                            Selection::Obsolete { .. } => crate::ingress::live_backends(&docker, project).await,
+                            Selection::Workloads => Ok(BTreeSet::new()),
+                        }
+                    };
+                    let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), live);
                     let engine = identity
                         .map_err(DeploymentError::from)
                         .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::refused("Docker engine did not provide an identity").into()));

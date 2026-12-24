@@ -1,372 +1,281 @@
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::PathBuf;
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::future::{LocalBoxFuture, OptionFuture, join_all};
+use futures::{FutureExt, StreamExt, stream};
+use itertools::{Itertools, iproduct};
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
-use validated::Validated;
-use zirbana_machine::files::WriteOptions;
+use zirbana_machine::commands::shell;
+use zirbana_machine::files::Placement;
+use zirbana_terminal::process::ExitStatus;
 
 use crate::errors::{Field, ServiceError};
-use crate::manager::ServiceManager;
-use crate::plan::{Action, Change, Plan, ServiceChange};
+use crate::manager::{ServiceManager, Supervisor};
+use crate::plan::{Action, Change, Plan, interruption};
 use crate::readiness::wait;
-use crate::service::{Scope, ServiceId, ServicePath, grouped, has_timer};
-use crate::status::ProcessState;
+use crate::service::{FileKind, Service, ServiceId, grouped};
+use crate::supervision::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-enum Stage {
-    Preparing,
-    Applying,
-    Restored,
-    Applied,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Unit<Placement: Ord> {
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Unit<'plan> {
+    id: ServiceId,
     active: bool,
-    paths: BTreeSet<Placement>,
+    paths: Vec<PathBuf>,
+    #[serde(skip)]
+    changes: Vec<&'plan Change>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Journal {
-    stage: Stage,
-    unit: Unit<ServicePath>,
-    user: Option<Unit<ServicePath>>,
+struct Transaction<'manager, 'plan> {
+    manager: &'manager ServiceManager,
+    supervisors: BTreeMap<Scope, Option<Box<dyn Supervisor + 'manager>>>,
+    bound: NonZero<usize>,
+    live: Vec<Unit<'plan>>,
+    failed: BTreeSet<String>,
+    errors: Vec<ServiceError>,
 }
 
-impl Journal {
-    fn units(&self, manager: &ServiceManager, name: &str, owner: Scope) -> Result<BTreeMap<Scope, Unit<PathBuf>>, ServiceError> {
-        let user = self.user.as_ref().filter(|_| owner == Scope::System).map(|unit| (Scope::User, unit));
-        user.into_iter()
-            .chain([(owner, &self.unit)])
-            .map(|(scope, unit)| {
-                let id = ServiceId::new(name.to_owned(), scope);
-                let mut paths = manager.service_paths(&id);
-                let paths =
-                    unit.paths.iter().map(|place| paths.remove(place).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("unexpected file of {id}")))).collect::<io::Result<_>>()?;
-                Ok((scope, Unit { active: unit.active, paths }))
-            })
-            .collect()
+impl<'manager, 'plan> Transaction<'manager, 'plan> {
+    async fn open(manager: &'manager ServiceManager, scopes: &BTreeSet<Scope>, bound: NonZero<usize>) -> Result<Self, ServiceError> {
+        let mut supervisors = BTreeMap::new();
+        for &scope in scopes {
+            supervisors.insert(scope, manager.connect(scope, scope.into()).await?);
+        }
+        Ok(Self { manager, supervisors, bound, live: Vec::new(), failed: BTreeSet::new(), errors: Vec::new() })
+    }
+
+    async fn step<Group: Ord>(&mut self, group: impl Fn(&Unit<'plan>) -> Group, work: impl AsyncFn(Scope, Option<&dyn Supervisor>, &[&Unit<'plan>]) -> Result<(), ServiceError>) {
+        let groups = grouped::<_, _, Vec<_>>(self.live.iter().map(|unit| ((unit.id.scope, group(unit)), [unit])));
+        let outcomes = stream::iter(groups).map(async |((scope, _), units)| {
+            let supervisor = self.supervisors.get(&scope).and_then(Option::as_deref);
+            work(scope, supervisor, &units).await.map_err(|error| (units.iter().map(|unit| unit.id.name.clone()).collect::<Vec<_>>(), error))
+        });
+        let failures = outcomes.buffer_unordered(self.bound.get()).filter_map(async |outcome| outcome.err()).collect::<Vec<_>>().await;
+        self.fail(failures);
+    }
+
+    fn fail(&mut self, failures: impl IntoIterator<Item = (Vec<String>, ServiceError)>) {
+        for (names, error) in failures {
+            self.failed.extend(names);
+            self.errors.push(error);
+        }
+        self.live.retain(|unit| !self.failed.contains(&unit.id.name));
+    }
+
+    async fn run(&mut self) {
+        let Self { manager, .. } = *self;
+        let (whole, name) = (|_: &Unit<'plan>| (), |unit: &Unit<'plan>| unit.id.name.clone());
+        self.step(whole, async |scope, supervisor, units| {
+            let observed = units.iter().filter(|unit| !unit.changes.is_empty()).map(async |&unit| {
+                let status = OptionFuture::from(supervisor.map(|supervisor| supervisor.status(&unit.id.name))).await.transpose()?;
+                Ok::<_, ServiceError>(Unit { active: status.is_some_and(|status| status.is_active()), ..unit.clone() })
+            });
+            manager.journal(scope, "record", &join_all(observed).await.into_iter().collect::<Result<Vec<_>, _>>()?).await
+        })
+        .await;
+        self.step(name, async |_, supervisor, units| {
+            for Unit { id, changes, .. } in units {
+                let retired = changes.iter().any(|change| matches!(change.action, Action::Remove(_)));
+                OptionFuture::from(supervisor.filter(|_| retired || changes.is_empty()).map(|supervisor| supervisor.stop(&id.name, retired))).await.transpose()?;
+            }
+            Ok(())
+        })
+        .await;
+        self.step(whole, async |scope, supervisor, units| {
+            match units {
+                [Unit { changes, .. }, ..] if changes.is_empty() => manager.journal(scope, "restore", units.iter().copied()).await?,
+                units => manager.machine.place(&units.iter().copied().flat_map(placements).collect::<Vec<_>>(), scope.into()).await?,
+            }
+            OptionFuture::from(supervisor.map(Supervisor::reload)).await.transpose().map(drop)
+        })
+        .await;
+        self.step(name, async |scope, supervisor, units| {
+            for Unit { id, active, changes, .. } in units {
+                OptionFuture::from(supervisor.filter(|_| *active && changes.is_empty()).map(|supervisor| supervisor.start(&id.name, false))).await.transpose()?;
+                for Change { action, upload, readiness, .. } in changes {
+                    if let Some((copy, source)) = upload {
+                        manager.machine.upload(source, copy, 0o755, scope.into()).await?;
+                    }
+                    let restart = matches!(action, Action::Restart(_));
+                    OptionFuture::from(supervisor.filter(|_| restart || matches!(action, Action::Start(_))).map(|supervisor| supervisor.start(&id.name, restart))).await.transpose()?;
+                    OptionFuture::from(readiness.as_ref().map(|readiness| wait(&manager.machine, scope, &id.name, readiness))).await.transpose()?;
+                }
+            }
+            Ok(())
+        })
+        .await;
     }
 }
 
-#[derive(Clone, Copy)]
-enum Backup {
-    Take,
-    Restore,
-    Delete,
+fn placements(Unit { paths, changes, .. }: &Unit<'_>) -> Vec<Placement> {
+    let kept = changes.iter().filter_map(|change| change.upload.as_ref()).map(|(copy, _)| copy).collect::<Vec<_>>();
+    let removed = paths.iter().chain(changes.iter().flat_map(|change| change.action.removed())).map(|path| (path, None));
+    let written = changes.iter().filter_map(|change| change.action.files()).flatten().map(|(path, entry)| (path, Some(entry.clone())));
+    let placed = removed.chain(written).filter(|(path, _)| !kept.iter().any(|copy| copy.starts_with(path))).collect::<BTreeMap<_, _>>();
+    placed.into_iter().map(|(path, entry)| Placement { path: path.clone(), entry, mode: if matches!(FileKind::of(path), Some(FileKind::Plist | FileKind::Env)) { 0o600 } else { 0o644 } }).collect()
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [PLAN]
+// --- [CHANGES]
 
 impl ServiceManager {
     pub async fn apply(&self, plan: &Plan, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-        let interrupted = plan.interrupted.iter().map(|journal| ServiceError::Interrupted { journal: journal.clone() }).collect();
-        NEVec::try_from_vec(interrupted).map_or(Ok(()), Err)?;
-        let mut failed = BTreeSet::new();
-        let mut failures = Vec::new();
-        for stage in &plan.stages {
-            let reconcile = async |service| self.reconcile_service(&failed, service).await;
-            let lane = |position, service| if self.manager.native().is_serial() { sole_scope(service).map(|scope| scope as usize) } else { Some(position) };
-            let lanes = grouped::<_, _, Vec<_>>(stage.iter().enumerate().map(|(position, service)| (lane(position, service), [service])));
-            let (alone, both): (Vec<_>, Vec<_>) = lanes.into_iter().partition(|(place, _)| place.is_some());
-            let outcomes = stream::iter(alone)
-                .map(async |(_, services)| stream::iter(services).then(reconcile).collect::<Vec<_>>().await)
-                .buffered(bound.get())
-                .flat_map(stream::iter)
-                .chain(stream::iter(both.into_iter().flat_map(|(_, services)| services)).then(reconcile))
-                .collect::<Vec<_>>()
-                .await;
-            outcomes.into_iter().filter_map(Result::err).for_each(|(name, errors)| {
-                failed.insert(name);
-                failures.extend(errors);
-            });
-        }
-        NEVec::try_from_vec(failures).map_or(Ok(()), Err)
-    }
-
-    async fn reconcile_service(&self, failed: &BTreeSet<String>, ServiceChange { name, changes, after }: &ServiceChange) -> Result<(), (String, NEVec<ServiceError>)> {
-        let dependencies = after.iter().filter(|dependency| failed.contains(*dependency)).cloned().collect();
-        let result = match NEVec::try_from_vec(dependencies) {
-            Some(dependencies) => Err(NEVec::new(ServiceError::FailedDependencies { service: name.clone(), dependencies })),
-            None => self.reconcile(name, changes).await,
+        NEVec::try_from_vec(plan.interrupted().map(|journal| ServiceError::Interrupted { journal: journal.to_owned() }).collect()).map_or(Ok(()), Err)?;
+        let scopes = plan.stages().flatten().filter(|change| change.is_effective()).map(|change| change.service.scope).collect();
+        let work = async {
+            let mut transaction = Transaction::open(self, &scopes, bound).await?;
+            for stage in &plan.stages {
+                let refused = stage.iter().filter_map(|change| Some((vec![change.service.name.clone()], self.refusal(plan, change, &transaction.failed)?))).unique_by(|(name, _)| name.clone());
+                let refused = refused.collect::<Vec<_>>();
+                transaction.fail(refused);
+                let changed = stage.iter().filter(|change| change.is_effective() && !transaction.failed.contains(&change.service.name));
+                let units = grouped::<_, _, Vec<_>>(changed.map(|change| (&change.service, [change]))).into_iter().map(|(id, changes)| Unit {
+                    id: id.clone(),
+                    active: false,
+                    paths: self.owned_paths(id).into_iter().chain([self.uploads(id)]).collect(),
+                    changes,
+                });
+                transaction.live = units.collect();
+                transaction.run().await;
+                let left = self.settle(&transaction).await;
+                transaction.errors.extend(left);
+            }
+            NEVec::try_from_vec(transaction.errors).map_or(Ok(()), Err)
         };
-        result.map_err(|errors| (name.clone(), errors))
+        self.exclusive(&plan.owners, &scopes, work.boxed_local()).await
     }
-}
 
-fn sole_scope(service: &ServiceChange) -> Option<Scope> {
-    let touched = service.changes.iter().filter(|change| !matches!(change.action, Action::Unchanged | Action::Overridden(_))).map(|change| change.service.scope).collect::<BTreeSet<_>>();
-    match (touched.first(), touched.last()) {
-        (Some(first), Some(last)) if first == last => Some(*first),
-        _ => None,
+    pub async fn reconcile(&self, prefix: &str, services: &[Service], bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
+        self.recover(prefix, bound).await?;
+        let observation = self.observe(prefix, services).await?;
+        self.apply(&self.plan(prefix, services, &observation)?, bound).await
     }
-}
 
-// --- [CHANGE]
-
-impl ServiceManager {
-    pub async fn apply_change(&self, change: &Change) -> Result<(), NEVec<ServiceError>> { self.reconcile(&change.service.name, core::slice::from_ref(change)).await }
-
-    async fn enact(&self, change: &Change) -> Result<(), ServiceError> {
-        self.manager.native().apply(self, change).await?;
-        match &change.readiness {
-            Some(readiness) => wait(&self.machine, change.service.scope, &change.service.name, readiness).await,
-            None => Ok(()),
+    fn refusal(&self, plan: &Plan, Change { service, action, .. }: &Change, failed: &BTreeSet<String>) -> Option<ServiceError> {
+        let name = &service.name;
+        let dependencies = plan.after.get(name).into_iter().flatten().filter(|before| failed.contains(*before)).cloned().collect();
+        match (NEVec::try_from_vec(dependencies), action) {
+            (Some(dependencies), _) => Some(ServiceError::FailedDependencies { service: name.clone(), dependencies }),
+            (None, _) if !ServiceId::is_label(name) => Some(self.unsupported(name, Field::Text, name.clone())),
+            (None, Action::Overridden(paths)) => Some(ServiceError::Overridden { service: service.clone(), paths: paths.clone() }),
+            (None, _) => None,
         }
     }
 
-    pub(crate) async fn install(&self, change: &Change, files: &BTreeMap<PathBuf, crate::service::File>) -> Result<(), ServiceError> {
-        let options = WriteOptions { mode: 0o755, privilege: change.service.scope.into(), create_new: false };
-        OptionFuture::from(change.upload.as_ref().map(|(copy, source)| self.machine.upload(source, copy, options))).await.transpose()?;
-        self.write(&change.service, files).await?;
-        let stale = change.upload.is_none().then(|| self.uploads(&change.service));
-        Ok(self.machine.remove(stale, change.service.scope.into()).await?)
+    async fn settle(&self, Transaction { live, failed, errors, bound, .. }: &Transaction<'_, '_>) -> Vec<ServiceError> {
+        let lost = |failures: &[ServiceError]| failures.iter().any(ServiceError::is_connection_lost);
+        let settling = async |manager: &Self| {
+            let forgotten = manager.forget(live).await;
+            iter::chain(forgotten.err(), manager.revert(failed, *bound).await.err().into_iter().flatten()).collect::<Vec<_>>()
+        };
+        let settled = OptionFuture::from((!lost(errors)).then(|| settling(self))).await.filter(|left| !lost(left));
+        match settled {
+            Some(left) => left,
+            None => match self.machine.reconnect().await {
+                Ok(machine) => settling(&Self { machine, ..self.clone() }).await,
+                Err(source) => vec![source.into()],
+            },
+        }
+    }
+
+    pub async fn recover(&self, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
+        let mut interrupted = BTreeSet::new();
+        for scope in Scope::ALL {
+            let held = self.read_units(scope, prefix).await?;
+            interrupted.extend(held.keys().filter_map(|path| interruption(prefix, path)).map(|name| (scope, name.to_owned())));
+        }
+        let (scopes, names): (BTreeSet<_>, BTreeSet<_>) = interrupted.into_iter().unzip();
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        self.exclusive(&BTreeSet::from([prefix.to_owned()]), &scopes, self.revert(&names, bound).boxed_local()).await
+    }
+
+    async fn revert(&self, names: &BTreeSet<String>, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
+        let mut units = Vec::new();
+        for scope in Scope::ALL {
+            let paths = names.iter().map(|name| self.state_path(&ServiceId::new(name.clone(), scope), "journal")).collect::<Vec<_>>();
+            let held = self.machine.read_all(paths.iter().map(PathBuf::as_path), scope.into()).await.map_err(ServiceError::from)?;
+            let journals = held.iter().map(|(path, bytes)| self.machine.decode::<Unit<'_>>(&format!("journal `{}`", path.display()), bytes));
+            units.extend(journals.collect::<Result<Vec<_>, _>>().map_err(ServiceError::from)?);
+        }
+        let mut transaction = Transaction::open(self, &units.iter().map(|unit| unit.id.scope).collect(), bound).await?;
+        transaction.live = units;
+        transaction.run().await;
+        let forgotten = self.forget(&transaction.live).await;
+        NEVec::try_from_vec(iter::chain(transaction.errors, forgotten.err()).collect()).map_or(Ok(()), Err)
+    }
+
+    async fn exclusive(&self, owners: &BTreeSet<String>, scopes: &BTreeSet<Scope>, work: LocalBoxFuture<'_, Result<(), NEVec<ServiceError>>>) -> Result<(), NEVec<ServiceError>> {
+        let locks = iproduct!(scopes, owners).map(|(&scope, owner)| (scope, self.state_path(&ServiceId::new(owner.clone(), scope), "lock"))).collect::<Vec<_>>();
+        let locked = locks.iter().rev().fold(work, |held, (scope, path)| self.machine.while_locked(path, (*scope).into(), held, |source| NEVec::new(ServiceError::from(source))).boxed_local());
+        locked.await
     }
 }
 
 // --- [JOURNAL]
 
 impl ServiceManager {
-    async fn reconcile(&self, name: &str, changes: &[Change]) -> Result<(), NEVec<ServiceError>> {
-        changes.iter().find_map(Change::overridden).map_or(Ok(()), Err)?;
-        ServiceId::is_label(name).ok_or_else(|| self.unsupported(name, Field::Text, name.to_owned()))?;
-        let affected = changes.iter().filter(|change| !matches!(change.action, Action::Unchanged | Action::Overridden(_))).map(|change| (change.service.scope, change.paths().cloned()));
-        let mut units = grouped::<_, _, BTreeSet<_>>(affected)
-            .into_iter()
-            .map(|(scope, mut stated)| {
-                let id = ServiceId::new(name.to_owned(), scope);
-                let uploads = self.uploads(&id);
-                let outside = changes
-                    .iter()
-                    .filter(|change| change.service == id)
-                    .filter_map(|change| change.upload.as_ref())
-                    .map(|(copy, _)| copy)
-                    .find(|copy| copy.parent() != Some(uploads.as_path()) || copy.file_name().is_none());
-                outside.map_or(Ok(()), |path| Err(self.unsupported(name, Field::Text, path.display().to_string())))?;
-                stated.extend(self.associated_paths(&id, has_timer(&stated)));
-                stated.insert(uploads);
-                let paths = self.service_paths(&id).into_iter().map(|(place, path)| (path, place)).collect::<BTreeMap<_, _>>();
-                let paths = stated.into_iter().map(|path| paths.get(&path).copied().ok_or_else(|| self.unsupported(name, Field::Text, path.display().to_string()))).collect::<Result<_, _>>()?;
-                Ok::<_, ServiceError>((scope, paths))
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let Some((owner, owner_paths)) = units.pop_last() else { return Ok(()) };
-        let file = self.journal(&ServiceId::new(name.to_owned(), owner));
-        let capture = async |scope, paths: BTreeSet<ServicePath>| -> Result<_, ServiceError> {
-            let native = self.manager.native();
-            let active = if paths.contains(&ServicePath::Timer) {
-                native.schedule_status(self, scope, name).await?.is_some_and(|status| status.active)
-            } else {
-                let status = OptionFuture::from(native.is_running(self, scope).await?.then(|| self.status(scope, name))).await.transpose()?;
-                status.is_some_and(|status| status.active.map_or(status.process != ProcessState::NotLoaded, |_| status.is_active()))
-            };
-            Ok(Unit { active, paths })
-        };
-        self.exclusive(name, owner, async {
-            let unit = capture(owner, owner_paths).await?;
-            let user = OptionFuture::from(units.remove(&Scope::User).map(|paths| capture(Scope::User, paths))).await.transpose()?;
-            self.apply_journal(changes, name, file, owner, Journal { stage: Stage::Preparing, unit, user }).await
-        })
-        .await
-    }
-
-    async fn exclusive<T>(&self, name: &str, owner: Scope, work: impl Future<Output = Result<T, NEVec<ServiceError>>>) -> Result<T, NEVec<ServiceError>> {
-        let lock = |scope| self.journal(&ServiceId::new(name.to_owned(), scope)).with_extension(format!("{scope}.lock"));
-        let failed = |source| NEVec::new(ServiceError::from(source));
-        let executing = async {
-            match owner {
-                Scope::User => work.await,
-                Scope::System => self.machine.while_locked(&lock(owner), owner.into(), work, failed).await,
-            }
-        };
-        self.machine.while_locked(&lock(Scope::User), Scope::User.into(), executing, failed).await
-    }
-
-    async fn apply_journal(&self, changes: &[Change], name: &str, file: PathBuf, owner: Scope, mut journal: Journal) -> Result<(), NEVec<ServiceError>> {
-        let units = journal.units(self, name, owner)?;
-        self.record(&journal, &file, owner).await?;
-        let outcome = async {
-            for (&scope, Unit { paths, .. }) in &units {
-                self.back_up(Backup::Take, scope, owner, paths).await?;
-            }
-            journal.stage = Stage::Applying;
-            self.record(&journal, &file, owner).await?;
-            for change in changes {
-                self.enact(change).await?;
-            }
-            journal.stage = Stage::Applied;
-            self.record(&journal, &file, owner).await
+    async fn forget(&self, units: &[Unit<'_>]) -> Result<(), ServiceError> {
+        for scope in Scope::ALL {
+            self.journal(scope, "forget", units.iter().filter(|unit| unit.id.scope == scope)).await?;
         }
-        .await
-        .map_err(NEVec::new);
-        let recovery = match &outcome {
-            Err(errors) if is_connection_lost(errors) => self.settle_reconnected(&file, owner).await,
-            result => {
-                let settled = match result {
-                    Ok(()) => self.settle(journal, &file, owner, name).await.map(|()| true),
-                    Err(_) => self.settle_recorded(&file, owner).await,
-                };
-                match settled {
-                    Err(errors) if is_connection_lost(&errors) => self.settle_reconnected(&file, owner).await,
-                    settled => settled,
-                }
-            }
-        };
-        match (outcome, recovery) {
-            (_, Ok(true)) => Ok(()),
-            (result, Ok(false)) => result,
-            (Ok(()), Err(errors)) => Err(errors),
-            (Err(mut first), Err(other)) => {
-                first.extend(other);
-                Err(first)
-            }
-        }
+        Ok(())
     }
 
-    async fn settle_reconnected(&self, file: &Path, owner: Scope) -> Result<bool, NEVec<ServiceError>> {
-        let machine = self.machine.reconnect().await.map_err(ServiceError::from)?;
-        Self { machine, ..self.clone() }.settle_recorded(file, owner).await
-    }
-
-    async fn settle_recorded(&self, file: &Path, owner: Scope) -> Result<bool, NEVec<ServiceError>> {
-        match self.machine.read(file, owner.into()).await.map_err(ServiceError::from)? {
-            Some(bytes) => {
-                let journal = self.decode(file, &bytes)?;
-                let applied = journal.stage == Stage::Applied;
-                self.settle(journal, file, owner, self.journal_name(file)?).await?;
-                Ok(applied)
+    async fn journal<'unit>(&self, scope: Scope, operation: &str, units: impl IntoIterator<Item = &'unit Unit<'unit>>) -> Result<(), ServiceError> {
+        const INTERRUPTED: ExitStatus = ExitStatus::Exited(3);
+        const JOURNAL: &str = r#"
+            set -e
+            system=$(uname -s)
+            keep() {
+                test -e "$1" || test -L "$1" || return 0
+                case $system in Linux) cp -al -- "$1" "$2" 2>/dev/null && return; rm -rf -- "$2";; esac
+                cp -a -- "$1" "$2"
             }
-            None => Ok(false),
-        }
-    }
-
-    async fn settle(&self, mut journal: Journal, file: &Path, owner: Scope, name: &str) -> Result<(), NEVec<ServiceError>> {
-        let native = self.manager.native();
-        let units = journal.units(self, name, owner)?;
-        let backups = async |step: Backup| each(&units, async |scope, unit| self.back_up(step, scope, owner, &unit.paths).await).await;
-        match journal.stage {
-            Stage::Applying | Stage::Restored => {
-                if journal.stage == Stage::Applying {
-                    each(&units, async |scope, unit| {
-                        let id = ServiceId::new(name.to_owned(), scope);
-                        native.stop(self, &id, has_timer(&unit.paths)).await
-                    })
-                    .await?;
-                    backups(Backup::Restore).await?;
-                    journal.stage = Stage::Restored;
-                    self.record(&journal, file, owner).await?;
-                }
-                each(&units, async |scope, unit| {
-                    let id = ServiceId::new(name.to_owned(), scope);
-                    native.resume(self, &id, &unit.paths, unit.active).await
-                })
-                .await?;
-            }
-            Stage::Preparing | Stage::Applied => backups(Backup::Delete).await?,
-        }
-        self.machine.remove([file], owner.into()).await.map_err(|error| NEVec::new(error.into()))
-    }
-
-    async fn back_up(&self, step: Backup, scope: Scope, owner: Scope, files: &BTreeSet<PathBuf>) -> Result<(), ServiceError> {
-        let operation = match step {
-            Backup::Take =>
-                r#"
-                mkdir -p -- "${path%/*}"
-                mkdir -- "$backup"
-                if test -e "$path" || test -L "$path"; then
-                    case $(uname -s) in
-                        Linux) cp -al -- "$path" "$backup/previous";;
-                        *) cp -a -- "$path" "$backup/previous";;
+            persist() { case $system in Linux) sync "$1";; *) sync;; esac; }
+            operation=$1 state=$2
+            shift 2
+            while test $# -gt 0; do
+                record=$state/$1.journal backup=$state/$1.backup written=$state/.$1.journal encoded=$2 count=$3
+                shift 3
+                case $operation in
+                    record)
+                        test ! -e "$record" || { printf '%s' "$record"; exit 3; }
+                        mkdir -p -- "$state"
+                        rm -rf -- "$backup"
+                        mkdir -m 700 -- "$backup"
+                        (umask 077; printf '%s' "$encoded" > "$written");;
+                    forget) rm -f -- "$record"; persist "$state"; rm -rf -- "$backup";;
+                esac
+                while test "$count" -gt 0; do
+                    case $operation in
+                        record) keep "$1" "$backup/$count";;
+                        restore) rm -rf -- "$1"; keep "$backup/$count" "$1";;
                     esac
-                else
-                    touch -- "$backup/absent"
-                fi"#,
-            Backup::Restore =>
-                r#"
-                if test -e "$backup/previous" || test -L "$backup/previous"; then
-                    rm -rf -- "$path"
-                    mv -- "$backup/previous" "$path"
-                    rmdir -- "$backup"
-                elif test -e "$backup/absent"; then
-                    rm -rf -- "$path" "$backup"
-                elif test -d "$backup"; then
-                    rmdir -- "$backup"
-                fi"#,
-            Backup::Delete => r#"rm -rf -- "$backup""#,
-        };
-        let script = format!(
-            r#"set -e
-            owner=$1
-            shift
-            for path do
-                backup="${{path%/*}}/.${{path##*/}}.pending.$owner"
-                {operation}
-            done"#
-        );
-        let owner = owner.to_string();
-        let command = ["sh", "-c", &script, "sh", &owner].map(OsStr::new).into_iter().chain(files.iter().map(|path| path.as_os_str()));
-        Ok(self.machine.exec(command, &[], scope.into()).await.map(drop)?)
-    }
-
-    fn journal(&self, ServiceId { name, scope }: &ServiceId) -> PathBuf { self.folders(*scope).state.join(format!(".{name}.journal")) }
-
-    fn journal_name<'file>(&self, file: &'file Path) -> Result<&'file str, ServiceError> {
-        file.file_stem()
-            .and_then(OsStr::to_str)
-            .and_then(|stem| stem.strip_prefix('.'))
-            .filter(|name| ServiceId::is_label(name))
-            .ok_or_else(|| self.unsupported("", Field::Text, file.display().to_string()))
-    }
-
-    async fn record(&self, journal: &Journal, file: &Path, owner: Scope) -> Result<(), ServiceError> {
-        let bytes = serde_json::to_vec(journal).map_err(|source| ServiceError::Encode { subject: file.display().to_string(), source: Box::new(source) })?;
-        let options = WriteOptions { mode: 0o600, privilege: owner.into(), create_new: journal.stage == Stage::Preparing };
-        self.machine.write(file, bytes, options).await.map_err(|error| if error.is_existing_file() { ServiceError::Interrupted { journal: file.to_owned() } } else { error.into() })
-    }
-
-    fn decode(&self, file: &Path, bytes: &[u8]) -> Result<Journal, ServiceError> { Ok(self.machine.decode(&format!("journal `{}`", file.display()), bytes)?) }
-}
-
-async fn each(units: &BTreeMap<Scope, Unit<PathBuf>>, step: impl AsyncFn(Scope, &Unit<PathBuf>) -> Result<(), ServiceError>) -> Result<(), NEVec<ServiceError>> {
-    stream::iter(units).then(async |(&scope, unit)| step(scope, unit).await).collect::<Vec<_>>().await.into_iter().collect::<Validated<(), _>>().ok()
-}
-
-fn is_connection_lost(errors: &NEVec<ServiceError>) -> bool { errors.iter().any(|error| matches!(error, ServiceError::Machine(source) if source.is_connection_lost())) }
-
-// --- [RECOVERY]
-
-impl ServiceManager {
-    pub async fn recover(&self, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-        let parallel = if self.manager.native().is_serial() { 1 } else { bound.get() };
-        let failed = stream::iter(journals(self, prefix).await?)
-            .map(async |(file, owner)| {
-                let name = self.journal_name(&file)?;
-                self.exclusive(name, owner, async { self.settle_recorded(&file, owner).await.map(drop) }).await
-            })
-            .buffered(parallel)
-            .filter_map(async |result| result.err())
-            .flat_map(stream::iter)
-            .collect::<Vec<_>>()
-            .await;
-        NEVec::try_from_vec(failed).map_or(Ok(()), Err)
+                    count=$((count - 1))
+                    shift
+                done
+                case $operation in record) persist "$written"; mv -f -- "$written" "$record"; persist "$state";; esac
+            done"#;
+        let mut arguments = vec![OsString::from(operation), self.folders(scope).state.clone().into()];
+        for unit in units {
+            let encoded = serde_json::to_string(unit).map_err(std::io::Error::from)?;
+            arguments.extend([OsString::from(&unit.id.name), encoded.into(), unit.paths.len().to_string().into()]);
+            arguments.extend(unit.paths.iter().map(OsString::from));
+        }
+        if arguments.len() == 2 {
+            return Ok(());
+        }
+        match self.machine.run(shell(JOURNAL, arguments), &[], scope.into()).await? {
+            interrupted if interrupted.status == INTERRUPTED => Err(ServiceError::Interrupted { journal: PathBuf::from(String::from_utf8_lossy_owned(interrupted.stdout)) }),
+            output => Ok(self.machine.require_success(output, || format!("{operation} service files")).map(drop)?),
+        }
     }
 }
-
-async fn journals(manager: &ServiceManager, prefix: &str) -> Result<impl Iterator<Item = (PathBuf, Scope)>, NEVec<ServiceError>> {
-    let prefix = format!(".{prefix}");
-    let read = async |scope| manager.read_folder(scope, &manager.folders(scope).state, &prefix).await.map(|files| files.into_keys().map(move |path| (path, scope)));
-    let (user, system) = futures::future::join(read(Scope::User), read(Scope::System)).await;
-    Ok(Validated::from(user).map2(Validated::from(system), core::iter::chain).ok()?.filter(|(file, ..)| file.extension() == Some(OsStr::new("journal"))))
-}
-
-pub(crate) async fn interrupted(manager: &ServiceManager, prefix: &str) -> Result<BTreeSet<PathBuf>, NEVec<ServiceError>> { Ok(journals(manager, prefix).await?.map(|(path, _)| path).collect()) }

@@ -96,7 +96,7 @@ impl fmt::Display for Unset {
         let Self { app, faults } = self;
         write!(formatter, "app {app} cannot read its resources: ")?;
         faults.iter().enumerate().try_for_each(|(index, fault)| write!(formatter, "{}{fault}", if index == 0 { "" } else { ", " }))?;
-        write!(formatter, ": start it with `zirbana exec {app} -- <command>`")
+        write!(formatter, ": start it with `zirbana exec app:{app} -- <command>`")
     }
 }
 

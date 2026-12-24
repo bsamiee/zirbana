@@ -32,7 +32,7 @@ pub struct Scope {
 impl Scope {
     #[cfg(any(feature = "netbird", feature = "tailscale"))]
     pub(crate) fn resource<'identity>(&self, scope: &Self, id: &'identity str) -> Result<&'identity str, ProviderError> {
-        (scope == self).then_some(id).ok_or_else(|| ProviderError::configuration(self.provider, id, "the resource belongs to another mesh network"))
+        (scope == self).then_some(id).ok_or_else(|| self.provider.refuse(id, "the resource belongs to another mesh network"))
     }
 }
 
@@ -73,7 +73,7 @@ pub struct EnrollmentKeySpec<'key> {
 impl EnrollmentKeySpec<'_> {
     pub fn seconds(&self, provider: Provider) -> Result<NonZero<u64>, ProviderError> {
         let seconds = self.lifetime.as_secs().saturating_add(u64::from(self.lifetime.subsec_nanos() != 0));
-        NonZero::new(seconds).ok_or_else(|| ProviderError::configuration(provider, self.description, "an enrollment key needs a lifetime"))
+        NonZero::new(seconds).ok_or_else(|| provider.refuse(self.description, "an enrollment key needs a lifetime"))
     }
 }
 

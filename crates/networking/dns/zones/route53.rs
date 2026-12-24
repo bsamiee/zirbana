@@ -132,7 +132,7 @@ impl ZoneProvider for Zones {
         };
         match answer.change_info().map(ChangeInfo::status) {
             Some(ChangeStatus::Insync) => Ok(Progress::Finished),
-            Some(ChangeStatus::Pending) => Ok(Progress::Pending),
+            Some(ChangeStatus::Pending) => Ok(Progress::Pending { after: None }),
             status => Err(ProviderError::sdk(PROVIDER, "read the Route 53 DNS change")(format!("{id} reported {status:?}")).into()),
         }
     }

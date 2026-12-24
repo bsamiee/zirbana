@@ -9,7 +9,7 @@ use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
-use zirbana::errors::{InvalidValue, Refusal};
+use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Kind, Segment, reserved};
@@ -27,7 +27,7 @@ use zirbana_monitoring::alerts::AlertIdentity;
 use zirbana_monitoring::storage::WebhookError;
 use zirbana_object_storage::StorageError;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, ServiceEngine};
+use zirbana_placement::catalog::Generated;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
@@ -43,9 +43,9 @@ use crate::definition::packages::PackageError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
+use crate::development::checkouts::CheckoutError;
 use crate::journal::OperationTarget;
 use crate::network::connectivity::PathError;
-use crate::ownership::CheckoutError;
 use crate::report::Plan;
 use crate::{retirement, rollback};
 
@@ -89,8 +89,6 @@ pub enum Cancel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    #[error("{engine} has no supported client for this account")]
-    UnsupportedClient { engine: ServiceEngine },
     #[error("the store's record of `{instance}` holds no {field}")]
     Missing { instance: Name, field: String },
     #[error("cannot transfer data implicitly. {}", _0.iter().format("\n"))]
@@ -104,7 +102,7 @@ impl RecordError {
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentError {
     #[error("{subject}")]
-    At { subject: Address, source: Box<Self> },
+    At { subject: Subject, source: Box<Self> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Failed(NEVec<Self>),
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
@@ -139,8 +137,6 @@ pub enum DeploymentError {
     PartialPlan(Box<Plan>),
     #[error("the session process failed during {exchange}")]
     Session { exchange: Exchange, source: LeaseError },
-    #[error("backend `{backend}` has no remote state bucket")]
-    FileState { backend: Name },
     #[error("cannot generate SQL for app `{app}`")]
     Queries { app: Name, source: Box<zirbana_configuration::queries::QueryError> },
     #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
@@ -260,6 +256,11 @@ impl DeploymentError {
 
     #[must_use]
     pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
+        if let Self::At { subject: Subject::Declared(address), source } = self
+            && let [Segment::Environment(name)] = address.segments()
+        {
+            return source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref()))));
+        }
         self.leaves().find_map(|leaf| match leaf {
             Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
@@ -270,6 +271,7 @@ impl DeploymentError {
                 retirement::RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
                 _ => None,
             },
+            Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
             Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
         })
@@ -294,7 +296,15 @@ impl DeploymentError {
         Self::all(failures.into_iter().map(|(name, error)| error.at(segment(name))))
     }
 
-    pub(crate) fn at(self, subject: impl Into<Address>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
+    #[must_use]
+    pub fn at(self, subject: impl Into<Subject>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
+
+    pub(crate) fn within(self, environment: Option<Name>) -> Self {
+        match (self.recovery(), environment) {
+            (Some((_, None)), Some(name)) => self.at(Segment::Environment(name)),
+            _ => self,
+        }
+    }
 
     pub(crate) fn contained<T>(result: Result<T, Self>) -> Result<Result<T, Self>, Self> {
         match result {

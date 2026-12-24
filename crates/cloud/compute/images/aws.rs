@@ -1,44 +1,56 @@
-use async_trait::async_trait;
-use aws_sdk_ec2::types::{ImageState, ResourceType};
-use uuid::Uuid;
-use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
+use core::future::ready;
 
-use super::ImageProvider;
-use crate::machines::aws::{Effect, PROVIDER, Region, once, own_account, owner_tags, refused, selection, tagged_owner, unique};
-use crate::machines::{Instance, PowerState};
+use async_trait::async_trait;
+use aws_sdk_ec2::Client;
+use aws_sdk_ec2::types::{self, BlockDeviceMapping, EbsBlockDevice, Filter, ImageState, ResourceType, StateReason};
+use futures::{StreamExt, TryStreamExt};
+use uuid::Uuid;
+use zirbana_accounts::aws::{Account, items, write_error};
+use zirbana_accounts::ec2::{Kind, observation, once, owner_tags};
+use zirbana_accounts::{Discovery, Lookup, Observation, ProviderError, Refusal};
+
+use super::Image;
+use crate::disks::bytes;
+use crate::hardware::architecture;
+use crate::machines::aws::PROVIDER;
+use crate::machines::{Machine, PowerState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ImageProvider for Region {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> { self.read_image(lookup, false).await }
+impl Kind for Image {
+    const FILTER: &'static str = "image-id";
 
-    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let id = &machine.identity.id;
-        (machine.observed.power == PowerState::Stopped).ok_or_else(|| refused(id, "an image is captured from a stopped instance"))?;
-        let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
-        let request = self.client.create_image().instance_id(id).name(format!("image-{}", owner.simple())).no_reboot(true).set_tag_specifications(Some(tags));
-        let created = request.customize().config_override(once()).send().await.map_err(write_error("capture the EC2 image"))?;
-        let image = created.image_id().ok_or_else(|| ProviderError::incomplete(PROVIDER, "the captured EC2 image").unconfirmed())?;
-        Ok(Submission::new(image, Effect::Create.on(image)))
+    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
+        let owners = filters.is_none().then(|| vec!["self".to_owned()]);
+        let rows = items(client.describe_images().set_owners(owners).include_disabled(true).set_filters(filters).into_paginator().items().send(), "list the EC2 images");
+        rows.try_filter(|image| ready(image.state() != Some(&ImageState::Deregistered))).map(|image| describe(&image?)).boxed()
     }
 
-    async fn delete(&self, image: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let id = &image.identity.id;
-        self.client.deregister_image().image_id(id).delete_associated_snapshots(false).send().await.map_err(write_error("deregister the EC2 image"))?;
-        Ok(Some(Effect::Delete.on(id)))
+    async fn create(account: &Account, machine: &Observation<Machine>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        let id = &machine.identity.id;
+        (machine.observed.power == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped instance")))?;
+        let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
+        let call = account.client(&machine.location).create_image().instance_id(id).name(Lookup::Owner(owner).name("image")).no_reboot(true).set_tag_specifications(Some(tags));
+        call.customize().config_override(once()).send().await.map(|created| created.image_id).map_err(write_error("capture the EC2 image"))
+    }
+
+    async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
+        client.deregister_image().image_id(&found.identity.id).delete_associated_snapshots(false).send().await.map(drop).map_err(write_error("deregister the EC2 image"))
     }
 }
 
-impl Region {
-    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, refuses_failure: bool) -> Result<Option<Observation<()>>, ProviderError> {
-        let request = self.client.describe_images().set_owners(own_account(lookup)).include_disabled(true).filters(selection("image-id", lookup));
-        let found = request.into_paginator().items().send().try_collect().await.map_err(read_error("read the EC2 image"))?;
-        let Some(found) = unique(found.into_iter().filter(|image| image.state() != Some(&ImageState::Deregistered)), lookup)? else { return Ok(None) };
-        let id = found.image_id().ok_or_else(|| ProviderError::incomplete(PROVIDER, lookup))?;
-        let is_failed = matches!(found.state(), Some(ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Disabled));
-        (!refuses_failure || !is_failed).ok_or_else(|| refused(id, "capturing the EC2 image failed"))?;
-        Ok(Some(Observation::new(id, id, tagged_owner(found.tags()), found.state() == Some(&ImageState::Available), ())))
-    }
+fn describe(native: &types::Image) -> Result<Observation<Image>, ProviderError> {
+    let root = native.block_device_mappings().iter().find(|mapping| mapping.device_name() == native.root_device_name()).and_then(BlockDeviceMapping::ebs);
+    let is_failed = matches!(native.state(), Some(ImageState::Error | ImageState::Failed | ImageState::Invalid));
+    let observed = Image {
+        architecture: native.architecture().map(|arch| architecture(arch.as_str())),
+        minimum_disk_bytes: bytes(root.and_then(EbsBlockDevice::volume_size)),
+        created_at: native.creation_date().and_then(|date| date.parse().ok()),
+    };
+    Ok(Observation {
+        name: native.name().map(str::to_owned),
+        failure: is_failed.then(|| native.state_reason().and_then(StateReason::message).unwrap_or("capturing the EC2 image failed").to_owned()),
+        ..observation(native.image_id(), native.tags(), native.state() == Some(&ImageState::Available), observed)?
+    })
 }

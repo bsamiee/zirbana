@@ -1,17 +1,12 @@
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
-use atomic_write_file::AtomicWriteFile;
 use toml_edit::Value;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn write(path: &Path, source: &str) -> io::Result<()> {
-    path.parent().map(fs_err::create_dir_all).transpose()?;
-    let context = |error: io::Error| io::Error::new(error.kind(), format!("write {}: {error}", path.display()));
-    let mut staged = AtomicWriteFile::open(path).map_err(context)?;
-    staged.write_all(source.as_bytes()).map_err(context)?;
-    staged.commit().map_err(context)
+    zirbana_filesystem::replace(path, 0o644, source.as_bytes()).map_err(|error| io::Error::new(error.kind(), format!("write {}: {error}", path.display())))
 }
 
 pub(crate) fn substitute(setting: &mut Value, text: &str) -> bool {

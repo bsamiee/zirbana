@@ -5,7 +5,7 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleStorage", "cloud_sql", "compute", "dns", "storage", "vpc"]
+__all__ = ["GoogleCloudSql", "GoogleCompute", "GoogleZone", "cloud_sql", "compute", "dns", "storage", "vpc"]
 
 class GoogleCloudSql(TypedDict):
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable."""
@@ -36,9 +36,7 @@ class GoogleCompute(TypedDict):
     zone: str
     """The Compute Engine zone."""
 
-class GoogleDnsZone(TypedDict):
-    """Cloud DNS managed zone. State the managed zone name or ID in the project as `existing` or `adopt`."""
-
+class GoogleZone(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
@@ -52,14 +50,6 @@ class GoogleDnsZone(TypedDict):
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
-class GoogleStorage(TypedDict):
-    """Existing Google Cloud Storage bucket for remote state."""
-
-    bucket: str
-    """Globally unique bucket name."""
-    credential: NotRequired[str]
-    """Credential variable prefix for Google Cloud."""
-
 def compute(*, credential: str | None = None, external_ip: bool | None = None, image: str | None = None, machine_type: str, network: str | None = None, project: str, subnetwork: str | None = None, zone: str) -> zirbana.CapacityGoogleCompute:
     """A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing.
 
@@ -71,7 +61,7 @@ def compute(*, credential: str | None = None, external_ip: bool | None = None, i
         project: The Google Cloud project ID.
         zone: The Compute Engine zone.
     """
-    return cast(zirbana.CapacityGoogleCompute, zirbana._values.written("Capacity", {"credential": credential, "externalIp": external_ip, "image": image, "machineType": machine_type, "network": network, "project": project, "subnetwork": subnetwork, "zone": zone}, tag="google.compute"))
+    return cast(zirbana.CapacityGoogleCompute, zirbana._values.build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, {"credential": credential, "externalIp": external_ip, "image": image, "machineType": machine_type, "network": network, "project": project, "subnetwork": subnetwork, "zone": zone}))
 
 def cloud_sql(*, credential: str | None = None, project: str, region: str, tier: str) -> zirbana.HostedServiceGoogleCloudSql:
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.
@@ -81,22 +71,22 @@ def cloud_sql(*, credential: str | None = None, project: str, region: str, tier:
         region: The Google Cloud region.
         tier: The Cloud SQL instance tier.
     """
-    return cast(zirbana.HostedServiceGoogleCloudSql, zirbana._values.written("HostedService", {"credential": credential, "project": project, "region": region, "tier": tier}, tag="google.cloudSql"))
+    return cast(zirbana.HostedServiceGoogleCloudSql, zirbana._values.build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, {"credential": credential, "project": project, "region": region, "tier": tier}))
 
 def vpc(project: str, /, *, credential: str | None = None) -> zirbana.NetworkProviderGoogleVpc:
-    return cast(zirbana.NetworkProviderGoogleVpc, zirbana._values.written("NetworkProvider", {"project": project, "credential": credential}, tag="google.vpc"))
+    return cast(zirbana.NetworkProviderGoogleVpc, zirbana._values.build({"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc","arguments":["project"]}, {"project": project, "credential": credential}))
 
 def storage(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreGoogleStorage:
     """Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.
 
     Args:
-        bucket: Globally unique bucket name.
-        credential: Credential variable prefix for Google Cloud.
+        bucket: Provider-assigned bucket name.
+        credential: Credential variable prefix for the bucket's account.
     """
-    return cast(zirbana.StoreGoogleStorage, zirbana._values.written("Store", {"bucket": bucket, "credential": credential}, tag="google.storage"))
+    return cast(zirbana.StoreGoogleStorage, zirbana._values.build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, {"bucket": bucket, "credential": credential}))
 
 def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, project: str, protect: bool | None = None) -> zirbana.ZoneGoogleDns:
-    """A Cloud DNS managed zone in its Google Cloud project.
+    """Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
 
     Args:
         domain: Zone domain, serialized as `zone:<domain>`.
@@ -105,5 +95,4 @@ def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zi
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"zone:{domain}"
-    return cast(zirbana.ZoneGoogleDns, zirbana._values.written("Zone", {"id": identity, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "project": project, "protect": protect}, tag="google.dns"))
+    return cast(zirbana.ZoneGoogleDns, zirbana._values.build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "project": project, "protect": protect}))

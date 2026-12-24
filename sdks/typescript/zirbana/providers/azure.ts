@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** Existing Azure Blob Storage container for remote state. */
 export type AzureBlob = {
@@ -9,22 +9,6 @@ export type AzureBlob = {
     readonly container: string;
     /** Credential variable prefix for Azure. */
     readonly credential?: string;
-};
-
-export type AzureDnsZone = {
-    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
-    readonly adopt?: string;
-    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
-    readonly credential?: string;
-    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
-    readonly existing?: string;
-    /** Zone domain, serialized as `zone:<domain>`. */
-    readonly id: `zone:${string}`;
-    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
-    readonly protect?: boolean;
-    readonly resourceGroup: string;
-    readonly subscription: string;
 };
 
 /** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
@@ -71,31 +55,50 @@ export type AzureVmImage = {
     };
 };
 
+export type AzureZone = {
+    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
+    readonly adopt?: string;
+    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
+    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly credential?: string;
+    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
+    readonly existing?: string;
+    /** Zone domain, serialized as `zone:<domain>`. */
+    readonly id: `zone:${string}`;
+    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
+    readonly protect?: boolean;
+    readonly resourceGroup: string;
+    readonly subscription: string;
+};
+
 /** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
 function virtualMachine(options: AzureVirtualMachine): {
     readonly "azure.virtualMachine": AzureVirtualMachine;
-} {
-    return written("Capacity", { "azure.virtualMachine": { ...options } });
+};
+function virtualMachine(...stated: unknown[]): unknown {
+    return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
 }
 
 /** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
 function flexibleServer(options: AzureFlexibleServer): {
     readonly "azure.flexibleServer": AzureFlexibleServer;
-} {
-    return written("HostedService", { "azure.flexibleServer": { ...options } });
+};
+function flexibleServer(...stated: unknown[]): unknown {
+    return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
 }
 
-function virtualNetwork(subscription: string, resourceGroup: string, region: string, options: {
+function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: {
     readonly credential?: string;
-} = {}): {
+}): {
     readonly "azure.virtualNetwork": {
         readonly credential?: string;
         readonly region: string;
         readonly resourceGroup: string;
         readonly subscription: string;
     };
-} {
-    return written("NetworkProvider", { "azure.virtualNetwork": { ...options, subscription, resourceGroup, region } });
+};
+function virtualNetwork(...stated: unknown[]): unknown {
+    return build({"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork","arguments":["subscription","resourceGroup","region"]}, stated);
 }
 
 /**
@@ -103,10 +106,11 @@ function virtualNetwork(subscription: string, resourceGroup: string, region: str
  *
  * @param account Storage account name.
  */
-function blob(account: string, container: string, options: Omit<AzureBlob, "account" | "container"> = {}): {
+function blob(account: string, container: string, options?: Omit<AzureBlob, "account" | "container">): {
     readonly "azure.blob": AzureBlob;
-} {
-    return written("Store", { "azure.blob": { ...options, account, container } });
+};
+function blob(...stated: unknown[]): unknown {
+    return build({"builder":"azure.blob","kind":"Store","tag":"azure.blob","arguments":["account","container"]}, stated);
 }
 
 /**
@@ -114,11 +118,11 @@ function blob(account: string, container: string, options: Omit<AzureBlob, "acco
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<AzureDnsZone, "id">): {
-    readonly "azure.dns": AzureDnsZone;
-} {
-    const id = `zone:${domain}` as const;
-    return written("Zone", { "azure.dns": { ...options, id } });
+function dns(domain: string, options: Omit<AzureZone, "id">): {
+    readonly "azure.dns": AzureZone;
+};
+function dns(...stated: unknown[]): unknown {
+    return build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
 export const azure: { readonly virtualMachine: typeof virtualMachine; readonly flexibleServer: typeof flexibleServer; readonly virtualNetwork: typeof virtualNetwork; readonly blob: typeof blob; readonly dns: typeof dns } = { virtualMachine, flexibleServer, virtualNetwork, blob, dns };

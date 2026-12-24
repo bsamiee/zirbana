@@ -18,17 +18,19 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 
 `ClientConfig` holds the host, port, user, `Auth` and `HostKeyPolicy`, and optionally a jump host, an opening timeout, keepalive and a limit of open sessions, ten by default as in OpenSSH. `Auth` takes a key, an OpenSSH certificate or an identity of an SSH agent. `authentication::private_key` decodes encrypted and plain keys.
 
-`HostKeyPolicy::Known` accepts one key, `CertificateAuthority` accepts host certificates it issued, and `AcceptNew` accepts the first key seen. Save `Client::host_key` to keep that identity across runs.
+`HostKeyPolicy::Known` accepts the keys it lists, `CertificateAuthority` accepts host certificates it issued, and `AcceptNew` accepts the first key seen. Save `Client::host_key` to keep that identity across runs.
+
+`HostKeyPolicy::known_hosts` reads the keys an operator already trusts from the `known_hosts` files of OpenSSH, and returns the policy you give it for a host they do not name. It matches plain and hashed names with their port. Names with wildcards and lines marked `@cert-authority` or `@revoked` match no host.
 
 `Client::open_stream` connects over a stream the caller provides. `Client::reconnect` dials the same route again.
 
 ## [02]-[RUN]
 
 - `Client::run` returns stdout, stderr and status. `Client::exec` requires status zero and returns stdout. Both read their input from any `AsyncRead`
-- `Client::process` streams a command, and `Client::subsystem` opens one, SFTP for example. Drive input and output together
-- `Process::without_input` closes stdin while reading output
-- `Process::fail_on_exit_status` reports a failed command through the read side. `wait_success` drains output and requires status zero
-- `Client::attach` joins a local console to a shell or command under the default `terminal` feature
+- `Client::process` and `Client::subsystem` return a [`zirbana-terminal`](../terminal/README.md) `Process`, whose streams stay open while it runs
+- `Client::attach` joins a local console to a shell or command
+
+`Client::process` starts a command with one message and sends input without waiting for the server's answer.
 
 ## [03]-[FORWARD]
 

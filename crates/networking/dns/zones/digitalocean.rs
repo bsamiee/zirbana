@@ -125,12 +125,8 @@ impl Zones {
     }
 
     async fn rows(&self, domain: &str, name: &str, kind: Option<&str>) -> Result<Vec<Row>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Page {
-            domain_records: Vec<Row>,
-        }
         let query = BTreeMap::from([("name", Some(name)), ("type", kind)]);
-        self.client.list(["domains", domain, "records"], query.into_iter().filter_map(|(field, value)| Some((field, value?))), |page: Page| page.domain_records).await
+        self.client.list(["domains", domain, "records"], query.into_iter().filter_map(|(field, value)| Some((field, value?)))).await
     }
 }
 

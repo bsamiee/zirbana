@@ -50,7 +50,7 @@ pub enum WebhookError {
 impl MonitoringStore {
     pub async fn record_alerts<E: Serialize>(&self, alerts: impl IntoIterator<Item = Alert<E>>, destinations: &[&str], through: Timestamp) -> Result<(), StoreError> {
         const UNATTENDED: Duration = Duration::from_hours(48);
-        let mut transaction = self.database.writer()?.begin().await?;
+        let mut transaction = self.database.writer().await?.begin().await?;
         sqlx::query(
             "
             UPDATE monitoring_alert SET through = ?2

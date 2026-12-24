@@ -2,39 +2,54 @@ use core::fmt;
 use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use tokio::net::UnixStream;
-use zirbana::app::process::{Restart, Start, Supervision};
+use validated::Validated;
 use zirbana::app::source::Source;
-use zirbana::container::Container;
+use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::reference::LOCAL;
+use zirbana::{container, literal};
+use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::{labels, name_of};
+use zirbana_docker::projects::Observation;
+use zirbana_docker::{Daemon, Docker, Label, Project};
+use zirbana_jobs::postgres::RelayGroup;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
+use zirbana_placement::PlanError;
 use zirbana_placement::resources::Resources;
-use zirbana_placement::services::Instance;
+use zirbana_state::records::Revision;
 
-use crate::application::image::{BuildInput, capture};
+use crate::application::image::capture;
 use crate::application::process::Launch;
-use crate::development::sessions::held;
-use crate::host::Host;
+use crate::application::{launched, seeds};
+use crate::development::checkouts::CheckoutDocker;
+use crate::errors::both;
 use crate::host::paths::EngineHome;
-use crate::machines::bootstrap::install_local;
-use crate::machines::daemons::{manager, service_prefix};
-use crate::ownership::checkout;
-use crate::plan::{Mode, local_daemons, local_workloads};
-use crate::record::Record;
-use crate::rollout::applied_services;
-use crate::services::Services;
-use crate::worker::{Maintenance, routes};
+use crate::host::{Host, released};
+use crate::machines::bootstrap::{Installation, install_local, installations};
+use crate::machines::daemons::{located, manager, refused, service, service_prefix};
+use crate::ownership::{WorkloadLabel, checkout, labelled, session};
+use crate::plan::local_resources;
+use crate::record::{Record, assign_ports};
+use crate::report::{Local, Plan};
+use crate::services::containers::ServiceLifetime;
+use crate::services::ports::{Operations, apply_with_ports};
+use crate::services::postgres::schemas::SchemaInputs;
+use crate::services::{Services, record_services};
+use crate::state::{Claim, ClaimStore, local};
+use crate::worker::{finish, routes};
 use crate::{DeploymentError, Exchange};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod checkouts;
 pub mod cleanup;
 pub mod fixtures;
 pub mod guest;
@@ -43,44 +58,50 @@ pub mod sessions;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lifetime {
+    Kept,
+    Session,
+    Command,
+}
+
+pub(crate) struct LocalEnvironment<'run> {
+    document: &'run Document,
+    host: &'run Host,
+    resources: Resources,
+    lifetime: Lifetime,
+    project: Project,
+    bound: NonZero<usize>,
+}
+
+#[derive(Default)]
 pub struct Session {
-    work: Maintenance,
-    lease: Option<Client<UnixStream>>,
-    files: Vec<PathBuf>,
-    apps: Vec<Launch>,
-    ports: BTreeMap<Name, BTreeMap<NonZero<u16>, PortAssignment>>,
+    held: Option<(Client<UnixStream>, RelayGroup<String>)>,
+    pub files: Vec<PathBuf>,
+    pub processes: Vec<Launch>,
+    pub ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
+    pub moved: BTreeMap<(Name, NonZero<u16>), NonZero<u16>>,
     pub(crate) record: Record,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PortAssignment {
-    pub published: NonZero<u16>,
-    pub previous: Option<NonZero<u16>>,
-}
-
 impl fmt::Debug for Session {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Session").field("ports", &self.ports).field("processes", &self.apps.len()).finish_non_exhaustive() }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Session").field("ports", &self.ports).field("processes", &self.processes.len()).finish_non_exhaustive() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [SESSIONS]
+
 impl Session {
     pub async fn start(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
-        let resources = local_workloads(document, host, bound).await?;
-        let input = if document.apps.iter().any(|app| !matches!(app.source, Source::Image(_))) { Some(capture(host, &document.apps, bound).await?) } else { None };
-        Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&resources, input.as_ref())), bound)).await
+        let environment = LocalEnvironment::declared(document, host, Lifetime::Session, bound).await?;
+        Box::pin(environment.start()).await?.1
     }
 
     pub async fn wait(&mut self) -> DeploymentError {
-        let closed = async {
-            match &mut self.lease {
-                Some(session) => DeploymentError::Session { exchange: Exchange::Hold, source: session.closed().await },
-                None => pending().await,
-            }
-        };
-        tokio::select! {
-            failure = closed => failure,
-            failure = self.work.wait() => failure,
+        match &mut self.held {
+            Some((lease, _)) => DeploymentError::Session { exchange: Exchange::Hold, source: lease.closed().await },
+            None => pending().await,
         }
     }
 
@@ -89,100 +110,192 @@ impl Session {
         self.finish(result).await
     }
 
-    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.work.finish(result).await }
-
-    pub const fn ports(&self) -> &BTreeMap<Name, BTreeMap<NonZero<u16>, PortAssignment>> { &self.ports }
+    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        match self.held {
+            Some((_lease, relays)) => finish(relays, result).await,
+            None => result,
+        }
+    }
 
     pub fn services(&self) -> impl fmt::Display {
         fmt::from_fn(move |out| {
-            for (instance, ports) in &self.ports {
-                let entries = ports.iter().format_with(", ", |(port, assignment), entry| entry(&format_args!("{}:{} for port {port}", Ipv4Addr::LOCALHOST, assignment.published)));
-                writeln!(out, "part {instance}: {entries}")?;
+            for (instance, ports) in self.ports.iter().filter(|(_, ports)| !ports.is_empty()) {
+                writeln!(out, "part {instance}: {}", ports.iter().format_with(", ", |(port, published), entry| entry(&format_args!("{}:{published} for port {port}", Ipv4Addr::LOCALHOST))))?;
             }
-            self.ports
-                .iter()
-                .flat_map(|(instance, ports)| ports.iter().filter_map(move |(port, assignment)| Some((instance, port, assignment.previous?, assignment.published))))
-                .try_for_each(|(instance, port, before, published)| writeln!(out, "port {port} of part {instance} moved from {before}, which another process holds, to {published}"))
+            let moved = self.moved.iter().filter_map(|((instance, port), before)| Some((instance, port, before, self.ports.get(instance)?.get(port)?)));
+            { moved }.try_for_each(|(instance, port, before, published)| writeln!(out, "port {port} of part {instance} moved from {before}, which another process holds, to {published}"))
         })
     }
-
-    pub fn processes(&self) -> &[Launch] { &self.apps }
-
-    pub fn files(&self) -> &[PathBuf] { &self.files }
 }
 
-pub(crate) async fn started(
-    document: &Document,
-    host: &Host,
-    containers: &[Container<Supervision<Start, Restart, NonZero<u16>>>],
-    instances: &[Instance],
-    served: Option<(&Resources, Option<&BuildInput>)>,
-    bound: NonZero<usize>,
-) -> Result<Session, DeploymentError> {
-    let project = checkout(&document.backend, &host.root);
-    let mut work = routes(instances, &document.backend)?;
-    let services = Services::resolve(&host.root, &project, instances, &document.local.postgres, bound).await?;
-    let _holding = host.register(&project).await?;
-    let (files, daemons) = match served {
-        Some((resources, input)) => {
-            let (install, daemons) = Box::pin(local_daemons(document, host, resources, bound, Mode::Apply)).await?;
-            let files = match input {
-                Some(input) => input.write(host, &document.apps).await?,
-                None => Vec::new(),
-            };
-            Box::pin(install_local(host, install, &resources.daemons, &service_prefix(&project))).await?;
-            (files, Some(daemons))
-        }
-        None => (Vec::new(), None),
-    };
-    let applications = served.filter(|_| !document.apps.is_empty()).map(|(resources, input)| ((document, input), resources));
-    let needs = applications.is_some() || !containers.is_empty() || !instances.is_empty();
-    let home = EngineHome::User(&host.home);
-    let (change, guarding) = guest::prepare_guest(document, host, needs, bound).await?;
-    guest::start_guest(document, host, change.as_ref(), bound).await?;
-    drop(guarding);
-    let supervisor = manager(Machine::Local, &host.home);
-    supervisor.apply(&guest::agent(host, document.local.docker.start).await?, bound).await?;
-    let runtime = OptionFuture::from(needs.then(async || {
-        let (docker, daemon) = guest::docker(home).await?;
+// --- [ENVIRONMENT]
+
+impl<'run> LocalEnvironment<'run> {
+    pub(crate) fn new(document: &'run Document, host: &'run Host, resources: Resources, lifetime: Lifetime, bound: NonZero<usize>) -> Self {
+        Self { document, host, resources, lifetime, project: checkout(&document.backend, &host.root), bound }
+    }
+
+    pub(crate) async fn declared(document: &'run Document, host: &'run Host, lifetime: Lifetime, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
+        let resources = local_resources(document)?;
+        let daemons = located(&Machine::Local, &host.path, resources.daemons, None, bound).await?;
+        Ok(Self::new(document, host, Resources { daemons, ..resources }, lifetime, bound))
+    }
+
+    fn needs_docker(&self) -> bool { !self.resources.containers.is_empty() || !self.resources.instances.is_empty() || self.lifetime == Lifetime::Session && !self.document.apps.is_empty() }
+
+    fn scopes(&self) -> BTreeSet<Scope> {
+        let expiring = self.resources.containers.iter().any(|container| matches!(container.lifetime, container::Lifetime::Expiring { .. })).then_some(Scope::User);
+        self.resources.daemons.iter().map(|daemon| daemon.scope).chain(expiring).collect()
+    }
+
+    async fn services(&self) -> Result<Services<'_>, DeploymentError> {
+        let (inputs, failures) = SchemaInputs::capture(&self.host.root, &self.resources.instances, self.bound).await;
+        DeploymentError::all(failures)?;
+        Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, &inputs)
+    }
+
+    async fn supervision(&self) -> Result<(Vec<Installation>, zirbana_service_manager::plan::Plan), DeploymentError> {
+        let (host, prefix, services) = (self.host, service_prefix(&self.project), manager(Machine::Local, &self.host.home));
+        let wanted = self.resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
+        let scopes = self.scopes();
+        let (installed, planned) = tokio::join!(installations(host, &scopes), async { services.plan(&prefix, &wanted, &services.observe(&prefix, &wanted).await?) });
+        let installed = installed.map_or_else(Validated::Fail, Validated::Good);
+        installed.map2(planned.map_or_else(Validated::Fail, Validated::Good), |installed, planned| (installed, planned)).ok().map_err(|failures| refused(failures, &prefix, None))
+    }
+
+    async fn changes(
+        &self,
+        services: &Services<'_>,
+        (docker, daemon): (&Docker, &Daemon),
+        observed: Observation,
+        previous: Record,
+        refused: &BTreeSet<NonZero<u16>>,
+    ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
+        let owner = session(EngineHome::User(&self.host.home), &self.host.engine.version, &self.project.name)?;
+        let placed = previous.place(self.resources.instances.iter().map(|instance| (instance, instance.placed)))?;
+        let (record, replaced) = assign_ports(services.credentials(placed, &observed)?, services.ports(), &published(&observed.containers), refused)?;
+        let durable = observed.containers.iter().filter(|container| labelled(labels(container), WorkloadLabel::ServiceEngine).is_some() && labelled(labels(container), Label::Session).is_none());
+        let durable = durable.filter_map(name_of).map(str::to_owned).collect();
+        let (retain_others, lifetime) = match self.lifetime {
+            Lifetime::Kept => (false, ServiceLifetime::Durable),
+            Lifetime::Session | Lifetime::Command => (true, ServiceLifetime::Session { owner: &owner, durable: &durable }),
+        };
+        let observed = Observation { home: Some(owner.home.clone()), retain_others, ..observed };
+        let operations = services.changes(&record, (self.host, docker, daemon), (&self.resources.containers, None, None), observed, lifetime, None).await?;
+        Ok((record, replaced, operations))
+    }
+
+    pub(crate) async fn plan(&self) -> Result<Plan, DeploymentError> {
+        let Self { document, host, project, bound, .. } = self;
+        let (home, services) = (EngineHome::User(&host.home), self.services().await?);
+        let (supervised, guested) = tokio::join!(self.supervision(), guest::needed(document, host, self.needs_docker()));
+        let ((install, daemons), guest) = both(supervised, guested)?;
+        let daemons = daemons.then(guest::agent(host, document.local.docker.start).await?);
+        let restarted = guest::restarted(home, guest.as_ref()).await?;
+        let (observed, containers) = match guest::observe(home).await? {
+            Some((docker, daemon)) => {
+                let observed = docker.observe_project(project, *bound).await?;
+                let record = local(host, project, &document.backend).await?.contents.record;
+                let (_, _, operations) = self.changes(&services, (&docker, &daemon), observed.clone(), record, &services.reserved_ports()).await?;
+                (Some(observed), Some(operations.plan))
+            }
+            None => (None, (!self.needs_docker()).then(Default::default)),
+        };
+        let services = services.names().cloned().collect();
+        let deferred_services = containers.is_none();
+        let report = Local { guest, restarted, install, containers, services, deferred_services, daemons };
+        Ok(Plan::local(document, &self.resources, &report, observed.as_ref())?)
+    }
+
+    pub(crate) async fn start(&self) -> Result<(Plan, Result<Session, DeploymentError>), DeploymentError> {
+        let services = self.services().await?;
+        let store = ClaimStore::checkout(self.host, &self.project, &self.document.backend);
+        let _holding = self.host.register(&self.project).await?;
+        let claim = store.open(&literal!(Name, LOCAL), &self.host.claimant("run the local environment")).await?;
+        let started = Box::pin(self.converge(&services, &claim)).await;
+        released(claim, started).await
+    }
+
+    async fn converge(&self, services: &Services<'_>, claim: &Claim) -> Result<(Plan, Result<Session, DeploymentError>), DeploymentError> {
+        let Self { document, host, resources, lifetime, project, bound } = self;
+        let (home, prefix, supervisor) = (EngineHome::User(&host.home), service_prefix(project), manager(Machine::Local, &host.home));
+        let relay = routes(&resources.instances, &document.backend)?;
+        let built = *lifetime == Lifetime::Session && document.apps.iter().any(|app| !matches!(app.source, Source::Image(_)));
+        let input = OptionFuture::from(built.then(|| capture(host, &document.apps, *bound))).await.transpose()?;
+        let (install, daemons) = match lifetime {
+            Lifetime::Command => Default::default(),
+            Lifetime::Kept | Lifetime::Session => {
+                supervisor.recover(&prefix, *bound).await?;
+                let supervised = self.supervision().await?;
+                install_local(host, &self.scopes()).await?;
+                supervised
+            }
+        };
+        let files = OptionFuture::from(input.as_ref().map(|input| input.write(host, &document.apps))).await.transpose()?.unwrap_or_default();
+        let (guest, restarted) = guest::converge(document, host, self.needs_docker(), *bound).await?;
+        let daemons = daemons.then(guest::agent(host, document.local.docker.start).await?);
+        let engine = match (self.needs_docker(), lifetime) {
+            (true, _) => Some(guest::docker(home).await?),
+            (false, Lifetime::Kept) => guest::observe(home).await?,
+            (false, Lifetime::Session | Lifetime::Command) => None,
+        };
+        let report = Local { guest, restarted, install, containers: Some(zirbana_docker::projects::plan::Plan::default()), services: services.names().cloned().collect(), daemons, ..Local::default() };
+        let mut plan = Plan::local(document, resources, &report, None)?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
         let label = LeaseKey::try_new(&project.name).expect("a project's text");
-        let session = held(&host.home, &host.engine, &label).await?;
-        let (record, replaced) = Box::pin(applied_services((&docker, &daemon), (document, host), (containers, instances), &services, None, bound)).await?;
-        Ok::<_, DeploymentError>(((docker, daemon), session, record, replaced))
-    }))
-    .await
-    .transpose()?;
-    let (runtime, session, record, replaced) = match runtime {
-        Some((target, session, record, replaced)) => (Some(target), Some(session), record, replaced),
-        None => (None, None, Record::default(), BTreeMap::new()),
-    };
-    let ports = services
-        .names()
-        .map(|instance| {
-            let stored = record.instances.get(instance).ok_or_else(|| zirbana_placement::PlanError::unrecorded(instance))?;
-            let ports = stored.ports.iter().map(|(&port, &published)| (port, PortAssignment { published, previous: replaced.get(&(instance.clone(), port)).copied() })).collect::<BTreeMap<_, _>>();
-            Ok((instance.clone(), ports))
-        })
-        .filter_ok(|(_, ports)| !ports.is_empty())
-        .collect::<Result<_, zirbana_placement::PlanError>>()?;
-    OptionFuture::from(daemons.as_ref().map(|daemons| supervisor.apply(daemons, bound))).await.transpose()?;
-    if let Some((docker, ..)) = &runtime {
-        work.retain(docker, &record, bound, |_| true).await?;
+        let lease = OptionFuture::from(engine.as_ref().filter(|_| *lifetime != Lifetime::Kept).map(|_| sessions::held(&host.home, &host.engine, &label))).await.transpose()?;
+        let serving = OptionFuture::from(engine.as_ref().map(|(docker, daemon)| Box::pin(self.serve(services, (docker, daemon), claim, &mut plan))));
+        let (served, supervised) = tokio::join!(serving, supervisor.apply(&report.daemons, *bound));
+        let started = match (both(served.transpose(), supervised.map_err(DeploymentError::from)), engine, lease) {
+            (Err(failures), ..) => Err(failures),
+            (Ok((moved, ())), Some((docker, daemon)), Some(lease)) => {
+                let moved = moved.unwrap_or_default();
+                let running = async {
+                    let (record, mut relay) = (claim.state().contents.record.clone(), relay);
+                    let ports = services.names().map(|name| Ok((name.clone(), record.stored(name)?.instance.ports.clone()))).collect::<Result<_, PlanError>>()?;
+                    relay.retain(&docker, &record, *bound).await?;
+                    let relays = relay.start(&record).await?;
+                    let launching = OptionFuture::from(
+                        (*lifetime == Lifetime::Session).then(|| Box::pin(launched((&docker, &daemon, project), (document, input.as_ref()), host, resources, (claim, &record), *bound))),
+                    );
+                    match launching.await.transpose() {
+                        Ok(processes) => Ok(Session { held: Some((lease, relays)), files, processes: processes.unwrap_or_default(), ports, moved, record }),
+                        Err(error) => finish(relays, Err(error)).await,
+                    }
+                };
+                running.await
+            }
+            (Ok(_), ..) => Ok(Session { files, ..Session::default() }),
+        };
+        Ok((plan, started))
     }
-    let work = work.start(&record)?;
-    let launched = OptionFuture::from(
-        runtime
-            .as_ref()
-            .zip(applications)
-            .map(|((docker, daemon), (definition, resources))| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, resources, &record, bound))),
-    )
-    .await
-    .transpose();
-    let apps = match launched {
-        Ok(apps) => apps.unwrap_or_default(),
-        Err(error) => return work.finish(Err(error)).await,
-    };
-    drop(runtime);
-    Ok(Session { work, lease: session, files, apps, ports, record })
+
+    async fn serve(&self, services: &Services<'_>, (docker, daemon): (&Docker, &Daemon), claim: &Claim, plan: &mut Plan) -> Result<BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, DeploymentError> {
+        let Self { document, host, resources, project, bound, .. } = self;
+        let (records, id) = (host.records(project), daemon.info.id.as_deref());
+        let mut bound_docker = CheckoutDocker::read(&records).await?;
+        bound_docker.iter().try_for_each(|held| held.require(&host.root, id))?;
+        let mut moved = BTreeMap::new();
+        let names = services.names().cloned().collect::<Vec<_>>();
+        let stored = claim.state().contents.record.clone();
+        let (record, failed) = apply_with_ports((docker, daemon, project), &names, *bound, services.reserved_ports(), stored, async |_, _, refused, previous| {
+            let observed = docker.observe_project(project, *bound).await?;
+            let networks = observed.networks.iter().map(|network| network.labels.as_ref());
+            let mut owned = networks.chain(observed.volumes.iter().map(|volume| Some(&volume.labels)));
+            if self.needs_docker() || !observed.containers.is_empty() || owned.any(|labels| labelled(labels, Label::Project) == Some(project.name.as_str())) {
+                CheckoutDocker::bind(&mut bound_docker, (&records, &host.root), (docker, id))?;
+            }
+            plan.observe_local(&observed);
+            let (record, replaced, operations) = self.changes(services, (docker, daemon), observed, previous, refused).await?;
+            record_services(claim, &record).await?;
+            replaced.into_iter().for_each(|(port, was)| _ = moved.entry(port).or_insert(was));
+            plan.execute_local(&operations);
+            Ok((record, operations))
+        })
+        .await?;
+        record_services(claim, &record).await?;
+        DeploymentError::all(failed)?;
+        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), claim).await?;
+        DeploymentError::all(failures).map(|()| moved)
+    }
 }

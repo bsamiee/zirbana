@@ -16,10 +16,8 @@ use zirbana::project;
 use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::containers::health::probe_image;
-use zirbana_docker::projects::plan::Change;
-use zirbana_docker::projects::replacement::Retention;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, ImageReference, Label, NotReady, Project};
+use zirbana_docker::containers::connections::probe_image;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, NotReady, Project};
 use zirbana_placement::resources::resolved;
 use zirbana_registry::PinnedImage;
 
@@ -60,7 +58,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     let project = Project::new(NAMESPACE, backend.clone());
     let pinned = PinnedImage::parse(image)?;
     let gateway = docker.daemon().await?.gateway;
-    let declared = declared(&project, &container, gateway, &ImageReference::from(&pinned), Timestamp::now(), (&[], &BTreeMap::new()))?;
+    let declared = declared(&project, &container, gateway, &pinned, Timestamp::now(), (&[], &BTreeMap::new()))?;
     let spec = match fixture {
         Fixture::Exits => {
             let never = RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None };
@@ -85,8 +83,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     let listener = matches!(fixture, Fixture::Listener { .. });
     let names = iter::once(spec.name.clone()).chain(listener.then(|| ports.clone())).collect();
     let cleanup = Cleanup::named(docker, names, vec![project.network().name], Vec::new(), Vec::new());
-    let change = Change::Create(Box::new(spec.clone()));
-    let additional = spec.probe.runs_in_helper().then(probe_image).into_iter().chain(listener.then(|| PinnedImage::parse(SOCAT))).collect::<Result<Vec<_>, _>>()?;
+    let additional = iter::once(probe_image()).chain(listener.then(|| PinnedImage::parse(SOCAT))).collect::<Result<Vec<_>, _>>()?;
     stream::iter(iter::once(&pinned).chain(&additional)).map(async |needed| docker.acquire(needed, None).await).buffer_unordered(3).try_collect::<Vec<_>>().await?;
     let since = docker.api().info().await?.system_time.ok_or_else(|| io::Error::other("Docker reported no system time"))?;
     let since = since.parse::<Timestamp>().map_err(io::Error::other)?.as_second().to_string();
@@ -175,7 +172,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     };
     let made = async {
         docker.ensure_network(&project.namespace, project.network()).await?;
-        let (gate, listening) = tokio::join!(Box::pin(docker.apply_change(&project, change, Retention::Remove)), serving);
+        let (gate, listening) = tokio::join!(docker.converge(&spec), serving);
         let first_start = listening?;
         let observed = docker.api().inspect_container(&spec.name, None).await?;
         let namespace = format!("container:{}", observed.id.ok_or_else(|| io::Error::other("Docker named no id"))?);
@@ -196,7 +193,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     assert_eq!(left, Vec::<String>::new(), "probe helpers still attached to {}", spec.name);
     let failed = gate.as_ref().err().map(NEVec::split_first);
     match expected {
-        Expected::Ready => assert_matches!(gate, Ok(()), "readiness of {stated}"),
+        Expected::Ready => assert_matches!(gate, Ok(_), "readiness of {stated}"),
         Expected::Refused { command: program, argument, status: exit } => assert_matches!(
             failed, Some((DockerError::NotReady { name, reason: NotReady::Failed { command, status, .. } }, []))
                 if name == &spec.name && command.split_whitespace().any(|word| word == program) && command.ends_with(argument) && *status == exit,

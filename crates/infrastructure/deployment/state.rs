@@ -16,7 +16,7 @@ use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, S
 
 use crate::host::Host;
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use crate::record::{Deployed, Record};
+use crate::record::Deployed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -236,8 +236,6 @@ impl Claim {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn local_services(host: &Host, project: &Project, backend: &Name) -> Result<Record, StateFailure> {
-    Ok(ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await?.contents.record)
-}
+pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await }
 
 fn joined(state: &zirbana_state::Snapshot<OperationTarget, Snapshot>) -> Snapshot { state.iter().fold(Snapshot::default(), |held, (_, part)| held.with(part.clone())) }

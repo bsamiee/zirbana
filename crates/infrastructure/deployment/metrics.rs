@@ -22,7 +22,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
-use zirbana_machine::facts;
+use zirbana_machine::{Machine, facts};
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::signals::resource_metrics;
 
@@ -158,6 +158,13 @@ impl fmt::Display for HostSample {
         match &self.facts.memory.0 {
             Ok(memory) => write!(out, " · {} memory", bytesize::ByteSize(memory.total.get())),
             Err(error) => write!(out, " · memory unknown ({})", Report::new(error)),
+        }?;
+        match &self.facts.activity.filesystems.0 {
+            Ok(held) => {
+                let used = |filesystem: &&facts::FilesystemUsage| filesystem.used_bytes.saturating_mul(100) / filesystem.capacity_bytes.max(1);
+                held.iter().max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+            }
+            Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
         }
     }
 }
@@ -214,10 +221,11 @@ pub async fn collect(run: &Run, document: &Document, target: &Target, host: &Hos
 async fn local_machine(run: &Run, document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {
     let operator = Operator::open(run, document, None, host, Scope::Access).await?;
     let absent = Snapshot::default();
-    let (docker, state) = tokio::join!(sampling.within("reach local Docker", operator.docker(None, &absent)), sampling.within("read local service placements", operator.state()));
+    let (docker, state, observed) =
+        tokio::join!(sampling.within("reach local Docker", operator.docker(None, &absent)), sampling.within("read local service placements", operator.state()), facts::Host::observe(&Machine::Local),);
     let mut containers = ContainerSamples::observe(&docker?, &operator.project, state.as_ref().ok().map(|state| &state.contents.record), sampling).await?;
     containers.failures.extend(state.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
-    Ok(MachineSample { containers: Ok(containers), host: Some(Ok(facts::Host::local().into())) })
+    Ok(MachineSample { containers: Ok(containers), host: Some(observed.map(HostSample::from).map_err(DeploymentError::from)) })
 }
 
 async fn remote_machines(run: &Run, document: &Document, environment: &Environment, controller: &Host, sampling: &Sampling) -> BTreeMap<Name, MachineSample> {

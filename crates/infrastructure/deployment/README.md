@@ -22,6 +22,6 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
 - Save [supported deployments](../../../cli/README.md) from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
 - `rollback` and `retirement` support saved plans. `continuity` archives and restores data separately
-- `access` opens a shell or service client. `metrics` samples machines, containers and services
+- `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
 
 After an interruption, inspect `DeploymentError::recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.

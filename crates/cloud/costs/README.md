@@ -14,22 +14,34 @@ zirbana-costs = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
 ```rust
+use jiff::Timestamp;
 use jiff::civil::date;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::digitalocean::Client;
-use zirbana_costs::charges::digitalocean::BillingAccount;
-use zirbana_costs::charges::{BillingProvider, Statement};
+use zirbana_costs::charges::{Billing, Statement};
 
 pub async fn november(token: &str) -> Result<Statement, ProviderError> {
-    let account = BillingAccount { client: Client::connect(token)? };
-    account.read(date(2026, 11, 1)..date(2026, 12, 1)).await
+    Client::connect(token)?.statement(date(2026, 11, 1)..date(2026, 12, 1), Timestamp::now()).await
 }
 ```
 
-`Statement` holds the charges of the period, the account's balances and subscriptions where the provider reports them, and warnings for rows or pages it left incomplete. `charges::BillingAccount` holds any provider's account behind one type, and any other `BillingProvider`.
+`Statement` holds the charges of the period, the account's balances and subscriptions where the provider reports them, and warnings for rows or pages it left incomplete. A `Charge` names the resource it belongs to and the owner marked on that resource, where the provider reports them.
 
-Google Cloud statements report the project ID, linked billing account and billing status. Charge rows for linked accounts require the project's BigQuery billing export.
+| [INDEX] | [ACCOUNT]                 | [CHARGES]                                                                        |
+| :-----: | :------------------------ | :------------------------------------------------------------------------------- |
+|  [01]   | `aws::Account`            | Cost Explorer, by resource for the last 14 days and by region and service before |
+|  [02]   | `azure::Subscription`     | Cost Management, by resource, meter and charge type                              |
+|  [03]   | `charges::google::Export` | BigQuery billing export in `table`. Without one, the billing status alone        |
+|  [04]   | `digitalocean::Client`    | Billing insights by resource, with the balance                                   |
+|  [05]   | `hostinger::Client`       | Subscriptions with their renewal price and dates                                 |
 
 ## [02]-[READ_PRICES]
 
-`prices::google::Skus` lists the SKUs of a Google Cloud service with their price tiers, filtered by region and quoted in a chosen currency.
+`prices::Price` is one rate: its amount and currency, what it measures and the period it covers. A `Listing` holds the products a catalog returned, each with its attributes and prices, and the failure that ended the read early. `Listing::quote` returns the prices of the products a caller selects, with what is missing.
+
+- `prices::aws::on_demand` reads the on-demand products of an AWS service
+- `prices::azure::hourly` reads the hourly meters of an Azure service
+- `prices::digitalocean::skus` reads the billing SKUs of DigitalOcean product groups
+- `prices::google::skus` returns the SKUs of a Google Cloud service with every tier, as `google-cloud-billing-v1` models them
+
+Each Google client keeps the SKUs it read for its lifetime. `covers` selects those of a region, and `price` reads the single public rate of one.

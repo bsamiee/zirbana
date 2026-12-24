@@ -1,12 +1,13 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** A Doppler project named for the backend with one config per environment. */
 function project(): {
     readonly "doppler.project": Record<string, never>;
-} {
-    return written("HostedService", { "doppler.project": {} });
+};
+function project(...stated: unknown[]): unknown {
+    return build({"builder":"doppler.project","kind":"HostedService","tag":"doppler.project"}, stated);
 }
 
 export const doppler: { readonly project: typeof project } = { project };
