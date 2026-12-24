@@ -143,6 +143,27 @@ async fn an_abandoned_change_is_settled_and_a_user_unit_returns_with_the_next_lo
 }
 
 #[tokio::test]
+async fn a_change_that_loses_its_connection_is_reverted_through_a_new_one() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let web = sleeper(Scope::System, "600");
+    converge(&services, core::slice::from_ref(&web)).await.map_err(first)?;
+    let waiting = unready(Scope::System, Duration::from_mins(5));
+    let losing = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
+    };
+    let (failed, ended) = timeout(Duration::from_secs(20), async { tokio::join!(converge(&services, core::slice::from_ref(&waiting)), losing) }).await?;
+    ended?;
+    assert!(failed.is_err() && services.machine.is_disconnected(), "{failed:?}");
+    let next = manager(Machine::from(container.connect().await?)).await?;
+    let observed = next.observe(PREFIX, core::slice::from_ref(&web)).await.map_err(first)?;
+    let plan = next.plan(PREFIX, core::slice::from_ref(&web), &observed).map_err(first)?;
+    assert_eq!((plan.interrupted().count(), plan.stages().flatten().map(|change| change.action.clone()).collect::<Vec<_>>()), (0, vec![Action::Unchanged]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_timer_is_armed_once_and_removed_with_its_units() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;

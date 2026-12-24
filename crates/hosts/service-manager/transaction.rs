@@ -183,19 +183,17 @@ impl ServiceManager {
         }
     }
 
-    async fn settle(&self, Transaction { live, failed, errors, bound, .. }: &Transaction<'_, '_>) -> Vec<ServiceError> {
-        let lost = |failures: &[ServiceError]| failures.iter().any(ServiceError::is_connection_lost);
+    async fn settle(&self, Transaction { live, failed, bound, .. }: &Transaction<'_, '_>) -> Vec<ServiceError> {
         let settling = async |manager: &Self| {
             let forgotten = manager.forget(live).await;
             iter::chain(forgotten, manager.revert(failed, *bound).await.err().into_iter().flatten()).collect::<Vec<_>>()
         };
-        let settled = OptionFuture::from((!lost(errors)).then(|| settling(self))).await.filter(|left| !lost(left));
-        match settled {
-            Some(left) => left,
-            None => match self.machine.reconnect().await {
+        match settling(self).await {
+            left if left.iter().any(ServiceError::is_connection_lost) => match self.machine.reconnect().await {
                 Ok(machine) => settling(&Self { machine, ..self.clone() }).await,
                 Err(source) => vec![source.into()],
             },
+            left => left,
         }
     }
 
