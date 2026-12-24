@@ -76,19 +76,14 @@ impl Group {
         let ending = async {
             tokio::select! {
                 biased;
-                () = exited.cancelled() => (),
+                () = exited.cancelled() => sleep(grace).await,
                 reason = interrupted => {
                     captured.interruption = Some(reason);
                     for sent in [Signal::TERM, Signal::KILL] {
                         captured.wait_error = signal(running, sent).err().or(captured.wait_error.take());
-                        if timeout(grace, exited.cancelled()).await.is_ok() {
-                            break;
-                        }
+                        sleep(grace).await;
                     }
                 }
-            }
-            if exited.is_cancelled() {
-                sleep(grace).await;
             }
             closed.cancel();
         };

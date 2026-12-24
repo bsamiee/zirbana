@@ -43,16 +43,14 @@ impl fmt::Display for Target {
 }
 
 #[must_use]
+#[derive(derive_more::Debug)]
+#[debug("Forward({address})")]
 pub struct Forward {
     address: SocketAddr,
     port: NonZero<u16>,
     ended: CancellationToken,
     release: Option<Pin<Box<dyn Future<Output = Result<(), SshError>> + Send + Sync>>>,
     runtime: Handle,
-}
-
-impl fmt::Debug for Forward {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { output.debug_struct("Forward").field("address", &self.address).finish_non_exhaustive() }
 }
 
 impl Drop for Forward {

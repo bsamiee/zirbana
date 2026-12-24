@@ -38,7 +38,7 @@ Units are started, stopped and observed through systemd's D-Bus interface, and a
 
 ## [03]-[CHANGES_AND_RECOVERY]
 
-`apply` holds one exclusive lock for the prefix and applies one stage after another. The services of a stage share a round trip to journal the files they replace, one to place their new files, one reload and one to forget the journal, and start together. A failure restores the files of its service before restarting it. `recover` waits for the lock and restores each change whose journal is still there. Applying changes over SSH requires a client opened with `Client::open`.
+`apply` holds one exclusive lock for the prefix and applies one stage after another. The services of a stage share a round trip to journal the files they replace, one to place their new files, one reload and one to forget the journal, and start together. Stages hold back the dependents of a failed service, which keep running as they were. systemd orders starts by itself, but would start those dependents anyway. A failure restores the files of its service before restarting it. `recover` waits for the lock and restores each change whose journal is still there. Applying changes over SSH requires a client opened with `Client::open`.
 
 `installed` reads command words directly from files, including when the manager is offline. Its systemd reader covers the literal executable and arguments of generated `ExecStart` and `ExecStartPost` directives. It returns an unknown command for other executable directives, continuations, or quoting and expansion outside that format. The words describe the file and carry no interpretation of programs or scripts launched by it. [Systemd command syntax](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Command%20lines)
 
@@ -52,6 +52,6 @@ Units are started, stopped and observed through systemd's D-Bus interface, and a
 
 ## [06]-[LOGS]
 
-`logs` streams the journal on Linux and the log file on macOS. launchd appends to one file without end, so call `rotate_logs` on a schedule there. It copies each log past the `Logs` its service states to a numbered file, empties the live one, and removes logs of services that are gone.
+`logs` returns a stream of `LogEntry` values, with the message, its time, its severity and the process that wrote it. systemd states them for each entry of its journal, and a message arrives whole at any length. launchd keeps lines of text, so an entry there holds its message alone. launchd appends to one file without end, so call `rotate_logs` on a schedule there. It copies each log past the `Logs` its service states to a numbered file, empties the live one, and removes logs of services that are gone.
 
-`control` starts, restarts, stops, enables, disables or signals a service.
+`control` starts, restarts, stops, enables, disables or signals a service. Starting a scheduled service runs it now. Stopping, enabling and disabling one act on its schedule.

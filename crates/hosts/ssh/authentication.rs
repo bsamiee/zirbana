@@ -1,4 +1,3 @@
-use core::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,21 +12,14 @@ use crate::errors::SshError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, derive_more::Debug)]
 pub enum Auth {
+    #[debug("Key")]
     Key(Arc<PrivateKey>),
+    #[debug("Certificate")]
     Certificate { key: Arc<PrivateKey>, certificate: Arc<Certificate> },
+    #[debug("Agent({socket:?})")]
     Agent { socket: Option<PathBuf>, identity: Arc<AgentIdentity> },
-}
-
-impl fmt::Debug for Auth {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Key(_) => formatter.debug_tuple("Key").finish(),
-            Self::Certificate { .. } => formatter.debug_struct("Certificate").finish_non_exhaustive(),
-            Self::Agent { socket, .. } => formatter.debug_struct("Agent").field("socket", socket).finish_non_exhaustive(),
-        }
-    }
 }
 
 impl Auth {

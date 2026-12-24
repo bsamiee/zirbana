@@ -37,7 +37,7 @@ impl Schedule {
                 unsupported.is_empty().ok_or_else(|| refused(unsupported.join(", ")))?;
                 Ok(Either::Left(rows.into_iter().flatten().flatten().collect()))
             }
-            Self::Interval(every) if every.is_zero() => Err(refused(duration(*every).to_string())),
+            Self::Interval(every) if every.is_zero() => Err(refused(duration(*every))),
             Self::Interval(every) => {
                 let calendar = Recurrence::every(name, *every).and_then(lowered);
                 Ok(calendar.map_or(Either::Right(*every), |rows| Either::Left(rows.into_iter().flatten().collect())))

@@ -7,8 +7,6 @@ use std::io;
 use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
-#[cfg(unix)]
-use hmac_sha256::Hash;
 use jsonrpsee_types::Id;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
@@ -17,8 +15,6 @@ use tokio::sync::Semaphore;
 use tokio_util::codec::Framed;
 
 use crate::LeaseError;
-#[cfg(unix)]
-use crate::process::Process;
 use crate::protocol::{self, Frame, Method};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,20 +23,12 @@ use crate::protocol::{self, Frame, Method};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::AsRef, derive_more::Display, serde_with::DeserializeFromStr, serde_with::SerializeDisplay)]
 #[as_ref(str)]
-pub struct LeaseKey(Arc<str>);
+pub struct LeaseKey(pub(crate) Arc<str>);
 
 impl LeaseKey {
     pub fn try_new(text: impl AsRef<str>) -> Result<Self, LeaseError> {
         let value = text.as_ref();
         (!value.is_empty() && !value.chars().any(char::is_control)).then(|| Self(Arc::from(value))).ok_or_else(|| LeaseError::InvalidKey { value: value.to_owned() })
-    }
-}
-
-#[cfg(unix)]
-impl From<Process> for LeaseKey {
-    fn from(Process { pid, started_at, group, pid_namespace }: Process) -> Self {
-        let namespace = pid_namespace.map_or_default(|namespace| format!(":{namespace}"));
-        Self(Arc::from(hex::encode(Hash::hash(format!("{pid}:{started_at}:{group}{namespace}").as_bytes()))))
     }
 }
 
@@ -167,8 +155,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     pub async fn ping(&mut self) -> Result<(), LeaseError> { self.call(Method::Ping, None::<&()>).await }
 
     pub async fn closed(&mut self) -> LeaseError {
-        let ended = protocol::answer_to::<IgnoredAny>(&Id::Null, &mut self.stream).await;
-        ended.err().unwrap_or_else(unsolicited)
+        match protocol::answer::<IgnoredAny>(&mut self.stream, self.next).await {
+            Ok((Id::Null, Err(error))) | Err(error) => error,
+            Ok(_) => unsolicited(),
+        }
     }
 
     pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, requests: impl IntoIterator<Item = LeaseRequest<R>>) -> Vec<Result<Lease<V>, LeaseError>> {
@@ -182,7 +172,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     }
 
     async fn exchange<R: DeserializeOwned>(&mut self, method: Method, requests: impl Iterator<Item = Option<impl Serialize>>) -> Vec<Result<R, LeaseError>> {
-        let (mut answers, mut frames) = (BTreeMap::new(), VecDeque::new());
+        let (mut answers, mut frames, first) = (BTreeMap::new(), VecDeque::new(), self.next);
         for params in requests {
             let encoded = protocol::request(self.next, method, params.as_ref(), self.limit).map(|frame| frames.push_back(frame));
             answers.insert(self.next, encoded.err().map(Err));
@@ -199,7 +189,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
         };
         let receiving = async {
             for _ in 0..count {
-                match protocol::answer(&mut lines).await? {
+                match protocol::answer(&mut lines, first).await? {
                     (Id::Number(id), reply) if let Some(awaited @ None) = answers.get_mut(&id) => *awaited = Some(reply),
                     (Id::Null, Err(error)) => return Err(error),
                     _ => return Err(unsolicited()),

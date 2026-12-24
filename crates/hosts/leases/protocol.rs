@@ -129,19 +129,25 @@ pub(crate) fn internal(error: impl core::fmt::Display) -> ErrorObjectOwned { Err
 
 pub(crate) fn invalid(path: &str) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some(path)) }
 
-pub(crate) async fn answer<R: DeserializeOwned>(lines: &mut (impl Stream<Item = Result<Result<String, LeaseError>, LeaseError>> + Unpin)) -> Result<(Id<'static>, Result<R, LeaseError>), LeaseError> {
-    let line = lines.next().await.ok_or(LeaseError::Closed)???;
-    let Response { jsonrpc, id, payload, .. } = decode::<Response<'_, &RawValue>>(&line)?;
-    jsonrpc.ok_or_else(|| LeaseError::protocol("a response with no protocol version"))?;
-    let reply = match payload {
-        ResponsePayload::Success(raw) => decode(raw.get()).map_err(LeaseError::from),
-        ResponsePayload::Error(error) => Err(LeaseError::Refused(Refusal { code: error.code(), message: error.message().to_owned(), data: error.data().map(|raw| raw.get().to_owned()) })),
-    };
-    Ok((id.into_owned(), reply))
+pub(crate) async fn answer<R: DeserializeOwned>(
+    lines: &mut (impl Stream<Item = Result<Result<String, LeaseError>, LeaseError>> + Unpin),
+    first: u64,
+) -> Result<(Id<'static>, Result<R, LeaseError>), LeaseError> {
+    loop {
+        let line = lines.next().await.ok_or(LeaseError::Closed)???;
+        let Response { jsonrpc, id, payload, .. } = decode::<Response<'_, &RawValue>>(&line)?;
+        jsonrpc.ok_or_else(|| LeaseError::protocol("a response with no protocol version"))?;
+        let reply = match payload {
+            _ if matches!(id, Id::Number(abandoned) if abandoned < first) => continue,
+            ResponsePayload::Success(raw) => decode(raw.get()).map_err(LeaseError::from),
+            ResponsePayload::Error(error) => Err(LeaseError::Refused(Refusal { code: error.code(), message: error.message().to_owned(), data: error.data().map(|raw| raw.get().to_owned()) })),
+        };
+        return Ok((id.into_owned(), reply));
+    }
 }
 
 pub(crate) async fn answer_to<R: DeserializeOwned>(expected: &Id<'_>, lines: &mut (impl Stream<Item = Result<Result<String, LeaseError>, LeaseError>> + Unpin)) -> Result<R, LeaseError> {
-    match answer(lines).await? {
+    match answer(lines, 0).await? {
         (id, reply) if id == *expected => reply,
         (Id::Null, Err(error)) => Err(error),
         (id, _) => Err(LeaseError::protocol(format!("an answer to {id:?}, expected {expected:?}"))),

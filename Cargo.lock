@@ -10146,7 +10146,6 @@ version = "0.0.0"
 dependencies = [
  "backon",
  "base64 0.23.1",
- "bytes",
  "bytesize",
  "fs-err",
  "futures",
@@ -10175,7 +10174,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "uuid",
  "zirbana-filesystem",
  "zirbana-ssh",
@@ -10658,6 +10656,7 @@ dependencies = [
  "clap",
  "derive_more",
  "rlimit",
+ "rstest",
  "rustix",
  "serde",
  "sysexits",

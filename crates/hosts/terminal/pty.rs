@@ -45,7 +45,9 @@ impl Pty {
 
     pub fn input(&self) -> Result<Writer, TerminalError> { duplicate(self.as_fd()).map_err(io::Error::from).and_then(Writer::from_nonblocking).map_err(opening) }
 
-    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> { retry_on_intr(|| tcsetwinsize(self, window)).map_err(|source| Operation::Resize.failure(source)) }
+    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> {
+        retry_on_intr(|| tcsetwinsize(self, window)).map_err(|source| Operation::Control("resize the pseudoterminal").failure(source))
+    }
 
     pub async fn relay(self, mut destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
         let mut exited = pin!(exited);
@@ -84,7 +86,7 @@ impl Pty {
                     return Ok(());
                 }
                 self.resize(window)?;
-                kill_current_process_group(Signal::WINCH).map_err(|source| Operation::Resize.failure(source))
+                kill_current_process_group(Signal::WINCH).map_err(|source| Operation::Control("report the new terminal size").failure(source))
             });
             current.or_else(|failure| hung_up(&failure.source).ok_or(failure))?;
         }

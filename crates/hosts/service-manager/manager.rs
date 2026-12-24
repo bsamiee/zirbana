@@ -2,15 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use futures::stream::BoxStream;
-use hyper::body::Bytes;
 use nonempty_collections::NEVec;
+use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::Entry;
-use zirbana_machine::{Machine, MachineError};
 
 use crate::errors::{Field, ServiceError};
-use crate::launchd::launchctl::Domain;
+use crate::launchd::Domain;
 use crate::service::{FileKind, Service, ServiceId};
 use crate::status::ServiceStatus;
 use crate::supervision::{Scope, Signal, Start};
@@ -117,19 +115,6 @@ impl ServiceManager {
     pub async fn control(&self, ServiceId { name, scope }: &ServiceId, action: Control) -> Result<(), ServiceError> {
         let supervisor = self.connect(*scope, (*scope).into()).await?;
         supervisor.ok_or_else(|| ServiceError::Offline { manager: self.manager, scope: *scope })?.control(name, action).await
-    }
-
-    pub async fn logs(&self, service: &ServiceId, tail: usize, follow: bool) -> Result<BoxStream<'static, Result<Bytes, MachineError>>, ServiceError> {
-        let ServiceId { name, scope } = service;
-        let lines = tail.to_string();
-        let words = match self.manager {
-            Manager::Launchd => ["tail", "-n", &lines].into_iter().chain(follow.then_some("-F")).map(str::to_owned).chain([self.text(name, &self.log_path(service))?]).collect::<Vec<_>>(),
-            Manager::Systemd => {
-                let words = ["journalctl", "--no-pager", "--output=json", "--lines", &lines, "--unit"].map(str::to_owned).into_iter().chain([format!("{name}.service")]);
-                words.chain(follow.then(|| "--follow".to_owned())).chain((*scope == Scope::User).then(|| "--user".to_owned())).collect()
-            }
-        };
-        Ok(self.machine.stream(words, (*scope).into()).await?)
     }
 }
 

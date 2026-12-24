@@ -22,6 +22,7 @@ async fn one_key_is_produced_once_and_again_after_it_expires() -> io::Result<()>
     };
     let (first, second) = tokio::join!(read("closure"), read("closure"));
     assert_eq!((first?, second?), (b"answer 0".to_vec(), b"answer 0".to_vec()));
+    assert_eq!(fs_err::read_dir(folder.path().join("answers.locks"))?.count(), 0, "a stored answer needs no lock");
     let now = Timestamp::now();
     assert_eq!(cache.prune(now - SignedDuration::from_mins(1)).await?, 0);
     assert_eq!(cache.prune(now + SignedDuration::from_mins(1)).await?, 1);

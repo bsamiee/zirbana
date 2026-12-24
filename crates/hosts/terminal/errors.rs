@@ -19,10 +19,6 @@ pub enum Operation {
     WriteOutput,
     #[display("write standard error")]
     WriteError,
-    #[display("read terminal size")]
-    ReadSize,
-    #[display("resize the pseudoterminal")]
-    Resize,
     #[display("{_0}")]
     Control(&'static str),
 }

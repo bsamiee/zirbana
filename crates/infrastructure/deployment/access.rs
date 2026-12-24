@@ -299,7 +299,7 @@ impl Connect {
             Operation::ReadInput | Operation::SendInput => Ok(Output { input_error: Some(failure.source), ..ended }),
             Operation::WriteOutput => Ok(Output { stdout_error: Some(failure.source), ..ended }),
             Operation::WriteError => Ok(Output { stderr_error: Some(failure.source), ..ended }),
-            _ => Err(failure.into()),
+            Operation::Control(_) => Err(failure.into()),
         }
     }
 

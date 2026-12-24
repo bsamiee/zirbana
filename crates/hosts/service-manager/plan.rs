@@ -55,8 +55,6 @@ pub struct Change {
 }
 
 impl Change {
-    pub(crate) const fn new(service: ServiceId, action: Action) -> Self { Self { service, action, upload: None, readiness: None } }
-
     pub(crate) const fn is_effective(&self) -> bool { !matches!(self.action, Action::Unchanged | Action::Overridden(_)) }
 }
 
@@ -109,22 +107,22 @@ impl ServiceManager {
         let overridden = |id: &ServiceId| NEVec::try_from_vec(self.overrides(id, observation).unique().collect());
         let listed = loaded.keys().filter(|id| is_owned(prefix, &id.name)).map(|id| (id.clone(), None));
         let present = grouped::<_, _, BTreeSet<_>>(held.keys().filter_map(|path| Some((self.owner(prefix, path)?, Some(path.clone())))).chain(listed));
-        let mut stages = BTreeMap::<Option<usize>, Vec<Change>>::new();
-        for (id, paths) in present {
+        let removals = present.into_iter().filter_map(|(id, paths)| {
             let named = wanted.get(id.name.as_str());
             let own = named.filter(|(service, _)| service.id == id);
             let timer = self.unit_path(&id, Start::Login).with_extension("timer");
             let scheduled = own.is_some_and(|(_, files)| files.contains_key(&timer)) && !paths.contains(&timer);
             let stray = paths.into_iter().filter(|path| own.is_none_or(|(_, files)| self.is_setting(&id, path) && (scheduled || !files.contains_key(path)))).collect::<BTreeSet<_>>();
-            if (own.is_none() || !stray.is_empty()) && named.is_none_or(|(service, _)| overridden(&service.id).is_none()) {
+            let leaves = (own.is_none() || !stray.is_empty()) && named.is_none_or(|(service, _)| overridden(&service.id).is_none());
+            leaves.then(|| {
                 let action = overridden(&id).map_or(Action::Remove(stray), Action::Overridden);
-                stages.entry(named.map(|_| ranks.get(id.name.as_str()).copied().unwrap_or_default())).or_default().push(Change::new(id, action));
-            }
-        }
-        for (name, (service, files)) in wanted {
+                (id, action)
+            })
+        });
+        let removals = removals.collect::<BTreeMap<_, _>>();
+        let installs = wanted.values().map(|(service, files)| {
             let Service { id, start, .. } = service;
-            let stage = stages.entry(Some(ranks.get(name).copied().unwrap_or_default())).or_default();
-            let cleared = stage.iter().any(|change| change.service == *id);
+            let cleared = removals.contains_key(id);
             let status = loaded.get(id).filter(|_| !cleared);
             let running = (!offline.contains(&id.scope)).then(|| status.is_some_and(|status| is_loaded(service, status)));
             let upload = self.upload(service);
@@ -133,12 +131,14 @@ impl ServiceManager {
             let differs = |restarts: bool| self.owned_paths(id).iter().filter(|path| self.is_setting(id, path) == restarts).any(|path| held.get(path) != files.get(path));
             let modified = !copied || status.is_some_and(|status| status.needs_reload) || differs(true);
             let adjusted = !enrolled || differs(false);
-            let action = overridden(id).map_or_else(|| Action::of(*start, running, modified, adjusted, files), Action::Overridden);
+            let action = overridden(id).map_or_else(|| Action::of(*start, running, modified, adjusted, files.clone()), Action::Overridden);
             let upload = upload.filter(|_| action.files().is_some());
             let awaited = service.readiness.as_ref().filter(|readiness| matches!(readiness, Readiness::Check { runner, .. } if self.manager == Manager::Launchd || runner.is_empty()));
             let readiness = awaited.filter(|_| matches!(action, Action::Start(_) | Action::Restart(_))).cloned().map(Box::new);
-            stage.push(Change { service: id.clone(), action, upload, readiness });
-        }
+            Change { service: id.clone(), action, upload, readiness }
+        });
+        let changes = removals.iter().map(|(id, action)| Change { service: id.clone(), action: action.clone(), upload: None, readiness: None }).chain(installs);
+        let stages = grouped::<_, _, Vec<_>>(changes.map(|change| (ranks.get(change.service.name.as_str()).copied(), [change])));
         Ok(Plan {
             owners: BTreeSet::from([prefix.to_owned()]),
             after: services.iter().map(|service| (service.id.name.clone(), service.after.clone())).collect(),
@@ -200,7 +200,7 @@ fn ranks(services: &[Service]) -> Result<BTreeMap<&str, usize>, ServiceError> {
     let (ordered, cycles): (Vec<_>, Vec<_>) = tarjan_scc(&graph).into_iter().partition(|component| matches!(component.as_slice(), &[name] if !graph.contains_edge(name, name)));
     let cyclic = cycles.into_iter().flatten().map(str::to_owned).sorted().collect::<Vec<_>>();
     cyclic.is_empty().ok_or(ServiceError::DependencyCycle { services: cyclic })?;
-    Ok(ordered.into_iter().flatten().fold(BTreeMap::new(), |mut ranks, name| {
+    Ok(ordered.into_iter().flatten().fold(names.iter().map(|&name| (name, 0)).collect(), |mut ranks: BTreeMap<_, _>, name| {
         ranks.insert(name, graph.neighbors(name).filter_map(|before| ranks.get(before)).max().map_or(0, |rank| rank + 1));
         ranks
     }))

@@ -143,6 +143,19 @@ async fn client_keeps_the_peer_failure(#[case] reply: Value, #[case] refused: fn
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_abandoned_call_leaves_its_answer_to_nobody_and_the_connection_in_use() -> Result<(), Failure> {
+    let requested = LeaseKey::try_new("catalog")?;
+    let (client, peer) = duplex(4096);
+    let mut client = Client::new(client);
+    let mut peer = BufReader::new(peer);
+    assert_matches!(timeout(TICK, client.hold(&requested, None)).await, Err(_), "the caller stopped waiting");
+    send(&mut peer, &json!({"jsonrpc":"2.0", "id":0, "result":"catalog"})).await?;
+    send(&mut peer, &json!({"jsonrpc":"2.0", "id":1, "result":null})).await?;
+    timeout(DEADLINE, client.ping()).await??;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Result<(), Failure> {
     let label = LeaseKey::try_new("catalog")?;
     let outcome = with_server(Policy { frame_limit: FRAME_LIMIT, ..POLICY }, async |listener, cleaning, _| {

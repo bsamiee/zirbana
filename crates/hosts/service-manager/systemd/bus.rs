@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use futures::{StreamExt, future};
+use itertools::Itertools;
 use jiff::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf};
@@ -224,6 +225,13 @@ impl Bus {
         Err(ServiceError::Job { operation: format!("{operation} {unit}"), result, process: status.process(), cause: status.result.unwrap_or_default() })
     }
 
+    async fn activated(&self, name: &str) -> Result<String, ServiceError> {
+        let timer = format!("{name}.timer");
+        Ok(if self.unit(&timer).await?.load_state == "not-found" { format!("{name}.service") } else { timer })
+    }
+
+    async fn halt(&self, unit: &str) -> Result<(), ServiceError> { self.job("stop", unit, self.manager.stop_unit(unit.to_owned(), "replace".to_owned())).await }
+
     async fn activate(&self, unit: String, restart: bool) -> Result<(), ServiceError> {
         self.reset(&unit, restart).await?;
         let (queued, mode) = (unit.clone(), "replace".to_owned());
@@ -265,16 +273,12 @@ impl Supervisor for Bus {
 
     async fn reload(&self) -> Result<(), ServiceError> { self.manager.reload().await.map_err(failed("reload its units")) }
 
-    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> {
-        let timer = format!("{name}.timer");
-        let activated = if self.unit(&timer).await?.load_state == "not-found" { format!("{name}.service") } else { timer };
-        self.activate(activated, restart).await
-    }
+    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> { self.activate(self.activated(name).await?, restart).await }
 
     async fn stop(&self, name: &str, retired: bool) -> Result<(), ServiceError> {
         let (timer, service) = (format!("{name}.timer"), format!("{name}.service"));
         for unit in [&timer, &service] {
-            match self.job("stop", unit, self.manager.stop_unit(unit.clone(), "replace".to_owned())).await {
+            match self.halt(unit).await {
                 Err(ServiceError::Bus { source, .. }) if is_unloaded(&source) => (),
                 stopped => stopped?,
             }
@@ -290,15 +294,26 @@ impl Supervisor for Bus {
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
         let unit = format!("{name}.service");
-        let enrolled = failed(format!("change the enrollment of {unit} in {} scope", self.scope));
         match action {
-            Control::Start | Control::Restart => return self.activate(unit, action == Control::Restart).await,
-            Control::Stop => return self.job("stop", &unit, self.manager.stop_unit(unit.clone(), "replace".to_owned())).await,
-            Control::Signal(signal) => return self.manager.kill_unit(unit.clone(), "main".to_owned(), signal as i32).await.map_err(failed(format!("signal {unit}"))),
-            Control::Enable => self.manager.enable_unit_files(vec![unit], false, true).await.map(drop).map_err(enrolled)?,
-            Control::Disable => self.manager.disable_unit_files(vec![unit], false).await.map(drop).map_err(enrolled)?,
+            Control::Start | Control::Restart => self.activate(unit, action == Control::Restart).await,
+            Control::Signal(signal) => self.manager.kill_unit(unit.clone(), "main".to_owned(), signal as i32).await.map_err(failed(format!("signal {unit}"))),
+            Control::Stop => {
+                for active in [self.activated(name).await?, unit].iter().dedup() {
+                    self.halt(active).await?;
+                }
+                Ok(())
+            }
+            Control::Enable | Control::Disable => {
+                let activated = self.activated(name).await?;
+                let enrolled = failed(format!("change the enrollment of {activated} in {} scope", self.scope));
+                match action {
+                    Control::Enable => self.manager.enable_unit_files(vec![activated], false, true).await.map(drop),
+                    _ => self.manager.disable_unit_files(vec![activated], false).await.map(drop),
+                }
+                .map_err(enrolled)?;
+                self.reload().await
+            }
         }
-        self.reload().await
     }
 }
 
