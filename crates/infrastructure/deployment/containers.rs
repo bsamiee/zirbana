@@ -11,9 +11,8 @@ use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
 use zirbana_docker::containers::files::File;
-use zirbana_docker::containers::health::{Check, unchecked};
+use zirbana_docker::containers::health::Check;
 use zirbana_docker::expiry::Deadline;
-use zirbana_docker::images::ImageReference;
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Gateway, Host, Label, Project};
 use zirbana_registry::PinnedImage;
@@ -31,7 +30,7 @@ pub fn declared(
     project: &Project,
     container: &Container<Supervision<Start, Restart, NonZero<u16>>>,
     gateway: Gateway,
-    image: &ImageReference,
+    image: &PinnedImage,
     now: Timestamp,
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
 ) -> Result<ContainerSpec, DeploymentError> {
@@ -48,7 +47,7 @@ pub(crate) fn spec<I>(
     container: &Container<Supervision<Start, Restart, NonZero<u16>>, (), I>,
     base: ContainerCreateBody,
     gateway: Gateway,
-    image: &ImageReference,
+    image: &PinnedImage,
     networks: &NEVec<String>,
 ) -> Result<ContainerSpec, DeploymentError> {
     let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: () } = container;
@@ -80,7 +79,6 @@ pub(crate) fn spec<I>(
     let body = ContainerCreateBody {
         env: (!env.is_empty()).then_some(env),
         cmd: command.as_ref().map(|command| command.iter().cloned().collect()).or(base.cmd),
-        healthcheck: base.healthcheck.or_else(|| Some(unchecked())),
         stop_signal: signal.map(|signal| format!("SIG{signal}")).or(base.stop_signal),
         stop_timeout: Some(stop.seconds()),
         networking_config: Some(NetworkingConfig { endpoints_config: Some(networks.iter().map(endpoint).collect()) }),
@@ -94,7 +92,7 @@ pub(crate) fn spec<I>(
         }),
         ..base
     };
-    Ok(ContainerSpec { project: project.clone(), name, identity: id.to_string(), image: image.clone(), body, started: matches!(start, Start::Boot), probe, .. })
+    Ok(ContainerSpec { project: project.clone(), name, identity: id.to_string(), image: image.clone(), body, started: matches!(start, Start::Boot), probe, drain: (*stop).into(), .. })
 }
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {

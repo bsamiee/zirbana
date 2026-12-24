@@ -20,9 +20,7 @@ use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::projects::plan::Change;
-use zirbana_docker::projects::replacement::Retention;
-use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
+use zirbana_docker::{ContainerSpec, DockerError, Project};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{
@@ -158,8 +156,8 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
     };
     let command = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
     let probe = Probe { check: Some(Check::Command(command)), within: Duration::from_mins(1) };
-    let spec = ContainerSpec { project: project.clone(), name: name.clone(), identity: format!("instance:{name}"), image: ImageReference::from(&image), body, probe, .. };
-    Box::pin(docker.apply_change(&project, Change::Create(Box::new(spec)), Retention::Remove)).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
+    let spec = Box::new(ContainerSpec { project: project.clone(), name: name.clone(), identity: format!("instance:{name}"), image: image.clone(), body, probe, .. });
+    docker.converge(&spec).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
     let inspected = docker.api().inspect_container(&name, None).await?;
     let port = inspected
         .network_settings

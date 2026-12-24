@@ -7,18 +7,20 @@ use serde_json::{Value, json};
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{Conflict, ConflictOwner, DockerError};
 
-use super::fixture::{BASE, Trial, changes, id, images, native, native_output, running, trial};
+use super::fixture::{BASE, Trial, changes, id, native, native_output, running, trial};
 use crate::support::cleanup::Cleanup;
 
 fn declaration() -> Value { json!([{"id":"container:search","image":BASE,"command":["sleep","3600"]}]) }
 
 fn unchanged(plan: &Plan, target: &str) {
-    assert!(images(plan).is_ok_and(|images| images.is_empty()), "{plan:?}");
-    assert!(matches!(changes(plan).as_slice(), [Change::Unchanged { name }] if name == target), "{plan:?}");
+    assert!(matches!(changes(plan).as_slice(), [Change::Unchanged { name, .. }] if name == target), "{plan:?}");
 }
 
 fn recreates(plan: &Plan, target: &str, predecessor: &str) {
-    assert!(matches!(changes(plan).as_slice(), [Change::Recreate { spec, id, .. }] if id == predecessor && spec.name == target), "{plan:?}");
+    assert!(
+        matches!(changes(plan).as_slice(), [Change::Pull(_), Change::Replace(members)] if members.len().get() == 1 && members.first().predecessor.as_deref() == Some(predecessor) && members.first().spec.name == target),
+        "{plan:?}"
+    );
 }
 
 async fn recreated(case: &Trial, change: impl FnOnce(&mut ContainerCreateBody)) -> Result<ContainerInspectResponse, Box<dyn Error>> {

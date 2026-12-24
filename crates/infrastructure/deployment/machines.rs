@@ -251,7 +251,7 @@ impl Target {
             }
             .await;
             let (record, changes) = after_close(prepared, reservations, bound).await?;
-            replaced |= changes.plan.levels.iter().flatten().chain(&changes.plan.create).any(has_replacement);
+            replaced |= changes.plan.changes().any(has_replacement);
             Ok((record, changes))
         };
         let (record, failed) = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
@@ -301,7 +301,7 @@ impl Target {
 
 fn has_replacement(change: &Change) -> bool {
     match change {
-        Change::Replace { .. } | Change::Recreate { .. } => true,
+        Change::Replace(_) => true,
         Change::Create(spec) => !spec.uploads.is_empty(),
         _ => false,
     }

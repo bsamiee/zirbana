@@ -262,7 +262,6 @@ pub struct Local<C = Option<zirbana_docker::projects::plan::Plan>> {
     pub guest: Option<Change>,
     pub restarted: Vec<String>,
     pub install: Vec<crate::development::cleanup::Installation>,
-    pub acquisitions: Vec<PinnedImage>,
     pub containers: C,
     pub services: Vec<Name>,
     pub deferred_services: bool,

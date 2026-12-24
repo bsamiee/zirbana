@@ -1,7 +1,6 @@
 mod saved;
 
 use core::iter;
-use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -26,10 +25,11 @@ use zirbana::daemon::Scope;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::LOCAL;
 use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Project};
 use zirbana_lima::Change;
 use zirbana_machine::Machine;
@@ -46,6 +46,7 @@ use crate::development::cleanup::{self, Installation};
 use crate::development::guest;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, SYSTEM, processors};
+use crate::ingress::ContainerScope;
 use crate::inventory::{inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
 use crate::network::Topology;
@@ -54,7 +55,6 @@ use crate::record::Record;
 use crate::report::{Local, Plan};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
-use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -434,18 +434,13 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                             services.credentials(zirbana_state::file::read::<Record>(&host.records(&project), &document.backend).await?.place(placed)?, &observed)?
                         };
                         let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
-                        let (images, plan) = if missing {
+                        effects.containers = Some(if missing {
                             effects.deferred_services = true;
                             observed.retain_others = true;
-                            let (images, plan) = container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), ServiceLifetime::Durable, (None, bound)).await?;
-                            (plan.images(&images)?, plan)
+                            container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), ServiceLifetime::Durable, (None, bound)).await?
                         } else {
-                            let Operations { images, plan, .. } =
-                                services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), ServiceLifetime::Durable, None).await?;
-                            (images, plan)
-                        };
-                        effects.acquisitions = images;
-                        effects.containers = Some(plan);
+                            services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), ServiceLifetime::Durable, None).await?.plan
+                        });
                         Some(observed)
                     }
                     None => {
@@ -471,13 +466,13 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
 
 pub(crate) async fn container_plan(
     project: &Project,
-    (containers, ingress): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], Option<(IpAddr, &BTreeSet<Id<{ Kind::Container }>>)>),
+    (containers, ingress): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], Option<ContainerScope<'_>>),
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
     (host, docker, daemon): (&Host, &Docker, &Daemon),
     lifetime: ServiceLifetime<'_>,
     (resolved, bound): (Option<&HashMap<Reference, PinnedImage>>, NonZero<usize>),
-) -> Result<(Vec<PinnedImage>, zirbana_docker::projects::plan::Plan), DeploymentError> {
+) -> Result<zirbana_docker::projects::plan::Plan, DeploymentError> {
     let held = observed.containers.as_slice();
     let home = match docker.host() {
         zirbana_docker::Host::Ssh(_) => EngineHome::System,
@@ -506,15 +501,25 @@ pub(crate) async fn container_plan(
     .await
     .transpose()?;
     let now = Timestamp::now();
-    let (wanted, acquired): (Vec<_>, Vec<_>) = pending
+    let handed = observed
+        .containers
+        .iter()
+        .filter(|container| ingress.is_some_and(|scope| scope.protects(container)))
+        .filter_map(|container| ContainerScope::declared(project, container))
+        .collect::<BTreeSet<_>>();
+    let wanted = pending
         .iter()
         .map(|container| {
             let image = resolved
                 .and_then(|images| images.get(&container.image))
                 .or_else(|| answers.as_ref()?.get(&container.image))
                 .ok_or_else(|| DockerError::Missing { subject: container.image.whole() })?;
-            let mut row = declared(project, container, daemon.gateway, &image.into(), now, (held, &deadlines))?;
-            if let Some((address, _)) = ingress.filter(|(_, routed)| routed.contains(&container.id))
+            let mut row = declared(project, container, daemon.gateway, image, now, (held, &deadlines))?;
+            let routed = ingress.filter(|scope| scope.routed.contains(&container.id));
+            if routed.is_some() || handed.contains(&container.id) {
+                row.retention = Retention::KeepRunning;
+            }
+            if let Some(address) = routed.and_then(|scope| scope.origin)
                 && let Some(port) = container.port
             {
                 let port = format!("{port}/tcp");
@@ -528,12 +533,10 @@ pub(crate) async fn container_plan(
             if let Some(owner) = lifetime.session().filter(|_| matches!(container.lifetime, Lifetime::Ephemeral)) {
                 row.project = row.project.owned_by(owner.clone());
             }
-            Ok::<_, DeploymentError>((row, image.clone()))
+            Ok::<_, DeploymentError>(row)
         })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .unzip();
-    Ok((acquired, zirbana_docker::projects::plan::Plan::new(project, &wanted, parts, observed)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(zirbana_docker::projects::plan::Plan::new(project, &wanted, parts, observed)?)
 }
 
 async fn read_deadlines(host: &zirbana_docker::Host, files: BTreeSet<&PathBuf>, bound: NonZero<usize>) -> Result<BTreeMap<PathBuf, Deadline>, DeploymentError> {

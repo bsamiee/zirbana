@@ -6,7 +6,7 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::container::LogOutput;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
-use bollard::models::{ExecConfig, ExecInspectResponse};
+use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse};
 use bollard::query_parameters::WaitContainerOptions;
 use futures::future::{self, OptionFuture};
 use futures::{Stream, TryStreamExt};
@@ -40,10 +40,25 @@ impl Output {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exit {
     pub status: i64,
-    pub message: Option<String>,
+    pub cause: Option<ExitCause>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum ExitCause {
+    #[display("it ran out of memory")]
+    OutOfMemory,
+    #[display("{_0}")]
+    Engine(String),
+}
+
+impl From<&ContainerState> for Exit {
+    fn from(state: &ContainerState) -> Self {
+        let error = state.error.clone().filter(|error| !error.is_empty());
+        Self { status: state.exit_code.unwrap_or_default(), cause: (state.oom_killed == Some(true)).then_some(ExitCause::OutOfMemory).or(error.map(ExitCause::Engine)) }
+    }
 }
 
 pub struct Attached {
@@ -109,12 +124,18 @@ impl Docker {
     }
 
     pub async fn wait_exit(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
-        match pin!(self.api().wait_container(container, options)).try_next().await {
-            Ok(Some(result)) => Ok(Exit { status: result.status_code, message: result.error.and_then(|error| error.message).filter(|message| !message.is_empty()) }),
-            Err(Error::DockerContainerWaitError { error, code }) => Ok(Exit { status: code, message: (!error.is_empty()).then_some(error) }),
-            Ok(None) => Err(DockerError::missing(container)),
-            Err(source) => Err(source.into()),
-        }
+        let (status, error) = match pin!(self.api().wait_container(container, options)).try_next().await {
+            Ok(Some(result)) => (result.status_code, result.error.and_then(|error| error.message)),
+            Err(Error::DockerContainerWaitError { error, code }) => (code, Some(error)),
+            Ok(None) => return Err(DockerError::missing(container)),
+            Err(source) => return Err(source.into()),
+        };
+        let cause = match (status, error.filter(|error| !error.is_empty())) {
+            (_, Some(error)) => Some(ExitCause::Engine(error)),
+            (0, None) => None,
+            (_, None) => self.container(container).await?.and_then(|held| Exit::from(held.state.as_ref()?).cause),
+        };
+        Ok(Exit { status, cause })
     }
 }
 

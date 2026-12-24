@@ -236,7 +236,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
 }
 
 #[test]
-fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() -> Result<(), Failure> {
+fn a_process_connection_takes_the_host_it_is_given_and_the_declared_port() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"studio","apps":[
         {"id":"app:studio","source":{"node":{"folder":"./studio"}},"resources":{"catalog":{"app":"app:catalog","process":"api"}}},
@@ -249,20 +249,14 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
     let bindings = Bindings::new(&resources.instances);
     let access = Access::Bridge { proxy: None };
     let observed_host = Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 7);
-    for (processes, host, port, url) in [
-        (BTreeMap::new(), "catalog.api", "8080", "http://catalog.api:8080/"),
-        (BTreeMap::from([(target.clone(), (observed_host, 37_001).into())]), "2001:db8::7", "37001", "http://[2001:db8::7]:37001/"),
-    ] {
+    for (processes, host, port, url) in
+        [(BTreeMap::new(), "catalog.api", "8080", "http://catalog.api:8080/"), (BTreeMap::from([(target, url::Host::Ipv6(observed_host))]), "2001:db8::7", "8080", "http://[2001:db8::7]:8080/")]
+    {
         let values = bindings.connect(&document, app, &BTreeMap::new(), access, &processes).map_err(Failure::Bindings)?;
         let got = values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())).counts();
         let want = [("ZIRBANA_CATALOG_HOST", host), ("ZIRBANA_CATALOG_PORT", port), ("ZIRBANA_CATALOG_URL", url)].into_iter().counts();
         assert_eq!(got, want, "{processes:?}");
     }
-    let missing_port = BTreeMap::from([(target.clone(), (observed_host, 0).into())]);
-    assert_matches!(
-        bindings.connect(&document, app, &BTreeMap::new(), access, &missing_port),
-        Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::Unconnected { subject, .. }] if **subject == Subject::Process(target))
-    );
     Ok(())
 }
 

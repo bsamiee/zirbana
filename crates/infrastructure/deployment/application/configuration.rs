@@ -10,10 +10,12 @@ use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::Owner;
+use zirbana::reference::{Owner, ProcessReference};
+use zirbana_docker::Project;
 use zirbana_placement::connection::{Access, Bindings, Serving};
 use zirbana_placement::services::Instance;
 
+use super::container::hostnames;
 use crate::accounts::credentials::{Secret, app_variable};
 use crate::accounts::requirements::unset;
 use crate::{DeploymentError, DriverError};
@@ -48,20 +50,28 @@ pub(crate) fn deployed(app: &App, environment: &Environment, provided: Vec<(Vari
     Ok(Configuration::from_variables(iter::chain(provided.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), stated)))
 }
 
-pub(crate) fn local(document: &Document, app: &App, instances: &[Instance], serving: &BTreeMap<Name, Serving<'_>>, proxy: Option<&Name>) -> Result<Configuration, DeploymentError> {
-    let connected = |access| {
-        let values = Bindings::new(instances).connect(document, app, serving, access, &BTreeMap::new());
+pub(crate) fn local(
+    (document, project): (&Document, &Project),
+    app: &App,
+    instances: &[Instance],
+    serving: &BTreeMap<Name, Serving<'_>>,
+    proxy: Option<&Name>,
+) -> Result<Configuration, DeploymentError> {
+    let connected = |access, names: &BTreeMap<_, _>| {
+        let values = Bindings::new(instances).connect(document, app, serving, access, names);
         values.map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(DriverError::from).collect()))
     };
     if matches!(app.source, Source::Files(_)) {
-        return Ok(Configuration { variables: BTreeMap::new(), site: Some(site_configuration(app, None, connected(Access::Loopback)?)?) });
+        return Ok(Configuration { variables: BTreeMap::new(), site: Some(site_configuration(app, None, connected(Access::Loopback, &BTreeMap::new())?)?) });
     }
     let stated = settings(app)?.into_iter().map(|(name, value)| match value.into_string() {
         Ok(value) => Ok((name, value)),
         Err(_) => Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("Docker needs UTF-8 text for `{name}`") }),
     });
     let stated = stated.collect::<Result<Vec<_>, _>>()?;
-    Ok(Configuration::from_variables(iter::chain(connected(Access::Bridge { proxy })?.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), stated)))
+    let peers = document.apps.iter().flat_map(|peer| peer.processes().map(|(process, _)| ProcessReference { app: peer.id.clone(), process: process.clone() })).collect::<Vec<_>>();
+    let names = hostnames(project, peers.iter().map(|peer| (peer, None)));
+    Ok(Configuration::from_variables(iter::chain(connected(Access::Bridge { proxy }, &names)?.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), stated)))
 }
 
 impl Configuration {

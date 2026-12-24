@@ -9,9 +9,7 @@ use nonempty_collections::NonEmptyArrayExt;
 use zirbana::resource::postgres::{Extension, Setting};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::projects::plan::Change;
-use zirbana_docker::projects::replacement::Retention;
-use zirbana_docker::{ContainerSpec, Docker, ImageReference, Project};
+use zirbana_docker::{ContainerSpec, Docker, Project};
 use zirbana_placement::postgres::Installation;
 use zirbana_registry::PinnedImage;
 
@@ -48,8 +46,8 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
         };
         let command = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
         let probe = Probe { check: Some(Check::Command(command)), within: Duration::from_mins(2) };
-        let spec = ContainerSpec { project: project.clone(), name: server.clone(), identity: format!("instance:{server}"), image: ImageReference::from(&image), body, probe, .. };
-        Box::pin(docker.apply_change(&project, Change::Create(Box::new(spec)), Retention::Remove)).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
+        let spec = ContainerSpec { project: project.clone(), name: server.clone(), identity: format!("instance:{server}"), image: image.clone(), body, probe, .. };
+        docker.converge(&spec).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
         let offered = psql(&docker, &server, "postgres", &["SELECT name, default_version FROM pg_available_extensions ORDER BY name"]).await?;
         let names = offered
             .lines()

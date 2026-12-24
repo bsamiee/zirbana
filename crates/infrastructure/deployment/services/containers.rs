@@ -15,9 +15,10 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::Owner;
-use zirbana_docker::{ContainerSpec, Daemon, ImageReference, Project};
+use zirbana_docker::{ContainerSpec, Daemon, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
+use zirbana_registry::PinnedImage;
 
 use super::ServiceMode;
 use super::traefik::listeners;
@@ -54,7 +55,7 @@ pub(crate) struct ServiceContainer {
 #[derive(Debug)]
 pub(crate) struct ServiceInstance<'record> {
     pub(crate) name: Name,
-    pub(crate) image: ImageReference,
+    pub(crate) image: PinnedImage,
     pub(crate) category: ServiceKind,
     pub(crate) engine: ServiceEngine,
     pub(crate) containers: NEVec<ServiceContainer>,
@@ -139,7 +140,7 @@ pub(crate) fn specs(
     let shared = project.network().name;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|&(name, ..)| project.container_name(name)).unique().collect()));
     let published = fronts.into_iter().map(|(_, _, listen, _)| (listen, listen)).collect::<Vec<_>>();
-    let made = |(instance, engine, image): (&Name, ServiceEngine, &ImageReference), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
+    let made = |(instance, engine, image): (&Name, ServiceEngine, &PinnedImage), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
         let (lifetime, restart, owner) = lifetime.supervision(&project.container_name(instance));
         let ServiceContainer { name, mut command, env, variables, user, port, storage, ready, stop, mut uploads } = container;
         let (networks, bindings) = match exposure {

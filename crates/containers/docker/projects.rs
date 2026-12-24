@@ -1,4 +1,3 @@
-mod apply;
 pub mod plan;
 pub mod removal;
 pub mod replacement;
@@ -71,6 +70,7 @@ pub enum Label {
     Renew,
     Expiry,
     Deadline,
+    Drain,
     Home,
     Session,
     Engine,
@@ -173,7 +173,7 @@ pub struct Observation {
     pub volumes_complete: bool,
     pub pending_restart: BTreeSet<String>,
     pub home: Option<String>,
-    pub retained_containers: BTreeSet<String>,
+    pub serving: BTreeSet<String>,
     pub retain_others: bool,
 }
 

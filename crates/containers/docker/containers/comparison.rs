@@ -18,12 +18,12 @@ pub enum Difference {
     Dead,
     PendingRestart,
     Dependency,
-    Interrupted,
 }
 
 impl Difference {
     pub const IMAGE: Self = Self::Field(Cow::Borrowed("Image"));
     pub const NETWORKS: Self = Self::Field(Cow::Borrowed("NetworkSettings.Networks"));
+    pub(crate) const NAME: Self = Self::Field(Cow::Borrowed("Name"));
 }
 
 impl fmt::Display for Difference {
@@ -31,9 +31,8 @@ impl fmt::Display for Difference {
         out.write_str(match self {
             Self::Field(path) => path,
             Self::Dead => "Docker could not remove the previous container",
-            Self::PendingRestart => "a file it reads at startup changed",
+            Self::PendingRestart => "it has to start again",
             Self::Dependency => "a member it starts after is replaced",
-            Self::Interrupted => "its last replacement was interrupted",
         })
     }
 }
@@ -47,7 +46,8 @@ impl ContainerSpec {
         const COMPARED: [Label; 11] =
             [Label::Name, Label::Folder, Label::Readiness, Label::Uploads, Label::Time, Label::Renew, Label::Expiry, Label::Home, Label::Session, Label::Engine, Label::Manager];
         let namespace = &self.project.namespace;
-        let body = fields(&self.image.name, &self.body)?;
+        let request = self.request();
+        let body = fields(&self.image.reference, &request)?;
         let stated = digests_of(&body)?;
         let (wanted, actual) = (self.labels_with(&stated)?, labels(held));
         let differs = |key: &String| wanted.get(key) != actual.and_then(|labels| labels.get(key));
@@ -85,7 +85,7 @@ impl ContainerSpec {
         let environment = held.config.as_ref().and_then(|settings| settings.env.as_deref());
         let recorded = namespace.value(actual, Label::Inherited);
         let extended = recorded.map(|recorded| fingerprint(&inherited(environment, self.body.env.as_deref())).map(|digest| recorded != digest)).transpose()?;
-        let expected = self.body.env.as_deref().unwrap_or_default().iter().into_group_map_by(|entry| variable(entry));
+        let expected = self.body.env.iter().flatten().filter(|entry| !self.provenance.variables.contains_key(variable(entry))).into_group_map_by(|entry| variable(entry));
         let current = environment.unwrap_or_default().iter().into_group_map_by(|entry| variable(entry));
         let environment_changed = extended == Some(true) || expected.iter().any(|(key, values)| current.get(key) != Some(values));
         let wrong_image = differs(&image)
@@ -110,10 +110,12 @@ fn fields(image: &str, body: &ContainerCreateBody) -> Result<BTreeMap<String, Va
     let mut rest = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
     rest.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(std::collections::HashMap::values_mut)).for_each(|endpoint| endpoint.network_id = None);
     let named = |section: Option<&str>, field: &str| section.into_iter().chain([field]).join(".");
-    let sections =
-        [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(body.host_config.clone().map(fixed))?), (None, Value::from_iter([("Image", Some(image))]))];
+    let sections = [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(&body.host_config)?), (None, Value::from_iter([("Image", Some(image))]))];
     let stated = sections.into_iter().flat_map(|(section, value)| match value {
-        Value::Object(fields) => fields.into_iter().filter(|(_, stated)| !stated.is_null()).map(|(field, stated)| (named(section, &field), stated)).collect::<Vec<_>>(),
+        Value::Object(fields) => {
+            let fixed = fields.into_iter().filter(|(field, stated)| !(stated.is_null() || section == Some("HostConfig") && LIVE.contains(&field.as_str())));
+            fixed.map(|(field, stated)| (named(section, &field), stated)).collect::<Vec<_>>()
+        }
         _ => Vec::new(),
     });
     Ok(stated.collect())
@@ -130,7 +132,7 @@ pub(super) fn inherited<'env>(environment: Option<&'env [String]>, stated: Optio
     environment.into_iter().flatten().filter(|entry| !own.contains(variable(entry))).collect()
 }
 
-fn variable(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(name, _)| name) }
+pub(super) fn variable(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(name, _)| name) }
 
 pub(crate) fn agrees(stated: &Value, live: &Value) -> bool {
     match (stated, live) {
@@ -153,60 +155,60 @@ fn empty(value: &Value) -> bool {
 
 // --- [LIVE_UPDATES]
 
-macro_rules! resources {
-    (updated: $($updated:ident),+; devices: $($device:ident),+; fixed: $($fixed:ident),+) => {
-        fn fixed(host: HostConfig) -> HostConfig { HostConfig { restart_policy: None, memory_swap: None, pids_limit: None, $($updated: None,)+ $($device: None,)+ ..host } }
+const LIVE: [&str; 19] = [
+    "BlkioDeviceReadBps",
+    "BlkioDeviceReadIOps",
+    "BlkioDeviceWriteBps",
+    "BlkioDeviceWriteIOps",
+    "BlkioWeight",
+    "BlkioWeightDevice",
+    "CpuPeriod",
+    "CpuQuota",
+    "CpuRealtimePeriod",
+    "CpuRealtimeRuntime",
+    "CpuShares",
+    "CpusetCpus",
+    "CpusetMems",
+    "Memory",
+    "MemoryReservation",
+    "MemorySwap",
+    "NanoCpus",
+    "PidsLimit",
+    "RestartPolicy",
+];
 
-        pub(crate) fn live_update(wanted: &HostConfig, held: &HostConfig) -> Option<ContainerUpdateBody> {
-            fn differing<T>(wanted: Option<&T>, held: Option<&T>) -> Option<Option<T>>
-            where T: Clone + Default + PartialEq {
-                match [wanted, held].map(|value| value.filter(|value| **value != T::default())) {
-                    [None, Some(_)] => None,
-                    [wanted, held] => Some(wanted.filter(|wanted| held != Some(*wanted)).cloned()),
-                }
-            }
-            fn devices<T>(wanted: Option<&[T]>, held: Option<&[T]>, same_device: impl Fn(&T, &T) -> bool) -> Option<Option<Vec<T>>>
-            where T: Clone + PartialEq {
-                let (wanted, held) = (wanted.unwrap_or_default(), held.unwrap_or_default());
-                held.iter().all(|current| wanted.iter().any(|declared| same_device(current, declared)))
-                    .then(|| (wanted.iter().any(|declared| !held.contains(declared)) || held.iter().any(|current| !wanted.contains(current))).then(|| wanted.to_vec()))
-            }
-            let ContainerUpdateBody { restart_policy: _, memory_swap: _, pids_limit: _, $($updated: _,)+ $($device: _,)+ $($fixed: _),+ } = ContainerUpdateBody::default();
-            let memory = wanted.memory.filter(|&limit| limit > 0);
-            let default_swap = match held.memory_swap {
-                None | Some(0) => None,
-                Some(-1) => Some(-1),
-                Some(swap) if Some(swap) == held.memory => memory,
-                Some(_) => memory.and_then(|limit| limit.checked_mul(2)),
-            };
-            let wanted_swap = wanted.memory_swap.filter(|&limit| limit != 0).or(default_swap);
-            let memory_swap = differing(wanted_swap.as_ref(), held.memory_swap.as_ref())?;
-            let finite = |limit: &i64| !matches!(*limit, -1 | 0);
-            let wanted_pids = wanted.pids_limit.filter(finite);
-            let pids_limit = (wanted_pids != held.pids_limit.filter(finite)).then_some(wanted_pids.unwrap_or(-1));
-            let resources = ContainerUpdateBody {
-                memory_swap,
-                pids_limit,
-                $($updated: differing(wanted.$updated.as_ref(), held.$updated.as_ref())?,)+
-                $($device: devices(wanted.$device.as_deref(), held.$device.as_deref(), |current, declared| current.path == declared.path)?,)+
-                ..ContainerUpdateBody::default()
-            };
-            let effective = |policy: Option<&RestartPolicy>| {
-                let name = policy.and_then(|policy| policy.name).filter(|name| *name != RestartPolicyNameEnum::EMPTY).unwrap_or(RestartPolicyNameEnum::NO);
-                let retries = (name == RestartPolicyNameEnum::ON_FAILURE).then(|| policy?.maximum_retry_count).flatten().unwrap_or_default();
-                (name, retries)
-            };
-            let (mode, retries) = effective(wanted.restart_policy.as_ref());
-            let restarting = (mode, retries) != effective(held.restart_policy.as_ref());
-            let restart_policy = restarting.then_some(RestartPolicy { name: Some(mode), maximum_retry_count: Some(retries) });
-            let memory_swap = resources.memory.and(wanted_swap).or(resources.memory_swap);
-            Some(ContainerUpdateBody { restart_policy, memory_swap, ..resources })
-        }
+pub(crate) fn live_update(wanted: &HostConfig, held: &HostConfig) -> Result<Option<ContainerUpdateBody>, DockerError> {
+    let memory = wanted.memory.filter(|&limit| limit > 0);
+    let default_swap = match held.memory_swap {
+        None | Some(0) => None,
+        Some(-1) => Some(-1),
+        Some(swap) if Some(swap) == held.memory => memory,
+        Some(_) => memory.and_then(|limit| limit.checked_mul(2)),
     };
-}
-
-resources! {
-    updated: cpu_shares, memory, blkio_weight, cpu_period, cpu_quota, cpu_realtime_period, cpu_realtime_runtime, cpuset_cpus, cpuset_mems, memory_reservation, nano_cpus;
-    devices: blkio_weight_device, blkio_device_read_bps, blkio_device_write_bps, blkio_device_read_iops, blkio_device_write_iops;
-    fixed: cgroup_parent, devices, device_cgroup_rules, device_requests, memory_swappiness, oom_kill_disable, init, ulimits, cpu_count, cpu_percent, io_maximum_iops, io_maximum_bandwidth
+    let swap = wanted.memory_swap.filter(|&limit| limit != 0).or(default_swap);
+    let restarts = |host: &HostConfig| {
+        let stated = host.restart_policy.clone().unwrap_or_default();
+        let name = stated.name.filter(|name| *name != RestartPolicyNameEnum::EMPTY).unwrap_or(RestartPolicyNameEnum::NO);
+        RestartPolicy { name: Some(name), maximum_retry_count: Some(stated.maximum_retry_count.filter(|_| name == RestartPolicyNameEnum::ON_FAILURE).unwrap_or_default()) }
+    };
+    let settings = |host: &HostConfig, memory_swap| {
+        let pids_limit = Some(host.pids_limit.filter(|&limit| limit > 0).unwrap_or(-1));
+        serde_json::to_value(HostConfig { memory_swap, pids_limit, restart_policy: Some(restarts(host)), ..host.clone() })
+    };
+    let (wanted, held) = (settings(wanted, swap)?, settings(held, held.memory_swap)?);
+    let paths = |devices: &Value| devices.as_array().into_iter().flatten().filter_map(|device| device.get("Path").cloned()).collect::<Vec<_>>();
+    let changed = LIVE.into_iter().filter_map(|field| match [&wanted, &held].map(|host| host.get(field).filter(|value| !empty(value))) {
+        [None, None] => None,
+        [None, Some(_)] => Some(None),
+        [Some(wanted), Some(held)] if agrees(wanted, held) && agrees(held, wanted) => None,
+        [Some(wanted), Some(held)] if paths(held).iter().any(|path| !paths(wanted).contains(path)) => Some(None),
+        [Some(wanted), _] => Some(Some((field, wanted.clone()))),
+    });
+    let Some(mut changed) = changed.collect::<Option<BTreeMap<_, _>>>() else { return Ok(None) };
+    if changed.contains_key("Memory")
+        && let Some(limit) = wanted.get("MemorySwap")
+    {
+        changed.insert("MemorySwap", limit.clone());
+    }
+    decode("container update", &serde_json::to_vec(&changed)?).map(Some)
 }

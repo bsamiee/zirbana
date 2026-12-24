@@ -15,7 +15,7 @@ use zirbana::route::Edge;
 use zirbana_accounts::{Lookup, Progress};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::Zone;
-use zirbana_docker::{Daemon, Docker, Project};
+use zirbana_docker::{Docker, Project};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 use zirbana_edge::{Status, Tunnel};
 use zirbana_placement::catalog::ServiceEngine;
@@ -49,7 +49,6 @@ struct Route {
 
 pub(super) async fn published(
     gateway: &Gateway<'_>,
-    daemon: &Daemon,
     routes: &[(&Domain, &DnsZone, &Edge)],
     (claim, revision): (&mut Claim<'_, Deployed>, Revision),
     accounts: &Accounts,
@@ -61,7 +60,7 @@ pub(super) async fn published(
             env: Some(vec![format!("TUNNEL_TOKEN={}", connector.token.expose_secret())]),
             ..ContainerCreateBody::default()
         };
-        gateway.converge(daemon, &connector_name(&gateway.name, connector.tunnel.id), ServiceEngine::Cloudflared, body).await?;
+        gateway.converge(&connector_name(&gateway.name, connector.tunnel.id), ServiceEngine::Cloudflared, body).await?;
         serve(gateway, &connector, claim, revision, accounts, deadline).await?;
     }
     Ok(())
