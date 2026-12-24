@@ -144,22 +144,18 @@ impl Server<'_> {
     pub async fn drop_clone(&self, database: &str, roles: &RoleNames) -> Result<(), PostgresError> {
         self.endpoints
             .with_session(self.endpoints.database, async |connection| {
-                let owner = sqlx::query_scalar::<_, String>(
-                    "SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname = $1 AND shobj_description(oid, 'pg_authid') = $2",
-                )
-                .bind(&roles.owner)
-                .bind(clone_mark(self.owner, database))
-                .fetch_optional(&mut *connection)
-                .await?;
+                let owner = sqlx::query_scalar::<_, String>("SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname = $1 AND shobj_description(oid, 'pg_authid') = $2")
+                    .bind(&roles.owner)
+                    .bind(clone_mark(self.owner, database))
+                    .fetch_optional(&mut *connection)
+                    .await?;
                 let owners = iter::once(roles.writer.as_str()).chain(owner.as_deref()).collect::<Vec<_>>();
                 let drop_database = sqlx::query_scalar(
                     "SELECT format('DROP DATABASE %I WITH (FORCE)', d.datname) FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.oid = d.datdba
                      WHERE d.datname = $1 AND r.rolname::text = ANY($2)",
                 );
                 execute_formatted(connection, drop_database.bind(database).bind(&owners)).await?;
-                let logins = sqlx::query_scalar(
-                    "SELECT format('DROP ROLE IF EXISTS %s', string_agg(format('%I', role), ', ')) FROM (SELECT DISTINCT unnest($1::text[]) AS role) AS roles",
-                );
+                let logins = sqlx::query_scalar("SELECT format('DROP ROLE IF EXISTS %s', string_agg(format('%I', role), ', ')) FROM (SELECT DISTINCT unnest($1::text[]) AS role) AS roles");
                 let roles = owners.into_iter().chain([roles.reader.as_str()]).collect::<Vec<_>>();
                 Ok(execute_formatted(connection, logins.bind(roles)).await?)
             })

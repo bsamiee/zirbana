@@ -98,7 +98,11 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
 #[case::queue_stating_nothing(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{}}}"#, "apps[0].resources.jobs.queue", "`{}` is not a queue")]
 #[case::queue_name_of_null(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{"name":null}}}"#, "apps[0].resources.jobs.queue.name", "invalid type: null")]
 #[case::queue_retention_of_null(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{"retention":null}}}"#, "apps[0].resources.jobs.queue.retention", "invalid type: null")]
-#[case::queue_database_of_null(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{"retention":"1d","database":null}}}"#, "apps[0].resources.jobs.queue.database", "invalid type: null")]
+#[case::queue_database_of_null(
+    r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{"retention":"1d","database":null}}}"#,
+    "apps[0].resources.jobs.queue.database",
+    "invalid type: null"
+)]
 #[case::stream_explicit_null_publisher(r#""source":{"node":{"folder":"./web"}},"resources":{"events":{"stream":{"from":null}}}"#, "apps[0].resources.events.stream.from", "invalid type: null")]
 #[case::identity_callback_query(
     r#""source":{"files":{"folder":"./web"}},"resources":{"login":{"identity":{"callback":"/auth?source=guide"}}}"#,

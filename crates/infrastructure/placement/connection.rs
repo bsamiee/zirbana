@@ -420,8 +420,7 @@ fn addressed<K>(
             | (Connection::Bucket { native_name, .. }, Property::Bucket)
             | (Connection::Stream { native_name, .. }, Property::Name) => Ok(SecretString::from(native_name)),
             (Connection::Database { password, .. } | Connection::Prefix { password, .. }, Property::Password) => Ok(password.clone()),
-            (Connection::Database { native_name, password, .. } | Connection::Stream { native_name, password, .. }, Property::Url | Property::PoolUrl) =>
-                pg(native_name, password, native_name),
+            (Connection::Database { native_name, password, .. } | Connection::Stream { native_name, password, .. }, Property::Url | Property::PoolUrl) => pg(native_name, password, native_name),
             (Connection::Database { native_name, reader, .. }, Property::ReadUrl) => pg(&engine_role(native_name, EngineRole::Reader), reader, native_name),
             (Connection::Prefix { native_name, .. }, Property::Prefix) => Ok(SecretString::from(format!("{native_name}:"))),
             (Connection::Prefix { native_name, password }, Property::Url) =>

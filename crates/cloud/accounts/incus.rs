@@ -53,8 +53,10 @@ impl Client {
     pub async fn find<T>(&self, path: &[&str]) -> Result<Option<VersionedResource<T>>, ProviderError>
     where T: DeserializeOwned {
         match self.api.send(self.api.request(Method::GET, path.iter().copied())?).await? {
-            response if response.status == StatusCode::NOT_FOUND
-                && matches!(http::parse::<Failure>(&response.body), Ok(Failure { kind, error_code: 404, error }) if kind == "error" && !error.is_empty()) => Ok(None),
+            response
+                if response.status == StatusCode::NOT_FOUND
+                    && matches!(http::parse::<Failure>(&response.body), Ok(Failure { kind, error_code: 404, error }) if kind == "error" && !error.is_empty()) =>
+                Ok(None),
             response => {
                 let etag = response.headers.get(ETAG).cloned();
                 response.decode::<Envelope<T>>().map(|answer| Some(VersionedResource { value: answer.metadata, etag }))

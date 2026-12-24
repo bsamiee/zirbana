@@ -194,11 +194,11 @@ impl Schema {
              WHERE name = $1 AND remote_app = $2 AND (remote_database IS NULL OR remote_database = $3)
              RETURNING name",
         ))
-            .bind(queue)
-            .bind(app)
-            .bind(Json(database))
-            .fetch_one(executor)
-            .await?;
+        .bind(queue)
+        .bind(app)
+        .bind(Json(database))
+        .fetch_one(executor)
+        .await?;
         Ok(())
     }
 

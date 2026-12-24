@@ -32,9 +32,7 @@ fn main() -> Result<(), resources::Unset> {
 }
 "#;
 
-fn app(source: &str) -> String {
-    format!(r#"export default {{ schema: "<version>", backend: "tools", apps: [{{ id: "app:shop", source: {source}, settings: {{ logLevel: "info" }} }}] }};"#)
-}
+fn app(source: &str) -> String { format!(r#"export default {{ schema: "<version>", backend: "tools", apps: [{{ id: "app:shop", source: {source}, settings: {{ logLevel: "info" }} }}] }};"#) }
 
 #[track_caller]
 fn stdout(output: &Output) -> &[u8] {

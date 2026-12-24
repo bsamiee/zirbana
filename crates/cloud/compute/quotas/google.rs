@@ -100,13 +100,7 @@ async fn family_quota(client: &Client, project: &str, region: &str, demand: Dema
             "project={project:?} AND resource.type=\"compute.googleapis.com/Location\" AND resource.labels.location={region:?} \
              AND metric.type=\"compute.googleapis.com/quota/{metric}/{measurement}\" AND metric.labels.{dimension}={name:?}",
         );
-        let listed = metrics
-            .list_time_series()
-            .set_name(&resource)
-            .set_filter(filter)
-            .set_interval(interval.clone())
-            .set_view(TimeSeriesView::Full)
-            .by_item();
+        let listed = metrics.list_time_series().set_name(&resource).set_filter(filter).set_interval(interval.clone()).set_view(TimeSeriesView::Full).by_item();
         let rows = items(listed).try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(provider, "read Compute Engine family quota metrics"))?;
         let samples = rows
             .into_iter()

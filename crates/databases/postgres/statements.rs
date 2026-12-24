@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::{PgDatabaseError, PgErrorPosition, PgTypeInfo, PgTypeKind};
 use sqlx::postgres::types::Oid;
+use sqlx::postgres::{PgDatabaseError, PgErrorPosition, PgTypeInfo, PgTypeKind};
 use sqlx::{Either, Executor, PgConnection, SqlSafeStr, SqlStr, Statement, TypeInfo};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -93,22 +93,20 @@ async fn describe_statement(connection: &mut PgConnection, sql: SqlStr) -> Resul
         return Ok((Vec::new(), Vec::new()));
     }
     let qualified = sqlx::query_as::<_, (Oid, String, String)>(
-            "SELECT pg_type.oid, pg_namespace.nspname::pg_catalog.text, pg_type.typname::pg_catalog.text
+        "SELECT pg_type.oid, pg_namespace.nspname::pg_catalog.text, pg_type.typname::pg_catalog.text
              FROM pg_catalog.pg_type
              JOIN pg_catalog.pg_namespace ON pg_namespace.oid OPERATOR(pg_catalog.=) pg_type.typnamespace
              WHERE pg_type.oid OPERATOR(pg_catalog.=) ANY($1)",
-        )
-        .bind(types.into_iter().collect::<Vec<_>>())
-        .fetch_all(connection)
-        .await?
-        .into_iter()
-        .map(|(oid, schema, name)| (oid, Type { schema, name }))
-        .collect::<HashMap<_, _>>();
+    )
+    .bind(types.into_iter().collect::<Vec<_>>())
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|(oid, schema, name)| (oid, Type { schema, name }))
+    .collect::<HashMap<_, _>>();
     let data_type = |kind: &PgTypeInfo| qualified.get(&wire_oid(kind)?).cloned().ok_or_else(|| sqlx::Error::TypeNotFound { type_name: kind.name().to_owned() });
     let parameters = parameters.iter().map(data_type).collect::<Result<_, sqlx::Error>>()?;
-    let columns = columns
-        .iter()
-        .map(|column| Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type: data_type(sqlx::Column::type_info(column))? }))
-        .collect::<Result<_, sqlx::Error>>()?;
+    let columns =
+        columns.iter().map(|column| Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type: data_type(sqlx::Column::type_info(column))? })).collect::<Result<_, sqlx::Error>>()?;
     Ok((parameters, columns))
 }

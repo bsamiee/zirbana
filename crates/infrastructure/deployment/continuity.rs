@@ -183,7 +183,8 @@ impl fmt::Display for Recovery {
             write!(formatter, " on {machine}")?;
         }
         writeln!(
-            formatter, ". Inventory matched for {} relations, {} rows and {} large objects. PostgreSQL consistency checks passed.",
+            formatter,
+            ". Inventory matched for {} relations, {} rows and {} large objects. PostgreSQL consistency checks passed.",
             self.restored.relations, self.restored.rows, self.restored.large_objects,
         )
     }
@@ -301,9 +302,11 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
                 Docker::connect(zirbana_docker::Host::from(&connection))?
             }
         };
-        postgres::restore(&docker, database, &metadata, &file, deadline, held.docker_auth_config.as_ref().or(host.auth_config.as_ref()))
-            .await
-            .map(|restored| Recovery { archive: Some(id), machine: machine.cloned(), ..restored })
+        postgres::restore(&docker, database, &metadata, &file, deadline, held.docker_auth_config.as_ref().or(host.auth_config.as_ref())).await.map(|restored| Recovery {
+            archive: Some(id),
+            machine: machine.cloned(),
+            ..restored
+        })
     })
     .await
 }
@@ -449,9 +452,8 @@ fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>],
     let app = document.apps.iter().find(|declared| declared.id.name().as_ref() == app).ok_or_else(missing)?;
     let key = key.parse().map_err(|_| missing())?;
     match Bindings::new(instances).get(app, &key).map_err(DriverError::from)?.ok_or_else(missing)? {
-        Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) => database(binding.instance, binding.share).ok_or_else(|| {
-            BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()
-        }),
+        Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
+            database(binding.instance, binding.share).ok_or_else(|| BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()),
         _ => Err(missing()),
     }
 }

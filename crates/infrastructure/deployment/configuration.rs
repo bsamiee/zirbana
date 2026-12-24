@@ -33,12 +33,7 @@ pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<
     Ok(files)
 }
 
-pub(crate) async fn render<'app>(
-    host: &Host,
-    root: &Path,
-    located: Vec<(&'app App, GeneratedFile)>,
-    bound: NonZero<usize>,
-) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
+pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
     let mut files = Vec::with_capacity(located.len());
     for (app, file) in located {
         let mut prepared = Vec::new();
@@ -48,9 +43,12 @@ pub(crate) async fn render<'app>(
             let folder_root = app.source.folder().ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("needs source files for {key} queries") })?;
             let directory = root.join(&*folder_root.join(folder));
             let statements = statements(app, key, &directory).await?;
-            let described = Box::pin(describe(root, host, &app.fixture(database), statements, bound))
-                .await
-                .map_err(|source| DeploymentError::QueryFiles { app: app.id.name().clone(), resource: key.clone(), directory, source: Box::new(source) })?;
+            let described = Box::pin(describe(root, host, &app.fixture(database), statements, bound)).await.map_err(|source| DeploymentError::QueryFiles {
+                app: app.id.name().clone(),
+                resource: key.clone(),
+                directory,
+                source: Box::new(source),
+            })?;
             prepared.extend(described.into_iter().map(|(statement, description)| Query { resource: key.as_ref(), statement, description }));
         }
         let text = file.target.render_with_queries(app, &prepared).map_err(|source| DeploymentError::Queries { app: app.id.name().clone(), source: Box::new(source) })?;
@@ -65,10 +63,16 @@ async fn statements(app: &App, resource: &Key, directory: &Path) -> Result<BTree
     if files.is_empty() {
         return Err(invalid("Expected a SQL file for each named query".to_owned()));
     }
-    files.into_iter().map(|(path, bytes)| {
-        let name = path.to_str().and_then(|file| file.strip_suffix(".sql")).and_then(|stem| stem.parse::<Key>().ok())
-            .ok_or_else(|| invalid(format!("Name {} with an app key followed by .sql", path.display())))?;
-        let text = String::from_utf8(bytes).map_err(|error| invalid(format!("Cannot decode {} as UTF-8. {error}", path.display())))?;
-        Ok((name.to_string(), text))
-    }).collect()
+    files
+        .into_iter()
+        .map(|(path, bytes)| {
+            let name = path
+                .to_str()
+                .and_then(|file| file.strip_suffix(".sql"))
+                .and_then(|stem| stem.parse::<Key>().ok())
+                .ok_or_else(|| invalid(format!("Name {} with an app key followed by .sql", path.display())))?;
+            let text = String::from_utf8(bytes).map_err(|error| invalid(format!("Cannot decode {} as UTF-8. {error}", path.display())))?;
+            Ok((name.to_string(), text))
+        })
+        .collect()
 }

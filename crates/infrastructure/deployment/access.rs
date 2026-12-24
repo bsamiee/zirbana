@@ -222,10 +222,7 @@ impl Container {
         let (command, environment) = match &self.client {
             Client::Shell => (vec!["sh".to_owned()], None),
             Client::Postgres(None) => (["psql", "-X", "-U", "postgres", "-d", "postgres"].map(str::to_owned).into(), None),
-            Client::Postgres(Some((login, database))) => (
-                ["psql", "-X", "--host=127.0.0.1", "-U", login.user.as_str(), "-d", database].map(str::to_owned).into(),
-                environment("PGPASSWORD", login)?,
-            ),
+            Client::Postgres(Some((login, database))) => (["psql", "-X", "--host=127.0.0.1", "-U", login.user.as_str(), "-d", database].map(str::to_owned).into(), environment("PGPASSWORD", login)?),
             Client::Redis { engine, account: None } => (vec![format!("{engine}-cli")], None),
             Client::Redis { engine, account: Some(login) } => {
                 let variable = crate::services::valkey::client_auth(*engine).ok_or(RecordError::UnsupportedClient { engine: *engine })?;

@@ -31,11 +31,8 @@ impl Target {
                 Ok(typescript::render(app, &variables, typed, Some(queries)))
             }
             Self::Python => Ok(python::render(app, variables, Some(python::queries::render(statements)?))),
-            Self::Rust { .. } | Self::CSharp { .. } => Err(QueryError::Unsupported {
-                resource: first.resource.to_owned(),
-                query: first.description.name.clone(),
-                reason: "named SQL queries require a Node or Python application".to_owned(),
-            }),
+            Self::Rust { .. } | Self::CSharp { .. } =>
+                Err(QueryError::Unsupported { resource: first.resource.to_owned(), query: first.description.name.clone(), reason: "named SQL queries require a Node or Python application".to_owned() }),
         }
     }
 }

@@ -66,9 +66,7 @@ impl OutboxRelay {
     pub const fn new(options: PgConnectOptions, schema: Schema) -> Self { Self { options, schema } }
 
     #[must_use]
-    pub fn destination(self, queues: impl IntoIterator<Item = impl Into<String>>) -> RelayDestination {
-        RelayDestination { relay: self, queues: queues.into_iter().map(Into::into).collect() }
-    }
+    pub fn destination(self, queues: impl IntoIterator<Item = impl Into<String>>) -> RelayDestination { RelayDestination { relay: self, queues: queues.into_iter().map(Into::into).collect() } }
 
     pub async fn run(&self, targets: &[RelayDestination], shutdown: CancellationToken) -> Result<(), JobsError> {
         {

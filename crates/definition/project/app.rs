@@ -135,9 +135,7 @@ struct NoFields;
 impl<'de> DeserializeSeed<'de> for NoFields {
     type Value = !;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        Err(D::Error::unknown_field(&String::deserialize(deserializer)?, &[]))
-    }
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> { Err(D::Error::unknown_field(&String::deserialize(deserializer)?, &[])) }
 }
 
 impl<'de> Tagged<'de> for Secret {

@@ -142,9 +142,8 @@ async fn same_content(mut body: ByteStream, path: &Path, mut remaining: u64) -> 
     let mut file = fs_err::tokio::File::open(path).await?;
     let mut buffer = Vec::new();
     while let Some(chunk) = body.try_next().await.map_err(io::Error::other)? {
-        remaining = remaining
-            .checked_sub(u64::try_from(chunk.len()).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the object body exceeds its stated length"))?;
+        remaining =
+            remaining.checked_sub(u64::try_from(chunk.len()).map_err(io::Error::other)?).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the object body exceeds its stated length"))?;
         for expected in chunk.chunks(64 * 1024) {
             buffer.resize(expected.len(), 0);
             file.read_exact(&mut buffer).await?;

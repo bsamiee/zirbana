@@ -108,7 +108,13 @@ pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -
     let [timer, service, _] = super::timer_paths(manager, id);
     let units = [
         (timer, File { kind: FileKind::Timer, bytes: format!("[Timer]\n{timing}\n[Install]\nWantedBy={TIMERS_TARGET}\n").into_bytes() }),
-        (service, File { kind: FileKind::Service, bytes: format!("[Service]\nType=oneshot\nExecStart=:{}\n{}", line(manager, name, program, arguments)?, options.into_iter().flatten().format("")).into_bytes() }),
+        (
+            service,
+            File {
+                kind: FileKind::Service,
+                bytes: format!("[Service]\nType=oneshot\nExecStart=:{}\n{}", line(manager, name, program, arguments)?, options.into_iter().flatten().format("")).into_bytes(),
+            },
+        ),
     ];
     Ok(units.into_iter().chain(held).collect())
 }

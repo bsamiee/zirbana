@@ -152,8 +152,10 @@ fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, 
     || Ok(Hosting::Provider(HostedService::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None })))
 )]
 fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[case] place: &str, #[case] want: fn() -> Result<Hosting, InvalidValue>) -> Result<(), Failure> {
-    let text =
-        document(&[app("portfolio", r#","resources":{"db":{"postgres":{}}}"#)], &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#));
+    let text = document(
+        &[app("portfolio", r#","resources":{"db":{"postgres":{}}}"#)],
+        &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#),
+    );
     let placement = realized(&text)?;
     let actual = placement
         .resources

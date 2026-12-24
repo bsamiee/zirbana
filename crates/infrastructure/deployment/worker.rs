@@ -150,10 +150,11 @@ pub(crate) async fn queue_activity<'record>(
         let pending = outbound.get(queue).map_or(&[][..], Vec::as_slice);
         let (observed, unavailable) = (&observed, &unavailable);
         let redirected = pending.iter().filter(move |(source, destination)| {
-            matches!(delivery, DeliveryMode::Stored { .. }) && match &destination.database {
-                Some(previous) => !database.matches(previous),
-                None => receiver(observed, record, unavailable, source, queue, destination).is_none_or(|previous| previous != database),
-            }
+            matches!(delivery, DeliveryMode::Stored { .. })
+                && match &destination.database {
+                    Some(previous) => !database.matches(previous),
+                    None => receiver(observed, record, unavailable, source, queue, destination).is_none_or(|previous| previous != database),
+                }
         });
         here.into_iter().chain(former).map(move |(holder, _)| (queue, holder)).chain(redirected.map(move |(source, _)| (queue, *source)))
     });
@@ -236,8 +237,7 @@ impl Routes {
             with_loopback(docker, endpoints.server, async |server| relay_work(Endpoints { server, ..endpoints }, stored.name, databases).await).await
         })
         .await?;
-        let unavailable =
-            unobserved_receivers(record, |instance, name| in_scope(instance) && !observed.contains_key(&Database { instance: instance.clone(), name: name.to_owned() }));
+        let unavailable = unobserved_receivers(record, |instance, name| in_scope(instance) && !observed.contains_key(&Database { instance: instance.clone(), name: name.to_owned() }));
         for (source, work) in observed.iter().filter_map(|(source, work)| Some((source, work.as_ref()?))) {
             if work.local || !work.outbound.is_empty() {
                 let homes = self.bindings.entry(source.clone()).or_default();
@@ -245,10 +245,11 @@ impl Routes {
                     let home = receiver(&observed, record, &unavailable, source, queue, destination);
                     match (homes.entry(queue.clone()), home) {
                         (Entry::Occupied(route), Some(home)) if route.get() == home => {}
-                        (Entry::Occupied(_), _) => return Err(DeploymentError::Unsupported {
-                            target: source.instance.clone(),
-                            reason: format!("PostgreSQL work {queue} in {} cannot use the declared destination while its earlier delivery remains unresolved", source.name),
-                        }),
+                        (Entry::Occupied(_), _) =>
+                            return Err(DeploymentError::Unsupported {
+                                target: source.instance.clone(),
+                                reason: format!("PostgreSQL work {queue} in {} cannot use the declared destination while its earlier delivery remains unresolved", source.name),
+                            }),
                         (Entry::Vacant(route), Some(home)) => {
                             route.insert(home.clone());
                         }

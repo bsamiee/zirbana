@@ -71,9 +71,7 @@ pub async fn plan<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_,
     let retained = live.retained_tables.keys().filter(|schema| !desired.names.contains(*schema)).map(String::as_str).collect::<Vec<_>>();
     if !retained.is_empty() {
         let schemas = format!("schemas={}", serde_json::Value::from(retained));
-        scratch
-            .psql(br"SELECT format('CREATE SCHEMA IF NOT EXISTS %I', value) FROM jsonb_array_elements_text(:'schemas'::jsonb) \gexec", &["-v", &schemas])
-            .await?;
+        scratch.psql(br"SELECT format('CREATE SCHEMA IF NOT EXISTS %I', value) FROM jsonb_array_elements_text(:'schemas'::jsonb) \gexec", &["-v", &schemas]).await?;
     }
     let port = scratch.port.to_string();
     let options = [

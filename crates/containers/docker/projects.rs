@@ -213,8 +213,14 @@ impl Docker {
         let (inspections, listed, networks, volumes) = future::join4(inspections, listed, networks, volumes).await;
         inspections
             .map_or_else(Validated::Fail, Validated::Good)
-            .map4(Validated::from(listed), networks, volumes, |containers, listed, (networks, network_members), (volumes, volumes_complete)| {
-                Observation { containers, networks, network_members, listed, volumes, volumes_complete, ..Observation::default() }
+            .map4(Validated::from(listed), networks, volumes, |containers, listed, (networks, network_members), (volumes, volumes_complete)| Observation {
+                containers,
+                networks,
+                network_members,
+                listed,
+                volumes,
+                volumes_complete,
+                ..Observation::default()
             })
             .ok()
     }

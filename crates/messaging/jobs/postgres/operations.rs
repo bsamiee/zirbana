@@ -168,9 +168,7 @@ impl Schema {
             age_micros: Option<i128>,
         }
 
-        let sample = sqlx::query_as::<_, (jiff_sqlx::Timestamp, Json<Vec<Sample<Queue>>>, Json<Vec<ConsumerGroup>>, Json<Vec<Sample<Outbox>>>)>(
-            self.sql(include_str!("statistics.sql")),
-        );
+        let sample = sqlx::query_as::<_, (jiff_sqlx::Timestamp, Json<Vec<Sample<Queue>>>, Json<Vec<ConsumerGroup>>, Json<Vec<Sample<Outbox>>>)>(self.sql(include_str!("statistics.sql")));
         let (at, Json(queues), Json(consumer_groups), Json(outboxes)) = sample.fetch_one(executor).await?;
         let duration = |micros: Option<i128>| micros.map(SignedDuration::from_micros_i128);
         Ok(Snapshot {

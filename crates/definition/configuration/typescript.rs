@@ -47,13 +47,7 @@ fn resource_fields(need: &Connection<'_>) -> Vec<Field> {
     let fields = need.fields.iter().map(|binding| {
         let (read, typed) = reader(binding.encoding);
         let property = binding.property.to_string();
-        Field {
-            name: AsLowerCamelCase(&property).to_string(),
-            typed: typed.to_owned(),
-            reader: Some(read),
-            read: quote!($read(prefix + $(quoted(&property)))),
-            hidden: binding.confidential,
-        }
+        Field { name: AsLowerCamelCase(&property).to_string(), typed: typed.to_owned(), reader: Some(read), read: quote!($read(prefix + $(quoted(&property)))), hidden: binding.confidential }
     });
     let role = need.request.queue_role().map(|role| role.to_string());
     fields

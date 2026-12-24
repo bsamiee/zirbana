@@ -242,7 +242,12 @@ fn queue_alone_derives_the_postgres_instance_holding_its_database(
     ServiceEngine::Postgres,
     || holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])
 )]
-fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] resources: &str, #[case] engine: ServiceEngine, #[case] expected: fn() -> Result<Share, InvalidValue>) -> Result<(), Failure> {
+fn shares_keep_names_within_their_native_limits(
+    #[case] name: &str,
+    #[case] resources: &str,
+    #[case] engine: ServiceEngine,
+    #[case] expected: fn() -> Result<Share, InvalidValue>,
+) -> Result<(), Failure> {
     let planned = derived(&document(&[app(name, resources)]), Os::Linux)?;
     let shares = planned.map(|allocated| {
         allocated

@@ -212,10 +212,7 @@ impl DatabaseSpec<'_> {
             extended.then(|| DatabaseChange::UpdateExtensions {
                 database: database(),
                 extensions: extensions.clone(),
-                library_paths: extensions::PATHS
-                    .into_iter()
-                    .filter_map(|path| self.setting(path).or_else(|| observed.library_paths.get(path)).map(|value| (path.to_owned(), value.clone())))
-                    .collect(),
+                library_paths: extensions::PATHS.into_iter().filter_map(|path| self.setting(path).or_else(|| observed.library_paths.get(path)).map(|value| (path.to_owned(), value.clone()))).collect(),
             }),
             configured.then(|| DatabaseChange::Configure { database: database(), settings: settings.clone() }),
             granted.then(|| DatabaseChange::GrantPrivileges { database: database(), roles: roles.clone(), declared_schema: schema.is_some() }),

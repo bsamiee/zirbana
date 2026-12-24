@@ -11,8 +11,8 @@ use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::host::STARTED;
 use zirbana_deployment::requests::{
-    Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, Generate, History, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport, Repair,
-    Request, Review, Revisions, Rollback, Unlock,
+    Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, Generate, History, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport,
+    Repair, Request, Review, Revisions, Rollback, Unlock,
 };
 use zirbana_deployment::worker;
 use zirbana_telemetry::receive::Limits;

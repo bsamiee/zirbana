@@ -127,12 +127,7 @@ impl Daemon {
         run.bounded(async || self.complete(report, installed(None, &manager(Machine::Local, &host.home), &name).await).await).await
     }
 
-    async fn named(
-        &self,
-        run: &mut Run,
-        context: (&Document, &Environment, &Host),
-        report: &mut DaemonReport<'_>,
-    ) -> Result<Option<DeploymentError>, DeploymentError> {
+    async fn named(&self, run: &mut Run, context: (&Document, &Environment, &Host), report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
         let (document, named, host) = context;
         let target = named.id.name();
         let inputs = run.bounded(async || Ok::<_, DeploymentError>(inventory::access_inputs(document, named, host).await)).await?;
@@ -217,9 +212,12 @@ impl Daemon {
 
 fn machines(named: &Environment, state: &Snapshot<Deployed>) -> Vec<zirbana::machine::Machine> {
     let recorded = state.contents.declared.iter().flat_map(|prior| &prior.machines).filter(|machine| {
-        state.journal().latest_where(&OperationTarget::Machine(machine.id.clone()), |id, operation| {
-            matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Apply | OperationAction::Retire) && operation.outcome() == Some(&OperationOutcome::Applied)
-        }).is_none_or(|(id, _)| id.action != OperationAction::Retire)
+        state
+            .journal()
+            .latest_where(&OperationTarget::Machine(machine.id.clone()), |id, operation| {
+                matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Apply | OperationAction::Retire) && operation.outcome() == Some(&OperationOutcome::Applied)
+            })
+            .is_none_or(|(id, _)| id.action != OperationAction::Retire)
     });
     recorded.chain(&named.machines).unique_by(|machine| &machine.id).cloned().collect()
 }

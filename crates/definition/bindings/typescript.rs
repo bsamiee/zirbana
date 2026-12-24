@@ -30,9 +30,7 @@ struct Site<'read, 'description> {
 
 // --- [MODULES]
 
-fn modules(read: &Bindings<'_>, _: &str) -> Vec<Artifact> {
-    read.modules.iter().map(|(module, builders)| file(Site { read, module }, builders)).collect()
-}
+fn modules(read: &Bindings<'_>, _: &str) -> Vec<Artifact> { read.modules.iter().map(|(module, builders)| file(Site { read, module }, builders)).collect() }
 
 fn file(site: Site<'_, '_>, builders: &[Builder<'_>]) -> Artifact {
     fn reached<'read, 'description>(read: &'read Bindings<'description>, node: &SchemaNode<'description>) -> Vec<Uncalled<'read, 'description>> {
@@ -174,9 +172,7 @@ fn annotation(site: Site<'_, '_>, node: &SchemaNode<'_>, referred: bool, role: b
             quote!({ readonly [key: string]: $value$(for arm in projected => $arm) })
         }
         SchemaType::Record(fields) if fields.is_empty() => quote!(Record<string, never>),
-        SchemaType::Record(fields) => record(fields.iter().map(|(&name, field)| {
-            (name, lines(&field.node), field.required, nullable(field, typed(site, &field.node, false)))
-        })),
+        SchemaType::Record(fields) => record(fields.iter().map(|(&name, field)| (name, lines(&field.node), field.required, nullable(field, typed(site, &field.node, false))))),
         SchemaType::Union(members)
             if let Some(primitives) = members.iter().map(|member| primitive(read, member)).collect::<Option<Vec<_>>>()
                 && let [first, ..] = primitives.as_slice()
@@ -184,13 +180,9 @@ fn annotation(site: Site<'_, '_>, node: &SchemaNode<'_>, referred: bool, role: b
             typed(site, first, referred),
         SchemaType::Union(members) => {
             let open = members.iter().any(|member| known(read, member));
-            let members = members.iter().map(|member| {
-                if open && matches!(member.shape, SchemaType::String) && read.keyed_builder(member).is_none() {
-                    quote!((string & {}))
-                } else {
-                    typed(site, member, referred)
-                }
-            });
+            let members = members
+                .iter()
+                .map(|member| if open && matches!(member.shape, SchemaType::String) && read.keyed_builder(member).is_none() { quote!((string & {})) } else { typed(site, member, referred) });
             quote!($(for member in members join ($[' ']|$[' ']) => $member))
         }
         SchemaType::Named { name, required } => match (read.attached.get(name), read.identities.get(name)) {

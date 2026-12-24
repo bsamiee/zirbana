@@ -20,7 +20,10 @@ pub enum Annotation<'text> {
     Version,
     Identity,
     Declarations,
-    Shared { tag: &'text str, omit: &'text str },
+    Shared {
+        tag: &'text str,
+        omit: &'text str,
+    },
     Kind {
         word: &'text str,
         part: &'text str,

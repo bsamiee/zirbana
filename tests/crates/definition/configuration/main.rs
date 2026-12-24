@@ -401,16 +401,7 @@ const REFRESHED: [&str; 4] = [
         let receiver: &resources::QueueReceiver = &found.uploads;
         format!(
             "[{port},{},{},{},{},{},{:?},{:?},{:?},{:?},\"receiver\",{:?}]",
-            refreshed.cache.port,
-            found.sessions.port,
-            found.media.tls,
-            refreshed.media.tls,
-            found.db.tls,
-            found.jobs.store,
-            refreshed.jobs.store,
-            found.jobs.name,
-            receiver.name,
-            found.log_level
+            refreshed.cache.port, found.sessions.port, found.media.tls, refreshed.media.tls, found.db.tls, found.jobs.store, refreshed.jobs.store, found.jobs.name, receiver.name, found.log_level
         )
     }),
     r#"((System.Func<string>)(() => {
@@ -482,14 +473,7 @@ const PRINTED: [&str; 4] = [
         let found = resources::RESOURCES.read()?;
         format!(
             "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e{found:?}",
-            &*found.db.password,
-            &*found.db.url,
-            &*found.db.pool_url,
-            &*found.db.read_url,
-            &*found.files.secret_access_key,
-            &*found.cache.password,
-            &*found.events.url,
-            &*found.stripe_key
+            &*found.db.password, &*found.db.url, &*found.db.pool_url, &*found.db.read_url, &*found.files.secret_access_key, &*found.cache.password, &*found.events.url, &*found.stripe_key
         )
     }),
     r"((System.Func<string>)(() => {
