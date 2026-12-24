@@ -111,9 +111,9 @@ impl core::fmt::Debug for Proposal<'_> {
 }
 
 impl<'project> Proposal<'project> {
-    pub async fn prepare(run: &mut Run, document: &'project Document, name: &Name, host: &'project Host, parallel: Option<NonZero<usize>>) -> Result<Self, DeploymentError> {
+    pub async fn prepare(run: &Run, document: &'project Document, name: &Name, host: &'project Host) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        let bound = parallel.map_or_else(processors, Ok)?;
+        let bound = run.parallel;
         let deadline = run.deadline();
         run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Direct)).await).await
     }
@@ -121,7 +121,7 @@ impl<'project> Proposal<'project> {
     #[must_use]
     pub const fn report(&self) -> &Plan { &self.plan }
 
-    pub async fn apply(self, run: &mut Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
+    pub async fn apply(self, run: &Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
         let (Self { plan, deployment, .. }, promotion) = match self.opening {
             Some(opening) => {
                 let promotion = crate::remote::admit_operators(run, &self.plan, &opening, promotion).await?;
@@ -254,7 +254,7 @@ async fn observe<'project>(
     named: &'project Environment,
     host: &'project Host,
     bound: NonZero<usize>,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<tokio::time::Instant>,
     review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
@@ -411,10 +411,10 @@ async fn observe<'project>(
     Ok(Proposal { plan, deployment, opening })
 }
 
-pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
+pub async fn inspect(run: &Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
     match environment {
         Target::Local => {
-            let bound = processors()?;
+            let bound = processors();
             run.bounded(async || {
                 let resources = local_workloads(document, host, bound).await?;
                 let (mut effects, reached) = Box::pin(local(document, host, &resources, bound, Mode::Plan)).await?;
@@ -461,7 +461,7 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
         Target::Named(name) => {
             let named = self::environment(document, name)?;
             let deadline = run.deadline();
-            let bound = processors()?;
+            let bound = processors();
             Ok(run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Capture)).await).await?.plan)
         }
     }

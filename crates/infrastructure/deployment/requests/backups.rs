@@ -28,7 +28,7 @@ impl Request for BackupCreate {
     const NAME: &'static str = "backup create";
     const ABOUT: &'static str = "Capture PostgreSQL databases and publish them to the declared backup bucket";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| match Box::pin(continuity::backup(run, definition.document(), &self.environment, host, self.database.as_ref())).await {
             Err(DeploymentError::Backup(BackupError::Independent(backups))) => {
                 let sent = reply.send(&backups).err();
@@ -54,7 +54,7 @@ impl Request for BackupList {
     const NAME: &'static str = "backup list";
     const ABOUT: &'static str = "List archives for the environment, including databases removed from the definition";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&continuity::backups(run, definition.document(), &self.environment, host, self.database.as_ref()).await?)).await
     }
 }
@@ -108,7 +108,7 @@ impl Request for BackupTest {
     const NAME: &'static str = "backup test";
     const ABOUT: &'static str = "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { environment, instance, database, archive, live, machine } = self;
         match (environment, live, instance, database, archive, machine) {
             (environment, Some(request), None, None, None, None) =>

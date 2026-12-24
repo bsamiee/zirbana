@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use std::time::Instant;
 
 use bollard::query_parameters::InspectImageOptions;
 use jiff::Timestamp;
@@ -10,6 +9,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
+use tokio::time::Instant;
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
@@ -50,7 +50,7 @@ pub(crate) async fn capture(target: ServiceTarget<'_>, database: &str, deadline:
     let image = image.repo_digests.into_iter().flatten().find(|value| portable_reference(value).is_ok()).unwrap_or(held);
     let file = NamedTempFile::new()?;
     let captured = Box::pin(with_loopback(docker, stored.port(PORT)?, async |port| {
-        let dumping = with_helper(target, HelperMode::Client(deadline.map(Into::into)), async |helper| {
+        let dumping = with_helper(target, HelperMode::Client(deadline), async |helper| {
             let session = helper.administrator("127.0.0.1", database, password);
             let captured = Snapshot::hold(Endpoints { server: port, password, .. }, database, async |snapshot| {
                 (snapshot.system == expected).ok_or_else(|| PostgresError::Refused {
@@ -91,7 +91,7 @@ pub(crate) async fn restore(
         }
     };
     let password = draw(Generated::Password, &mut UnwrapErr(SysRng));
-    with_restoration(docker, acquired.id.as_ref(), &password, deadline.map(Into::into), async |helper| {
+    with_restoration(docker, acquired.id.as_ref(), &password, deadline, async |helper| {
         let file = tokio::fs::File::from_std(file.reopen()?);
         docker.upload_archive(helper.id, WORKING_DIRECTORY, file).await?;
         let restored = backup::restore(helper.administrator("127.0.0.1", "postgres", &password), &database.name).await?;

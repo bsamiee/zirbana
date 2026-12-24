@@ -129,7 +129,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
     let slots = running.keys().chain(retained.keys()).cloned().chain(unsettled).collect::<BTreeSet<_>>();
     let required = slots.iter().map(|slot| slot.machine.name()).chain(&ingress_hosts).collect::<BTreeSet<_>>();
     let project = project(&document.backend, environment);
-    let bound = processors()?;
+    let bound = processors();
     let accounts = Accounts::new(&held.names, native);
     let machines = named.machines.iter().filter(|machine| machine.uses_ssh()).map(|machine| (machine.id.name(), machine)).collect::<BTreeMap<_, _>>();
     let connections = Connections::new(&project, named, &accounts, &held.names);

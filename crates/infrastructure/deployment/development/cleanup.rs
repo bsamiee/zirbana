@@ -78,7 +78,7 @@ pub struct Prunable {
 
 // --- [COLLECTION]
 
-pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> { collect_garbage(home, processors()?).await }
+pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> { collect_garbage(home, processors()).await }
 
 pub(crate) async fn collect_if_due(folder: &Path, bound: NonZero<usize>) {
     let home = EngineHome::User(folder);

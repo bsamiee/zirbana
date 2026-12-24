@@ -21,7 +21,7 @@ pub(crate) fn source_tree<'root>(host: &'root Host, root: &'root Path, bound: No
     SourceTree::new(root).with_toolchain(Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }).with_bound(bound)
 }
 
-pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> { write_bounded(backend, apps, host, processors()?).await }
+pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> { write_bounded(backend, apps, host, processors()).await }
 
 pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);

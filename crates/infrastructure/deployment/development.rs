@@ -84,7 +84,7 @@ impl Session {
         }
     }
 
-    pub async fn hold(mut self, run: &mut crate::host::Run) -> Result<(), DeploymentError> {
+    pub async fn hold(mut self, run: &crate::host::Run) -> Result<(), DeploymentError> {
         let result = run.held(async || self.wait().await).await;
         self.finish(result).await
     }

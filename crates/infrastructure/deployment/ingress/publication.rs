@@ -232,7 +232,7 @@ pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
     let release = Release { configuration: Routes::new([])?.render()?, backends: BTreeMap::new(), names: BTreeSet::new(), domains: BTreeSet::new() };
     let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    gateway.switch(proxy, release, None, (claim, id), (observation_deadline(within)?, within, crate::host::processors()?), async |_, _| Ok(())).await
+    gateway.switch(proxy, release, None, (claim, id), (observation_deadline(within)?, within, crate::host::processors()), async |_, _| Ok(())).await
 }
 
 // --- [HISTORY]

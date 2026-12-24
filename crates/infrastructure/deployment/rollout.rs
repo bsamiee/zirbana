@@ -25,7 +25,7 @@ use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::application::seeds;
 use crate::host::paths::EngineHome;
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::{CheckoutDocker, WorkloadLabel, checkout, labelled, session};
@@ -195,11 +195,11 @@ pub(crate) async fn applied_services(
     Ok((record, replaced))
 }
 
-pub async fn apply(run: &mut Run, document: &Document, environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<Applied, DeploymentError> {
+pub async fn apply(run: &Run, document: &Document, environment: &Target, host: &Host) -> Result<Applied, DeploymentError> {
     if let Target::Named(name) = environment {
-        return Box::pin(crate::plan::Proposal::prepare(run, document, name, host, parallel).await?.apply(run, None)).await;
+        return Box::pin(crate::plan::Proposal::prepare(run, document, name, host).await?.apply(run, None)).await;
     }
-    let bound = parallel.map_or_else(processors, Ok)?;
+    let bound = run.parallel;
     run.bounded(async || {
         let resources = local_workloads(document, host, bound).await?;
         let project = checkout(&document.backend, &host.root);

@@ -63,8 +63,6 @@ pub enum Exchange {
 
 #[derive(Debug, derive_more::Display)]
 pub enum Operation {
-    #[display("count this computer's processors")]
-    Count,
     #[display("listen for signals")]
     Signal,
     #[display("run the command")]

@@ -6,7 +6,6 @@ use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
 use zirbana::project::{Document, Project};
-use zirbana::quantities::Duration;
 
 use self::evaluation::evaluate;
 use self::languages::Language;
@@ -27,12 +26,7 @@ pub struct Definition {
 }
 
 impl Definition {
-    pub async fn load(run: &mut Run, host: &Host, within: Option<Duration>) -> Result<Self, DeploymentError> {
-        run.bound(within);
-        let definition = run.bounded(async || evaluate(&host.root, &host.path).await).await?;
-        run.bound(within.into_iter().chain(definition.document().timeout).min());
-        Ok(definition)
-    }
+    pub async fn load(run: &Run, host: &Host) -> Result<Self, DeploymentError> { run.bounded(async || evaluate(&host.root, &host.path).await).await }
 
     #[must_use]
     pub const fn document(&self) -> &Document { self.project.document() }

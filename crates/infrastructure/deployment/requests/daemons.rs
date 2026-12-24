@@ -101,7 +101,7 @@ impl Request for Daemon {
     const NAME: &'static str = "daemon";
     const ABOUT: &'static str = "Read the state of an installed project daemon or restart it";
 
-    async fn answer(self, runtime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, runtime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(runtime, host, async |run, definition| {
             let document = definition.document();
             let named = self.environment.environment(document)?;
@@ -118,7 +118,7 @@ impl Request for Daemon {
 }
 
 impl Daemon {
-    async fn local(&self, run: &mut Run, document: &Document, host: &Host, report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
+    async fn local(&self, run: &Run, document: &Document, host: &Host, report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
         self.machine.is_none().then_some(()).ok_or(DaemonError::LocalMachine)?;
         let ownership = checkout(&document.backend, &host.root);
         let _holding = match self.action {
@@ -129,7 +129,7 @@ impl Daemon {
         run.bounded(async || self.complete(report, installed(None, &manager(Machine::Local, &host.home), &name).await).await).await
     }
 
-    async fn named(&self, run: &mut Run, context: (&Document, &Environment, &Host), report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
+    async fn named(&self, run: &Run, context: (&Document, &Environment, &Host), report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
         let (document, named, host) = context;
         let target = named.id.name();
         let inputs = run.bounded(async || Ok::<_, DeploymentError>(inventory::access_inputs(document, named, host).await)).await?;
@@ -176,7 +176,7 @@ impl Daemon {
                 };
                 found.await.unwrap_or_else(|error| vec![Err(on_machine(Some(target), error))])
             })
-            .buffered(processors()?.get())
+            .buffered(processors().get())
             .collect::<Vec<_>>()
             .await;
         self.complete(report, reached.into_iter().flatten().collect()).await
@@ -186,7 +186,7 @@ impl Daemon {
         let (units, mut failures): (Vec<_>, Vec<_>) = found.into_iter().partition_result();
         match self.action {
             DaemonAction::Status => {
-                let observed = stream::iter(units).map(async |unit| unit.answer(self.action).await).buffered(processors()?.get()).collect::<Vec<_>>().await;
+                let observed = stream::iter(units).map(async |unit| unit.answer(self.action).await).buffered(processors().get()).collect::<Vec<_>>().await;
                 let (instances, unavailable): (Vec<_>, Vec<_>) = observed.into_iter().partition_result();
                 report.instances = instances;
                 failures.extend(unavailable);

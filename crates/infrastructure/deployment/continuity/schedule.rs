@@ -125,12 +125,12 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
     Ok(services.apply_change(&change).await?)
 }
 
-pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, DeploymentError> {
+pub async fn run(lifetime: &Run, encoded: &str) -> Result<Backups, DeploymentError> {
     let Scheduled { backend, environment, bucket, policy, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
     if databases.is_empty() {
         return Err(BackupError::NoDatabases(environment).into());
     }
-    lifetime.bound(Some(policy.every));
+    let lifetime = &lifetime.within(Some(policy.every));
     let deadline = lifetime.deadline();
     let started = Timestamp::now();
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();

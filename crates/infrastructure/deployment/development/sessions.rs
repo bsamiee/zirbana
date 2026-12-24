@@ -49,7 +49,7 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
     let host = EngineHome::User(home);
     let docker = guest::connect(host).await?;
     let root = OnceCell::new();
-    let (bound, owner) = (processors()?, session(host, &engine.version, key.as_ref())?);
+    let (bound, owner) = (processors(), session(host, &engine.version, key.as_ref())?);
     let acquire = async |asked: LeaseRequest<Request>, _| {
         let root = match &asked.request {
             Request::Postgres(postgres) if postgres.structure.is_some() => root.get_or_try_init(|| source_root(home)).await?.as_path(),
@@ -81,7 +81,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let failed = |exchange| move |source| DeploymentError::Session { exchange, source };
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed(Exchange::Serve))?;
-        let bound = processors()?;
+        let bound = processors();
         let identity = home_identity(home)?;
         let docker = guest::connect(home).await?;
         docker.remove_scope(removable(&identity, engine, None), bound).await?;

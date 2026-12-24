@@ -92,7 +92,7 @@ pub async fn notify(checks: &MonitoringStore, endpoint: Url, timeout: Duration, 
 }
 
 pub async fn import_releases<'document>(
-    run: &mut Run,
+    run: &Run,
     history: &TelemetryStore,
     otlp: bool,
     document: &'document Document,
@@ -105,7 +105,7 @@ pub async fn import_releases<'document>(
     run.bounded(async || release::import(history, exporter.as_ref(), document, &target, host).await).await
 }
 
-pub async fn publish(run: &mut Run, report: &Collection, document: &Document, target: &Target, retained: Option<(PathBuf, Retention)>, otlp: bool) -> Result<(), DeploymentError> {
+pub async fn publish(run: &Run, report: &Collection, document: &Document, target: &Target, retained: Option<(PathBuf, Retention)>, otlp: bool) -> Result<(), DeploymentError> {
     if retained.is_none() && !otlp {
         return Ok(());
     }

@@ -298,9 +298,7 @@ pub(crate) fn router() -> ToolRouter<Session> {
     let create = || annotations(false, false, false);
     ToolRouter::new()
         .with_route(route(tool::<EmptyObject>("config", "Evaluate the definition and return its document", inspect()).with_output_schema::<Document>(), ("config", false), config))
-        .with_route(route(tool::<EmptyObject>(Generate::NAME, Generate::ABOUT, change()), (Generate::NAME, false), async |_: EmptyObject, run: &mut Run, host: &Host| {
-            answer(Generate, run, host).await
-        }))
+        .with_route(route(tool::<EmptyObject>(Generate::NAME, Generate::ABOUT, change()), (Generate::NAME, false), async |_: EmptyObject, run: &Run, host: &Host| answer(Generate, run, host).await))
         .with_route(request::<Plan>(inspect(), false))
         .with_route(request::<Apply>(replace(), true))
         .with_route(request::<Destroy>(inspect(), false))
@@ -324,11 +322,11 @@ pub(crate) fn router() -> ToolRouter<Session> {
         .with_route(request::<ReleaseImport>(change(), true))
         .with_route(request::<Daemon>(command(), false))
         .with_route(route(tool::<Logs>(Logs::NAME, Logs::ABOUT, inspect()).with_output_schema::<Streams>(), (Logs::NAME, false), logs))
-        .with_route(route(tool::<Exec>(Exec::NAME, Exec::ABOUT, command()).with_output_schema::<Execution>(), (Exec::NAME, false), async |exec: Exec, run: &mut Run, host: &Host| {
+        .with_route(route(tool::<Exec>(Exec::NAME, Exec::ABOUT, command()).with_output_schema::<Execution>(), (Exec::NAME, false), async |exec: Exec, run: &Run, host: &Host| {
             let mut streams = (capture(), capture());
             Execution::captured(exec.capture(run, host, (&mut streams.0, &mut streams.1)).await, streams)
         }))
-        .with_route(route(tool::<Connect>(Connect::NAME, Connect::ABOUT, command()).with_output_schema::<Execution>(), (Connect::NAME, false), async |connect: Connect, run: &mut Run, host: &Host| {
+        .with_route(route(tool::<Connect>(Connect::NAME, Connect::ABOUT, command()).with_output_schema::<Execution>(), (Connect::NAME, false), async |connect: Connect, run: &Run, host: &Host| {
             let mut streams = (capture(), capture());
             Execution::captured(connect.capture(run, host, (&mut streams.0, &mut streams.1)).await, streams)
         }))
@@ -343,19 +341,15 @@ fn request<R: Request + DeserializeOwned + JsonSchema + 'static>(annotations: To
     route(tool::<R>(R::NAME, R::ABOUT, annotations), (R::NAME, background), answer::<R>)
 }
 
-async fn answer<R: Request>(request: R, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
+async fn answer<R: Request>(request: R, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
     let mut values = Values::default();
     let answered = request.answer(run, host, &mut values).await;
     Ok(Answer::of(values.into_value(R::REPEATS, answered.is_ok()), answered))
 }
 
-fn route<R: DeserializeOwned + 'static>(
-    tool: Tool,
-    command: (&'static str, bool),
-    work: impl AsyncFnOnce(R, &mut Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static,
-) -> ToolRoute<Session> {
+fn route<R: DeserializeOwned + 'static>(tool: Tool, command: (&'static str, bool), work: impl AsyncFnOnce(R, &Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static) -> ToolRoute<Session> {
     ToolRoute::new(tool, async move |session: Session, context: RequestContext<RoleServer>, Arguments { scope, request }: Arguments<R>| {
-        session.call(context, command, scope, async move |run: &mut Run, host: &Host| work(request, run, host).await).await
+        session.call(context, command, scope, async move |run: &Run, host: &Host| work(request, run, host).await).await
     })
 }
 
@@ -375,9 +369,9 @@ const fn capture() -> Capture {
     Capture::new(LIMIT)
 }
 
-async fn config(_: EmptyObject, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> { defined(run, host, async |_, definition| Ok(Answer::of(Some(definition.value()?), Ok(())))).await }
+async fn config(_: EmptyObject, run: &Run, host: &Host) -> Result<Answer, DeploymentError> { defined(run, host, async |_, definition| Ok(Answer::of(Some(definition.value()?), Ok(())))).await }
 
-async fn logs(request: Logs, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
+async fn logs(request: Logs, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
     const LINES: usize = 100;
     let (mut stdout, mut stderr) = (capture(), capture());
     let read = Logs { tail: request.tail.or(Some(LINES)), ..request }.read(run, host, (&mut stdout, &mut stderr)).await;
@@ -385,7 +379,7 @@ async fn logs(request: Logs, run: &mut Run, host: &Host) -> Result<Answer, Deplo
     Ok(Answer::of(Some(serde_json::to_value(streams)?), read))
 }
 
-async fn fixtures(Fixtures { stdin }: Fixtures, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
+async fn fixtures(Fixtures { stdin }: Fixtures, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
     let holder = zirbana_leases::Process::current().map_err(io::Error::other)?;
     let mut stdout = capture();
     let exchange = tokio::io::join(Cursor::new(stdin.unwrap_or_default().into_bytes()), &mut stdout);

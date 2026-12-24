@@ -30,7 +30,7 @@ use zirbana_telemetry::signals::resource_metrics;
 use self::containers::{ContainerSamples, SampleFailure};
 use self::endpoints::EndpointSample;
 use crate::host::paths::EngineHome;
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::machines::connections::Connections;
 use crate::observation::telemetry::APPLICATION;
 use crate::plan::Target;
@@ -201,22 +201,22 @@ pub enum CollectionError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: &Host) -> Result<Collection, DeploymentError> {
-    let parallel = processors()?;
-    let sampling = Sampling { parallel, slots: Semaphore::new(parallel.get()), until: run.deadline().map(Instant::from_std) };
+pub async fn collect(run: &Run, document: &Document, target: &Target, host: &Host) -> Result<Collection, DeploymentError> {
+    let sampling = Sampling { parallel: run.parallel, slots: Semaphore::new(run.parallel.get()), until: run.deadline() };
     let namespace = document.backend.clone();
-    run.interruptible(async || match target.environment(document)? {
-        Some(environment) => {
-            let (machines, prometheus) = tokio::join!(remote_machines(document, environment, host, &sampling), endpoints::sample(document, environment, &sampling));
-            Ok(Collection { namespace, environment: environment.id.name().clone(), machines, prometheus })
-        }
-        None => {
-            let environment = literal!(Name, LOCAL);
-            let machines = BTreeMap::from([(environment.clone(), local_machine(document, host, &sampling).await?)]);
-            Ok(Collection { namespace, environment, machines, prometheus: Vec::new() })
-        }
-    })
-    .await
+    run.unlimited()
+        .bounded(async || match target.environment(document)? {
+            Some(environment) => {
+                let (machines, prometheus) = tokio::join!(remote_machines(document, environment, host, &sampling), endpoints::sample(document, environment, &sampling));
+                Ok(Collection { namespace, environment: environment.id.name().clone(), machines, prometheus })
+            }
+            None => {
+                let environment = literal!(Name, LOCAL);
+                let machines = BTreeMap::from([(environment.clone(), local_machine(document, host, &sampling).await?)]);
+                Ok(Collection { namespace, environment, machines, prometheus: Vec::new() })
+            }
+        })
+        .await
 }
 
 async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {

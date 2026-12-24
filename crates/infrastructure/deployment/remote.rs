@@ -84,7 +84,7 @@ pub(crate) async fn access<'machine>(
     Ok((reached, state))
 }
 
-pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
+pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
     let Opening { document, named, host, held, native, basis, .. } = opening;
     let storage = run.bounded(async || environment_store(document, host, held).await).await?;
     let mut claim = storage.open(named.id.name(), &host.claimant(format_args!("apply {}", named.id.name()))?).await?;
@@ -103,7 +103,7 @@ pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Openin
     Ok(promotion.map(|promotion| Promotion { expected: promotion.expected.map(|expected| if expected == *basis { current } else { expected }), ..promotion }))
 }
 
-pub(crate) async fn apply(run: &mut Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
     let Deployment { document, named, host, bound, basis, held, placement, native, machines, images, input, schemas, execution } = deployment;
     let target = named.id.name();
     let holder = host.claimant(format_args!("apply {target}"))?;

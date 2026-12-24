@@ -131,7 +131,7 @@ fn preview_index(state: &Snapshot<Deployed>, repository: NonZero<u64>) -> BTreeM
 // --- [DEPLOYMENT] ----------------------------------------------------------------------
 
 pub(crate) async fn apply_preview(
-    run: &mut Run,
+    run: &Run,
     (mut document, declaration): (Document, Value),
     (environment, storage): (&Name, &ClaimStore),
     host: &Host,
@@ -171,7 +171,7 @@ pub(crate) async fn apply_preview(
             })
             .unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
-        let applied = Box::pin(crate::plan::Proposal::prepare(run, &document, &target, host, None).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
+        let applied = Box::pin(crate::plan::Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
         if applied.failures.is_empty() {
             claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?
         }
@@ -182,7 +182,7 @@ pub(crate) async fn apply_preview(
 }
 
 pub(crate) async fn retire_preview(
-    run: &mut Run,
+    run: &Run,
     (document, declaration): (&Document, &Value),
     (environment, storage): (&Name, &ClaimStore),
     host: &Host,
@@ -262,7 +262,7 @@ async fn storage(document: &Document, environment: &Name, host: &Host) -> Result
     environment_store(document, host, &held).await
 }
 
-async fn detach(run: &mut Run, document: &Document, environment: &Name, host: &Host, revision: Revision) -> Result<(), PreviewError> {
+async fn detach(run: &Run, document: &Document, environment: &Name, host: &Host, revision: Revision) -> Result<(), PreviewError> {
     let preview = crate::plan::environment(document, environment)?;
     let Some(ingress) = preview.ingress.as_ref().filter(|_| !preview.routes.is_empty()) else { return Ok(()) };
     let machine = preview.machines.iter().find(|machine| machine.id == ingress.machine && machine.uses_ssh()).ok_or_else(|| PreviewError::Template(environment.clone()))?;

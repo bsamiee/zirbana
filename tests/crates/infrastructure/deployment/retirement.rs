@@ -160,7 +160,7 @@ impl Fleet {
         retirement::plan(&self.document, &self.environment, host, Selection::Obsolete { data: BTreeSet::new() }).await
     }
 
-    async fn apply(&self, plan: &retirement::Retirement, host: &Host) -> Result<Applied, DeploymentError> { Box::pin(plan.apply(&mut Run::new("retire", host.started), &self.document, host)).await }
+    async fn apply(&self, plan: &retirement::Retirement, host: &Host) -> Result<Applied, DeploymentError> { Box::pin(plan.apply(&Run::new("retire", host.started), &self.document, host)).await }
 
     async fn state(&self) -> Result<Snapshot<Deployed>, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
 }

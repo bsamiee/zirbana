@@ -20,7 +20,7 @@ use zirbana_state::journal::{NativeReceipt, OperationOutcome, OperationTarget};
 
 use super::{Deployment, Proposal, Review, environment, observe};
 use crate::application::container::process_name;
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::inventory::ssh::{Docker, current};
 use crate::ownership::{project, unit};
 use crate::record::Deployed;
@@ -148,12 +148,12 @@ impl Executable {
         }))
     }
 
-    pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>) -> Result<Applied, DeploymentError> {
+    pub async fn apply(&self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         if self.backend != document.backend || self.definition != digest(document)? {
             return Err(self.stale("the backend definition changed"));
         }
         let named = environment(document, &self.environment)?;
-        let bound = parallel.map_or_else(processors, Ok)?;
+        let bound = run.parallel;
         let deadline = run.deadline();
         let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Execute(self))).await).await?;
         match deployment {

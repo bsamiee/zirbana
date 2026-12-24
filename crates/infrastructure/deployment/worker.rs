@@ -389,7 +389,7 @@ impl Drop for Maintenance {
     }
 }
 
-pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<(), DeploymentError> {
+pub async fn run(lifetime: &Run, encoded: &str) -> Result<(), DeploymentError> {
     let bindings = zirbana::decoding::read::<Vec<Binding>>(encoded.as_bytes())?;
     if bindings.is_empty() {
         return Ok(());

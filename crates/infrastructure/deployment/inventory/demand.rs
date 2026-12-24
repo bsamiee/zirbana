@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 use itertools::Itertools;
 use microlp::SolveOptions;
 use oci_spec::image::Arch;
+use tokio::time::Instant;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::machine::Capacity;
@@ -182,7 +182,7 @@ impl Inventory {
             let schedule = requested.schedule(document, environment, Change::default(), evidence);
             tokio::task::spawn_blocking(move || {
                 let mut options = SolveOptions::default();
-                options.time_limit = deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now().into_std()));
+                options.time_limit = deadline.map(|end| end.saturating_duration_since(Instant::now()));
                 schedule.solve(options)
             })
             .await

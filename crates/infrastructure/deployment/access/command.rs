@@ -27,7 +27,7 @@ use crate::{Cancel, DeploymentError, Operation};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Exec {
-    pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
+    pub async fn attach(&self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (command, mut holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
             let ended = pty::run(command, interrupted(run, holding.as_mut())).await;
@@ -36,7 +36,7 @@ impl Exec {
         .await
     }
 
-    pub async fn capture(&self, lifetime: &mut Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
+    pub async fn capture(&self, lifetime: &Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (command, holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
             captured(run, command, holding, self.stdin.as_deref().map(str::as_bytes), streams).await
@@ -48,12 +48,12 @@ impl Exec {
 async fn interrupted(run: &Run, session: Option<&mut Session>) -> DeploymentError {
     tokio::select! {
         failure = session_failure(session) => failure,
-        failure = run.cancelled() => failure,
+        cancel = run.cancelled() => run.ended(cancel),
     }
 }
 
 async fn captured(
-    run: &mut Run,
+    run: &Run,
     mut command: Command,
     mut holding: Option<Session>,
     input: Option<&[u8]>,
@@ -87,7 +87,7 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
     let resources = local_resources(document)?;
     let (dependencies, Resources { containers, instances, .. }) = (resources.dependencies(document), &resources);
     let needed = dependencies.needed(&app.id);
-    let bound = processors()?;
+    let bound = processors();
     crate::configuration::write_bounded(&document.backend, [app], host, bound).await?;
     let bindings = Bindings::new(instances);
     let parts = instances.iter().filter(|instance| needed.contains(&instance.address())).cloned().collect::<Vec<_>>();

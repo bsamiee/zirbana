@@ -30,12 +30,12 @@ pub trait Proposal: Request {
     const APPLY: &'static str;
     const APPLY_ABOUT: &'static str;
 
-    async fn propose(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError>;
+    async fn propose(self, run: &Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError>;
 
     #[must_use]
     fn unresolved(_: &Self::Plan) -> Option<DeploymentError> { None }
 
-    async fn apply_plan(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
+    async fn apply_plan(plan: Self::Plan, run: &Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
 }
 
 #[derive(Debug, clap::Args)]
@@ -55,7 +55,7 @@ impl Request for Generate {
     const NAME: &'static str = "generate";
     const ABOUT: &'static str = "Write each app's typed interface and list the files";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             let files = run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host).await).await?;
@@ -81,7 +81,7 @@ impl Request for Plan {
     const NAME: &'static str = "plan";
     const ABOUT: &'static str = "Show placement, observed resources and proposed changes without applying them";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let plan = crate::plan::inspect(run, definition.document(), &self.environment, host).await?;
             let sent = reply.send(&plan).err();
@@ -126,17 +126,17 @@ impl Request for Apply {
     const NAME: &'static str = "apply";
     const ABOUT: &'static str = "Apply the definition locally or on the environment's machines";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let saved = match (self.file, self.plan) {
             (None, plan) => plan,
             (Some(path), None) => Some(load(lifetime, host, &path).await?),
             (Some(_), Some(_)) => return Err(DeploymentError::Destination { name: "plan".into(), reason: "supply a single deployment plan".into() }),
         };
         defined(lifetime, host, async |run, definition| {
-            let document = definition.document();
+            let (run, document) = (&run.with_parallel(self.parallel), definition.document());
             let applied = ApplyReport::of(match (self.environment, saved) {
-                (None, Some(plan)) => Box::pin(plan.apply(run, document, host, self.parallel)).await,
-                (environment, None) => Box::pin(crate::rollout::apply(run, document, &environment.unwrap_or_default(), self.parallel, host)).await,
+                (None, Some(plan)) => Box::pin(plan.apply(run, document, host)).await,
+                (environment, None) => Box::pin(crate::rollout::apply(run, document, &environment.unwrap_or_default(), host)).await,
                 (Some(_), Some(_)) => Err(DeploymentError::Destination { name: "plan".into(), reason: "the saved plan already names its environment".into() }),
             })?;
             let sent = reply.send(&applied).err();
@@ -164,11 +164,9 @@ impl Proposal for Rollback {
     const APPLY: &'static str = "rollback apply";
     const APPLY_ABOUT: &'static str = "Apply a reviewed plan to restore a retained release";
 
-    async fn propose(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> { rollback::plan(run, document, &self.environment, host, self.to).await }
+    async fn propose(self, run: &Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> { rollback::plan(run, document, &self.environment, host, self.to).await }
 
-    async fn apply_plan(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        reply.send(&plan.restore(run, document, host).await?)
-    }
+    async fn apply_plan(plan: Self::Plan, run: &Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> { reply.send(&plan.restore(run, document, host).await?) }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -198,7 +196,7 @@ impl Proposal for Destroy {
     const APPLY: &'static str = "destroy apply";
     const APPLY_ABOUT: &'static str = "Apply a reviewed removal plan against its recorded state basis";
 
-    async fn propose(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> {
+    async fn propose(self, run: &Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> {
         let selection = match (self.workloads, self.delete) {
             (false, data) => Selection::Obsolete { data: data.into_iter().collect() },
             (true, data) if data.is_empty() => Selection::Workloads,
@@ -209,7 +207,7 @@ impl Proposal for Destroy {
 
     fn unresolved(plan: &Self::Plan) -> Option<DeploymentError> { plan.partial().then_some(DeploymentError::Unresolved("removal observations")) }
 
-    async fn apply_plan(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn apply_plan(plan: Self::Plan, run: &Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let applied = plan.apply(run, document, host).await?;
         reply.send_partial(&applied, applied.partial().then_some(DeploymentError::Unresolved("removals")))
     }
@@ -222,7 +220,7 @@ macro_rules! proposals {
             const NAME: &'static str = $name;
             const ABOUT: &'static str = $about;
 
-            async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+            async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
                 Review { selection: Some(self), apply: false, out: None, plan: None }.answer(run, host, reply).await
             }
         }
@@ -236,7 +234,7 @@ proposals! {
 
 fn save(host: &Host, path: &Path, plan: &impl Serialize) -> Result<(), DeploymentError> { Ok(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(plan)?.as_slice())?) }
 
-async fn load<T: DeserializeOwned>(run: &mut Run, host: &Host, path: &Path) -> Result<T, DeploymentError> {
+async fn load<T: DeserializeOwned>(run: &Run, host: &Host, path: &Path) -> Result<T, DeploymentError> {
     let bytes = run.bounded(async || fs_err::tokio::read(host.root.join(path)).await.map_err(DeploymentError::from)).await?;
     Ok(zirbana::decoding::read(&bytes)?)
 }
@@ -259,7 +257,7 @@ impl<P: Proposal + clap::Args> Request for Review<P> {
     const NAME: &'static str = P::NAME;
     const ABOUT: &'static str = P::REVIEW_ABOUT;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { selection, apply, out, plan } = self;
         match (selection, plan) {
             (None, Some(path)) => Box::pin(ApplyPlan::<P> { plan: load(lifetime, host, &path).await? }.answer(lifetime, host, reply)).await,
@@ -293,7 +291,7 @@ impl<P: Proposal> Request for ApplyPlan<P> {
     const NAME: &'static str = P::APPLY;
     const ABOUT: &'static str = P::APPLY_ABOUT;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| Box::pin(P::apply_plan(self.plan, run, definition.document(), host, reply)).await).await
     }
 }
@@ -314,8 +312,7 @@ impl Request for Delivery {
     const ABOUT: &'static str = "Deliver an exact GitHub revision and reconcile preview lifetimes";
     const REPEATS: bool = true;
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let within = run.limit();
-        Box::pin(delivery::deliver(run, host, within, self.settings, self.action, |event| reply.send(event))).await
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        Box::pin(delivery::deliver(run, host, self.settings, self.action, |event| reply.send(event))).await
     }
 }

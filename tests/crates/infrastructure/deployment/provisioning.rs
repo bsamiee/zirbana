@@ -169,8 +169,8 @@ impl Studio {
     async fn apply(&self, project: &Project) -> Result<Applied, DeploymentError> { self.apply_until(project, CancellationToken::new()).await }
 
     async fn apply_until(&self, project: &Project, token: CancellationToken) -> Result<Applied, DeploymentError> {
-        let proposal = Proposal::prepare(&mut Run::new("plan", Timestamp::now()), project.document(), &self.environment, &self.host, None).await?;
-        Box::pin(proposal.apply(&mut Run::new("apply", Timestamp::now()).with_cancellation(token), None)).await
+        let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), project.document(), &self.environment, &self.host).await?;
+        Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()).with_cancellation(token), None)).await
     }
 
     async fn interrupt(&self, lookup: fn(&mut Incus) -> &mut Reply) -> Result<(OperationId, Operation), Box<dyn Error>> {
@@ -189,7 +189,7 @@ impl Studio {
     }
 
     async fn repair(&self) -> Result<Vec<(OperationId, Result<OperationOutcome, String>)>, DeploymentError> {
-        let report = repair(&mut Run::new("state repair", Timestamp::now()), self.project.document(), &self.host, &self.environment, Some(&literal!(Name, "web"))).await?;
+        let report = repair(&Run::new("state repair", Timestamp::now()), self.project.document(), &self.host, &self.environment, Some(&literal!(Name, "web"))).await?;
         Ok(report.operations)
     }
 

@@ -94,7 +94,7 @@ struct Recovery<'context> {
 
 // --- [REPAIR]
 
-pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
+pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let targets = match selected {
         Some(name) if named.retire_machines.iter().any(|retired| retired.machine.name() == name) => Vec::new(),
@@ -301,7 +301,7 @@ fn responsible<'entry>(id: &'entry OperationId, entry: &'entry Operation) -> Opt
 
 // --- [ADOPTION]
 
-pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
+pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let machine = declared_machine(named, machine)?;
     let owner = host.claimant(format_args!("state adopt {environment} {}", machine.id.name()))?;
@@ -326,7 +326,7 @@ pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment:
 }
 
 async fn locked<T>(
-    run: &mut Run,
+    run: &Run,
     (document, named, host): (&Document, &Environment, &Host),
     owner: Holder,
     scope: Scope<'_>,

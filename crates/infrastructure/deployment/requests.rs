@@ -41,7 +41,7 @@ pub trait Request: Sized {
     const ABOUT: &'static str;
     const REPEATS: bool = false;
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
 }
 
 pub trait Answer: erased_serde::Serialize + Display {}
@@ -146,8 +146,7 @@ impl ProbeArguments {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn defined<T>(run: &mut Run, host: &Host, work: impl AsyncFnOnce(&mut Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let within = run.limit();
-    let definition = Definition::load(run, host, within).await?;
-    work(run, &definition).await.map_err(|error| definition.with_source(error))
+pub async fn defined<T>(run: &Run, host: &Host, work: impl AsyncFnOnce(&Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    let definition = Definition::load(run, host).await?;
+    work(&run.within(definition.document().timeout), &definition).await.map_err(|error| definition.with_source(error))
 }

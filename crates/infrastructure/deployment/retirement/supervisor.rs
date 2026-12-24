@@ -11,7 +11,7 @@ pub(super) async fn retire(docker: &Docker, name: &Name, project: &Project) -> R
     let Host::Ssh(connection) = docker.host() else {
         return Err(RemovalError::refused(format!("the supervisor on {name} has no SSH connection")).into());
     };
-    let (host, prefix, bound) = (Machine::from(connection.clone()), service_prefix(project), processors()?);
+    let (host, prefix, bound) = (Machine::from(connection.clone()), service_prefix(project), processors());
     let home = host.home().await?;
     let manager = manager(host, &home);
     manager.recover(&prefix, bound).await?;

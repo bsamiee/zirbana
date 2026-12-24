@@ -50,7 +50,7 @@ impl Rollback {
     #[must_use]
     pub const fn changes(&self) -> &[Change] { self.changes.as_slice() }
 
-    pub async fn restore(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
+    pub async fn restore(self, run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
         let (fresh, prepared) = run.bounded(async || prepare(document, &self.environment, host, Some(self.target.id), Some(self.revision)).await).await?;
         let Some(prepared) = prepared else {
             let same = |plan: &Self| (plan.backend.clone(), plan.environment.clone(), plan.active, plan.target, plan.revision);
@@ -212,7 +212,7 @@ impl From<RestoreError> for DeploymentError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn plan(run: &mut Run, document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
+pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
     run.bounded(async || prepare(document, environment, host, requested, None).await.map(|(plan, _)| plan)).await
 }
 

@@ -1,12 +1,12 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io;
-use std::time::Instant;
 
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana::environment::{BackupPolicy, Environment};
 use zirbana::hosting::ServiceKind;
@@ -203,7 +203,7 @@ struct ArchiveSource<'source> {
 
 // --- [BACKUP]
 
-pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
+pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let deadline = run.deadline();
     let named = crate::plan::environment(document, environment)?;
     let (requested, held, native, store, storage) = run
@@ -242,7 +242,7 @@ async fn saved(
     policy: Option<BackupPolicy>,
     mut save: impl AsyncFnMut(&Database) -> Result<zirbana_backup::Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
-    let bound = processors()?;
+    let bound = processors();
     let mut report = Backups { archives: Vec::with_capacity(databases.len()), failures: Vec::new(), excluded };
     for database in databases {
         let failure = match save(&database).await {
@@ -262,7 +262,7 @@ async fn saved(
     }
 }
 
-pub async fn backups(run: &mut Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Archives, DeploymentError> {
+pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Archives, DeploymentError> {
     run.bounded(async || {
         let named = crate::plan::environment(document, environment)?;
         let (held, native) = inputs(document, named, host).await;
@@ -273,7 +273,7 @@ pub async fn backups(run: &mut Run, document: &Document, environment: &Name, hos
     .await
 }
 
-pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host: &Host, database: &Database, archive: ArchiveId, machine: Option<&Name>) -> Result<Recovery, DeploymentError> {
+pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &Host, database: &Database, archive: ArchiveId, machine: Option<&Name>) -> Result<Recovery, DeploymentError> {
     let deadline = run.deadline();
     run.bounded(async || {
         let named = crate::plan::environment(document, environment)?;
@@ -297,7 +297,7 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
             itertools::Either::Left(docker) => docker,
             itertools::Either::Right(target) => {
                 let name = target.id.name();
-                let (mut machines, _) = remote::access(document, named, host, &held, &accounts, [target], processors()?).await?;
+                let (mut machines, _) = remote::access(document, named, host, &held, &accounts, [target], processors()).await?;
                 let connection = machines.remove(name).ok_or_else(|| unreached(name))??.connected(name)?;
                 Docker::connect(zirbana_docker::Host::from(&connection))?
             }
@@ -338,7 +338,7 @@ impl ArchiveSource<'_> {
                 let connection = remote::server::observe(&connections, declared, claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 let stored = claim.state().contents.record.stored(&database.instance)?;
-                let service = ServiceTarget { docker: &docker, project: self.project, stored, bound: processors()? };
+                let service = ServiceTarget { docker: &docker, project: self.project, stored, bound: processors() };
                 let (captured, file) = Box::pin(postgres::capture(service, &database.name, self.deadline)).await?;
                 captured.portable()?;
                 let id = match existing {
@@ -411,7 +411,7 @@ fn unrecorded(database: &Database) -> DeploymentError { DeploymentError::from(Pl
 
 // --- [RECOVERY]
 
-pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: &Host, request: &str) -> Result<Recovery, DeploymentError> {
+pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Host, request: &str) -> Result<Recovery, DeploymentError> {
     let deadline = run.deadline();
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
@@ -439,7 +439,7 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth, Some(machine.clone()))
             }
         };
-        let service = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors()? };
+        let service = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors() };
         let (captured, file) = Box::pin(postgres::capture(service, &database.name, deadline)).await?;
         postgres::restore(&docker, &database, &captured, &file, deadline, auth.as_ref()).await.map(|restored| Recovery { machine, ..restored })
     })

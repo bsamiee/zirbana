@@ -252,7 +252,7 @@ impl Address {
         };
         let selected = explicit.or(self.machine.as_ref());
         let missing = |name| unavailable(&self.written, format!("the environment holds no machine `{name}`"));
-        let bound = processors()?;
+        let bound = processors();
         let (project, engines, shell, state) = match environment {
             None => {
                 let here = literal!(Name, LOCAL);
@@ -437,7 +437,7 @@ impl Channel {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Connect {
-    pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
+    pub async fn attach(&self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let channel = run.bounded(async || self.channel(definition.document(), host).await).await?;
             run.bounded(async || channel.attach(&self.command, Console::stdio()?).await).await
@@ -445,7 +445,7 @@ impl Connect {
         .await
     }
 
-    pub async fn capture(&self, lifetime: &mut Run, host: &Host, (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
+    pub async fn capture(&self, lifetime: &Run, host: &Host, (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
         let input = self.stdin.as_deref().unwrap_or_default().as_bytes();
         let result = defined(lifetime, host, async |run, definition| {
             run.bounded(async || self.channel(definition.document(), host).await?.attach(&self.command, Console::new(input, stdout, stderr, None)).await).await
@@ -484,7 +484,7 @@ impl Connect {
 }
 
 impl Logs {
-    pub async fn read(&self, lifetime: &mut Run, host: &Host, output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<(), DeploymentError> {
+    pub async fn read(&self, lifetime: &Run, host: &Host, output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<(), DeploymentError> {
         let Self { name, environment, follow, tail, timestamps, since, until } = self;
         let seconds =
             |time: &Option<Moment>| time.map_or(Ok(0), |Moment(at)| i32::try_from(at.as_second()).map_err(|_| unavailable(&name.written, format!("{at} is outside Docker's log timestamp range"))));

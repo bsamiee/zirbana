@@ -23,7 +23,7 @@ use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::storage::{self, QueryKind, Retention};
 
 use super::{AlertArgument, HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::observation::{self, Failure, availability, queries};
 use crate::plan::Target;
 use crate::{DeploymentError, metrics};
@@ -82,7 +82,7 @@ impl Request for Metrics {
     const NAME: &'static str = "metrics";
     const ABOUT: &'static str = "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { environment, otlp, retain, history } = self;
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
@@ -120,10 +120,10 @@ impl Request for Cost {
     const NAME: &'static str = "cost";
     const ABOUT: &'static str = "Report provider catalog tariffs and optional account billing evidence";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let (target, dates) = (Target::Named(self.environment), self.billed.map(|BillingPeriod { from, until }| from..until));
         defined(lifetime, host, async |run, definition| {
-            let costs = run.bounded(async || observation::cost::read(definition.document(), &target, host, processors()?, dates).await).await?;
+            let costs = run.bounded(async || observation::cost::read(definition.document(), &target, host, run.parallel, dates).await).await?;
             reply.send_partial(&costs, costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
         })
         .await
@@ -149,7 +149,7 @@ impl Request for ReleaseImport {
     const NAME: &'static str = "telemetry releases";
     const ABOUT: &'static str = "Import recorded release operations from a named environment into observation history";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let store = self.history.open(host).await?;
             let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
@@ -205,7 +205,7 @@ impl Request for Query {
     const NAME: &'static str = "telemetry query";
     const ABOUT: &'static str = "Read retained OpenTelemetry evidence or project a service or error report";
 
-    async fn answer(self, run: &mut Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { kind, history, since, until, namespace, environment, service, host, deployment, trace, before, limit, baseline } = self;
         let filter = storage::Query { since: since.map(|moment| moment.0), until: until.map(|moment| moment.0), namespace, environment, service, host, deployment, trace, before, limit };
         let file = observation::history_path(client, history);
@@ -251,7 +251,7 @@ impl Request for Probe {
     const NAME: &'static str = "telemetry probe";
     const ABOUT: &'static str = "Probe an HTTP endpoint from this machine and retain the result";
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = &self;
         let declared = zirbana_monitoring::Probe::new(identity.identity(), endpoint.clone(), identity.every.into());
         let expected = expect_from.unwrap_or(*declared.expected.start())..=expect_to.unwrap_or(*declared.expected.end());
@@ -321,7 +321,7 @@ impl Request for Objective {
     const NAME: &'static str = "telemetry slo";
     const ABOUT: &'static str = "Evaluate a service level objective against stored independent probes";
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, target, window, until, alerts, webhook, webhook_timeout } = self;
         let rules = alerts.into_iter().map(|AlertArgument(rule)| rule).collect::<Vec<AlertRule>>();
         let path = history.path(host);

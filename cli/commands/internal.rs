@@ -55,13 +55,12 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
         Internal::Work => blocked(jobs::run()),
         Internal::Ready { name, ready } => blocked(async { Ok(wait_ready(&name, &ready).await?) }),
         Internal::OutboxRelay { encoded } => blocked(async {
-            let mut run = Run::new("outbox-relay", Timestamp::now()).with_signals()?;
-            run.bound(project.within);
-            Ok(worker::run(&mut run, &encoded).await?)
+            let run = Run::new("outbox-relay", Timestamp::now()).with_signals()?.within(project.within);
+            Ok(worker::run(&run, &encoded).await?)
         }),
         Internal::Backup { encoded } => blocked(async {
-            let mut run = Run::new("backup", Timestamp::now()).with_signals()?;
-            Ok(Output::Text.send(&schedule::run(&mut run, &encoded).await?)?)
+            let run = Run::new("backup", Timestamp::now()).with_signals()?;
+            Ok(Output::Text.send(&schedule::run(&run, &encoded).await?)?)
         }),
     }
     .map(|()| ExitCode::SUCCESS)

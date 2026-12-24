@@ -9,7 +9,7 @@ use secrecy::SecretString;
 use zirbana::project::Document;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::Session;
-use zirbana_deployment::host::{Engine, Host, Run, STARTED, processors};
+use zirbana_deployment::host::{Engine, Host, Run, STARTED};
 use zirbana_deployment::requests::{Connect, Exec, Logs, Request, defined};
 use zirbana_machine::docker::{GROUP, with_group};
 use zirbana_terminal::program::{Runtime, log};
@@ -39,13 +39,12 @@ impl Project {
         })
     }
 
-    fn run<T>(self, command: &'static str, operation: impl AsyncFnOnce(&mut Run, &Host) -> Result<T, DeploymentError>) -> Result<T, CliError> {
+    fn run<T>(self, command: &'static str, operation: impl AsyncFnOnce(&Run, &Host) -> Result<T, DeploymentError>) -> Result<T, CliError> {
         let within = self.within;
         let host = self.host()?;
         blocked(async {
-            let mut run = Run::new(command, host.started).with_signals()?;
-            run.bound(within);
-            Ok(Box::pin(operation(&mut run, &host)).await?)
+            let run = Run::new(command, host.started).with_signals()?.within(within);
+            Ok(Box::pin(operation(&run, &host)).await?)
         })
     }
 
@@ -103,7 +102,7 @@ fn up(project: Project) -> Result<ExitCode, CliError> {
     project
         .run("up", async |lifetime, host| {
             defined(lifetime, host, async |run, definition| {
-                let session = run.bounded(async || Session::start(definition.document(), host, processors()?).await).await?;
+                let session = run.bounded(async || Session::start(definition.document(), host, run.parallel).await).await?;
                 let files = session.files().iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
                 let processes = session.processes().iter().format_with("", |process, line| line(&format_args!("{process}\n")));
                 print(format!("{}{files}{processes}", session.services()).as_bytes())?;

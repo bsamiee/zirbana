@@ -89,7 +89,7 @@ impl Retirement {
 
     pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
 
-    pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
+    pub async fn apply(&self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         (document.backend == self.backend)
             .then_some(())
             .ok_or_else(|| RemovalError::refused(format!("this retirement plan belongs to backend {}, current backend is {}", self.backend, document.backend)))?;
@@ -108,7 +108,7 @@ impl Retirement {
                 let recorded = recorded(claim.state(), inputs.named);
                 let accounts = resources::accounts(document, inputs.named, &recorded, claim.state(), host).await?;
                 let removal = Resources { project: &project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
-                let live = inputs.discover(&removal, claim.state(), &self.selection, self.revision, processors()?).await?;
+                let live = inputs.discover(&removal, claim.state(), &self.selection, self.revision, processors()).await?;
                 self.execute(&inputs, &removal, live, &mut claim, deadline).await
             })
             .await;
@@ -300,7 +300,7 @@ pub async fn plan(document: &Document, environment: &Name, host: &Host, selectio
     let recorded = recorded(&state, inputs.named);
     let accounts = resources::accounts(document, inputs.named, &recorded, &state, host).await?;
     let removal = Resources { project: &project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
-    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&removal, &state, &selection, revision, processors()?).await?;
+    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&removal, &state, &selection, revision, processors()).await?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
     Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, revision, basis: state.basis()?, engines, actions, outcomes })
 }
