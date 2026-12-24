@@ -17,8 +17,7 @@ use zirbana::route::Ingress;
 use zirbana_accounts::Identity;
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_virtual_networks::Networks;
-use zirbana_virtual_networks::networks::Machine;
-use zirbana_virtual_networks::resources::IngressRule;
+use zirbana_virtual_networks::resources::{IngressRule, Machine};
 use zirbana_virtual_networks::topology::{self, Action, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 
 use self::group::{Goal, Group};
@@ -135,14 +134,12 @@ impl<'deployment> Topology<'deployment> {
 
     async fn observe_network(&self, native: &topology::Topology, declared: &Vpc, ingress: Option<&Ingress>) -> Result<Network, DeploymentError> {
         let name = declared.id.name().to_string();
-        let keys = native.keys().into_iter().filter(|key| key.network == name).collect::<Vec<_>>();
-        let observed = native.observe(keys.iter().cloned()).await?;
-        let changes = keys.into_iter().map(|key| Ok(native.action(&key, &observed, observed.get(&key))?.map(|action| (key, action))));
-        let changes = changes.filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let closings = native.closings(&name, &observed).map(|key| (key, Action::Delete));
-        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name.clone() });
-        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, ingress, found));
-        let changes = changes.into_iter().chain(closings).collect();
+        let keys = native.keys().into_iter().filter(|key| key.network == name);
+        let observed = native.observe(keys).await?;
+        let changes = native.changes(&name, &observed)?;
+        let is_ready = changes.iter().all(|(key, _)| key.part != Part::Firewall);
+        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name });
+        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, ingress, (is_ready, found)));
         Ok(Network { observed, changes, internet_access })
     }
 
@@ -352,7 +349,7 @@ impl<'deployment> Topology<'deployment> {
             OperationTarget::VirtualNetwork(network) => vec![key(network, Part::Network)],
             OperationTarget::Subnet { network, subnet } => vec![key(network, Part::Subnet(*subnet))],
             OperationTarget::Nat { network, subnet } => vec![key(network, Part::NatGateway(*subnet))],
-            OperationTarget::SubnetRouteTable { network, subnet } => vec![key(network, Part::RouteTable(*subnet))],
+            OperationTarget::SubnetRouteTable { network, subnet } => native.keys().into_iter().filter(|held| *held == key(network, Part::RouteTable(*subnet))).collect(),
             OperationTarget::Peering { network, peer } => vec![key(peer, Part::Peering(network.to_string())), key(network, Part::Peering(peer.to_string()))],
             OperationTarget::Gateway(machine) => self.members().filter(|(_, member)| *member == machine).map(|(network, _)| key(network, Part::IpForwarding(machine.name().to_string()))).collect(),
             OperationTarget::InternetAccess(network) => native.keys().into_iter().filter(|held| held.network == network.as_ref() && matches!(held.part, Part::Firewall | Part::Ingress(_))).collect(),
