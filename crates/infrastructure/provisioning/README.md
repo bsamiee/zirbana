@@ -116,7 +116,7 @@ Feature `state` keeps one `Record` per address in a [`zirbana-state`](../state/R
 
 - `Change::observed` holds the live state a plan was reviewed with. A different one at the first submission is `Fault::Stale`
 - Changes that fail before they submit anything settle as rejected, so a corrected plan can follow
-- Pass `Graph::carries` to `Claim::require_basis` to accept the addresses this plan has already changed
+- Pass `Graph::carries` to `Claim::require_basis` to run a saved plan again, as it accepts what the plan has already changed or tried
 - Removals leave a settled record, which shows an interrupted plan that they are done
 - When a plan is complete, drop the records that `Record::is_vacant` names
 

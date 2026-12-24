@@ -209,7 +209,7 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
     }
 
     #[must_use]
-    pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool { self.iter().filter(|change| change.address == *address).any(|change| record.answering(change).is_some()) }
+    pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool { self.iter().filter(|change| change.address == *address).any(|change| record.answer(change, |_| true).is_ok()) }
 
     #[must_use]
     pub fn select(self, chosen: impl Fn(&Change<Address, Work>) -> bool) -> (Self, BTreeSet<Address>) {

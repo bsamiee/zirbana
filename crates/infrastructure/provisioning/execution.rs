@@ -330,13 +330,10 @@ impl<Address: Clone + Debug + Display + Ord> Scheduler<'_, Address> {
             Some(Either::Right(_)) | None => (name.clone(), Value::String(input.to_string())),
         });
         let inputs = Value::Object(inputs.collect());
-        let refused = |request, fault| Err(ChangeError { address: change.address.clone(), request, fault });
-        let open = record.latest.as_ref().filter(|request| request.outcome.is_none()).map(|request| request.id);
-        let (resumed, request) = match record.answering(change).filter(|request| request.inputs == inputs) {
+        let answer = record.answer(change, |taken| *taken == inputs).map_err(|(request, fault)| ChangeError { address: change.address.clone(), request, fault })?;
+        let (resumed, request) = match answer {
             Some(Request { outcome: Some(Ok(outputs)), .. }) => return Ok(ControlFlow::Break(Some(outputs.clone()))),
             Some(request) => (true, request.clone()),
-            None if open.is_some() => return refused(open, Fault::Open),
-            None if record.basis() != change.basis => return refused(None, Fault::Stale),
             None => {
                 let Change { action, scope, protected, basis, .. } = change;
                 let dependencies = change.needs().into_iter().cloned().collect();
