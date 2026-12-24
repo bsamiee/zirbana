@@ -6,8 +6,9 @@ use nodejs_semver::{Range, Version};
 use serde::Deserialize;
 use serde::de::Error;
 use serde_with::{OneOrMany, serde_as};
+use zirbana_registry::sha256;
 
-use crate::definition::{Steps, cache_mount, hash, packaged};
+use crate::definition::{Steps, cache_mount, packaged};
 use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, Workspace, decode, in_repository, join, join_within, reachable_from, releases};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -171,7 +172,7 @@ fn steps(application: &Application, workspace: &Workspace<'_>, (images, manager)
     let filter = shlex::try_quote(&format!("./{member}"))?.into_owned();
     let standalone = member.is_empty() && !held.contains_key(&join(root, WORKSPACE));
     let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
-    let mount = cache_mount("/root/.npm", &hash(images.builder.reference.as_bytes()), false);
+    let mount = cache_mount("/root/.npm", &sha256(images.builder.reference.as_bytes()), false);
     Ok(Steps {
         lockfile_only: true,
         prelude: Some(format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN {mount} npm install --global pnpm@{manager}")),

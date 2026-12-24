@@ -62,6 +62,11 @@ impl Temporary {
         self.docker.capture(self.id(), ExecConfig { cmd: Some(command), ..ExecConfig::default() }, None, limits).await
     }
 
+    pub async fn scoped<T>(self, work: impl AsyncFnOnce(&Self) -> Result<T, DockerError>) -> Result<T, DockerError> {
+        let done = work(&self).await;
+        DockerError::cleaned(done, self.close().await)
+    }
+
     pub async fn close(self) -> Result<(), DockerError> { self.docker.remove(self.id()).await }
 }
 

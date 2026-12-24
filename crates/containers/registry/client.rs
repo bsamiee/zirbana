@@ -155,8 +155,8 @@ impl Client {
         .await
     }
 
-    pub async fn find(&self, reference: &Reference) -> Result<Option<InspectedImage>, RegistryError> {
-        match self.inspect(reference).await {
+    pub async fn find(&self, reference: &Reference) -> Result<Option<PinnedImage>, RegistryError> {
+        match self.read(reference, None, async |repository| Ok(repository.pinned(repository.read(&repository.reference).await?.digest))).await {
             Err(absent) if absent.is_missing() => Ok(None),
             found => found.map(Some),
         }
@@ -257,11 +257,11 @@ impl Client {
     pub async fn claim(&self, image: &PinnedImage, tag: &Reference) -> Result<PinnedImage, RegistryError> {
         const OTHER_WRITERS: Duration = Duration::from_secs(2);
         if let Some(held) = self.find(tag).await? {
-            return Ok(held.image);
+            return Ok(held);
         }
         let written = self.copy(image, tag).await;
         sleep(OTHER_WRITERS).await;
-        self.find(tag).await?.map_or(written, |held| Ok(held.image))
+        self.find(tag).await?.map_or(written, Ok)
     }
 
     pub async fn join(&self, repository: &Reference, images: &[Digest]) -> Result<PinnedImage, RegistryError> {

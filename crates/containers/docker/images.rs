@@ -4,7 +4,7 @@ use core::pin::pin;
 
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
-use bollard::models::{ImageConfig, ImageInspect, OciPlatform};
+use bollard::models::{ImageConfig, ImageInspect};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -55,12 +55,12 @@ impl Image {
 
 impl Docker {
     pub async fn image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<Image>, DockerError> {
-        let digest = |held: &ImageInspect| held.id.as_deref().unwrap_or_default().parse::<Digest>().map_err(|_| DockerError::missing(format!("digest of image {name}")));
+        let digest = |held: &ImageInspect| held.id.as_deref().unwrap_or_default().parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
         let Some(held) = found(self.api().inspect_image(name, None::<InspectImageOptions>).await)? else { return Ok(None) };
         let id = digest(&held)?;
         let tagged = held.metadata.as_ref().and_then(|metadata| metadata.last_tag_time.as_deref()?.parse().ok());
         let names = held.repo_tags.clone().unwrap_or_default();
-        let (manifest, config) = match platform.map(encode).transpose()? {
+        let (manifest, config) = match platform.map(serde_json::to_string).transpose()? {
             None => (None, held.config),
             wanted => match found(self.api().inspect_image(id.as_ref(), Some(InspectImageOptions { manifests: false, platform: wanted })).await)? {
                 Some(selected) => (Some(digest(&selected)?), selected.config),
@@ -69,11 +69,6 @@ impl Docker {
         };
         Ok(Some(Image { id, manifest, config, names, tagged }))
     }
-}
-
-fn encode(platform: &Platform) -> Result<String, DockerError> {
-    let (os, architecture) = (Some(platform.os().to_string()), Some(platform.architecture().to_string()));
-    Ok(serde_json::to_string(&OciPlatform { os, architecture, variant: platform.variant().clone(), ..OciPlatform::default() })?)
 }
 
 // --- [REGISTRIES]
@@ -117,7 +112,7 @@ impl Docker {
         let held = stream::iter(platforms).then(async |platform| self.image(name, Some(platform)).await?.ok_or_else(missing)).try_collect::<Vec<_>>().await?;
         let file = NamedTempFile::new()?;
         let mut output = BufWriter::with_capacity(TRANSFER_BUFFER, tokio::fs::File::from_std(file.reopen()?));
-        let options = ExportImageOptions { platform: Some(platforms.iter().map(encode).collect::<Result<_, _>>()?) };
+        let options = ExportImageOptions { platform: Some(platforms.iter().map(serde_json::to_string).collect::<Result<_, _>>()?) };
         let mut chunks = pin!(self.api().export_image(name, Some(options)));
         while let Some(bytes) = chunks.try_next().await.map_err(DockerError::operation("export image", name))? {
             output.write_all(&bytes).await?;

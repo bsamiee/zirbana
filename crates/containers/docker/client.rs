@@ -11,6 +11,7 @@ use futures::{Stream, StreamExt, future, stream};
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{sleep, timeout};
+use zirbana_registry::platforms;
 
 pub use self::hosts::Host;
 use self::transport::Dialer;
@@ -85,9 +86,7 @@ impl Docker {
         let version = self.api.version().await?;
         let stated = |value: Option<String>| value.filter(|text| !text.is_empty());
         let (os, architecture) = stated(version.os).zip(stated(version.arch)).ok_or_else(|| DockerError::missing("daemon platform"))?;
-        let mut platform = Platform::default();
-        platform.set_os(os.as_str().into()).set_architecture(architecture.as_str().into());
-        Ok(platform)
+        Ok(platforms::new(os.as_str().into(), architecture.as_str().into(), None))
     }
 }
 

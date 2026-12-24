@@ -35,7 +35,7 @@ pub(crate) struct Document {
 impl Document {
     pub(crate) fn new(manifest: Manifest) -> Result<Self, RegistryError> {
         let bytes = serde_jcs::to_vec(&manifest).map_err(io::Error::from)?;
-        Ok(Self { digest: sha256(Hash::hash(&bytes)), bytes: bytes.into(), manifest })
+        Ok(Self { digest: sha256(&bytes), bytes: bytes.into(), manifest })
     }
 
     pub(crate) fn decode(digest: Digest, bytes: Bytes) -> Result<Self, RegistryError> {
@@ -154,5 +154,7 @@ fn embedded(descriptor: &Descriptor) -> io::Result<Option<Bytes>> {
 }
 
 #[must_use]
+pub fn sha256(bytes: &[u8]) -> Digest { digest(Hash::hash(bytes)) }
+
 #[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
-pub fn sha256(hash: [u8; 32]) -> Digest { hex::encode(hash).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }
+pub(crate) fn digest(hash: [u8; 32]) -> Digest { hex::encode(hash).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }

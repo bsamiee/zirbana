@@ -131,12 +131,12 @@ impl Docker {
         match self.output(container, own).await {
             Err(DockerError::Exited { status, .. }) if NOT_FOUND.contains(&status) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                let helper = Temporary::with_curl(self, namespace, host).await?;
-                let moved = async { helper.run(words(ROOT), Limits { .. }).await?.success(container, words("").join(" ")) }.await;
-                DockerError::cleaned(moved.map(drop), helper.close().await)
+                let started = Temporary::with_curl(self, namespace, host).await?;
+                started.scoped(async |helper| helper.run(words(ROOT), Limits { .. }).await?.success(container, words("").join(" "))).await
             }
-            moved => moved.map(drop),
+            moved => moved,
         }
+        .map(drop)
     }
 }
 

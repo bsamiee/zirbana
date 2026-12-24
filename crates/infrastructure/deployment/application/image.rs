@@ -142,7 +142,7 @@ impl Builds<'_> {
         let capture = source.definition().digest();
         let Some(repository) = self.repository else { return Ok(Planned { capture, artifact: Artifact::Capture(source) }) };
         let artifact = match self.registry.find(&source.definition().published_in(repository)).await? {
-            Some(found) => Artifact::Image(found.image),
+            Some(image) => Artifact::Image(image),
             None => {
                 OptionFuture::from(saves.then(|| source.publish(&self.registry, repository))).await.transpose()?;
                 Artifact::Capture(source)

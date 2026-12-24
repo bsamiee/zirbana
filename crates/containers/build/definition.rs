@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
-use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
@@ -60,7 +59,7 @@ pub struct ImageDefinition {
 impl ImageDefinition {
     #[must_use]
     #[expect(clippy::expect_used, reason = "A definition holds text, maps of text and platform values alone")]
-    pub fn digest(&self) -> Digest { hash(&serde_jcs::to_vec(self).expect("canonical JSON of a definition")) }
+    pub fn digest(&self) -> Digest { sha256(&serde_jcs::to_vec(self).expect("canonical JSON of a definition")) }
 
     pub(crate) fn on(self, mut platforms: NEVec<Platform>) -> Self {
         platforms.sort_by_key(|platform| platforms::display(platform).to_string());
@@ -111,20 +110,22 @@ impl Recipe {
             return Ok(Self { dockerfile, cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), written });
         };
         let BuildInputs { root, files, manifests, sources, placeholders, installed: _, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
-        let custom = application.command.is_some();
-        let paths = if custom { BTreeSet::from([PathBuf::new()]) } else { files.iter().chain(&manifests).chain(&sources).map(PathBuf::from).collect() };
+        let (sources, placeholders) = match &application.command {
+            Some(_) => (BTreeSet::from([String::new()]), BTreeSet::new()),
+            None => (sources, placeholders),
+        };
+        let paths = files.iter().chain(&manifests).chain(&sources).map(PathBuf::from).collect();
         let packages = package_manager.as_ref().map(ToString::to_string);
-        let store = hash(json!([builder.reference, packages]).to_string().as_bytes());
-        let output = hash(json!([application.project, normalize(application.ecosystem.folder()), store.digest(), steps.build, application.arguments]).to_string().as_bytes());
+        let store = sha256(json!([builder.reference, packages]).to_string().as_bytes());
+        let output = sha256(json!([application.project, normalize(application.ecosystem.folder()), store.digest(), steps.build, application.arguments]).to_string().as_bytes());
         let kept = steps.outputs.iter().copied().map(str::to_owned).chain(application.cache.iter().map(|kept| in_repository(&normalize(kept)))).unique();
         let stores = steps.stores.iter().map(|target| cache_mount(target, &store, false)).collect::<Vec<_>>();
         let outputs = kept.map(|target| cache_mount(&target, &output, true)).collect::<Vec<_>>();
         let secrets = application.secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true")).collect::<Vec<_>>();
         let run = |step: String, writes: bool| iter::once("RUN").chain(stores.iter().chain(&secrets).chain(outputs.iter().filter(|_| writes)).chain([&step]).map(String::as_str)).join(" ");
-        let held = |path: &String| custom || sources.iter().any(|source| Path::new(path).starts_with(source));
-        let placeholders = if custom { BTreeSet::new() } else { placeholders };
+        let held = |path: &String| sources.iter().any(|source| Path::new(path).starts_with(source));
         let early = gather(iter::chain(&manifests, &placeholders));
-        let sources = if custom { gather([&String::new()]) } else { gather(iter::chain(&sources, written.keys().filter(|path| !held(path)))) };
+        let sources = gather(iter::chain(&sources, written.keys().filter(|path| !held(path))));
         let (runtime, last) = match &served {
             Some(relative) => (pinned("static_web_server"), copy("build", &normalize(&Path::new(&steps.output).join(relative)), PUBLIC)),
             None => (&runtime, steps.runtime),
@@ -174,9 +175,7 @@ pub(crate) fn exec_form<'word>(words: impl IntoIterator<Item = &'word str>) -> S
 
 pub(crate) fn cache_mount(target: &str, scope: &Digest, locked: bool) -> String {
     let escaped = target.replace('\\', r"\\").replace('$', r"\$").replace('\'', r"\'").replace('"', r#"\"""#);
-    let id = hash([scope.digest(), target].join("\0").as_bytes());
+    let id = sha256([scope.digest(), target].join("\0").as_bytes());
     let sharing = if locked { ",sharing=locked" } else { "" };
     format!(r#"--mount=type=cache,"target={escaped}",id={}-$BUILDPLATFORM-$TARGETPLATFORM{sharing}"#, id.digest())
 }
-
-pub(crate) fn hash(bytes: &[u8]) -> Digest { sha256(Hash::hash(bytes)) }

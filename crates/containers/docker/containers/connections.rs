@@ -32,9 +32,8 @@ impl Docker {
         if endpoints.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let helper = Temporary::in_network(self, &project.namespace, project.network().name).await?;
-        let reached = self.reachable_from(helper.id(), endpoints, bound, window).await;
-        helper.close().await.map(|()| reached)
+        let started = Temporary::in_network(self, &project.namespace, project.network().name).await?;
+        started.scoped(async |helper| Ok(self.reachable_from(helper.id(), endpoints, bound, window).await)).await
     }
 
     pub async fn reachable_from(&self, container: &str, endpoints: &BTreeSet<SocketAddr>, bound: NonZero<usize>, window: Duration) -> BTreeMap<SocketAddr, Result<(), DockerError>> {
@@ -132,8 +131,8 @@ impl Docker {
     }
 
     async fn drained(&self, namespace: &Namespace, container: &str, within: Duration) -> Result<(), DockerError> {
-        let helper = Temporary::in_network(self, namespace, format!("container:{container}")).await?;
-        let idle = timeout(within, async {
+        let started = Temporary::in_network(self, namespace, format!("container:{container}")).await?;
+        let idle = async |helper: &Temporary| {
             let mut pauses = pin!(pauses(Duration::from_millis(200), stream::pending::<()>()));
             loop {
                 let sockets = self.tcp_sockets(helper.id()).await?;
@@ -143,8 +142,8 @@ impl Docker {
                 }
                 pauses.next().await;
             }
-        });
-        DockerError::cleaned(idle.await.unwrap_or(Ok(())), helper.close().await)
+        };
+        started.scoped(async |helper| timeout(within, idle(helper)).await.unwrap_or(Ok(()))).await
     }
 }
 
@@ -176,14 +175,13 @@ impl Docker {
             host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), cap_add: Some(vec!["NET_ADMIN".to_owned()]), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let helper = Temporary::start(self, namespace, body, Some(&platform)).await?;
-        let counted = async {
+        let started = Temporary::start(self, namespace, body, Some(&platform)).await?;
+        let counted = started.scoped(async |helper| {
             let listing = helper.run(["sh", "-c", COUNT].map(str::to_owned).into(), limits).await?.success(helper.id(), "nft --json --file -".to_owned())?;
             let subject = format!("connection counter of container {id}");
             decode::<Value>(&subject, &listing)?.pointer("/nftables/1/counter/packets").and_then(Value::as_u64).ok_or_else(|| DockerError::missing(subject))
-        }
-        .await;
-        DockerError::cleaned(counted, helper.close().await).map(Some)
+        });
+        counted.await.map(Some)
     }
 }
 
