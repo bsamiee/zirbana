@@ -304,7 +304,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let (backend, repository) = (&document.backend, document.registry(named).map(AsRef::as_ref));
-    let mut builds = Builds { registry, repository, backend, project: project.clone(), input: None, planned: BTreeMap::new() };
+    let mut builds = Builds { registry, repository, backend, project: project.clone(), sources: None, planned: BTreeMap::new() };
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
         let built = document.apps.iter().filter(|app| running.contains(&app.id) && !matches!(app.source, Source::Image(_)));
         let engines = |app: &App| {

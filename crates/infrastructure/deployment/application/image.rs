@@ -13,7 +13,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 use zirbana::app::App;
 use zirbana::app::source::{Base, Crate, Files, Package, Source};
 use zirbana::names::Name;
@@ -33,39 +33,17 @@ use crate::ownership::{NAMESPACE, WorkloadLabel};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct Tree {
+pub(crate) struct Sources {
+    host: Host,
     working: WorkingTree,
     evaluator: Evaluator,
-}
-
-impl Tree {
-    pub(crate) async fn capture(&self, project: &Project, app: &App, generated: Option<(String, String)>, engines: &NEVec<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
-        let content = match &app.source {
-            Source::Image(source) => return Err(missing(source.reference()).into()),
-            Source::Base(base) => Content::Application(application(project, base)),
-            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)) },
-        };
-        let request = zirbana_build::Image {
-            content,
-            platforms: distinct(engines),
-            generated: generated.into_iter().collect(),
-            labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), app.id.name().to_string())]),
-        };
-        let (docker, platform) = engines.first();
-        self.working.capture(&request, async |evaluation| self.evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await
-    }
-}
-
-pub(crate) struct Sources<'host> {
-    pub tree: Tree,
-    host: &'host Host,
     view: TempDir,
-    located: BTreeMap<Name, GeneratedFile>,
+    located: BTreeMap<Name, (GeneratedFile, OnceCell<(String, String)>)>,
     failed: Mutex<BTreeMap<Name, ProjectError>>,
 }
 
-impl<'host> Sources<'host> {
-    pub(crate) async fn open(host: &'host Host, apps: &[&App], bound: NonZero<usize>) -> Result<Self, DeploymentError> {
+impl Sources {
+    pub(crate) async fn open(host: &Host, apps: &[&App], bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let home = EngineHome::User(&host.home);
         let working = WorkingTree::read(&home.path(Location::Directory(Directory::Snapshots)), &host.root).await?;
         let view = working.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
@@ -94,36 +72,44 @@ impl<'host> Sources<'host> {
                 (locating.locate_all(apps.iter().copied().filter(|app| !failed.contains_key(app.id.name()))).await?, failed)
             }
         };
-        let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), file)).collect();
+        let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
         let failed = failed.into_iter().map(|(name, error)| (name, rewrite_error(error, view_root, canonical_root))).collect();
-        let tree = Tree { working, evaluator: evaluator(home, host.registries(None)) };
-        Ok(Self { tree, host, view, located, failed: Mutex::new(failed) })
+        Ok(Self { host: host.clone(), working, evaluator: evaluator(home, host.registries(None)), view, located, failed: Mutex::new(failed) })
     }
 
-    pub(crate) async fn generated(&self, app: &App) -> Result<Option<(String, String)>, DeploymentError> {
+    async fn generated(&self, app: &App) -> Result<Option<&(String, String)>, DeploymentError> {
         let name = app.id.name();
         let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner).remove(name);
         failed.map_or(Ok(()), |error| Err(DeploymentError::from((name.clone(), error))))?;
-        let Some(file) = self.located.get(name) else { return Ok(None) };
-        let rendered = Box::pin(crate::configuration::render(self.host, self.view.path(), vec![(app, file.clone())])).await?;
-        let named =
-            rendered.into_iter().map(|(_, path, text)| Ok((path.into_os_string().into_string().map_err(|value| io::Error::new(ErrorKind::InvalidFilename, value.display().to_string()))?, text)));
-        Ok(named.collect::<io::Result<Vec<_>>>()?.pop())
+        let rendering = self.located.get(name).map(|(file, generated)| {
+            generated.get_or_try_init(async || {
+                let text = Box::pin(crate::configuration::render(&self.host, self.view.path(), vec![(app, file.clone())])).await?.into_iter().map(|(.., text)| text).collect();
+                let path = file.path.to_str().ok_or_else(|| io::Error::new(ErrorKind::InvalidFilename, file.path.display().to_string()))?;
+                Ok::<_, DeploymentError>((path.to_owned(), text))
+            })
+        });
+        OptionFuture::from(rendering).await.transpose()
     }
 
-    pub(crate) async fn write(&self, app: &App, (path, text): &(String, String)) -> io::Result<Vec<PathBuf>> {
-        SourceTree { root: &self.host.root, .. }.write([(app.id.name(), Path::new(path), text.clone())]).await
+    pub(crate) async fn write(&self, app: &App) -> Result<Vec<PathBuf>, DeploymentError> {
+        let files = self.generated(app).await?.map(|(path, text)| (app.id.name(), Path::new(path), text.clone()));
+        Ok(SourceTree { root: &self.host.root, .. }.write(files).await?)
     }
-}
 
-pub(crate) struct BuildInput {
-    tree: Tree,
-    generated: BTreeMap<Id<{ Kind::App }>, (String, String)>,
-}
-
-impl BuildInput {
-    async fn capture(&self, project: &Project, app: &App, engines: &NEVec<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
-        self.tree.capture(project, app, self.generated.get(&app.id).cloned(), engines).await
+    pub(crate) async fn capture(&self, project: &Project, app: &App, engines: &NEVec<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
+        let content = match &app.source {
+            Source::Image(source) => return Err(missing(source.reference()).into()),
+            Source::Base(base) => Content::Application(application(project, base)),
+            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)) },
+        };
+        let request = zirbana_build::Image {
+            content,
+            platforms: distinct(engines),
+            generated: self.generated(app).await?.cloned().into_iter().collect(),
+            labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), app.id.name().to_string())]),
+        };
+        let (docker, platform) = engines.first();
+        self.working.capture(&request, async |evaluation| self.evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await
     }
 }
 
@@ -154,7 +140,7 @@ pub(crate) struct Builds<'definition> {
     pub repository: Option<&'definition Reference>,
     pub backend: &'definition Name,
     pub project: Project,
-    pub input: Option<BuildInput>,
+    pub sources: Option<Sources>,
     pub planned: BTreeMap<Name, Option<Planned>>,
 }
 
@@ -171,19 +157,17 @@ impl Builds<'_> {
             None => Either::Right((app, engines)),
         });
         let (mut settled, unread): (Vec<_>, Vec<_>) = recalled.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_map(core::convert::identity);
-        let read = OptionFuture::from((!unread.is_empty()).then(|| capture(host, unread.iter().map(|(app, _)| *app), bound))).await.transpose();
+        let built = unread.iter().map(|(app, _)| *app).collect::<Vec<_>>();
+        let read = OptionFuture::from((!built.is_empty()).then(|| Sources::open(host, &built, bound))).await.transpose();
         match read {
             Err(error) => {
                 let reason = Report::new(error).to_string();
                 settled.extend(unread.into_iter().map(|(app, _)| (app.id.name().clone(), Err(DeploymentError::Reported(reason.clone())))));
             }
-            Ok(input) => {
-                self.input = input;
+            Ok(sources) => {
+                self.sources = sources;
                 let builds = &*self;
-                let captured = stream::iter(unread).map(async |(app, engines)| {
-                    let captured = OptionFuture::from(engines.map(async |ready| builds.captured(app, ready, saves).await)).await.transpose();
-                    (app.id.name().clone(), captured)
-                });
+                let captured = stream::iter(unread).map(async |(app, engines)| (app.id.name().clone(), builds.captured(app, engines, saves).await));
                 settled.extend(captured.buffered(bound.get()).collect::<Vec<_>>().await);
             }
         }
@@ -201,10 +185,12 @@ impl Builds<'_> {
         Ok(found.map(|artifact| Planned { capture, artifact }))
     }
 
-    async fn captured(&self, app: &App, engines: NEVec<(&Docker, &Platform)>, saves: bool) -> Result<Planned, DeploymentError> {
-        let source = self.input.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.project, app, &engines).await?;
+    async fn captured(&self, app: &App, engines: Option<NEVec<(&Docker, &Platform)>>, saves: bool) -> Result<Option<Planned>, DeploymentError> {
+        let sources = self.sources.as_ref().ok_or_else(|| missing(&app.id))?;
+        let Some(engines) = engines else { return sources.generated(app).await.map(|_| None) };
+        let source = sources.capture(&self.project, app, &engines).await?;
         let capture = source.definition().digest();
-        let Some(repository) = self.repository else { return Ok(Planned { capture, artifact: Artifact::Capture(source) }) };
+        let Some(repository) = self.repository else { return Ok(Some(Planned { capture, artifact: Artifact::Capture(source) })) };
         let artifact = match self.registry.find(&source.definition().published_in(repository)).await? {
             Some(found) => Artifact::Image(found.image),
             None => {
@@ -212,12 +198,13 @@ impl Builds<'_> {
                 Artifact::Capture(source)
             }
         };
-        Ok(Planned { capture, artifact })
+        Ok(Some(Planned { capture, artifact }))
     }
 
     pub(crate) fn identities(&self) -> Result<NEVec<Value>, serde_json::Error> {
         let identity = |built| serde_json::to_value((self.repository.map(ToString::to_string), built));
-        let tree = self.input.as_ref().map(|input| serde_json::to_value((input.tree.working.tree().to_string(), &input.generated)).and_then(identity)).transpose()?;
+        let generated = |sources: &Sources| sources.located.iter().filter_map(|(app, (_, generated))| Some((app.clone(), generated.get()?.clone()))).collect::<BTreeMap<_, _>>();
+        let tree = self.sources.as_ref().map(|sources| serde_json::to_value((sources.working.tree().to_string(), generated(sources))).and_then(identity)).transpose()?;
         let captures = self.planned.iter().map(|(app, planned)| Some((app, &planned.as_ref()?.capture))).collect::<Option<BTreeMap<_, _>>>();
         Ok(match (captures, tree) {
             (None, Some(tree)) => NEVec::new(tree),
@@ -235,7 +222,7 @@ impl Builds<'_> {
         let capture = match self.planned.get(app.id.name()).and_then(Option::as_ref).map(|planned| &planned.artifact) {
             Some(Artifact::Image(image)) => return Ok(image.clone()),
             Some(Artifact::Capture(capture)) => capture.on(distinct(&offered)),
-            None => self.input.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.project, app, &offered).await?,
+            None => self.sources.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.project, app, &offered).await?,
         };
         let builders = engines.iter().unique_by(|engine| platforms::display(engine.platform).to_string());
         let _building = stream::iter(builders.clone()).then(|engine| engine.builds.acquire()).try_collect::<Vec<_>>().await.map_err(io::Error::other)?;
@@ -262,18 +249,6 @@ impl From<Image> for Runnable {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn evaluator(home: EngineHome<'_>, credentials: AuthConfig) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE, credentials) }
-
-pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'app App>, bound: NonZero<usize>) -> Result<BuildInput, DeploymentError> {
-    let apps = apps.into_iter().collect::<Vec<_>>();
-    let sources = Sources::open(host, &apps, bound).await?;
-    let failed = core::mem::take(&mut *sources.failed.lock().unwrap_or_else(PoisonError::into_inner));
-    DeploymentError::all(failed.into_iter().map(DeploymentError::from))?;
-    let mut generated = BTreeMap::new();
-    for app in apps {
-        generated.extend(sources.generated(app).await?.map(|file| (app.id.clone(), file)));
-    }
-    Ok(BuildInput { tree: sources.tree, generated })
-}
 
 fn rewrite_path(path: PathBuf, from: &Path, to: &Path) -> PathBuf {
     match path.strip_prefix(from) {

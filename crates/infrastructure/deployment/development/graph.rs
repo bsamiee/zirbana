@@ -44,7 +44,7 @@ pub(crate) struct Planned {
     pub refused: Vec<(Address, DeploymentError)>,
     pub is_docker_used: bool,
     pub report: Plan,
-    unchanged: BTreeSet<Address>,
+    pub idle: BTreeSet<Address>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -169,10 +169,11 @@ impl LocalEnvironment<'_> {
             effects.extend(grouped::<_, _, Vec<_>>(plan.steps.iter().map(|step| (owner(step.change.resources().first().name()), [Effect::from(&step.change)]))));
         }
         effects.retain(|_, held| !held.is_empty());
-        let unchanged = effects.iter().filter(|(_, held)| !held.iter().any(Effect::is_changing)).map(|(address, _)| address.clone()).collect();
+        let unchanged = effects.iter().filter(|(_, held)| !held.iter().any(Effect::is_changing)).map(|(address, _)| address.clone()).collect::<BTreeSet<_>>();
         let shown = self.graph(state, is_docker_used, &unchanged)?;
+        let idle = unchanged.into_iter().filter(|address| [here(None), here(Some(Segment::Daemons))].contains(address)).collect();
         let report = Plan::local(document, &self.resources, (shown, effects), engine.as_ref().map(|(.., observed)| observed))?;
-        Ok(Planned { refused, is_docker_used, report, unchanged })
+        Ok(Planned { refused, is_docker_used, report, idle })
     }
 
     fn owns_objects(&self, observed: &Observation) -> bool {
@@ -180,8 +181,4 @@ impl LocalEnvironment<'_> {
         let mut labels = networks.chain(observed.volumes.iter().map(|volume| Some(&volume.labels)));
         !observed.containers.is_empty() || labels.any(|labels| labelled(labels, Label::Project) == Some(self.project.name.as_str()))
     }
-}
-
-impl Planned {
-    pub(super) fn idle(&self) -> BTreeSet<Address> { self.unchanged.iter().filter(|address| [here(None), here(Some(Segment::Daemons))].contains(address)).cloned().collect() }
 }

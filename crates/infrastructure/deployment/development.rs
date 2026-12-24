@@ -180,7 +180,7 @@ impl<'run> LocalEnvironment<'run> {
     pub(crate) async fn apply(&self, run: &Run) -> Result<Applied, DeploymentError> {
         self.claimed(run, async |claim| {
             let planned = run.bounded(async || self.planned(&claim.state()).await).await?;
-            let session = self.converge(run, claim, planned.is_docker_used, &planned.idle()).await?;
+            let session = self.converge(run, claim, planned.is_docker_used, &planned.idle).await?;
             Ok(Applied { plan: planned.report, outcome: session.outcome })
         })
         .await
