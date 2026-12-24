@@ -8,7 +8,7 @@ use std::{io, thread};
 use aws_sdk_ec2::types::Placement;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
-use zirbana_accounts::{Lookup, Observation, Recorded, Resource, Supplier};
+use zirbana_accounts::{Location, Lookup, Observation, Recorded, Resource, Supplier};
 use zirbana_compute::disks::{Disk, Snapshot};
 use zirbana_compute::machines::Machine;
 
@@ -17,6 +17,7 @@ use zirbana_compute::machines::Machine;
 pub(crate) type Outcome<T> = Result<T, Box<dyn Error>>;
 
 const IMAGE: &str = "motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
+const REGION: &str = "us-west-2";
 const ZONE: &str = "us-west-2a";
 const PAUSE: Duration = Duration::from_millis(100);
 const ATTEMPTS: usize = 300;
@@ -49,12 +50,17 @@ impl Cloud {
         });
         attempts.any(|ready| ready).ok_or("the cloud did not start")?;
         let address = docker(&["port", &container.0, "5000/tcp"])?;
-        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-west-2")).await;
+        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some(REGION)).await;
         let config = config.into_builder().endpoint_url(format!("http://{address}")).build();
         let client = aws_sdk_ec2::Client::new(&config);
         let images = client.describe_images().send().await?;
         let image = images.images().iter().filter(|image| image.root_device_type().is_some_and(|kind| kind.as_str() == "ebs")).find_map(|image| image.image_id());
-        Ok(Self { _container: container, image: image.ok_or("the cloud has no image")?.to_owned(), account: Account::new(config, Some(ZONE.to_owned())), client })
+        Ok(Self {
+            _container: container,
+            image: image.ok_or("the cloud has no image")?.to_owned(),
+            account: Account::new(&config, Location { region: Some(REGION.to_owned()), zone: Some(ZONE.to_owned()) }),
+            client,
+        })
     }
 
     pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { &self.account }

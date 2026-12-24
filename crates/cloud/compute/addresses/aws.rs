@@ -58,7 +58,8 @@ fn addresses(account: &Account, filter: Option<Filter>) -> Discovery<'_, Address
 fn describe(native: &types::Address) -> Result<Observation<Address>, ProviderError> {
     let id = native.allocation_id().ok_or_else(|| ProviderError::incomplete(PROVIDER, native.public_ip().unwrap_or("an Elastic IP")))?;
     let ip = native.public_ip().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the Elastic IP"))?;
-    let assigned = native.network_interface_id().map(|interface| Attachment { machine: native.instance_id().unwrap_or(interface).to_owned(), interface: Some(interface.to_owned()) });
+    let interface = native.network_interface_id().filter(|interface| !interface.is_empty());
+    let assigned = interface.map(|interface| Attachment { machine: native.instance_id().filter(|machine| !machine.is_empty()).unwrap_or(interface).to_owned(), interface: Some(interface.to_owned()) });
     let address = Address { ip, assigned: assigned.into_iter().collect() };
     Ok(Observation { name: named(native.tags()), revision: native.association_id.clone(), ..Observation::new(id, id, marked(native.tags()), ip.is_some(), address) })
 }

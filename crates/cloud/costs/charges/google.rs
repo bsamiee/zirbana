@@ -128,7 +128,8 @@ fn decode(row: &Struct) -> Result<Charge, String> {
 fn statement(project: &str, table: &str, period: &Range<Date>) -> String {
     let resource = if table.contains("gcp_billing_export_resource_v1") { "resource.global_name" } else { "CAST(NULL AS STRING)" };
     format!(
-        "SELECT TO_JSON_STRING(STRUCT(day, kind, CAST(SUM(cost) AS STRING) AS cost, currency, CAST(SUM(quantity) AS STRING) AS quantity, unit, service, sku, description, region, resource, owner, project)) \
+        "SELECT TO_JSON_STRING(STRUCT(day, kind, CAST(SUM(cost) AS STRING) AS cost, currency, CAST(SUM(quantity) AS STRING) AS quantity, unit, \
+         service, sku, description, region, resource, owner, project)) \
          FROM (SELECT DATE(usage_start_time) AS day, cost_type AS kind, \
          CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(amount AS NUMERIC)) FROM UNNEST(credits)), 0) AS cost, currency, \
          CAST(usage.amount_in_pricing_units AS NUMERIC) AS quantity, usage.pricing_unit AS unit, service.description AS service, sku.id AS sku, sku.description AS description, \
