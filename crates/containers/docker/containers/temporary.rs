@@ -2,7 +2,7 @@ use core::pin::pin;
 
 use bollard::container::AttachContainerResults;
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfigLogConfig};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, WaitContainerOptions};
 
 use crate::client::{Docker, joined, within};
@@ -22,10 +22,10 @@ pub struct Temporary {
 
 impl Temporary {
     pub async fn create(docker: &Docker, body: ContainerCreateBody, platform: Option<String>) -> Result<Self, DockerError> {
-        let mut body = ContainerCreateBody { healthcheck: body.healthcheck.or_else(|| Some(unchecked())), ..body };
-        let host = body.host_config.get_or_insert_default();
-        host.auto_remove = Some(true);
-        host.log_config.get_or_insert_with(|| HostConfigLogConfig { typ: Some("none".to_owned()), config: None });
+        let host = body.host_config.unwrap_or_default();
+        let log_config = host.log_config.or_else(|| Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }));
+        let host_config = Some(HostConfig { auto_remove: Some(true), log_config, ..host });
+        let body = ContainerCreateBody { healthcheck: body.healthcheck.or_else(|| Some(unchecked())), host_config, ..body };
         let docker = docker.clone();
         let creating = tokio::spawn(async move {
             let options = CreateContainerOptions { platform: platform.unwrap_or_default(), ..CreateContainerOptions::default() };
@@ -46,12 +46,8 @@ impl Temporary {
             let AttachContainerResults { output, input: _ } = self.docker.api().attach_container(id, Some(options)).await?;
             let mut exit = pin!(self.docker.wait_exit(id, Some(WaitContainerOptions { condition: "removed".to_owned() })));
             let mut run = pin!(async {
-                let mut start = pin!(self.docker.launch(id));
-                let mut reading = pin!(collect(output, id, limits.bytes));
-                tokio::select! {
-                    settled = &mut start => { settled?; reading.await }
-                    captured = &mut reading => { let captured = captured?; start.await?; Ok::<_, DockerError>(captured) }
-                }
+                self.docker.launch(id).await?;
+                collect(output, id, limits.bytes).await
             });
             let (exit, captured) = tokio::select! {
                 biased;
