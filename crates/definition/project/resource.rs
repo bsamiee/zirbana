@@ -69,6 +69,21 @@ impl Request {
     }
 
     #[must_use]
+    pub fn managed(mut self, stated: ResourceOptions) -> Self {
+        match &mut self {
+            Self::Postgres(Postgres { options, .. })
+            | Self::Bucket(Bucket { options, .. })
+            | Self::Cache(KeySpace { options })
+            | Self::Kv(KeySpace { options })
+            | Self::Stream(Stream { options, .. })
+            | Self::Queue(Queue { options, .. })
+            | Self::Receive(Receive { queue: Queue { options, .. }, .. }) => *options = stated,
+            Self::Identity(_) | Self::Process(_) => (),
+        }
+        self
+    }
+
+    #[must_use]
     pub const fn options(&self) -> Option<&ResourceOptions> {
         match self {
             Self::Postgres(Postgres { options, .. })

@@ -23,7 +23,7 @@ use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
-use zirbana_placement::services::Hosting;
+use zirbana_placement::services::{Hosting, NativeNames};
 use zirbana_provisioning::graph::Action;
 use zirbana_registry::platforms::linux_architectures;
 use zirbana_registry::{Client, PinnedImage};
@@ -176,15 +176,15 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
     })
 }
 
-pub(crate) fn placement(document: &Document, named: &Environment) -> Result<Placement<Candidates, Candidates>, DeploymentError> {
-    placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
+pub(crate) fn placement(document: &Document, named: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, DeploymentError> {
+    placed(document, named, native).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
 }
 
-pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> {
+pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Result<Resources, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let own = document.declarations(None).into_iter().filter(|declaration| declaration.at.subject == Subject::Local);
     NEVec::try_from_vec(own.flat_map(|declaration| unavailable(&declaration)).collect()).map_or(Ok(()), |refusals| Err(refused(refusals)))?;
-    resolved(document, SYSTEM).map_err(refused)
+    resolved(document, SYSTEM, native).map_err(refused)
 }
 
 fn unavailable(declaration: &Declaration<'_>) -> Vec<Refusal> {
@@ -196,9 +196,8 @@ fn unavailable(declaration: &Declaration<'_>) -> Vec<Refusal> {
             Some("reading this object through `existing` is unavailable. `adopt` takes it over"),
         (_, Origin::Existing(_) | Origin::Adopt(_)) => Some("using an existing object here is unavailable"),
     };
-    let renamed = (!declaration.aliases().is_empty()).then_some("moving a recorded object to a new address through `aliases` is unavailable");
     let protected = declaration.is_protected().then_some("protecting a recorded object through `protect` is unavailable");
-    [origin, renamed, protected].into_iter().flatten().map(|reason| at.clone().refuse(reason)).collect()
+    [origin, protected].into_iter().flatten().map(|reason| at.clone().refuse(reason)).collect()
 }
 
 fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal> {
@@ -238,10 +237,11 @@ async fn observe<'project>(
     review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
     let bound = run.parallel;
-    let mut placement = placement(document, named)?;
+    let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement(document, named, &NativeNames::default())?)).await?;
+    let stored = operator.state().await;
+    let mut placement = placement(document, named, &stored.as_ref().ok().map_or_default(Snapshot::native))?;
     let selecting = Change { chosen: NEBTreeSet::try_from_set(chosen.iter().map(Address::from).collect()), removed: false };
     let candidates = placement.dependencies.select(&selecting, &Evidence::default())?;
-    let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement)).await?;
     let concerns = |subject: &Subject| selecting.chosen.is_none() || works::concerns(&candidates, false, named, subject);
     let missing = core::mem::take(&mut operator.missing).into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect();
     let (accounts, project) = (&operator.accounts, &operator.project);
@@ -260,7 +260,7 @@ async fn observe<'project>(
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, accounts, bound, missing),
         registry.resolve_all(references),
-        crate::apply::access(&operator, named, bound),
+        crate::apply::access(&operator, named, stored, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
     for (owner, error) in schema_failures {
@@ -343,13 +343,16 @@ async fn observe<'project>(
                 .buffered(bound.get())
                 .collect::<Vec<_>>()
                 .await;
-            inventory.managed = observed.into_iter().filter_map(|(instance, change)| Some((instance.name().clone(), inventory.settle(instance.address(), change)?))).collect();
-            let kept = inventory.managed.iter().filter(|(_, change)| change.action == Action::Keep).map(|(name, _)| crate::hosted::server_of(name));
-            inventory.standing.extend(kept);
+            for (instance, change) in observed {
+                let Some(change) = inventory.settle(instance.address(), change) else { continue };
+                inventory.standing.extend((change.action == Action::Keep).then(|| instance.address().child(Segment::Runtime)));
+                inventory.managed.insert(instance.name().clone(), change);
+            }
         }
     }
     if let Some(state) = &state {
         let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
+        inventory.renamed.clone_from(&state.moving);
         inventory.undeclared = crate::retirement::resources::undeclared(state, named, &hosted);
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));

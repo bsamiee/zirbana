@@ -139,8 +139,8 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
     let project = &operator.project;
     let services = match (subject, environment) {
         ([Segment::App(_) | Segment::Container(_)] | [Segment::App(_), Segment::Process(_), ..], _) => Ok(BTreeMap::new()),
-        (_, Some(named)) => placement(document, named).and_then(|placement| services(address, subject, document, &placement.resources.instances)),
-        (_, None) => local_resources(document).and_then(|resources| services(address, subject, document, &resources.instances)),
+        (_, Some(named)) => placement(document, named, &state.native()).and_then(|placement| services(address, subject, document, &placement.resources.instances)),
+        (_, None) => local_resources(document, &state.native()).and_then(|resources| services(address, subject, document, &resources.instances)),
     };
     let empty = BTreeMap::new();
     let service_matches = services.as_ref().unwrap_or(&empty);
@@ -188,11 +188,11 @@ fn services<P: ServicePlacement>(address: &Address, subject: &[Segment], documen
         _ => None,
     };
     let owned = |instance: &Instance<P>| match subject {
-        [Segment::Instance(name)] => (instance.name() == name).then_some(None),
+        [Segment::Instance(_)] => (instance.address().segments() == subject).then_some(None),
         _ => instance.shares.iter().find(|share| share.owner.segments() == subject).map(|share| Some((share.native_name.clone(), share.native_name.clone()))),
     };
     let matches = match requested {
-        Some(Binding::Service(binding)) => vec![(binding.instance, Some((binding.credential_name().into_owned(), binding.share.native_name.clone())))],
+        Some(Binding::Service(binding)) => vec![(binding.instance, Some((binding.credential_name().to_owned(), binding.share.native_name.clone())))],
         Some(Binding::Process(_)) => Vec::new(),
         None => instances.iter().filter_map(|instance| Some((instance, owned(instance)?))).collect(),
     };

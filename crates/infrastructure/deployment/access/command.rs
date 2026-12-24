@@ -22,6 +22,7 @@ use crate::development::cleanup::collect_if_due;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
 use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
+use crate::ownership::checkout;
 use crate::plan::local_resources;
 use crate::requests::{Exec, defined};
 use crate::{Cancel, DeploymentError, Operation};
@@ -74,7 +75,8 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         held: document.apps.iter().map(|held| held.id.name().clone()).collect(),
     })?;
     let settings = crate::application::configuration::inherited(app)?;
-    let declared = local_resources(document)?;
+    let recorded = crate::state::local(host, &checkout(&document.backend, &host.root), document).await?;
+    let declared = local_resources(document, &recorded.native())?;
     let dependencies = declared.dependencies(document);
     let addresses = dependencies.needed(&app.id);
     let instances = &declared.instances;

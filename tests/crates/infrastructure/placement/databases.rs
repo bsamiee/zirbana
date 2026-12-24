@@ -12,7 +12,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::resources::{Os, Resources, resolved};
-use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, ShareKind};
+use zirbana_placement::services::{DeliveryMode, MessageBinding, NativeNames, Share, ShareKind, resource_name};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
 use super::{app, needed};
@@ -31,9 +31,9 @@ fn at(address: &str) -> Result<Address, InvalidValue> { address.parse() }
 #[test]
 fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(), Failure> {
     fn here<const S: usize>(name: Address, retention: &str, senders: [(Address, usize); S]) -> Result<MessageBinding, InvalidValue> {
-        Ok(MessageBinding { name, delivery: DeliveryMode::Stored { retention: retention.parse()?, partition: None, size: None, senders: BTreeMap::from(senders) } })
+        Ok(MessageBinding { native_name: resource_name(&name, ServiceKind::Queue), name, delivery: DeliveryMode::Stored { retention: retention.parse()?, partition: None, size: None, senders: BTreeMap::from(senders) } })
     }
-    fn there(name: Address, receiver: &str) -> Result<MessageBinding, InvalidValue> { Ok(MessageBinding { name, delivery: DeliveryMode::Forwarded(Id::try_from(Name::try_new(receiver)?)?) }) }
+    fn there(name: Address, receiver: &str) -> Result<MessageBinding, InvalidValue> { Ok(MessageBinding { native_name: resource_name(&name, ServiceKind::Queue), name, delivery: DeliveryMode::Forwarded(Id::try_from(Name::try_new(receiver)?)?) }) }
     fn database<const Q: usize, const T: usize>(
         owner: Address,
         native_name: &str,
@@ -77,7 +77,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     ]
     .map(|share| (ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![share]));
     let definition = decode(&text)?;
-    let resources = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
+    let resources = resolved(&definition, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     let instances = &resources.instances;
     let got = instances.iter().map(|instance| (instance.category, instance.placed, instance.shares.clone())).sorted().collect::<Vec<_>>();
     assert_eq!(got, want.into_iter().sorted().collect::<Vec<_>>());
@@ -189,7 +189,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
 fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<(String, String)>, #[case] refused: Vec<String>) -> Result<(), Failure> {
     let want = refused.iter().map(|address| format!("`{address}`")).collect::<Vec<_>>();
     let text = document(apps.iter().map(|(name, resources)| app(name, &format!(r#","resources":{resources}"#))));
-    let outcome = checked(&text)?.and_then(|document| resolved(&document, Os::Linux));
+    let outcome = checked(&text)?.and_then(|document| resolved(&document, Os::Linux, &NativeNames::default()));
     assert_refused(outcome, &want.iter().map(String::as_str).collect::<Vec<_>>(), "PostgreSQL database and sender role limits");
     Ok(())
 }
@@ -231,7 +231,7 @@ fn database_structure_resolves_from_its_app_or_definition_and_keeps_settings(
     let kind = ShareKind::Database { extensions: extensions.into_iter().collect(), settings, structure, .. };
     let want = Share { owner: at("app:portfolio/database:db")?, kind, native_name: "portfolio_db".to_owned(), replicas: 1 };
     let definition = decode(&text)?;
-    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
+    let Resources { instances, .. } = resolved(&definition, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     assert_eq!(instances.into_iter().flat_map(|instance| instance.shares).collect::<Vec<_>>(), vec![want], "{text}");
     Ok(())
 }

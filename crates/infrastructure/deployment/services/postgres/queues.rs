@@ -62,7 +62,7 @@ impl QueueRequest {
         let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
             .into_iter()
             .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
-            .map(|(MessageBinding { name, delivery }, category)| {
+            .map(|(MessageBinding { name, native_name, delivery }, category)| {
                 let stream = (category == ServiceKind::Stream).then(StreamStorage::default);
                 let (stream, location, producers) = match delivery {
                     DeliveryMode::Stored { retention, partition, size, senders } => {
@@ -78,7 +78,7 @@ impl QueueRequest {
                         (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] }, Vec::new())
                     }
                 };
-                Ok::<_, DeploymentError>((QueueDefinition { name: resource_name(name, category), stream, location }, producers))
+                Ok::<_, DeploymentError>((QueueDefinition { name: native_name.clone(), stream, location }, producers))
             })
             .process_results(|requests| requests.unzip())?;
         Ok(Self { definitions, relay_targets, producers: producers.into_iter().flatten().collect() })

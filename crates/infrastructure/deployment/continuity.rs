@@ -146,7 +146,8 @@ impl fmt::Display for Recovery {
 
 pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
-    let instances = placement(document, named)?.resources.instances;
+    let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
+    let instances = placement(document, named, &run.bounded(async || operator.state().await).await?.native())?.resources.instances;
     let owners = instances.iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((database(instance, share)?, share.owner.clone())))).collect::<BTreeMap<_, _>>();
     let coverage = Coverage::of(&instances);
     let requested = match selected {
@@ -155,7 +156,6 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         None if coverage.databases.is_empty() => return Err(Site::from(&named.id).key("backup").refuse("covers no host-managed PostgreSQL database").into()),
         None => coverage,
     };
-    let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     let storage = run.bounded(async || storage(&operator, named).await).await?;
     Box::pin(operator.claimed(run, format_args!("backup create {environment}"), async |claim| {
         Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), run.parallel, async |database| {
@@ -290,13 +290,13 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
 
 pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Host, request: &Address) -> Result<Recovery, DeploymentError> {
     let environment = target.environment(document)?;
-    let database = match environment {
-        None => selected(document, &crate::plan::local_resources(document)?.instances, request),
-        Some(named) => selected(document, &placement(document, named)?.resources.instances, request),
-    }?;
     let operator = Operator::open(run, document, environment, host, Scope::Access).await?;
     run.bounded(async || {
         let state = operator.state().await?;
+        let database = match environment {
+            None => selected(document, &crate::plan::local_resources(document, &state.native())?.instances, request),
+            Some(named) => selected(document, &placement(document, named, &state.native())?.resources.instances, request),
+        }?;
         let machine = operator.machine_of(&database.instance, &state)?;
         let docker = operator.docker(machine, &state).await?;
         let service = ServiceTarget { docker: &docker, project: &operator.project, stored: state.contents.record.stored(&database.instance)?, bound: run.parallel };

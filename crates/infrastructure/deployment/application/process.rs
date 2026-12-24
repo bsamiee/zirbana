@@ -20,10 +20,11 @@ use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label};
 
 use super::container::ProcessContainer;
+use super::application;
 use super::task::exited;
 use crate::DeploymentError;
 use crate::host::paths::{EngineHome, Location};
-use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
+use crate::ownership::{has_same_owner, labelled};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -88,7 +89,7 @@ impl Launcher<'_> {
         if is_recorded(receipt.as_ref()).await? {
             return Ok(launch(process, None, None, Outcome::Completed));
         }
-        process.spec.replaces = self.port_holder(&process.spec, process.reference.app.name());
+        process.spec.replaces = self.port_holder(&process.spec, &process.names);
         let (project, name) = (&process.spec.project, process.spec.name.as_str());
         let plan = Plan::new(project, slice::from_ref(&*process.spec), &[], self.observed)?;
         let installs = plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
@@ -142,12 +143,12 @@ impl Launcher<'_> {
         Ok(Outcome::Ready { endpoint: endpoint.transpose()? })
     }
 
-    fn port_holder(&self, spec: &ContainerSpec, application: &Name) -> Option<String> {
+    fn port_holder(&self, spec: &ContainerSpec, names: &BTreeSet<Name>) -> Option<String> {
         let fixed = bindings(spec.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())).filter_map(|(_, _, port)| port).collect::<BTreeSet<_>>();
         let owner = spec.project.labels();
         self.observed.listed.iter().find_map(|held| {
             let labels = held.labels.as_ref();
-            let same = labelled(labels, WorkloadLabel::Application).and_then(|address| address.split_once('.')).is_some_and(|(app, _)| app == application.as_ref());
+            let same = application(held).is_some_and(|app| names.contains(&app));
             let publishes = held.ports.iter().flatten().filter_map(|port| NonZero::new(port.public_port?)).any(|port| fixed.contains(&port));
             let desired = held.names.iter().flatten().any(|name| self.desired.contains(name.trim_start_matches('/')));
             (same && publishes && !desired && spec.project.runs_currently(held) && has_same_owner(labels, Some(&owner))).then(|| held.id.clone()).flatten()

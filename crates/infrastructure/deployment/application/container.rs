@@ -2,7 +2,7 @@ use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, PortBinding};
 use nonempty_collections::nev;
@@ -65,6 +65,7 @@ pub(super) struct ProcessContainer {
     pub(super) spec: Box<ContainerSpec>,
     pub(super) once: bool,
     pub(super) port: Option<NonZero<u16>>,
+    pub(super) names: BTreeSet<Name>,
 }
 
 impl ProcessContainer {
@@ -151,7 +152,7 @@ impl ProcessContainer {
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).collect();
         let (retention, drain) = release.map_or((Retention::Remove, Duration::ZERO), |_| (Retention::Keep, spec.drain));
         let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, provenance, ..spec });
-        Ok(Self { reference, replica, spec, once, port })
+        Ok(Self { reference, replica, spec, once, port, names: app.names().cloned().collect() })
     }
 }
 

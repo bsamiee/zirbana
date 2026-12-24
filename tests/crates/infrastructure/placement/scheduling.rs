@@ -15,7 +15,7 @@ use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
 use zirbana_placement::scheduling::{Evidence, Limits, Resource};
 use zirbana_placement::selection::Change;
-use zirbana_placement::services::Hosting;
+use zirbana_placement::services::{Hosting, NativeNames};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
@@ -139,7 +139,7 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     let (box_name, web) = (Name::try_new("box")?, Name::try_new("web")?);
     let mut evidence = observed(environment);
     evidence.machines.get_mut(&box_name).ok_or(Failure::Missing("box evidence"))?.available = false;
-    let intent = placed(&definition, environment).map_err(PlanError::Refused)?;
+    let intent = placed(&definition, environment, &NativeNames::default()).map_err(PlanError::Refused)?;
     let initial = intent.schedule(&definition, environment, Change::default(), evidence.clone());
     let unsuitable = |found: &PlacementConflict, name: &Name| matches!(found, PlacementConflict::Unsuitable { workload: refused, machine, .. } if *refused == workload && machine == name);
     let eligible = initial.eligibility(&workload)?.into_iter().map(|(host, bounds)| (host.name().to_string(), bounds)).collect::<BTreeMap<_, _>>();

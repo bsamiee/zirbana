@@ -21,6 +21,7 @@ use zirbana_postgres::installation::{Installation, InvalidSettings};
 
 use crate::catalog::interface;
 use crate::postgres::{MAX_IDENTIFIER_LENGTH, installation};
+use crate::services::NativeNames;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -125,6 +126,8 @@ pub struct BucketPolicy {
 #[display("{name} {delivery}")]
 pub struct MessageBinding {
     pub name: Address,
+    #[serde(rename = "native")]
+    pub native_name: String,
     #[serde(flatten)]
     pub delivery: DeliveryMode,
 }
@@ -198,7 +201,7 @@ pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
     request.queue_role().map_or_else(|| request.address(&app.id, key), |_| Address::from(&app.id).child(Segment::Queue(Label::from(key))))
 }
 
-pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, weight: impl Fn(&App) -> usize) -> (Vec<RequestedShare<'app>>, Vec<Refusal>) {
+pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, (within, native): (&Subject, &NativeNames), weight: impl Fn(&App) -> usize) -> (Vec<RequestedShare<'app>>, Vec<Refusal>) {
     let apps = apps.into_iter().collect_vec();
     let needs = apps.iter().flat_map(|&app| {
         let replicas = if matches!(app.source, Source::Files(_)) { 0 } else { weight(app) };
@@ -222,9 +225,10 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         let senders = postings.iter().filter(|posting| posting.database.is_none() && posting.kept.is_none()).map(|posting| (posting.need.owner(), posting.need.replicas)).collect();
         let outboxes =
             postings.iter().filter(|posting| posting.kept.is_none() || stream).filter_map(|posting| posting.database.clone()).filter(|outbox| *outbox != home).unique_by(ToString::to_string);
+        let native_name = native.resource(&name, ServiceKind::from(need.request));
         let outboxes = outboxes.map(|outbox| (outbox, DeliveryMode::Forwarded(need.app.id.clone()))).collect_vec();
         let deliveries = iter::once((home, DeliveryMode::Stored { retention, partition, size, senders })).chain(outboxes);
-        Some(deliveries.map(|(database, delivery)| (database, [(need, MessageBinding { name: name.clone(), delivery })])).collect_vec())
+        Some(deliveries.map(|(database, delivery)| (database, [(need, MessageBinding { name: name.clone(), native_name: native_name.clone(), delivery })])).collect_vec())
     });
     let mut messages = grouped::<_, _, Vec<_>>(messages.flatten());
     let declared = needs.clone().filter_map(|need| match need.request {
@@ -259,7 +263,7 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         Some((category, owner, requests.into_iter().next()?.0, replicas.into_iter().fold(0, usize::saturating_add), consumers))
     });
     let shares = direct.chain(databases).map(|(kind, owner, share, replicas, consumers)| {
-        let native_name = resource_name(&owner, kind.server());
+        let native_name = native.resource(&owner, kind.server());
         RequestedShare { kind, share: Share { owner, kind: share, native_name, replicas }, consumers }
     });
     let shares = shares.sorted_by(|left, right| (left.kind, &left.share.owner).cmp(&(right.kind, &right.share.owner))).collect_vec();

@@ -90,7 +90,7 @@ impl Change {
         accounts: &Accounts,
         state: &Snapshot,
     ) -> Result<Self, DeploymentError> {
-        let (name, address) = (instance.name(), server_of(instance.name()));
+        let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
         let resource = format!("db-{}", hex::encode(&hmac_sha256::Hash::hash(format!("{backend}/{environment}/{name}").as_bytes())[..12]));
         let major = instance.placed.major.ok_or_else(|| refuse(name, "no supported PostgreSQL major was resolved"))?;
         let team = accounts.database_account(&resource, provider)?;
@@ -281,7 +281,7 @@ pub(crate) async fn share(
     claim: &Claim,
     selected: (&dyn Fn(&Address) -> bool, NonZero<usize>),
 ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
-    let (name, address) = (instance.name(), server_of(instance.name()));
+    let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     unsupported(instance).map_or(Ok(()), |refused| Err(refuse(name, refused.reason)))?;
     let held = claim.state().held(&address)?.ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let team = change.configuration.account(accounts).await?;
@@ -294,8 +294,8 @@ pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot
     recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
 }
 
-pub(crate) async fn release_pools(change: &Change, name: &Name, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
-    let Some(Recorded { identity, owner: Some(owner) }) = state.held(&server_of(name))? else { return Ok(()) };
+pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
+    let Some(Recorded { identity, owner: Some(owner) }) = state.held(&address.child(Segment::Runtime))? else { return Ok(()) };
     let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
     for pool in pools.discover().try_filter(|pool| ready(pool.observed.server == identity.id)).try_collect::<Vec<_>>().await? {
@@ -309,7 +309,7 @@ pub(crate) async fn release_pools(change: &Change, name: &Name, unclaimed: &BTre
 
 pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<Machine>>, offers: &BTreeMap<Name, Offer>, state: &Snapshot) -> Result<(), DeploymentError> {
     let name = instance.name();
-    let prior = configuration(state, &server_of(name))?;
+    let prior = configuration(state, &instance.address().child(Segment::Runtime))?;
     let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting else {
         return prior.is_none().ok_or_else(|| refuse(name, "moving the managed database to a machine requires a data transfer"));
     };
@@ -328,8 +328,6 @@ pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<
     instance.placed.major = Some(major.ok_or_else(|| refuse(name, "the provider listed no available PostgreSQL major"))?);
     Ok(())
 }
-
-pub(crate) fn server_of(name: &Name) -> Address { Address::from(Segment::Instance(name.clone())).child(Segment::Runtime) }
 
 pub(crate) fn is_managed(state: &Snapshot, address: &Address) -> bool {
     state.record(address).is_some_and(|record| record.standing.iter().chain(&record.latest).any(|request| request.work.get("provider").is_some()))

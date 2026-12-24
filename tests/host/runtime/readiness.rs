@@ -52,7 +52,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     let document =
         format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{{"id":"container:search","image":"{image}","keep":{{"ready":{stated}}}}}]}}}}"#, env!("CARGO_PKG_VERSION"));
     let definition = project::Project::from_json(document.as_bytes())?;
-    let resources = resolved(definition.document(), SYSTEM).map_err(super::diagnostics)?;
+    let resources = resolved(definition.document(), SYSTEM, &zirbana_placement::services::NativeNames::default()).map_err(super::diagnostics)?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
     let project = Project::new(NAMESPACE, backend.clone());
     let pinned = PinnedImage::parse(image)?;

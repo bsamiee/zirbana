@@ -4,6 +4,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 use validated::Validated;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
@@ -16,6 +17,7 @@ use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use super::gateway::{Gateway, retained_proxy, serving};
 use super::{LEAVES_WITHIN, LOADS_WITHIN, refused};
 use crate::DeploymentError;
+use crate::record::Identified;
 use crate::release::{Running, evidence};
 use crate::state::Snapshot;
 
@@ -25,6 +27,7 @@ pub(crate) const ROUTES: &str = "routes";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publication {
@@ -32,6 +35,7 @@ pub(crate) struct Publication {
     pub proxy: String,
     pub change: Switch,
     pub routes: Routes,
+    #[serde_as(as = "BTreeMap<Identified<{ Kind::Machine }>, _>")]
     pub backends: BTreeMap<Name, BTreeSet<String>>,
 }
 
@@ -53,13 +57,13 @@ impl Gateway<'_> {
     pub(super) async fn switch(
         &self,
         (proxy, loaded): (&str, Option<&LoadedConfiguration>),
-        (owner, routes, backends): (&Address, Routes, BTreeMap<Name, BTreeSet<String>>),
+        (file, routes, backends): (&str, Routes, BTreeMap<Name, BTreeSet<String>>),
         Published { standing, open }: Published,
         record: impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>,
         (drain_for, bound): (Duration, NonZero<usize>),
     ) -> Result<Publication, DeploymentError> {
-        let (file, serving) = (file(owner), serving(self.docker, proxy));
-        let installed = serving.installed(&file).await?.unwrap_or_default();
+        let serving = serving(self.docker, proxy);
+        let installed = serving.installed(file).await?.unwrap_or_default();
         let is_wanted = |held: &Publication| (&held.gateway, held.proxy.as_str(), &held.routes, &held.backends) == (self.owner, proxy, &routes, &backends);
         let is_served = open.is_none() && installed == routes && loaded.is_some_and(|loaded| routes.are_loaded(loaded));
         if let Some(held) = standing.filter(|held| is_served && is_wanted(held)) {
@@ -68,7 +72,7 @@ impl Gateway<'_> {
         let publication = match open.filter(|held| held.gateway == *self.owner) {
             Some(held) if is_wanted(&held) && (installed == routes || installed == held.change.previous) => held,
             earlier => {
-                let prepared = serving.prepare(&file, &routes).await?;
+                let prepared = serving.prepare(file, &routes).await?;
                 let change = match earlier {
                     Some(held) => Switch { previous: held.change.previous, ..prepared },
                     None => prepared,
@@ -106,13 +110,20 @@ impl Gateway<'_> {
     }
 }
 
-fn file(owner: &Address) -> String { owner.to_string().replace([':', '/'], "-") }
+pub(crate) fn file(owner: &Address, published: &[(Address, Publication)]) -> String {
+    let current = published.iter().find(|(held, _)| held == owner).map(|(_, held)| held.change.file.clone());
+    let stem = owner.to_string().replace([':', '/'], "-");
+    current.unwrap_or_else(|| {
+        let taken = published.iter().map(|(_, held)| held.change.file.as_str()).collect::<BTreeSet<_>>();
+        (1..=taken.len()).rev().map(|index| format!("{stem}-{index}")).chain([stem.clone()]).rfind(|name| !taken.contains(name.as_str())).unwrap_or(stem)
+    })
+}
 
 pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<(), DeploymentError> {
     let gateway = Gateway::new(docker, project, machine);
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
-    for owner in published(state, machine)? {
-        gateway.switch((&proxy, None), (&owner, Routes::default(), BTreeMap::new()), Published::default(), async |_| Ok(()), (LEAVES_WITHIN, crate::host::processors())).await?;
+    for file in published(state, machine)? {
+        gateway.switch((&proxy, None), (&file, Routes::default(), BTreeMap::new()), Published::default(), async |_| Ok(()), (LEAVES_WITHIN, crate::host::processors())).await?;
     }
     Ok(())
 }
@@ -132,8 +143,8 @@ pub(crate) fn publications(state: &Snapshot) -> Result<Vec<(Address, Publication
     held.filter_map(Result::transpose).collect()
 }
 
-fn published(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> Result<BTreeSet<Address>, DeploymentError> {
-    Ok(publications(state)?.into_iter().filter(|(_, held)| held.gateway == *on && !held.is_empty()).map(|(owner, _)| owner).collect())
+fn published(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> Result<BTreeSet<String>, DeploymentError> {
+    Ok(publications(state)?.into_iter().filter(|(_, held)| held.gateway == *on && !held.is_empty()).map(|(_, held)| held.change.file).collect())
 }
 
 pub(crate) fn retained_backends(state: &Snapshot) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> { Ok(grouped(publications(state)?.into_iter().flat_map(|(_, held)| held.backends))) }

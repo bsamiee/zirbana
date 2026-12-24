@@ -7,7 +7,7 @@ use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::Address;
 use zirbana_docker::projects::plan::{Change, Plan, Progress, Resource, Run, Step};
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
@@ -32,6 +32,7 @@ pub(crate) struct Operations {
     pub(crate) plan: Plan,
     pub(crate) servers: Vec<(Name, InstalledServer)>,
     pub(crate) volumes: Vec<ServiceVolume>,
+    pub(crate) instances: BTreeMap<Name, Address>,
     pub(crate) units: BTreeMap<String, Address>,
     pub(crate) unread: Vec<(Address, DeploymentError)>,
 }
@@ -57,15 +58,16 @@ impl Operations {
     pub(crate) fn of(mut self, is_included: impl Fn(&Address) -> bool) -> Self {
         let is_kept = |change: &Change| change.resources().iter().filter_map(|resource| self.units.get(resource.name())).all(&is_included);
         self.plan.steps.retain(|step| is_kept(&step.change));
-        self.servers.retain(|(instance, _)| is_included(&Segment::Instance(instance.clone()).into()));
-        self.volumes.retain(|volume| is_included(&Segment::Instance(volume.instance.clone()).into()));
+        self.instances.retain(|_, address| is_included(address));
+        self.servers.retain(|(instance, _)| self.instances.contains_key(instance));
+        self.volumes.retain(|volume| self.instances.contains_key(&volume.instance));
         self.unread.retain(|(owner, _)| is_included(owner));
         self.units.retain(|_, owner| is_included(owner));
         self
     }
 
     fn separated(self) -> (Plan, Vec<Group>) {
-        let Self { plan, mut servers, mut volumes, units, mut unread } = self;
+        let Self { plan, mut servers, mut volumes, instances, units, mut unread } = self;
         let (images, changing): (BTreeMap<_, _>, Vec<_>) = plan.steps.into_iter().partition_map(|step| match step.change {
             Change::Pull(image) => Either::Left((image.reference.clone(), image)),
             change => Either::Right(Step { change, needs: step.needs }),
@@ -88,7 +90,8 @@ impl Operations {
         let idle = units.values().chain(unread.iter().map(|(owner, _)| owner)).filter(|owner| !started.contains(owner)).cloned().collect::<BTreeSet<_>>();
         let separate = joined.into_iter().map(|(_, owners, steps)| (owners, steps)).chain(idle.into_iter().map(|owner| (BTreeSet::from([owner]), Vec::new())));
         let groups = separate.map(|(owners, steps)| {
-            let is_owned = |instance: &Name| owners.contains(&Segment::Instance(instance.clone()).into());
+            let instances = instances.iter().filter(|(_, address)| owners.contains(address)).map(|(name, address)| (name.clone(), address.clone())).collect::<BTreeMap<_, _>>();
+            let is_owned = |instance: &Name| instances.contains_key(instance);
             let needed = steps.iter().flat_map(|step| step.needs.iter().map(Resource::name)).collect::<BTreeSet<_>>();
             let pulled = images.iter().filter(|(reference, _)| needed.contains(reference.as_str())).map(|(_, image)| Step { change: Change::Pull(image.clone()), .. });
             let pulled = Plan { steps: pulled.collect() };
@@ -96,6 +99,7 @@ impl Operations {
                 plan: Plan { steps: pulled.steps.into_iter().chain(steps).collect() },
                 servers: servers.extract_if(.., |(instance, _)| is_owned(instance)).collect(),
                 volumes: volumes.extract_if(.., |volume| is_owned(&volume.instance)).collect(),
+                instances: instances.clone(),
                 units: units.iter().filter(|(_, owner)| owners.contains(owner)).map(|(unit, owner)| (unit.clone(), owner.clone())).collect(),
                 unread: unread.extract_if(.., |(owner, _)| owners.contains(owner)).collect(),
             };
@@ -121,12 +125,12 @@ pub(crate) async fn start(
     let (drawn, refused, prepare, record) = (&drawn, &refused, &prepare, &record);
     let started = join_all(groups.into_iter().map(async |Group { owners, mut operations }| {
         let (mut held, mut taken) = (drawn.clone(), refused.clone());
-        let instances = owners.iter().filter_map(|owner| if let [Segment::Instance(name)] = owner.segments() { Some(name) } else { None }).collect::<Vec<_>>();
+        let instances = operations.instances.clone();
         let (changed, failures, withheld) = loop {
             let changed = operations.plan.steps.iter().filter(|step| is_changing(step)).flat_map(|step| step.change.resources());
             let changed = changed.filter_map(|resource| operations.units.get(resource.name())).cloned().collect::<BTreeSet<_>>();
             let Progress { failed, withheld, .. } = docker.advance_plan(project, core::mem::take(&mut operations.plan), bound).await;
-            let pending = instances.iter().filter_map(|name| held.instances.get(*name)).flat_map(|instance| instance.ports.values()).collect::<BTreeSet<_>>();
+            let pending = instances.keys().filter_map(|name| held.instances.get(name)).flat_map(|instance| instance.ports.values()).collect::<BTreeSet<_>>();
             let occupied = failed.iter().map(|(_, error)| match error {
                 DockerError::PortAllocated { port, .. } if pending.contains(port) && !taken.contains(port) => Some(*port),
                 _ => None,
@@ -146,7 +150,7 @@ pub(crate) async fn start(
             let stored = held.instances.get(&volume.instance);
             stored
                 .is_some_and(|stored| stored.volume_created_at.is_some() && stored.postgres.as_deref() == volume.postgres.as_ref() && (volume.postgres.is_none() || stored.system_identifier.is_some()))
-                && !changed.contains(&Segment::Instance(volume.instance.clone()).into())
+                && !instances.get(&volume.instance).is_some_and(|address| changed.contains(address))
         };
         let volumes = volumes.into_iter().filter(|volume| !is_recorded(volume)).collect::<Vec<_>>();
         let is_complete = failures.is_empty();
@@ -155,14 +159,14 @@ pub(crate) async fn start(
         let mut failures = failures.into_iter().map(|(resource, error)| (owner(&resource), error.into())).chain(left).collect::<Vec<_>>();
         failures.extend(unread.into_iter().map(|(address, error)| (Some(address), error)));
         for (instance, installed) in &servers {
-            let address = Address::from(Segment::Instance(instance.clone()));
-            if failures.iter().all(|(failed, _)| failed.as_ref() != Some(&address)) {
+            let Some(address) = instances.get(instance) else { continue };
+            if failures.iter().all(|(failed, _)| failed.as_ref() != Some(address)) {
                 let reloaded = async { Ok::<_, DeploymentError>(ServiceTarget { docker, project, stored: held.stored(instance)?, bound }.postgres()?.reload(&installed.configuration()).await?) };
-                failures.extend(reloaded.await.err().map(|error| (Some(address), error)));
+                failures.extend(reloaded.await.err().map(|error| (Some(address.clone()), error)));
             }
         }
-        failures.extend(record_volumes(docker, &mut held, volumes, bound, is_complete).await);
-        for name in instances {
+        failures.extend(record_volumes(docker, (&mut held, &instances), volumes, bound, is_complete).await);
+        for name in instances.keys() {
             if let Some(instance) = held.instances.get(name) {
                 record(name, instance).await?;
             }
@@ -175,7 +179,7 @@ pub(crate) async fn start(
     DeploymentError::all(started.await.into_iter().filter_map(Result::err))
 }
 
-async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<ServiceVolume>, bound: NonZero<usize>, complete: bool) -> Vec<(Option<Address>, DeploymentError)> {
+async fn record_volumes(docker: &Docker, (record, instances): (&mut Record, &BTreeMap<Name, Address>), volumes: Vec<ServiceVolume>, bound: NonZero<usize>, complete: bool) -> Vec<(Option<Address>, DeploymentError)> {
     let held = &*record;
     let observing = stream::iter(volumes)
         .map(async |ServiceVolume { instance, unit, postgres }| {
@@ -209,7 +213,7 @@ async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<Servi
             row.postgres = postgres.map(Box::new);
             Ok(())
         });
-        written.err().map(|error| (Some(Segment::Instance(instance).into()), error))
+        written.err().map(|error| (instances.get(&instance).cloned(), error))
     });
     recorded.collect()
 }

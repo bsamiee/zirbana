@@ -14,7 +14,7 @@ use zirbana::app::source::Source;
 use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, LOCAL, Segment};
+use zirbana::reference::{Address, LOCAL};
 use zirbana::{container, literal};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
@@ -136,7 +136,8 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     pub(crate) async fn declared(document: &'run Document, host: &'run Host, lifetime: Lifetime, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
-        let resources = local_resources(document)?;
+        let recorded = local(host, &checkout(&document.backend, &host.root), document).await?;
+        let resources = local_resources(document, &recorded.native())?;
         let daemons = located(&Machine::Local, &host.path, resources.daemons, None, bound).await?;
         Ok(Self::new(document, host, Resources { daemons, ..resources }, lifetime, bound))
     }
@@ -197,7 +198,7 @@ impl<'run> LocalEnvironment<'run> {
         let (observed, containers) = match guest::observe(home).await? {
             Some((docker, daemon)) => {
                 let observed = docker.observe_project(project, *bound).await?;
-                let record = local(host, project, &document.backend).await?.contents.record;
+                let record = local(host, project, document).await?.contents.record;
                 let (_, _, operations) = self.changes(&services, (&docker, &daemon), observed.clone(), record, &services.reserved_ports()).await?;
                 (Some(observed), Some(operations.plan))
             }
@@ -211,7 +212,7 @@ impl<'run> LocalEnvironment<'run> {
 
     pub(crate) async fn start(&self) -> Result<(Plan, Result<Session, DeploymentError>), DeploymentError> {
         let services = self.services().await?;
-        let store = ClaimStore::checkout(self.host, &self.project, &self.document.backend);
+        let store = ClaimStore::checkout(self.host, &self.project, self.document);
         let _holding = self.host.register(&self.project).await?;
         let claim = store.open(&literal!(Name, LOCAL), zirbana_state::Scope::everything(), &self.host.claimant("run the local environment")).await?;
         let started = Box::pin(self.converge(&services, &claim)).await;
@@ -292,7 +293,7 @@ impl<'run> LocalEnvironment<'run> {
             }
             observed_plan.lock().unwrap_or_else(PoisonError::into_inner).observe_local(&observed);
             let (record, replaced, operations) = self.changes(services, (docker, daemon), observed, claim.state().contents.record.clone(), refused).await?;
-            let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&Segment::Instance((*name).clone()).into())));
+            let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = |state: &mut crate::state::Snapshot| {
                 state.contents.record.instances.extend(drawn);

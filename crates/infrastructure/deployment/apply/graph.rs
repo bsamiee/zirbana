@@ -13,8 +13,8 @@ use zirbana::hosting::ServiceKind;
 use zirbana::machine::{Asset, Capacity};
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana::route::Visibility;
+use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
+use zirbana::route::{Route, Visibility};
 use zirbana_costs::prices::Price;
 use zirbana_docker::Project;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface};
@@ -243,7 +243,7 @@ impl<'plan> Planning<'plan> {
                 let price = self.inventory.machines.get(name).and_then(|machine| charges(&machine.observed.as_ref()?.offer.prices));
                 if matches!(action, Action::Create | Action::Adopt) { (Interruption::None, DataEffect::None, price) } else { (Interruption::Service, DataEffect::Retained, price) }
             }
-            ([Segment::Instance(name), Segment::Runtime], action) if self.inventory.managed.contains_key(name) => {
+            ([Segment::Instance(_), Segment::Runtime], action) if let Some(name) = self.placement.instance(&change.address).map(Instance::name).filter(|name| self.inventory.managed.contains_key(*name)) => {
                 let price = self.inventory.databases.get(name).and_then(|offer| charges(&offer.prices));
                 if action == Action::Create { (Interruption::None, DataEffect::None, price) } else { (Interruption::Connections, DataEffect::Retained, price) }
             }
@@ -302,7 +302,10 @@ impl<'plan> Planning<'plan> {
     pub(crate) fn units(&self, address: &Address) -> BTreeSet<String> {
         match address.segments() {
             [Segment::Container(name)] => BTreeSet::from([self.project.container_name(name)]),
-            [Segment::Instance(name), Segment::Runtime] => [None, Some(POOLER)].into_iter().filter_map(|role| unit(self.project, name, role).ok()).collect(),
+            [Segment::Instance(_), Segment::Runtime] => {
+                let name = self.placement.instance(address).map(Instance::name);
+                name.into_iter().flat_map(|name| [None, Some(POOLER)].map(|role| unit(self.project, name, role).ok())).flatten().collect()
+            }
             [Segment::App(app), Segment::Process(process)] => {
                 let run = self.placement.processes.iter().find(|run| run.process.app.name() == app && run.process.process == *process && !run.trigger.is_task());
                 let copies = run.into_iter().flat_map(|run| run.on.values().into_iter()).copied().max();
@@ -333,9 +336,11 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn running_apps(&self) -> BTreeMap<Name, BTreeSet<Name>> {
         let observed = self.machines.iter().filter_map(|(on, reached)| Some((on, &reached.engine.as_ref()?.2.listed)));
-        let held = observed.flat_map(|(on, listed)| listed.iter().filter(|held| self.project.runs_currently(held)).filter_map(move |held| Some((application(held)?.parse().ok()?, [on.clone()]))));
+        let held = observed.flat_map(|(on, listed)| listed.iter().filter(|held| self.project.runs_currently(held)).filter_map(move |held| Some((self.current(application(held)?), [on.clone()]))));
         grouped(held)
     }
+
+    pub(crate) fn current(&self, app: Name) -> Name { self.document.apps.iter().find(|declared| declared.names().any(|name| *name == app)).map_or(app, |declared| declared.id.name().clone()) }
 
     pub(crate) fn leaving(&self) -> Result<BTreeSet<Name>, DeploymentError> {
         let Some(gateway) = &self.gateway else { return Ok(BTreeSet::new()) };
@@ -536,13 +541,13 @@ impl<'plan> Planning<'plan> {
                 };
                 changes.workload(share.owner.clone(), [], self.work(&share.owner, work)).part_of = Some(address.clone());
                 for message in share.kind.messages().filter(|message| message.name != share.owner) {
-                    changes.workload(message.name.clone(), [share.owner.clone()], json!({ "in": share.owner, "delivery": message.delivery }));
+                    changes.workload(message.name.clone(), [share.owner.clone()], json!({ "name": message.native_name, "in": share.owner, "delivery": message.delivery }));
                 }
             }
         }
         for container in self.placement.resources.containers.iter().filter(|container| self.includes(&(&container.id).into())) {
             let address = Address::from(&container.id);
-            let work = stated(container, &["id", "env", "image"])?;
+            let work = stated(container, &["id", "env", "image", "aliases", "protect"])?;
             changes.workload(address.clone(), [], self.work(&address, work)).part_of = Some(machine(container.on.name(), Some(Segment::Services)));
         }
         Ok(())
@@ -552,7 +557,7 @@ impl<'plan> Planning<'plan> {
         for name in self.named.machines.iter().map(|machine| machine.id.name()) {
             changes.add(machine(name, Some(Segment::Daemons)), Action::Check, [machine(name, Some(Segment::Services))]);
         }
-        let declared = self.placement.resources.daemons.iter().map(|daemon| Ok((Address::from(&daemon.id), daemon.on.name().clone(), stated(daemon, &["id", "env"])?)));
+        let declared = self.placement.resources.daemons.iter().map(|daemon| Ok((Address::from(&daemon.id), daemon.on.name().clone(), stated(daemon, &["id", "env", "aliases", "protect"])?)));
         let kept = self
             .works
             .iter()
@@ -678,7 +683,7 @@ impl<'plan> Planning<'plan> {
             let publication = owner.child(Segment::Ingress);
             let processes = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] if owner.segments() == segments.get(..1).unwrap_or_default()));
             let is_replaced = processes.iter().any(|process| changes.ordered.get(process).is_some_and(|change| change.action.is_change()));
-            let stated = routes.iter().map(|route| (route.address.fqdn.to_string(), &route.route)).collect::<Vec<_>>();
+            let stated = routes.iter().map(|route| (route.address.fqdn.to_string(), Route { options: ResourceOptions::default(), ..route.route.clone() })).collect::<Vec<_>>();
             let (needs, work) = (processes.into_iter().chain([proxy.clone()]).collect::<Vec<_>>(), json!({ "routes": stated }));
             let served = if owner.kind() == Kind::Container { changes.tracked(publication.clone(), needs, work) } else { changes.workload(publication.clone(), needs, work) };
             if is_replaced {

@@ -34,6 +34,7 @@ use crate::release::{Running, containers, images, kept};
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, start};
 use crate::services::{Services, record_instance};
+use crate::storage::refused;
 use crate::suppliers::expected;
 use crate::{DeploymentError, continuity, worker};
 
@@ -227,7 +228,7 @@ impl<'run> Deploying<'run> {
             observed.retain_others = !self.planning.is_complete();
             let (mut record, refused) = services.credentials(self.claim.state().contents.record.clone(), &observed);
             let is_drawn = |instance: &Name| {
-                let address = Segment::Instance(instance.clone()).into();
+                let address = services.address(instance);
                 owners.is_none_or(|owners| owners.contains(&address)) && refused.iter().all(|(owner, _)| *owner != address)
             };
             let mut unavailable = published(&observed.containers);
@@ -334,7 +335,7 @@ impl<'run> Deploying<'run> {
         let kept = kept(&state)?;
         let containers = containers(&kept, name);
         let listed = docker.project_containers(project).await?;
-        let is_ours = |held: &&ContainerSummary| application(held).and_then(|app| app.parse::<Name>().ok()).is_some_and(|app| self.planning.includes(&Segment::App(app).into()));
+        let is_ours = |held: &&ContainerSummary| application(held).is_some_and(|app| self.planning.includes(&Segment::App(self.planning.current(app)).into()));
         let unused = listed.iter().filter(|held| is_ours(held) && project.retains(held)).filter_map(|held| held.id.as_deref()).filter(|id| !containers.contains(id));
         let removed = stream::iter(unused).map(|id| docker.remove_owned(project, id)).buffer_unordered(self.bound.get()).filter_map(async |removed| removed.err()).collect::<Vec<_>>().await;
         DeploymentError::all(removed.into_iter().map(DeploymentError::from))?;
@@ -346,8 +347,9 @@ impl<'run> Deploying<'run> {
 
     // --- [DATABASES]
 
-    pub(super) async fn database(&self, name: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
-        let instance = self.placement.resources.instances.iter().find(|instance| instance.name() == name).ok_or_else(|| PlanError::unrecorded(name))?;
+    pub(super) async fn database(&self, address: &Address, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+        let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
+        let name = instance.name();
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
         if let Hosting::Machine { on, .. } = &instance.placed.hosting {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
@@ -359,13 +361,14 @@ impl<'run> Deploying<'run> {
         Ok(())
     }
 
-    pub(super) async fn release_shares(&self, name: &Name) -> Result<(), DeploymentError> {
-        let instance = self.placement.resources.instances.iter().find(|instance| instance.name() == name).ok_or_else(|| PlanError::unrecorded(name))?;
+    pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
+        let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
+        let name = instance.name();
         match (&instance.placed.hosting, self.plan.inventory().and_then(|inventory| inventory.managed.get(name))) {
             (Hosting::Machine { on, .. }, _) => self.contents(on.name(), name, true, |_, _| ()).await,
             (Hosting::Provider(_), Some(change)) => {
                 let state = self.claim.state();
-                crate::hosted::release_pools(change, name, &crate::hosted::unclaimed(instance, &state), &self.operator.accounts, &state).await
+                crate::hosted::release_pools(change, address, &crate::hosted::unclaimed(instance, &state), &self.operator.accounts, &state).await
             }
             (Hosting::Provider(_), None) => Ok(()),
         }

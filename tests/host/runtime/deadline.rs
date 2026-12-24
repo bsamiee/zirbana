@@ -55,7 +55,7 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
                 }] }
             });
             let definition = Project::from_json(&serde_json::to_vec(&declaration)?)?;
-            let assessed = resolved(definition.document(), SYSTEM).map_err(super::diagnostics)?;
+            let assessed = resolved(definition.document(), SYSTEM, &zirbana_placement::services::NativeNames::default()).map_err(super::diagnostics)?;
             let seen = docker.observe_project(&project, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
             let [container] = assessed.containers.as_slice() else { return Err(io::Error::other("expected the declared cache container").into()) };
             let spec = declared(&project, container, gateway, &image, instant, (&seen.containers, records))?;

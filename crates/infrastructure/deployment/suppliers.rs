@@ -18,6 +18,7 @@ use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
+use crate::record::Deployed;
 use crate::state::{Claim, Snapshot};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
@@ -132,7 +133,11 @@ impl Suppliers<'_> {
                 state.records.retain(|held, _| held == address || !address.contains(held));
                 match address.segments() {
                     [Segment::Machine(machine)] => drop(state.contents.hosts.remove(machine)),
-                    [Segment::Instance(name), Segment::Runtime] if !state.contents.volumes.contains_key(name) => drop(state.contents.record.instances.remove(name)),
+                    [Segment::Instance(_), Segment::Runtime] => {
+                        let Deployed { volumes, record, .. } = &mut state.contents;
+                        let removed = record.instances.keys().filter(|name| !volumes.contains_key(*name) && address.parent() == Some(record.address(name))).cloned().collect::<Vec<_>>();
+                        removed.iter().for_each(|name| drop(record.instances.remove(name)));
+                    }
                     _ => (),
                 }
                 Ok(())

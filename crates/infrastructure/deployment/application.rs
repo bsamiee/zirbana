@@ -191,11 +191,11 @@ fn has_ended(held: &ContainerInspectResponse) -> bool {
     matches!(policy, None | Some(RestartPolicyNameEnum::NO | RestartPolicyNameEnum::EMPTY)) && started && !is_running(held) && !is_completed(held)
 }
 
-pub(crate) async fn finish((docker, project): (&Docker, &Project), app: &Name, launched: &[&Launch], observed: &Observation, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+pub(crate) async fn finish((docker, project): (&Docker, &Project), names: &BTreeSet<Name>, launched: &[&Launch], observed: &Observation, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let handovers = stream::iter(launched.iter().filter(|launch| launch.predecessor.is_some())).map(async |launch| docker.settle(project, &launch.name, Handover::Archive).await);
     let failures = handovers.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await;
     DeploymentError::all(failures.into_iter().map(DeploymentError::from))?;
-    let running = observed.listed.iter().filter(|held| application(held) == Some(app.as_ref()));
+    let running = observed.listed.iter().filter(|held| application(held).is_some_and(|app| names.contains(&app)));
     retire(docker, project, launched, running, true, bound).await
 }
 
@@ -210,7 +210,7 @@ pub(crate) async fn withdraw((docker, project): (&Docker, &Project), names: &[St
     DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err))
 }
 
-pub(crate) fn application(held: &ContainerSummary) -> Option<&str> { labelled(held.labels.as_ref(), WorkloadLabel::Application)?.split_once('.').map(|(app, _)| app) }
+pub(crate) fn application(held: &ContainerSummary) -> Option<Name> { ProcessReference::from_hostname(labelled(held.labels.as_ref(), WorkloadLabel::Application)?).ok().map(|process| process.app.name().clone()) }
 
 async fn retire<'held>(
     docker: &Docker,

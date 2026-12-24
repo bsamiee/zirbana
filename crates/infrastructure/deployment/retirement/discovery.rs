@@ -36,13 +36,14 @@ pub(super) struct Inputs<'definition> {
 impl<'definition> Inputs<'definition> {
     pub(super) async fn read(run: &Run, document: &'definition Document, environment: &Name, host: &'definition Host, selection: &Selection) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
+        let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
         let desired = match (selection, named.machines.as_slice()) {
             (Selection::Obsolete { .. }, []) if !named.routes.is_empty() || !named.daemons.is_empty() =>
                 return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
             (Selection::Obsolete { .. }, []) if named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty() => Desired::default(),
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
-                let placed = crate::plan::placement(document, named)?;
+                let placed = crate::plan::placement(document, named, &operator.state().await?.native())?;
                 let published = placed.routes.iter().filter(|route| matches!(selection, Selection::Obsolete { .. }) && route.route.visibility == Visibility::Public);
                 Desired {
                     applications: placed.processes.into_iter().map(|placed| placed.process).collect(),
@@ -53,7 +54,6 @@ impl<'definition> Inputs<'definition> {
                 }
             }
         };
-        let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
         Ok(Self { named, operator, desired })
     }
 }

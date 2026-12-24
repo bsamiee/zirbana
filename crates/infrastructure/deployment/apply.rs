@@ -81,8 +81,8 @@ struct Deploying<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn access(operator: &Operator<'_>, named: &Environment, bound: NonZero<usize>) -> Result<(BTreeMap<Name, Result<servers::Access, DeploymentError>>, Snapshot), DeploymentError> {
-    let state = operator.state().await?;
+pub(crate) async fn access(operator: &Operator<'_>, named: &Environment, state: Result<Snapshot, DeploymentError>, bound: NonZero<usize>) -> Result<(BTreeMap<Name, Result<servers::Access, DeploymentError>>, Snapshot), DeploymentError> {
+    let state = state?;
     let connections = operator.connections(named);
     let reached = stream::iter(named.machines.iter().filter(|machine| machine.uses_ssh()))
         .map(async |machine| {
@@ -282,8 +282,8 @@ impl Deploying<'_> {
             [Segment::Machine(name), Segment::Release] => step.bounded(Box::pin(self.finish_containers(name))).await?,
             [Segment::Machine(name), Segment::Ingress] if step.change.action != Action::Remove => step.bounded(Box::pin(self.open_gateway(name))).await?,
             [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address)).await?,
-            [Segment::Instance(name)] => step.bounded(self.database(name, step)).await?,
-            [Segment::Instance(name), Segment::Release] => step.bounded(Box::pin(self.release_shares(name))).await?,
+            [Segment::Instance(_)] => step.bounded(self.database(address, step)).await?,
+            [Segment::Instance(_), Segment::Release] => step.bounded(Box::pin(self.release_shares(address))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
             [Segment::App(name), Segment::Ingress] => step.bounded(Box::pin(self.publish_app(name))).await?,
             _ if step.change.recorded || matches!(address.segments(), [Segment::Network(_), ..]) => return self.supply(step).await,

@@ -13,8 +13,8 @@ use rustix::io::Errno;
 use rustix::net::sockopt::set_socket_reuseaddr;
 use rustix::net::{SocketAddrAny, SocketType, bind};
 use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
 use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::machine::Asset;
@@ -23,6 +23,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Route;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
+use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::record::Record as Requests;
 
@@ -31,14 +32,25 @@ use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
+#[derive(Debug)]
+pub(crate) struct Identified<const KIND: Kind>;
+
+impl<const KIND: Kind> SerializeAs<Name> for Identified<KIND> {
+    fn serialize_as<S: Serializer>(source: &Name, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&format_args!("{KIND}:{source}")) }
+}
+
+impl<'de, const KIND: Kind> DeserializeAs<'de, Name> for Identified<KIND> {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Name, D::Error> { Id::<KIND>::deserialize(deserializer).map(|id| id.name().clone()) }
+}
+
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Deployed {
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde_as(as = "MapPreventDuplicates<Identified<{ Kind::Machine }>, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<Name, String>,
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
+    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, Identified<{ Kind::Machine }>>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub volumes: BTreeMap<Name, Name>,
     #[serde(skip_serializing_if = "Record::is_empty")]
@@ -51,9 +63,8 @@ impl Deployed {
     pub(crate) fn split(self) -> BTreeMap<Address, Self> {
         let Self { hosts, volumes, record, declared } = self;
         let hosts = hosts.into_iter().map(|(name, held)| (Segment::Machine(name.clone()).into(), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
-        let volumes = volumes.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
-        let instances =
-            record.instances.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
+        let volumes = volumes.into_iter().map(|(name, held)| (record.address(&name), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() })).collect::<Vec<_>>();
+        let instances = record.instances.into_iter().map(|(name, held)| (held.address(&name), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
         let environment = Self { declared, ..Self::default() };
         hosts.chain(volumes).chain(instances).chain([(Segment::Release.into(), environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
@@ -105,20 +116,32 @@ impl Record {
     #[must_use]
     pub const fn is_empty(&self) -> bool { self.instances.is_empty() }
 
+    pub(crate) fn address(&self, name: &Name) -> Address { self.instances.get(name).map_or_else(|| Segment::Instance(name.clone()).into(), |held| held.address(name)) }
+
+    pub(crate) fn native(&self) -> NativeNames {
+        let owned = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?)));
+        let instances = owned.clone().flat_map(|(name, held)| match &held.declared {
+            Some(id) => vec![(id.into(), name.clone())],
+            None => held.shares.values().map(|owner| (owner.clone(), name.clone())).collect(),
+        });
+        let resources = owned.flat_map(|(_, held)| held.shares.iter().map(|(native, owner)| (owner.clone(), native.clone())));
+        NativeNames { instances: instances.collect(), resources: resources.collect() }
+    }
+
     pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
         self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
     }
 
     pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> (Self, Vec<(Address, RecordError)>) {
+        let is_durable = |category, engine| requirements(category, engine).is_some_and(|service| service.volume.is_some());
         let placed = placed.into_iter().collect::<Vec<_>>();
-        let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?))).collect::<BTreeMap<_, _>>();
+        let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?))).collect::<BTreeMap<_, _>>();
         let holders = stored.iter().flat_map(|(&name, held)| held.shares.values().map(move |owner| (owner, name))).collect::<BTreeMap<_, _>>();
         let refused = placed.iter().filter_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
-            let identity = (instance.category, requested, instance.declared().is_some());
             let changed = held
-                .filter(|held| (held.category, held.engine, held.declared) != identity)
-                .map(|Ownership { category, engine, declared, .. }| format!("{name} already belongs to a {} {engine} instance of {category}", if *declared { "declared" } else { "derived" }));
+                .filter(|held| (held.category, held.engine, held.declared.as_ref()) != (instance.category, requested, instance.declared()))
+                .map(|Ownership { category, engine, declared, .. }| format!("{name} already belongs to a {} {engine} instance of {category}", if declared.is_some() { "declared" } else { "derived" }));
             let claimed = instance.shares.iter().flat_map(|share| {
                 let (native_name, owner) = (&share.native_name, &share.owner);
                 let taken = held.and_then(|held| held.shares.get(native_name)).filter(|&held| held != owner).map(|held| format!("{name}/{native_name} belongs to {held}, requested by {owner}"));
@@ -129,13 +152,10 @@ impl Record {
         });
         let refused = refused.collect::<Vec<_>>();
         let accepted = placed.into_iter().filter(|(instance, _)| refused.iter().all(|(address, _)| *address != instance.address()));
-        accepted.filter(|(instance, engine)| requirements(instance.category, *engine).is_some_and(|service| service.volume.is_some())).for_each(|(instance, engine)| {
-            let ownership = self
-                .instances
-                .entry(instance.name().clone())
-                .or_default()
-                .ownership
-                .get_or_insert_with(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared().is_some(), shares: BTreeMap::new() }));
+        accepted.for_each(|(instance, engine)| {
+            let held = &mut self.instances.entry(instance.name().clone()).or_default().ownership;
+            let earlier = held.take_if(|held| is_durable(held.category, held.engine));
+            let ownership = held.insert(earlier.unwrap_or_else(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared().cloned(), shares: BTreeMap::new() })));
             ownership.shares.extend(instance.shares.iter().map(|share| (share.native_name.clone(), share.owner.clone())));
         });
         (self, refused)
@@ -148,7 +168,7 @@ impl Record {
 pub struct Ownership {
     category: ServiceKind,
     engine: ServiceEngine,
-    declared: bool,
+    declared: Option<Id<{ Kind::Instance }>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     shares: BTreeMap<String, Address>,
 }
@@ -171,6 +191,8 @@ pub struct Instance {
 }
 
 impl Instance {
+    fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
+
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
         match (observed.map(created), self.volume_created_at) {

@@ -32,7 +32,7 @@ pub enum Connection<'share> {
     Database { native_name: &'share str, password: &'share SecretString, reader: &'share SecretString },
     Prefix { native_name: &'share str, password: &'share SecretString },
     Bucket { native_name: &'share str, id: &'share SecretString, secret: &'share SecretString },
-    Queue { name: &'share Address, role: &'share Address, database: &'share Address, password: &'share SecretString },
+    Queue { name: &'share str, role: &'share str, database: &'share str, password: &'share SecretString },
     Stream { native_name: &'share str, app: &'share Name, password: &'share SecretString },
 }
 
@@ -117,35 +117,32 @@ pub struct ServiceBinding<'instance, P> {
     queue: Option<QueueBinding>,
 }
 
-impl<'instance, P> ServiceBinding<'instance, P> {
+impl<P> ServiceBinding<'_, P> {
     #[must_use]
-    pub fn credential_name(&self) -> Cow<'instance, str> {
-        self.queue.as_ref().map_or(Cow::Borrowed(self.share.native_name.as_str()), |queue| Cow::Owned(resource_name(&queue.role, ServiceKind::RelationalDatabase)))
-    }
+    pub fn credential_name(&self) -> &str { self.queue.as_ref().and_then(|queue| queue.role.as_deref()).unwrap_or(&self.share.native_name) }
 
     fn connection<'held>(&'held self, app: &'held App, request: &Request, credentials: &BTreeMap<&str, Credential<'held>>) -> Result<Connection<'held>, PlanError> {
         let (login, native_name) = (self.credential_name(), self.share.native_name.as_str());
-        let absent = |role: &str| PlanError::unconnected(service(self.instance.name()), format!("holds no credential for `{role}`"));
+        let absent = |role: &str| PlanError::unconnected(Subject::from(self.instance.address()), format!("holds no credential for `{role}`"));
         let password = |role: &str| match credentials.get(role) {
             Some(Credential::Password(password)) => Ok(*password),
             _ => Err(absent(role)),
         };
-        match (request, &self.queue, credentials.get(login.as_ref())) {
-            (Request::Postgres(_), ..) => Ok(Connection::Database { native_name, password: password(&login)?, reader: password(&engine_role(native_name, EngineRole::Reader))? }),
-            (Request::Cache(_) | Request::Kv(_), ..) => Ok(Connection::Prefix { native_name, password: password(&login)? }),
-            (Request::Stream(_), ..) => Ok(Connection::Stream { native_name, app: app.id.name(), password: password(&login)? }),
-            (_, Some(QueueBinding { name, role, database }), _) => Ok(Connection::Queue { name, role, database, password: password(&login)? }),
+        match (request, &self.queue, credentials.get(login)) {
+            (Request::Postgres(_), ..) => Ok(Connection::Database { native_name, password: password(login)?, reader: password(&engine_role(native_name, EngineRole::Reader))? }),
+            (Request::Cache(_) | Request::Kv(_), ..) => Ok(Connection::Prefix { native_name, password: password(login)? }),
+            (Request::Stream(_), ..) => Ok(Connection::Stream { native_name, app: app.id.name(), password: password(login)? }),
+            (_, Some(QueueBinding { name, role }), _) => Ok(Connection::Queue { name, role: role.as_deref().unwrap_or(native_name), database: native_name, password: password(login)? }),
             (Request::Bucket(_), _, Some(Credential::Key { id, secret })) => Ok(Connection::Bucket { native_name, id, secret }),
-            _ => Err(absent(&login)),
+            _ => Err(absent(login)),
         }
     }
 }
 
 #[derive(Debug)]
 struct QueueBinding {
-    name: Address,
-    database: Address,
-    role: Address,
+    name: String,
+    role: Option<String>,
 }
 
 #[derive(Debug)]
@@ -197,19 +194,17 @@ impl<'definition, P> Bindings<'definition, P> {
             (Request::Process(reference), _) => return Ok(Binding::Process(reference)),
             (_, None) => (owner, None),
             (_, Some(role)) => {
-                let (_, home) = self.work_database(&owner).ok_or_else(|| PlanError::unconnected(Subject::from(owner.clone()), "has no home database in this plan"))?;
+                let absent = || PlanError::unconnected(Subject::from(owner.clone()), "has no home database in this plan");
+                let (_, home) = self.work_database(&owner).ok_or_else(absent)?;
+                let name = home.kind.messages().find(|message| message.name == owner).ok_or_else(absent)?.native_name.clone();
                 let outbox = (role == Role::Sender)
                     .then(|| app.publishing_database(key))
                     .transpose()
                     .map_err(|refused| PlanError::Refused(NEVec::new(refused)))?
                     .flatten()
                     .and_then(|database| app.address(database));
-                let (database, login) = match (role, outbox) {
-                    (Role::Sender, Some(outbox)) => (outbox.clone(), outbox),
-                    (Role::Sender, None) => (home.owner.clone(), owned(app, key, request)),
-                    (Role::Private | Role::Receiver, _) => (home.owner.clone(), home.owner.clone()),
-                };
-                (database.clone(), Some(QueueBinding { name: owner, database, role: login }))
+                let role = (role == Role::Sender && outbox.is_none()).then(|| resource_name(&owned(app, key, request), ServiceKind::RelationalDatabase));
+                (outbox.unwrap_or_else(|| home.owner.clone()), Some(QueueBinding { name, role }))
             }
         };
         let &(instance, share) = self.holders.get(&holder).ok_or(PlanError::Unbound { owner: holder })?;
@@ -286,7 +281,7 @@ fn addressed<K>(
                 return postgres(native_name, password, native_name),
             (Connection::Database { native_name, reader, .. }, Property::ReadUrl) => return postgres(&engine_role(native_name, EngineRole::Reader), reader, native_name),
             (Connection::Queue { role, database, password, .. }, Property::Url | Property::PoolUrl) =>
-                return postgres(&resource_name(role, ServiceKind::RelationalDatabase), password, &resource_name(database, ServiceKind::RelationalDatabase)),
+                return postgres(role, password, database),
             (Connection::Prefix { native_name, password }, Property::Url) => return located(if tls { "rediss" } else { "redis" }, host, port, (native_name, password), "", None).map_err(malformed),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Host) => host_name(host),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Port) => port.to_string(),
@@ -302,7 +297,7 @@ fn addressed<K>(
             (Connection::Bucket { .. }, Property::RequestChecksumCalculation) =>
                 if matches!(offering.provider(), Some(HostedService::AwsObjectStorage(_))) { "WHEN_SUPPORTED" } else { "WHEN_REQUIRED" }.to_owned(),
             (Connection::Queue { .. } | Connection::Stream { .. }, Property::Store) => engine.or(interface(category).instance.map(|(_, default)| default)).ok_or_else(|| absent(property))?.to_string(),
-            (Connection::Queue { name, .. }, Property::Name) => resource_name(name, ServiceKind::Queue),
+            (Connection::Queue { name, .. }, Property::Name) => name.to_owned(),
             (Connection::Stream { app, .. }, Property::App) => app.to_string(),
             _ => return Err(absent(property)),
         };

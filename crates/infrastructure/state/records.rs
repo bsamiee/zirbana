@@ -113,6 +113,20 @@ impl<A: Address, V: Value> Snapshot<A, V> {
         Self { values, releases, version: self.version }
     }
 
+    pub fn renamed(&self, moved: impl Fn(&A) -> A, rewritten: impl Fn(&V) -> Result<V, serde_json::Error>) -> Result<Self, StateFailure> {
+        let rewrite = |(address, value): (&A, &Arc<V>)| Ok::<_, serde_json::Error>((moved(address), Arc::new(rewritten(value)?)));
+        let values = self.values.iter().try_fold(RedBlackTreeMapSync::new_sync(), |held, row| {
+            let (address, value) = rewrite(row)?;
+            let is_free = !held.contains_key(&address);
+            is_free.then(|| held.insert(address.clone(), value)).ok_or_else(|| StateFailure::conflict(&address, "already holds state, so what was recorded at its former address cannot move there"))
+        })?;
+        let releases = self.releases.iter().map(|release| {
+            let released = release.values.iter().map(rewrite).collect::<Result<_, _>>()?;
+            Ok(Arc::new(Release { revision: release.revision, addresses: release.addresses.iter().map(&moved).collect(), values: released }))
+        });
+        Ok(Self { values, releases: releases.collect::<Result<_, serde_json::Error>>()?, version: self.version })
+    }
+
     pub(crate) fn replay(changes: impl IntoIterator<Item = Change<A, V>>) -> Self {
         changes.into_iter().fold(Self::default(), |mut state, change| {
             state.apply(&change);
@@ -185,6 +199,14 @@ impl<A: Address, V: Value> Draft<'_, A, V> {
             self.record(Change::Forgotten(revision));
             Ok(())
         })
+    }
+
+    pub fn replace(&mut self, next: &Snapshot<A, V>) -> Result<(), StateFailure> {
+        self.require(self.values.keys().chain(next.values.keys()))?;
+        let emptied = self.values.keys().map(|address| Change::Set(address.clone(), None)).chain(self.releases.iter().map(|release| Change::Forgotten(release.revision)));
+        let changes = emptied.chain(next.changes()).collect::<Vec<_>>();
+        changes.into_iter().for_each(|change| self.record(change));
+        Ok(())
     }
 
     fn require<'address>(&self, addresses: impl IntoIterator<Item = &'address A>) -> Result<(), StateFailure>

@@ -1,3 +1,4 @@
+use core::cell::RefCell;
 use core::error::Error;
 use core::fmt::Display;
 use core::num::NonZero;
@@ -13,15 +14,17 @@ use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::reference::{Address, LOCAL, Segment};
+use zirbana::project::{Document, Renames};
+use zirbana::reference::{Address, Kind, LOCAL, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_docker::Project;
+use zirbana_placement::services::NativeNames;
 use zirbana_provisioning::execution::{Ledger, Outputs};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Draft, Fingerprint, Revision};
@@ -32,11 +35,13 @@ use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Accounts, Secrets};
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::record::Deployed;
+use crate::record::{Deployed, Identified};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const OBJECT: &str = "object";
+
+const ALIASES: &str = "aliases";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,8 +72,9 @@ pub struct ReleaseSource {
 pub struct Committed {
     pub release: DeploymentIdentity,
     pub at: Timestamp,
+    #[serde_as(as = "BTreeSet<Identified<{ Kind::App }>>")]
     pub covers: BTreeSet<Name>,
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde_as(as = "MapPreventDuplicates<Identified<{ Kind::App }>, _>")]
     pub apps: BTreeMap<Name, Uuid>,
 }
 
@@ -101,6 +107,8 @@ pub struct Snapshot {
     release_key: Option<SecretString>,
     #[serde(skip)]
     released: BTreeMap<Address, Vec<Request<Address>>>,
+    #[serde(skip)]
+    pub(crate) moving: BTreeMap<Address, Address>,
 }
 
 impl Snapshot {
@@ -123,6 +131,12 @@ impl Snapshot {
     }
 
     pub fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> { self.output(address, OBJECT) }
+
+    pub(crate) fn native(&self) -> NativeNames {
+        let NativeNames { instances, resources } = self.contents.record.native();
+        let named = self.records.iter().filter_map(|(address, record)| Some((address.clone(), record.standing.as_ref()?.work.get("name")?.as_str()?.to_owned())));
+        NativeNames { instances, resources: resources.into_iter().chain(named).collect() }
+    }
 
     pub fn basis(&self) -> Result<Fingerprint, StateFailure> { Ok(Fingerprint::of(self)?) }
 
@@ -215,7 +229,7 @@ impl Snapshot {
     }
 
     fn split(self) -> BTreeMap<Address, Self> {
-        let Self { contents, records, pending, releases, release_key, released: _ } = self;
+        let Self { contents, records, pending, releases, release_key, released: _, moving: _ } = self;
         let keyed = (environment(), Self { release_key, ..Self::default() });
         let pending = pending.into_iter().map(|(holder, held)| (holder.clone(), Self { pending: BTreeMap::from([(holder, held)]), ..Self::default() }));
         let releases = releases.into_iter().map(|(holder, held)| (holder.clone(), Self { releases: BTreeMap::from([(holder, held)]), ..Self::default() }));
@@ -228,12 +242,13 @@ impl Snapshot {
         })
     }
 
-    fn with(mut self, Self { contents, records, pending, releases, release_key, released }: Self) -> Self {
+    fn with(mut self, Self { contents, records, pending, releases, release_key, released, moving }: Self) -> Self {
         self.contents.join(contents);
         self.records.extend(records);
         self.pending.extend(pending);
         self.releases.extend(releases);
         self.released.extend(released);
+        self.moving.extend(moving);
         Self { release_key: self.release_key.or(release_key), ..self }
     }
 }
@@ -241,31 +256,44 @@ impl Snapshot {
 // --- [CLAIMS]
 
 #[derive(Debug, Clone)]
-pub struct ClaimStore(Environment);
+pub struct ClaimStore {
+    environments: Environment,
+    renames: Arc<BTreeMap<Name, Renames>>,
+}
 
 impl ClaimStore {
     pub fn new(store: impl Store + 'static, backend: &Name, key: Option<StateKey>) -> Self { Self::over(Arc::new(store), backend, key) }
 
-    fn over(store: Arc<dyn Store>, backend: &Name, key: Option<StateKey>) -> Self { Self(Environment { store, root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. }) }
+    fn over(store: Arc<dyn Store>, backend: &Name, key: Option<StateKey>) -> Self {
+        Self { environments: Environment { store, root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. }, renames: Arc::default() }
+    }
+
+    #[must_use]
+    pub fn renaming(self, document: &Document) -> Self {
+        let named = document.environments.iter().map(|environment| (environment.id.name().clone(), document.renames(Some(environment))));
+        Self { renames: Arc::new(named.chain([(literal!(Name, LOCAL), document.renames(None))]).collect()), ..self }
+    }
 
     pub(crate) async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> {
         let key = document.state.as_ref().map(|store| state_key(held, store)).transpose()?;
-        Ok(Self::over(declared(document, host, held).await?, &document.backend, key))
+        Ok(Self::over(declared(document, host, held).await?, &document.backend, key).renaming(document))
     }
 
     pub(crate) async fn unread(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> { Ok(Self::over(declared(document, host, held).await?, &document.backend, None)) }
 
-    pub(crate) fn checkout(host: &Host, project: &Project, backend: &Name) -> Self { Self::new(Files::new(host.records(project)), backend, None) }
+    pub(crate) fn checkout(host: &Host, project: &Project, document: &Document) -> Self { Self::new(Files::new(host.records(project)), &document.backend, None).renaming(document) }
 
     pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(self.inspect(environment).await?.0.unwrap_or_default()) }
 
     pub async fn inspect(&self, environment: &Name) -> Result<(Option<Snapshot>, Vec<Holder>), StateFailure> {
         let held = self.environment(environment).inspect().await?;
-        Ok(((!held.state.is_empty()).then(|| joined(Snapshot::default(), &held.state, |_| true)), held.claims.into_iter().map(|(holder, _)| holder).collect()))
+        let (state, moving) = self.renamed(environment, held.state)?;
+        Ok(((!state.is_empty()).then(|| Snapshot { moving, ..joined(Snapshot::default(), &state, |_| true) }), held.claims.into_iter().map(|(holder, _)| holder).collect()))
     }
 
     pub async fn open(&self, environment: &Name, scope: Scope, holder: &Holder) -> Result<Claim, StateFailure> {
         let named = self.environment(environment);
+        self.settle_renames(environment, holder).await?;
         let held = named.claim(scope.clone(), holder).await?;
         let beside = if scope == Scope::everything() { Ok(Snapshot::default()) } else { named.inspect().await.map(|seen| joined(Snapshot::default(), &seen.state, |address| !scope.covers(address))) };
         match beside {
@@ -274,9 +302,41 @@ impl ClaimStore {
         }
     }
 
+    fn renamed(
+        &self,
+        environment: &Name,
+        held: zirbana_state::Snapshot<Address, Snapshot>,
+    ) -> Result<(zirbana_state::Snapshot<Address, Snapshot>, BTreeMap<Address, Address>), StateFailure> {
+        let Some(renames) = self.renames.get(environment).filter(|renames| renames.iter().next().is_some()) else { return Ok((held, BTreeMap::new())) };
+        let moving = RefCell::new(BTreeMap::new());
+        let current = |address: &Address| {
+            let former = renames.iter().map(|(former, _)| former).find(|former| former.contains(address));
+            moving.borrow_mut().extend(former.map(|former| (former.clone(), renames.current(former))));
+            renames.current(address)
+        };
+        let state = held.renamed(current, |part| serde_path_to_error::deserialize(readdressed(serde_json::to_value(part)?, &current)).map_err(serde_path_to_error::Error::into_inner))?;
+        Ok((state, moving.into_inner()))
+    }
+
+    async fn settle_renames(&self, environment: &Name, holder: &Holder) -> Result<(), StateFailure> {
+        let (named, renames) = (self.environment(environment), self.renames.get(environment));
+        if renames.is_none_or(|renames| renames.iter().next().is_none()) || self.renamed(environment, named.inspect().await?.state)?.1.is_empty() {
+            return Ok(());
+        }
+        let claim = named.claim::<Address, Snapshot>(Scope::everything(), holder).await?;
+        let moved = claim.update(|draft| {
+            let (next, moving) = self.renamed(environment, zirbana_state::Snapshot::clone(draft))?;
+            draft.replace(&next).map(|()| moving)
+        });
+        let moved = moved.await;
+        claim.release().await?;
+        moved?.iter().for_each(|(former, current)| tracing::info!(%environment, %former, %current, "renamed"));
+        Ok(())
+    }
+
     pub async fn unlock(&self, environment: &Name, scope: &Scope) -> Result<Vec<Holder>, StateFailure> { self.environment(environment).take_over(scope).await }
 
-    pub(crate) async fn stored(&self) -> Result<BTreeSet<Name>, StateFailure> { Ok(self.0.stored().await?.iter().filter_map(|root| Name::try_new(root.filename()?).ok()).collect()) }
+    pub(crate) async fn stored(&self) -> Result<BTreeSet<Name>, StateFailure> { Ok(self.environments.stored().await?.iter().filter_map(|root| Name::try_new(root.filename()?).ok()).collect()) }
 
     pub(crate) async fn readers(&self, environment: &Name) -> Result<Option<Readers>, StateFailure> { self.environment(environment).readers().await }
 
@@ -288,7 +348,7 @@ impl ClaimStore {
         self.environment(environment).transfer::<Address, Snapshot>(&to.environment(environment), holder).await
     }
 
-    fn environment(&self, name: &Name) -> Environment { Environment { root: self.0.root.clone().join(name.as_ref()), ..self.0.clone() } }
+    fn environment(&self, name: &Name) -> Environment { Environment { root: self.environments.root.clone().join(name.as_ref()), ..self.environments.clone() } }
 }
 
 #[derive(Debug)]
@@ -404,9 +464,22 @@ fn named(held: &Secrets, name: &str) -> Option<SecretString> {
     held.names.get(name).cloned().filter(stated).or_else(|| env::var(name).ok().map(SecretString::from).filter(stated))
 }
 
-pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await }
+pub(crate) async fn local(host: &Host, project: &Project, document: &Document) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, document).read(&literal!(Name, LOCAL)).await }
 
 pub(crate) fn environment() -> Address { Segment::Release.into() }
+
+fn readdressed(value: Value, current: &impl Fn(&Address) -> Address) -> Value {
+    let moved = |text: String| match text.parse::<Address>() {
+        Ok(address) if let next = current(&address) && next != address => next.to_string(),
+        _ => text,
+    };
+    match value {
+        Value::String(text) => Value::String(moved(text)),
+        Value::Array(items) => items.into_iter().map(|item| readdressed(item, current)).collect(),
+        Value::Object(fields) => fields.into_iter().map(|(field, held)| (moved(field.clone()), if field == ALIASES { held } else { readdressed(held, current) })).collect(),
+        value => value,
+    }
+}
 
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
     let requests = state

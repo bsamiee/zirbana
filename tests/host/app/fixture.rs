@@ -17,6 +17,7 @@ use zirbana_deployment::ownership::project;
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::resources::resolved;
+use zirbana_placement::services::NativeNames;
 use zirbana_registry::PinnedImage;
 
 use crate::support::endpoint::{docker_host, local_docker};
@@ -56,7 +57,7 @@ impl Trial {
     pub(super) async fn plan(&self, rows: Value) -> Result<Plan, Box<dyn Error>> {
         let declaration = json!({"schema":env!("CARGO_PKG_VERSION"), "backend":self.backend, "local":{"containers":rows}});
         let document = zirbana::project::Project::from_json(&serde_json::to_vec(&declaration)?)?.into_document();
-        let resources = resolved(&document, SYSTEM).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
+        let resources = resolved(&document, SYSTEM, &NativeNames::default()).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
         let (seen, daemon) = tokio::join!(self.docker.observe_project(&self.project, BOUND), self.docker.daemon());
         let (seen, gateway) = (seen.map_err(|errors| format!("observe project: {errors:?}"))?, daemon?.gateway);
         let (now, image, deadlines) = (Timestamp::now(), PinnedImage::parse(BASE)?, BTreeMap::new());

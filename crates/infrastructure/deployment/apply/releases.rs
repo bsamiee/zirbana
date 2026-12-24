@@ -291,7 +291,8 @@ impl<'run> Deploying<'run> {
             Ok((&host.ready()?.docker, self.paths(|paths| origin(paths, &host.machine.id))?))
         };
         let routes = routed(self.placement).remove(owner).unwrap_or_default();
-        self.entrance()?.publish((owner, &routes), engine, backends, held).await
+        let file = ingress::file(owner, &publications(&self.claim.state())?);
+        self.entrance()?.publish((&file, &routes), engine, backends, held).await
     }
 
     pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -319,10 +320,12 @@ impl<'run> Deploying<'run> {
     }
 
     async fn finish_app(&self, name: &Name, launched: &[(Name, Launch)]) -> Result<(), DeploymentError> {
+        let names = self.apps.get(name).map_or_else(|| BTreeSet::from([name.clone()]), |state| state.app.names().cloned().collect());
         let finished = join_all(self.hosts.iter().filter_map(|(&on, host)| {
             let (runtime, observed) = (host.runtime.get()?, host.settled.get()?);
             let here = launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect::<Vec<_>>();
-            Some(async move { finish((&runtime.docker, &self.operator.project), name, &here, observed, self.bound).await.map_err(|error| error.at(Segment::Machine(on.clone()))) })
+            let names = &names;
+            Some(async move { finish((&runtime.docker, &self.operator.project), names, &here, observed, self.bound).await.map_err(|error| error.at(Segment::Machine(on.clone()))) })
         }));
         DeploymentError::all(finished.await.into_iter().filter_map(Result::err))
     }

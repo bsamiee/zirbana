@@ -4,6 +4,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::placement::{Placement, placed};
 use zirbana_placement::scheduling::{Evidence, Limits};
 use zirbana_placement::selection::Change;
+use zirbana_placement::services::NativeNames;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -14,6 +15,6 @@ pub fn observed(environment: &Environment) -> Evidence {
 }
 
 pub fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, PlanError> {
-    let intent = placed(document, environment).map_err(PlanError::Refused)?;
+    let intent = placed(document, environment, &NativeNames::default()).map_err(PlanError::Refused)?;
     intent.schedule(document, environment, Change::default(), evidence).solve(microlp::SolveOptions::default())
 }

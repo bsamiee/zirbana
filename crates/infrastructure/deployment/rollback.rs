@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+use zirbana::app::App;
 use zirbana::names::Name;
 use zirbana::project::{Document, Project};
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, ResourceOptions, Segment};
+use zirbana::resource::queue::Role;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::{Fingerprint, Revision};
 
@@ -93,6 +95,8 @@ pub enum RestoreError {
     UnresolvedEffects(Box<Address>),
     #[error("{0} had another schema in that release, and a rollback leaves its data in place")]
     Schema(Box<Address>),
+    #[error("{0} was renamed or removed after that release, and a rollback creates no empty one in its place")]
+    Unrecorded(Box<Address>),
     #[error("the state of {0} changed after the rollback was planned")]
     Changed(Name),
 }
@@ -183,6 +187,22 @@ fn declared(document: &Document, environment: &Name, state: &Snapshot, chosen: &
         rows(declared, "apps", running);
         held.values().flat_map(|(contents, _)| &contents.rules).for_each(|(key, rules)| rows(declared, key, rules.clone()));
     }
-    let project = Project::from_json(&serde_json::to_vec(&value)?)?;
-    Ok((project.into_document(), held))
+    let mut project = Project::from_json(&serde_json::to_vec(&value)?)?.into_document();
+    let requested = project.apps.iter().filter(|app| held.contains_key(app.id.name())).flat_map(|app| app.resources.iter().map(|(key, request)| (request, request.address(&app.id, key))));
+    let mut stored = requested.filter(|(request, address)| address.kind() != Kind::Cache && request.options().is_some() && request.queue_role() != Some(Role::Sender));
+    let unrecorded = stored.find(|(_, address)| state.record(address).is_none_or(|record| record.standing.is_none()));
+    unrecorded.map_or(Ok(()), |(_, address)| Err(RestoreError::Unrecorded(Box::new(address))))?;
+    project.apps = project.apps.iter().map(|app| governed(app, document, state)).collect();
+    Ok((project, held))
+}
+
+fn governed(app: &App, document: &Document, state: &Snapshot) -> App {
+    let current = document.app(app.id.name());
+    let recorded = |address: &Address| ResourceOptions { protect: state.record(address).and_then(|record| record.standing.as_ref()).is_some_and(|request| request.protected), .. };
+    let options = current.map_or_else(|| recorded(&Address::from(&app.id).child(Segment::Release)), |held| held.options.clone());
+    let resources = app.resources.iter().map(|(key, request)| {
+        let stated = current.and_then(|held| held.resources.get(key)?.options().cloned());
+        (key.clone(), request.clone().managed(stated.unwrap_or_else(|| recorded(&request.address(&app.id, key)))))
+    });
+    App { resources: resources.collect(), options, ..app.clone() }
 }

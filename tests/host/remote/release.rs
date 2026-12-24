@@ -216,7 +216,7 @@ impl Trial {
             .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
             .env("HOME", self.path("home"))
             .env("DOCKER_HOST", format!("unix://{}", self.path("absent.sock").display()))
-            .env("ZIRBANA_MACHINE_WEB_KEY", &self.key)
+            .envs(["ZIRBANA_MACHINE_WEB_KEY", "ZIRBANA_MACHINE_EDGE_KEY"].map(|variable| (variable, &self.key)))
             .current_dir(checkout)
             .args(arguments)
             .stdin(Stdio::null())
@@ -744,6 +744,80 @@ async fn a_rollback_returns_the_changed_app_alone_and_another_returns_it_forward
             (Vec::new(), words(&first)),
             "one app returns by its own release"
         );
+        Ok(())
+    }))
+    .await
+}
+
+// --- [RENAMES]
+
+#[rstest]
+#[case::with_its_request("rename-request", json!([]), "main")]
+#[case::with_its_server("rename-server", json!([{ "service": "postgres", "id": "instance:shared", "serves": ["app:web"] }]), "db")]
+#[tokio::test]
+async fn a_rename_keeps_the_database_the_routes_and_the_releases_of_an_app(#[case] case: &str, #[case] instances: Value, #[case] key: &str) -> Result<(), Box<dyn Error>> {
+    let answering = |word: &str| format!("while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{word}' | nc -l -p 8080; done", word.len());
+    let app = json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ["sh", "-c", answering("first")], "port": 8080 } } });
+    Box::pin(prepared(case, (json!([app]), instances, None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let stated = |changes: &[(&str, &str)]| -> io::Result<()> {
+            let text = fs_err::read_to_string(&definition)?;
+            fs_err::write(&definition, changes.iter().fold(text, |text, (from, to)| text.replace(from, to)))
+        };
+        let routes = r#""zone":{"cloudflare.zone":{"id":"zone:example.org"}},"ingress":{"machine":"machine:web"},"routes":[{"target":"app:web/process:serve","visibility":"private"}]"#;
+        stated(&[(r#""id":"environment:production""#, &format!(r#""id":"environment:production",{routes}"#))])?;
+        let proxy = format!("zirbana.{}.ingress.proxy", trial.project);
+        let served = async || -> Option<String> {
+            let command = ["wget", "-qO-", "--header", "Host: example.org", "http://127.0.0.1:8081/"].map(str::to_owned);
+            let answer = trial.docker.output(&proxy, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await;
+            answer.ok().map(|body| String::from_utf8_lossy(&body).into_owned())
+        };
+        let run = async |arguments: &[&str]| -> Result<Vec<u8>, Box<dyn Error>> { succeeded(timeout(WITHIN, trial.command(&trial.author, arguments).output()).await??) };
+        let apply = ["apply", "--json", &environment];
+        let running = async || -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+            Ok(trial.workloads().await?.into_iter().filter(|(_, held)| held.state == RUNNING).map(|(unit, held)| (unit, held.id)).collect())
+        };
+        let services = |held: &BTreeMap<String, String>| held.iter().filter(|(unit, _)| !unit.contains(".app.")).map(|(_, id)| id.clone()).collect::<BTreeSet<_>>();
+
+        assert_eq!(read::<Partial>(&run(&apply).await?)?.failures, Vec::<String>::new());
+        let (cluster, first) = (trial.insert().await?, running().await?);
+        let request = if key == "db" { "" } else { r#""aliases":["app:web/database:db"]"# };
+        stated(&[
+            (r#""id":"app:web""#, r#""id":"app:shop","aliases":["app:web"]"#),
+            (r#""db":{"postgres":{}}"#, &format!(r#""{key}":{{"postgres":{{{request}}}}}"#)),
+            (r#""id":"machine:web""#, r#""id":"machine:edge","aliases":["machine:web"]"#),
+            (r#""id":"instance:shared""#, r#""id":"instance:main","aliases":["instance:shared"]"#),
+            (r#""serves":["app:web"]"#, r#""serves":["app:shop"]"#),
+            (r#""target":"app:web"#, r#""target":"app:shop"#),
+            (r#""workload":"app:web"#, r#""workload":"app:shop"#),
+            (r#""on":"machine:web""#, r#""on":"machine:edge""#),
+            (r#""machine":"machine:web""#, r#""machine":"machine:edge""#),
+            ("first", "other"),
+        ])?;
+        let plan = String::from_utf8(run(&["plan", &environment]).await?)?;
+        assert!(["rename app:web to app:shop", "rename machine:web to machine:edge"].into_iter().all(|line| plan.contains(line)), "{plan}");
+        assert_eq!(read::<Partial>(&run(&apply).await?)?.failures, Vec::<String>::new());
+        let (second, state) = (running().await?, trial.state().await?);
+        assert_eq!((services(&second), served().await.as_deref()), (services(&first), Some("other")), "the server and the proxy run on, and the route leads to the renamed app");
+        assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())]);
+        assert!(second.keys().all(|unit| !unit.contains(".app.web.")), "{second:?}");
+        let left = state.records.keys().filter(|address| ["app:web", "machine:web", "instance:shared"].iter().any(|former| address.to_string().starts_with(former)));
+        assert_eq!(left.collect::<Vec<_>>(), Vec::<&zirbana::reference::Address>::new());
+
+        let again = String::from_utf8(run(&["plan", &environment]).await?)?;
+        assert!(again.contains("nothing to change") && !again.contains("rename "), "{again}");
+        assert_eq!((read::<Partial>(&run(&apply).await?)?.failures, running().await?), (Vec::new(), second.clone()), "a second apply changes nothing");
+        let aliases = [r#","aliases":["app:web"]"#, r#","aliases":["machine:web"]"#, r#","aliases":["instance:shared"]"#, r#""aliases":["app:web/database:db"]"#];
+        stated(&aliases.map(|text| (text, "")))?;
+        assert_eq!((read::<Partial>(&run(&apply).await?)?.failures, running().await?), (Vec::new(), second), "nothing changes once the aliases are gone");
+
+        let returned = run(&["rollback", "--apply", "--json", &environment]).await;
+        let word = match returned {
+            Ok(report) => read::<Partial>(&report)?.failures.is_empty().then_some("first"),
+            Err(refused) => refused.to_string().contains("app:shop/database:db was renamed or removed after that release").then_some("other"),
+        };
+        let expected = if key == "db" { "first" } else { "other" };
+        assert_eq!((word, served().await.as_deref(), services(&running().await?)), (Some(expected), Some(expected), services(&first)), "a release from before the rename returns with its database, or not at all");
         Ok(())
     }))
     .await

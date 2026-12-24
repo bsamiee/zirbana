@@ -21,7 +21,7 @@ use crate::network::{PrivatePath, Routes};
 use crate::resources::{Os, Resources, Run, duplicate_hosted_services, processes};
 use crate::scheduling::model::Workloads;
 use crate::selection::Selection;
-use crate::services::{InstancePlacement, collisions, connection_copies, duplicate_self_hosted_services, instances};
+use crate::services::{Instance, InstancePlacement, NativeNames, collisions, connection_copies, duplicate_self_hosted_services, instances};
 use crate::supervision::supervised;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -43,6 +43,9 @@ pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id
 impl Placement {
     #[must_use]
     pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.paths.between(source, destination).first() }
+
+    #[must_use]
+    pub fn instance(&self, address: &Address) -> Option<&Instance<InstancePlacement>> { self.resources.instances.iter().find(|instance| instance.address().contains(address)) }
 
     pub fn runs_on<'placement>(&'placement self, machine: &'placement Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'placement Run, NonZero<usize>)> {
         self.processes.iter().filter_map(move |run| Some((run, *run.on.get(machine)?)))
@@ -67,13 +70,13 @@ impl Candidates {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn placed(document: &Document, environment: &Environment) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
+pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
     let (root, within) = (Site::from(&environment.id), Subject::from(&environment.id));
     let here = document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect_vec();
     let (processes, running) = processes(environment, &here);
     let copies = grouped::<_, _, Vec<_>>(processes.iter().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
     let (containers, daemons, held) = supervised(&environment.containers, &environment.daemons, Os::Linux, Scope::System, |workload| candidates_for(environment, &workload, 1));
-    let (instances, placing) = instances(document, environment, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
+    let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, clashes) = routes(document, environment);
     let clustered = (environment.scheduling == Scheduling::Cluster).then(|| root.key("scheduling").refuse("this release schedules on `machine` alone"));
     let duplicates = duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted)

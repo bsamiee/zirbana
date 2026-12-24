@@ -44,7 +44,7 @@ mod gateway;
 mod publication;
 
 pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
-pub(crate) use publication::{Publication, Published, ROUTES, detach, live_backends, occupied, publications, retained_backends};
+pub(crate) use publication::{Publication, Published, ROUTES, detach, file, live_backends, occupied, publications, retained_backends};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -203,7 +203,7 @@ impl<'deployment> Ingress<'deployment> {
 
     pub(crate) async fn publish(
         &self,
-        (owner, routes): (&Address, &[&'deployment AddressedRoute]),
+        (file, routes): (&str, &[&'deployment AddressedRoute]),
         engines: impl Fn(&Name) -> Result<(&'deployment Docker, Option<IpAddr>), DeploymentError>,
         backends: &[(Name, Backend)],
         (held, record): (Published, impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>),
@@ -211,7 +211,7 @@ impl<'deployment> Ingress<'deployment> {
         let upstreams = stream::iter(routes).map(async |route| self.upstream(route, &engines, backends).await).buffered(self.bound.get()).try_collect::<Vec<_>>().await?;
         let direct = self.direct()?.collect::<BTreeSet<_>>();
         let certificates = self.certificates().filter(|_| !direct.is_empty());
-        let wanted = (owner, configured(&upstreams, certificates)?, grouped(upstreams.into_iter().flat_map(|upstream| upstream.containers).map(|(machine, id)| (machine, [id]))));
+        let wanted = (file, configured(&upstreams, certificates)?, grouped(upstreams.into_iter().flat_map(|upstream| upstream.containers).map(|(machine, id)| (machine, [id]))));
         let drain_for = routes.iter().filter_map(|route| self.drains(route)).max().unwrap_or(LEAVES_WITHIN);
         let (proxy, loaded) = self.opened()?;
         self.gateway.switch((proxy, Some(loaded)), wanted, held, record, (drain_for, self.bound)).await

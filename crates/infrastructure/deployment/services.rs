@@ -198,6 +198,10 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn shares_a_proxy(&self) -> bool { self.entries.iter().any(|plan| matches!(plan.provider, Some(Provider::Traefik(_)))) }
 
+    pub(crate) fn address(&self, instance: &Name) -> Address {
+        self.entries.iter().find(|plan| plan.source.name() == instance).map_or_else(|| Segment::Instance(instance.clone()).into(), |plan| plan.source.address())
+    }
+
     pub(crate) fn names(&self) -> impl Iterator<Item = &Name> { self.entries.iter().map(|plan| plan.source.name()) }
 
     pub(crate) fn volumes(&self) -> impl Iterator<Item = &Name> { self.entries.iter().filter(|plan| plan.volume.is_some()).map(|plan| plan.source.name()) }
@@ -289,7 +293,7 @@ impl<'definition> Services<'definition> {
         let pending = stream::iter(parts.iter().filter_map(|group| Some((group.first(), postgres.get(&group.first().name)?))))
             .map(async |(spec, (name, server, installed))| {
                 let restarts = server.needs_restart(spec, &installed.configuration(), live).await;
-                restarts.map_err(|error| (Segment::Instance((*name).clone()).into(), DeploymentError::from(error)))
+                restarts.map_err(|error| (self.address(name), DeploymentError::from(error)))
             })
             .buffered(self.bound.get())
             .collect::<Vec<_>>()
@@ -305,7 +309,7 @@ impl<'definition> Services<'definition> {
         });
         let containers = declared.iter().map(|container| (self.project.container_name(container.id.name()), Address::from(&container.id)));
         let installed = postgres.into_values().map(|(name, _, installed)| (name.clone(), installed));
-        Ok(Operations { plan, servers: installed.collect(), volumes, units: services.chain(containers).collect(), unread })
+        Ok(Operations { plan, servers: installed.collect(), volumes, instances: self.entries.iter().map(|entry| (entry.source.name().clone(), entry.source.address())).collect(), units: services.chain(containers).collect(), unread })
     }
 
     pub(crate) async fn reconcile(
