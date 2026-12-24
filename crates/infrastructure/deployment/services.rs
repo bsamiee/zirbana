@@ -158,8 +158,7 @@ impl ServiceRuntime {
     pub(crate) fn containers(&self, instance: &Name, mode: ServiceMode, secrets: &BTreeMap<Generated, SecretString>) -> Result<NEVec<ServiceContainer>, DeploymentError> {
         let undrawn = self.requirements.secrets.iter().filter(|secret| !secrets.contains_key(secret)).copied().collect();
         NEVec::try_from_vec(undrawn).map_or(Ok(()), |missing| Err(DeploymentError::Undrawn { instance: instance.clone(), secrets: missing }))?;
-        let containers = self.provider.containers(ContainerRequest { instance, category: self.category, mode, secrets });
-        Ok(containers.into_nonempty_iter().map(|container| ServiceContainer { volume: container.volume.filter(|_| mode == ServiceMode::Deployed), ..container }).collect())
+        Ok(self.provider.containers(ContainerRequest { instance, category: self.category, mode, secrets }))
     }
 }
 
@@ -362,7 +361,7 @@ fn request<'definition>(source: &Instance, share: &'definition Share, inputs: &S
     match &share.kind {
         ShareKind::Database { structure, queues, streams, .. } => {
             let captured = |requested| inputs.get(instance, owner, requested).ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
-            let (definitions, producers) = queue_definitions(queues, streams);
+            let (definitions, producers) = queue_definitions(&share.native_name, queues, streams);
             let queued = QueueRequest { definitions, relay_targets: transfers.get(owner).copied().unwrap_or_default(), producers };
             Ok(ShareRequest { share, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
         }

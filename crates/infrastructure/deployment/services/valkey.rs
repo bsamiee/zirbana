@@ -26,7 +26,7 @@ pub(super) struct Valkey {
 }
 
 impl Service for Valkey {
-    fn containers(&self, ContainerRequest { category, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
+    fn containers(&self, ContainerRequest { mode, category, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
         const VOLUME: &str = "/data";
         const ACL: &str = "/data/users.acl";
         const BOOTSTRAP: &str = "/tmp/users.acl";
@@ -49,7 +49,7 @@ impl Service for Valkey {
             command: NEVec::from(("sh".to_owned(), ["-ec", start, "sh", ACL, BOOTSTRAP].into_iter().map(str::to_owned).chain([format!("{engine}-server")]).chain(arguments).collect())),
             env: client_auth(engine).into_iter().map(|auth| (Generated::Password, (auth, password.clone()))).collect(),
             port: PORT,
-            volume: Some(VOLUME),
+            storage: mode.storage(VOLUME, None),
             ready: self.ready(),
             stop: Stop { .. },
             uploads: vec![Upload { path: BOOTSTRAP.to_owned(), uid: 999, gid: 999, bytes: default.into_bytes().into(), .. }],

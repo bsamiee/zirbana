@@ -268,7 +268,7 @@ async fn free_bytes(target: ServiceTarget<'_>) -> Option<u64> {
     let config = ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() };
     let measured = target.docker.output(&target.container(None).ok()?, config).await.ok()?;
     let (available, block) = core::str::from_utf8(&measured).ok()?.split_ascii_whitespace().next_tuple()?;
-    available.parse::<u64>().ok()?.checked_mul(block.parse().ok()?)
+    u64::try_from(available.parse::<i128>().ok()?.max(0)).ok()?.checked_mul(block.parse().ok()?)
 }
 
 async fn compared(
@@ -281,7 +281,7 @@ async fn compared(
     let Some(found) = observed.databases.get(&database).filter(|_| !changing.contains(&database)) else {
         return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout }));
     };
-    match Box::pin(schemas::plan(target, (&database, &roles.owner), server.endpoints.password, (&files, &allowed_hazards))).await {
+    match Box::pin(schemas::with_plan(target, (&database, &roles.owner), server.endpoints.password, (&files, &allowed_hazards), async |_, plans| Ok(plans))).await {
         Ok(plans) if plans.is_empty() && found.schema.digest() == Some(&digest) => Ok(None),
         Ok(plans) => Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Planned(plans), digest, lock_timeout })),
         Err(source) => Err(Box::new((database, source))),
@@ -306,15 +306,7 @@ async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }:
     let structured = stream::iter(declared)
         .map(async |(database, roles, wanted, digest, lock_timeout)| {
             let password = stored.credential(&roles.owner, Generated::Password)?;
-            let compared;
-            let plans = match wanted {
-                Comparison::Planned(plans) => plans,
-                Comparison::Deferred { files, allowed_hazards } => {
-                    compared = Box::pin(schemas::plan(target, (database, &roles.owner), server.endpoints.password, (files, allowed_hazards))).await?;
-                    &compared
-                }
-            };
-            Box::pin(schemas::apply(target, database, (&roles.owner, password), plans, lock_timeout)).await?;
+            Box::pin(schemas::apply(target, (database, &roles.owner), (server.endpoints.password, password), wanted, lock_timeout)).await?;
             Ok::<_, DriverError>(server.record_schema_digest(database, roles, digest).await?)
         })
         .buffered(bound.get())

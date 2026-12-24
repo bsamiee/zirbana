@@ -26,7 +26,7 @@ const READY: Ready<NonZero<u16>> = Ready::Probe { probe: Probe::Http(Http { port
 pub(super) struct Seaweedfs;
 
 impl Service for Seaweedfs {
-    fn containers(&self, ContainerRequest { secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
+    fn containers(&self, ContainerRequest { mode, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
         let port = format!("-s3.port={PORT}");
         let command = [
             "mini",
@@ -51,7 +51,7 @@ impl Service for Seaweedfs {
             env: env.into_iter().filter_map(|(word, variable)| secrets.get(&word).map(|secret| (word, (variable, secret.clone())))).collect(),
             variables: &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
             port: PORT,
-            volume: Some("/data"),
+            storage: mode.storage("/data", None),
             ready: READY,
             stop: Stop { .. },
             ..

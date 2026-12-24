@@ -2,6 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use bollard::models::MountType;
 use nonempty_collections::{NEVec, nev};
 use secrecy::ExposeSecret;
 use zirbana::app::process::{Probe, Ready, Signal, Stop};
@@ -23,6 +24,10 @@ pub(crate) const PASSWORD: &str = "POSTGRES_PASSWORD";
 
 pub(super) const VOLUME: &str = "/var/lib/postgresql";
 
+pub(super) const DISPOSABLE_SETTINGS: [&str; 3] = ["fsync=off", "synchronous_commit=off", "full_page_writes=off"];
+
+pub(super) const INITDB_ARGS: (&str, &str) = ("POSTGRES_INITDB_ARGS", "--no-sync");
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn containers(ContainerRequest { instance, mode, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
@@ -31,7 +36,7 @@ pub(super) fn containers(ContainerRequest { instance, mode, secrets, .. }: Conta
     let password = &secrets[&Generated::Password];
     let unkept: &[&str] = match mode {
         ServiceMode::Deployed => &[],
-        ServiceMode::Fixture => &["fsync=off", "synchronous_commit=off", "full_page_writes=off"],
+        ServiceMode::Fixture => &DISPOSABLE_SETTINGS,
     };
     let ini = format!(
         "[databases]
@@ -55,8 +60,12 @@ ignore_startup_parameters = extra_float_digits
     let server = ServiceContainer {
         command: NEVec::from(("postgres".to_owned(), settings.collect())),
         env: BTreeMap::from([(Generated::Password, (PASSWORD, password.clone()))]),
+        variables: match mode {
+            ServiceMode::Deployed => &[],
+            ServiceMode::Fixture => &[INITDB_ARGS],
+        },
         port: PORT,
-        volume: Some(VOLUME),
+        storage: mode.storage(VOLUME, Some(MountType::TMPFS)),
         ready: ready(PORT),
         stop: Stop { within: Duration::from_secs(const { NonZero::new(60).unwrap() }), .. },
         ..

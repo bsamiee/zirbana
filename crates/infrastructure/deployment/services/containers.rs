@@ -19,12 +19,23 @@ use zirbana_docker::{ContainerSpec, Daemon, ImageReference, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 
+use super::ServiceMode;
 use super::traefik::listeners;
 use crate::containers::spec;
 use crate::ownership::{NAMESPACE, WorkloadLabel, unit_name};
 use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+impl ServiceMode {
+    pub(super) fn storage(self, target: &str, fixture: Option<MountType>) -> Option<Mount> {
+        let typ = match self {
+            Self::Deployed => Some(MountType::VOLUME),
+            Self::Fixture => fixture,
+        };
+        typ.map(|kind| Mount { target: Some(target.to_owned()), typ: Some(kind), ..Mount::default() })
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ServiceContainer {
@@ -34,7 +45,7 @@ pub(crate) struct ServiceContainer {
     pub(crate) variables: &'static [(&'static str, &'static str)] = &[],
     pub(crate) user: Option<&'static str> = None,
     pub(crate) port: NonZero<u16>,
-    pub(crate) volume: Option<&'static str> = None,
+    pub(crate) storage: Option<Mount> = None,
     pub(crate) ready: Ready<NonZero<u16>>,
     pub(crate) stop: Stop,
     pub(crate) uploads: Vec<Upload> = Vec::new(),
@@ -130,7 +141,7 @@ pub(crate) fn specs(
     let published = fronts.into_iter().map(|(_, _, listen, _)| (listen, listen)).collect::<Vec<_>>();
     let made = |(instance, engine, image): (&Name, ServiceEngine, &ImageReference), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
         let (lifetime, restart, owner) = lifetime.supervision(&project.container_name(instance));
-        let ServiceContainer { name, mut command, env, variables, user, port, volume, ready, stop, mut uploads } = container;
+        let ServiceContainer { name, mut command, env, variables, user, port, storage, ready, stop, mut uploads } = container;
         let (networks, bindings) = match exposure {
             Exposure::Proxy => {
                 uploads.push(upload.clone());
@@ -140,7 +151,10 @@ pub(crate) fn specs(
             Exposure::Proxied(_) => (nev![project.container_name(instance)], Vec::new()),
             Exposure::Direct(listen) => (nev![shared.clone()], vec![(port, listen)]),
         };
-        let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(project.container_name(&alias)), typ: Some(MountType::VOLUME), ..Mount::default() }]);
+        let mounts = storage.map(|mut mount| {
+            mount.source = (mount.typ == Some(MountType::VOLUME)).then(|| project.container_name(&alias));
+            vec![mount]
+        });
         let exposed = bindings.iter().map(|(inside, _)| format!("{inside}/tcp")).collect::<Vec<_>>();
         let binding = |listen: NonZero<u16>| Some(vec![PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: Some(listen.to_string()) }]);
         let port_bindings = bindings.iter().map(|&(inside, outside)| (format!("{inside}/tcp"), binding(outside))).collect::<HashMap<_, _>>();

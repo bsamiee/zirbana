@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType};
 use bollard::query_parameters::AttachContainerOptions;
 use futures::future::OptionFuture;
 use itertools::Itertools;
@@ -17,7 +17,7 @@ use zirbana_postgres::tools::{ToolSession, Tools};
 use zirbana_state::journal::DatabaseIdentity;
 
 use super::configuration::{ARGUMENT, CONFIG, access};
-use super::definition::{PASSWORD, USER};
+use super::definition::{DISPOSABLE_SETTINGS, INITDB_ARGS, PASSWORD, USER, VOLUME};
 use super::{SERVER_SETTINGS, upload};
 use crate::DriverError;
 use crate::containers::{read_file, write_file};
@@ -28,18 +28,12 @@ use crate::services::ServiceTarget;
 
 pub(crate) const WORKING_DIRECTORY: &str = "/tmp";
 
-const WHILE_ATTACHED: &str = r#"exec 3<&0
-{ cat <&3 >/dev/null; while kill -INT 1; do sleep 1; done; } &
-exec docker-entrypoint.sh "$@" 3<&-"#;
-
-const UNTIL_APPLIED: &str = r#"applying() {
+const APPLYING: &str = r#"applying() {
     for process in /proc/[0-9]*/comm; do
         { read -r name < "$process"; } 2>/dev/null && [ "$name" = pgschema ] && return
     done
     return 1
-}
-cat >/dev/null
-while applying; do sleep 1; done"#;
+}"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -95,15 +89,15 @@ pub(crate) async fn with_helper<T>(target: ServiceTarget<'_>, mode: HelperMode<'
             let command = held.config.and_then(|config| config.cmd).ok_or_else(|| missing("command"))?;
             let uploads =
                 if command.iter().any(|word| word == ARGUMENT) { vec![upload(CONFIG, read_file(docker, &container, CONFIG).await?.ok_or_else(|| missing(CONFIG))?), access()] } else { Vec::new() };
-            helper(docker, server(image, network, password, database, command), &uploads, true, None, run).await
+            helper(docker, server(image, network, password, database, command, true), &uploads, true, None, run).await
         }
         HelperMode::Client(until) => {
             let cmd = Some(vec!["cat".to_owned()]);
-            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, format!("container:{container}")) }, &[], false, until, run).await
+            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, format!("container:{container}"), None) }, &[], false, until, run).await
         }
         HelperMode::SchemaApply => {
-            let cmd = Some(["sh", "-c", UNTIL_APPLIED].map(str::to_owned).into());
-            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, network) }, &[], false, None, run).await
+            let cmd = Some(vec!["sh".to_owned(), "-c".to_owned(), format!("{APPLYING}\ncat >/dev/null\nwhile applying; do sleep 1; done")]);
+            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, network, None) }, &[], false, None, run).await
         }
     }
 }
@@ -115,20 +109,24 @@ pub(crate) async fn with_restoration<T>(
     until: Option<time::Instant>,
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
-    helper(docker, server(image.to_owned(), "none".to_owned(), password, "postgres", vec!["postgres".to_owned()]), &[], true, until, run).await
+    helper(docker, server(image.to_owned(), "none".to_owned(), password, "postgres", vec!["postgres".to_owned()], false), &[], true, until, run).await
 }
 
-fn server(image: String, network: String, password: &SecretString, database: &str, command: Vec<String>) -> ContainerCreateBody {
+fn server(image: String, network: String, password: &SecretString, database: &str, command: Vec<String>, tmpfs: bool) -> ContainerCreateBody {
+    let attached = format!("{APPLYING}\nexec 3<&0\n{{ cat <&3 >/dev/null; while applying; do sleep 1; done; while kill -INT 1; do sleep 1; done; }} &\nexec docker-entrypoint.sh \"$@\" 3<&-");
     let host = format!("listen_addresses={}", core::net::Ipv4Addr::LOCALHOST);
+    let settings = core::iter::once(host.as_str()).chain(["archive_mode=off", "ssl=off"]).chain(DISPOSABLE_SETTINGS).flat_map(|setting| ["-c", setting]).map(str::to_owned);
+    let (initdb_name, initdb_value) = INITDB_ARGS;
+    let mounts = tmpfs.then(|| vec![Mount { target: Some(VOLUME.to_owned()), typ: Some(MountType::TMPFS), ..Mount::default() }]);
     ContainerCreateBody {
-        entrypoint: Some(["sh", "-c", WHILE_ATTACHED, "sh"].map(str::to_owned).into()),
-        cmd: Some(command.into_iter().chain(["-c", &host, "-c", "archive_mode=off", "-c", "ssl=off"].map(str::to_owned)).collect()),
-        env: Some(vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}")]),
-        ..helper_body(image, network)
+        entrypoint: Some(vec!["sh".to_owned(), "-c".to_owned(), attached, "sh".to_owned()]),
+        cmd: Some(command.into_iter().chain(settings).collect()),
+        env: Some(vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}"), format!("{initdb_name}={initdb_value}")]),
+        ..helper_body(image, network, mounts)
     }
 }
 
-fn helper_body(image: String, network: String) -> ContainerCreateBody {
+fn helper_body(image: String, network: String, mounts: Option<Vec<Mount>>) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(image),
         working_dir: Some(WORKING_DIRECTORY.to_owned()),
@@ -136,7 +134,7 @@ fn helper_body(image: String, network: String) -> ContainerCreateBody {
         open_stdin: Some(true),
         stdin_once: Some(true),
         labels: Some(Project::helper(NAMESPACE).labels()),
-        host_config: Some(HostConfig { network_mode: Some(network), auto_remove: Some(true), ..HostConfig::default() }),
+        host_config: Some(HostConfig { network_mode: Some(network), mounts, auto_remove: Some(true), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
 }

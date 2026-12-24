@@ -20,7 +20,7 @@ use zirbana_postgres::schema::{self, InterruptedApply, PlanRequest};
 use zirbana_postgres::tools::ToolSession;
 
 use super::queues::SCHEMA;
-use super::tools::{HelperMode, with_helper};
+use super::tools::{HelperMode, PostgresTools, with_helper};
 use crate::DriverError;
 use crate::record::draw;
 use crate::services::ServiceTarget;
@@ -89,29 +89,43 @@ impl SchemaInputs {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn plan(
+pub(super) async fn with_plan<T>(
     target: ServiceTarget<'_>,
     (database, owner): (&str, &str),
     administrator: &SecretString,
     (files, allowed_hazards): (&[(PathBuf, Vec<u8>)], &BTreeSet<HazardKind>),
-) -> Result<Vec<SchemaPlan>, DriverError> {
+    run: impl AsyncFnOnce(PostgresTools<'_>, Vec<SchemaPlan>) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
     let [secret, fence] = [(); 2].map(|()| draw(Generated::Password, &mut UnwrapErr(SysRng)));
-    Box::pin(with_helper(target, HelperMode::Shadow { password: &secret, database }, async |helper| {
+    with_helper(target, HelperMode::Shadow { password: &secret, database }, async |helper| {
         let live = helper.administrator(target.stored.name.as_ref(), database, administrator);
         let scratch = helper.administrator("127.0.0.1", database, &secret);
-        schema::plan(live, scratch, PlanRequest { owner, files, allowed_hazards, reserved_schemas: &[SCHEMA], fence: &fence }).await
-    }))
+        let plans = schema::plan(live, scratch, PlanRequest { owner, files, allowed_hazards, reserved_schemas: &[SCHEMA], fence: &fence }).await?;
+        run(helper, plans).await
+    })
     .await
 }
 
-pub(super) async fn apply(target: ServiceTarget<'_>, database: &str, (owner, password): (&str, &SecretString), plans: &[SchemaPlan], lock_timeout: Duration) -> Result<(), DriverError> {
-    if !plans.iter().any(SchemaPlan::is_executable) {
-        return Ok(());
-    }
-    Box::pin(with_helper(target, HelperMode::SchemaApply, async |helper| {
+pub(super) async fn apply(
+    target: ServiceTarget<'_>,
+    (database, owner): (&str, &str),
+    (administrator, password): (&SecretString, &SecretString),
+    comparison: &schema::Comparison,
+    lock_timeout: Duration,
+) -> Result<(), DriverError> {
+    let execute = async |helper: PostgresTools<'_>, plans: &[SchemaPlan]| {
         let session = ToolSession { user: owner, ..helper.administrator(target.stored.name.as_ref(), database, password) };
-        let applied = schema::apply(session, plans, lock_timeout, &[SCHEMA]).await;
-        applied.map_err(|InterruptedApply { schema, completed, source }| DriverError::SchemaApply { database: database.to_owned(), schema, completed, source: Box::new(source) })
-    }))
-    .await
+        schema::apply(session, plans, lock_timeout, &[SCHEMA]).await.map_err(|InterruptedApply { schema, completed, source }| DriverError::SchemaApply {
+            database: database.to_owned(),
+            schema,
+            completed,
+            source: Box::new(source),
+        })
+    };
+    match comparison {
+        schema::Comparison::Planned(plans) if plans.iter().any(SchemaPlan::is_executable) => Box::pin(with_helper(target, HelperMode::SchemaApply, async |helper| execute(helper, plans).await)).await,
+        schema::Comparison::Planned(_) => Ok(()),
+        schema::Comparison::Deferred { files, allowed_hazards } =>
+            Box::pin(with_plan(target, (database, owner), administrator, (files, allowed_hazards), async |helper, plans| execute(helper, &plans).await)).await,
+    }
 }
