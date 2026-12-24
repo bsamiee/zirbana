@@ -72,7 +72,7 @@ For a queue in the same database, PostgreSQL reuses the waiting job's ID for the
 
 Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
 
-[Rust apps](../../crates/messaging/jobs/README.md#011-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
+[Rust apps](../../crates/messaging/jobs/README.md#012-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
 
 Future [delivery work](../ROADMAP.md) extends the PostgreSQL worker.
 

@@ -33,7 +33,9 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 [State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. Deployment claims the whole environment and stores its own operation journal in those values. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
-[Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Machines, disks, snapshots, images, addresses and managed servers take those operations from the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
+[Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
+
+Deployment orders its own work and records its requests [itself](../crates/infrastructure/deployment/provisioning.rs). It does not run on the graph yet.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
@@ -49,25 +51,26 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 | :-----: | :--------------- | :----------------------------------------- | :------------------------------------- |
 |  [01]   | `definition`     | `project`, `bindings`                      | Model and builders                     |
 |  [02]   | `definition`     | `configuration`, `resources`               | App access and connection types        |
-|  [03]   | `infrastructure` | `deployment`, `placement`, `state`, `mcp`  | Resolution, execution and records      |
-|  [04]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
-|  [05]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
-|  [06]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
-|  [07]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
-|  [08]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
-|  [09]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
-|  [10]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
-|  [11]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
-|  [12]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
-|  [13]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
-|  [14]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
+|  [03]   | `infrastructure` | `deployment`, `placement`, `mcp`           | Resolution, execution and requests     |
+|  [04]   | `infrastructure` | `provisioning`, `state`                    | Change graphs, claims and records      |
+|  [05]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
+|  [06]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
+|  [07]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
+|  [08]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
+|  [09]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
+|  [10]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
+|  [11]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
+|  [12]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
+|  [13]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
+|  [14]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
+|  [15]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
 
 Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
 
 ## [05]-[PLANNED_EXECUTION]
 
-Extend the saved deployment format to describe each operation by address, action, dependencies, typed inputs, live prerequisites, data effects, cost and artifact identities. Inputs produced by earlier operations refer to the producer and its output. Values needed only during execution are resolved then. A stale prerequisite stops the affected work and its dependents.
+Deployment moves its operations onto the provisioning graph. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
 
-Keep scheduling and recovery in deployment until the common protocol works across a provider request and a host change. Extract the reusable operation model into `infrastructure/provisioning` when it can run with ordinary inputs. An address claim must cover every affected shared object, including a shared database server. Different apps can proceed independently only when their claims and dependencies permit it.
+Claims narrow from the environment to the addresses a change writes and reads, including a shared database server. Apps proceed independently where their claims and dependencies permit it.
 
 Controller responsibilities include schedules, drift, renewal and event delivery. A machine agent observes local workloads and applies host operations. A client can drive a one-off change without either role. A plan that requires continuing work must identify where the work runs after the client exits. [Roadmap](ROADMAP.md) specifies the remaining implementation and [releases](design/releases.md) defines the recovery contract.

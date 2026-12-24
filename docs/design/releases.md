@@ -2,7 +2,7 @@
 
 Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes local apply, named releases, rollback, promotion, previews and removal.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub, and deployments keep state in local files or an S3-compatible bucket. The operation graph, app selection, claims below the environment, weighted and blue-green rollout, artifact promotion, other code hosts and the selection of other state stores define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub, and deployments keep state in local files or an S3-compatible bucket. The [provisioning package](../../crates/infrastructure/provisioning/README.md) runs one graph of changes. Deployment through that graph, app selection, claims below the environment, weighted and blue-green rollout, artifact promotion, other code hosts and the selection of other state stores define the target.
 
 ## [01]-[PLANS]
 
