@@ -15,6 +15,25 @@ pub const NETWORK_API: &str = "2026-03-01";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceId<'path> {
+    parent: &'path str,
+    pub kind: &'path str,
+    pub name: &'path str,
+}
+
+impl<'path> ResourceId<'path> {
+    #[must_use]
+    pub fn parse(path: &'path str) -> Option<Self> {
+        let (collection, name) = path.rsplit_once('/')?;
+        let (parent, kind) = collection.rsplit_once('/')?;
+        (parent.starts_with('/') && [kind, name].into_iter().all(|segment| !matches!(segment, "" | "." | ".."))).then_some(Self { parent, kind, name })
+    }
+
+    #[must_use]
+    pub fn parent(self, kind: &str, child: &str) -> Option<&'path str> { (self.kind.eq_ignore_ascii_case(child) && Self::parse(self.parent)?.kind.eq_ignore_ascii_case(kind)).then_some(self.parent) }
+}
+
 // --- [ENVELOPES]
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,18 +126,17 @@ pub fn resource_url(subscription: &str, segments: &[&str], version: &str) -> Res
 }
 
 pub fn identified_url(subscription: &str, identifier: &str, namespace: &str, kind: &str, version: &str) -> Result<Url, ProviderError> {
-    let parts = identifier.split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        ["", subscriptions, actual_subscription, groups, group, providers, actual_namespace, actual_kind, name]
-            if subscriptions.eq_ignore_ascii_case("subscriptions")
-                && groups.eq_ignore_ascii_case("resourceGroups")
-                && providers.eq_ignore_ascii_case("providers")
-                && actual_subscription.eq_ignore_ascii_case(subscription)
-                && actual_namespace.eq_ignore_ascii_case(namespace)
-                && actual_kind.eq_ignore_ascii_case(kind)
-                && !matches!(*group, "" | "." | "..")
-                && !matches!(*name, "" | "." | "..") =>
-            resource_url(actual_subscription, &[groups, group, providers, actual_namespace, actual_kind, name], version),
-        _ => Err(ProviderError::sdk(Provider::Azure, "resolve the ARM resource ID")(format!("{identifier} does not identify a {namespace}/{kind} resource in subscription {subscription}"))),
-    }
+    let invalid = || ProviderError::sdk(Provider::Azure, "resolve the ARM resource ID")(format!("{identifier} does not identify a {namespace}/{kind} resource in subscription {subscription}"));
+    let id = ResourceId::parse(identifier).filter(|id| id.kind.eq_ignore_ascii_case(kind)).ok_or_else(invalid)?;
+    let mut parts = id.parent.split('/');
+    let (Ok(["", subscriptions, actual, groups, group, providers, provider]), None) = (parts.next_chunk(), parts.next()) else { return Err(invalid()) };
+    (subscriptions.eq_ignore_ascii_case("subscriptions")
+        && groups.eq_ignore_ascii_case("resourceGroups")
+        && providers.eq_ignore_ascii_case("providers")
+        && actual.eq_ignore_ascii_case(subscription)
+        && provider.eq_ignore_ascii_case(namespace)
+        && !matches!(group, "" | "." | ".."))
+    .then_some(())
+    .ok_or_else(invalid)?;
+    resource_url(actual, &[groups, group, providers, provider, id.kind, id.name], version)
 }

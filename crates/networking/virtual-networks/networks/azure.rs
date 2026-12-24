@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Client, NETWORK_API, Reference, Revision, is_pending, resource_url};
+use zirbana_accounts::azure::{Client, NETWORK_API, Reference, ResourceId, Revision, is_pending, resource_url};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use self::routes::SubnetRoutes;
@@ -131,11 +131,11 @@ impl Networks {
     fn subnet_url(&self, network: &str, subnet: &str) -> Result<Url, ProviderError> { self.url("virtualNetworks", network, Some(("subnets", subnet))) }
 
     fn url(&self, kind: &str, resource: &str, child: Option<(&str, &str)>) -> Result<Url, ProviderError> {
-        let name = |id: &'_ str| id.rsplit('/').next().unwrap_or_default().to_owned();
-        let (resource_name, child_name) = (name(resource), child.map(|(_, id)| name(id)));
-        let path = ["resourceGroups", &self.resource_group, "providers", "Microsoft.Network", kind, &resource_name];
+        let resource_name = ResourceId::parse(resource).map_or(resource, |id| id.name);
+        let child_name = child.map(|(_, value)| ResourceId::parse(value).map_or(value, |id| id.name));
+        let path = ["resourceGroups", &self.resource_group, "providers", "Microsoft.Network", kind, resource_name];
         let parent = resource_url(&self.subscription, &path, NETWORK_API)?;
-        let children = child.iter().map(|(child_kind, _)| *child_kind).chain(child_name.as_deref());
+        let children = child.iter().map(|(child_kind, _)| *child_kind).chain(child_name);
         let url = resource_url(&self.subscription, &path.into_iter().chain(children).collect::<Vec<_>>(), NETWORK_API)?;
         let is_at = |id: &str, expected: &Url| !id.starts_with('/') || id.eq_ignore_ascii_case(expected.path());
         (is_at(resource, &parent) && child.is_none_or(|(_, id)| is_at(id, &url))).ok_or_else(|| refused(resource, "the resource is in another subscription, resource group or network"))?;

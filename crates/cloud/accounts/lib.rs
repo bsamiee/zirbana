@@ -1,4 +1,4 @@
-#![feature(once_cell_try)]
+#![feature(iter_next_chunk, once_cell_try)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

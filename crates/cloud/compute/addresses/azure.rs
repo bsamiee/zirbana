@@ -7,7 +7,7 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{NetworkInterface, Reference, Resource, Revision};
+use zirbana_accounts::azure::{NetworkInterface, Reference, Resource, ResourceId, Revision};
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Address, AddressFamily, AddressProvider};
@@ -156,9 +156,4 @@ impl ResourceGroup {
     }
 }
 
-fn nic_of(configuration: &str) -> Option<&str> {
-    let ((interface, kind), label) = configuration.rsplit_once('/').and_then(|(parent, label)| Some((parent.rsplit_once('/')?, label)))?;
-    let (collection, _) = interface.rsplit_once('/')?;
-    let (_, resource) = collection.rsplit_once('/')?;
-    (resource.eq_ignore_ascii_case(ResourceType::NETWORK_INTERFACES.name) && kind.eq_ignore_ascii_case("ipConfigurations") && !label.is_empty()).then_some(interface)
-}
+fn nic_of(configuration: &str) -> Option<&str> { ResourceId::parse(configuration)?.parent(ResourceType::NETWORK_INTERFACES.name, "ipConfigurations") }

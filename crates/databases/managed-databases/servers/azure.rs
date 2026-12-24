@@ -3,7 +3,7 @@ use core::num::NonZero;
 use async_trait::async_trait;
 use bytesize::GIB;
 use serde_json::Value;
-use zirbana_accounts::azure::{Client, Resource, identified_url};
+use zirbana_accounts::azure::{Client, Resource, ResourceId, identified_url};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Engine, Role, Server, ServerProvider, mismatch, postgres_endpoint};
@@ -36,7 +36,7 @@ impl ServerProvider for Servers {
             Some("AsyncReplica" | "GeoAsyncReplica") => Role::Replica,
             _ => Role::Unknown,
         };
-        let name = found.name.unwrap_or_else(|| resource.rsplit('/').next().unwrap_or(id).to_owned());
+        let name = found.name.or_else(|| ResourceId::parse(&resource).map(|server| server.name.to_owned())).ok_or_else(refused)?;
         Ok(Some(Server {
             provider,
             id: resource,

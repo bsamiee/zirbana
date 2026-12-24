@@ -32,7 +32,7 @@ mod operations;
 mod resources;
 
 pub use operations::is_pending;
-pub use resources::{COMPUTE_API, DISK_API, InterfaceAddress, NETWORK_API, NetworkInterface, Page, Reference, Resource, Revision, Sku, identified_url, resource_url};
+pub use resources::{COMPUTE_API, DISK_API, InterfaceAddress, NETWORK_API, NetworkInterface, Page, Reference, Resource, ResourceId, Revision, Sku, identified_url, resource_url};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

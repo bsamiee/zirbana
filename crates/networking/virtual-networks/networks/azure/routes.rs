@@ -9,7 +9,7 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Reference, Resource, Revision, identified_url};
+use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, Revision, identified_url};
 use zirbana_accounts::{Operation, Provider, ProviderError};
 
 use super::{Networks, PROVIDER, Subnet, canonical, is_ready, missing, outcome, refused};
@@ -134,7 +134,7 @@ impl SubnetRoutes {
     fn route_url(&self, destination: IpNet) -> Result<azure_core::http::Url, ProviderError> { self.networks.url("routeTables", &self.owner, Some(("routes", &prefix_name(&self.owner, destination)))) }
 
     fn subnet_url(&self) -> Result<azure_core::http::Url, ProviderError> {
-        let network = self.subnet.rsplit_once('/').and_then(|(parent, _)| parent.rsplit_once('/')).map_or("", |(network, _)| network);
+        let network = ResourceId::parse(&self.subnet).and_then(|subnet| subnet.parent("virtualNetworks", "subnets")).ok_or_else(|| self.refused("expected a virtual network subnet resource ID"))?;
         self.networks.subnet_url(network, &self.subnet)
     }
 }
