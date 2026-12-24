@@ -145,5 +145,6 @@ fn embedded(descriptor: &Descriptor) -> io::Result<Option<Bytes>> {
     Ok(decoded.transpose()?.map(Bytes::from))
 }
 
+#[must_use]
 #[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
-pub(crate) fn sha256(hash: [u8; 32]) -> Digest { hex::encode(hash).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }
+pub fn sha256(hash: [u8; 32]) -> Digest { hex::encode(hash).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }

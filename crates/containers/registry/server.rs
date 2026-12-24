@@ -38,6 +38,6 @@ async fn manifest(State(blobs): State<Arc<Blobs>>, Path((_, digest)): Path<(Stri
 }
 
 async fn blob(State(blobs): State<Arc<Blobs>>, Path((_, digest)): Path<(String, String)>) -> Result<Response, RegistryError> {
-    let (chunks, length) = blobs.chunks(&errors::digest("blob", &digest)?, None)?;
+    let (chunks, length) = blobs.chunks(&errors::digest("blob", &digest)?, None).await?;
     Ok(([(CONTENT_LENGTH.as_str(), length.to_string())], Body::from_stream(chunks)).into_response())
 }

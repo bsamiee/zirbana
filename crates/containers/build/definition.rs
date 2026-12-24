@@ -7,10 +7,11 @@ use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Digest, Platform, Sha256Digest};
+use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_with::{DisplayFromStr, serde_as};
+use zirbana_registry::sha256;
 
 use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Images, in_repository, join_within, normalize};
 
@@ -173,8 +174,4 @@ pub(crate) fn cache_mount(target: &str, scope: &Digest, locked: bool) -> String 
     format!(r#"--mount=type=cache,"target={escaped}",id={}-$BUILDPLATFORM-$TARGETPLATFORM{sharing}"#, id.digest())
 }
 
-pub(crate) fn hash(bytes: &[u8]) -> Digest {
-    #[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
-    let digest = hex::encode(Hash::hash(bytes)).parse::<Sha256Digest>().expect("a SHA-256 digest");
-    Digest::from(digest)
-}
+pub(crate) fn hash(bytes: &[u8]) -> Digest { sha256(Hash::hash(bytes)) }

@@ -1,24 +1,23 @@
-use core::future::ready;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt};
 use hmac_sha256::Hash;
 use itertools::Itertools;
+use oci_client::errors::OciDistributionError;
 use oci_spec::image::{Config, Descriptor, Digest, ImageConfiguration, ImageIndex, ImageIndexBuilder, ImageManifestBuilder, MediaType, Platform, RootFs, SCHEMA_VERSION};
 use serde::Serialize;
 use tar::{Archive, Builder, Header, HeaderMode};
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, Take};
 use tokio::task;
+use tokio_util::io::ReaderStream;
 
 use crate::errors::RegistryError;
 use crate::index::{Chunks, Content, Document, Manifest, Variant, decode, select, sha256, variants};
@@ -26,7 +25,6 @@ use crate::index::{Chunks, Content, Document, Manifest, Variant, decode, select,
 // --- [VALUES] --------------------------------------------------------------------------
 
 const INDEX: &str = "index.json";
-const CHUNK: usize = 512 * 1024;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,7 +40,6 @@ pub enum Kind {
 
 #[derive(Debug)]
 pub struct Layout {
-    file: NamedTempFile,
     blobs: Arc<Blobs>,
     digest: Digest,
     names: Vec<String>,
@@ -51,9 +48,9 @@ pub struct Layout {
 
 impl Layout {
     pub async fn open(path: &Path, staging: Option<&Path>) -> Result<Self, RegistryError> {
-        let file = staging.map_or_else(NamedTempFile::new, NamedTempFile::new_in)?;
-        transcribe(fs_err::File::open(path)?.into_file(), file.reopen()?).await?;
-        Self::list(file, Some(path.to_owned())).await
+        let (mut source, mut file) = (fs_err::File::open(path)?, staging.map_or_else(NamedTempFile::new, NamedTempFile::new_in)?);
+        let copied = task::spawn_blocking(move || io::copy(&mut source, &mut file).map(|_| file));
+        Self::list(copied.await.map_err(io::Error::from)??, Some(path.to_owned())).await
     }
 
     pub async fn read(archive: NamedTempFile) -> Result<Self, RegistryError> { Self::list(archive, None).await }
@@ -74,12 +71,16 @@ impl Layout {
 
     pub async fn save(&self, path: &Path) -> Result<(), RegistryError> {
         let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let staged = NamedTempFile::new_in(folder)?;
-        transcribe(self.archive()?, staged.reopen()?).await?;
-        staged.persist_noclobber(path).map(drop).map_err(|error| error.error.into())
+        let (mut source, mut staged, path) = (self.archive()?, NamedTempFile::new_in(folder)?, path.to_owned());
+        let saving = task::spawn_blocking(move || {
+            io::copy(&mut source, &mut staged)?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(path).map(drop).map_err(|error| error.error)
+        });
+        Ok(saving.await.map_err(io::Error::from)??)
     }
 
-    pub fn archive(&self) -> io::Result<File> { self.file.reopen() }
+    pub fn archive(&self) -> io::Result<File> { self.blobs.file.reopen() }
 
     #[must_use]
     pub const fn digest(&self) -> &Digest { &self.digest }
@@ -97,26 +98,25 @@ impl Layout {
     pub(crate) async fn root(&self) -> Result<Document, RegistryError> { self.blobs.root().await.map(|(root, _)| root) }
 
     async fn list(file: NamedTempFile, path: Option<PathBuf>) -> Result<Self, RegistryError> {
-        let archive = file.reopen()?;
-        let blobs = task::spawn_blocking(move || Blobs::list(archive, path)).await.map_err(io::Error::from)??;
+        let blobs = task::spawn_blocking(move || Blobs::list(file, path)).await.map_err(io::Error::from)??;
         let (root, names) = blobs.root().await?;
         let (digest, variants) = (root.digest.clone(), variants(&blobs, root, None).await?);
-        Ok(Self { file, blobs: Arc::new(blobs), digest, names, variants })
+        Ok(Self { blobs: Arc::new(blobs), digest, names, variants })
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct Blobs {
-    archive: Arc<File>,
+    file: NamedTempFile,
     path: Option<PathBuf>,
     entries: HashMap<PathBuf, (u64, u64)>,
 }
 
 impl Blobs {
-    fn list(mut archive: File, path: Option<PathBuf>) -> Result<Self, RegistryError> {
-        let length = archive.metadata()?.len();
+    fn list(file: NamedTempFile, path: Option<PathBuf>) -> Result<Self, RegistryError> {
+        let length = file.as_file().metadata()?.len();
         let mut entries = HashMap::new();
-        for entry in Archive::new(&mut archive).entries_with_seek()? {
+        for entry in Archive::new(file.reopen()?).entries_with_seek()? {
             let entry = entry?;
             if entry.header().entry_type().is_file()
                 && let Ok(name) = entry.path()?.normalize_lexically()
@@ -125,7 +125,7 @@ impl Blobs {
             }
         }
         let complete = entries.values().all(|(offset, size)| offset.checked_add(*size).is_some_and(|end| end <= length));
-        complete.then_some(Self { archive: Arc::new(archive), path: path.clone(), entries }).ok_or(RegistryError::Layout { path })
+        if complete { Ok(Self { file, path, entries }) } else { Err(RegistryError::Layout { path }) }
     }
 
     async fn root(&self) -> Result<(Document, Vec<String>), RegistryError> {
@@ -145,10 +145,17 @@ impl Blobs {
         held.ok_or_else(|| RegistryError::Layout { path: self.path.clone() })
     }
 
-    async fn read(&self, name: &Path, size: Option<u64>) -> Result<Vec<u8>, RegistryError> {
+    async fn section(&self, name: &Path, size: Option<u64>) -> Result<Take<tokio::fs::File>, RegistryError> {
         let (offset, length) = self.locate(name, size)?;
-        let archive = Arc::clone(&self.archive);
-        Ok(task::spawn_blocking(move || slice(&archive, offset, length)).await.map_err(io::Error::from)??)
+        let mut file = tokio::fs::File::from_std(self.file.reopen()?);
+        file.seek(io::SeekFrom::Start(offset)).await?;
+        Ok(file.take(length))
+    }
+
+    async fn read(&self, name: &Path, size: Option<u64>) -> Result<Vec<u8>, RegistryError> {
+        let mut bytes = Vec::new();
+        self.section(name, size).await?.read_to_end(&mut bytes).await?;
+        Ok(bytes)
     }
 
     pub(crate) async fn document(&self, id: &Digest, size: Option<u64>) -> Result<Document, RegistryError> {
@@ -158,18 +165,10 @@ impl Blobs {
         Document::decode(id.clone(), bytes.into())
     }
 
-    pub(crate) fn chunks(&self, id: &Digest, size: Option<u64>) -> Result<(Chunks, u64), RegistryError> {
-        let (offset, length) = self.locate(&blob(id), size)?;
-        let chunks = stream::try_unfold((Arc::clone(&self.archive), offset, length), async |(archive, position, remaining)| {
-            if remaining == 0 {
-                return Ok(None);
-            }
-            let count = remaining.min(CHUNK as u64);
-            let file = Arc::clone(&archive);
-            let bytes = task::spawn_blocking(move || slice(&file, position, count)).await.map_err(io::Error::from)??;
-            Ok(Some((Bytes::from(bytes), (archive, position + count, remaining - count))))
-        });
-        Ok((chunks.boxed(), length))
+    pub(crate) async fn chunks(&self, id: &Digest, size: Option<u64>) -> Result<(Chunks, u64), RegistryError> {
+        let section = self.section(&blob(id), size).await?;
+        let length = section.limit();
+        Ok((ReaderStream::with_capacity(section, 512 * 1024).map_err(OciDistributionError::from).boxed(), length))
     }
 }
 
@@ -183,9 +182,7 @@ impl Content for Blobs {
         Ok(document)
     }
 
-    fn stream(&self, descriptor: &Descriptor) -> impl Future<Output = Result<Chunks, RegistryError>> + Send {
-        ready(self.chunks(descriptor.digest(), Some(descriptor.size())).map(|(chunks, _)| chunks))
-    }
+    async fn stream(&self, descriptor: &Descriptor) -> Result<Chunks, RegistryError> { Ok(self.chunks(descriptor.digest(), Some(descriptor.size())).await?.0) }
 }
 
 struct Digesting<W> {
@@ -270,15 +267,3 @@ pub(crate) fn files(layers: Vec<(MediaType, File)>) -> io::Result<Files> {
 }
 
 fn blob(digest: &Digest) -> PathBuf { Path::new("blobs").join(digest.algorithm().to_string()).join(digest.digest()) }
-
-async fn transcribe(source: File, destination: File) -> io::Result<()> {
-    let mut destination = tokio::fs::File::from_std(destination);
-    tokio::io::copy_buf(&mut BufReader::with_capacity(CHUNK, tokio::fs::File::from_std(source)), &mut destination).await?;
-    destination.flush().await?;
-    destination.sync_all().await
-}
-
-fn slice(file: &File, offset: u64, length: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = vec![0; usize::try_from(length).map_err(io::Error::other)?];
-    file.read_exact_at(&mut bytes, offset).map(|()| bytes)
-}

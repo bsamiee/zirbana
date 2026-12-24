@@ -20,7 +20,7 @@ path = "../../../tests/crates/containers/registry/main.rs"
 
 [features]
 default = ["layout", "server"]
-layout = ["dep:flate2", "dep:tar", "dep:tempfile", "tokio/fs", "tokio/io-util"]
+layout = ["dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "tokio/fs", "tokio/io-util"]
 server = ["layout", "dep:axum", "tokio/net"]
 
 [dependencies]
@@ -46,6 +46,7 @@ tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
+tokio-util = { workspace = true, features = ["io"], optional = true }
 
 [dev-dependencies]
 rstest.workspace = true

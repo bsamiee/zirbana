@@ -16,7 +16,7 @@ mod transfer;
 pub use client::{Client, InspectedImage, PinnedImage};
 pub use credentials::{AuthConfig, Credential, Host};
 pub use errors::RegistryError;
-pub use index::Variant;
+pub use index::{Variant, sha256};
 #[cfg(feature = "layout")]
 pub use layout::Layout;
 pub use oci_client::client::{ClientConfig, ClientProtocol};
