@@ -35,10 +35,10 @@ async fn files_of_root_are_written_listed_and_removed_through_a_login_that_canno
     let want = [(first.clone(), Entry::File(b"\0\xffkey\n".to_vec())), (second.clone(), Entry::File(b"port=1\n".to_vec())), (folder.join("app.link"), Entry::Link(PathBuf::from("app.conf")))];
     assert_eq!(listed, BTreeMap::from(want));
     assert_eq!(machine.read(&second, Privilege::Root).await?.as_deref(), Some(b"port=1\n".as_slice()));
-    assert_eq!(machine.digest(&second, Privilege::Root).await?, Some(hmac_sha256::Hash::hash(b"port=1\n")));
+    assert_eq!(machine.digests([second.as_path()], false, Privilege::Root).await?, BTreeMap::from([(second.clone(), hmac_sha256::Hash::hash(b"port=1\n"))]));
     assert!(machine.read(&first, Privilege::User).await.is_err(), "the login cannot read a file of root");
-    machine.remove([folder], Privilege::Root).await?;
-    assert_eq!((machine.read(&first, Privilege::Root).await?, machine.digest(&second, Privilege::Root).await?), (None, None));
+    machine.remove(folder, Privilege::Root).await?;
+    assert_eq!((machine.read(&first, Privilege::Root).await?, machine.digests([second.as_path()], false, Privilege::Root).await?), (None, BTreeMap::new()));
     Ok(())
 }
 

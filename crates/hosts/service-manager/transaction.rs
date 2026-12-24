@@ -1,7 +1,7 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use futures::future::{LocalBoxFuture, OptionFuture, join_all};
@@ -9,6 +9,7 @@ use futures::{FutureExt, StreamExt, stream};
 use itertools::{Itertools, iproduct};
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
+use zirbana_machine::commands::shell;
 use zirbana_machine::files::Placement;
 use zirbana_terminal::process::ExitStatus;
 
@@ -262,17 +263,16 @@ impl ServiceManager {
                 done
                 case $operation in record) persist "$written"; mv -f -- "$written" "$record"; persist "$state";; esac
             done"#;
-        let mut command = ["sh", "-c", JOURNAL, "sh", operation].map(OsStr::new).into_iter().chain([self.folders(scope).state.as_os_str()]).map(OsStr::to_owned).collect::<Vec<OsString>>();
-        let fixed = command.len();
+        let mut arguments = vec![OsString::from(operation), self.folders(scope).state.clone().into()];
         for unit in units {
             let encoded = serde_json::to_string(unit).map_err(std::io::Error::from)?;
-            command.extend([OsString::from(&unit.id.name), encoded.into(), unit.paths.len().to_string().into()]);
-            command.extend(unit.paths.iter().map(OsString::from));
+            arguments.extend([OsString::from(&unit.id.name), encoded.into(), unit.paths.len().to_string().into()]);
+            arguments.extend(unit.paths.iter().map(OsString::from));
         }
-        if command.len() == fixed {
+        if arguments.len() == 2 {
             return Ok(());
         }
-        match self.machine.run(command, &[], scope.into()).await? {
+        match self.machine.run(shell(JOURNAL, arguments), &[], scope.into()).await? {
             interrupted if interrupted.status == INTERRUPTED => Err(ServiceError::Interrupted { journal: PathBuf::from(String::from_utf8_lossy_owned(interrupted.stdout)) }),
             output => Ok(self.machine.require_success(output, || format!("{operation} service files")).map(drop)?),
         }

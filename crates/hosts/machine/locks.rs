@@ -1,11 +1,10 @@
-use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zirbana_filesystem::locks::{Access, Lock};
 
-use crate::commands::Privilege;
+use crate::commands::{Privilege, shell};
 use crate::{Machine, MachineError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -27,7 +26,7 @@ impl Machine {
                 return work.await;
             }
             let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let command = ["sh", "-c", HOLD, "sh"].map(OsStr::new).into_iter().chain([parent.as_os_str(), path.as_os_str()]);
+            let command = shell(HOLD, [parent, path]);
             let mut holder = self.reconnect().await.map_err(&failed)?.open(command, privilege).await.map_err(&failed)?;
             let outcome = held(path, &mut holder, work).await;
             match (outcome, holder.success(tokio::io::empty()).await) {

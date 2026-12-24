@@ -14,7 +14,7 @@ use zbus::message::{self, PrimaryHeader};
 use zbus::proxy::CacheProperties;
 use zbus::{DeserializeDict, MatchRule, Message, MessageStream, OwnedObjectPath, Type};
 use zbus_systemd::systemd1::ManagerProxy;
-use zirbana_machine::commands::Privilege;
+use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_terminal::process::{ExitStatus, Process};
 
@@ -180,7 +180,7 @@ impl Bus {
             test -w "$socket" && printf p && exec systemd-stdio-bridge --bus-path="unix:path=$socket"
             printf b
             exec systemd-stdio-bridge --system"#;
-        let mut bridge = machine.open(["sh", "-c", BRIDGE, "sh", &scope.to_string()], privilege).await?;
+        let mut bridge = machine.open(shell(BRIDGE, [scope.to_string()]), privilege).await?;
         let Ok(route) = bridge.read_u8().await else {
             let ended = bridge.output(tokio::io::empty()).await?;
             return if ended.status == OFFLINE { Ok(None) } else { Ok(machine.require_success(ended, || "systemd-stdio-bridge".to_owned()).map(|_| None)?) };

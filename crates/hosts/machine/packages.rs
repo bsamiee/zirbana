@@ -1,7 +1,9 @@
+use std::ffi::OsString;
+
 use backon::{ExponentialBuilder, Retryable};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
-use crate::commands::Privilege;
+use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
@@ -9,9 +11,8 @@ use crate::machine::Machine;
 
 impl Machine {
     pub async fn ensure_program(&self, program: &str, package: &str) -> Result<(), MachineError> {
-        const PRESENT: &str = r#"PATH="/usr/sbin:/sbin${PATH:+:$PATH}" command -v -- "$1""#;
+        const PRESENT: &str = r#"command -v -- "$1""#;
         const INSTALL: &str = r#"
-        export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
         command -v -- "$1" >/dev/null && exit 0
         manager=$(command -v apt-get || command -v dnf || command -v yum || command -v apk || command -v zypper || command -v pacman)
         case "${manager##*/}" in
@@ -23,19 +24,19 @@ impl Machine {
             *) printf 'no supported package manager for %s\n' "$2" >&2; exit 127;;
         esac
     "#;
-        let present = self.run(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await?;
+        let present = self.run(shell(PRESENT, [program]), &[], Privilege::User).await?;
         match present.status {
             ExitStatus::Exited(0) => Ok(()),
             ExitStatus::Exited(1 | 127) => {
-                self.install_packages(&["sh", "-c", INSTALL, "sh", program, package], &[]).await?;
-                self.exec(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await.map(drop)
+                self.install_packages(&shell(INSTALL, [program, package]), &[]).await?;
+                self.exec(shell(PRESENT, [program]), &[], Privilege::User).await.map(drop)
             }
             _ => self.require_success(present, || format!("locate program `{program}`")).map(drop),
         }
     }
 
-    pub(crate) async fn install_packages(&self, command: &[&str], input: &[u8]) -> Result<(), MachineError> {
-        let install = || self.exec(["env", "LC_ALL=C"].into_iter().chain(command.iter().copied()), input, Privilege::Root);
+    pub(crate) async fn install_packages(&self, command: &[OsString], input: &[u8]) -> Result<(), MachineError> {
+        let install = || self.exec(command, input, Privilege::Root);
         install
             .retry(ExponentialBuilder::default().without_max_times())
             .when(|failure| {

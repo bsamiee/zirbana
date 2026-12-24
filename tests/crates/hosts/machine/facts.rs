@@ -26,7 +26,7 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
         let (observed, filesystem, interfaces) = tokio::join!(Host::observe(&machine), Filesystem::observe(&machine, Path::new("/srv/data")), Interface::observe(&machine));
         let observed = observed?;
         assert_matches!(observed.boot_id.0.as_ref().map_err(Arc::as_ref),
-            Err(MachineError::Malformed { host: observed, subject, source: Some(_) }) if observed == &name && subject == "boot identity");
+            Err(MachineError::Malformed { host: observed, subject, source: Some(_) }) if observed == &name && subject == "reply to `cat /proc/sys/kernel/random/boot_id`");
         assert_matches!(observed.pressure.get(&PressureResource::Io).and_then(|pressure| pressure.0.as_ref().err()).map(Arc::as_ref),
             Some(MachineError::Command { host: observed, source: CommandError { command, status: ExitStatus::Exited(4), stderr } })
                 if observed == &name && command == "cat /proc/pressure/io" && stderr == "pressure accounting unavailable\n");
@@ -161,7 +161,7 @@ async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Resu
 fn linux(command: &str) -> (u32, Vec<u8>) {
     let words = shlex::split(command).unwrap_or_default();
     let words = words.iter().map(String::as_str).collect::<Vec<_>>();
-    let capacity = "c431 4096 260 91 73 64 51 ext2/ext3\n";
+    let capacity = r#"{"id":"c431","kind":"ext2/ext3","unit":4096,"total":260,"free":91,"available":73,"total_inodes":64,"free_inodes":51}"#;
     let mount = r#"{"filesystems":[{"target":"/srv/data","source":"/dev/vdb2","options":"ro,nosuid"}]}"#;
     let (status, output) = match command {
         "ip -json -details address show" => (

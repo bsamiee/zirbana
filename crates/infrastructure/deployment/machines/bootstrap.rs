@@ -135,7 +135,7 @@ pub(crate) async fn install_remote(
                 async {
                     if !portable {
                         machine.install(&Download { url: &format!("{release}/{asset_name}"), sha256: expected }, &copy, privilege).await?;
-                    } else if machine.executable_digest(&copy, privilege).await? != Some(expected) {
+                    } else if machine.digests([copy.as_path()], true, privilege).await?.get(&copy) != Some(&expected) {
                         machine.upload(&engine.path, &copy, 0o755, privilege).await?;
                     }
                     machine.link(installed.as_ref(), &current_engine(home), privilege).await?;

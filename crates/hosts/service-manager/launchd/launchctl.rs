@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use tokio::time;
-use zirbana_machine::commands::Privilege;
+use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
@@ -31,7 +31,7 @@ impl<'manager> Domain<'manager> {
         const USER: &str = r#"uid=$(id -u) && if launchctl print "gui/$uid" >/dev/null 2>&1; then printf 'gui/%s' "$uid"; else printf 'user/%s' "$uid"; fi"#;
         let name = match scope {
             Scope::System => "system".to_owned(),
-            Scope::User => String::from_utf8_lossy_owned(manager.machine.exec(["sh", "-c", USER], &[], Privilege::User).await?),
+            Scope::User => String::from_utf8_lossy_owned(manager.machine.exec(shell(USER, [""; 0]), &[], Privilege::User).await?),
         };
         Ok(Self { manager, scope, name })
     }

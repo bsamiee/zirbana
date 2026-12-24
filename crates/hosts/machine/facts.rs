@@ -25,6 +25,10 @@ pub mod storage;
 #[derive(Debug, Clone)]
 pub struct Fact<T>(pub Result<T, Arc<MachineError>>);
 
+impl<T> Fact<T> {
+    fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
+}
+
 impl<T> From<Result<T, MachineError>> for Fact<T> {
     fn from(result: Result<T, MachineError>) -> Self { Self(result.map_err(Arc::new)) }
 }
@@ -123,11 +127,10 @@ pub struct FilesystemUsage {
 }
 
 impl Host {
-    #[cfg_attr(all(target_os = "macos", not(feature = "ssh")), expect(clippy::unused_async, reason = "The `ssh` feature awaits a connection here"))]
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
         match machine {
             #[cfg(target_os = "macos")]
-            Machine::Local => Ok(macos::observe(&machine.host())),
+            Machine::Local => Ok(macos::observe(machine)),
             #[cfg(any(target_os = "linux", feature = "ssh"))]
             _ => linux::observe(machine).await,
         }
@@ -150,8 +153,4 @@ pub fn architecture(machine: &str) -> Arch {
         arm if arm == "armbe" || (arm.starts_with("armv") && arm.ends_with('b')) => Arch::ARMbe,
         native => Arch::from(native),
     }
-}
-
-fn unreadable(host: &str, subject: &str, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
-    MachineError::Malformed { host: host.to_owned(), subject: subject.to_owned(), source }
 }

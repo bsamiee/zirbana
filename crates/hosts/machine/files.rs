@@ -2,7 +2,7 @@ use core::iter;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -11,7 +11,7 @@ use tokio::io::AsyncRead;
 use zirbana_filesystem::Download;
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
-use crate::commands::Privilege;
+use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
@@ -56,7 +56,7 @@ impl Machine {
                             if test -L "$path"; then
                                 target=$(readlink -- "$path" && printf .)
                                 printf '%s\0link\0' "$path"
-                                printf '%s' "${target%.}" | base64
+                                printf '%s' "${target%??}" | base64
                                 printf '\0'
                             elif test -f "$path"; then
                                 emit "$path"
@@ -79,31 +79,14 @@ impl Machine {
             return Ok(BTreeMap::new());
         }
         let reply = self.inspect(&format!("{EMIT}\n{selection}"), &arguments, "read files", privilege).await?;
-        let invalid = || self.malformed("file listing", None);
-        let mut fields = reply.split_inclusive(|&byte| byte == 0).map(|field| field.strip_suffix(&[0]).ok_or_else(invalid));
-        iter::from_fn(|| {
-            fields.next().map(|path| {
-                let path = PathBuf::from(OsStr::from_bytes(path?));
-                let (kind, encoded) = (fields.next().ok_or_else(invalid)??, fields.next().ok_or_else(invalid)??);
-                let mut contents = STANDARD
-                    .decode(encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>())
-                    .map_err(|source| self.malformed(format!("contents of {}", path.display()), Some(Box::new(source))))?;
-                match kind {
-                    b"file" => Ok((path, Entry::File(contents))),
-                    b"link" => {
-                        contents.pop_if(|last| *last == b'\n');
-                        Ok((path, Entry::Link(PathBuf::from(OsStr::from_bytes(&contents)))))
-                    }
-                    _ => Err(invalid()),
-                }
-            })
-        })
-        .collect()
+        let entries = self.records("file listing", &reply)?.into_iter().map(|[path, kind, encoded]| {
+            let path = PathBuf::from(OsStr::from_bytes(path));
+            let contents = STANDARD.decode(encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>());
+            let contents = contents.map_err(|source| self.malformed(format!("contents of {}", path.display()), Some(source.into())))?;
+            Ok((path, if kind == b"link" { Entry::Link(PathBuf::from(OsString::from_vec(contents))) } else { Entry::File(contents) }))
+        });
+        entries.collect()
     }
-
-    pub async fn digest(&self, path: &Path, privilege: Privilege) -> Result<Option<[u8; 32]>, MachineError> { Ok(self.digests([path], false, privilege).await?.remove(path)) }
-
-    pub async fn executable_digest(&self, path: &Path, privilege: Privilege) -> Result<Option<[u8; 32]>, MachineError> { Ok(self.digests([path], true, privilege).await?.remove(path)) }
 
     pub async fn digests(&self, paths: impl IntoIterator<Item = &Path>, executable: bool, privilege: Privilege) -> Result<BTreeMap<PathBuf, [u8; 32]>, MachineError> {
         const DIGESTS: &str = r#"
@@ -124,7 +107,7 @@ impl Machine {
         let read = |(path, line): (&Path, &[u8])| {
             let mut digest = [0; 32];
             let decoded = hex::decode_to_slice(line.get(..64).unwrap_or(line), &mut digest);
-            decoded.map(|()| (path.to_owned(), digest)).map_err(|source| self.malformed(format!("SHA-256 digest of {}", path.display()), Some(Box::new(source))))
+            decoded.map(|()| (path.to_owned(), digest)).map_err(|source| self.malformed(format!("SHA-256 digest of {}", path.display()), Some(source.into())))
         };
         iter::zip(paths, printed.split(|&byte| byte == b'\n')).filter(|(_, line)| !line.is_empty()).map(read).collect()
     }
@@ -139,11 +122,10 @@ impl Machine {
                 while above=${above%/*}; ! test -d "${above:-/}"; do :; done
                 test -x "${above:-/}" || exit 77
             }"#;
-        let script = format!("{ABSENT}\n{script}");
-        let command = || ["sh", "-c", &script, "sh"].map(OsStr::new).into_iter().chain(arguments.iter().map(AsRef::as_ref));
+        let command = shell(&format!("{ABSENT}\n{script}"), arguments);
         let denied = || io::Error::new(io::ErrorKind::PermissionDenied, format!("`{}` refused to {operation}", self.host())).into();
-        match (self.run(command(), &[], Privilege::User).await?, privilege) {
-            (CommandOutput { status: DENIED, .. }, Privilege::Root) => self.exec(command(), &[], privilege).await,
+        match (self.run(&command, &[], Privilege::User).await?, privilege) {
+            (CommandOutput { status: DENIED, .. }, Privilege::Root) => self.exec(&command, &[], privilege).await,
             (CommandOutput { status: DENIED, .. }, Privilege::User) => Err(denied()),
             (output, _) => self.require_success(output, || operation.to_owned()),
         }
@@ -155,18 +137,14 @@ impl Machine {
 const SHA256: &str = "sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }";
 
 impl Machine {
-    pub async fn write(&self, path: &Path, bytes: &[u8], mode: u32, privilege: Privilege) -> Result<(), MachineError> { self.put([Self::streamed(path, bytes.len(), mode)], bytes, privilege).await }
+    pub async fn write(&self, path: &Path, bytes: &[u8], mode: u32, privilege: Privilege) -> Result<(), MachineError> {
+        self.put([["stream".into(), path.into(), octal(mode), bytes.len().to_string().into()]], bytes, privilege).await
+    }
 
     pub async fn upload(&self, source: &Path, path: &Path, mode: u32, privilege: Privilege) -> Result<(), MachineError> {
-        match self {
-            Self::Local => self.put([["copy".into(), path.into(), octal(mode), std::path::absolute(source)?.into()]], tokio::io::empty(), privilege).await,
-            #[cfg(feature = "ssh")]
-            Self::Ssh(_) => {
-                let file = fs_err::tokio::File::open(source).await?;
-                let length = usize::try_from(file.metadata().await?.len()).map_err(io::Error::other)?;
-                self.put([Self::streamed(path, length, mode)], file, privilege).await
-            }
-        }
+        let file = fs_err::tokio::File::open(source).await?;
+        let length = file.metadata().await?.len().to_string();
+        self.put([["stream".into(), path.into(), octal(mode), length.into()]], file, privilege).await
     }
 
     pub async fn install(&self, download: &Download<'_>, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
@@ -175,17 +153,15 @@ impl Machine {
     }
 
     pub async fn link(&self, target: &Path, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
-        self.put([["link".into(), path.into(), OsString::new(), target.into()]], tokio::io::empty(), privilege).await
+        self.place([&Placement { path: path.to_owned(), entry: Some(Entry::Link(target.to_owned())), mode: 0 }], privilege).await
     }
 
-    pub async fn remove(&self, paths: impl IntoIterator<Item: AsRef<Path>>, privilege: Privilege) -> Result<(), MachineError> {
-        self.put(paths.into_iter().map(|path| Self::removed(path.as_ref())), tokio::io::empty(), privilege).await
-    }
+    pub async fn remove(&self, path: &Path, privilege: Privilege) -> Result<(), MachineError> { self.place([&Placement { path: path.to_owned(), entry: None, mode: 0 }], privilege).await }
 
     pub async fn place(&self, placements: impl IntoIterator<Item = &Placement>, privilege: Privilege) -> Result<(), MachineError> {
         let mut lines = String::new();
         let placed = placements.into_iter().map(|Placement { path, entry, mode }| match entry {
-            None => Self::removed(path),
+            None => ["absent".into(), path.into(), OsString::new(), OsString::new()],
             Some(Entry::Link(target)) => ["link".into(), path.into(), OsString::new(), target.into()],
             Some(Entry::File(bytes)) => {
                 STANDARD.encode_string(bytes, &mut lines);
@@ -196,10 +172,6 @@ impl Machine {
         let placed = placed.collect::<Vec<_>>();
         self.put(placed, lines.as_bytes(), privilege).await
     }
-
-    fn streamed(path: &Path, length: usize, mode: u32) -> [OsString; 4] { ["stream".into(), path.into(), octal(mode), length.to_string().into()] }
-
-    fn removed(path: &Path) -> [OsString; 4] { ["absent".into(), path.into(), OsString::new(), OsString::new()] }
 
     async fn put(&self, placed: impl IntoIterator<Item = [OsString; 4]>, input: impl AsyncRead, privilege: Privilege) -> Result<(), MachineError> {
         const PUT: &str = r#"
@@ -228,7 +200,6 @@ impl Machine {
                         cat > "$staged"
                         received=$(wc -c < "$staged")
                         test "$received" -eq "$detail" || { printf 'received %s of %s bytes\n' "$received" "$detail" >&2; exit 1; };;
-                    copy) cp -- "$detail" "$staged";;
                     fetch)
                         curl --fail --silent --show-error --location --output "$staged" -- "${detail#* }"
                         found=$(sha256 < "$staged")
@@ -244,9 +215,7 @@ impl Machine {
         if placed.is_empty() {
             return Ok(());
         }
-        let script = format!("{SHA256}\n{PUT}");
-        let command = ["sh", "-c", &script, "sh"].map(OsString::from).into_iter().chain(placed);
-        self.open(command, privilege).await?.success(input).await.map(drop)
+        self.open(shell(&format!("{SHA256}\n{PUT}"), placed), privilege).await?.success(input).await.map(drop)
     }
 }
 

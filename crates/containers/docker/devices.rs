@@ -60,8 +60,6 @@ printf '%s' "$output" | while IFS= read -r line || [ -n "$line" ]; do
     esac
     printf '%s\t%s\n' "$line" "$ids"
 done"#;
-        let host = machine.host();
-        let malformed = |subject: &str, source: Option<Box<dyn core::error::Error + Send + Sync>>| MachineError::Malformed { host: host.clone().into_owned(), subject: subject.to_owned(), source };
         let offered = discovered.into_iter().flatten().filter_map(|device| device.id.as_deref()).filter(|name| name.starts_with("nvidia.com/gpu=")).collect::<BTreeSet<_>>();
         if offered.is_empty() {
             return Ok(Self::default());
@@ -71,7 +69,7 @@ done"#;
         let (containers, [specification, processes]) = (containers?, probes?);
         let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
         let devices = distinct(&offered, &gpus);
-        (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: host.clone().into_owned() })?;
+        (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
         let named = |container: &ContainerInspectResponse| container.name.as_deref().unwrap_or_default().trim_start_matches('/').to_owned();
         let owner = |container: &ContainerInspectResponse| workload(container).map_or_else(|| Holder::Container(named(container)), |name| Holder::Workload(name.to_owned()));
         let declared = containers
@@ -86,17 +84,17 @@ done"#;
             .collect::<Result<Vec<_>, DeviceError>>()?;
         let field = "GPU compute processes";
         let computing = str::from_utf8(&machine.require_success(processes, || field.to_owned())?)
-            .map_err(|source| malformed(field, Some(Box::new(source))))?
+            .map_err(|source| machine.malformed(field, Some(source.into())))?
             .lines()
             .map(|line| {
-                let (entry, ids) = line.rsplit_once('\t').ok_or_else(|| malformed(field, None))?;
-                let (uuid, process) = entry.split_once(", ").ok_or_else(|| malformed(field, None))?;
+                let (entry, ids) = line.rsplit_once('\t').ok_or_else(|| machine.malformed(field, None))?;
+                let (uuid, process) = entry.split_once(", ").ok_or_else(|| machine.malformed(field, None))?;
                 let holder = match ids.split_ascii_whitespace().find_map(|id| containers.get(id)) {
                     Some(container) => owner(container),
-                    None => Holder::Process(process.parse().map_err(|source| malformed(field, Some(Box::new(source))))?),
+                    None => Holder::Process(process.parse::<u32>().map_err(|source| machine.malformed(field, Some(source.into())))?),
                 };
                 let nodes = gpu(uuid).and_then(|name| gpus.get(&name));
-                Ok((holder, nodes.ok_or_else(|| malformed(&format!("CDI device for process {process} on `{uuid}`"), None))?))
+                Ok((holder, nodes.ok_or_else(|| machine.malformed(&format!("CDI device for process {process} on `{uuid}`"), None))?))
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
         let holders = |nodes: &BTreeSet<String>| declared.iter().chain(&computing).filter(|(_, held)| nodes.is_subset(held)).map(|(holder, _)| holder.clone()).collect();

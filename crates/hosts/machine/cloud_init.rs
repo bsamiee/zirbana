@@ -1,11 +1,12 @@
+use core::iter;
 use core::time::Duration;
 
-use backon::{ExponentialBuilder, RetryableWithContext};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use serde::Serialize;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
-use crate::commands::Privilege;
+use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
@@ -22,51 +23,34 @@ pub enum CloudInit {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn wait(machine: &mut Machine, within: Duration) -> Result<CloudInit, MachineError> {
-    let host = machine.host().into_owned();
-    let max_delay = Duration::from_secs(30).min(within / 4);
+    let expired = MachineError::Timeout { host: machine.host().into_owned(), operation: "cloud-init readiness".to_owned() };
+    let delays = ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(30).min(within / 4)).without_max_times().build();
     let waiting = async {
-        match status(machine).await {
-            Err(source) if source.is_retryable() =>
-                reconnect.retry(ExponentialBuilder::default().with_jitter().with_max_delay(max_delay).without_max_times()).when(MachineError::is_retryable).context(machine).await.1,
-            settled => settled,
+        for delay in iter::once(Duration::ZERO).chain(delays) {
+            sleep(delay).await;
+            match status(machine).await {
+                Err(source) if source.is_retryable() => (),
+                settled => return Some(settled),
+            }
+            match machine.reconnect().await {
+                Ok(renewed) => *machine = renewed,
+                Err(source) if source.is_retryable() => (),
+                Err(source) => return Some(Err(source)),
+            }
         }
+        None
     };
-    timeout(within, waiting).await.map_err(|_| MachineError::Timeout { host, operation: "cloud-init readiness".to_owned() })?
-}
-
-async fn reconnect(machine: &mut Machine) -> (&mut Machine, Result<CloudInit, MachineError>) {
-    let settled = match machine.reconnect().await {
-        Ok(renewed) => {
-            *machine = renewed;
-            status(machine).await
-        }
-        Err(source) => Err(source),
-    };
-    (machine, settled)
+    timeout(within, waiting).await.ok().flatten().unwrap_or(Err(expired))
 }
 
 async fn status(machine: &Machine) -> Result<CloudInit, MachineError> {
-    const WAIT: &str = r#"
-        export LC_ALL=C PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
-        command -v cloud-init >/dev/null 2>&1 || exit 127
-        exec cloud-init status --wait --long
-    "#;
-    let response = machine.run(["sh", "-c", WAIT], &[], Privilege::User).await?;
+    const WAIT: &str = "command -v cloud-init >/dev/null 2>&1 || exit 127; exec cloud-init status --wait --long 2>&1";
+    let response = machine.run(shell(WAIT, [""; 0]), &[], Privilege::User).await?;
+    let detail = String::from_utf8_lossy_owned(response.stdout);
     match response.status {
         ExitStatus::Exited(0) => Ok(CloudInit::Complete),
-        ExitStatus::Exited(2) => Ok(CloudInit::Degraded { detail: combined(response.stdout, &response.stderr) }),
-        ExitStatus::Exited(127) if response.stderr.is_empty() && response.stdout.is_empty() => Ok(CloudInit::Absent),
-        status => {
-            let source = CommandError { command: "cloud-init status --wait --long".to_owned(), status, stderr: combined(response.stdout, &response.stderr) };
-            Err(MachineError::Command { host: machine.host().into_owned(), source })
-        }
+        ExitStatus::Exited(2) => Ok(CloudInit::Degraded { detail }),
+        ExitStatus::Exited(127) if detail.is_empty() => Ok(CloudInit::Absent),
+        status => Err(MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status --wait --long".to_owned(), status, stderr: detail } }),
     }
-}
-
-fn combined(mut stdout: Vec<u8>, stderr: &[u8]) -> String {
-    if !stdout.is_empty() && !stdout.ends_with(b"\n") && !stderr.is_empty() {
-        stdout.push(b'\n');
-    }
-    stdout.extend_from_slice(stderr);
-    String::from_utf8_lossy_owned(stdout)
 }

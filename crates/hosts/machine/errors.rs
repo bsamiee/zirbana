@@ -21,8 +21,6 @@ pub enum MachineError {
         #[source]
         source: Option<Box<dyn core::error::Error + Send + Sync>>,
     },
-    #[error("`{command}` could not run on `{host}`")]
-    Start { host: String, command: String, source: io::Error },
     #[error("a command on `{host}` failed")]
     Command { host: String, source: CommandError },
     #[error("`{host}` timed out during {operation}")]
@@ -50,7 +48,6 @@ impl From<io::Error> for MachineError {
 
 impl MachineError {
     #[must_use]
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::missing_const_for_fn, reason = "The `ssh` feature reads a connection failure here"))]
     pub fn is_retryable(&self) -> bool {
         match self {
             #[cfg(feature = "ssh")]
@@ -60,7 +57,6 @@ impl MachineError {
     }
 
     #[must_use]
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::missing_const_for_fn, reason = "The `ssh` feature reads a connection failure here"))]
     pub fn is_connection_lost(&self) -> bool {
         match self {
             #[cfg(feature = "ssh")]

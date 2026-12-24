@@ -288,7 +288,7 @@ pub async fn installations(home: &Path, engine: &Engine, scopes: impl IntoIterat
         let folder = EngineHome::new(scope, home);
         let installed = folder.path(Location::Engine { version: &version });
         let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|current| current.as_os_str() == version.as_str());
-        let matches = selected && Machine::Local.executable_digest(&installed, scope_of(scope).into()).await?.as_ref() == Some(digest);
+        let matches = selected && Machine::Local.digests([installed.as_path()], true, scope_of(scope).into()).await?.get(&installed) == Some(digest);
         let timer = services.plan_schedule(&timer(&services, folder)?).await?;
         Ok::<_, ServiceError>(Installation { version: version.clone(), differs: !matches, timer })
     });

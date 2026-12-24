@@ -1,14 +1,13 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use bytesize::KIB;
 use procfs_core::net::InterfaceDeviceStatus;
-use procfs_core::{CpuTime, DiskStats, ExplicitSystemInfo, FromBufRead, FromBufReadSI, FromRead, KernelStats, LoadAverage, ProcResult, Uptime, parse_pressure_record};
+use procfs_core::{CpuTime, DiskStats, ExplicitSystemInfo, FromBufRead, FromBufReadSI, FromRead, KernelStats, LoadAverage, Uptime, parse_pressure_record};
 use uuid::Uuid;
 
-use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, Pressure, PressureResource, platform, unreadable};
+use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, Pressure, PressureResource, platform};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
@@ -33,108 +32,83 @@ const PROBES: [&str; 13] = [
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
-    let host = &*machine.host();
     let mut commands = PROBES.into_iter();
     let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces, filesystems] = machine.batch(PROBES, [""; 0]).await?.map(|output| {
         let command = commands.next().unwrap_or_default();
-        let printed = machine.require_success(output, || command.to_owned())?;
-        String::from_utf8(printed).map_err(|source| unreadable(host, command, Some(Box::new(source))))
+        machine.require_success(output, || command.to_owned()).map(|printed| (command, String::from_utf8_lossy_owned(printed)))
     });
-    let names = names?;
-    let names = names.split_ascii_whitespace().next_chunk().map_err(|_| unreadable(host, "kernel platform", None))?;
-    let (operating_system, kernel, architecture) = platform(names);
-    let stat = stat.map(|text| {
+    let (_, names) = names?;
+    let (operating_system, kernel, architecture) = platform(names.split_ascii_whitespace().next_chunk().map_err(|_| machine.malformed("kernel platform", None))?);
+    let stat = read(machine, stat, |text| {
         let system = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 100, page_size: 4096, is_little_endian: true };
-        KernelStats::from_buf_read(text.as_bytes(), &system).map_err(|source| unreadable(host, "processor time", Some(Box::new(source))))
+        Ok(KernelStats::from_buf_read(text.as_bytes(), &system)?)
     });
-    let (cpus, processor_time) = match stat.flatten() {
-        Ok(stats) => (u32::try_from(stats.cpu_time.len()).ok().and_then(NonZero::new).ok_or_else(|| unreadable(host, "online CPU count", None)).into(), Fact(Ok(modes(&stats.total)))),
-        Err(source) => {
-            let shared = Arc::new(source);
-            (Fact(Err(shared.clone())), Fact(Err(shared)))
-        }
+    let pressure = |(resource, report)| {
+        let stalled = read(machine, report, |text| {
+            let record = |scope| text.lines().find(|line| line.starts_with(scope)).map(parse_pressure_record).transpose();
+            Ok(Pressure { some: record("some ")?.ok_or("no share of stalled tasks")?, full: record("full ")?.filter(|_| resource != PressureResource::Cpu) })
+        });
+        (resource, stalled)
     };
     Ok(Host {
         architecture,
         operating_system,
         kernel,
-        distribution: decode(host, "distribution", release, distribution),
-        boot_id: boot.and_then(|text| Uuid::parse_str(text.trim_ascii()).map_err(|source| unreadable(host, "boot identity", Some(Box::new(source))))).into(),
-        cpus,
-        memory: decode(host, "memory", meminfo, |text| {
-            let bytes = |field| text.lines().find_map(|line| line.strip_prefix(field))?.trim_ascii().strip_suffix(" kB")?.parse::<u64>().ok()?.checked_mul(KIB);
-            Some(Memory { total: NonZero::new(bytes("MemTotal:")?)?, available: bytes("MemAvailable:") })
+        distribution: read(machine, release, |text| {
+            let mut stated = text.lines().filter_map(|line| line.split_once('=')).filter_map(|(name, value)| Some((name.trim_ascii(), shlex::split(value)?.join(" ")))).collect::<BTreeMap<_, _>>();
+            Ok(Distribution { id: stated.remove("ID"), version: stated.remove("VERSION_ID"), name: stated.remove("PRETTY_NAME") })
         }),
-        load: parse(host, "load average", loadavg, |text| LoadAverage::from_read(text).map(|LoadAverage { one, five, fifteen, .. }| [one, five, fifteen])),
-        pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)]
-            .map(|(resource, report)| {
-                let stalled = |text: &str| {
-                    let record = |scope| text.lines().find(|line| line.starts_with(scope)).and_then(|line| parse_pressure_record(line).ok());
-                    Some(Pressure { some: record("some ")?, full: record("full ").filter(|_| resource != PressureResource::Cpu) })
-                };
-                (resource, decode(host, &format!("{resource} pressure"), report, stalled))
-            })
-            .into(),
+        boot_id: read(machine, boot, |text| Ok(Uuid::parse_str(text.trim_ascii())?)),
+        cpus: stat.and_then(|stats| u32::try_from(stats.cpu_time.len()).ok().and_then(NonZero::new).ok_or_else(|| machine.malformed("online CPU count", None))),
+        memory: read(machine, meminfo, |text| {
+            let bytes = |field| text.lines().find_map(|line| line.strip_prefix(field))?.trim_ascii().strip_suffix(" kB")?.parse::<u64>().ok()?.checked_mul(KIB);
+            Ok(Memory { total: bytes("MemTotal:").and_then(NonZero::new).ok_or("no total")?, available: bytes("MemAvailable:") })
+        }),
+        load: read(machine, loadavg, |text| Ok(LoadAverage::from_read(text.as_bytes()).map(|LoadAverage { one, five, fifteen, .. }| [one, five, fifteen])?)),
+        pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)].map(pressure).into(),
         activity: Activity {
-            uptime_seconds: parse(host, "uptime", uptime, |text| Uptime::from_read(text).map(|read| read.uptime)),
-            cpu_seconds: processor_time,
-            disks: parse(host, "disk activity", disks, |text| {
+            uptime_seconds: read(machine, uptime, |text| Ok(Uptime::from_read(text.as_bytes())?.uptime)),
+            cpu_seconds: stat.and_then(|stats| Ok(modes(&stats.total))),
+            disks: read(machine, disks, |text| {
                 const SECTOR: u64 = 512;
-                let used = DiskStats::from_buf_read(text)?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
+                let used = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
                 let activity = used.map(|disk| {
                     let [read_bytes, written_bytes] = [disk.sectors_read, disk.sectors_written].map(|sectors| sectors.saturating_mul(SECTOR));
                     (disk.name, DiskActivity { reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
                 });
                 Ok(activity.collect())
             }),
-            interfaces: parse(host, "network activity", interfaces, |text| {
-                let activity = InterfaceDeviceStatus::from_buf_read(text)?.0.into_values().map(|device| {
-                    let counted = InterfaceActivity { received_bytes: device.recv_bytes, receive_errors: device.recv_errs, sent_bytes: device.sent_bytes, send_errors: device.sent_errs };
-                    (device.name, counted)
+            interfaces: read(machine, interfaces, |text| {
+                let activity = InterfaceDeviceStatus::from_buf_read(text.as_bytes())?.0.into_values().map(|device| {
+                    (device.name, InterfaceActivity { received_bytes: device.recv_bytes, receive_errors: device.recv_errs, sent_bytes: device.sent_bytes, send_errors: device.sent_errs })
                 });
                 Ok(activity.collect())
             }),
-            filesystems: decode(host, "filesystem usage", filesystems, |text| text.lines().skip(1).map(filesystem).collect()),
+            filesystems: read(machine, filesystems, |text| Ok(text.lines().skip(1).map(filesystem).collect::<Option<_>>().ok_or("a line of another form")?)),
         },
     })
 }
 
-fn decode<T>(host: &str, subject: &str, text: Result<String, MachineError>, read: impl FnOnce(&str) -> Option<T>) -> Fact<T> {
-    text.and_then(|text| read(&text).ok_or_else(|| unreadable(host, subject, None))).into()
-}
-
-fn parse<T>(host: &str, subject: &str, text: Result<String, MachineError>, read: impl FnOnce(&[u8]) -> ProcResult<T>) -> Fact<T> {
-    text.and_then(|text| read(text.as_bytes()).map_err(|source| unreadable(host, subject, Some(Box::new(source))))).into()
+fn read<T>(machine: &Machine, printed: Result<(&'static str, String), MachineError>, decode: impl FnOnce(&str) -> Result<T, Box<dyn core::error::Error + Send + Sync>>) -> Fact<T> {
+    printed.and_then(|(command, text)| decode(&text).map_err(|source| machine.malformed(format!("reply to `{command}`"), Some(source)))).into()
 }
 
 fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
-    let stated = [("user", Some(time.user_duration())), ("nice", Some(time.nice_duration())), ("system", Some(time.system_duration())), ("idle", Some(time.idle_duration()))];
+    let stated = [("user", time.user_duration()), ("nice", time.nice_duration()), ("system", time.system_duration()), ("idle", time.idle_duration())].map(|(mode, spent)| (mode, Some(spent)));
     let reported = [("iowait", time.iowait_duration()), ("interrupt", time.irq_duration()), ("softirq", time.softirq_duration()), ("steal", time.steal_duration())];
     stated.into_iter().chain(reported).filter_map(|(mode, spent)| Some((mode, spent?.as_secs_f64()))).collect()
 }
 
 fn filesystem(line: &str) -> Option<FilesystemUsage> {
-    let mut rest = line;
-    let mut field = || {
-        let (value, after) = rest.trim_ascii_start().split_once(|character: char| character.is_ascii_whitespace())?;
-        rest = after;
-        Some(value)
-    };
-    let (device, kind) = (field()?.to_owned(), field()?.to_owned());
-    let mut bytes = || field()?.parse::<u64>().ok()?.checked_mul(KIB);
-    let (capacity_bytes, used_bytes, available_bytes) = (bytes()?, bytes()?, bytes()?);
-    field()?;
-    Some(FilesystemUsage { device, kind, mount: PathBuf::from(rest.trim_ascii_start()), capacity_bytes, used_bytes, available_bytes })
-}
-
-fn distribution(text: &str) -> Option<Distribution> {
-    let stated = text.lines().map(str::trim_ascii).filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once('='));
-    stated.map(|(name, value)| Some((name, shlex::split(value)?.join(" ")))).try_fold(Distribution::default(), |release, field| {
-        Some(match field? {
-            ("ID", value) => Distribution { id: Some(value), ..release },
-            ("VERSION_ID", value) => Distribution { version: Some(value), ..release },
-            ("PRETTY_NAME", value) => Distribution { name: Some(value), ..release },
-            _ => release,
-        })
+    let [device, kind, capacity, used, available, share] = line.split_ascii_whitespace().next_chunk().ok()?;
+    let (_, mount) = line.split_once(&format!(" {share} "))?;
+    let bytes = |count: &str| count.parse::<u64>().ok()?.checked_mul(KIB);
+    Some(FilesystemUsage {
+        device: device.to_owned(),
+        kind: kind.to_owned(),
+        mount: PathBuf::from(mount.trim_ascii_start()),
+        capacity_bytes: bytes(capacity)?,
+        used_bytes: bytes(used)?,
+        available_bytes: bytes(available)?,
     })
 }

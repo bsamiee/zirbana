@@ -1,4 +1,3 @@
-use core::iter;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, IsTerminal};
@@ -28,22 +27,25 @@ pub enum Privilege {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub fn shell(script: &str, arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Vec<OsString> {
+    let words = ["sh", "-c", &format!("export LC_ALL=C PATH=\"/usr/sbin:/sbin${{PATH:+:$PATH}}\"\n{script}"), "sh"].map(OsString::from);
+    words.into_iter().chain(arguments.into_iter().map(|argument| argument.as_ref().to_owned())).collect()
+}
+
 // --- [EXECUTION]
 
 impl Machine {
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::unused_async, reason = "The `ssh` feature awaits a connection here"))]
     pub async fn open(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
         let words = command.into_iter().map(|word| word.as_ref().to_owned()).collect::<Vec<_>>();
         let invocation = self.elevation(privilege).iter().map(OsStr::new).chain(words.iter().map(AsRef::as_ref)).collect::<Vec<_>>();
         match self {
             Self::Local => {
-                let line = words.iter().map(|word| word.display()).join(" ");
+                let (line, host) = (words.iter().map(|word| word.display()).join(" "), self.host().into_owned());
                 let failed = {
-                    let (host, line) = (self.host().into_owned(), line.clone());
-                    move |source| MachineError::Start { host: host.clone(), command: line.clone(), source }
+                    let (machine, operation) = (self.clone(), format!("run `{line}`"));
+                    move |source: std::io::Error| machine.failed(&*operation, Some(source.into()))
                 };
                 let (program, arguments) = invocation.split_first().ok_or_else(|| failed(ErrorKind::InvalidInput.into()))?;
-                let host = self.host().into_owned();
                 Process::spawn(Command::new(program).args(arguments), line, failed, move |source| MachineError::Command { host: host.clone(), source })
             }
             #[cfg(feature = "ssh")]
@@ -116,26 +118,20 @@ impl Machine {
             (Self::Local, Privilege::Root) => ("root", Privilege::User),
             _ => ("login", privilege),
         };
-        let command = ["sh", "-c", SEARCH, "sh", by].map(OsString::from).into_iter().chain([folders.to_owned()]).chain(names);
-        let answer = self.exec(command, &[], privilege).await?;
-        let invalid = || self.malformed("program search", None);
-        let mut fields = answer.split_inclusive(|&byte| byte == 0).map(|field| field.strip_suffix(&[0]).ok_or_else(invalid));
-        iter::from_fn(|| {
-            fields.next().map(|name| {
-                let name = str::from_utf8(name?).map_err(|source| self.malformed("program search", Some(Box::new(source))))?;
-                Ok((name.to_owned(), PathBuf::from(OsStr::from_bytes(fields.next().ok_or_else(invalid)??))))
-            })
-        })
-        .collect()
+        let answer = self.exec(shell(SEARCH, [by.into(), folders.to_owned()].into_iter().chain(names)), &[], privilege).await?;
+        let found = self.records("program search", &answer)?.into_iter().map(|[name, path]| match str::from_utf8(name) {
+            Ok(name) => Ok((name.to_owned(), PathBuf::from(OsStr::from_bytes(path)))),
+            Err(source) => Err(self.malformed("program search", Some(source.into()))),
+        });
+        found.collect()
     }
 }
 
-// --- [BATCHES]
+// --- [REPLIES]
 
 impl Machine {
     pub async fn batch<const N: usize>(&self, commands: [&str; N], arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[CommandOutput; N], MachineError> {
         const SCRIPT: &str = r#"
-            export LC_ALL=C PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
             exec 3>&1
             probe() {
                 errors=$(
@@ -147,40 +143,35 @@ impl Machine {
                     printf .
                 )
                 printf '%s\0' "${errors%.}"
-            }
-        "#;
-        let malformed = || self.malformed("command batch", None);
-        if N == 0 {
-            return core::array::try_from_fn(|_| Err(malformed()));
-        }
-        let invocations = (1..=N).map(|index| format!(r#"run "${{{index}}}" "$@""#)).join("\n");
-        let script = format!(
-            r#"{SCRIPT}
-            run() {{
-                command=$1
-                shift {shift}
-                probe "$command" sh "$@"
-            }}
-            {invocations}
-        "#,
-            shift = N + 1
-        );
+            }"#;
+        let probes = (1..=N).map(|index| format!(r#"command=${{{index}}}; run "$@""#)).join("\n");
+        let script = format!("{SCRIPT}\nrun() {{ shift {N}; probe \"$command\" sh \"$@\"; }}\n{probes}");
         let arguments = arguments.into_iter().map(|argument| argument.as_ref().to_owned());
-        let command = ["sh", "-c", &script, "sh"].into_iter().chain(commands).map(OsString::from).chain(arguments);
-        let reply = self.exec(command, &[], Privilege::User).await?;
-        let mut fields = reply.strip_suffix(&[0]).ok_or_else(malformed)?.split(|&byte| byte == 0);
-        let outputs = core::array::try_from_fn(|_| {
-            let [status, stdout, stderr] = fields.next_chunk().map_err(|_| malformed())?;
+        let reply = self.exec(shell(&script, commands.into_iter().map(OsString::from).chain(arguments)), &[], Privilege::User).await?;
+        let malformed = || self.malformed("command batch", None);
+        let outputs = self.records("command batch", &reply)?.into_iter().map(|[status, stdout, stderr]| {
             let status = str::from_utf8(status).ok().and_then(|text| text.parse().ok()).ok_or_else(malformed)?;
-            Ok::<_, MachineError>(CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.to_vec(), stderr: stderr.to_vec() })
-        })?;
-        fields.next().is_none().then_some(outputs).ok_or_else(malformed)
+            Ok(CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.to_vec(), stderr: stderr.to_vec() })
+        });
+        outputs.collect::<Result<Vec<_>, MachineError>>()?.try_into().map_err(|_| malformed())
     }
 
     pub fn decode<T: serde::de::DeserializeOwned>(&self, subject: &str, bytes: &[u8]) -> Result<T, MachineError> {
         let mut reader = serde_json::Deserializer::from_slice(bytes);
-        let decoded = serde_path_to_error::deserialize(&mut reader).map_err(|source| self.malformed(subject, Some(Box::new(source))))?;
-        reader.end().map_err(|source| self.malformed(subject, Some(Box::new(source))))?;
+        let decoded = serde_path_to_error::deserialize(&mut reader).map_err(|source| self.malformed(subject, Some(source.into())))?;
+        reader.end().map_err(|source| self.malformed(subject, Some(source.into())))?;
         Ok(decoded)
+    }
+
+    pub(crate) fn records<'reply, const N: usize>(&self, subject: &str, reply: &'reply [u8]) -> Result<Vec<[&'reply [u8]; N]>, MachineError> {
+        let fields = match reply {
+            [] => Vec::new(),
+            [held @ .., 0] => held.split(|&byte| byte == 0).collect(),
+            _ => return Err(self.malformed(subject, None)),
+        };
+        match fields.as_chunks() {
+            (records, []) => Ok(records.to_vec()),
+            _ => Err(self.malformed(subject, None)),
+        }
     }
 }
