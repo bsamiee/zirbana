@@ -100,7 +100,7 @@ impl<'environment> Connections<'environment> {
         let trusted = match identity {
             Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
             Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(public_key(machine, key)?),
-            None => match state.contents.hosts.get(machine.id.name()) {
+            None => match state.hosts.get(machine.id.name()) {
                 Some(key) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
                 None => {
                     let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
@@ -186,7 +186,7 @@ const fn routable(ip: &IpAddr) -> bool {
 
 pub(crate) fn enrolled(machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
     let observed = connection.host_key();
-    let recorded = state.contents.hosts.get(machine.id.name()).filter(|_| machine.connection.host.is_none()).map(|key| public_key(machine, key)).transpose()?;
+    let recorded = state.hosts.get(machine.id.name()).filter(|_| machine.connection.host.is_none()).map(|key| public_key(machine, key)).transpose()?;
     recorded.is_none_or(|expected| expected.key_data() == observed.key_data()).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))?;
     observed.to_openssh().map_err(|error| unsupported(machine, error.to_string()))
 }

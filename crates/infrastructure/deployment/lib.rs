@@ -42,7 +42,5 @@ pub use application::process::Launch;
 pub use definition::languages::Language;
 pub use definition::packages::PackageError;
 pub use definition::{Definition, DefinitionError, DefinitionOutput};
-pub use delivery::errors::DeliveryError;
-pub use delivery::github::GitHubError;
-pub use delivery::preview::PreviewError;
+pub use delivery::DeliveryError;
 pub use errors::{Cancel, DeploymentError, Exchange, Operation, RecordError, Recovery};

@@ -54,7 +54,9 @@ pub(crate) fn unique(purpose: &str) -> String {
 pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>> {
     let document = json!({ "schema": Version::VERSION, "backend": backend, "local": { "daemons": rows } });
     let project = Project::from_json(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
-    resolved(project.document(), system, &zirbana_placement::services::NativeNames::default()).map(|resources| resources.daemons).map_err(|refusals| io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), refusals }))
+    resolved(project.document(), system, &zirbana_placement::services::NativeNames::default())
+        .map(|resources| resources.daemons)
+        .map_err(|refusals| io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), refusals }))
 }
 
 // --- [OWNERSHIP] -----------------------------------------------------------------------

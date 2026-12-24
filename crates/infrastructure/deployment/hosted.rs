@@ -163,13 +163,13 @@ impl Cluster<'_> {
         let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
         claim
             .update(|state| {
-                let record = core::mem::take(&mut state.contents.record);
-                state.contents.record = draw_credentials(record, name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
+                let record = core::mem::take(&mut state.services);
+                state.services = draw_credentials(record, name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
                 Ok::<_, DeploymentError>(())
             })
             .await?;
         let state = claim.state();
-        let Some(record) = state.contents.record.instances.get(name) else { return Err(PlanError::unrecorded(name).into()) };
+        let Some(record) = state.services.instances.get(name) else { return Err(PlanError::unrecorded(name).into()) };
         let requests = instance
             .shares
             .iter()
@@ -287,7 +287,7 @@ pub(crate) async fn share(
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
-    let recorded = state.contents.record.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
+    let recorded = state.services.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
     recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
 }
 
@@ -331,7 +331,7 @@ pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<
     let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting else {
         return prior.is_none().ok_or_else(|| refuse(name, "moving the managed database to a machine requires a data transfer"));
     };
-    if let Some(machine) = state.contents.volumes.get(name) {
+    if let Some(machine) = state.volumes.get(name) {
         return Err(refuse(name, format!("the retained volume on {machine} requires a data transfer before switching to managed hosting")));
     }
     if let Some(prior) = &prior {

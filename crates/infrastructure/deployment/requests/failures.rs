@@ -5,6 +5,7 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
+use zirbana_code_hosts::GitHubError;
 use zirbana_configuration::ProjectError;
 use zirbana_docker::DockerError;
 use zirbana_leases::LeaseError;
@@ -19,9 +20,7 @@ use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Settle, Unlock};
 use crate::accounts::AccountError;
-use crate::delivery::errors::DeliveryError;
-use crate::delivery::github::GitHubError;
-use crate::delivery::preview::PreviewError;
+use crate::delivery::DeliveryError;
 use crate::development::checkouts::CheckoutError;
 use crate::retirement::RemovalError;
 use crate::{DefinitionError, DeploymentError, Exchange, Recovery};
@@ -165,8 +164,8 @@ fn account(error: &AccountError) -> FailureClass {
 
 const fn delivery(error: &DeliveryError) -> FailureClass {
     match error {
-        DeliveryError::RevisionAdvanced | DeliveryError::Preview(PreviewError::Expired(_) | PreviewError::Changed(_)) => FailureClass::Retry,
-        DeliveryError::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_)) => FailureClass::Refused,
+        DeliveryError::RevisionAdvanced | DeliveryError::Expired(_) | DeliveryError::Changed(_) => FailureClass::Retry,
+        DeliveryError::GitHub(GitHubError::Origin) => FailureClass::Refused,
         DeliveryError::GitHub(_) => FailureClass::Unavailable,
         _ => FailureClass::Refused,
     }

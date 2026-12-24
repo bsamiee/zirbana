@@ -367,7 +367,7 @@ async fn observe<'project>(
         inventory.undeclared = crate::retirement::resources::undeclared(state, named, |address| placement.dependencies.declares(address))
             .into_iter()
             .map(|address| {
-                let reason = match (state.protection(&address), state.contents.record.home(&address)) {
+                let reason = match (state.protection(&address), state.services.home(&address)) {
                     _ if state.is_borrowed(&address) => Stays::Read,
                     (Some(protected), _) => Stays::Protected(protected.clone()),
                     (None, Some(_)) => Stays::Data,
@@ -417,7 +417,7 @@ async fn observe<'project>(
             keyed.keep_key(&works.key);
             let stated = schemas.digests().collect::<Vec<_>>();
             let covered = document.apps.iter().filter(|app| accepted.processes.iter().any(|placed| placed.process.app == app.id) && (chosen.is_empty() || chosen.contains(&app.id)));
-            let contents = covered.map(|app| Ok((app.id.name().clone(), Contents::new(app, (named, &accepted, &stated), (&builds, &operator.held.names), &mut keyed)?)));
+            let contents = covered.map(|app| Ok((app.id.name().clone(), Contents::new(app, named, &accepted, &stated, &builds, &operator.held.names, &mut keyed)?)));
             let contents = contents.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
             let protected = crate::changes::protected(document, Some(named));
             let planning = Planning {
@@ -436,6 +436,7 @@ async fn observe<'project>(
                 is_whole: chosen.is_empty(),
             };
             let Proposed { graph, scope, refusals: refused } = planning.proposed()?;
+            let scope = if chosen.is_empty() && matches!(review, Review::Restore(_)) { crate::rollback::scope(&graph) } else { scope };
             let parts = state.parts(&scope)?;
             if let Review::Execute(saved) = review {
                 saved.compare(&graph, &parts, state)?;

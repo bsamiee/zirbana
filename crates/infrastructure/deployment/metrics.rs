@@ -223,7 +223,7 @@ async fn local_machine(run: &Run, document: &Document, host: &Host, sampling: &S
     let absent = Snapshot::default();
     let (docker, state, observed) =
         tokio::join!(sampling.within("reach local Docker", operator.docker(None, &absent)), sampling.within("read local service placements", operator.state()), facts::Host::observe(&Machine::Local),);
-    let mut containers = ContainerSamples::observe(&docker?, &operator.project, state.as_ref().ok().map(|state| &state.contents.record), sampling).await?;
+    let mut containers = ContainerSamples::observe(&docker?, &operator.project, state.as_ref().ok().map(|state| &state.services), sampling).await?;
     containers.failures.extend(state.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
     Ok(MachineSample { containers: Ok(containers), host: Some(observed.map(HostSample::from).map_err(DeploymentError::from)) })
 }
@@ -241,7 +241,7 @@ async fn remote_machines(run: &Run, document: &Document, environment: &Environme
         let reached = async {
             let (operator, connections, state) = access.as_ref().map_err(|error| Arc::clone(error))?;
             let connection = Box::pin(sampling.within("reach machine", connections.client(machine, state))).await.map_err(Arc::new)?;
-            Ok((connection, &operator.project, &state.contents.record))
+            Ok((connection, &operator.project, &state.services))
         };
         let sample = match Box::pin(reached).await {
             Err(error) => MachineSample { containers: Err(error), host: None },

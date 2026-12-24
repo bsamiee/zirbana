@@ -1,9 +1,15 @@
-use core::net::IpAddr;
+use core::iter;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeSet;
+use std::io;
+use std::net::TcpListener;
 
 use bollard::models::{ContainerInspectResponse, HostConfig, PortMap, PortSummaryTypeEnum};
 use itertools::Itertools;
+use rustix::io::Errno;
+use rustix::net::sockopt::set_socket_reuseaddr;
+use rustix::net::{SocketAddrAny, SocketType, bind};
 
 use crate::containers::is_running;
 
@@ -64,4 +70,46 @@ pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
     let taken = message.contains("address already in use") || message.ends_with("port is already allocated");
     let (_, binding) = message.split_once("failed to bind host port ").or_else(|| message.split_once("Bind for ")).filter(|_| taken)?;
     binding.split(['/', ' ']).next()?.rsplit_once(':')?.1.parse().ok()
+}
+
+// --- [RESERVATIONS]
+
+pub fn reserve(port: NonZero<u16>) -> io::Result<Option<TcpListener>> {
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).and_then(|listener| exclusive(port).map(|()| listener).map_err(io::Error::from)) {
+        Err(source) if source.kind() == io::ErrorKind::AddrInUse => Ok(None),
+        reserved => reserved.map(Some),
+    }
+}
+
+pub fn unused(unavailable: &BTreeSet<NonZero<u16>>) -> impl Iterator<Item = io::Result<(NonZero<u16>, TcpListener)>> {
+    let mut rejected = Vec::new();
+    iter::repeat_with(move || {
+        loop {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
+            match port.map(|port| (port, exclusive(port))) {
+                Some((port, Ok(()))) => break Ok((port, listener)),
+                None | Some((_, Err(Errno::ADDRINUSE))) => rejected.push(listener),
+                Some((_, Err(source))) => break Err(source.into()),
+            }
+        }
+    })
+}
+
+fn exclusive(port: NonZero<u16>) -> rustix::io::Result<()> {
+    let addresses = cfg_select! {
+        target_vendor = "apple" => [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+        _ => [IpAddr::V6(Ipv6Addr::LOCALHOST)],
+    };
+    addresses.into_iter().map(|address| SocketAddrAny::from(SocketAddr::new(address, port.get()))).try_for_each(|address| {
+        let opened = cfg_select! {
+            target_vendor = "apple" =>
+                rustix::net::socket(address.address_family(), SocketType::STREAM, None).and_then(|socket| rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC).map(|()| socket)),
+            _ => rustix::net::socket_with(address.address_family(), SocketType::STREAM, rustix::net::SocketFlags::CLOEXEC, None),
+        };
+        match opened.and_then(|socket| set_socket_reuseaddr(&socket, true).and_then(|()| bind(&socket, &address))) {
+            Err(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL) => Ok(()),
+            outcome => outcome,
+        }
+    })
 }

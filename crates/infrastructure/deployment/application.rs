@@ -68,7 +68,9 @@ pub(crate) async fn withdraw((docker, project): (&Docker, &Project), names: &[St
     DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err))
 }
 
-pub(crate) fn application(held: &ContainerSummary) -> Option<Name> { ProcessReference::from_hostname(labelled(held.labels.as_ref(), WorkloadLabel::Application)?).ok().map(|process| process.app.name().clone()) }
+pub(crate) fn application(held: &ContainerSummary) -> Option<Name> {
+    ProcessReference::from_hostname(labelled(held.labels.as_ref(), WorkloadLabel::Application)?).ok().map(|process| process.app.name().clone())
+}
 
 pub(crate) async fn retire<'held>(
     docker: &Docker,

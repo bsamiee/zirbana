@@ -427,7 +427,7 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
 pub(crate) async fn record_instance(claim: &Claim, name: &Name, held: &record::Instance) -> Result<(), DeploymentError> {
     claim
         .update(|state| {
-            state.contents.record.instances.insert(name.clone(), held.clone());
+            state.services.instances.insert(name.clone(), held.clone());
             Ok(())
         })
         .await

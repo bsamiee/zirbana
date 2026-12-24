@@ -97,7 +97,7 @@ impl Machine<'_> {
     async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<(Service, Vec<DeploymentError>), DeploymentError> {
         let target = instance.name();
         let unit = self.project.container_name(target);
-        let stored = self.state.contents.record.stored(target).ok();
+        let stored = self.state.services.stored(target).ok();
         let volume = self.observed.volumes.iter().find(|volume| volume.name == unit);
         if let Some(record) = stored
             && let Some(reason) = record.instance.volume_conflict(&unit, volume)

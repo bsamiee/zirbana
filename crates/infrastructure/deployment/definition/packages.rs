@@ -41,7 +41,7 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
             .current_dir(root)
             .args(arguments)
             .env("PATH", &host.path)
-            .env_remove(crate::delivery::triggers::TOKEN)
+            .env_remove(crate::delivery::TOKEN)
             .env_remove(DOPPLER_TOKEN)
             .env_remove(zirbana_registry::AuthConfig::VARIABLE)
             .stdin(Stdio::null())

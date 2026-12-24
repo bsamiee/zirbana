@@ -62,6 +62,8 @@ impl<H: Host> Proxy<H> {
 
     pub async fn loaded(&self) -> Result<LoadedConfiguration, H::Error> { self.query(&self.administration.configuration_url()).await }
 
+    pub async fn answering(&self, within: Duration) -> Result<Option<LoadedConfiguration>, H::Error> { self.until(within, async || Ok(self.loaded().await.ok())).await }
+
     pub async fn installed(&self, file: &str) -> Result<Option<Routes>, H::Error> {
         let held = self.host.read(&self.path(file)).await?;
         Ok(held.map(|held| Routes::read(&held)).transpose()?)

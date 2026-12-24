@@ -121,7 +121,7 @@ async fn digest(file: &std::path::Path) -> std::io::Result<String> {
 }
 
 pub(crate) fn installed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result<Option<Installation>, DeploymentError> {
-    let stored = state.contents.record.instances.get(instance.name()).and_then(|held| held.postgres.as_deref());
+    let stored = state.services.instances.get(instance.name()).and_then(|held| held.postgres.as_deref());
     let requested = instance.placed.machine().and_then(|_| instance.postgres_installation().transpose()).transpose();
     let installation = requested.and_then(|requested| requested.map(|requested| if stored.is_some() { requested.preserving(stored) } else { Ok(requested) }).transpose());
     installation.map_err(crate::services::postgres::invalid(instance.name()))
@@ -131,11 +131,11 @@ pub(super) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
     let instances = &placement.resources.instances;
     let moved = instances.iter().filter_map(|instance| {
         let on = instance.placed.machine()?;
-        let prior = state.contents.volumes.get(instance.name()).filter(|prior| *prior != on.name())?;
+        let prior = state.volumes.get(instance.name()).filter(|prior| *prior != on.name())?;
         let reason = format!("{} holds data on {prior}. Moving it to {on} requires a volume transfer", instance.name());
         Some((instance.address(), DeploymentError::Reported(reason)))
     });
-    let (_, misplaced) = state.contents.record.clone().place(owned(placement));
+    let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
     let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()

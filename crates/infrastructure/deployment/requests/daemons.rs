@@ -143,7 +143,9 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         match ACTION {
             DaemonAction::Status => run.bounded(async || self.remote(run, (&operator, named), &operator.state().await?, report).await).await,
             DaemonAction::Restart => {
-                let restarted = operator.claimed(run, (zirbana_state::Scope::everything(), format_args!("daemon restart {}", self.name)), async |claim| self.remote(run, (&operator, named), &claim.state(), report).await).await;
+                let restarted = operator
+                    .claimed(run, (zirbana_state::Scope::everything(), format_args!("daemon restart {}", self.name)), async |claim| self.remote(run, (&operator, named), &claim.state(), report).await)
+                    .await;
                 match restarted {
                     Err(error) if !report.instances.is_empty() => Ok(Some(error)),
                     outcome => outcome,
@@ -206,7 +208,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
 
 fn machines(named: &Environment, state: &Snapshot) -> Vec<zirbana::machine::Machine> {
     let is_held = |machine: &&zirbana::machine::Machine| state.record(&(&machine.id).into()).is_none_or(|record| !record.is_vacant());
-    let recorded = state.contents.declared.iter().flat_map(|prior| &prior.machines).filter(is_held);
+    let recorded = state.declared.iter().flat_map(|prior| &prior.machines).filter(is_held);
     recorded.chain(&named.machines).unique_by(|machine| &machine.id).cloned().collect()
 }
 

@@ -216,7 +216,7 @@ impl<'run> LocalEnvironment<'run> {
                 cancel = run.interrupted() => run.ended(cancel),
             }
         };
-        let (execution, ended) = execute((graph, BTreeMap::new()), self.bound, claim, interrupted, async |step| Box::pin(starting.perform(step)).await).await;
+        let (execution, ended) = execute(graph, BTreeMap::new(), self.bound, claim, interrupted, async |step| Box::pin(starting.perform(step)).await).await;
         Ok(starting.ended(execution, ended))
     }
 

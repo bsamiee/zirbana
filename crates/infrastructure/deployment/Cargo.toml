@@ -31,8 +31,6 @@ enum_dispatch.workspace = true
 erased-serde.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
-gix.workspace = true
-gix-hash.workspace = true
 heck.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
@@ -79,6 +77,7 @@ zirbana-docker = { workspace = true, features = ["opentelemetry"] }
 zirbana-edge = { workspace = true, features = ["cloudflare"] }
 zirbana.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache", "downloads"] }
+zirbana-code-hosts.workspace = true
 zirbana-configuration = { workspace = true, features = ["postgres"] }
 zirbana-build.workspace = true
 zirbana-machine = { workspace = true, features = ["opentelemetry"] }

@@ -63,9 +63,18 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
-    pub(crate) async fn claimed<T>(&self, run: &Run, (scope, command): (zirbana_state::Scope, impl Display), work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    pub(crate) async fn claim(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display) -> Result<Claim, DeploymentError> {
         let store = run.bounded(async || self.store().await).await?;
-        let claim = store.open(&self.name(), scope, &self.host.claimant(command)).await?;
+        Ok(store.open(&self.name(), scope, &self.host.claimant(command)).await?)
+    }
+
+    pub(crate) async fn claimed<T>(
+        &self,
+        run: &Run,
+        (scope, command): (zirbana_state::Scope, impl Display),
+        work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>,
+    ) -> Result<T, DeploymentError> {
+        let claim = self.claim(run, scope, command).await?;
         let outcome = run.bounded(async || work(&claim).await).await;
         released(claim, outcome).await
     }
@@ -84,7 +93,7 @@ impl<'project> Operator<'project> {
     }
 
     pub(crate) fn machine_of<'state>(&self, instance: &Name, state: &'state Snapshot) -> Result<Option<&'state Name>, DeploymentError> {
-        self.environment.map(|_| state.contents.volumes.get(instance).ok_or_else(|| PlanError::unrecorded(instance).into())).transpose()
+        self.environment.map(|_| state.volumes.get(instance).ok_or_else(|| PlanError::unrecorded(instance).into())).transpose()
     }
 }
 

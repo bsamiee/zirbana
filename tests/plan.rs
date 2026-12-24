@@ -322,11 +322,18 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let forwarding = rows.pointer("/instances/main-app-web-db").ok_or(Failure::Missing("the sender's database"))?;
     assert_fields(
         home,
-        &[("/shares/0/owner", json!("app:jobs/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","stored":{"retention":"168h","partition":null,"size":null,"senders":{}}}]))],
+        &[
+            ("/shares/0/owner", json!("app:jobs/database:db")),
+            ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","stored":{"retention":"168h","partition":null,"size":null,"senders":{}}}])),
+        ],
     );
     assert_fields(
         forwarding,
-        &[("/shares/0/owner", json!("app:web/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","forwarded":"app:jobs"}])), ("/roles/web_db/mover", json!(["web_db_mover"]))],
+        &[
+            ("/shares/0/owner", json!("app:web/database:db")),
+            ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","forwarded":"app:jobs"}])),
+            ("/roles/web_db/mover", json!(["web_db_mover"])),
+        ],
     );
     let text = plan.to_string();
     assert!(text.contains("Up selects [jobs, web]") && text.contains("are planned once it does") && text.contains("main-app-web-db:5432"));

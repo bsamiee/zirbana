@@ -122,12 +122,7 @@ impl Session {
         work(&run, &host).await
     }
 
-    pub(crate) async fn call(
-        &self,
-        context: RequestContext<RoleServer>,
-        (command, background): (&'static str, bool),
-        call: Result<Call, ErrorData>,
-    ) -> Result<CallToolResponse, ErrorData> {
+    pub(crate) async fn call(&self, context: RequestContext<RoleServer>, (command, background): (&'static str, bool), call: Result<Call, ErrorData>) -> Result<CallToolResponse, ErrorData> {
         let Call { scope, work } = call?;
         let stop = self.0.stopped.child_token();
         let limit = scope.within.into_iter().chain(self.0.within).min();

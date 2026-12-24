@@ -1,34 +1,25 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::TcpListener;
 
 use bollard::models::Volume;
 use itertools::Itertools;
 use jiff::Timestamp;
 use rand::distr::{Alphabetic, Alphanumeric, SampleString};
 use rand::{CryptoRng, RngExt};
-use rustix::io::Errno;
-use rustix::net::sockopt::set_socket_reuseaddr;
-use rustix::net::{SocketAddrAny, SocketType, bind};
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
-use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
-use zirbana::machine::Asset;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::route::Route;
+use zirbana_docker::containers::ports;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
-use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
-use crate::development::checkouts::Checkout;
 use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -42,72 +33,6 @@ impl<const KIND: Kind> SerializeAs<Name> for Identified<KIND> {
 
 impl<'de, const KIND: Kind> DeserializeAs<'de, Name> for Identified<KIND> {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Name, D::Error> { Id::<KIND>::deserialize(deserializer).map(|id| id.name().clone()) }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Deployed {
-    #[serde_as(as = "MapPreventDuplicates<Identified<{ Kind::Machine }>, _>")]
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub hosts: BTreeMap<Name, String>,
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, Identified<{ Kind::Machine }>>")]
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub volumes: BTreeMap<Name, Name>,
-    #[serde(skip_serializing_if = "Record::is_empty")]
-    pub record: Record,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub declared: Option<Box<Environment>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checkout: Option<Checkout>,
-}
-
-impl Deployed {
-    pub(crate) fn split(self) -> BTreeMap<Address, Self> {
-        let Self { hosts, volumes, record, declared, checkout } = self;
-        let hosts = hosts.into_iter().map(|(name, held)| (Segment::Machine(name.clone()).into(), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
-        let volumes = volumes.into_iter().map(|(name, held)| (record.address(&name), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() })).collect::<Vec<_>>();
-        let instances = record.instances.into_iter().map(|(name, held)| (held.address(&name), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
-        let environment = Self { declared, checkout, ..Self::default() };
-        hosts.chain(volumes).chain(instances).chain([(Segment::Release.into(), environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
-            parts.entry(target).or_insert_with(Self::default).join(part);
-            parts
-        })
-    }
-
-    pub(crate) fn join(&mut self, Self { hosts, volumes, record, declared, checkout }: Self) {
-        self.hosts.extend(hosts);
-        self.volumes.extend(volumes);
-        self.record.instances.extend(record.instances);
-        self.declared = declared.or_else(|| self.declared.take());
-        self.checkout = checkout.or_else(|| self.checkout.take());
-    }
-
-    pub(crate) fn declaration(&self, records: &BTreeMap<Address, Requests<Address>>, current: &Environment) -> Environment {
-        let live = |address: &Address| records.get(address).is_some_and(|record| !record.is_vacant());
-        let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
-        let sources = prior.assets().filter(|asset| live(&asset.address())).filter_map(Asset::dependency).collect::<Vec<_>>();
-        let held = |asset: Asset<'_>| current.assets().all(|stated| stated.address() != asset.address()) && (live(&asset.address()) || sources.contains(&asset.address()));
-        let assets = prior.assets().filter(|asset| held(*asset)).collect::<Vec<_>>();
-        let needed = |id: &Id<{ Kind::Machine }>| live(&id.into()) || self.hosts.contains_key(id.name()) || assets.iter().any(|asset| asset.machine() == Some(id));
-        let machines = prior.machines.iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id));
-        let networks = prior.networks.iter().filter(|network| live(&(&network.id).into()) && current.networks.iter().all(|stated| stated.id != network.id));
-        let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
-        let zone = current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into())));
-        let published = records.iter().any(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel]));
-        let routes = prior.routes.iter().filter(|route| published && zoned.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))).cloned().collect::<Vec<_>>();
-        Environment {
-            networks: current.networks.iter().chain(networks).cloned().collect(),
-            machines: current.machines.iter().chain(machines).cloned().collect(),
-            disks: current.disks.iter().chain(prior.disks.iter().filter(|disk| held(Asset::Disk(disk)))).cloned().collect(),
-            snapshots: current.snapshots.iter().chain(prior.snapshots.iter().filter(|snapshot| held(Asset::Snapshot(snapshot)))).cloned().collect(),
-            addresses: current.addresses.iter().chain(prior.addresses.iter().filter(|address| held(Asset::Address(address)))).cloned().collect(),
-            images: current.images.iter().chain(prior.images.iter().filter(|image| held(Asset::Image(image)))).cloned().collect(),
-            routes: zoned.into_iter().chain(routes).collect(),
-            zone,
-            ..Environment::new(current.id.clone())
-        }
-    }
 }
 
 #[serde_as]
@@ -210,7 +135,7 @@ pub struct Instance {
 }
 
 impl Instance {
-    fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
+    pub(crate) fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
 
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
@@ -331,58 +256,17 @@ pub fn assign_ports<'wanted>(
     let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
     let owners = record.instances.iter().flat_map(|(name, held)| held.ports.iter().map(move |(&port, &native)| (native, (name, port)))).into_grouping_map().min();
     let unavailable = owners.keys().chain(published).chain(refused).copied().collect::<BTreeSet<_>>();
-    let kept = owners
-        .into_iter()
-        .filter(|(native, owner)| wanted.contains(owner) && !refused.contains(native))
-        .filter_map(|(native, owner)| match (!published.contains(&native)).then(|| reserve(native)).transpose() {
-            Err(source) if source.kind() == io::ErrorKind::AddrInUse => None,
-            reserved => Some(reserved.map(|listener| (owner, listener))),
-        })
-        .collect::<io::Result<BTreeMap<_, _>>>()?;
-    let mut rejected = Vec::new();
-    let assigned = wanted.into_iter().filter(|owner| !kept.contains_key(owner)).map(|owner| Ok((owner, search(&unavailable, &mut rejected)?))).collect::<io::Result<Vec<_>>>()?;
-    let replaced = assigned
-        .into_iter()
-        .filter_map(|((instance, port), (native, _))| {
-            let was = record.instances.entry(instance.clone()).or_default().ports.insert(port, native)?;
-            Some(((instance.clone(), port), was))
-        })
-        .collect();
+    let kept = owners.into_iter().filter(|(native, owner)| wanted.contains(owner) && !refused.contains(native)).filter_map(|(native, owner)| {
+        let reserved = if published.contains(&native) { Ok(Some(None)) } else { ports::reserve(native).map(|held| held.map(Some)) };
+        reserved.transpose().map(|reserved| reserved.map(|listener| (owner, listener)))
+    });
+    let kept = kept.collect::<io::Result<BTreeMap<_, _>>>()?;
+    let free = wanted.into_iter().filter(|owner| !kept.contains_key(owner)).zip(ports::unused(&unavailable));
+    let assigned = free.map(|((instance, port), reserved)| Ok(((instance.clone(), port), reserved?))).collect::<io::Result<Vec<_>>>()?;
+    let replaced = assigned.into_iter().filter_map(|((instance, port), (native, _))| {
+        let was = record.instances.entry(instance.clone()).or_default().ports.insert(port, native)?;
+        Some(((instance, port), was))
+    });
+    let replaced = replaced.collect();
     Ok((record, replaced))
-}
-
-fn reserve(port: NonZero<u16>) -> io::Result<TcpListener> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
-    exclusive(port)?;
-    Ok(listener)
-}
-
-fn search(unavailable: &BTreeSet<NonZero<u16>>, rejected: &mut Vec<TcpListener>) -> io::Result<(NonZero<u16>, TcpListener)> {
-    loop {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
-        match port.map(|port| (port, exclusive(port))) {
-            Some((port, Ok(()))) => break Ok((port, listener)),
-            None | Some((_, Err(Errno::ADDRINUSE))) => rejected.push(listener),
-            Some((_, Err(source))) => break Err(source.into()),
-        }
-    }
-}
-
-fn exclusive(port: NonZero<u16>) -> rustix::io::Result<()> {
-    let addresses = cfg_select! {
-        target_vendor = "apple" => [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
-        _ => [IpAddr::V6(Ipv6Addr::LOCALHOST)],
-    };
-    addresses.into_iter().map(|address| SocketAddrAny::from(SocketAddr::new(address, port.get()))).try_for_each(|address| {
-        let opened = cfg_select! {
-            target_vendor = "apple" =>
-                rustix::net::socket(address.address_family(), SocketType::STREAM, None).and_then(|socket| rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC).map(|()| socket)),
-            _ => rustix::net::socket_with(address.address_family(), SocketType::STREAM, rustix::net::SocketFlags::CLOEXEC, None),
-        };
-        match opened.and_then(|socket| set_socket_reuseaddr(&socket, true).and_then(|()| bind(&socket, &address))) {
-            Err(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL) => Ok(()),
-            outcome => outcome,
-        }
-    })
 }

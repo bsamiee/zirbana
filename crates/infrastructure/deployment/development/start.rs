@@ -135,7 +135,7 @@ impl<'run> Starting<'run> {
 
     pub(super) fn ended(self, Execution { completed, failed, withheld }: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Session {
         let Self { environment, claim, project, lease, apps, files, moved, relays, .. } = self;
-        let record = claim.state().contents.record.clone();
+        let record = claim.state().services.clone();
         let is_running = |name: &Name| completed.contains_key(&record.address(name).child(Segment::Runtime));
         let ports = record.instances.iter().filter(|(name, _)| is_running(name)).map(|(name, held)| (name.clone(), held.ports.clone())).collect();
         let released = completed.keys().filter_map(|address| ProcessReference::try_from(address).ok()).filter_map(|reference| {
@@ -171,7 +171,7 @@ impl<'run> Starting<'run> {
         guest::converge(document, host, needs, *bound).await?;
         let reached = if needs { Some(guest::docker(home).await?) } else { guest::observe(home).await? };
         let Some((docker, daemon)) = reached else { return Ok(()) };
-        let (id, checkout) = (daemon.info.id.as_deref(), self.claim.state().contents.checkout.clone());
+        let (id, checkout) = (daemon.info.id.as_deref(), self.claim.state().checkout.clone());
         checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(id))?;
         if *lifetime != Lifetime::Kept {
             #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
@@ -185,7 +185,7 @@ impl<'run> Starting<'run> {
         let bound_checkout = checkout.clone().map(|checkout| checkout.bound(&docker, id)).transpose()?.filter(|next| checkout.as_ref() != Some(next));
         if bound_checkout.is_some() {
             let binding = self.claim.update(|state| {
-                state.contents.checkout = bound_checkout;
+                state.checkout = bound_checkout;
                 Ok::<_, DeploymentError>(())
             });
             binding.await?;
@@ -215,11 +215,11 @@ impl<'run> Starting<'run> {
                 Some(_) => docker.observe_project(project, *bound).await?,
             };
             let (record, replaced, operations) =
-                self.environment.operations(&services, (docker, daemon), self.environment.disposable(observed, &self.claim.state()), self.claim.state().contents.record.clone(), taken).await?;
+                self.environment.operations(&services, (docker, daemon), self.environment.disposable(observed, &self.claim.state()), self.claim.state().services.clone(), taken).await?;
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = |state: &mut crate::state::Snapshot| {
-                state.contents.record.instances.extend(drawn);
+                state.services.instances.extend(drawn);
                 Ok::<_, DeploymentError>(())
             };
             self.claim.update(drawing).await?;
@@ -237,14 +237,14 @@ impl<'run> Starting<'run> {
         let _writing = OptionFuture::from(services.shares_a_proxy().then(|| self.proxies.lock())).await;
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
         let is_whole = resources.instances.iter().filter(|held| held.name() == instance).flat_map(|held| &held.shares).all(|share| !self.refused.contains(&share.owner));
-        let record = self.claim.state().contents.record.clone();
+        let record = self.claim.state().services.clone();
         let failures = seeds::reconcile(&services, (&self.engine()?.docker, &record), (document, &resources.instances), None, is_whole, self.claim, settled).await?;
         DeploymentError::all(failures.into_iter().map(|(_, error)| error))
     }
 
     async fn identity(&self, (instance, share): (&Name, &Share)) -> Result<Value, DeploymentError> {
         let state = self.claim.state();
-        let stored = state.contents.record.stored(instance)?.instance;
+        let stored = state.services.stored(instance)?.instance;
         let database = match share.kind {
             ShareKind::Database { .. } => Some(seeds::database_identity(&self.engine()?.docker, &self.environment.project, instance, share.object()).await?),
             _ => None,
@@ -254,7 +254,7 @@ impl<'run> Starting<'run> {
 
     async fn relay(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, resources, project, bound, .. } = self.environment;
-        let record = self.claim.state().contents.record.clone();
+        let record = self.claim.state().services.clone();
         let mut relay = routes(&resources.instances, &document.backend)?;
         relay.retain((&self.engine()?.docker, project), &record, *bound).await?;
         let started = relay.start(&record).await?;
@@ -289,7 +289,7 @@ impl<'run> Starting<'run> {
     fn configured<'state>(&self, AppState { app, image, .. }: &'state AppState<'_>) -> Result<(&'state Runnable, Configuration), DeploymentError> {
         let LocalEnvironment { document, resources, .. } = self.environment;
         let image = image.get().ok_or_else(|| missing(&app.id))?;
-        Ok((image, configuration::local((document, &self.project), app, &resources.instances, &self.claim.state().contents.record)?))
+        Ok((image, configuration::local((document, &self.project), app, &resources.instances, &self.claim.state().services)?))
     }
 
     async fn launch(&self, state: &AppState<'_>, name: &Name) -> Result<(), DeploymentError> {
@@ -302,7 +302,7 @@ impl<'run> Starting<'run> {
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, state: &AppState<'_>, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
         let (Engine { docker, daemon, .. }, app, instances) = (self.engine()?, state.app, &self.environment.resources.instances);
-        let record = self.claim.state().contents.record.clone();
+        let record = self.claim.state().services.clone();
         let due = match &process.run {
             Trigger::Continuous => return Ok(Outputs::default()),
             Trigger::Release => task::released(docker, (self.purpose(state, process).await?, None), step).await?,

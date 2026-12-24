@@ -182,7 +182,7 @@ impl Changes<'_> {
     }
 
     pub(crate) fn contents<P>(&mut self, instance: &Instance<P>, beside: &[&Instance<P>], includes: &impl Fn(&Address) -> bool) {
-        let (address, record) = (instance.address(), &self.state.contents.record);
+        let (address, record) = (instance.address(), &self.state.services);
         let is_proxied = interface(instance.category).routing == Routing::Proxied;
         let is_used = |other: &&&Instance<P>| is_proxied && other.category == ServiceKind::ReverseProxy || exchanges(instance, record) && exchanges(other, record);
         let used = beside.iter().filter(is_used).map(|used| used.address()).chain([address.clone()]).map(|used| used.child(Segment::Runtime)).collect::<Vec<_>>();

@@ -121,8 +121,8 @@ impl<'plan> Planning<'plan> {
         let extended = graph.changes().filter(|change| gains(change)).filter_map(|change| change.part_of.clone().filter(|whole| whole.kind() == Kind::Instance));
         let chosen = graph.iter().map(|change| claimed(&change.address)).filter(|address| address.kind() != Kind::Instance && !is_shared(address) && self.includes(address));
         let unknown = graph.iter().filter_map(|change| if let [Segment::Machine(name), Segment::Runtime] = change.address.segments() { Some(name) } else { None });
-        let unknown = unknown.filter(|name| !self.state.contents.hosts.contains_key(*name)).map(|name| machine(name, None));
-        let is_restated = self.state.key().is_none() || self.state.contents.declared.as_deref() != Some(&self.state.contents.declaration(&self.state.records, self.named));
+        let unknown = unknown.filter(|name| !self.state.hosts.contains_key(*name)).map(|name| machine(name, None));
+        let is_restated = self.state.key().is_none() || self.state.declared.as_deref() != Some(&self.state.declaration(self.named));
         let restated = is_restated.then(environment);
         Scope::write(changed.chain(extended).chain(chosen).chain(unknown).chain(restated)).reading(graph.iter().map(|change| change.address.clone()).chain([environment()]))
     }

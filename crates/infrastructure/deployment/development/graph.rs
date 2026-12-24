@@ -51,7 +51,7 @@ impl LocalEnvironment<'_> {
             let instances = resources.instances.iter().collect::<Vec<_>>();
             changes.add(here(Some(Segment::Runtime)), Action::Check, []);
             changes.services(name, &instances, &resources.containers, |_| true)?;
-            let relayed = instances.into_iter().filter(|instance| self.lifetime != Lifetime::Kept && exchanges(instance, &state.contents.record)).map(Instance::address).collect::<Vec<_>>();
+            let relayed = instances.into_iter().filter(|instance| self.lifetime != Lifetime::Kept && exchanges(instance, &state.services)).map(Instance::address).collect::<Vec<_>>();
             if !relayed.is_empty() {
                 changes.add(here(Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY)))), Action::Run, relayed);
             }
@@ -124,7 +124,7 @@ impl LocalEnvironment<'_> {
         let prepared = [(here(None), install.iter().flat_map(local::installed).collect()), (here(Some(Segment::Runtime)), runtime)];
         let mut effects = prepared.into_iter().chain(supervised).collect::<Vec<_>>();
         if let Some((docker, daemon, observed)) = engine.as_ref().filter(|_| is_docker_used) {
-            let record = state.contents.record.clone();
+            let record = state.services.clone();
             let (_, _, Operations { plan, units, unread, .. }) = self.operations(&services, (docker, daemon), self.disposable(observed.clone(), state), record, &services.reserved_ports()).await?;
             refused.extend(unread);
             let owner = |name: &str| units.get(name).map_or_else(|| here(Some(Segment::Services)), part);

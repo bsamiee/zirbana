@@ -20,7 +20,6 @@ use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::record::Deployed;
 use crate::state::{Claim, Snapshot};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
@@ -134,7 +133,7 @@ impl Suppliers<'_> {
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
             ([Segment::Route(_)], Action::Remove) => {
                 let within = expected(Kind::Route).unwrap_or_default();
-                Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), (step, state), within)).await
+                Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), step, state, within)).await
             }
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
@@ -163,11 +162,10 @@ impl Suppliers<'_> {
             .update(|state| {
                 state.records.retain(|held, _| held == address || !address.contains(held));
                 match address.segments() {
-                    [Segment::Machine(machine)] => drop(state.contents.hosts.remove(machine)),
+                    [Segment::Machine(machine)] => drop(state.hosts.remove(machine)),
                     [Segment::Instance(_), Segment::Runtime] => {
-                        let Deployed { volumes, record, .. } = &mut state.contents;
-                        let removed = record.instances.keys().filter(|name| !volumes.contains_key(*name) && address.parent() == Some(record.address(name))).cloned().collect::<Vec<_>>();
-                        removed.iter().for_each(|name| drop(record.instances.remove(name)));
+                        let Snapshot { volumes, services, .. } = state;
+                        services.instances.retain(|name, held| volumes.contains_key(name) || address.parent() != Some(held.address(name)));
                     }
                     _ => (),
                 }

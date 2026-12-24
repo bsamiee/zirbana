@@ -64,7 +64,8 @@ pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut 
 }
 
 pub(super) async fn connected(
-    (gateway, observed): (&Gateway<'_>, &projects::Observation),
+    gateway: &Gateway<'_>,
+    observed: &projects::Observation,
     declared: &[(&Domain, &DnsZone, &Edge)],
     accounts: &Accounts,
     held: &Recorded,
