@@ -15,7 +15,6 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 pub use saved::Executable;
 use schemars::JsonSchema;
-use secrecy::SecretString;
 use serde_with::DeserializeFromStr;
 use validated::Validated;
 use zirbana::app::process::{Restart, Start, Supervision};
@@ -23,9 +22,11 @@ use zirbana::app::source::Source;
 use zirbana::container::{Container, Lifetime};
 use zirbana::daemon::Scope;
 use zirbana::environment::Environment;
+use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::project::{Declaration, Document};
+use zirbana::provider::{DnsZone, Store};
+use zirbana::reference::{Kind, LOCAL, Origin};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::Observation;
@@ -36,11 +37,11 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::Hosting;
-use zirbana_registry::PinnedImage;
-use zirbana_state::environment::StateBasis;
+use zirbana_registry::{Client, PinnedImage};
+use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
-use crate::application::image::{BuildInput, registry_client};
+use crate::application::image::BuildInput;
 use crate::containers::{declared, expiry};
 use crate::development::cleanup::{self, Installation};
 use crate::development::guest;
@@ -56,6 +57,7 @@ use crate::report::{Local, Plan};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::postgres::schemas::SchemaInputs;
+use crate::state::local_services;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -144,7 +146,7 @@ pub(crate) struct Opening<'project> {
     pub bound: NonZero<usize>,
     pub held: crate::accounts::Secrets,
     pub native: bool,
-    pub basis: StateBasis,
+    pub basis: Fingerprint,
 }
 
 pub(crate) struct Deployment<'project> {
@@ -152,11 +154,11 @@ pub(crate) struct Deployment<'project> {
     pub named: &'project Environment,
     pub host: &'project Host,
     pub bound: NonZero<usize>,
-    pub execution: Option<oci_spec::image::Digest>,
+    pub execution: Option<Fingerprint>,
     pub input: Option<BuildInput>,
     pub schemas: SchemaInputs,
     pub native: bool,
-    pub basis: StateBasis,
+    pub basis: Fingerprint,
     pub images: HashMap<Reference, PinnedImage>,
     pub placement: zirbana_placement::placement::Placement,
     pub held: crate::accounts::Secrets,
@@ -169,7 +171,62 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
     document.environment(name).ok_or_else(|| DeploymentError::absent(document, name))
 }
 
-pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> { resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None }) }
+pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> {
+    let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
+    let own = document.declarations(None).into_iter().filter(|declaration| declaration.at.subject == Subject::Local);
+    NEVec::try_from_vec(own.flat_map(|declaration| unavailable(&declaration)).collect()).map_or(Ok(()), |refusals| Err(refused(refusals)))?;
+    resolved(document, SYSTEM).map_err(refused)
+}
+
+fn unavailable(declaration: &Declaration<'_>) -> Vec<Refusal> {
+    let Declaration { address, at, origin, .. } = declaration;
+    let origin = match (address.kind(), origin) {
+        (Kind::Volume, _) => Some("this engine creates a volume for each service. A declared volume is unavailable"),
+        (_, Origin::Create) | (Kind::Machine | Kind::Zone, _) | (Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Network | Kind::Subnet | Kind::Gateway, Origin::Adopt(_)) => None,
+        (Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Network | Kind::Subnet | Kind::Gateway, Origin::Existing(_)) =>
+            Some("reading this object through `existing` is unavailable. `adopt` takes it over"),
+        (_, Origin::Existing(_) | Origin::Adopt(_)) => Some("using an existing object here is unavailable"),
+    };
+    let renamed = (!declaration.aliases().is_empty()).then_some("moving a recorded object to a new address through `aliases` is unavailable");
+    let protected = declaration.is_protected().then_some("protecting a recorded object through `protect` is unavailable");
+    [origin, renamed, protected].into_iter().flatten().map(|reason| at.clone().refuse(reason)).collect()
+}
+
+fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal> {
+    let root = &Site::from(&named.id);
+    let zones = iter::chain(
+        named.zone.iter().map(|zone| (root.key("zone"), zone)),
+        named.routes.iter().enumerate().filter_map(|(index, route)| Some((root.key("routes").index(index).key("zone"), route.zone.as_ref()?))),
+    );
+    let zones = zones.filter_map(|(at, zone)| match (zone, zone.managed()?.0) {
+        (_, Origin::Create) | (DnsZone::Aws(_) | DnsZone::Google(_), Origin::Existing(_)) => None,
+        (DnsZone::Aws(_) | DnsZone::Google(_), Origin::Adopt(_)) => Some(at.refuse("managing a DNS zone through `adopt` is unavailable. `existing` reads it and manages the records of its routes")),
+        (_, Origin::Existing(_) | Origin::Adopt(_)) => Some(at.refuse("selecting a DNS zone by its native ID is unavailable at this provider. The engine finds the zone by its domain")),
+    });
+    let instances = named
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(_, instance)| instance.volume.is_some())
+        .map(|(index, _)| root.key("instances").index(index).key("volume").refuse("selecting a volume is unavailable"));
+    let overrides = named.overrides.iter().enumerate().flat_map(|(index, stated)| {
+        let at = root.key("overrides").index(index).key("resources");
+        stated.resources.keys().map(move |key| at.key(key).refuse("using an existing database or bucket is unavailable"))
+    });
+    let registry = document.registry(named).map(|repository| {
+        let at = if named.registry.is_some() { root.key("registry") } else { Site::from(Subject::Backend).key("registry") };
+        at.refuse(format!("publishing built images to `{repository}` is unavailable"))
+    });
+    let backup = named
+        .backup
+        .as_ref()
+        .filter(|backups| matches!(backups.store, Store::Google(_) | Store::Azure(_)))
+        .map(|backups| root.keys(&["backup", "store"]).refuse(format!("archiving databases to `{}` is unavailable", backups.store.name())));
+    let state = document.state.as_ref().filter(|store| matches!(store, Store::Google(_) | Store::Azure(_) | Store::Postgres(_)));
+    let state = state.map(|store| Site::from(Subject::Backend).key("state").refuse(format!("keeping state in `{}` is unavailable", store.name())));
+    let declared = document.declarations(Some(named)).into_iter().flat_map(|declaration| unavailable(&declaration));
+    declared.chain(zones).chain(instances).chain(overrides).chain(registry).chain(backup).chain(state).collect()
+}
 
 pub(crate) async fn local_workloads(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Resources, DeploymentError> {
     let resources = local_resources(document)?;
@@ -274,16 +331,19 @@ async fn observe<'project>(
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
-    let registry = registry_client(held.docker_auth_config.as_ref())?;
+    let registry = Client::new(host.registries(held.docker_auth_config.as_ref()))?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, &accounts, bound, missing),
-        registry.inspect_all(references, bound),
+        registry.inspect_all(references),
         crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
     inventory.failures.extend(schema_failures.into_iter().map(|error| std::error::Report::new(error).to_string()));
-    inventory.failures.extend(named.machines.iter().filter(|machine| !machine.uses_ssh()).map(|machine| format!("{} requires an existing server or an explicit provisioning request", machine.id)));
+    inventory
+        .failures
+        .extend(named.machines.iter().filter(|machine| !machine.uses_ssh()).map(|machine| format!("{} states neither the image a new server launches from nor the ID of an existing one", machine.id)));
     inventory.failures.extend(placement.resources.instances.iter().filter_map(crate::hosted::unsupported));
+    inventory.failures.extend(unavailable_options(document, named).iter().map(ToString::to_string));
     if named.scheduling == zirbana::environment::Scheduling::Cluster {
         inventory.failures.push("K3s deployment is unavailable".into());
     }
@@ -431,7 +491,7 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                             Record::default()
                         } else {
                             let placed = resources.instances.iter().map(|instance| (instance, instance.placed));
-                            services.credentials(zirbana_state::file::read::<Record>(&host.records(&project), &document.backend).await?.place(placed)?, &observed)?
+                            services.credentials(local_services(host, &project, &document.backend).await?.place(placed)?, &observed)?
                         };
                         let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
                         effects.containers = Some(if missing {
@@ -495,11 +555,9 @@ pub(crate) async fn container_plan(
     let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
     let has_expired = |container: &Container<Supervision<Start, Restart, NonZero<u16>>>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
     let pending = containers.iter().filter(|container| !has_expired(container)).collect::<Vec<_>>();
-    let answers = OptionFuture::from(
-        (resolved.is_none() && !pending.is_empty()).then(|| resolve_images((docker, &daemon.platform), pending.iter().map(|container| &container.image), host.auth_config.as_ref(), bound)),
-    )
-    .await
-    .transpose()?;
+    let answers = OptionFuture::from((resolved.is_none() && !pending.is_empty()).then(|| resolve_images((docker, &daemon.platform), pending.iter().map(|container| &container.image), host, bound)))
+        .await
+        .transpose()?;
     let now = Timestamp::now();
     let handed = observed
         .containers
@@ -561,17 +619,16 @@ async fn read_deadlines(host: &zirbana_docker::Host, files: BTreeSet<&PathBuf>, 
 pub(crate) async fn resolve_images<'read>(
     (docker, platform): (&Docker, &Platform),
     references: impl IntoIterator<Item = &'read Reference>,
-    held: Option<&SecretString>,
+    host: &Host,
     bound: NonZero<usize>,
 ) -> Result<HashMap<&'read Reference, PinnedImage>, DeploymentError> {
-    let registry = registry_client(held)?;
+    let registry = Client::new(host.registries(None))?;
     let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
         .map(async |reference| {
             if reference.digest().is_some() {
-                let mut pinned = PinnedImage::parse(&reference.whole())?;
+                let pinned = PinnedImage::parse(&reference.whole())?;
                 if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    pinned.credential = registry.credential(reference).ok().flatten();
-                    return Ok(Either::Left((reference, pinned)));
+                    return Ok(Either::Left((reference, pinned.with_credentials(registry.credentials()).await?)));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))
@@ -582,7 +639,7 @@ pub(crate) async fn resolve_images<'read>(
         .into_iter()
         .partition_map(core::convert::identity);
     let (resolved, failures): (Vec<_>, Vec<_>) =
-        registry.inspect_all(missing, bound).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
+        registry.inspect_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
             Ok(found) => Either::Left((reference, found.image)),
             Err(error) => Either::Right(error),
         });

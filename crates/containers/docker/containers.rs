@@ -3,7 +3,6 @@ pub mod connections;
 pub mod exec;
 pub mod files;
 pub mod health;
-mod logs;
 pub mod ports;
 pub mod temporary;
 
@@ -25,7 +24,7 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use zirbana_registry::PinnedImage;
 
-use self::comparison::{digests, inherited, variable};
+use self::comparison::{fields, inherited, variable};
 use self::files::{Upload, UploadChange};
 use self::health::Probe;
 use crate::client::Docker;
@@ -81,9 +80,8 @@ impl fmt::Debug for ContainerSpec {
 }
 
 impl ContainerSpec {
-    pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> { self.labels_with(&digests(&self.image.reference, &self.request())?) }
-
-    pub(super) fn labels_with(&self, config: &BTreeMap<String, String>) -> Result<HashMap<String, String>, DockerError> {
+    pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
+        let digests = fields(&self.image.reference, &self.request())?.into_iter().map(|(field, value)| Ok((field, fingerprint(&value)?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
         let namespace = &self.project.namespace;
         let uploads = self
             .uploads
@@ -93,7 +91,7 @@ impl ContainerSpec {
         let uploaded = (!uploads.is_empty()).then(|| fingerprint(&uploads).map(|hash| (Label::Uploads, hash))).transpose()?;
         let derived = [
             (Label::Name, self.identity.clone()),
-            (Label::ConfigHash, serde_json::to_string(config)?),
+            (Label::ConfigHash, serde_json::to_string(&digests)?),
             (Label::Image, self.image.digest.to_string()),
             (Label::Readiness, serde_json::to_string(&self.probe)?),
             (Label::Drain, self.drain.as_millis().to_string()),
@@ -227,9 +225,7 @@ pub(crate) fn summary_id(held: &ContainerSummary) -> Result<&str, DockerError> {
 #[must_use]
 pub fn is_running(held: &ContainerInspectResponse) -> bool { held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)) }
 
-pub(crate) fn is_active(held: &ContainerInspectResponse) -> bool {
-    held.state.as_ref().is_some_and(|state| state.running == Some(true) || state.restarting == Some(true) || state.paused == Some(true))
-}
+pub(crate) fn is_active(held: &ContainerInspectResponse) -> bool { held.state.as_ref().is_some_and(|state| state.running == Some(true)) }
 
 #[must_use]
 pub fn is_completed(held: &ContainerInspectResponse) -> bool {

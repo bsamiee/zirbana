@@ -11,15 +11,14 @@ use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::containers::exec::Exit;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::{Conflict, ConflictOwner, Daemon, Docker, DockerError, Label, Project};
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, OperationId, OperationOutcome};
 
 use super::configuration::Configuration;
 use super::container::{Mode, ProcessContainer, ProcessSettings, gpu_request};
 use super::image::Runnable;
 use crate::DeploymentError;
+use crate::journal::{NativeReceipt, OperationId, OperationOutcome};
 use crate::ownership::labelled;
-use crate::record::Deployed;
+use crate::state::Claim;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -30,11 +29,12 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
     prepare: impl Future<Output = Result<(I, Configuration), DeploymentError>>,
     (device, machine): (Option<&DeviceRequest>, Option<&Id<{ Kind::Machine }>>),
     operation: &OperationId,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
 ) -> Result<(), DeploymentError> {
     let failed = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
     let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
-    let held = claim.state().journal().get(operation);
+    let recorded = claim.state();
+    let held = recorded.journal().get(operation);
     held.is_none_or(|entry| entry.machine() == machine).ok_or_else(|| failed(format!("{operation} was recorded on a different machine")))?;
     let prior = held.and_then(|entry| {
         entry.receipts().iter().rev().find_map(|receipt| match receipt {
@@ -92,11 +92,7 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
     settle((docker, &reference, &unique, &id), exit, (claim, operation)).await
 }
 
-async fn settle(
-    container @ (docker, reference, _, id): (&Docker, &ProcessReference, &str, &str),
-    exit: Exit,
-    (claim, operation): (&mut Claim<'_, Deployed>, &OperationId),
-) -> Result<(), DeploymentError> {
+async fn settle(container @ (docker, reference, _, id): (&Docker, &ProcessReference, &str, &str), exit: Exit, (claim, operation): (&Claim, &OperationId)) -> Result<(), DeploymentError> {
     let evidence = NativeReceipt::Task { container: id.to_owned(), exit: Some(exit.status) };
     match &exit {
         Exit { status: 0, cause: None } => {

@@ -12,8 +12,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::DockerError;
-use zirbana_state::environment::{Claim, Snapshot, StateBasis};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::{Fingerprint, Revision};
 
 use self::discovery::{Discovery, Inputs, operation};
 use self::observation::present;
@@ -22,10 +21,11 @@ use self::resources::Resources;
 use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::host::{Host, Run, processors};
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 use crate::ownership::project;
 use crate::provisioning::Provisioning;
-use crate::record::Deployed;
 use crate::remote::environment_store;
+use crate::state::{Claim, Snapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -40,7 +40,7 @@ pub struct Retirement {
     environment: Name,
     selection: Selection,
     revision: Revision,
-    basis: StateBasis,
+    basis: Fingerprint,
     engines: BTreeMap<Id<{ Kind::Machine }>, String>,
     actions: Vec<(OperationTarget, Effect)>,
     outcomes: Vec<Outcome>,
@@ -95,8 +95,8 @@ impl Retirement {
             .ok_or_else(|| RemovalError::refused(format!("this retirement plan belongs to backend {}, current backend is {}", self.backend, document.backend)))?;
         let inputs = run.bounded(async || Inputs::read(document, &self.environment, host, &self.selection).await).await?;
         let storage = run.bounded(async || environment_store(document, host, &inputs.held).await).await?;
-        let holder = host.claimant(format_args!("{} {}", OperationAction::Retire, self.environment))?;
-        let mut claim = storage.open(&self.environment, &holder).await?;
+        let holder = host.claimant(format_args!("{} {}", OperationAction::Retire, self.environment));
+        let claim = storage.open(&self.environment, &holder).await?;
         let deadline = run.readiness_deadline(document.timeout);
         let result = run
             .bounded(async || {
@@ -105,11 +105,11 @@ impl Retirement {
                     return Err(RemovalError::Deploying(pending.revision).into());
                 }
                 let project = project(&self.backend, &self.environment);
-                let recorded = recorded(claim.state(), inputs.named);
-                let accounts = resources::accounts(document, inputs.named, &recorded, claim.state(), host).await?;
+                let recorded = recorded(&claim.state(), inputs.named);
+                let accounts = resources::accounts(document, inputs.named, &recorded, &claim.state(), host).await?;
                 let removal = Resources { project: &project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
-                let live = inputs.discover(&removal, claim.state(), &self.selection, self.revision, processors()?).await?;
-                self.execute(&inputs, &removal, live, &mut claim, deadline).await
+                let live = inputs.discover(&removal, &claim.state(), &self.selection, self.revision, processors()?).await?;
+                self.execute(&inputs, &removal, live, &claim, deadline).await
             })
             .await;
         crate::host::released(claim, result).await
@@ -120,7 +120,7 @@ impl Retirement {
         inputs: &Inputs<'_>,
         removal: &Resources<'_>,
         Discovery { machines, actions, mut outcomes, mut proposals }: Discovery,
-        claim: &mut Claim<'_, Deployed>,
+        claim: &Claim,
         deadline: Instant,
     ) -> Result<Applied, DeploymentError> {
         let Resources { project, accounts, recorded, .. } = *removal;
@@ -165,7 +165,7 @@ impl Retirement {
                         let blocked = clients || outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
                         (!blocked || current.power.is_none()).then_some(()).ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
                         let request = inputs.named.retire_machines.iter().find(|request| &request.machine == machine).ok_or(RemovalError::Drift)?;
-                        Ok(Outcome::Removed(provider::remove(request, accounts, current, &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) }).await?))
+                        Ok(Outcome::Removed(provider::remove(request, accounts, current, &Provisioning { claim, revision: self.revision, deadline: Some(deadline) }).await?))
                     }
                     (OperationTarget::Container { machine, engine, identity } | OperationTarget::Network { machine, engine, identity }, effect) => {
                         let view = machines.get(machine).ok_or(RemovalError::Drift)?;
@@ -193,7 +193,7 @@ impl Retirement {
                                 (!clients || matches!(step.stage, Stage::Workload | Stage::Network))
                                     .then_some(())
                                     .ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
-                                let id = operation(claim.state(), target, self.revision);
+                                let id = operation(&claim.state(), target, self.revision);
                                 claim.intend(&id, Timestamp::now(), Some(machine.clone())).await?;
                                 docker.remove_owned(project, identity).await.map_err(RemovalError::from)?;
                                 (id, false)
@@ -206,7 +206,7 @@ impl Retirement {
                     (_, Effect::Resource { resource }) => {
                         let same = matches!(current, Some(Effect::Resource { resource: found }) if found == resource || found.is_none());
                         same.ok_or(RemovalError::Drift)?;
-                        let run = &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) };
+                        let run = &Provisioning { claim, revision: self.revision, deadline: Some(deadline) };
                         if matches!(current, Some(Effect::Resource { resource: None }))
                             && matches!(target, OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::ManagedDatabase(_) | OperationTarget::Address(_))
                         {
@@ -286,7 +286,7 @@ impl fmt::Display for Applied {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}")) }
 }
 
-fn recorded(state: &Snapshot<Deployed>, named: &Environment) -> Environment { state.contents.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone())) }
+fn recorded(state: &Snapshot, named: &Environment) -> Environment { state.contents.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone())) }
 
 pub async fn plan(document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(document, environment, host, &selection).await?;

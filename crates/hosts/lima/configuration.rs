@@ -2,8 +2,8 @@ use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde::{Serialize, Serializer};
-use serde_json::Map;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 
 use crate::errors::LimaError;
 use crate::instances::{Change, Instance, Status};
@@ -67,46 +67,27 @@ pub struct Configuration {
     pub forwards: Vec<SocketForward>,
 }
 
-impl Serialize for Configuration {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Template<'value> {
-            vm_type: &'static str,
-            images: &'value [Image],
-            mount_types_unsupported: [&'static str; 1],
-            containerd: BTreeMap<&'static str, bool>,
-            param: &'value BTreeMap<String, String>,
-            provision: &'value [Provision],
-            host_resolver: BTreeMap<&'static str, &'value BTreeMap<String, String>>,
-            port_forwards: &'value [SocketForward],
-            #[serde(skip_serializing_if = "Option::is_none")]
-            cpus: Option<NonZero<u16>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            memory: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            disk: Option<String>,
-        }
+impl Configuration {
+    #[must_use]
+    pub fn template(&self) -> Map<String, Value> {
         const MEBIBYTE: u64 = 1 << 20;
         let whole = |size: NonZero<u64>| (size.get().max(MEBIBYTE).div_euclid(MEBIBYTE) * MEBIBYTE).to_string();
-        Template {
-            vm_type: "vz",
-            images: &self.images,
-            mount_types_unsupported: ["9p"],
-            containerd: BTreeMap::from([("system", false), ("user", false)]),
-            param: &self.parameters,
-            provision: &self.provision,
-            host_resolver: BTreeMap::from([("hosts", &self.hosts)]),
-            port_forwards: &self.forwards,
-            cpus: self.cpus,
-            memory: self.memory.map(whole),
-            disk: self.disk.map(whole),
-        }
-        .serialize(serializer)
+        let settings = [
+            ("vmType", json!("vz")),
+            ("images", json!(self.images)),
+            ("mountTypesUnsupported", json!(["9p"])),
+            ("containerd", json!({ "system": false, "user": false })),
+            ("param", json!(self.parameters)),
+            ("provision", json!(self.provision)),
+            ("hostResolver", json!({ "hosts": self.hosts })),
+            ("portForwards", json!(self.forwards)),
+            ("cpus", json!(self.cpus)),
+            ("memory", json!(self.memory.map(whole))),
+            ("disk", json!(self.disk.map(whole))),
+        ];
+        settings.into_iter().filter(|(_, value)| !value.is_null()).map(|(key, value)| (key.to_owned(), value)).collect()
     }
-}
 
-impl Configuration {
     pub fn change(&self, name: &str, held: Option<&Instance>) -> Result<Change, LimaError> {
         let Some(Instance { status, errors, template }) = held else { return Ok(Change::Create) };
         let running = match status {
@@ -115,9 +96,7 @@ impl Configuration {
             Status::Broken => return Err(LimaError::Broken { instance: name.to_owned(), errors: errors.clone() }),
             Status::Installing => return Err(LimaError::Installing { instance: name.to_owned() }),
         };
-        let stated = serde_json::to_value(self)?;
-        let differing = stated.as_object().into_iter().flatten().filter(|&(key, value)| key != "images" && template.get(key) != Some(value));
-        let settings = differing.map(|(key, value)| (key.clone(), value.clone())).collect::<Map<_, _>>();
+        let settings = self.template().into_iter().filter(|(key, value)| key != "images" && template.get(key) != Some(value)).collect::<Map<_, _>>();
         Ok(match (settings.is_empty(), running) {
             (false, running) => Change::Edit { running, settings },
             (true, false) => Change::Start,

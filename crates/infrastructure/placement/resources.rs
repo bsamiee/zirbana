@@ -1,15 +1,16 @@
+use core::iter;
 use core::num::NonZero;
 
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeMap, NEVec};
 use zirbana::app::App;
-use zirbana::app::process::{Once, Probe, Process, Ready, Restart, Start, Supervision};
+use zirbana::app::process::{Probe, Process, Ready, Restart, Start, Supervision, Trigger};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject, repeated};
-use zirbana::hosting::{HostedService, WorkloadSelector};
+use zirbana::hosting::{HostedService, Workload};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -17,9 +18,11 @@ use zirbana::reference::{Id, Kind, ProcessReference};
 
 use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface};
-use crate::keep::{Supervisor, kept, settled};
+use crate::dependencies::Dependencies;
+use crate::errors::none;
 use crate::placement::{Candidates, candidates_for};
-use crate::services::{Instance, collisions, duplicate_self_hosted_services, front, local_instances};
+use crate::services::{Instance, collisions, duplicate_self_hosted_services, local_instances, reverse_proxy};
+use crate::supervision::{Supervisor, settled, supervised};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,9 +48,14 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub memory: Option<Size>,
     pub cpus: Option<NonZero<u16>>,
     pub gpus: Option<NonZero<u16>>,
-    pub once: Once,
+    pub trigger: Trigger,
     pub on: Assignment,
     pub keep: Supervision<Start, Restart, NonZero<u16>>,
+}
+
+impl Resources {
+    #[must_use]
+    pub fn dependencies(&self, document: &Document) -> Dependencies { Dependencies::new(&document.apps, self) }
 }
 
 impl<Assignment> Run<Assignment> {
@@ -55,7 +63,7 @@ impl<Assignment> Run<Assignment> {
         match (source, &self.entry) {
             (_, Some(entry)) => Ok(Some(entry.clone())),
             (Source::Files(_) | Source::Image(_), None) => Ok(None),
-            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::Process(self.process.clone()), "needs an `entry`")),
+            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::from(&self.process), "needs an `entry`")),
         }
     }
 }
@@ -68,24 +76,23 @@ impl Run<()> {
 
 pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
     let local = Site::from(Subject::Local);
-    let (containers, daemons, held) = kept(&document.local.containers, &document.local.daemons, system, Scope::User, |_| Ok(()));
+    let (containers, daemons, held) = supervised(&document.local.containers, &document.local.daemons, system, Scope::User, |_| Ok(()));
     let (mut instances, unavailable) = local_instances(document);
-    let ported = document.apps.iter().flat_map(|app| {
-        app.processes.iter().filter_map(|(name, process)| {
-            let port = process.port.filter(|_| !process.once.is_task())?;
-            Some((port, Site::from(Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() })).key("port")))
+    let ports = document.apps.iter().flat_map(|app| {
+        app.processes.iter().filter(|(_, process)| !process.run.is_task()).filter_map(|(name, process)| {
+            let at = Site::from(&ProcessReference { app: app.id.clone(), process: name.clone() });
+            Some((process.port?, at.key("port")))
         })
     });
-    let ported = repeated(ported, |port| format!("port {port} is stated more than once on this computer"));
+    let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let processes = document.apps.iter().flat_map(|app| app.processes().filter_map(|(name, process)| resolve_run(app, name, process, Ok(()), Start::Manual).err())).flatten();
-    let proxied = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied));
-    let (proxy, proxy_refusal) = proxied.then(|| front(None, core::convert::identity)).transpose().map_or_else(|refused| (None, Some(refused)), |proxy| (proxy.flatten(), None));
-    let mut refused = duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted);
-    refused.extend(duplicate_self_hosted_services(&local, &document.local.self_hosted));
-    refused.extend(held.into_iter().chain(unavailable).chain(ported).chain(processes).chain(proxy_refusal));
-    instances.extend(proxy);
-    refused.extend(collisions(&instances, &Subject::Local));
-    NEVec::try_from_vec(refused).map_or(Ok(Resources { containers, daemons, instances }), Err)
+    let fronted = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied));
+    let (proxies, unnamed): (Vec<_>, Vec<_>) = fronted.then(|| reverse_proxy(None, |engine| engine)).into_iter().partition_result();
+    instances.extend(proxies);
+    let duplicates = iter::chain(duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted), duplicate_self_hosted_services(&local, &document.local.self_hosted));
+    let collisions = collisions(&instances, &Subject::Local);
+    none(duplicates.chain(held).chain(unavailable).chain(ports).chain(processes).chain(unnamed).chain(collisions))?;
+    Ok(Resources { containers, daemons, instances })
 }
 
 pub(crate) fn duplicate_hosted_services(within: &Site, offerings: &[HostedService]) -> Vec<Refusal> {
@@ -95,8 +102,8 @@ pub(crate) fn duplicate_hosted_services(within: &Site, offerings: &[HostedServic
 
 fn resolve_run<A>(app: &App, name: &Name, process: &Process, on: Result<A, Refusal>, start: Start) -> Result<Run<A>, NEVec<Refusal>> {
     let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
-    let at = Site::from(Subject::Process(reference.clone()));
-    let (task, port) = (process.once.is_task(), app.serving_port(process));
+    let at = Site::from(&reference);
+    let (task, port) = (process.run.is_task(), app.serving_port(process));
     let (start, restart) = if task { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
     let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), within: Ready::within() });
     let ready = process.keep.ready.clone().or_else(listening).filter(|_| !task);
@@ -111,7 +118,7 @@ fn resolve_run<A>(app: &App, name: &Name, process: &Process, on: Result<A, Refus
         memory: process.memory,
         cpus: process.cpus,
         gpus: process.gpus,
-        once: process.once.clone(),
+        trigger: process.run.clone(),
         on,
         keep,
     })
@@ -119,11 +126,12 @@ fn resolve_run<A>(app: &App, name: &Name, process: &Process, on: Result<A, Refus
 
 pub(crate) fn processes(environment: &Environment, here: &[&App]) -> (Vec<Run<Candidates>>, Vec<Refusal>) {
     let stated = here.iter().flat_map(|app| app.processes().map(move |(name, process)| (*app, name, process)));
-    let runs = stated.map(|(app, name, process)| {
-        let workload = WorkloadSelector::Process(ProcessReference { app: app.id.clone(), process: name.clone() });
-        let on = candidates_for(environment, &workload, if process.once.is_task() { 1 } else { usize::MAX });
-        resolve_run(app, name, process, on, Start::Boot)
-    });
-    let (runs, faults): (Vec<_>, Vec<_>) = runs.partition_result();
+    let (runs, faults): (Vec<_>, Vec<_>) = stated
+        .map(|(app, name, process)| {
+            let workload = Workload::from(&ProcessReference { app: app.id.clone(), process: name.clone() });
+            let on = candidates_for(environment, &workload, if process.run.is_task() { 1 } else { usize::MAX });
+            resolve_run(app, name, process, on, Start::Boot)
+        })
+        .partition_result();
     (runs, faults.into_iter().flatten().collect())
 }

@@ -79,15 +79,18 @@ secrecy = { version = "0.10.3", default-features = false }
 # --- [SERIALIZATION]
 
 jsonc-parser = { version = "0.34.2", default-features = false, features = ["serde"] }
+erased-serde = { version = "0.4.12", default-features = false, features = ["std"] }
 schemars = { version = "1.2.3", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 serde_path_to_error = { version = "0.1.20", default-features = false }
+serde-untagged = { version = "0.1.9", default-features = false }
 serde_with = { version = "3.25.0", default-features = false, features = ["alloc", "macros"] }
 
 # --- [SOURCE_TEXT]
 
 genco = { version = "0.20.2", default-features = false, features = ["alloc"] }
+syn = { version = "3.0.10", default-features = false, features = ["parsing"] }
 
 # --- [NEWTYPES]
 
@@ -100,6 +103,7 @@ itertools = { version = "0.16.0", default-features = false }
 nonempty-collections = { version = "1.5.0", default-features = false }
 microlp = { version = "0.9.0", default-features = false }
 petgraph = { version = "0.8.3", default-features = false }
+rpds = { version = "1.2.1", default-features = false, features = ["std"] }
 validated = { version = "1.0.0", default-features = false }
 
 # --- [TIME_AND_SIZE]
@@ -121,8 +125,6 @@ walkdir = { version = "3.1.1", default-features = false }
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
 gix-hash = { version = "0.29.0", default-features = false, features = ["sha1", "sha256"] }
 gix-validate = "0.13.2"
-glob = "0.3.4"
-octocrab = { version = "=0.55.6", default-features = false, features = ["default-client", "rustls", "rustls-aws-lc-rs", "timeout"] }
 
 # --- [BUILD]
 
@@ -133,6 +135,7 @@ cargo_metadata = { version = "0.23.1", default-features = false }
 bollard = { version = "=0.22.0", default-features = false }
 bollard-stubs = { version = "=1.57.0-rc.29.10.0", default-features = false }
 ipnet = { version = "2.12.3", default-features = false, features = ["std"] }
+docker_credential = { version = "1.4.0", default-features = false }
 oci-client = { version = "0.20.0", default-features = false, features = ["rustls-tls"] }
 oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }
 regex-syntax = { version = "0.8.12", default-features = false }
@@ -143,7 +146,9 @@ bollard-buildkit-proto = { version = "0.10.0", default-features = false }
 procfs-core = { version = "0.18.0", default-features = false }
 prost = { version = "0.14.6", default-features = false }
 tonic = { version = "0.14.11", default-features = false }
+tonic-health = { version = "0.14.11", default-features = false }
 tonic-types = { version = "0.14.11", default-features = false }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tower-http = { version = "0.6.11", default-features = false }
 tower-service = { version = "0.3.3", default-features = false }
 
@@ -155,10 +160,11 @@ russh = "0.67.1"
 
 redis = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "tokio-comp"] }
 
-# --- [POSTGRESQL]
+# --- [SQL]
 
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["derive", "postgres", "runtime-tokio"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["derive", "runtime-tokio"] }
+sqlx-sqlite = { version = "0.9.1", default-features = false, features = ["bundled"] }
 
 # --- [HTTP]
 
@@ -193,6 +199,7 @@ rust_decimal = { version = "1.43.0", default-features = false, features = ["serd
 # --- [AWS]
 
 aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
+aws-credential-types = { version = "1.4.0", default-features = false }
 aws-sdk-costexplorer = { version = "1.147.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1.292.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-iam = { version = "1.145.1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
@@ -205,6 +212,10 @@ aws-sdk-servicequotas = { version = "1.128.0", default-features = false, feature
 aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-smithy-http-client = { version = "1.6.2", default-features = false }
 aws-types = { version = "1.8.0", default-features = false }
+
+# --- [OBJECT_STORES]
+
+object_store = { version = "0.14.3", default-features = false, features = ["cloud-base"] }
 
 # --- [ARCHIVES]
 
@@ -224,7 +235,8 @@ rand = { version = "0.10.5", default-features = false, features = ["alloc"] }
 
 # --- [ENCRYPTION]
 
-age = { version = "0.13.0", default-features = false, features = ["legacy"] }
+age = { version = "0.13.0", default-features = false }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 
 # --- [MANIFESTS]
 
@@ -288,10 +300,10 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 
 insta = { version = "1.49.0", default-features = false, features = ["glob", "json"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rstest = { version = "0.29.1", default-features = false }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
-rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
 tiny_http = { version = "0.12.0", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 
@@ -490,14 +502,23 @@ debug = "line-tables-only"
 incremental = false
 
 [profile.dev.package."*"]
-opt-level = 1
 debug = false
+
+[profile.dev.package.zirbana-cli]
+incremental = true
+
+[profile.dev.package.zirbana-deployment]
+incremental = true
+
+[profile.dev.package.zirbana-mcp]
+incremental = true
 
 [profile.release]
 lto = "thin"
 
 [profile.dist]
 inherits = "release"
+opt-level = "z"
 strip = "symbols"
 lto = "fat"
 codegen-units = 1

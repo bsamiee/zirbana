@@ -29,7 +29,6 @@ pub enum WorkloadLabel {
     ServiceEngine,
     Release,
     Build,
-    Tree,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -87,7 +87,10 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
     assert_eq!((container.cpu_limit, container.memory_limit_bytes, container.task_limit), (Some(1.5), Some(4096), None));
     let active = sampled(Some(&container))?;
     assert_eq!(active.time, "2026-12-19T11:08:00.123456789Z".parse::<jiff::Timestamp>()?);
-    assert_eq!((active.cpu_total_ns, active.cpu_user_ns, active.cpu_system_ns, active.total_cores), (Some(3_500_000_123), Some(2_000_000_123), Some(1_500_000_000), Some(0.75)));
+    assert_eq!(
+        (active.cpu.total_usage, active.cpu.usage_in_usermode, active.cpu.usage_in_kernelmode, active.cores.map(|cores| cores.total)),
+        (Some(3_500_000_123), Some(2_000_000_123), Some(1_500_000_000), Some(0.75))
+    );
     assert_eq!(
         (active.working_set_bytes, active.rss_bytes, active.memory_limit_hits, active.minor_faults, active.major_faults, active.tasks),
         (Some(1792), Some(1023), Some(7), Some(87), Some(4), None)
@@ -122,9 +125,9 @@ fn a_restart_invalidates_the_cpu_window_and_a_shared_namespace_owns_no_interface
     let restarted = inspected(&json!({"Status": "running", "StartedAt": "2026-12-19T11:07:59Z"}), &json!({"NetworkMode": "container:96fc588427be", "CpuQuota": 400_000, "CpusetCpus": "1,3-4"}))?;
     assert_eq!(restarted.cpu_limit, Some(3.0));
     let reset = sampled(Some(&restarted))?;
-    assert_eq!((reset.cpu_total_ns, reset.cores_since, reset.total_cores, reset.networks), (Some(3_500_000_123), None, None, None));
+    assert_eq!((reset.cpu.total_usage, reset.cores, reset.networks), (Some(3_500_000_123), None, None));
     let uninspected = sampled(None)?;
-    assert_eq!((uninspected.cpu_total_ns, uninspected.total_cores, uninspected.networks), (Some(3_500_000_123), None, None));
+    assert_eq!((uninspected.cpu.total_usage, uninspected.cores, uninspected.networks), (Some(3_500_000_123), None, None));
 
     let partial = Measurements::new(
         serde_path_to_error::deserialize(json!({
@@ -137,7 +140,7 @@ fn a_restart_invalidates_the_cpu_window_and_a_shared_namespace_owns_no_interface
         None,
     )?
     .ok_or("Docker supplied a timestamped partial sample")?;
-    assert_eq!((partial.cpu_total_ns, partial.cpu_user_ns, partial.working_set_bytes, partial.throttling, partial.disk_bytes), (Some(0), None, Some(512), None, Some(vec![])));
+    assert_eq!((partial.cpu.total_usage, partial.cpu.usage_in_usermode, partial.working_set_bytes, partial.throttling, partial.disk_bytes), (Some(0), None, Some(512), None, Some(vec![])));
     Ok(())
 }
 
@@ -175,7 +178,7 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
     assert_eq!(exited.container?.exit_code, Some(27));
     assert_matches!(retired.container, Err(SampleError::Docker(Error::DockerResponseServerError { status_code: 404, message })) if message == "container removed during observation");
     let sample = retired.sample?.ok_or("the sample preceded removal")?;
-    assert_eq!((sample.cpu_total_ns, sample.cores_since, sample.total_cores), (Some(421), None, None));
+    assert_eq!((sample.cpu.total_usage, sample.cores), (Some(421), None));
     Ok(())
 }
 

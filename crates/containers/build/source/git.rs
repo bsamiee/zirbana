@@ -1,8 +1,9 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::tree::Core;
@@ -22,7 +23,7 @@ use gix::{ObjectId, Repository};
 use oci_spec::image::Sha256Digest;
 use tempfile::TempDir;
 
-use crate::source::{Captured, Refusal, SourceError, submodules};
+use crate::source::{Captured, Refusal, SourceError, bare, submodules};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -58,13 +59,13 @@ fn open_kept(folder: &Path, kept: &Path) -> Result<Repository, SourceError> {
     Ok(gix::open(kept)?)
 }
 
-pub(super) fn overlay(source: &mut Repository) -> Result<TempDir, SourceError> {
-    let storage = tempfile::tempdir()?;
-    let options = gix::create::Options { object_hash: Some(source.object_hash()), ..gix::create::Options::default() };
-    let staged = gix::ThreadSafeRepository::init(storage.path(), gix::create::Kind::Bare, options)?;
-    let objects = fs_err::canonicalize(source.common_dir().join("objects"))?;
-    let alternate = gix::quote::ansi_c::quote(objects.as_os_str().as_bytes().as_bstr());
-    fs_err::write(staged.objects_dir().join("info/alternates"), [alternate.as_ref().as_bytes(), b"\n"].concat())?;
+pub(super) fn overlay<'held>(source: &mut Repository, others: impl IntoIterator<Item = &'held PathBuf>) -> Result<TempDir, SourceError> {
+    let (storage, staged) = bare(source.object_hash())?;
+    let alternates = iter::chain([source.common_dir().to_owned()], others.into_iter().cloned()).map(|held| {
+        let objects = fs_err::canonicalize(held.join("objects"))?;
+        Ok([gix::quote::ansi_c::quote(objects.as_os_str().as_bytes().as_bstr()).as_ref().as_bytes(), b"\n"].concat())
+    });
+    fs_err::write(staged.objects_dir().join("info/alternates"), alternates.collect::<io::Result<Vec<_>>>()?.concat())?;
     source.objects = gix::open(storage.path())?.objects;
     Ok(storage)
 }
@@ -80,7 +81,7 @@ pub(super) fn capture(repository: &Repository, folder: &Path) -> Result<Captured
         None => ObjectId::empty_tree(repository.object_hash()),
     };
     let (tree, refused) = write_tree(repository, patterns, head)?;
-    Ok(Captured { tree, prefix, refused, submodules: submodules::checkouts(repository)? })
+    Ok(Captured { tree, prefix, refused })
 }
 
 fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -> Result<(ObjectId, Vec<(BString, Refusal)>), SourceError> {
@@ -93,13 +94,13 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
         let lfs = |matched: gix::attrs::search::Match<'_>| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into());
         Ok::<_, gix::Error>(attributes.at_entry(path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(lfs))
     };
-    let (mut refused, mut large_files) = (Vec::new(), BTreeMap::new());
+    let (mut refused, mut changed) = (Vec::new(), BTreeMap::new());
     for entry in index.entries() {
         let path = entry.path(&index);
         match (pathspec.is_included(path, Some(entry.mode.is_submodule())), entry.stage()) {
             (true, Stage::Base | Stage::Ours | Stage::Theirs) => refused.push((path.to_owned(), Refusal::Unmerged)),
             (true, Stage::Unconflicted) if matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) && is_lfs(path)? => {
-                large_files.insert(path.to_owned(), (Some(entry.mode), entry.flags.contains(Flags::SKIP_WORKTREE).then_some(entry.id)));
+                changed.insert(path.to_owned(), (Some(entry.mode), entry.flags.contains(Flags::SKIP_WORKTREE).then_some(entry.id)));
             }
             _ => (),
         }
@@ -125,11 +126,11 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
     let modules = submodules::declared(repository)?;
     let ignored = modules.iter().filter_map(|(path, module)| module.ignore().map(|ignore| matches!(ignore, Some(Ignore::All)).then_some(path)).transpose()).collect::<Result<BTreeSet<_>, _>>()?;
     let mut pipeline = gix::filter::Pipeline::new(repository, filter_cache)?;
-    let scan = if large_files.is_empty() {
+    let scan = if changed.is_empty() {
         IndexPersistedOrInMemory::Persisted(index.clone())
     } else {
         let mut scan = (**index).clone();
-        for (entry, _) in scan.entries_mut_with_paths().filter(|(_, path)| large_files.contains_key(*path)) {
+        for (entry, _) in scan.entries_mut_with_paths().filter(|(_, path)| changed.contains_key(*path)) {
             entry.flags.insert(Flags::SKIP_WORKTREE);
         }
         IndexPersistedOrInMemory::InMemory(scan)
@@ -158,35 +159,24 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
             Item::DirectoryContents { entry, .. } if entry.status == gix::dir::entry::Status::Untracked => (entry.rela_path, None),
             Item::DirectoryContents { .. } | Item::Rewrite { .. } => continue,
         };
-        if is_lfs(path.as_bstr())? {
-            large_files.insert(path, (entry, None));
-        } else if let Some((id, kind, _)) = pipeline.worktree_file_to_object(path.as_ref(), &index)? {
-            editor.upsert(&path, kind_of(kind, entry), id)?;
-        } else if editor.get(&path).is_none_or(|existing| !existing.mode().is_tree()) {
-            editor.remove(&path)?;
-        }
+        changed.insert(path, (entry, None));
     }
-    for (path, (entry, sparse)) in large_files {
-        let worktree_path = repository.workdir_path(&path).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
-        let object = match fs_err::symlink_metadata(&worktree_path) {
-            Ok(metadata) if metadata.is_file() => {
-                let bytes = fs_err::read(&worktree_path)?;
+    for (path, (entry, sparse)) in changed {
+        let large = if is_lfs(path.as_bstr())? { repository.workdir_path(&path) } else { None };
+        let object = match large.map(|file| (fs_err::symlink_metadata(&file), file)) {
+            Some((Ok(metadata), file)) if metadata.is_file() => {
+                let bytes = fs_err::read(file)?;
                 if lfs_pointer(&bytes) {
                     refused.push((path, Refusal::LfsPointer));
                     continue;
                 }
-                let kind = if metadata.permissions().mode() & 0o100 == 0 { EntryKind::Blob } else { EntryKind::BlobExecutable };
-                Some((repository.write_blob(bytes)?.detach(), kind))
+                Some((repository.write_blob(bytes)?.detach(), if metadata.permissions().mode() & 0o100 == 0 { EntryKind::Blob } else { EntryKind::BlobExecutable }))
             }
-            Ok(_) => pipeline.worktree_file_to_object(path.as_ref(), &index)?.map(|(id, kind, _)| (id, kind)),
-            Err(error) if error.kind() == ErrorKind::NotFound => match sparse {
-                Some(id) => {
-                    refused.extend(lfs_pointer(&repository.find_blob(id)?.data).then_some((path, Refusal::LfsPointer)));
-                    continue;
-                }
-                None => None,
-            },
-            Err(error) => return Err(error.into()),
+            Some((Err(absent), _)) if let Some(id) = sparse.filter(|_| absent.kind() == ErrorKind::NotFound) => {
+                refused.extend(lfs_pointer(&repository.find_blob(id)?.data).then_some((path, Refusal::LfsPointer)));
+                continue;
+            }
+            Some((Ok(_) | Err(_), _)) | None => pipeline.worktree_file_to_object(path.as_ref(), &index)?.map(|(id, kind, _)| (id, kind)),
         };
         match object {
             Some((id, kind)) => drop(editor.upsert(&path, kind_of(kind, entry), id)?),

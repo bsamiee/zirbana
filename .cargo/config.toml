@@ -4,6 +4,9 @@ xtask = "run --locked --package xtask --"
 [build]
 fingerprint = "content"
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+rustflags = ["-Zdebuginfo-compression=zstd"]
+
 [env]
 CLIPPY_CONF_DIR = { value = ".config", relative = true }
 INSTA_UPDATE = "no"
@@ -11,6 +14,9 @@ PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
 
 [profile.dev.package.aws-sdk-costexplorer]
 hint-mostly-unused = true
+
+[profile.dev.package.aws-sdk-ec2]
+rustflags = ["-Zunstable-options", "--jobs-frontend=8"]
 
 [profile.dev.package.aws-sdk-iam]
 hint-mostly-unused = true
@@ -24,6 +30,34 @@ hint-mostly-unused = true
 [profile.dev.package.aws-sdk-sso]
 hint-mostly-unused = true
 
+[profile.dist.package.aws-sdk-costexplorer]
+hint-mostly-unused = true
+
+[profile.dist.package.aws-sdk-iam]
+hint-mostly-unused = true
+
+[profile.dist.package.aws-sdk-pricing]
+hint-mostly-unused = true
+
+[profile.dist.package.aws-sdk-route53]
+hint-mostly-unused = true
+
+[profile.dist.package.aws-sdk-servicequotas]
+hint-mostly-unused = true
+
+[profile.dist.package.google-cloud-compute-v1]
+hint-mostly-unused = true
+
+[profile.dist.package.google-cloud-dns-v1]
+hint-mostly-unused = true
+
+[profile.dist.package.google-cloud-monitoring-v3]
+hint-mostly-unused = true
+
+[profile.dist.package.google-cloud-sql-v1]
+hint-mostly-unused = true
+
 [unstable]
 checksum-freshness = true
 profile-hint-mostly-unused = true
+profile-rustflags = true

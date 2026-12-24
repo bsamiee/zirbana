@@ -50,6 +50,7 @@ pub enum Encoding {
     Text,
     Port,
     Flag,
+    Integer,
     Store,
 }
 

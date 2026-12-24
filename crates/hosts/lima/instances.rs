@@ -4,15 +4,13 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use futures::future::{self, OptionFuture};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use zirbana_machine::Machine;
+use zirbana_machine::commands::Privilege;
 
 use crate::configuration::Configuration;
 use crate::errors::LimaError;
@@ -28,10 +26,12 @@ pub enum Status {
     Uninitialized,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Instance {
     pub status: Status,
+    #[serde(default)]
     pub errors: Vec<String>,
+    #[serde(skip)]
     pub template: Map<String, Value>,
 }
 
@@ -79,38 +79,29 @@ impl Lima {
     }
 
     pub async fn instance(&self, name: &str) -> Result<Option<Instance>, LimaError> {
-        #[derive(Deserialize)]
-        struct Listed {
-            status: Status,
-            #[serde(default)]
-            errors: Vec<String>,
-        }
-        let file = self.home.join(name).join("lima.yaml");
-        let written = match fs_err::tokio::read(&file).await {
+        let written = match fs_err::tokio::read(self.home.join(name).join("lima.yaml")).await {
             Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(None),
             read => read?,
         };
         if !fs_err::tokio::try_exists(&self.program).await? {
             return Err(LimaError::NotInstalled { instance: name.to_owned(), program: self.program.clone() });
         }
-        let listed = self.run(&["list", "--format", "json", name], None).await?;
-        let Listed { status, errors } =
-            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&listed)).map_err(|source| LimaError::Decode { instance: name.to_owned(), source })?;
-        let template = serde_saphyr::from_slice(&written).map_err(|source| LimaError::Template { file, source: Box::new(source) })?;
-        Ok(Some(Instance { status, errors, template }))
+        let listed = self.run(&["list", "--format", "json", name], &[]).await?;
+        let malformed = |subject| move |source| LimaError::Decode { instance: name.to_owned(), subject, source: Box::new(source) };
+        let template = serde_saphyr::from_slice(&written).map_err(malformed("template"))?;
+        Ok(Some(Instance { template, ..serde_saphyr::from_slice(&listed).map_err(malformed("status"))? }))
     }
 
     pub async fn apply(&self, name: &str, configuration: &Configuration, change: &Change) -> Result<(), LimaError> {
         match change {
-            Change::Create => self.run(&["start", "--name", name, "--tty=false", "-"], Some(&serde_json::to_vec(configuration)?)).await.map(drop),
+            Change::Create => self.run(&["start", "--name", name, "--tty=false", "-"], Value::Object(configuration.template()).to_string().as_bytes()).await.map(drop),
             Change::Start => self.start(name).await,
             Change::Edit { running, settings } => {
-                let encoded = settings.iter().map(|(key, value)| format!(r#".{key} = ("{}" | @base64d | from_json)"#, STANDARD.encode(value.to_string())));
-                let arguments = ["edit".to_owned(), "--tty=false".to_owned()].into_iter().chain(encoded.flat_map(|setting| ["--set".to_owned(), setting])).chain([name.to_owned()]).collect::<Vec<_>>();
+                let encoded = STANDARD.encode(Value::Object(settings.clone()).to_string());
                 if *running {
                     self.stop(name).await?;
                 }
-                match self.run(&arguments, None).await {
+                match self.run(&["edit", "--tty=false", "--set", &format!(r#". += ("{encoded}" | @base64d | from_json)"#), name], &[]).await {
                     Err(failure) if *running => Err(match self.start(name).await {
                         Ok(()) => failure,
                         Err(restart) => LimaError::Restart { failure: Box::new(failure), restart: Box::new(restart) },
@@ -123,25 +114,18 @@ impl Lima {
         }
     }
 
-    pub async fn start(&self, name: &str) -> Result<(), LimaError> { self.run(&Self::start_arguments(name), None).await.map(drop) }
+    pub async fn start(&self, name: &str) -> Result<(), LimaError> { self.run(&Self::start_arguments(name), &[]).await.map(drop) }
 
-    pub async fn stop(&self, name: &str) -> Result<(), LimaError> { self.run(&["stop", name], None).await.map(drop) }
+    pub async fn stop(&self, name: &str) -> Result<(), LimaError> { self.run(&["stop", name], &[]).await.map(drop) }
 
-    pub async fn restart(&self, name: &str) -> Result<(), LimaError> { self.run(&["restart", name], None).await.map(drop) }
+    pub async fn restart(&self, name: &str) -> Result<(), LimaError> { self.run(&["restart", name], &[]).await.map(drop) }
 
-    pub async fn remove(&self, name: &str) -> Result<(), LimaError> { self.run(&["delete", "--force", name], None).await.map(drop) }
+    pub async fn remove(&self, name: &str) -> Result<(), LimaError> { self.run(&["delete", "--force", name], &[]).await.map(drop) }
 
-    async fn run(&self, arguments: &[impl AsRef<OsStr>], input: Option<&[u8]>) -> Result<Vec<u8>, LimaError> {
-        let mut command = Command::new(&self.program);
-        command.args(arguments).env("LIMA_HOME", &self.home).env("PATH", &self.search).kill_on_drop(true);
-        command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let line = format!("{} {}", self.program.display(), arguments.first().map_or_default(|word| word.as_ref().display().to_string()));
-        let mut child = command.spawn().map_err(|source| LimaError::Start { command: line.clone(), source })?;
-        let feeding = OptionFuture::from(child.stdin.take().zip(input).map(async |(mut stdin, bytes)| stdin.write_all(bytes).await));
-        let (output, fed) = future::join(child.wait_with_output(), feeding).await;
-        let output = output?;
-        output.status.success().ok_or_else(|| LimaError::Ended { command: line, status: output.status, stderr: String::from_utf8_lossy(&output.stderr).into_owned() })?;
-        fed.transpose()?;
-        Ok(output.stdout)
+    async fn run(&self, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, LimaError> {
+        let variables = [("LIMA_HOME", self.home.as_os_str()), ("PATH", &self.search)].map(|(name, value)| [OsStr::new(name), value].join(OsStr::new("=")));
+        let command = iter::chain([OsString::from("env")], variables).chain([self.program.clone().into()]).chain(arguments.iter().map(OsString::from));
+        let output = Machine::Local.run(command, input, Privilege::User).await?;
+        Ok(Machine::Local.require_success(output, || format!("{} {}", self.program.display(), arguments.first().copied().unwrap_or_default()))?.stdout)
     }
 }

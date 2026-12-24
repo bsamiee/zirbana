@@ -4,9 +4,8 @@ use bollard::container::AttachContainerResults;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfigLogConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
-use tokio::time::timeout;
 
-use crate::client::{Docker, joined};
+use crate::client::{Docker, joined, within};
 use crate::containers::exec::{Exit, ExitCause, Limits, Output, collect};
 use crate::containers::health::unchecked;
 use crate::errors::DockerError;
@@ -40,7 +39,7 @@ impl Temporary {
 
     pub async fn run(&self, limits: Limits) -> Result<Output, DockerError> {
         let id = self.id();
-        timeout(limits.within, async {
+        within(limits.within, id, async {
             let options = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
             let AttachContainerResults { output, input: _ } = self.docker.api().attach_container(id, Some(options)).await?;
             let mut start = pin!(self.docker.launch(id));
@@ -55,7 +54,6 @@ impl Temporary {
             }
         })
         .await
-        .map_err(|source| DockerError::TimedOut { subject: id.to_owned(), source })?
     }
 
     pub async fn close(mut self) -> Result<(), DockerError> {

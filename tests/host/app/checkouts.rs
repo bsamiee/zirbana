@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::time::Duration;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -11,19 +11,20 @@ use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, Redi
 use secrecy::ExposeSecret;
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use tiny_http::{Method, Response, Server};
+use tiny_http::{Method, Server};
 use tokio::process::Command;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use zirbana::literal;
 use zirbana::names::Name;
+use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{checkout, labelled};
-use zirbana_deployment::record::Record;
+use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::Generated;
-use zirbana_state::file;
+use zirbana_state::Files;
 
 use super::fixture::{BASE, id, running};
 use crate::support::cleanup::Cleanup;
@@ -96,13 +97,15 @@ impl Trial {
         let requests = Arc::clone(&peer);
         let answering = spawn_blocking(move || {
             requests.incoming_requests().try_for_each(|request| {
-                let answer = match (request.method(), request.url().split('?').next().and_then(|path| path.rsplit('/').next())) {
-                    (Method::Get, Some("info")) => Response::from_string(info.as_str()),
-                    (Method::Get, Some("volumes")) => Response::from_string(volumes.as_str()),
-                    (Method::Get, Some("networks" | "json")) => Response::from_string("[]"),
-                    _ => Response::from_string("").with_status_code(501),
+                let (status, body) = match (request.method(), request.url().split('?').next().and_then(|path| path.rsplit('/').next())) {
+                    (Method::Get, Some("info")) => (200, info.as_str()),
+                    (Method::Get, Some("volumes")) => (200, volumes.as_str()),
+                    (Method::Get, Some("networks" | "json")) => (200, "[]"),
+                    _ => (501, ""),
                 };
-                request.respond(answer)
+                let mut answer = request.into_writer();
+                write!(answer, "HTTP/1.1 {status} \r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+                answer.flush()
             })
         });
         let pruned = self.run(self.home.path(), "prune", &self.alias).await;
@@ -116,7 +119,7 @@ impl Trial {
         assert_eq!(status, ExitCode::Ok, "{report}");
         let project = checkout(&self.backend, folder);
         let store = EngineHome::User(self.home.path()).path(Location::Checkout { project: &project.name });
-        let record = file::read::<Record>(&store, &self.backend).await?;
+        let record = ClaimStore::new(Files::new(store), &self.backend, None).read(&literal!(Name, LOCAL)).await?.contents.record;
         let (name, sessions) = record.instances.iter().exactly_one().map_err(|_| format!("session stores: {:?}", record.instances.keys()))?;
         let inspect = async |unit: &str| self.docker.api().inspect_container(&project.container_name(unit), None).await;
         let (service, search) = tokio::join!(inspect(name.as_ref()), inspect("search"));
@@ -155,7 +158,7 @@ async fn trial(run_case: impl AsyncFnOnce(&Trial, [Checkout; 2]) -> Result<(), B
     let definition = format!(
         r#"export default {{
             schema: "{}", backend: "{backend}",
-            apps: [{{ id: "app:portfolio", source: {{ image: {{ reference: "{BASE}" }} }}, resources: {{ sessions: "kv" }}, processes: {{ web: {{ entry: ["sleep", "600"] }} }} }}],
+            apps: [{{ id: "app:portfolio", source: {{ image: {{ reference: "{BASE}" }} }}, resources: {{ sessions: {{ kv: {{}} }} }}, processes: {{ web: {{ entry: ["sleep", "600"] }} }} }}],
             local: {{ containers: [{{ id: "container:search", image: "{BASE}", command: ["sh", "-c", "trap exit TERM; sleep 600 & wait"] }}] }}
         }};"#,
         env!("CARGO_PKG_VERSION")

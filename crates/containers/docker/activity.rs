@@ -1,12 +1,10 @@
-use core::net::IpAddr;
 use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig};
 use ipnet::IpNet;
 use itertools::Itertools;
-use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde_json::Value;
 use zirbana_registry::{PinnedImage, platforms};
 
 use crate::client::Docker;
@@ -17,23 +15,6 @@ use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, decode};
 use crate::expiry::helper_labels;
 use crate::projects::Namespace;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Listing {
-    nftables: (IgnoredAny, Listed),
-}
-
-#[derive(Deserialize)]
-struct Listed {
-    counter: Counter,
-}
-
-#[derive(Deserialize)]
-struct Counter {
-    packets: u64,
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -68,7 +49,8 @@ impl Docker {
         let helper = Temporary::create(self, body, Some(platforms::display(&platform).to_string())).await?;
         let counted = async {
             let listing = helper.run(limits).await?.success(helper.id(), "nft --json --file -".to_owned())?;
-            Ok(decode::<Listing>(&format!("connection counter of container {id}"), &listing)?.nftables.1.counter.packets)
+            let subject = format!("connection counter of container {id}");
+            decode::<Value>(&subject, &listing)?.pointer("/nftables/1/counter/packets").and_then(Value::as_u64).ok_or_else(|| DockerError::missing(subject))
         }
         .await;
         DockerError::cleaned(counted, helper.close().await).map(Some)
@@ -76,26 +58,19 @@ impl Docker {
 }
 
 fn rules(container: &str, networks: &HashMap<String, EndpointSettings>) -> Result<String, DockerError> {
-    fn stated(text: Option<&str>) -> Option<&str> { text.filter(|held| !held.is_empty()) }
-    let parsed = |address: &str, length: i64| {
-        let missing = || DockerError::missing(format!("address of container {container}"));
-        let ip = address.parse::<IpAddr>().map_err(|_| missing())?;
-        let prefix = u8::try_from(length).map_err(|_| missing())?;
-        IpNet::new(ip, prefix).map_err(|_| missing())
-    };
-    let held = networks.values().flat_map(|endpoint| {
+    let destinations = networks.values().flat_map(|endpoint| {
         [
-            (stated(endpoint.ip_address.as_deref()), endpoint.ip_prefix_len, stated(endpoint.gateway.as_deref()), 32),
-            (stated(endpoint.global_ipv6_address.as_deref()), endpoint.global_ipv6_prefix_len, stated(endpoint.ipv6_gateway.as_deref()), 128),
+            ("ip daddr", &endpoint.gateway, Some(32)),
+            ("ip daddr !=", &endpoint.ip_address, endpoint.ip_prefix_len),
+            ("ip6 daddr", &endpoint.ipv6_gateway, Some(128)),
+            ("ip6 daddr !=", &endpoint.global_ipv6_address, endpoint.global_ipv6_prefix_len),
         ]
     });
-    let (subnets, gateways): (Vec<_>, Vec<_>) =
-        held.map(|(address, length, gateway, host)| (address.zip(length).map(|(subnet, bits)| parsed(subnet, bits)), gateway.map(|gateway| parsed(gateway, host)))).unzip();
-    let subnets = subnets.into_iter().flatten().map_ok(|subnet| subnet.trunc()).collect::<Result<BTreeSet<_>, _>>()?;
-    let gateways = gateways.into_iter().flatten().collect::<Result<BTreeSet<_>, _>>()?;
-    let family_of = |network: &IpNet| if matches!(network, IpNet::V4(_)) { "ip" } else { "ip6" };
-    let to = gateways.iter().into_group_map_by(|gateway| family_of(gateway)).into_iter().map(|(family, addresses)| (family, "", addresses.into_iter().map(IpNet::addr).join(", ")));
-    let inside = subnets.iter().into_group_map_by(|subnet| family_of(subnet)).into_iter().map(|(family, prefixes)| (family, "!= ", prefixes.into_iter().join(", ")));
-    let counted = "tcp flags & (syn | ack) == syn | ack counter name accepted";
-    Ok(to.chain(inside).sorted().map(|(family, not, set)| format!("add rule netdev activity egress {family} daddr {not}{{ {set} }} {counted}")).join("\n"))
+    let parsed = destinations.filter_map(|(destination, address, length)| {
+        let network = format!("{}/{}", address.as_deref().filter(|address| !address.is_empty())?, length?).parse::<IpNet>();
+        Some(network.map(|network| (destination, network.trunc())).map_err(|source| DockerError::malformed(format!("address of container {container}"), source)))
+    });
+    let grouped = parsed.collect::<Result<BTreeSet<_>, _>>()?.into_iter().into_group_map().into_iter().sorted();
+    let rules = grouped.map(|(destination, set)| format!("add rule netdev activity egress {destination} {{ {} }} tcp flags & (syn | ack) == syn | ack counter name accepted", set.iter().join(", ")));
+    Ok(rules.into_iter().join("\n"))
 }

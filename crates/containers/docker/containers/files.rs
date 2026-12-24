@@ -1,10 +1,10 @@
 use std::io;
 
+use bollard::body_try_stream;
 use bollard::container::PathStatResponse;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
-use bollard::{body_full, body_try_stream};
 use futures::TryStreamExt;
 use secrecy::{ExposeSecret, SecretSlice};
 use smol_tar::{TarEntry, TarReader, TarRegularFile, TarWriter};
@@ -20,15 +20,6 @@ use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, found};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-pub struct File<'file> {
-    pub path: &'file str,
-    pub mode: u32 = 0o600,
-    pub uid: u32 = 0,
-    pub gid: u32 = 0,
-    pub content: &'file [u8],
-}
 
 #[derive(Debug, Clone)]
 pub struct Upload {
@@ -54,13 +45,6 @@ impl PartialEq for Upload {
     }
 }
 
-impl Upload {
-    fn file(&self) -> File<'_> {
-        let Self { path, mode, uid, gid, bytes, .. } = self;
-        File { path, mode: *mode, uid: *uid, gid: *gid, content: bytes.expose_secret() }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
@@ -69,12 +53,23 @@ impl Docker {
     }
 
     pub async fn upload(&self, container: &str, uploads: &[Upload]) -> Result<(), DockerError> {
-        if uploads.is_empty() { Ok(()) } else { self.put_files(container, "/", uploads.iter().map(Upload::file)).await }
+        if uploads.is_empty() {
+            return Ok(());
+        }
+        let mut archive = Vec::new();
+        let mut writer = TarWriter::new(&mut archive);
+        for Upload { path, mode, uid, gid, bytes, .. } in uploads {
+            let content = bytes.expose_secret();
+            let size = u64::try_from(content.len()).map_err(io::Error::other)?;
+            writer.write(TarEntry::File(TarRegularFile::new(relative(path)?, size, content).with_mode(*mode).with_uid(*uid).with_gid(*gid))).await?;
+        }
+        writer.finish().await?;
+        drop(writer);
+        self.upload_archive(container, "/", io::Cursor::new(archive)).await
     }
 
     pub async fn read_file(&self, container: &str, path: &str, limit: usize) -> Result<Option<Vec<u8>>, DockerError> {
-        let download = self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other);
-        let mut archive = TarReader::new(BufReader::new(StreamReader::new(download)));
+        let mut archive = TarReader::new(BufReader::new(self.archive(container, path)));
         let mut file = match archive.try_next().await.map_err(classify) {
             Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })) => return Ok(None),
             Ok(Some(TarEntry::File(file))) => file,
@@ -90,42 +85,33 @@ impl Docker {
     }
 
     pub async fn download_archive(&self, container: &str, path: &str, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, DockerError> {
-        let download = self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other);
-        let mut input = StreamReader::new(download);
-        tokio::io::copy(&mut input, output).await.map_err(classify)
+        tokio::io::copy(&mut self.archive(container, path), output).await.map_err(classify)
+    }
+
+    fn archive(&self, container: &str, path: &str) -> impl AsyncRead + Unpin {
+        StreamReader::new(self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other))
     }
 
     pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
-        Ok(self.api().upload_to_container(container, Some(extraction(root)), body_try_stream(ReaderStream::with_capacity(archive, 64 * 1024))).await?)
+        let options = UploadToContainerOptions { path: root.to_owned(), no_overwrite_dir_non_dir: Some("true".to_owned()), ..UploadToContainerOptions::default() };
+        Ok(self.api().upload_to_container(container, Some(options), body_try_stream(ReaderStream::with_capacity(archive, 64 * 1024))).await?)
     }
 
-    pub async fn put_files<'file>(&self, container: &str, root: &str, files: impl IntoIterator<Item = File<'file>>) -> Result<(), DockerError> {
-        let mut archive = Vec::new();
-        let mut writer = TarWriter::new(&mut archive);
-        for File { path, mode, uid, gid, content } in files {
-            let size = u64::try_from(content.len()).map_err(io::Error::other)?;
-            writer.write(TarEntry::File(TarRegularFile::new(relative(path)?, size, content).with_mode(mode).with_uid(uid).with_gid(gid))).await?;
-        }
-        writer.finish().await?;
-        drop(writer);
-        Ok(self.api().upload_to_container(container, Some(extraction(root)), body_full(archive.into())).await?)
-    }
-
-    pub async fn replace_file(&self, container: &str, File { path, mode, uid, gid, content }: File<'_>) -> Result<(), DockerError> {
-        let destination = format!("/{}", relative(path)?);
+    pub async fn replace_file(&self, container: &str, upload: Upload) -> Result<(), DockerError> {
+        let destination = format!("/{}", relative(&upload.path)?);
         let id = id_of(&self.container(container).await?.ok_or_else(|| DockerError::missing(container))?)?.to_owned();
         let mode = match self.file_status(&id, &destination).await? {
             Some(held) if plain(&held) => posix_mode(held.file_mode),
             Some(_) => return Err(DockerError::NotRegularFile { container: id, path: destination }),
-            None => mode,
+            None => upload.mode,
         };
         let (folder, _) = destination.rsplit_once('/').unwrap_or_default();
         let staged = format!("{folder}/.{}.staged", Uuid::new_v4().simple());
-        let (docker, content) = (self.clone(), content.to_vec());
+        let (docker, upload) = (self.clone(), Upload { path: staged.clone(), mode, ..upload });
         joined(
             tokio::spawn(async move {
                 let replaced = async {
-                    docker.put_files(&id, "/", [File { path: &staged, mode, uid, gid, content: &content }]).await?;
+                    docker.upload(&id, &[upload]).await?;
                     docker.move_files(&id, &["mv", "-fT", "--"], &[&staged, &destination]).await
                 };
                 match replaced.await {
@@ -155,8 +141,6 @@ impl Docker {
         }
     }
 }
-
-fn extraction(root: &str) -> UploadToContainerOptions { UploadToContainerOptions { path: root.to_owned(), no_overwrite_dir_non_dir: Some("true".to_owned()), ..UploadToContainerOptions::default() } }
 
 fn relative(path: &str) -> Result<&str, DockerError> {
     let relative = path.trim_start_matches('/');

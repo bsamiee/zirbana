@@ -10,7 +10,7 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, 
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
-use zirbana_docker::containers::files::File;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::networks::HOST_ALIAS;
@@ -50,7 +50,7 @@ pub(crate) fn spec<I>(
     image: &PinnedImage,
     networks: &NEVec<String>,
 ) -> Result<ContainerSpec, DeploymentError> {
-    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: () } = container;
+    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: (), origin: _, options: _ } = container;
     let Supervision { start, restart, attempts, ready, stop: Stop { signal, within: stop } } = keep;
     let name = project.container_name(id.name());
     let probe = match ready {
@@ -119,7 +119,7 @@ fn log_limits(Logs { max_size: Size(size), max_files }: Logs) -> HostConfigLogCo
 pub(crate) async fn read_file(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> { docker.read_file(container, path, 16 * 1024 * 1024).await }
 
 pub(crate) async fn write_file(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), content: &[u8]) -> Result<(), DockerError> {
-    docker.replace_file(container, File { path, uid, gid, content, .. }).await
+    docker.replace_file(container, Upload { path: path.to_owned(), uid, gid, bytes: content.to_vec().into(), .. }).await
 }
 
 pub(crate) async fn with_loopback<T, E>(docker: &Docker, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E>

@@ -2,7 +2,6 @@ use std::io::{self, ErrorKind};
 
 use http::StatusCode;
 use serde::Serialize;
-use zirbana::names::Name;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_configuration::ProjectError;
@@ -13,7 +12,7 @@ use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
-use zirbana_state::errors::StateFailure;
+use zirbana_state::StateFailure;
 use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
@@ -69,7 +68,7 @@ impl From<Option<StatusCode>> for FailureClass {
 
 impl Recovery<'_> {
     #[must_use]
-    pub const fn request(&self) -> (&'static str, Option<&Name>) {
+    pub const fn request(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Unlock(environment) => (Unlock::NAME, Some(environment)),
             Self::Replan => (Plan::NAME, None),
@@ -157,10 +156,11 @@ fn delivery(error: &DeliveryError) -> FailureClass {
 
 fn state(error: &StateFailure) -> FailureClass {
     match error {
-        StateFailure::Independent(errors) => most(errors.iter().map(state)),
-        StateFailure::Io(source) => source.into(),
-        StateFailure::Request { status, .. } => (*status).into(),
-        StateFailure::Held { .. } | StateFailure::FileHeld { .. } | StateFailure::Changed { .. } | StateFailure::Release { .. } => FailureClass::Retry,
+        StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) => FailureClass::Forbidden,
+        StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
+        StateFailure::Store(_) => FailureClass::Unavailable,
+        StateFailure::Encode(_) => FailureClass::Defect,
+        StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } => FailureClass::Retry,
         _ => FailureClass::Refused,
     }
 }
@@ -226,7 +226,7 @@ fn driver(error: &DriverError) -> FailureClass {
         DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
         DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
         DriverError::Checkout(crate::ownership::CheckoutError::Daemon { .. } | crate::ownership::CheckoutError::Identity { .. } | crate::ownership::CheckoutError::Legacy { .. })
-        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
+        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. })
         | DriverError::Plan(_)
         | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
         | DriverError::Record(_)

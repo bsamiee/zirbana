@@ -10,7 +10,7 @@ use zirbana::errors::Refusal;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Kind, Owner, reserved};
+use zirbana::reference::{Address, Kind, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -26,8 +26,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::OperationTarget;
+use zirbana_state::StateFailure;
 use zirbana_valkey::ValkeyError;
 
 use crate::accounts::AccountError;
@@ -37,6 +36,7 @@ use crate::definition::packages::PackageError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
+use crate::journal::OperationTarget;
 use crate::metrics::CollectionError;
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
@@ -101,9 +101,9 @@ pub enum DriverError {
     #[error(transparent)]
     Checkout(#[from] crate::ownership::CheckoutError),
     #[error("{queue} has no receiving database on the same machine as {database}")]
-    MissingReceiver { queue: Owner, database: String },
+    MissingReceiver { queue: Address, database: String },
     #[error("{owner} requests a {category} without a provisioning driver")]
-    Unshared { owner: Owner, category: ServiceKind },
+    Unshared { owner: Address, category: ServiceKind },
     #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
         [] => String::new(),
         names => format!(" after applying {}", names.iter().format(", ")),
@@ -244,8 +244,6 @@ pub enum DeploymentError {
     Retirement(Box<retirement::RemovalError>),
     #[error(transparent)]
     Rollback(Box<rollback::RestoreError>),
-    #[error("backend `{backend}` has no remote state bucket")]
-    FileState { backend: Name },
     #[error("this engine makes no fixture of a {category} yet")]
     Unfixed { category: ServiceKind },
     #[error("cannot generate SQL for app `{app}`")]
@@ -274,7 +272,7 @@ pub enum DeploymentError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery<'error> {
-    Unlock(&'error Name),
+    Unlock(&'error str),
     Replan,
     ResumeRetirement,
     VerifyBackup,
@@ -305,8 +303,7 @@ impl DeploymentError {
             match error {
                 StateFailure::Held { environment, .. } => Some(Recovery::Unlock(environment)),
                 StateFailure::Changed { .. } => Some(Recovery::Replan),
-                StateFailure::Operation { .. } => Some(Recovery::RepairState),
-                StateFailure::Independent(errors) => errors.iter().find_map(store),
+                StateFailure::Conflict { .. } => Some(Recovery::RepairState),
                 _ => None,
             }
         }

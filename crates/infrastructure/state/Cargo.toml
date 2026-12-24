@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Claimed state, release history and an operation journal in files and S3-compatible storage"
-keywords = ["state", "reconciliation", "storage"]
+description = "One value per address that many programs change at once, in local files, object stores and PostgreSQL"
+keywords = ["state", "lock", "fencing", "object-store", "postgres"]
 categories = ["data-structures", "asynchronous"]
 
 [lib]
@@ -18,41 +18,39 @@ bench   = false # No benchmark exists, so no harness builds
 name = "state"
 path = "../../../tests/crates/infrastructure/state/main.rs"
 
+[features]
+postgres = ["dep:jiff-sqlx", "dep:sqlx"]
+
 [dependencies]
 age.workspace = true
-aws-sdk-s3 = { workspace = true, features = ["http-1x"] }
-derive_more = { workspace = true, features = ["display"] }
-fs-err = { workspace = true, features = ["tokio"] }
-gix-hash.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+derive_more = { workspace = true, features = ["debug", "deref", "display"] }
+fs-err.workspace = true
+futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
-ipnet = { workspace = true, features = ["serde"] }
-itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-nonempty-collections.workspace = true
-oci-spec.workspace = true
-rand = { workspace = true, features = ["sys_rng"] }
+jiff-sqlx = { workspace = true, optional = true }
+object_store.workspace = true
+rpds.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
-semver = { workspace = true, features = ["serde"] }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_path_to_error.workspace = true
-serde_with = { workspace = true, features = ["base64"] }
+serde_with = { workspace = true, features = ["base64", "hex"] }
+sqlx = { workspace = true, optional = true, features = ["tls-rustls-aws-lc-rs", "uuid"] }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v4", "v8", "serde"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
-zirbana.workspace = true
+walkdir.workspace = true
 zirbana-filesystem.workspace = true
 
 [dev-dependencies]
-aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
-base64.workspace = true
-rstest.workspace = true
-rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
-tiny_http.workspace = true
-tokio = { workspace = true, features = ["io-util", "process", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

@@ -9,10 +9,10 @@ use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::process::{Ready, Restart, Start, Stop, Supervision};
 use zirbana::container::{Container, Lifetime};
-use zirbana::errors::{InvalidValue, Refusal, Site, Subject, repeated};
+use zirbana::errors::{InvalidValue, Refusal, Site, repeated};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Segment};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::Owner;
 use zirbana_docker::{ContainerSpec, Daemon, Project};
@@ -119,7 +119,7 @@ pub(crate) fn specs(
         })
         .collect::<Vec<_>>();
     let units = services.iter().flat_map(|(name, _, _, units)| units.iter().map(move |unit| (name, unit))).collect::<Vec<_>>();
-    let service = |name: &Name| Site::from(Subject::Named { kind: Kind::Instance, name: name.clone() });
+    let service = |name: &Name| Site::from(Segment::Instance(name.clone()));
     let claims = iter::chain(declared.iter().map(|container| (container.id.name(), Site::from(&container.id))), units.iter().map(|(name, unit)| (&unit.alias, service(name))));
     let listening = units.iter().filter_map(|(_, unit)| match unit.exposure {
         Exposure::Proxied(port) | Exposure::Direct(port) => Some((port, service(&unit.alias))),

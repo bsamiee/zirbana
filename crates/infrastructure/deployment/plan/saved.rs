@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;
-use oci_spec::image::Digest;
 use serde::{Deserialize, Serialize};
 use tokio_util::io::ReaderStream;
 use zirbana::app::source::Source;
@@ -15,17 +14,17 @@ use zirbana::reference::ProcessReference;
 use zirbana_docker::Project;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::POOLER;
-use zirbana_state::environment::{Snapshot, StateBasis, digest};
-use zirbana_state::journal::{NativeReceipt, OperationOutcome, OperationTarget};
+use zirbana_state::records::Fingerprint;
 
 use super::{Deployment, Proposal, Review, environment, observe};
 use crate::application::container::process_name;
 use crate::host::{Host, Run, processors};
 use crate::inventory::ssh::{Docker, current};
+use crate::journal::{NativeReceipt, OperationOutcome, OperationTarget};
 use crate::ownership::{project, unit};
-use crate::record::Deployed;
 use crate::report::{Plan, Schema};
 use crate::rollout::Applied;
+use crate::state::Snapshot;
 use crate::{DeploymentError, hosted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -36,8 +35,8 @@ pub struct Executable {
     backend: Name,
     environment: Name,
     engine: String,
-    definition: Digest,
-    basis: StateBasis,
+    definition: Fingerprint,
+    basis: Fingerprint,
     machines: BTreeMap<Name, Machine>,
     managed: BTreeMap<Name, hosted::Change>,
     schemas: Vec<Schema>,
@@ -74,13 +73,13 @@ struct Application {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Executable {
-    pub(super) async fn capture(deployment: &Deployment<'_>, plan: &Plan, state: &Snapshot<Deployed>) -> Result<Option<Self>, DeploymentError> {
+    pub(super) async fn capture(deployment: &Deployment<'_>, plan: &Plan, state: &Snapshot) -> Result<Option<Self>, DeploymentError> {
         let Deployment { document, named, host, images, placement, schemas, input, basis, .. } = deployment;
         let Some(inventory) = plan.inventory() else { return Ok(None) };
         if input.is_some()
             || document.network.is_some()
             || !named.networks.is_empty()
-            || !named.machine_assets.0.is_empty()
+            || named.assets().next().is_some()
             || !named.retire_machines.is_empty()
             || named.machines.iter().any(|machine| !matches!(machine.capacity, Capacity::Ssh(_)))
             || placement.resources.instances.iter().flat_map(|instance| &instance.shares).any(|share| share.kind.messages().next().is_some())
@@ -91,7 +90,7 @@ impl Executable {
             || !plan.containers.is_empty()
             || !plan.daemons.is_empty()
             || named.backup.is_some()
-            || plan.instances.iter().any(|service| service.r#move.is_some() || service.engine.is_some_and(|engine| engine != ServiceEngine::Postgres))
+            || plan.instances.iter().any(|service| service.engine.is_some_and(|engine| engine != ServiceEngine::Postgres))
         {
             return Ok(None);
         }
@@ -139,7 +138,7 @@ impl Executable {
             backend: plan.backend.clone(),
             environment: plan.environment.clone(),
             engine: engine(host).await?,
-            definition: digest(document)?,
+            definition: Fingerprint::of(document)?,
             basis: *basis,
             machines,
             managed: inventory.managed.clone(),
@@ -149,7 +148,7 @@ impl Executable {
     }
 
     pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>) -> Result<Applied, DeploymentError> {
-        if self.backend != document.backend || self.definition != digest(document)? {
+        if self.backend != document.backend || self.definition != Fingerprint::of(document)? {
             return Err(self.stale("the backend definition changed"));
         }
         let named = environment(document, &self.environment)?;
@@ -186,10 +185,10 @@ impl Executable {
         Ok(running)
     }
 
-    pub(super) fn compare(&self, plan: &Plan, state: &Snapshot<Deployed>) -> Result<Digest, DeploymentError> {
+    pub(super) fn compare(&self, plan: &Plan, state: &Snapshot) -> Result<Fingerprint, DeploymentError> {
         let current = plan.executable.as_deref().ok_or_else(|| self.stale("the observed deployment cannot be saved"))?;
-        let identity = digest(self)?;
-        let resuming = state.execution() == Some(&identity);
+        let identity = Fingerprint::of(self)?;
+        let resuming = state.execution == Some(identity);
         if self.engine != current.engine {
             return Err(self.stale("the engine version changed"));
         }
