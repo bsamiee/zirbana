@@ -243,14 +243,14 @@ impl<'run> LocalEnvironment<'run> {
         let mut plan = Plan::local(document, resources, &report, None)?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
         let label = LeaseKey::try_new(&project.name).expect("a project's text");
-        let mut lease = OptionFuture::from(engine.as_ref().filter(|_| *lifetime != Lifetime::Kept).map(|_| sessions::held(&host.home, &host.engine, &label))).await.transpose()?;
-        let held = lease.is_some();
+        let leased = engine.as_ref().filter(|_| *lifetime != Lifetime::Kept);
+        let mut lease = OptionFuture::from(leased.map(|_| sessions::held(&host.home, &host.engine, &label))).await.transpose()?;
         let starting = async {
             let serving = OptionFuture::from(engine.as_ref().map(|(docker, daemon)| Box::pin(self.serve(services, (docker, daemon), claim, &mut plan))));
             let (served, supervised) = tokio::join!(serving, supervisor.apply(&report.daemons, *bound));
-            match (both(served.transpose(), supervised.map_err(DeploymentError::from)), &engine) {
+            match (both(served.transpose(), supervised.map_err(DeploymentError::from)), leased) {
                 (Err(failures), _) => Err(failures),
-                (Ok((moved, ())), Some((docker, daemon))) if held => {
+                (Ok((moved, ())), Some((docker, daemon))) => {
                     let (record, mut relay) = (claim.state().contents.record.clone(), relay);
                     let ports = services.names().map(|name| Ok((name.clone(), record.stored(name)?.instance.ports.clone()))).collect::<Result<_, PlanError>>()?;
                     relay.retain((docker, project), &record, *bound).await?;
@@ -263,18 +263,12 @@ impl<'run> LocalEnvironment<'run> {
                         Err(error) => finish(relays, Err(error)).await,
                     }
                 }
-                (Ok(_), _) => Ok((None, Session { files, ..Session::default() })),
-            }
-        };
-        let closed = async {
-            match &mut lease {
-                Some(lease) => DeploymentError::Session { exchange: Exchange::Hold, source: lease.closed().await },
-                None => pending().await,
+                (Ok(_), None) => Ok((None, Session { files, ..Session::default() })),
             }
         };
         let started = tokio::select! {
             biased;
-            lost = closed => Err(lost),
+            Some(source) = OptionFuture::from(lease.as_mut().map(Client::closed)) => Err(DeploymentError::Session { exchange: Exchange::Hold, source }),
             started = starting => started,
         };
         Ok((plan, started.map(|(relays, session)| Session { held: lease.zip(relays), ..session })))
