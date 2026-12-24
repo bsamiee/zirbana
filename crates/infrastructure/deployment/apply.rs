@@ -271,12 +271,16 @@ impl Deploying<'_> {
             }
             _ => (),
         }
+        if let ([Segment::Machine(name), Segment::Ingress], Action::Remove) = (address.segments(), step.change.action) {
+            return Box::pin(self.leave_gateway(name, step)).await;
+        }
         let performed = match address.segments() {
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
+            [Segment::Machine(name), Segment::Artifacts] => step.bounded(Box::pin(self.discard(name))).await?,
             [Segment::Machine(name), Segment::Release] => step.bounded(Box::pin(self.finish_containers(name))).await?,
-            [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
+            [Segment::Machine(name), Segment::Ingress] if step.change.action != Action::Remove => step.bounded(Box::pin(self.open_gateway(name))).await?,
             [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address)).await?,
             [Segment::Instance(name)] => step.bounded(self.database(name, step)).await?,
             [Segment::Instance(name), Segment::Release] => step.bounded(Box::pin(self.release_shares(name))).await?,
@@ -413,7 +417,7 @@ async fn begin<'run>(
             (instance.name(), instance.placed.major, location, inventory.managed.get(instance.name()).map(|change| &change.configuration))
         });
         let services = serde_json::to_value(services.collect::<Vec<_>>())?;
-        let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, named);
+        let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, crate::release::without_apps(named));
         let beside = placement.processes.iter().map(|run| run.process.app.name()).filter(|app| !contents.contains_key(*app));
         let beside = beside.filter_map(|app| Some((app.clone(), Contents::read(state.record(&Address::from(Segment::App(app.clone())).child(Segment::Release))?.standing.as_ref()?)?.identity)));
         let stated = (declared, services, &placement.ingress, &schemas, &images);

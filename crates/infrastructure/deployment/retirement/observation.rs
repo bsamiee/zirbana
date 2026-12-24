@@ -45,7 +45,7 @@ pub(super) fn observed(
     runtime: &Runtime,
     desired: &Desired,
     snapshot: &Snapshot,
-    (upstreams, protected, retained): (&BTreeSet<SocketAddr>, Option<&BTreeSet<String>>, Option<&BTreeSet<String>>),
+    (upstreams, protected, retained): (&BTreeSet<SocketAddr>, &BTreeSet<&str>, Option<&BTreeSet<String>>),
     selection: &Selection,
 ) -> Impact {
     let Runtime { view, upstreams: local, .. } = runtime;
@@ -84,7 +84,7 @@ pub(super) fn observed(
             };
             let classify = |held, replacement, stage| match (held, replacement) {
                 (true, false) => Err(Reason::Declared),
-                _ if obsolete && protected.is_some_and(|ids| ids.contains(&asset.id)) => Err(Reason::Recovery),
+                _ if obsolete && protected.contains(asset.id.as_str()) => Err(Reason::Recovery),
                 _ if routed() => Err(Reason::Ingress),
                 _ if activity.is_none() || replacement || obsolete && replacing.contains(asset.name.as_str()) => Err(Reason::Transition),
                 _ if container.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true)) => Err(Reason::AutoRemove),

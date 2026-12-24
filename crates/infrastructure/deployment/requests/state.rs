@@ -7,6 +7,7 @@ use clap::ValueHint;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::DeserializeFromStr;
+use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::provider::Store;
@@ -82,6 +83,40 @@ impl Request for Repair {
         defined(lifetime, host, async |run, definition| {
             let repaired = Box::pin(inspection::repair(run, definition.document(), host, &self.environment, self.machine.as_ref().map(Id::name))).await?;
             reply.send_partial(repaired, |repaired| repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Settle {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(help = "The open request, as `state inspect` lists it")]
+    pub request: Uuid,
+    #[arg(long, value_name = "OBJECT", help = "The native ID of the object the request made")]
+    pub id: Option<String>,
+    #[arg(long, conflicts_with = "id", required_unless_present = "id", help = "Record that the request made nothing, so the next apply orders again")]
+    #[serde(default)]
+    pub absent: bool,
+}
+
+#[async_trait(?Send)]
+impl Request for Settle {
+    const NAME: &'static str = "state settle";
+    const ABOUT: &'static str = "Decide a request with a lost reply after looking at its supplier";
+    const EFFECT: Effect = Effect::Change;
+
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        if self.absent == self.id.is_some() {
+            return Err(DeploymentError::Destination { name: self.request.to_string(), reason: "name the object with `id`, or state that it is `absent`".to_owned() });
+        }
+        defined(lifetime, host, async |run, definition| {
+            let decided = Box::pin(inspection::decide(run, definition.document(), host, &self.environment, self.request, self.id.as_deref())).await?;
+            reply.send_partial(decided, |decided| decided.pending.is_some().then_some(DeploymentError::Unresolved("state recovery operations")))
         })
         .await
     }

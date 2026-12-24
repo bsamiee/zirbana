@@ -23,7 +23,8 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
 - Save any complete plan from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
 - Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
-- `rollback` and `retirement` support saved plans. `continuity` archives and restores data separately
+- `rollback` and `retirement` support saved plans. A rollback applies recorded releases of the apps
+- `continuity` archives and restores data separately
 - `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
 
 `Plan::applications` holds the digest of each app's captured source, and its image once the declared `registry` holds one. A build goes to that registry, or to the engine of each machine that runs the app.
@@ -61,7 +62,9 @@ Runs for chosen apps change what [placement](../placement/README.md#02-selection
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
 
-Each supplier object has one record at its address, with its declared settings, native identity and open request. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
+Each supplier object has one record at its address, with its declared settings, native identity and open request. `app:<name>/release` records what an app runs, with its images, containers and loaded routes. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
+
+When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed, and then go.
 
 Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
 

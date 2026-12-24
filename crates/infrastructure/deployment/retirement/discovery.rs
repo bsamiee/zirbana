@@ -158,7 +158,7 @@ impl Inputs<'_> {
             if matches!(selection, Selection::Workloads) {
                 actions.push((Target::Daemons(machine.clone()), Effect::Supervisor));
             }
-            let impact = observed(project, runtime, &self.desired, state, (&upstreams, needed.get(machine.name()), backends.get(machine.name())), selection);
+            let impact = observed(project, runtime, &self.desired, state, (&upstreams, &crate::release::containers(&needed, machine.name()), backends.get(machine.name())), selection);
             docker.extend(impact.remove.into_iter().map(|step| (step.stage, target(machine, &step.asset.id, step.stage), Effect::Docker(step))));
             let retained = impact.kept.into_iter().map(Retained::Workload).chain(impact.volumes.into_iter().map(Retained::Volume));
             outcomes.extend(retained.map(|resource| Outcome::Retained { machine: machine.name().clone(), resource }));

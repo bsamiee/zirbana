@@ -4,11 +4,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana::hosting::Workload;
 use zirbana::names::Name;
 use zirbana::project::{Document, Project};
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::route::Target;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::{Fingerprint, Revision};
 
@@ -18,7 +16,7 @@ use crate::application::task::{Attempt, Purpose};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::Proposal;
-use crate::release::{Contents, Running};
+use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
 use crate::state::{Committed, Snapshot};
@@ -138,7 +136,8 @@ fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>
         (None, wanted) => {
             let wanted = wanted.ok_or(RestoreError::NoHistory)?;
             let (app, _) = requests(state).find(|(_, request)| request.id == wanted).ok_or(RestoreError::Unknown(wanted))?;
-            let standing = state.records.iter().filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None });
+            let standing =
+                state.records.iter().filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None });
             Ok((None, standing.chain([(app.clone(), wanted)]).collect()))
         }
     }
@@ -167,14 +166,11 @@ fn declared(document: &Document, environment: &Name, state: &Snapshot, chosen: &
     if let Some((_, &lost)) = chosen.iter().find(|(app, _)| !held.contains_key(*app)) {
         return Err(RestoreError::Unknown(lost).into());
     }
-    let is_app = |address: &Address| matches!(address.segments(), [Segment::App(_), ..]);
     let mut restored = document.clone();
     restored.apps.retain(|app| !held.contains_key(app.id.name()));
     let named = restored.environments.iter_mut().find(|declared| declared.id.name() == environment).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
     let id = serde_json::to_value(&named.id)?;
-    (named.apps, named.overrides) = (None, Vec::new());
-    named.place.retain(|rule| !matches!(&rule.workload, Workload::Declared(address) if is_app(address)));
-    named.routes.retain(|route| !matches!(&route.target, Target::Declared(address) if is_app(address)));
+    *named = without_apps(named);
     let mut value = serde_json::to_value(&restored)?;
     let rows = |within: &mut Value, key: &str, added: Vec<Value>| {
         let rows = within.as_object_mut().map(|fields| fields.entry(key).or_insert_with(|| Value::Array(Vec::new())));

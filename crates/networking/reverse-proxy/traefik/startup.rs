@@ -43,13 +43,15 @@ pub struct Startup<'names> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Startup<'_> {
+    pub const CERTIFICATES: &str = "acme.json";
+
     pub fn arguments(&self) -> impl Iterator<Item = String> + '_ {
         let routes = self.routes;
         let resolver = self.resolver.iter().flat_map(move |Resolver { name, email, directory, http, https }| {
             let acme = format!("--certificatesResolvers.{name}.acme");
             let server = directory.map(|directory| format!("{acme}.caServer={directory}"));
             [
-                format!("{acme}.storage={routes}/acme.json"),
+                format!("{acme}.storage={routes}/{}", Self::CERTIFICATES),
                 format!("{acme}.email={email}"),
                 format!("{acme}.httpChallenge.entryPoint={}", http.name),
                 format!("--entryPoints.{}.http.redirections.entryPoint.to={}", http.name, https.name),

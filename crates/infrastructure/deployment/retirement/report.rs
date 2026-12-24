@@ -10,7 +10,6 @@ use zirbana_accounts::Provider;
 use zirbana_compute::machines::PowerState;
 use zirbana_dns::records::RecordSet;
 
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Target {
@@ -98,18 +97,6 @@ pub enum Effect {
     Supervisor,
     Dns { records: BTreeSet<RecordSet> },
     Resource { resource: Option<String> },
-}
-
-impl Effect {
-    pub(super) const fn rank(&self) -> (u8, Option<Stage>) {
-        match self {
-            Self::Dns { .. } => (0, None),
-            Self::Supervisor => (1, None),
-            Self::Docker(step) => (2, Some(step.stage)),
-            Self::Machine(_) => (3, None),
-            Self::Resource { .. } => (4, None),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

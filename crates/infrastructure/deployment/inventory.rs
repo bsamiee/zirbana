@@ -1,5 +1,5 @@
+use core::fmt;
 use core::num::NonZero;
-use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::sync::Arc;
@@ -243,7 +243,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     let requests = named.machines.iter().filter(|machine| !skips_catalog(machine)).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let at = Timestamp::now();
     let capacities = stream::iter(requests).map(async |capacity| (capacity, accounts.offering(capacity, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
-    let authorities = iter::chain(named.zone.iter(), named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
+    let authorities = named.served_zones(&document.apps);
     let dns = stream::iter(authorities).map(async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))).buffered(bound.get()).collect::<Vec<_>>();
     let overlay = document.network.as_ref();
     let access = OptionFuture::from(overlay.map(|network| accounts.mesh_peers(network)));

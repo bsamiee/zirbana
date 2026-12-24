@@ -1,6 +1,7 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
+use bollard::models::ContainerSummary;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -31,11 +32,11 @@ use zirbana_state::Scope;
 use crate::application::application;
 use crate::application::container::process_name;
 use crate::application::task::{Attempt, Purpose};
-use crate::ingress::{Publication, ROUTES, published, retained_backends, routed};
+use crate::ingress::{Publication, ROUTES, publications, retained_backends, routed};
 use crate::inventory::{Inventory, Provision, Reached};
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::ownership::unit;
+use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::release::{Contents, Running, evidence, is_resumed};
 use crate::state::{Snapshot, environment};
 use crate::suppliers::{acquisition, change};
@@ -189,10 +190,12 @@ impl<'plan> Planning<'plan> {
         self.releases(&mut changes)?;
         self.refused().for_each(|(subject, reason)| changes.refuse(&subject, reason));
         self.settle_unselected(&mut changes);
-        let serving = self.running_apps().into_iter().filter(|(name, _)| self.includes(&Segment::App(name.clone()).into())).flat_map(|(_, on)| on).collect::<BTreeSet<_>>();
+        let running = self.running_apps().into_iter().filter(|(name, _)| self.includes(&Segment::App(name.clone()).into())).flat_map(|(_, on)| on);
+        let placed = self.placement.processes.iter().filter(|run| self.includes(&(&run.process.app).into())).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone()));
+        let serving = running.chain(placed).collect::<BTreeSet<_>>();
         let is_chosen = |address: &Address| match address.segments() {
             _ if self.is_whole => true,
-            [Segment::Machine(name), Segment::Runtime] => serving.contains(name),
+            [Segment::Machine(name), Segment::Runtime | Segment::Artifacts] => serving.contains(name),
             [Segment::Machine(_), ..] => false,
             _ => iter::successors(Some(address.clone()), Address::parent).any(|above| self.includes(&above)),
         };
@@ -322,7 +325,7 @@ impl<'plan> Planning<'plan> {
         observed.is_some_and(|(_, _, observed)| {
             let ours = observed.containers.iter().filter(|held| {
                 let labels = zirbana_docker::containers::labels(held);
-                self.project.owns(labels) && [zirbana_docker::Label::Session, zirbana_docker::Label::Manager].into_iter().all(|label| crate::ownership::labelled(labels, label).is_none())
+                self.project.owns(labels) && [zirbana_docker::Label::Session, zirbana_docker::Label::Manager].into_iter().all(|label| labelled(labels, label).is_none())
             });
             ours.filter_map(zirbana_docker::containers::name_of).any(|name| !declared.contains(name))
         })
@@ -332,6 +335,15 @@ impl<'plan> Planning<'plan> {
         let observed = self.machines.iter().filter_map(|(on, reached)| Some((on, &reached.engine.as_ref()?.2.listed)));
         let held = observed.flat_map(|(on, listed)| listed.iter().filter(|held| self.project.runs_currently(held)).filter_map(move |held| Some((application(held)?.parse().ok()?, [on.clone()]))));
         grouped(held)
+    }
+
+    pub(crate) fn leaving(&self) -> Result<BTreeSet<Name>, DeploymentError> {
+        let Some(gateway) = &self.gateway else { return Ok(BTreeSet::new()) };
+        let published = publications(self.state)?.into_iter().map(|(_, held)| held.gateway.name().clone()).collect::<BTreeSet<_>>();
+        let is_entrance = |held: &ContainerSummary| self.project.owns(held.labels.as_ref()) && labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some();
+        let serves = |name: &Name| self.machines.get(name).and_then(|reached| reached.engine.as_ref()).is_some_and(|(_, _, observed)| observed.listed.iter().any(is_entrance));
+        let named = self.named.machines.iter().map(|machine| machine.id.name());
+        Ok(named.filter(|name| *name != gateway.name() && (published.contains(*name) || serves(name))).cloned().collect())
     }
 
     fn holds_unclaimed(&self, instance: &Instance<InstancePlacement>) -> bool {
@@ -648,13 +660,14 @@ impl<'plan> Planning<'plan> {
 
     fn routes(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let mut owners = routed(self.placement);
-        let known = self.gateway.as_ref().filter(|_| self.is_complete()).map(|gateway| published(self.state, gateway)).transpose()?.unwrap_or_default();
-        let withdrawn = known.into_iter().filter(|owner| !owners.contains_key(owner)).collect::<Vec<_>>();
+        let held = if self.is_complete() { publications(self.state)? } else { Vec::new() };
+        let withdrawn = held.into_iter().filter(|(owner, held)| !held.is_empty() && !owners.contains_key(owner)).map(|(owner, _)| owner).collect::<BTreeSet<_>>();
         owners.retain(|owner, _| self.includes(owner));
         let Some(gateway) = self.gateway.as_ref().map(Id::name).filter(|_| !owners.is_empty() || !withdrawn.is_empty()) else { return Ok(()) };
         let proxy = machine(gateway, Some(Segment::Ingress));
         let opened = changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Ingress] if self.joins(network, gateway)));
         changes.workload(proxy.clone(), iter::once(machine(gateway, Some(Segment::Runtime))).chain(opened), serde_json::to_value(&self.named.ingress)?);
+        changes.follow(&proxy, self.leaving()?.iter().map(|left| machine(left, Some(Segment::Runtime))));
         for (tunnel, (zone, _)) in crate::ingress::edge::tunnels(self.named) {
             if owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && route.address.zone == *zone.id()) {
                 changes.supply(tunnel.clone(), Action::Create, [], Value::Null);
@@ -720,6 +733,12 @@ impl<'plan> Planning<'plan> {
             let held = running.get(deployed.id.name()).into_iter().flatten().map(|on| machine(on, Some(Segment::Runtime)));
             changes.follow(&release, parts.into_iter().chain(hosts).chain(held));
         }
+        let committed = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
+        for name in self.named.machines.iter().map(|machine| machine.id.name()) {
+            let unused = machine(name, Some(Segment::Artifacts));
+            changes.add(unused.clone(), Action::Check, [machine(name, Some(Segment::Runtime))]);
+            changes.follow(&unused, committed.iter().cloned());
+        }
         if !self.is_complete() {
             return Ok(());
         }
@@ -735,6 +754,7 @@ impl<'plan> Planning<'plan> {
             (removal.reason, removal.recorded, removal.basis) = (Reason::Undeclared, true, basis);
         }
         let released = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
+        changes.all(|segments| matches!(segments, [Segment::Machine(_), Segment::Artifacts])).iter().for_each(|unused| changes.follow(unused, released.iter().cloned()));
         let published = changes.all(|segments| matches!(segments, [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]));
         for instance in self.placement.resources.instances.iter().filter(|instance| self.holds_unclaimed(instance)) {
             remove(changes, instance.address().child(Segment::Release), released.iter().cloned().chain([instance.address()]).collect());
@@ -749,6 +769,12 @@ impl<'plan> Planning<'plan> {
         }
         for network in changes.all(|segments| matches!(segments, [Segment::Network(_), Segment::Ingress])) {
             changes.add(network.child(Segment::Release), Action::Check, published.iter().cloned().chain([network]));
+        }
+        let moved = changes.all(|segments| matches!(segments, [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]));
+        for left in self.leaving()? {
+            let entrance = machine(&left, Some(Segment::Ingress));
+            remove(changes, entrance.clone(), moved.iter().cloned().chain([machine(&left, Some(Segment::Runtime))]).collect());
+            changes.all(|segments| matches!(segments, [Segment::App(_) | Segment::Machine(_), Segment::Release])).iter().for_each(|release| changes.follow(release, [entrance.clone()]));
         }
         Ok(())
     }

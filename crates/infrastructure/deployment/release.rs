@@ -14,7 +14,6 @@ use serde_json::Value;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::errors::grouped;
 use zirbana::hosting::Workload;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
@@ -169,14 +168,23 @@ impl<'definition> Release<'definition> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn rules(named: &Environment, app: &Address) -> Result<BTreeMap<String, Vec<Value>>, DeploymentError> {
+pub(crate) fn without_apps(named: &Environment) -> Environment {
+    let is_app = |address: &Address| matches!(address.segments(), [Segment::App(_), ..]);
+    let place = named.place.iter().filter(|rule| !matches!(&rule.workload, Workload::Declared(address) if is_app(address))).cloned().collect();
+    let routes = named.routes.iter().filter(|route| !matches!(&route.target, Target::Declared(address) if is_app(address))).cloned().collect();
+    Environment { apps: None, overrides: Vec::new(), place, routes, ..named.clone() }
+}
+
+fn rules(named: &Environment, app: &Address) -> Result<BTreeMap<String, Vec<Value>>, DeploymentError> {
     let place = named.place.iter().filter(|rule| matches!(&rule.workload, Workload::Declared(address) if app.contains(address))).map(serde_json::to_value);
     let overrides = named.overrides.iter().filter(|stated| Address::from(&stated.app) == *app).map(serde_json::to_value);
     let routes = named.routes.iter().filter(|route| matches!(&route.target, Target::Declared(address) if app.contains(address))).map(serde_json::to_value);
-    Ok(BTreeMap::from([("place".to_owned(), place.collect::<Result<_, _>>()?), ("overrides".to_owned(), overrides.collect::<Result<_, _>>()?), ("routes".to_owned(), routes.collect::<Result<_, _>>()?)]))
+    Ok(BTreeMap::from([
+        ("place".to_owned(), place.collect::<Result<_, _>>()?),
+        ("overrides".to_owned(), overrides.collect::<Result<_, _>>()?),
+        ("routes".to_owned(), routes.collect::<Result<_, _>>()?),
+    ]))
 }
-
-// --- [RECORDS]
 
 pub(crate) fn evidence<T: DeserializeOwned>(request: &Request<Address>, name: &str) -> Result<Option<T>, DeploymentError> {
     let held = match &request.outcome {
@@ -203,8 +211,15 @@ pub(crate) fn recorded(state: &Snapshot) -> Result<Vec<Running>, DeploymentError
     records.flat_map(|(_, record)| record.standing.iter().chain(record.open())).filter_map(|request| Running::read(request).transpose()).collect()
 }
 
-pub(crate) fn kept(state: &Snapshot) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
+pub(crate) fn kept(state: &Snapshot) -> Result<Vec<Running>, DeploymentError> {
     let replaced = state.replaced().filter_map(|request| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
-    let containers = recorded(state)?.into_iter().chain(replaced).flat_map(|running| running.containers.into_values());
-    Ok(grouped(containers.map(|replica| (replica.machine, [replica.id]))))
+    Ok(recorded(state)?.into_iter().chain(replaced).collect())
+}
+
+pub(crate) fn containers<'running>(kept: &'running [Running], machine: &Name) -> BTreeSet<&'running str> {
+    kept.iter().flat_map(|running| running.containers.values()).filter(|replica| replica.machine == *machine).map(|replica| replica.id.as_str()).collect()
+}
+
+pub(crate) fn images<'running>(running: impl IntoIterator<Item = &'running Running>, machine: &Name) -> Vec<Digest> {
+    running.into_iter().filter_map(|running| running.images.get(machine)).cloned().collect()
 }

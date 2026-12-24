@@ -132,13 +132,11 @@ pub(crate) fn publications(state: &Snapshot) -> Result<Vec<(Address, Publication
     held.filter_map(Result::transpose).collect()
 }
 
-pub(crate) fn published(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> Result<BTreeSet<Address>, DeploymentError> {
+fn published(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> Result<BTreeSet<Address>, DeploymentError> {
     Ok(publications(state)?.into_iter().filter(|(_, held)| held.gateway == *on && !held.is_empty()).map(|(owner, _)| owner).collect())
 }
 
-pub(crate) fn retained_backends(state: &Snapshot) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
-    Ok(grouped(publications(state)?.into_iter().flat_map(|(_, held)| held.backends)))
-}
+pub(crate) fn retained_backends(state: &Snapshot) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> { Ok(grouped(publications(state)?.into_iter().flat_map(|(_, held)| held.backends))) }
 
 pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
     Ok(publications(state)?.into_iter().any(|(_, held)| held.gateway == *machine && !held.backends.is_empty() || held.backends.contains_key(machine.name())))

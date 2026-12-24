@@ -30,7 +30,7 @@ use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::inspection::repair;
+use zirbana_deployment::inspection::{Decision, decide, repair};
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
@@ -198,6 +198,10 @@ impl Studio {
     async fn repair(&self) -> Result<Vec<(Address, Result<(), String>)>, DeploymentError> {
         let report = repair(&Run::new("state repair", Timestamp::now()), self.project.document(), &self.host, &self.environment, Some(&literal!(Name, "web"))).await?;
         Ok(report.resources.into_iter().collect())
+    }
+
+    async fn decide(&self, request: Uuid, object: Option<&str>) -> Result<Decision, DeploymentError> {
+        decide(&Run::new("state settle", Timestamp::now()), self.project.document(), &self.host, &self.environment, request, object).await
     }
 
     async fn state(&self) -> Result<Snapshot, Box<dyn Error>> {
@@ -370,5 +374,27 @@ async fn a_visible_disk_waits_for_its_own_operation_to_finish() -> Result<(), Bo
     studio.peer().volume = disk.visible(CREATED);
     assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
     assert_eq!(studio.peer().writes.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decision() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let (lost, _) = studio.lost_reply().await?;
+    assert_matches!(studio.decide(Uuid::from_u128(1), None).await, Err(DeploymentError::Unsupported { .. }));
+    assert_same(&studio.recorded().await?, &lost)?;
+    let absent = studio.decide(lost.id, None).await?;
+    assert_eq!((&absent.address, absent.pending, matches!(studio.recorded().await?.outcome, Some(Err(_)))), (&studio.disk, None, true));
+
+    studio.peer().writes.clear();
+    let (second, disk) = studio.lost_reply().await?;
+    assert_ne!(second.id, lost.id, "an absent order goes out again as a request of its own");
+    let missing = studio.decide(second.id, Some("fast/elsewhere")).await?;
+    assert!(missing.pending.is_some(), "an object its supplier does not show leaves the request open: {missing}");
+    studio.peer().volume = disk.visible(CREATED);
+    let named = studio.decide(second.id, Some(&format!("fast/{}", disk.name))).await?;
+    let settled = studio.recorded().await?;
+    assert_eq!((named.pending, settled.id, matches!(settled.outcome, Some(Ok(_)))), (None, second.id, true));
+    assert_eq!(studio.peer().writes.len(), 1, "a decision orders nothing");
     Ok(())
 }

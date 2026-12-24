@@ -409,7 +409,9 @@ pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Res
 pub(crate) fn environment() -> Address { Segment::Release.into() }
 
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
-    let requests = state.releases().flat_map(|release| {
+    let requests = state
+        .releases()
+        .flat_map(|release| {
         release.addresses.iter().filter(|app| is_included(app)).filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?])))
     });
     let released = beside.released.into_iter().chain(grouped(requests)).collect();

@@ -1,8 +1,8 @@
 # [RELEASES]
 
-Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews and promotion, and is the target for local apply, rollback and removal.
+Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews, promotion, rollback and removal, and is the target for local apply.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply and removal through that graph, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply through that graph, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
 
 ## [01]-[PLANS]
 
@@ -43,7 +43,7 @@ Claims protect changed addresses exclusively and their dependencies against inco
 |  [04]   | Task completion       | Attempt, output and exit before disposal     |
 |  [05]   | Traffic shift         | Loaded route revisions and drain progress    |
 
-Named apply commits each app by itself. Apps that did not finish return to their previous version before the run ends, and the next apply continues with what is missing. Subsequent applies recover open effects before submitting incompatible operations. They keep effect identities and report unresolved evidence. Manual state recovery records the outcome with its original request identity. If the current record is missing but native assets or history exist, recover recorded ownership or adopt the assets before creating resources.
+Named apply commits each app by itself. Apps that did not finish return to their previous version before the run ends, and the next apply continues with what is missing. Subsequent applies recover open effects before submitting incompatible operations. They keep effect identities and report unresolved evidence. [`state settle`](../../cli/README.md#01-state) records the outcome with its original request identity. If the current record is missing but native assets or history exist, recover recorded ownership or adopt the assets before creating resources.
 
 ## [04]-[ROLLOUT]
 
@@ -52,7 +52,7 @@ Named apply commits each app by itself. Apps that did not finish return to their
 3. Run release tasks and record their outcomes
 4. Start candidates, observe readiness and shift traffic by the selected strategy
 5. Observe release health, finish the shift and drain predecessors
-6. Retain the predecessor's artifact, configuration and rollback compatibility until its retention ends
+6. Keep the predecessor's containers and images on their machines, and remove what no release needs
 
 | [INDEX] | [STRATEGY] | [TRANSITION]                                     |
 | :-----: | :--------- | :----------------------------------------------- |
@@ -65,7 +65,11 @@ Required ports, writable volumes and devices can prevent concurrent versions. Th
 
 ## [05]-[ROLLBACK_AND_PROMOTION]
 
-Rollback selects a recorded compatible release and plans the same workload and traffic operations without rebuilding. It leaves committed database writes and external effects in place. Superseded task outcomes remain visible. If an older release requires removed objects, incompatible credentials or data a later release already transformed, the plan names the incompatibility. Restoring data uses the [restore contract](backup-and-movement.md).
+Rollback selects a release of the environment, or one release of an app, and runs a named apply of its recorded contents. The record of an app holds its definition, placement rules, overrides, routes, schema digests, image digests and containers. Machines, networks and services follow the current definition. Nothing is built again. Committed database writes and external effects stay in place. The records of releases stay, so rollback can name any of them.
+
+Machines hold containers and images by need. An app keeps those of its running release, of the release that one replaced, and of a release that an unfinished run moves to or from. Every other image or container that no such release and no container names goes at the end of the apply that made it unneeded, whatever its age or number. Without a `registry` a team can always go back one release. An older release takes its image from the declared `registry`, or from an engine that holds it for another reason. When neither has it, the plan names the app with the missing image, says that a `registry` keeps it, and changes nothing.
+
+Rollback refuses an app with another schema in that release, or with a release task that ran since. Restoring data uses the [restore contract](backup-and-movement.md).
 
 Promotion reuses an accepted artifact set and resolves the destination's settings and service bindings. A build that embeds destination values cannot be promoted as the same artifact. Environment order follows the source ref and release ancestry. An explicit rollback or promotion provides a new desired release. A delayed event cannot replace it merely by arriving later.
 
@@ -79,4 +83,4 @@ Previews use isolated data, credentials and routes and capture outgoing communic
 
 Drift compares declared, last applied and observed values by owned field. A definition edit and an external mutation produce different reasons. An unreadable observation remains unknown. The same reconciliation can run from a client or an unattended controller. Import and adoption use the [provider contract](providers.md).
 
-Removal resolves from recorded dependencies, verifies ownership and drains consumers before stopping suppliers. Protection is recorded and cleared by a distinct applied change. Retained volumes, archives, buckets and prepaid commitments have their own policy and disposition. Deleting retained data requires the target to be named separately.
+Removal resolves from recorded dependencies, verifies ownership and drains consumers before stopping suppliers. An object that something still needs stays, and the plan names what needs it. Protection is recorded and cleared by a distinct applied change. Retained volumes, archives, buckets and prepaid commitments have their own policy and disposition. Deleting retained data requires the target to be named separately.

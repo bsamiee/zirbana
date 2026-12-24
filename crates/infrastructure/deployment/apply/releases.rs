@@ -1,14 +1,17 @@
 use core::net::IpAddr;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
+use jiff::Timestamp;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
 use serde_json::Value;
 use tokio::sync::OnceCell;
+use tokio::time::sleep;
 use zirbana::app::App;
 use zirbana::app::process::Trigger;
 use zirbana::names::{Domain, Name};
@@ -29,7 +32,7 @@ use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Attempt, Purpose};
 use crate::application::{Runtime, deployed, finish, seeds, task, withdraw};
-use crate::ingress::{Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, routed};
+use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
 use crate::network::connectivity::Connectivity;
 use crate::release::{Contents, Replica, Running, is_resumed};
 use crate::state::{Claim, Snapshot};
@@ -83,7 +86,8 @@ impl ReleaseRecord {
     pub(super) async fn complete(&self, claim: &Claim, outputs: Outputs) -> Result<(), DeploymentError> {
         let receipt = serde_json::to_value(&*self.running.lock().await)?;
         let settling = claim.record(&self.address, |held| {
-            if held.open().is_some() || held.outputs() != Some(&outputs) {
+            let is_recorded = held.open().is_none() && held.outputs() == Some(&outputs) && held.standing.as_ref().is_some_and(|standing| standing.work == self.work);
+            if !is_recorded {
                 held.intend(self.action, self.work.clone(), receipt);
                 held.complete(outputs);
             }
@@ -177,7 +181,7 @@ impl<'run> Deploying<'run> {
         let (launched, failed) = deployed(target, (self.operator.document, self.named, self.host), row, (image, &configuration), (observed, &self.desired), &running).await?;
         let images = state.runnable.get().into_iter().flatten().map(|(machine, (_, digest))| (machine.clone(), digest.clone())).collect::<BTreeMap<_, _>>();
         let placed = launched.iter().filter_map(|launch| Some((launch.name.clone(), replica(on.name(), launch)?))).collect::<Vec<_>>();
-                let advancing = state.record.advance(self.claim, |held| {
+        let advancing = state.record.advance(self.claim, |held| {
             if placed.iter().any(|(name, replica)| held.containers.get(name) != Some(replica)) {
                 held.containers.extend(placed);
                 held.images = images;
@@ -234,9 +238,20 @@ impl<'run> Deploying<'run> {
         let observed = host.settled.get().ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() })?;
         let ingress = Ingress { gateway, observed, environment: self.named, placement: self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
         let private = self.paths(|paths| ingress.private(paths))?;
-        ingress.open(&private, runtime.connection.host()).await?;
+        let has_moved = publications(&self.claim.state())?.iter().all(|(_, held)| held.gateway != host.machine.id);
+        let mut account = None;
+        for left in self.planning.leaving()?.iter().filter(|_| has_moved).filter_map(|earlier| self.host(earlier).ok()?.runtime.get()) {
+            account = account.or(ingress::account(&left.docker, &self.operator.project).await?);
+        }
+        ingress.open(&private, runtime.connection.host(), account.as_deref()).await?;
         drop(self.ingress.set(ingress));
         Ok(())
+    }
+
+    pub(super) async fn leave_gateway(&self, name: &Name, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
+        let remaining = dns::outdated(&self.claim.state())?.and_then(|expiry| Duration::try_from(expiry.duration_since(Timestamp::now())).ok());
+        OptionFuture::from(remaining.map(|remaining| step.idle(sleep(remaining)))).await.transpose()?;
+        ingress::close(&self.host(name)?.ready()?.docker, &self.operator.project, self.bound).await.map(|()| Outputs::default())
     }
 
     fn entrance(&self) -> Result<&Ingress<'run>, DeploymentError> {
@@ -270,12 +285,7 @@ impl<'run> Deploying<'run> {
         Ok(Outputs::default().with(ROUTES, &publication)?)
     }
 
-    async fn publish(
-        &self,
-        owner: &Address,
-        backends: &[(Name, Backend)],
-        held: (Published, impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>),
-    ) -> Result<Publication, DeploymentError> {
+    async fn publish(&self, owner: &Address, backends: &[(Name, Backend)], held: (Published, impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>)) -> Result<Publication, DeploymentError> {
         let engine = |name: &Name| -> Result<(&'run Docker, Option<IpAddr>), DeploymentError> {
             let host = self.host(name)?;
             Ok((&host.ready()?.docker, self.paths(|paths| origin(paths, &host.machine.id))?))
