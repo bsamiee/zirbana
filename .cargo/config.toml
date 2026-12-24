@@ -4,6 +4,9 @@ xtask = "run --locked --package xtask --"
 [build]
 fingerprint = "content"
 
+[target.'cfg(target_vendor = "apple")']
+rustflags = ["-Zuse-sync-unwind=yes"]
+
 [env]
 CLIPPY_CONF_DIR = { value = ".config", relative = true }
 INSTA_UPDATE = "no"
