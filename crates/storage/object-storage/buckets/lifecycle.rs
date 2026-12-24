@@ -2,11 +2,22 @@ use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration, TransitionDefaultMinimumObjectSize};
+use aws_sdk_s3::types::{
+    AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration,
+    TransitionDefaultMinimumObjectSize,
+};
 use itertools::Itertools;
+use zirbana_accounts::{Provider, ProviderError};
 
-use crate::client::ObjectStorage;
-use crate::errors::{StorageError, has_code, input_error, read_error, write_error};
+use crate::client::{ObjectStorage, has_code};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const RULE: &str = "expiration";
+
+const ABANDONED_UPLOAD_DAYS: i32 = 7;
+
+const WRITE: &str = "write the bucket's lifecycle rules";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,29 +29,46 @@ pub enum RuleChange {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn expiration_change(
+impl ObjectStorage {
+    pub(super) async fn lifecycle(&self, bucket: &str) -> Result<Option<GetBucketLifecycleConfigurationOutput>, ProviderError> {
+        match self.s3.get_bucket_lifecycle_configuration().bucket(bucket).send().await {
+            Err(error) if has_code(&error, "NoSuchLifecycleConfiguration") => Ok(None),
+            answer => answer.map(Some).map_err(self.read_error("read the bucket's lifecycle rules")),
+        }
+    }
+
+    pub(super) async fn change_lifecycle(&self, bucket: &str, change: &RuleChange) -> Result<(), ProviderError> {
+        match change {
+            RuleChange::Delete => self.s3.delete_bucket_lifecycle().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket's lifecycle rules")),
+            RuleChange::Put { rules, minimum } => {
+                let request = self.s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(rules.clone());
+                request.set_transition_default_minimum_object_size(minimum.clone()).send().await.map(drop).map_err(self.write_error(WRITE))
+            }
+        }
+    }
+}
+
+pub(super) fn expiration_change(
     current: Option<&GetBucketLifecycleConfigurationOutput>,
-    bucket: &str,
-    rule_id: &str,
     current_days: Option<NonZero<u32>>,
     noncurrent_days: Option<NonZero<u32>>,
-) -> Result<Option<RuleChange>, StorageError> {
-    const OPERATION: &str = "PutBucketLifecycleConfiguration";
-    let count = |days: NonZero<u32>| i32::try_from(days.get()).map_err(input_error(OPERATION, bucket));
+    provider: Provider,
+) -> Result<Option<RuleChange>, ProviderError> {
+    let count = |days: NonZero<u32>| i32::try_from(days.get()).map_err(ProviderError::sdk(provider, WRITE));
     let expiration = current_days.map(count).transpose()?.map(|days| LifecycleExpiration::builder().days(days).build());
     let replaced = noncurrent_days.map(count).transpose()?.map(|days| NoncurrentVersionExpiration::builder().noncurrent_days(days).build());
     let wanted = (expiration.is_some() || replaced.is_some())
         .then(|| {
-            let rule = LifecycleRule::builder().id(rule_id).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix("").build());
-            rule.set_expiration(expiration).set_noncurrent_version_expiration(replaced).build().map_err(input_error(OPERATION, bucket))
+            let abandoned = AbortIncompleteMultipartUpload::builder().days_after_initiation(ABANDONED_UPLOAD_DAYS).build();
+            let rule = LifecycleRule::builder().id(RULE).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix("").build());
+            rule.set_expiration(expiration).set_noncurrent_version_expiration(replaced).abort_incomplete_multipart_upload(abandoned).build().map_err(ProviderError::sdk(provider, WRITE))
         })
         .transpose()?;
-    let is_owned = |rule: &&LifecycleRule| rule.id() == Some(rule_id);
+    let is_owned = |rule: &&LifecycleRule| rule.id() == Some(RULE);
     let observed = current.map_or(&[][..], GetBucketLifecycleConfigurationOutput::rules);
-    let mut held = observed.iter().filter(is_owned);
-    let unchanged = match (held.next(), held.next(), &wanted) {
-        (None, _, None) => true,
-        (Some(actual), None, Some(expected)) => is_same(actual, expected),
+    let unchanged = match (observed.iter().filter(is_owned).collect::<Vec<_>>().as_slice(), &wanted) {
+        ([], None) => true,
+        ([actual], Some(expected)) => is_same(actual, expected),
         _ => false,
     };
     if unchanged {
@@ -50,43 +78,16 @@ pub fn expiration_change(
     if rules.is_empty() {
         return Ok(Some(RuleChange::Delete));
     }
-    let rules = BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build().map_err(input_error(OPERATION, bucket))?;
+    let rules = BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build().map_err(ProviderError::sdk(provider, WRITE))?;
     Ok(Some(RuleChange::Put { rules, minimum: current.and_then(|configuration| configuration.transition_default_minimum_object_size.clone()) }))
 }
 
 fn is_same(actual: &LifecycleRule, expected: &LifecycleRule) -> bool {
-    let matches_every_object = || {
-        let mut normalized = actual.clone();
-        normalized.filter.clone_from(&expected.filter);
-        actual.filter == Some(LifecycleRuleFilter::builder().build()) && normalized == *expected
-    };
-    actual == expected || matches_every_object()
-}
-
-impl ObjectStorage {
-    pub async fn lifecycle(&self, bucket: &str) -> Result<Option<GetBucketLifecycleConfigurationOutput>, StorageError> {
-        match self.s3.get_bucket_lifecycle_configuration().bucket(bucket).send().await {
-            Ok(output) => Ok(Some(output)),
-            Err(error) if has_code(&error, "NoSuchLifecycleConfiguration") => Ok(None),
-            Err(error) => Err(read_error("GetBucketLifecycleConfiguration", bucket)(error)),
-        }
-    }
-
-    pub(crate) async fn change_lifecycle(&self, bucket: &str, change: &RuleChange) -> Result<(), StorageError> {
-        match change {
-            RuleChange::Delete => self.s3.delete_bucket_lifecycle().bucket(bucket).send().await.map(drop).map_err(write_error("DeleteBucketLifecycle", bucket)),
-            RuleChange::Put { rules, minimum } => self
-                .s3
-                .put_bucket_lifecycle_configuration()
-                .bucket(bucket)
-                .lifecycle_configuration(rules.clone())
-                .set_transition_default_minimum_object_size(minimum.clone())
-                .send()
-                .await
-                .map(drop)
-                .map_err(write_error("PutBucketLifecycleConfiguration", bucket)),
-        }
-    }
+    let is_unfiltered = actual.filter == Some(LifecycleRuleFilter::builder().build());
+    let mut stated = expected.clone();
+    stated.filter = if is_unfiltered { actual.filter.clone() } else { stated.filter };
+    stated.abort_incomplete_multipart_upload = actual.abort_incomplete_multipart_upload.clone().and(stated.abort_incomplete_multipart_upload);
+    *actual == stated
 }
 
 pub(super) fn expiration_days(lifecycle: &GetBucketLifecycleConfigurationOutput) -> (BTreeSet<u32>, BTreeSet<&'static str>) {
@@ -104,10 +105,10 @@ pub(super) fn expiration_days(lifecycle: &GetBucketLifecycleConfigurationOutput)
             #[expect(deprecated, reason = "S3 still returns Prefix for lifecycle rules created before Filter was introduced")]
             let prefix = rule.prefix();
             match (rule.filter(), prefix) {
-                (Some(filter), _) if !applies_to_bucket(filter) => Err("A scoped expiration rule also applies to this bucket"),
-                (None, Some(prefix)) if !prefix.is_empty() => Err("A scoped expiration rule also applies to this bucket"),
-                (None, None) => Err("An expiration rule does not report its object scope"),
-                _ => expiry.days().and_then(|days| u32::try_from(days).ok()).filter(|days| *days > 0).ok_or("A bucket-wide expiration rule does not specify a positive day count"),
+                (Some(filter), _) if !applies_to_bucket(filter) => Err("a rule expires part of the bucket"),
+                (None, Some(prefix)) if !prefix.is_empty() => Err("a rule expires part of the bucket"),
+                (None, None) => Err("an expiration rule does not report its scope"),
+                _ => expiry.days().and_then(|days| u32::try_from(days).ok()).filter(|days| *days > 0).ok_or("a rule expires the bucket on a date"),
             }
         })
         .partition_result()

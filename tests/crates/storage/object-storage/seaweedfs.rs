@@ -18,9 +18,10 @@ use aws_sdk_s3::error::{BoxError, ProvideErrorMetadata};
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::ObjectLockRetentionMode::{Compliance, Governance};
+use aws_sdk_s3::types::builders::DefaultRetentionBuilder;
 use aws_sdk_s3::types::{
-    BucketLifecycleConfiguration, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention,
-    ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging, TransitionDefaultMinimumObjectSize,
+    BucketLifecycleConfiguration, BucketVersioningStatus, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ObjectLockConfiguration, ObjectLockEnabled,
+    ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging, TransitionDefaultMinimumObjectSize,
 };
 use aws_types::SdkConfig;
 use aws_types::sdk_config::TimeSource;
@@ -32,11 +33,12 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tiny_http::{Method, Response};
 use url::form_urlencoded;
-use zirbana_object_storage::buckets::ObjectLock;
-use zirbana_object_storage::buckets::access::PolicyChange;
+use zirbana_accounts::{ProviderError, Refusal};
+use zirbana_object_storage::AccessKey;
+use zirbana_object_storage::buckets::access::{Access, PolicyChange};
 use zirbana_object_storage::buckets::lifecycle::RuleChange;
-use zirbana_object_storage::seaweedfs::{BucketConfiguration, BucketSpec, Identity, RuleNames, Server, Tenant, TenantChange, TenantOutcome};
-use zirbana_object_storage::{AccessKey, StorageError};
+use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec};
+use zirbana_object_storage::seaweedfs::{Identity, Server, Tenant, TenantChange, TenantOutcome};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -44,7 +46,6 @@ const BUCKET: &str = "portfolio-files";
 const CURRENT: &str = "AKIACURRENTEXAMPLE1";
 const OLD: &str = "AKIAOLDESTEXAMPLE2";
 const INACTIVE: &str = "AKIARETIREDKEY0003";
-const RULES: RuleNames<'static> = RuleNames { public_statement: "PlatformPublicRead", expiration_rule: "platform-expire" };
 
 const CLOCK: Duration = Duration::from_hours(500_000);
 const DAY: f64 = 86_400.0;
@@ -121,7 +122,12 @@ fn access_policy(bucket: &str, lock: bool) -> Value {
 
 fn keys<const N: usize>(entries: [(&str, StatusType); N], policy: Option<Value>) -> Identity { Identity { keys: entries.map(|(key, status)| (key.to_owned(), status)).into(), policy } }
 
-fn governance(days: u32) -> ObjectLock { ObjectLock { enabled: true, mode: Some("GOVERNANCE".to_owned()), days: Some(days), years: None } }
+fn locked(retention: DefaultRetentionBuilder) -> ObjectLockConfiguration {
+    let rule = ObjectLockRule::builder().default_retention(retention.build()).build();
+    ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).rule(rule).build()
+}
+
+fn change(change: BucketChange) -> TenantChange { TenantChange::ChangeBucket { bucket: BUCKET.to_owned(), change } }
 
 fn key_status(key: &str, status: StatusType) -> TenantChange { TenantChange::UpdateAccessKey { user: BUCKET.to_owned(), key: key.to_owned(), status } }
 
@@ -252,7 +258,7 @@ impl Peer {
         let spec = BucketSpec { append_only: true, expiration_days: NonZero::new(days), ..BucketSpec::default() };
         let user = Some(keys([(CURRENT, StatusType::Active)], Some(access_policy(BUCKET, true))));
         let observed = self.server.observe([BUCKET], NonZero::<usize>::MIN).await.remove(BUCKET).ok_or("the bucket was not observed")?;
-        observed.and_then(|tenant| Tenant { user, ..tenant }.plan(BUCKET, Some((CURRENT, spec)), RULES)).map_err(|errors| format!("{errors:?}").into())
+        observed.and_then(|tenant| Tenant { user, ..tenant }.plan(BUCKET, Some((CURRENT, spec)))).map_err(|errors| format!("{errors:?}").into())
     }
 
     async fn apply<'change>(&self, changes: &'change [TenantChange]) -> Result<TenantOutcome<'change>, Box<dyn Error>> {
@@ -274,9 +280,9 @@ impl Peer {
         }
     }
 
-    async fn interrupted(&self, changes: &[TenantChange], days: u32) -> Result<StorageError, Box<dyn Error>> {
-        let default = TenantChange::PutObjectLockConfiguration { bucket: BUCKET.to_owned(), retention_days: Some(days) };
-        let sweep = TenantChange::RetainVersions { bucket: BUCKET.to_owned(), days };
+    async fn interrupted(&self, changes: &[TenantChange], days: u32) -> Result<ProviderError, Box<dyn Error>> {
+        let default = change(BucketChange::PutObjectLock { retention_days: Some(days) });
+        let sweep = change(BucketChange::RetainVersions { days });
         let outcome = self.apply(changes).await?;
         let (step, error) = outcome.failed.ok_or("the interrupted rule was reported complete")?;
         assert_eq!((outcome.completed, step), (vec![&default], &sweep), "{error:?}");
@@ -342,9 +348,9 @@ impl Peer {
     Some(keys([(CURRENT, StatusType::Inactive), (OLD, StatusType::Active), (INACTIVE, StatusType::Inactive)], Some(access_policy(BUCKET, false)))),
     true, true, vec![
         TenantChange::PutUserPolicy { user: BUCKET.to_owned(), policy: access_policy(BUCKET, true) },
-        TenantChange::PutBucketVersioning { bucket: BUCKET.to_owned() },
-        TenantChange::PutObjectLockConfiguration { bucket: BUCKET.to_owned(), retention_days: Some(36_500) },
-        TenantChange::RetainVersions { bucket: BUCKET.to_owned(), days: 36_500 },
+        change(BucketChange::PutVersioning(BucketVersioningStatus::Enabled)),
+        change(BucketChange::PutObjectLock { retention_days: Some(36_500) }),
+        change(BucketChange::RetainVersions { days: 36_500 }),
         key_status(CURRENT, StatusType::Active),
         TenantChange::ConfirmAccess { user: BUCKET.to_owned() },
         key_status(OLD, StatusType::Inactive)
@@ -359,43 +365,43 @@ fn replacement_access_is_established_before_old_keys_are_retired(
     #[case] bucket: bool,
     #[case] lock: bool,
     #[case] expected: Vec<TenantChange>,
-) -> Result<(), NEVec<StorageError>> {
-    let observed = Tenant { bucket: bucket.then(BucketConfiguration::default), user };
-    assert_eq!(observed.plan(BUCKET, Some((CURRENT, BucketSpec { append_only: lock, ..BucketSpec::default() })), RULES)?, expected, "{observed:?}");
+) -> Result<(), NEVec<ProviderError>> {
+    let observed = Tenant { bucket: bucket.then(|| Bucket { .. }), user };
+    assert_eq!(observed.plan(BUCKET, Some((CURRENT, BucketSpec { append_only: lock, ..BucketSpec::default() })))?, expected, "{observed:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::kept_until_the_objects_expire(ObjectLock::default(), true, Some(30), true, true, Some(30))]
-#[case::already_locked(governance(30), true, Some(30), false, false, Some(30))]
+#[case::kept_until_the_objects_expire(None, true, Some(30), true, true, Some(30))]
+#[case::already_locked(Some(locked(DefaultRetention::builder().mode(Governance).days(30))), true, Some(30), false, false, Some(30))]
 #[case::one_compliance_year_can_end_after_365_days(
-    ObjectLock { enabled: true, mode: Some("COMPLIANCE".to_owned()), days: None, years: Some(1) },
+    Some(locked(DefaultRetention::builder().mode(Compliance).years(1))),
     true, Some(366), false, true, Some(366)
 )]
-#[case::expiry_past_the_longest_retention(governance(30), true, Some(40_000), false, true, Some(36_500))]
-#[case::unlocked_buckets_stop_keeping_replaced_versions(governance(30), false, None, false, true, None)]
+#[case::expiry_past_the_longest_retention(Some(locked(DefaultRetention::builder().mode(Governance).days(30))), true, Some(40_000), false, true, Some(36_500))]
+#[case::unlocked_buckets_stop_keeping_replaced_versions(Some(locked(DefaultRetention::builder().mode(Governance).days(30))), false, None, false, true, None)]
 fn locked_buckets_keep_every_version_while_their_objects_live(
-    #[case] object_lock: ObjectLock,
-    #[case] locked: bool,
+    #[case] object_lock: Option<ObjectLockConfiguration>,
+    #[case] append_only: bool,
     #[case] days: Option<u32>,
     #[case] versioned: bool,
     #[case] retained: bool,
     #[case] retention_days: Option<u32>,
-) -> Result<(), NEVec<StorageError>> {
-    let user = keys([(CURRENT, StatusType::Active)], Some(access_policy(BUCKET, locked)));
-    let observed = Tenant { bucket: Some(BucketConfiguration { object_lock, ..BucketConfiguration::default() }), user: Some(user) };
-    let spec = BucketSpec { append_only: locked, expiration_days: days.and_then(NonZero::new), ..BucketSpec::default() };
-    let changes = observed.plan(BUCKET, Some((CURRENT, spec)), RULES)?;
-    let [bucket, other] = [BUCKET; 2].map(str::to_owned);
+) -> Result<(), NEVec<ProviderError>> {
+    let user = keys([(CURRENT, StatusType::Active)], Some(access_policy(BUCKET, append_only)));
+    let observed = Tenant { bucket: Some(Bucket { object_lock: Ok(object_lock), .. }), user: Some(user) };
+    let spec = BucketSpec { append_only, expiration_days: days.and_then(NonZero::new), ..BucketSpec::default() };
+    let changes = observed.plan(BUCKET, Some((CURRENT, spec)))?;
     let expected = versioned
-        .then_some(TenantChange::PutBucketVersioning { bucket })
+        .then_some(BucketChange::PutVersioning(BucketVersioningStatus::Enabled))
         .into_iter()
-        .chain(retained.then_some(TenantChange::PutObjectLockConfiguration { bucket: other, retention_days }))
-        .chain(retention_days.map(|duration| TenantChange::RetainVersions { bucket: BUCKET.to_owned(), days: duration }))
+        .chain(retained.then_some(BucketChange::PutObjectLock { retention_days }))
+        .chain(retention_days.map(|duration| BucketChange::RetainVersions { days: duration }))
+        .map(change)
         .collect::<Vec<_>>();
-    let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|change| matches!(change, TenantChange::ChangeBucketLifecycle { .. }));
+    let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|step| matches!(step, TenantChange::ChangeBucket { change: BucketChange::ChangeLifecycle(_), .. }));
     assert_eq!(lock, expected);
-    assert_matches!(&*lifecycle, [TenantChange::ChangeBucketLifecycle { change: RuleChange::Put { rules, .. }, .. }] if rules.rules().iter().all(|rule| {
+    assert_matches!(&*lifecycle, [TenantChange::ChangeBucket { change: BucketChange::ChangeLifecycle(RuleChange::Put { rules, .. }), .. }] if rules.rules().iter().all(|rule| {
         rule.noncurrent_version_expiration().is_some() && rule.expiration().and_then(LifecycleExpiration::days) == days.map(u32::cast_signed)
     }));
     Ok(())
@@ -454,8 +460,7 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
     assert_eq!(portfolio.completed, [&steps[0]]);
     assert_matches!(
         &portfolio.failed,
-        Some((step, StorageError::Rejected { request, code: Some(code), source, .. }))
-            if *step == &steps[1] && (request.subject.as_str(), code.as_str()) == (BUCKET, "AccessDenied") && format!("{source:?}").contains("replacement ACL has not loaded")
+        Some((step, ProviderError::Sdk { code: Some(code), source, .. })) if *step == &steps[1] && code == "AccessDenied" && format!("{source:?}").contains("replacement ACL has not loaded")
     );
     assert_eq!(shop.completed, [&steps[3]]);
     assert!(shop.failed.is_none());
@@ -471,7 +476,7 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
         .expiration(LifecycleExpiration::builder().days(90).build())
         .build()?;
     let managed_rule = LifecycleRule::builder()
-        .id("platform-expire")
+        .id("expiration")
         .status(ExpirationStatus::Enabled)
         .filter(LifecycleRuleFilter::builder().prefix("").build())
         .expiration(LifecycleExpiration::builder().days(14).build())
@@ -481,36 +486,33 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
         "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{BUCKET}/archive/*")
     });
     let public = json!({
-        "Sid": "PlatformPublicRead", "Effect": "Allow", "Principal": "*",
+        "Sid": "PublicRead", "Effect": "Allow", "Principal": "*",
         "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{BUCKET}/*")
     });
     let minimum = TransitionDefaultMinimumObjectSize::VariesByStorageClass;
-    let bucket = BucketConfiguration {
-        policy: Some(json!({ "Version": "2012-10-17", "Statement": [private, public] })),
-        lifecycle: Some(GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(vec![managed_rule, native_rule.clone()])).transition_default_minimum_object_size(minimum.clone()).build()),
-        ..BucketConfiguration::default()
+    let bucket = Bucket {
+        access: Ok(Access::Policy(Some(json!({ "Version": "2012-10-17", "Statement": [private, public] })))),
+        lifecycle: Ok(Some(GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(vec![managed_rule, native_rule.clone()])).transition_default_minimum_object_size(minimum.clone()).build())),
+        ..
     };
     let user = keys([(CURRENT, StatusType::Active), (OLD, StatusType::Active), (INACTIVE, StatusType::Inactive)], None);
     let expected = [
         key_status(CURRENT, StatusType::Inactive),
         key_status(OLD, StatusType::Inactive),
-        TenantChange::ChangeBucketPolicy { bucket: BUCKET.to_owned(), change: PolicyChange::Put(json!({ "Version": "2012-10-17", "Statement": [private] })) },
-        TenantChange::ChangeBucketLifecycle {
-            bucket: BUCKET.to_owned(),
-            change: RuleChange::Put { rules: BucketLifecycleConfiguration::builder().rules(native_rule.clone()).build()?, minimum: Some(minimum.clone()) },
-        },
+        change(BucketChange::ChangePolicy(PolicyChange::Put(json!({ "Version": "2012-10-17", "Statement": [private] })))),
+        change(BucketChange::ChangeLifecycle(RuleChange::Put { rules: BucketLifecycleConfiguration::builder().rules(native_rule.clone()).build()?, minimum: Some(minimum.clone()) })),
     ];
     let observed = Tenant { bucket: Some(bucket), user: Some(user) };
-    assert_matches!(observed.plan(BUCKET, None, RULES), Ok(got) if got == expected, "{expected:?}");
+    assert_matches!(observed.plan(BUCKET, None), Ok(got) if got == expected, "{expected:?}");
     let retired = Tenant {
         user: Some(keys([(CURRENT, StatusType::Inactive), (OLD, StatusType::Inactive), (INACTIVE, StatusType::Inactive)], None)),
-        bucket: Some(BucketConfiguration {
-            policy: Some(json!({ "Version": "2012-10-17", "Statement": [private] })),
-            lifecycle: Some(GetBucketLifecycleConfigurationOutput::builder().rules(native_rule).transition_default_minimum_object_size(minimum).build()),
-            ..BucketConfiguration::default()
+        bucket: Some(Bucket {
+            access: Ok(Access::Policy(Some(json!({ "Version": "2012-10-17", "Statement": [private] })))),
+            lifecycle: Ok(Some(GetBucketLifecycleConfigurationOutput::builder().rules(native_rule).transition_default_minimum_object_size(minimum).build())),
+            ..
         }),
     };
-    assert_matches!(retired.plan(BUCKET, None, RULES), Ok(steps) if steps.is_empty());
+    assert_matches!(retired.plan(BUCKET, None), Ok(steps) if steps.is_empty());
     Ok(())
 }
 
@@ -524,20 +526,16 @@ fn unowned_anonymous_access_and_unrepresentable_expiry_are_reported_together() {
             "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{BUCKET}/*")
         }
     });
-    let observed = Tenant { bucket: Some(BucketConfiguration { policy: Some(policy), lifecycle: None, ..BucketConfiguration::default() }), user: None };
+    let observed = Tenant { bucket: Some(Bucket { access: Ok(Access::Policy(Some(policy))), .. }), user: None };
     let request = BucketSpec { expiration_days: Some(days), ..BucketSpec::default() };
     assert_matches!(
-        observed.plan(BUCKET, Some((CURRENT, request)), RULES),
-        Err(errors) if matches!(
-            errors.split_first(),
-            (StorageError::Refused { subject, .. }, [StorageError::Input { request: expiry, .. }])
-                if subject == BUCKET && expiry.subject == BUCKET
-        )
+        observed.plan(BUCKET, Some((CURRENT, request))),
+        Err(errors) if matches!(errors.split_first(), (ProviderError::Refused { resource, refusal: Refusal::State(_), .. }, [ProviderError::Sdk { .. }]) if resource == BUCKET)
     );
-    let malformed = Tenant { bucket: Some(BucketConfiguration { policy: Some(json!({ "Version": "2012-10-17" })), lifecycle: None, ..BucketConfiguration::default() }), user: None };
+    let malformed = Tenant { bucket: Some(Bucket { access: Ok(Access::Policy(Some(json!({ "Version": "2012-10-17" })))), .. }), user: None };
     assert_matches!(
-        malformed.plan(BUCKET, Some((CURRENT, BucketSpec::default())), RULES),
-        Err(errors) if matches!(errors.split_first(), (StorageError::Unreadable { request: read, .. }, []) if (read.operation, read.subject.as_str()) == ("GetBucketPolicy", BUCKET))
+        malformed.plan(BUCKET, Some((CURRENT, BucketSpec::default()))),
+        Err(errors) if matches!(errors.split_first(), (ProviderError::Refused { resource, refusal: Refusal::State(_), .. }, []) if resource == BUCKET)
     );
 }
 
@@ -560,7 +558,7 @@ async fn an_open_upload_and_a_longer_compliance_default_survive_a_stale_plan() -
         let lock = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).rule(rule).build();
         peer.owner.put_object_lock_configuration().bucket(BUCKET).object_lock_configuration(lock.clone()).send().await?;
 
-        assert_matches!(peer.interrupted(&changes, 30).await?, StorageError::Refused { subject, .. } if subject == BUCKET, "open multipart upload {UPLOAD:?}");
+        assert_matches!(peer.interrupted(&changes, 30).await?, ProviderError::Refused { resource, .. } if resource == BUCKET, "open multipart upload {UPLOAD:?}");
         assert_eq!(peer.owner.get_object_lock_configuration().bucket(BUCKET).send().await?.object_lock_configuration, Some(lock), "an owner extended the default after planning");
         let pending = peer.owner.list_multipart_uploads().bucket(BUCKET).send().await?;
         assert_matches!(pending.uploads(), [upload] if upload.key().zip(upload.upload_id()) == Some(UPLOAD), "the pending upload belongs to the owner");
@@ -571,31 +569,18 @@ async fn an_open_upload_and_a_longer_compliance_default_survive_a_stale_plan() -
 }
 
 #[rstest]
-#[case::second_page_denied(Interruption::PageDenied, 9.75, |error: &StorageError| matches!(
-    error, StorageError::Rejected { request, status: Some(StatusCode::FORBIDDEN), code: Some(code), .. }
-        if (request.operation, request.subject.as_str(), code.as_str()) == ("ListObjectVersions", BUCKET, "AccessDenied")
-))]
-#[case::hold_denied(Interruption::HoldDenied, 9.75, |error: &StorageError| matches!(
-    error, StorageError::Rejected { request, status: Some(StatusCode::FORBIDDEN), code: Some(code), .. }
-        if (request.operation, request.subject.as_str(), code.as_str()) == ("PutObjectRetention", "portfolio-files/ledger@v2", "AccessDenied")
-))]
-#[case::hold_reply_lost(Interruption::Disconnected, 39.75, |error: &StorageError| matches!(
-    error, StorageError::Unconfirmed { request, status: None, code: None, .. }
-        if (request.operation, request.subject.as_str()) == ("PutObjectRetention", "portfolio-files/ledger@v2")
-))]
+#[case::second_page_denied(Interruption::PageDenied, 9.75, Some(StatusCode::FORBIDDEN))]
+#[case::hold_denied(Interruption::HoldDenied, 9.75, Some(StatusCode::FORBIDDEN))]
+#[case::hold_reply_lost(Interruption::Disconnected, 39.75, None)]
 #[tokio::test]
-async fn an_interrupted_extension_resumes_without_rewriting_accepted_holds(
-    #[case] interruption: Interruption,
-    #[case] held: f64,
-    #[case] expected: fn(&StorageError) -> bool,
-) -> Result<(), Box<dyn Error>> {
+async fn an_interrupted_extension_resumes_without_rewriting_accepted_holds(#[case] interruption: Interruption, #[case] held: f64, #[case] status: Option<StatusCode>) -> Result<(), Box<dyn Error>> {
     Peer::run(async |peer| {
         peer.retain(30, &thirty_days(Governance)).await?;
         let changes = peer.plan(60).await?;
         peer.contents().holds_written.clear();
         peer.contents().interruption = Some(interruption);
         let error = peer.interrupted(&changes, 60).await?;
-        assert!(expected(&error), "{interruption:?} returned {error:?}");
+        assert_eq!((error.status(), error.rejected()), (status, status.is_some()), "{interruption:?} returned {error:?}");
         assert_eq!(peer.hold("v2").await?, Some(("v2", Governance, held)), "{interruption:?}");
 
         peer.contents().interruption = None;

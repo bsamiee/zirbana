@@ -1,13 +1,14 @@
+use core::error::Error;
 use std::sync::OnceLock;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedHttpClient};
-use aws_smithy_http_client::tls::Provider;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_smithy_http_client::tls::Provider as TlsProvider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
-
-#[cfg(feature = "backblaze")]
-use crate::errors::StorageError;
+use http::StatusCode;
+use zirbana_accounts::{Location, Provider, ProviderError, Refusal, aws_sdk};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,18 +36,14 @@ pub enum AddressingStyle {
 #[derive(Debug, Clone)]
 pub struct ObjectStorage {
     pub(crate) s3: Client,
+    pub(crate) provider: Provider,
+    pub(crate) location: Location,
     #[cfg(feature = "transfers")]
     pub(crate) transfers: std::sync::Arc<tokio::sync::OnceCell<aws_s3_transfer::Client>>,
 }
 
 impl From<Client> for ObjectStorage {
-    fn from(s3: Client) -> Self {
-        Self {
-            s3,
-            #[cfg(feature = "transfers")]
-            transfers: std::sync::Arc::default(),
-        }
-    }
+    fn from(s3: Client) -> Self { Self::new(s3, Provider::S3Compatible) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -54,45 +51,34 @@ impl From<Client> for ObjectStorage {
 // --- [STORES]
 
 impl ObjectStorage {
-    #[must_use]
-    pub fn aws(config: &SdkConfig) -> Self { Client::new(config).into() }
-
-    #[must_use]
-    pub fn cloudflare(endpoint: &str, key: AccessKey<'_>) -> Self { Self::compatible(endpoint, AUTOMATIC, key, AddressingStyle::Path) }
-
-    #[must_use]
-    pub fn digitalocean(region: &str, key: AccessKey<'_>) -> Self { Self::compatible(&format!("https://{region}.digitaloceanspaces.com"), region, key, AddressingStyle::VirtualHosted) }
-
-    #[cfg(feature = "backblaze")]
-    pub async fn backblaze(key: AccessKey<'_>) -> Result<Self, StorageError> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Authorization {
-            api_info: ApiInfo,
+    fn new(s3: Client, provider: Provider) -> Self {
+        let region = s3.config().region().map(ToString::to_string).filter(|region| region != AUTOMATIC);
+        Self {
+            s3,
+            provider,
+            location: Location { region, zone: None },
+            #[cfg(feature = "transfers")]
+            transfers: std::sync::Arc::default(),
         }
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ApiInfo {
-            storage_api: StorageApi,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct StorageApi {
-            s3_api_url: url::Url,
-        }
-        const AUTHORIZE: &str = "https://api.backblazeb2.com/b2api/v4/b2_authorize_account";
-        let request = || crate::errors::Request::new("b2_authorize_account", key.id);
-        let failed = |source: zirbana_accounts::ProviderError| StorageError::Rejected { request: request(), status: source.status(), code: None, source: Box::new(source) };
-        let http = zirbana_accounts::http::client().map_err(failed)?;
-        let authorization: Authorization = zirbana_accounts::http::read(zirbana_accounts::Provider::Backblaze, http.get(AUTHORIZE).basic_auth(key.id, Some(key.secret))).await.map_err(failed)?;
-        let endpoint = authorization.api_info.storage_api.s3_api_url;
-        let region =
-            endpoint.host_str().and_then(|host| host.split('.').nth(1)).ok_or_else(|| StorageError::unreadable("b2_authorize_account", key.id, format!("the endpoint {endpoint} names no region")))?;
-        Ok(Self::compatible(endpoint.as_str(), region, key, AddressingStyle::Path))
     }
 
     #[must_use]
-    pub fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>, addressing: AddressingStyle) -> Self {
+    pub fn aws(config: &SdkConfig, location: Location) -> Self {
+        let region = location.region.clone().map(Region::new).or_else(|| config.region().cloned()).unwrap_or(Region::from_static("us-east-1"));
+        let storage = Self::new(Client::from_conf(aws_sdk_s3::config::Builder::from(config).region(region).build()), Provider::Aws);
+        Self { location, ..storage }
+    }
+
+    #[must_use]
+    pub fn cloudflare(endpoint: &str, key: AccessKey<'_>) -> Self { Self::of(Provider::Cloudflare, endpoint, AUTOMATIC, key, AddressingStyle::Path) }
+
+    #[must_use]
+    pub fn digitalocean(region: &str, key: AccessKey<'_>) -> Self { Self::of(Provider::Digitalocean, &format!("https://{region}.digitaloceanspaces.com"), region, key, AddressingStyle::VirtualHosted) }
+
+    #[must_use]
+    pub fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>, addressing: AddressingStyle) -> Self { Self::of(Provider::S3Compatible, endpoint, region, key, addressing) }
+
+    pub(crate) fn of(provider: Provider, endpoint: &str, region: &str, key: AccessKey<'_>, addressing: AddressingStyle) -> Self {
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .http_client(http_client())
@@ -103,16 +89,50 @@ impl ObjectStorage {
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
             .build();
-        Client::from_conf(config).into()
+        Self::new(Client::from_conf(config), provider)
     }
 
     #[must_use]
     pub const fn s3(&self) -> &Client { &self.s3 }
 
-    pub(crate) fn region(&self) -> Option<&str> { self.s3.config().region().map(AsRef::as_ref).filter(|region| *region != AUTOMATIC) }
+    pub(crate) fn at(&self, location: &Location) -> Self {
+        match &location.region {
+            Some(region) if self.s3.config().region().is_some_and(|held| held.as_ref() != region) =>
+                Self::new(Client::from_conf(self.s3.config().to_builder().region(Region::new(region.clone())).build()), self.provider),
+            _ => self.clone(),
+        }
+    }
+
+    pub(crate) fn read_error<E>(&self, operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError + use<E>
+    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
+        aws_sdk::read_error(self.provider, operation)
+    }
+
+    pub(crate) fn write_error<E>(&self, operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError + use<E>
+    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
+        aws_sdk::write_error(self.provider, operation)
+    }
+
+    pub(crate) fn next<Cursor>(&self, operation: &'static str, is_truncated: Option<bool>, cursor: Option<Cursor>) -> Result<Option<Cursor>, ProviderError> {
+        match (is_truncated, cursor) {
+            (Some(true), None) => Err(ProviderError::sdk(self.provider, operation)("a truncated page names no next page")),
+            (Some(true), next) => Ok(next),
+            (Some(false) | None, _) => Ok(None),
+        }
+    }
 }
 
 pub(crate) fn http_client() -> SharedHttpClient {
     static CLIENT: OnceLock<SharedHttpClient> = OnceLock::new();
-    CLIENT.get_or_init(|| aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https()).clone()
+    CLIENT.get_or_init(|| aws_smithy_http_client::Builder::new().tls_provider(TlsProvider::Rustls(CryptoMode::AwsLc)).build_https()).clone()
+}
+
+// --- [FAILURES]
+
+pub(crate) fn has_code<E: ProvideErrorMetadata>(error: &SdkError<E>, expected: &str) -> bool { error.as_service_error().and_then(ProvideErrorMetadata::code) == Some(expected) }
+
+pub(crate) fn is_unsupported(error: &ProviderError) -> bool {
+    matches!(error.status(), Some(StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED))
+        || matches!(error.refusal(), Some(Refusal::Unsupported(_)))
+        || matches!(error, ProviderError::Sdk { code: Some(code), .. } if matches!(code.as_str(), "NotImplemented" | "MethodNotAllowed"))
 }

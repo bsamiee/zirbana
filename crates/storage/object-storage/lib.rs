@@ -1,8 +1,9 @@
-#![feature(error_reporter)]
+#![feature(default_field_values)]
+
+// --- [MODULES] -------------------------------------------------------------------------
 
 pub mod buckets;
 pub mod client;
-pub mod errors;
 pub mod objects;
 mod presigned_urls;
 #[cfg(feature = "seaweedfs")]
@@ -11,4 +12,3 @@ pub mod seaweedfs;
 pub mod transfers;
 
 pub use client::{AccessKey, AddressingStyle, ObjectStorage};
-pub use errors::StorageError;

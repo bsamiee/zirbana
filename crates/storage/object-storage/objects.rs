@@ -2,14 +2,17 @@ use core::num::NonZero;
 
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier};
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::http::pages;
 
-use crate::client::ObjectStorage;
-use crate::errors::{Request, StorageError, input_error, read_error, write_error};
+use crate::client::{ObjectStorage, is_unsupported};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DELETE_LIMIT: usize = 1_000;
+
+const DELETE: &str = "delete the objects";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,59 +25,44 @@ pub struct ObjectVersion {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ObjectStorage {
-    pub async fn list_objects(&self, bucket: &str, prefix: &str) -> Result<Vec<Object>, StorageError> {
-        const OPERATION: &str = "ListObjectsV2";
-        let mut pages = self.s3.list_objects_v2().bucket(bucket).prefix(prefix).into_paginator().send();
-        let mut objects = Vec::new();
-        let mut previous = None;
-        while let Some(page) = pages.try_next().await.map_err(read_error(OPERATION, prefix))? {
-            let next = page.next_continuation_token().filter(|token| !token.is_empty());
-            let continues = page.is_truncated() != Some(true) || next.is_some() && next != previous.as_deref();
-            continues.ok_or_else(|| StorageError::unreadable(OPERATION, prefix, "a truncated page with no advancing `NextContinuationToken`"))?;
-            previous = next.map(str::to_owned);
-            objects.extend(page.contents.into_iter().flatten());
-        }
-        Ok(objects)
+    pub async fn list_objects(&self, bucket: &str, prefix: &str) -> Result<Vec<Object>, ProviderError> {
+        const LIST: &str = "list the objects of the bucket";
+        let listed = pages(self.provider, None::<String>, async |token| {
+            let page = self.s3.list_objects_v2().bucket(bucket).prefix(prefix).set_continuation_token(token).send().await.map_err(self.read_error(LIST))?;
+            let next = self.next(LIST, page.is_truncated, page.next_continuation_token.filter(|next| !next.is_empty()).map(Some));
+            Ok((page.contents.unwrap_or_default(), next))
+        });
+        listed.map_ok(|objects| stream::iter(objects.into_iter().map(Ok))).try_flatten().try_collect().await
     }
 
-    pub async fn head_object(&self, bucket: &str, key: &str) -> Result<Option<HeadObjectOutput>, StorageError> {
+    pub async fn head_object(&self, bucket: &str, key: &str) -> Result<Option<HeadObjectOutput>, ProviderError> {
         match self.s3.head_object().bucket(bucket).key(key).send().await {
-            Ok(output) => Ok(Some(output)),
             Err(error) if error.as_service_error().is_some_and(HeadObjectError::is_not_found) => Ok(None),
-            Err(error) => Err(read_error("HeadObject", key)(error)),
+            answer => answer.map(Some).map_err(self.read_error("read the object's metadata")),
         }
     }
 
-    pub async fn delete_objects(&self, bucket: &str, objects: &[ObjectVersion], concurrency: NonZero<usize>) -> Vec<StorageError> {
+    pub async fn delete_objects(&self, bucket: &str, objects: &[ObjectVersion], concurrency: NonZero<usize>) -> Vec<ProviderError> {
         let batches = stream::iter(objects.chunks(DELETE_LIMIT)).map(async |batch| match self.delete_batch(bucket, batch).await {
-            Err(error) if error.is_unsupported() => stream::iter(batch).filter_map(|object| self.delete_object(bucket, object)).collect().await,
+            Err(error) if is_unsupported(&error) => stream::iter(batch).filter_map(|object| self.delete_object(bucket, object)).collect().await,
             outcome => outcome.unwrap_or_else(|error| vec![error]),
         });
         batches.buffered(concurrency.get()).flat_map(stream::iter).collect().await
     }
 
-    async fn delete_object(&self, bucket: &str, ObjectVersion { key, version }: &ObjectVersion) -> Option<StorageError> {
-        self.s3.delete_object().bucket(bucket).key(key).set_version_id(version.clone()).send().await.map_err(write_error("DeleteObject", key)).err()
+    async fn delete_object(&self, bucket: &str, ObjectVersion { key, version }: &ObjectVersion) -> Option<ProviderError> {
+        self.s3.delete_object().bucket(bucket).key(key).set_version_id(version.clone()).send().await.map_err(self.write_error(DELETE)).err()
     }
 
-    async fn delete_batch(&self, bucket: &str, objects: &[ObjectVersion]) -> Result<Vec<StorageError>, StorageError> {
-        const OPERATION: &str = "DeleteObjects";
-        let identifiers = objects
-            .iter()
-            .map(|ObjectVersion { key, version }| ObjectIdentifier::builder().key(key).set_version_id(version.clone()).build().map_err(input_error(OPERATION, key)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let delete = Delete::builder().set_objects(Some(identifiers)).quiet(true).build().map_err(input_error(OPERATION, bucket))?;
-        let answer = self.s3.delete_objects().bucket(bucket).delete(delete).send().await.map_err(write_error(OPERATION, bucket))?;
-        Ok(answer
-            .errors
-            .into_iter()
-            .flatten()
-            .map(|error| StorageError::Rejected {
-                request: Request::new(OPERATION, error.key().unwrap_or(bucket)),
-                status: None,
-                code: error.code,
-                source: error.message.unwrap_or_else(|| "the store gave no reason".to_owned()).into(),
-            })
-            .collect())
+    async fn delete_batch(&self, bucket: &str, objects: &[ObjectVersion]) -> Result<Vec<ProviderError>, ProviderError> {
+        let identifiers = objects.iter().map(|ObjectVersion { key, version }| ObjectIdentifier::builder().key(key).set_version_id(version.clone()).build());
+        let identifiers = identifiers.collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(self.provider, DELETE))?;
+        let delete = Delete::builder().set_objects(Some(identifiers)).quiet(true).build().map_err(ProviderError::sdk(self.provider, DELETE))?;
+        let answer = self.s3.delete_objects().bucket(bucket).delete(delete).send().await.map_err(self.write_error(DELETE))?;
+        let failed = answer.errors.into_iter().flatten().map(|error| {
+            let source = format!("{}: {}", error.key().unwrap_or(bucket), error.message().or(error.code()).unwrap_or("the store gave no reason"));
+            ProviderError::Sdk { provider: self.provider, operation: DELETE, status: None, after: None, code: error.code, source: source.into() }
+        });
+        Ok(failed.collect())
     }
 }

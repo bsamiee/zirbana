@@ -5,8 +5,6 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
-use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::primitives::SdkBody;
 use futures::stream::{self, StreamExt};
 use hmac_sha256::Hash;
@@ -23,8 +21,9 @@ use tempfile::NamedTempFile;
 use tokio::net::TcpListener;
 use tokio::task::{JoinSet, yield_now};
 use uuid::{Uuid, uuid};
+use zirbana_accounts::ProviderError;
 use zirbana_backup::{Archive, ArchiveFormat, Repository, RepositoryError, Subject};
-use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage, StorageError};
+use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,6 +31,7 @@ const ID: Uuid = uuid!("0198c0de-5a1e-7c3b-9d42-6f1e2a3b4c5d");
 const BLOCK: usize = 64 * 1024;
 const LENGTH: usize = 3 * BLOCK + 1;
 const SOURCE: HeaderName = HeaderName::from_static("x-amz-meta-source");
+const DIGEST: HeaderName = HeaderName::from_static("x-amz-meta-sha256");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,7 +42,6 @@ enum Fault {
     RepliesLost,
     RetryRefused,
     ReadRefused,
-    BucketMissing,
     BodyCut,
 }
 
@@ -111,7 +110,6 @@ impl Bucket {
             }
             Method::HEAD | Method::GET => Some(match (self.fault, held) {
                 (Some(Fault::ReadRefused), _) => refusal(StatusCode::FORBIDDEN, "AccessDenied"),
-                (Some(Fault::BucketMissing), _) => refusal(StatusCode::NOT_FOUND, "NoSuchBucket"),
                 (_, None) => refusal(StatusCode::NOT_FOUND, "NoSuchKey"),
                 (fault, Some((_, object))) => {
                     let content = if request.method == Method::GET { object.download(self.split, fault) } else { SdkBody::empty() };
@@ -146,7 +144,7 @@ impl Store {
 
     async fn save(&self, fault: Option<Fault>) -> Result<Archive, RepositoryError> {
         self.bucket.lock().fault = fault;
-        self.repository.save(&orders(), ID, &source(), self.file.path()).await
+        self.repository.save(&orders(), ID, &source(), self.file.path(), None).await
     }
 
     #[track_caller]
@@ -201,7 +199,12 @@ fn content(length: usize) -> Bytes { (1_u32..).flat_map(u32::to_le_bytes).take(l
 
 fn tar(body: Bytes) -> Object { Object { fields: HeaderMap::new(), body }.with(header::CONTENT_TYPE, "application/x-tar") }
 
-fn stored(body: Bytes) -> Object { tar(body).with(SOURCE, r#"{"host":"primary","port":5432}"#) }
+fn stored(body: Bytes) -> Object {
+    let digest = HeaderValue::try_from(hex::encode(Hash::hash(&body)));
+    let mut object = tar(body).with(SOURCE, r#"{"host":"primary","port":5432}"#);
+    object.fields.extend(digest.map(|digest| (DIGEST, digest)));
+    object
+}
 
 fn archives(held: Option<&Object>) -> Vec<(String, Object)> {
     let sibling = (path("mysql"), stored(Bytes::from_static(b"other database")));
@@ -212,17 +215,8 @@ fn changed(index: usize) -> Object { stored(content(LENGTH).iter().enumerate().m
 
 fn archive(length: usize) -> Result<Archive, Box<dyn Error>> { Ok(Archive { subject: orders(), id: ID, stored: "2026-12-23T20:47:01Z".parse()?, bytes: length.try_into()? }) }
 
-fn unconfirmed(upload: &StorageError, expected: Option<&str>) -> bool {
-    matches!(upload, StorageError::Unconfirmed { request, code, .. } if request.operation == "upload" && request.subject == key("postgres") && code.as_deref() == expected)
-}
-
-#[track_caller]
-fn assert_unreadable<E: Error + 'static>(result: Result<Archive, RepositoryError>, cause: impl Fn(&E) -> bool) {
-    let is_caused = |source: &(dyn Error + 'static)| iter::successors(Some(source), |&error| error.source()).filter_map(<dyn Error>::downcast_ref::<E>).any(cause);
-    assert_matches!(
-        result, Err(RepositoryError::Recovery { upload, source }) if unconfirmed(&upload, Some("PreconditionFailed")) && is_caused(&*source),
-        "expected failed create and {} for {}", core::any::type_name::<E>(), key("postgres")
-    );
+fn unconfirmed(upload: &ProviderError, expected: Option<&str>) -> bool {
+    matches!(upload, ProviderError::Unconfirmed(source) if matches!(&**source, ProviderError::Sdk { code, .. } if code.as_deref() == expected))
 }
 
 #[track_caller]
@@ -267,36 +261,36 @@ async fn a_free_key_accepts_one_copy_and_reopens_the_saved_bytes(#[case] length:
 #[tokio::test]
 async fn a_conflict_keeps_the_original_archive_on_every_attempt(#[case] held: Object, #[case(opt)] fault: Option<Fault>) -> Result<(), Box<dyn Error>> {
     let store = Store::serving(&content(LENGTH), Some(&held)).await?;
-    for split in [1, BLOCK + 1] {
-        store.bucket.lock().split = split;
+    for _ in 0..2 {
         assert_conflict(store.save(fault).await, &held);
         store.assert_archives(Some(&held));
     }
     Ok(())
 }
 
-#[rstest]
-#[case::read_refused(Fault::ReadRefused, "AccessDenied")]
-#[case::another_404(Fault::BucketMissing, "NoSuchBucket")]
 #[tokio::test]
-async fn a_retry_after_a_failed_read_accepts_reordered_metadata(#[case] fault: Fault, #[case] code: &str) -> Result<(), Box<dyn Error>> {
+async fn a_retry_after_a_failed_read_accepts_reordered_metadata() -> Result<(), Box<dyn Error>> {
     let held = stored(content(LENGTH)).with(SOURCE, r#"{"port":5432,"host":"primary"}"#);
     let store = Store::serving(&held.body, Some(&held)).await?;
-    assert_unreadable(store.save(Some(fault)).await, |error: &GetObjectError| error.code() == Some(code));
+    assert_matches!(store.save(Some(Fault::ReadRefused)).await, Err(RepositoryError::Storage(upload)) if unconfirmed(&upload, Some("PreconditionFailed")));
     store.assert_archives(Some(&held));
-    assert_eq!(store.save(None).await?, archive(LENGTH)?, "after {fault:?}");
+    assert_eq!(store.save(None).await?, archive(LENGTH)?);
     store.assert_archives(Some(&held));
     Ok(())
 }
 
 #[tokio::test]
-async fn an_interrupted_matching_prefix_cannot_hide_a_conflicting_final_byte() -> Result<(), Box<dyn Error>> {
-    let held = changed(LENGTH - 1);
+async fn opening_an_archive_refuses_bytes_that_differ_from_its_digest() -> Result<(), Box<dyn Error>> {
+    let held = Object { body: changed(LENGTH - 1).body, ..stored(content(LENGTH)) };
     let store = Store::serving(&content(LENGTH), Some(&held)).await?;
-    assert_unreadable(store.save(Some(Fault::BodyCut)).await, |error: &io::Error| error.kind() == ErrorKind::UnexpectedEof);
-    store.assert_archives(Some(&held));
-    assert_conflict(store.save(None).await, &held);
-    store.assert_archives(Some(&held));
+    let download = NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    store.bucket.lock().fault = Some(Fault::BodyCut);
+    assert_matches!(store.repository.open(&orders(), ID, download.reopen()?).await, Err(RepositoryError::Storage(ProviderError::Sdk { .. })));
+    store.bucket.lock().fault = None;
+    for split in [1, BLOCK + 1] {
+        store.bucket.lock().split = split;
+        assert_matches!(store.repository.open(&orders(), ID, download.reopen()?).await, Err(RepositoryError::Conflict { id: ID, .. }), "split at {split}");
+    }
     Ok(())
 }
 
@@ -306,7 +300,7 @@ async fn an_accepted_write_needs_readable_confirmation() -> Result<(), Box<dyn E
     let store = Store::serving(&object.body, None).await?;
     assert_matches!(
         store.save(Some(Fault::ReadRefused)).await,
-        Err(RepositoryError::Storage(StorageError::Rejected { request, status: Some(StatusCode::FORBIDDEN), .. })) if request.subject == key("postgres")
+        Err(RepositoryError::Storage(error)) if error.status() == Some(StatusCode::FORBIDDEN)
     );
     store.assert_archives(Some(&object));
     assert_eq!(store.save(None).await?, archive(object.body.len())?);

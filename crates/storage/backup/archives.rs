@@ -10,6 +10,10 @@ use uuid::Uuid;
 
 use crate::errors::RepositoryError;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const DIGEST: &str = "sha256";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -24,11 +28,18 @@ impl fmt::Display for Subject {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Archive {
-    pub subject: Subject,
+pub struct Archive<S = Subject> {
+    pub subject: S,
     pub id: Uuid,
     pub stored: Timestamp,
     pub bytes: u64,
+}
+
+impl<S> Archive<S> {
+    pub fn map<T>(self, describe: impl FnOnce(S) -> T) -> Archive<T> {
+        let Self { subject, id, stored, bytes } = self;
+        Archive { subject: describe(subject), id, stored, bytes }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,21 +64,24 @@ impl Subject {
 
 impl Archive {
     pub(crate) fn new(subject: &Subject, id: Uuid, modified: Option<&DateTime>, bytes: Option<i64>) -> Result<Self, RepositoryError> {
-        let stored = modified.and_then(|date| Timestamp::new(date.secs(), date.subsec_nanos().cast_signed()).ok());
-        stored
+        modified
+            .and_then(timestamp)
             .zip(bytes.and_then(|bytes| u64::try_from(bytes).ok()))
             .map(|(stored, bytes)| Self { subject: subject.clone(), id, stored, bytes })
             .ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id })
     }
 }
 
+pub(crate) fn timestamp(date: &DateTime) -> Option<Timestamp> { Timestamp::new(date.secs(), date.subsec_nanos().cast_signed()).ok() }
+
 impl ArchiveFormat {
-    pub(crate) fn decode<M: DeserializeOwned>(&self, key: &str, content_type: Option<&str>, metadata: Option<&HashMap<String, String>>) -> Result<Option<M>, RepositoryError> {
-        let Some(text) = metadata.filter(|_| content_type == Some(self.content_type)).and_then(|fields| fields.get(self.metadata_name)) else { return Ok(None) };
+    pub(crate) fn decode<M: DeserializeOwned>(&self, key: &str, content_type: Option<&str>, fields: Option<&HashMap<String, String>>) -> Result<Option<(M, String)>, RepositoryError> {
+        let stated = fields.filter(|_| content_type == Some(self.content_type)).and_then(|fields| fields.get(self.metadata_name).zip(fields.get(DIGEST)));
+        let Some((text, digest)) = stated else { return Ok(None) };
         let failed = |source| RepositoryError::Metadata { key: key.to_owned(), source };
         let mut json = serde_json::Deserializer::from_str(text);
         let decoded = serde_path_to_error::deserialize(&mut json).map_err(failed)?;
         json.end().map_err(|source| failed(serde_path_to_error::Error::new(Track::new().path(), source)))?;
-        Ok(Some(decoded))
+        Ok(Some((decoded, digest.clone())))
     }
 }

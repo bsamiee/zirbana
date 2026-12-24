@@ -20,36 +20,36 @@ path = "../../../tests/crates/storage/object-storage/main.rs"
 required-features = ["seaweedfs"]
 
 [features]
-backblaze = ["dep:reqwest", "dep:url", "dep:zirbana-accounts", "url/serde"]
-seaweedfs = ["dep:aws-sdk-iam", "dep:nonempty-collections", "dep:percent-encoding", "dep:secrecy", "dep:url", "dep:validated"]
+backblaze = ["dep:reqwest", "dep:secrecy", "dep:url", "secrecy?/serde", "url?/serde"]
+cloudflare = ["dep:reqwest", "zirbana-accounts/cloudflare"]
+seaweedfs = ["dep:aws-sdk-iam", "dep:percent-encoding", "dep:secrecy", "dep:url"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]
+async-trait.workspace = true
 aws-s3-transfer = { workspace = true, optional = true }
 aws-sdk-iam = { workspace = true, optional = true }
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
-derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["alloc", "async-await"] }
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
-nonempty-collections = { workspace = true, optional = true }
+nonempty-collections.workspace = true
 percent-encoding = { workspace = true, optional = true }
-reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
+reqwest = { workspace = true, features = ["json", "query", "rustls"], optional = true }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "std"] }
-validated = { workspace = true, optional = true }
-zirbana-accounts = { workspace = true, optional = true }
+validated.workspace = true
+
+zirbana-accounts = { workspace = true, features = ["aws-sdk"] }
 
 [dev-dependencies]
-nonempty-collections.workspace = true
 rstest.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

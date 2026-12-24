@@ -1,245 +1,363 @@
-use core::fmt;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::BTreeSet;
-use std::error::Report;
 
+use async_trait::async_trait;
 use aws_sdk_s3::operation::create_bucket::CreateBucketError;
-use aws_sdk_s3::types::{BucketLocationConstraint, BucketVersioningStatus, CreateBucketConfiguration, ObjectLockEnabled, ObjectOwnership, Tag, VersioningConfiguration};
-use futures::future::OptionFuture;
+use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
+use aws_sdk_s3::types::{
+    self, BucketLocationConstraint, BucketVersioningStatus, CreateBucketConfiguration, DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode, ObjectOwnership,
+    PublicAccessBlockConfiguration, Tag, VersioningConfiguration,
+};
+use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use nonempty_collections::NEVec;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::json;
 use uuid::Uuid;
+use validated::Validated;
+use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
 
-use self::access::PublicAccessBlock;
-use self::lifecycle::{expiration_change, expiration_days};
-use crate::client::ObjectStorage;
-use crate::errors::{StorageError, has_code, input_error, read_error, write_error};
+use self::access::{Access, PolicyChange, opened, public_read_change};
+use self::lifecycle::{RuleChange, expiration_change, expiration_days};
+use self::retention::{RETAINED_DAYS, default_retention, is_enabled, needs_retention};
+use crate::client::{ObjectStorage, has_code, is_unsupported};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod access;
+#[cfg(feature = "backblaze")]
+pub mod backblaze;
+#[cfg(feature = "cloudflare")]
+pub mod cloudflare;
 pub mod lifecycle;
+mod retention;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const ALLOCATION: &str = "allocation";
+const MAXIMUM_RETENTION_DAYS: u32 = 36_500;
+
+const CONCURRENT_READS: usize = 8;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BucketState {
-    pub region: Option<String>,
-    pub versioning: Option<String>,
-    pub public_policy: Option<bool>,
-    pub expiration_days: BTreeSet<u32>,
-    pub object_lock: Option<ObjectLock>,
-    pub public_access_block: Option<PublicAccessBlock>,
-    pub encryption: BTreeSet<String>,
-    pub unresolved: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectLock {
-    pub enabled: bool,
-    pub mode: Option<String>,
-    pub days: Option<u32>,
-    pub years: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketReceipt {
-    pub bucket: String,
-    pub attempt: Uuid,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BucketSettings {
-    pub versioning: Option<bool>,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BucketSpec {
+    pub public: bool,
+    pub versioned: Option<bool>,
     pub expiration_days: Option<NonZero<u32>>,
+    pub append_only: bool,
 }
 
-impl fmt::Display for BucketState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("accessible")?;
-        self.region.iter().try_for_each(|region| write!(f, " in {region}"))?;
-        self.versioning.iter().try_for_each(|status| write!(f, ", versioning {status}"))?;
-        self.public_policy.iter().try_for_each(|public| write!(f, ", public policy {public}"))?;
-        (!self.expiration_days.is_empty()).then(|| write!(f, ", expires after [{}] days", self.expiration_days.iter().format(", "))).transpose()?;
-        self.object_lock.iter().try_for_each(|lock| write!(f, ", object lock {}", lock.enabled))?;
-        self.unresolved.iter().try_for_each(|reason| write!(f, "\n  unresolved: {reason}"))
+impl BucketSpec {
+    fn retention_days(self) -> Option<u32> { self.append_only.then(|| self.expiration_days.map_or(MAXIMUM_RETENTION_DAYS, |days| days.get().min(MAXIMUM_RETENTION_DAYS))) }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BucketChange {
+    PutPublicAccessBlock(PublicAccessBlockConfiguration),
+    ChangePolicy(PolicyChange),
+    SetPublic(bool),
+    PutVersioning(BucketVersioningStatus),
+    PutObjectLock { retention_days: Option<u32> },
+    RetainVersions { days: u32 },
+    ChangeLifecycle(RuleChange),
+}
+
+#[derive(Debug, Default)]
+pub struct Bucket {
+    pub access: Result<Access, ProviderError> = Ok(Access::Policy(None)),
+    pub public_access_block: Result<Option<PublicAccessBlockConfiguration>, ProviderError> = Ok(None),
+    pub versioning: Result<Option<BucketVersioningStatus>, ProviderError> = Ok(None),
+    pub lifecycle: Result<Option<GetBucketLifecycleConfigurationOutput>, ProviderError> = Ok(None),
+    pub object_lock: Result<Option<ObjectLockConfiguration>, ProviderError> = Ok(None),
+    pub retained_days: Result<Option<u32>, ProviderError> = Ok(None),
+    pub encryption: Result<BTreeSet<String>, ProviderError> = Ok(BTreeSet::new()),
+}
+
+impl Resource for Bucket {
+    type Change<'input> = BucketSpec;
+    type Request<'input> = (&'input str, BucketSpec);
+
+    fn compare(found: &Observation<Self>, change: &BucketSpec, provider: Provider) -> Standing {
+        match found.observed.changes(&found.identity.id, Some(*change), provider) {
+            Ok(changes) if changes.is_empty() => Standing::Settled,
+            Ok(_) => Standing::Differs,
+            Err(errors) => Standing::Refused(errors.first().refusal().unwrap_or(Refusal::Invalid("the store cannot represent the settings"))),
+        }
+    }
+}
+
+impl Bucket {
+    pub fn changes(&self, name: &str, spec: Option<BucketSpec>, provider: Provider) -> Result<Vec<BucketChange>, NEVec<ProviderError>> {
+        let refused = |refusal: Refusal| provider.refuse(name, refusal);
+        let stated = spec.unwrap_or_default();
+        let access = || match known(&self.access, stated.public).map_err(refused)? {
+            None => Ok(Vec::new()),
+            Some(Access::Switch(is_public)) => Ok((*is_public != stated.public).then_some(BucketChange::SetPublic(stated.public)).into_iter().collect()),
+            Some(Access::Policy(policy)) => {
+                let policy = public_read_change(policy.as_ref(), name, spec.map(|wanted| wanted.public), provider)?.map(BucketChange::ChangePolicy);
+                let block = self.public_access_block.as_ref().ok().and_then(Option::as_ref).filter(|_| stated.public);
+                Ok(opened(block).map(BucketChange::PutPublicAccessBlock).into_iter().chain(policy).collect())
+            }
+        };
+        let settings = || {
+            let status = known(&self.versioning, stated.versioned.is_some()).map_err(refused)?.map(Option::as_ref);
+            let lock = known(&self.object_lock, stated.append_only).map_err(refused)?.and_then(Option::as_ref);
+            let retained_days = known(&self.retained_days, stated.append_only).map_err(refused)?.copied().flatten();
+            let (is_locked, retention) = (is_enabled(lock), stated.retention_days());
+            let versioning = match (if stated.append_only { Some(true) } else { stated.versioned }, status) {
+                (Some(true), Some(held)) if !is_locked && held != Some(&BucketVersioningStatus::Enabled) => Some(BucketVersioningStatus::Enabled),
+                (Some(false), Some(Some(BucketVersioningStatus::Enabled))) => Some(BucketVersioningStatus::Suspended),
+                _ => None,
+            };
+            let changes_default = spec.is_some() && needs_retention(lock, retention);
+            let sweep = retention.filter(|days| changes_default || retained_days != Some(*days));
+            let noncurrent_days = match status {
+                None => None,
+                Some(_) if stated.append_only => stated.expiration_days,
+                Some(_) if is_locked && spec.is_some() => Some(NonZero::<u32>::MIN),
+                Some(held) => stated.expiration_days.filter(|_| held == Some(&BucketVersioningStatus::Enabled)),
+            };
+            let held = known(&self.lifecycle, stated.expiration_days.is_some()).map_err(refused)?;
+            let expiry = held.map(|held| expiration_change(held.as_ref(), stated.expiration_days, noncurrent_days, provider)).transpose()?.flatten();
+            let retained = changes_default.then_some(BucketChange::PutObjectLock { retention_days: retention });
+            let changes = iter::chain(versioning.map(BucketChange::PutVersioning), retained).chain(sweep.map(|days| BucketChange::RetainVersions { days }));
+            Ok(changes.chain(expiry.map(BucketChange::ChangeLifecycle)).collect::<Vec<_>>())
+        };
+        Validated::from(access()).map2(Validated::from(settings()), |access, settings| [access, settings].concat()).ok()
+    }
+
+    #[must_use]
+    pub fn is_public(&self) -> Option<bool> {
+        let is_restricted = self.public_access_block.as_ref().ok().and_then(Option::as_ref).is_some_and(|block| block.restrict_public_buckets == Some(true));
+        self.access.as_ref().ok().map(|access| access.is_public() && !is_restricted)
+    }
+
+    #[must_use]
+    pub fn expiration_days(&self) -> (BTreeSet<u32>, BTreeSet<&'static str>) { self.lifecycle.as_ref().ok().and_then(Option::as_ref).map_or_default(expiration_days) }
+
+    pub fn unread(&self) -> impl Iterator<Item = &ProviderError> {
+        let failures = [
+            self.access.as_ref().err(),
+            self.public_access_block.as_ref().err(),
+            self.versioning.as_ref().err(),
+            self.lifecycle.as_ref().err(),
+            self.object_lock.as_ref().err(),
+            self.retained_days.as_ref().err(),
+            self.encryption.as_ref().err(),
+        ];
+        failures.into_iter().flatten().filter(|error| !is_unsupported(error))
+    }
+
+    fn version_status(&self) -> Option<&str> { self.versioning.as_ref().ok().map(|status| status.as_ref().map_or("Unversioned", BucketVersioningStatus::as_str)) }
+}
+
+impl fmt::Display for Bucket {
+    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+        line.write_str("accessible")?;
+        self.version_status().iter().try_for_each(|status| write!(line, ", versioning {status}"))?;
+        self.is_public().iter().try_for_each(|public| write!(line, ", public {public}"))?;
+        let (days, notes) = self.expiration_days();
+        (!days.is_empty()).then(|| write!(line, ", expires after [{}] days", days.iter().format(", "))).transpose()?;
+        self.object_lock.iter().try_for_each(|lock| write!(line, ", object lock {}", is_enabled(lock.as_ref())))?;
+        notes.iter().try_for_each(|note| write!(line, "\n  unresolved: {note}"))?;
+        self.unread().try_for_each(|error| write!(line, "\n  unresolved: {error}"))
+    }
+}
+
+impl Serialize for Bucket {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        let (days, notes) = self.expiration_days();
+        let lock = self.object_lock.as_ref().ok().map(|lock| {
+            let held = default_retention(lock.as_ref());
+            json!({ "enabled": is_enabled(lock.as_ref()), "mode": held.and_then(DefaultRetention::mode).map(ObjectLockRetentionMode::as_str), "days": held.and_then(DefaultRetention::days), "years": held.and_then(DefaultRetention::years) })
+        });
+        let block = self.public_access_block.as_ref().ok().map(|block| {
+            let states = |flag: fn(&PublicAccessBlockConfiguration) -> Option<bool>| block.as_ref().map_or(Some(false), flag);
+            json!({
+                "blockPublicAcls": states(|held| held.block_public_acls), "ignorePublicAcls": states(|held| held.ignore_public_acls),
+                "blockPublicPolicy": states(|held| held.block_public_policy), "restrictPublicBuckets": states(|held| held.restrict_public_buckets)
+            })
+        });
+        let unresolved = self.unread().map(ToString::to_string).chain(notes.into_iter().map(str::to_owned)).collect::<Vec<_>>();
+        json!({
+            "versioning": self.version_status(), "public": self.is_public(), "expirationDays": days, "objectLock": lock,
+            "publicAccessBlock": block, "encryption": self.encryption.as_ref().ok(), "unresolved": unresolved
+        })
+        .serialize(serializer)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [CREATION]
-
 impl ObjectStorage {
-    pub async fn create_bucket(&self, bucket: &str, attempt: Uuid, object_lock: bool) -> Result<BucketReceipt, StorageError> {
-        let receipt = BucketReceipt { bucket: bucket.to_owned(), attempt };
-        match self.s3.head_bucket().bucket(bucket).send().await {
-            Ok(_) => (),
-            Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 404) => {
-                let tag = Tag::builder().key(ALLOCATION).value(attempt.to_string()).build().map_err(input_error("CreateBucket", bucket))?;
-                let location = self.region().filter(|region| *region != "us-east-1").map(BucketLocationConstraint::from);
-                let created = self
-                    .s3
-                    .create_bucket()
-                    .bucket(bucket)
-                    .create_bucket_configuration(CreateBucketConfiguration::builder().set_location_constraint(location).tags(tag).build())
-                    .object_ownership(ObjectOwnership::BucketOwnerEnforced)
-                    .set_object_lock_enabled_for_bucket(object_lock.then_some(true))
-                    .send()
-                    .await;
-                match created {
-                    Ok(_) => (),
-                    Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_owned_by_you) => (),
-                    Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_exists) => return Err(read_error("CreateBucket", bucket)(conflict)),
-                    Err(failure) => return Err(write_error("CreateBucket", bucket)(failure)),
+    pub async fn bucket(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        let head = match self.s3.head_bucket().bucket(name).send().await {
+            Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == StatusCode::NOT_FOUND.as_u16()) => return Ok(None),
+            answer => answer.map_err(self.read_error("find the bucket, which answers alike when it is missing, denied or in another region"))?,
+        };
+        let settings = futures::future::join3(self.policy(name), self.public_access_block(name), self.lifecycle(name));
+        let locks = futures::future::join4(self.versioning(name), self.encryption(name), self.object_lock(name), self.tags(name));
+        let ((policy, public_access_block, lifecycle), (versioning, encryption, object_lock, tags)) = Box::pin(futures::future::join(settings, locks)).await;
+        let owner = tags.as_ref().ok().and_then(|tags| Owner::among(tags.iter().map(|tag| (tag.key(), tag.value()))));
+        let retained_days = tags.and_then(|tags| {
+            let marked = tags.iter().find(|tag| tag.key() == RETAINED_DAYS).map(|tag| tag.value().parse());
+            marked.transpose().map_err(ProviderError::sdk(self.provider, "read the retention recorded in the bucket's tags"))
+        });
+        let observed = Bucket { access: policy.map(Access::Policy), public_access_block, versioning, lifecycle, object_lock, retained_days, encryption };
+        let location = Location { region: head.bucket_region.or_else(|| self.location.region.clone()), zone: None };
+        Ok(Some(Observation { name: Some(name.to_owned()), location, ..Observation::new(name, name, owner, true, observed) }))
+    }
+
+    pub async fn change_bucket(&self, name: &str, change: &BucketChange) -> Result<(), ProviderError> {
+        const VERSIONING: &str = "write the bucket's versioning";
+        match change {
+            BucketChange::PutPublicAccessBlock(block) => {
+                let request = self.s3.put_public_access_block().bucket(name).public_access_block_configuration(block.clone());
+                request.send().await.map(drop).map_err(self.write_error("open the bucket to a public policy"))
+            }
+            BucketChange::ChangePolicy(change) => self.change_policy(name, change).await,
+            BucketChange::SetPublic(_) => Err(self.provider.refuse(name, Refusal::Unsupported("its policy decides who reads it"))),
+            BucketChange::PutVersioning(status) => {
+                let request = self.s3.put_bucket_versioning().bucket(name).versioning_configuration(VersioningConfiguration::builder().status(status.clone()).build());
+                match request.send().await {
+                    Err(error) if has_code(&error, "InvalidBucketState") => Err(self.read_error(VERSIONING)(error)),
+                    answer => answer.map(drop).map_err(self.write_error(VERSIONING)),
                 }
             }
-            Err(error) => return Err(read_error("HeadBucket", bucket)(error)),
-        }
-        self.confirm_owner(&receipt).await?;
-        (!object_lock || self.object_lock(bucket).await?.enabled).ok_or_else(|| StorageError::Refused { subject: bucket.to_owned(), reason: "the existing bucket has object lock disabled" })?;
-        Ok(receipt)
-    }
-
-    pub async fn reconcile_bucket(&self, receipt: &BucketReceipt, settings: BucketSettings) -> Result<(), StorageError> {
-        let bucket = receipt.bucket.as_str();
-        self.confirm_owner(receipt).await?;
-        OptionFuture::from(settings.versioning.map(|enabled| self.set_versioning(bucket, enabled))).await.transpose()?;
-        let current = self.lifecycle(bucket).await?;
-        let change = expiration_change(current.as_ref(), bucket, &format!("expiration-{}", receipt.attempt), settings.expiration_days, None)?;
-        OptionFuture::from(change.as_ref().map(|change| self.change_lifecycle(bucket, change))).await.transpose().map(drop)
-    }
-
-    pub async fn delete_bucket(&self, receipt: &BucketReceipt) -> Result<(), StorageError> {
-        let bucket = receipt.bucket.as_str();
-        match self.confirm_owner(receipt).await {
-            Ok(()) => match self.s3.delete_bucket().bucket(bucket).send().await {
-                Ok(_) => Ok(()),
-                Err(error) if has_code(&error, "NoSuchBucket") => Ok(()),
-                Err(error) if has_code(&error, "BucketNotEmpty") => Err(read_error("DeleteBucket", bucket)(error)),
-                Err(error) => Err(write_error("DeleteBucket", bucket)(error)),
-            },
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(()),
-            Err(error) => Err(error),
+            BucketChange::PutObjectLock { retention_days } => self.set_default_retention(name, *retention_days).await,
+            BucketChange::RetainVersions { days } => {
+                self.retain_versions(name, *days).await?;
+                self.tag(name, RETAINED_DAYS, Some(days.to_string())).await
+            }
+            BucketChange::ChangeLifecycle(change) => self.change_lifecycle(name, change).await,
         }
     }
 
-    pub(crate) async fn set_versioning(&self, bucket: &str, enabled: bool) -> Result<(), StorageError> {
-        let desired = if enabled { BucketVersioningStatus::Enabled } else { BucketVersioningStatus::Suspended };
-        let held = self.versioning(bucket).await?;
-        if held.as_ref() == Some(&desired) || !enabled && held.is_none() {
-            return Ok(());
-        }
-        let configuration = VersioningConfiguration::builder().status(desired).build();
-        match self.s3.put_bucket_versioning().bucket(bucket).versioning_configuration(configuration).send().await {
-            Ok(_) => Ok(()),
-            Err(error) if has_code(&error, "InvalidBucketState") => Err(read_error("PutBucketVersioning", bucket)(error)),
-            Err(error) => Err(write_error("PutBucketVersioning", bucket)(error)),
-        }
+    async fn versioning(&self, name: &str) -> Result<Option<BucketVersioningStatus>, ProviderError> {
+        self.s3.get_bucket_versioning().bucket(name).send().await.map(|answer| answer.status).map_err(self.read_error("read the bucket's versioning"))
     }
 
-    async fn confirm_owner(&self, receipt: &BucketReceipt) -> Result<(), StorageError> {
-        let refused = || StorageError::Refused { subject: receipt.bucket.clone(), reason: "the bucket belongs to another allocation" };
-        let observed = match self.s3.get_bucket_tagging().bucket(&receipt.bucket).send().await {
-            Err(error) if has_code(&error, "NoSuchTagSet") => return Err(refused()),
-            result => result.map_err(read_error("GetBucketTagging", &receipt.bucket))?,
-        };
-        let expected = receipt.attempt.to_string();
-        observed.tag_set().iter().any(|tag| tag.key() == ALLOCATION && tag.value() == expected).then_some(()).ok_or_else(refused)
-    }
-}
-
-// --- [OBSERVATION]
-
-impl ObjectStorage {
-    pub(crate) async fn object_lock(&self, bucket: &str) -> Result<ObjectLock, StorageError> {
-        match self.s3.get_object_lock_configuration().bucket(bucket).send().await {
-            Ok(answer) => Ok(answer.object_lock_configuration.map_or_default(|configuration| {
-                let retention = configuration.rule().and_then(|rule| rule.default_retention());
-                ObjectLock {
-                    enabled: configuration.object_lock_enabled() == Some(&ObjectLockEnabled::Enabled),
-                    mode: retention.and_then(|value| value.mode()).map(|mode| mode.as_str().to_owned()),
-                    days: retention.and_then(|value| u32::try_from(value.days()?).ok()),
-                    years: retention.and_then(|value| u32::try_from(value.years()?).ok()),
-                }
-            })),
-            Err(error) if has_code(&error, "ObjectLockConfigurationNotFoundError") => Ok(ObjectLock::default()),
-            Err(error) => Err(read_error("GetObjectLockConfiguration", bucket)(error)),
-        }
-    }
-
-    async fn public_access_block(&self, bucket: &str) -> Result<Option<PublicAccessBlock>, StorageError> {
-        match self.s3.get_public_access_block().bucket(bucket).send().await {
-            Ok(answer) => Ok(answer.public_access_block_configuration.map(|block| PublicAccessBlock {
-                block_public_acls: block.block_public_acls(),
-                ignore_public_acls: block.ignore_public_acls(),
-                block_public_policy: block.block_public_policy(),
-                restrict_public_buckets: block.restrict_public_buckets(),
-            })),
-            Err(error) if has_code(&error, "NoSuchPublicAccessBlockConfiguration") => Ok(Some(PublicAccessBlock::OPEN)),
-            Err(error) => Err(read_error("GetPublicAccessBlock", bucket)(error)),
-        }
-    }
-
-    async fn encryption(&self, bucket: &str) -> Result<BTreeSet<String>, StorageError> {
-        match self.s3.get_bucket_encryption().bucket(bucket).send().await {
-            Ok(answer) => Ok(answer
-                .server_side_encryption_configuration
-                .into_iter()
-                .flat_map(|configuration| configuration.rules)
-                .filter_map(|rule| rule.apply_server_side_encryption_by_default.map(|default| default.sse_algorithm().as_str().to_owned()))
-                .collect()),
+    async fn encryption(&self, name: &str) -> Result<BTreeSet<String>, ProviderError> {
+        match self.s3.get_bucket_encryption().bucket(name).send().await {
             Err(error) if has_code(&error, "ServerSideEncryptionConfigurationNotFoundError") => Ok(BTreeSet::new()),
-            Err(error) => Err(read_error("GetBucketEncryption", bucket)(error)),
+            answer => {
+                let rules = answer.map_err(self.read_error("read the bucket's encryption"))?.server_side_encryption_configuration.into_iter().flat_map(|configuration| configuration.rules);
+                Ok(rules.filter_map(|rule| Some(rule.apply_server_side_encryption_by_default?.sse_algorithm.as_str().to_owned())).collect())
+            }
         }
     }
 
-    async fn is_public(&self, bucket: &str) -> Result<Option<bool>, StorageError> {
-        match self.s3.get_bucket_policy_status().bucket(bucket).send().await {
-            Ok(answer) => Ok(answer.policy_status.and_then(|status| status.is_public)),
-            Err(error) if has_code(&error, "NoSuchBucketPolicy") => Ok(Some(false)),
-            Err(error) => Err(read_error("GetBucketPolicyStatus", bucket)(error)),
-        }
+    async fn listed(&self, prefix: Option<&str>) -> Result<Vec<types::Bucket>, ProviderError> {
+        let pages = self.s3.list_buckets().set_prefix(prefix.map(str::to_owned)).into_paginator().items().send();
+        pages.try_collect().await.map_err(self.read_error("list the buckets of the account"))
     }
 
-    async fn versioning(&self, bucket: &str) -> Result<Option<BucketVersioningStatus>, StorageError> {
-        self.s3.get_bucket_versioning().bucket(bucket).send().await.map(|answer| answer.status).map_err(read_error("GetBucketVersioning", bucket))
-    }
-
-    pub async fn observe_bucket(&self, bucket: &str) -> Result<BucketState, StorageError> {
-        let expected = self.region();
-        let head = self.s3.head_bucket().bucket(bucket).send().await.map_err(|error| {
-            let elsewhere = error.raw_response().and_then(|answer| answer.headers().get("x-amz-bucket-region")).zip(expected).is_some_and(|(actual, wanted)| actual != wanted);
-            let operation = if elsewhere { "HeadBucket outside its region" } else { "HeadBucket, which answers alike for a missing bucket and denied access," };
-            read_error(operation, bucket)(error)
-        })?;
-        let (lifecycle, versioning, public_policy, object_lock, public_access_block, encryption) =
-            futures::join!(self.lifecycle(bucket), self.versioning(bucket), self.is_public(bucket), self.object_lock(bucket), self.public_access_block(bucket), self.encryption(bucket),);
-        let region = head.bucket_region;
-        let mut unresolved =
-            expected.zip(region.as_deref()).filter(|(wanted, actual)| wanted != actual).map(|(wanted, actual)| format!("Bucket region is {actual}, expected {wanted}")).into_iter().collect::<Vec<_>>();
-        let (expiration_days, unread) = resolve(lifecycle, &mut unresolved).flatten().as_ref().map_or_default(expiration_days);
-        unresolved.extend(unread.into_iter().map(str::to_owned));
-        Ok(BucketState {
-            region,
-            versioning: resolve(versioning, &mut unresolved).map(|status| status.map_or_else(|| "Unversioned".to_owned(), |status| status.as_str().to_owned())),
-            public_policy: resolve(public_policy, &mut unresolved).flatten(),
-            expiration_days,
-            object_lock: resolve(object_lock, &mut unresolved),
-            public_access_block: resolve(public_access_block, &mut unresolved).flatten(),
-            encryption: resolve(encryption, &mut unresolved).unwrap_or_default(),
-            unresolved,
-        })
+    fn identified(&self, found: Observation<Bucket>, native: &types::Bucket) -> Observation<Bucket> {
+        let created = native.creation_date().filter(|_| self.provider != Provider::Aws).map(ToString::to_string);
+        Observation { identity: Identity { immutable: created.unwrap_or(found.identity.immutable), ..found.identity }, ..found }
     }
 }
 
-fn resolve<T>(answer: Result<T, StorageError>, unresolved: &mut Vec<String>) -> Option<T> {
-    answer.map_err(|error| unresolved.extend((!error.is_unsupported()).then(|| Report::new(error).to_string()))).ok()
+#[async_trait]
+impl Scope for ObjectStorage {
+    fn provider(&self) -> Provider { self.provider }
+
+    fn location(&self) -> &Location { &self.location }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> {
+        let answer = self.s3.list_buckets().max_buckets(1).send().await.map_err(self.read_error("identify the account"))?;
+        Ok(answer.owner.and_then(|owner| owner.id))
+    }
+
+    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
+}
+
+#[async_trait]
+impl Supplier<Bucket> for ObjectStorage {
+    fn list(&self) -> Discovery<'_, Bucket> {
+        let read = async |native: types::Bucket| {
+            let region = Location { region: native.bucket_region.clone(), zone: None };
+            let found = self.at(&region).bucket(native.name().unwrap_or_default()).await?;
+            Ok(found.map(|found| self.identified(found, &native)))
+        };
+        let buckets = stream::once(self.listed(None)).map_ok(move |buckets| stream::iter(buckets).map(read).buffered(CONCURRENT_READS));
+        buckets.try_flatten().try_filter_map(async |found| Ok(found)).boxed()
+    }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        let Lookup::Id(name) = lookup else { return lookup.select(self.provider, self.list()).await };
+        match self.bucket(name).await? {
+            Some(found) if self.provider != Provider::Aws => {
+                let native = self.listed(Some(name)).await?.into_iter().find(|native| native.name() == Some(name));
+                Ok(native.map(|native| self.identified(found, &native)))
+            }
+            found => Ok(found),
+        }
+    }
+
+    fn replay(&self) -> Replay { Replay::Name }
+
+    async fn create(&self, (name, spec): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
+        const CREATE: &str = "create the bucket";
+        let held = |found: Option<Observation<Bucket>>| match found {
+            Some(found) if found.is_owned_by(owner) => Ok(Some(Submission::new(name, None))),
+            Some(_) => Err(self.provider.refuse(name, Refusal::State("the account already has a bucket with the name"))),
+            None => Ok(None),
+        };
+        if let Some(submission) = held(self.bucket(name).await?)? {
+            return Ok(submission);
+        }
+        let is_marked = self.marks();
+        let mark = is_marked.then(|| Tag::builder().key(Owner::KEY).value(owner.to_string()).build()).transpose().map_err(ProviderError::sdk(self.provider, CREATE))?;
+        let region = self.s3.config().region().map(AsRef::as_ref).filter(|region| !matches!(*region, "auto" | "us-east-1"));
+        let configuration = CreateBucketConfiguration::builder().set_location_constraint(region.map(BucketLocationConstraint::from)).set_tags(mark.map(|mark| vec![mark])).build();
+        let request = self.s3.create_bucket().bucket(name).create_bucket_configuration(configuration).set_object_lock_enabled_for_bucket(spec.append_only.then_some(true));
+        match request.set_object_ownership(is_marked.then_some(ObjectOwnership::BucketOwnerEnforced)).send().await {
+            Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_owned_by_you) =>
+                held(self.bucket(name).await?)?.ok_or_else(|| self.write_error(CREATE)(conflict)),
+            Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_exists) => Err(self.read_error(CREATE)(conflict)),
+            answer => answer.map(|_| Submission::new(name, None)).map_err(self.write_error(CREATE)),
+        }
+    }
+
+    fn marks(&self) -> bool { self.provider == Provider::Aws }
+
+    async fn mark(&self, found: &Observation<Bucket>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.at(&found.location).tag(&found.identity.id, Owner::KEY, Some(owner.to_string())).await.map(|()| None)
+    }
+
+    async fn apply(&self, found: &Observation<Bucket>, change: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let storage = self.at(&found.location);
+        for step in planned(found, *change, self.provider)? {
+            storage.change_bucket(&found.identity.id, &step).await?;
+        }
+        Ok(None)
+    }
+
+    async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        const DELETE: &str = "delete the bucket";
+        match self.at(&found.location).s3.delete_bucket().bucket(&found.identity.id).send().await {
+            Err(error) if has_code(&error, "NoSuchBucket") => Ok(None),
+            Err(error) if has_code(&error, "BucketNotEmpty") => Err(self.read_error(DELETE)(error)),
+            answer => answer.map(|_| None).map_err(self.write_error(DELETE)),
+        }
+    }
+}
+
+fn known<T>(setting: &Result<T, ProviderError>, is_needed: bool) -> Result<Option<&T>, Refusal> {
+    match setting {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if !is_unsupported(error) => Err(Refusal::State("a setting of the bucket was not read")),
+        Err(_) if is_needed => Err(Refusal::Unsupported("the store has no such setting")),
+        Err(_) => Ok(None),
+    }
+}
+
+fn planned(found: &Observation<Bucket>, spec: BucketSpec, provider: Provider) -> Result<Vec<BucketChange>, ProviderError> {
+    found.observed.changes(&found.identity.id, Some(spec), provider).map_err(|errors| errors.into_iter().next().unwrap_or_else(|| provider.refuse(&found.identity.id, "its settings conflict")))
 }
