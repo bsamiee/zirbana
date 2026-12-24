@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bollard::models::PortBinding;
 use ipnet::IpNet;
 use itertools::{Either, Itertools};
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use zirbana::app::process::Ready;
 use zirbana::app::{App, Setting};
@@ -257,9 +257,7 @@ impl Connectivity {
         let (values, refused) = requested.into_iter().partition_map(|(app, requested)| {
             let determined = requested.and_then(|candidates| {
                 let hosts = candidates.into_iter().map(|(service, candidates)| self.reached(machine, service, candidates, measured.as_ref().map_err(Arc::clone)?)).collect::<Result<_, _>>()?;
-                let bindings = resolver
-                    .connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)
-                    .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))?;
+                let bindings = resolver.connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)?;
                 let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
                 let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
                 Ok(bindings.into_iter().chain(settings).collect())

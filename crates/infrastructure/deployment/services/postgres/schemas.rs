@@ -12,7 +12,7 @@ use zirbana_placement::services::{Instance, ShareKind};
 use zirbana_postgres::schema::changes::HazardKind;
 use zirbana_postgres::schema::{Declaration, read};
 
-use crate::DriverError;
+use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,7 +44,7 @@ impl SchemaInput {
 pub(crate) struct SchemaInputs(BTreeMap<Name, BTreeMap<Address, Arc<SchemaInput>>>);
 
 impl SchemaInputs {
-    pub(crate) async fn capture<'placement, P: 'placement>(root: &Path, instances: impl IntoIterator<Item = &'placement Instance<P>>, bound: NonZero<usize>) -> (Self, Vec<DriverError>) {
+    pub(crate) async fn capture<'placement, P: 'placement>(root: &Path, instances: impl IntoIterator<Item = &'placement Instance<P>>, bound: NonZero<usize>) -> (Self, Vec<DeploymentError>) {
         let requested = instances
             .into_iter()
             .flat_map(|instance| {
@@ -56,7 +56,7 @@ impl SchemaInputs {
             .collect::<Vec<_>>();
         let folders = requested.iter().map(|&(_, _, sql)| sql.folder.as_path()).collect::<BTreeSet<_>>();
         let (files, failed): (BTreeMap<_, _>, Vec<_>) = stream::iter(folders)
-            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(DriverError::from))
+            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(DeploymentError::from))
             .buffered(bound.get())
             .collect::<Vec<_>>()
             .await

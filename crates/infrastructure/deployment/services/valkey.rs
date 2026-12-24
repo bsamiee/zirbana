@@ -11,7 +11,7 @@ use zirbana_valkey::container::{DATA, Engine, PORT, ServerConfig, Storage};
 
 use super::containers::{ServiceContainer, volume};
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
-use crate::{DriverError, RecordError};
+use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,7 +39,7 @@ impl Service for Valkey {
 
     fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PORT, self.ready())]) }
 
-    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DriverError> {
+    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DeploymentError> {
         let wanted = shares.requests.iter().map(|request| request.share.native_name.as_str()).collect();
         reconcile_users(target, &wanted).await.unwrap_or_else(|failure| vec![failure])
     }
@@ -59,7 +59,7 @@ pub(crate) const fn engine(placed: ServiceEngine) -> Option<Engine> {
     }
 }
 
-async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> Result<Vec<DriverError>, DriverError> {
+async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> Result<Vec<DeploymentError>, DeploymentError> {
     let server = Server::connect(target.stored.port(PORT)?, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;
     let users = target.shares(wanted.iter().copied()).into_iter().map(|user| {
         let password = wanted.contains(user).then(|| target.stored.credential(user, Generated::Password)).transpose()?;
@@ -67,5 +67,5 @@ async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> 
     });
     let (users, unrecorded): (BTreeMap<_, _>, Vec<_>) = users.partition_result();
     let refused = server.reconcile(&users).await.err();
-    Ok(unrecorded.into_iter().map(DriverError::from).chain(refused.into_iter().flatten().map(DriverError::from)).collect())
+    Ok(unrecorded.into_iter().map(DeploymentError::from).chain(refused.into_iter().flatten().map(DeploymentError::from)).collect())
 }

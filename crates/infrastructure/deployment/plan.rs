@@ -1,7 +1,6 @@
 mod saved;
 
 use core::iter;
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use futures::{StreamExt, stream};
@@ -18,18 +17,20 @@ use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::provider::{DnsZone, Store};
 use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
+use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::Hosting;
 use zirbana_registry::{Client, PinnedImage};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
+use crate::accounts::requirements::Scope;
 use crate::application::image::BuildInput;
 use crate::development::{Lifetime, LocalEnvironment};
-use crate::host::{Host, Run, SYSTEM, processors};
-use crate::inventory::{Failure, inputs, inventory};
+use crate::host::{Host, Run, SYSTEM};
+use crate::inventory::inventory;
 use crate::network::Topology;
-use crate::ownership::project;
+use crate::operator::Operator;
 use crate::report::Plan;
 use crate::services::postgres::schemas::SchemaInputs;
 
@@ -55,6 +56,14 @@ impl core::str::FromStr for Target {
 }
 
 impl Target {
+    #[must_use]
+    pub const fn name(&self) -> Option<&Name> {
+        match self {
+            Self::Local => None,
+            Self::Named(name) => Some(name),
+        }
+    }
+
     pub fn environment<'document>(&self, document: &'document Document) -> Result<Option<&'document Environment>, DeploymentError> {
         match self {
             Self::Local => Ok(None),
@@ -80,23 +89,20 @@ impl core::fmt::Debug for Proposal<'_> {
 }
 
 impl<'project> Proposal<'project> {
-    pub async fn prepare(run: &mut Run, document: &'project Document, name: &Name, host: &'project Host, parallel: Option<NonZero<usize>>) -> Result<Self, DeploymentError> {
+    pub async fn prepare(run: &Run, document: &'project Document, name: &Name, host: &'project Host) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        let bound = parallel.map_or_else(processors, Ok)?;
-        let deadline = run.deadline();
-        run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Direct)).await).await
+        run.bounded(async || Box::pin(observe(run, document, named, host, Review::Direct)).await).await
     }
 
     #[must_use]
     pub const fn report(&self) -> &Plan { &self.plan }
 
-    pub async fn apply(self, run: &mut Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
+    pub async fn apply(self, run: &Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
         let (Self { plan, deployment, .. }, promotion) = match self.opening {
             Some(opening) => {
                 let promotion = crate::remote::admit_operators(run, &self.plan, &opening, promotion).await?;
-                let Opening { document, named, host, bound, .. } = opening;
-                let deadline = run.deadline();
-                (run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Direct)).await).await?, promotion)
+                let Opening { operator: Operator { document, host, .. }, named, .. } = opening;
+                (run.bounded(async || Box::pin(observe(run, document, named, host, Review::Direct)).await).await?, promotion)
             }
             None => (self, promotion),
         };
@@ -108,35 +114,35 @@ impl<'project> Proposal<'project> {
 }
 
 pub(crate) struct Opening<'project> {
-    pub document: &'project Document,
+    pub operator: Operator<'project>,
     pub named: &'project Environment,
-    pub host: &'project Host,
-    pub bound: NonZero<usize>,
-    pub held: crate::accounts::Secrets,
-    pub native: bool,
     pub basis: Fingerprint,
 }
 
 pub(crate) struct Deployment<'project> {
-    pub document: &'project Document,
+    pub operator: Operator<'project>,
     pub named: &'project Environment,
-    pub host: &'project Host,
-    pub bound: NonZero<usize>,
     pub execution: Option<Fingerprint>,
     pub input: Option<BuildInput>,
     pub schemas: SchemaInputs,
-    pub native: bool,
     pub basis: Fingerprint,
     pub images: HashMap<Reference, PinnedImage>,
-    pub placement: zirbana_placement::placement::Placement,
-    pub held: crate::accounts::Secrets,
+    pub placement: Placement,
     pub machines: BTreeMap<Name, zirbana_ssh::Client>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn environment<'document>(document: &'document Document, name: &Name) -> Result<&'document Environment, DeploymentError> {
-    document.environment(name).ok_or_else(|| DeploymentError::absent(document, name))
+    document.environment(name).ok_or_else(|| DeploymentError::Undeclared {
+        kind: Kind::Environment,
+        name: name.clone(),
+        held: document.environments.iter().map(|item| item.id.name().clone()).collect(),
+    })
+}
+
+pub(crate) fn placement(document: &Document, named: &Environment) -> Result<Placement<Candidates, Candidates>, DeploymentError> {
+    placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
 }
 
 pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> {
@@ -196,19 +202,13 @@ fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal>
     declared.chain(zones).chain(instances).chain(overrides).chain(registry).chain(backup).chain(state).collect()
 }
 
-async fn observe<'project>(
-    document: &'project Document,
-    named: &'project Environment,
-    host: &'project Host,
-    bound: NonZero<usize>,
-    deadline: Option<std::time::Instant>,
-    review: Review<'_>,
-) -> Result<Proposal<'project>, DeploymentError> {
-    let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
-    let mut placement = zirbana_placement::placement::placed(document, named).map_err(refused)?;
-    let (held, missing, native) = inputs(document, named, &placement, host).await;
-    let accounts = crate::accounts::Accounts::new(&held.names, native);
-    let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
+async fn observe<'project>(run: &Run, document: &'project Document, named: &'project Environment, host: &'project Host, review: Review<'_>) -> Result<Proposal<'project>, DeploymentError> {
+    let bound = run.parallel;
+    let mut placement = placement(document, named)?;
+    let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement)).await?;
+    let missing = core::mem::take(&mut operator.missing);
+    let (accounts, project) = (&operator.accounts, &operator.project);
+    let running = placement.processes.iter().map(|placed| &placed.process.app).collect::<BTreeSet<_>>();
     let apps = document
         .apps
         .iter()
@@ -219,11 +219,11 @@ async fn observe<'project>(
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
-    let registry = Client::new(host.registries(held.docker_auth_config.as_ref()))?;
+    let registry = Client::new(operator.registries())?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
-        inventory(document, named, &placement, &accounts, bound, missing),
+        inventory(document, named, &placement, accounts, bound, missing),
         registry.inspect_all(references),
-        crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
+        crate::remote::access(&operator, named, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
     for error in schema_failures {
@@ -235,7 +235,7 @@ async fn observe<'project>(
         .chain(placement.resources.instances.iter().filter_map(crate::hosted::unsupported))
         .chain(unavailable_options(document, named))
         .chain((named.scheduling == zirbana::environment::Scheduling::Cluster).then(|| Site::from(&named.id).key("scheduling").refuse("K3s deployment is unavailable")));
-    inventory.failures.extend(refusals.map(Failure::Refused));
+    inventory.failures.extend(refusals.map(DeploymentError::from));
     let mut images = HashMap::with_capacity(discovered.len());
     for (reference, answer) in discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()) {
         if let Some(observed) = inventory.settle(&named.id, answer) {
@@ -251,13 +251,12 @@ async fn observe<'project>(
             inventory.settle(instance.address(), selected);
         }
     }
-    let project = project(&document.backend, named.id.name());
-    let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
+    let topology = Topology { backend: &document.backend, environment: named, accounts };
     let (machines, assets, networks) = tokio::join!(
-        inventory.observe_machines(reached, &placement, &project, bound),
+        inventory.observe_machines(reached, &placement, project, bound),
         async {
             match &state {
-                Some(state) => crate::storage::observe(named, &accounts, state, bound).await,
+                Some(state) => crate::storage::observe(named, accounts, state, bound).await,
                 None => Vec::new(),
             }
         },
@@ -266,18 +265,18 @@ async fn observe<'project>(
     inventory.connectivity = networks.into_iter().filter_map(|(name, result)| inventory.settle(Address::from(Segment::Network(name.clone())), result).map(|network| (name, network))).collect();
     inventory.assets = assets.into_iter().filter_map(|(key, found)| inventory.settle(key.clone(), found).map(|resource| (key, resource))).collect();
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
-    let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.contents.volumes), deadline).await;
+    let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.contents.volumes), run.deadline()).await;
     if let Some(accepted) = &assigned {
         inventory.settle(&named.id, crate::ingress::preflight(named, accepted));
         if let Some(state) = &state {
-            inventory.rollout(&project, accepted, &named.postgres, &machines, state, bound).await;
+            inventory.rollout(project, accepted, &named.postgres, &machines, state, bound).await;
             let managed = accepted.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
                 Hosting::Provider(zirbana::hosting::HostedService::DigitaloceanPostgres(provider)) => Some((instance, provider)),
                 _ => None,
             });
             let observed = stream::iter(managed)
                 .map(async |(instance, provider)| {
-                    let change = crate::hosted::Change::observe(&document.backend, named.id.name(), instance, provider, &accounts, state).await;
+                    let change = crate::hosted::Change::observe(&document.backend, named.id.name(), instance, provider, accounts, state).await;
                     (instance, change)
                 })
                 .buffered(bound.get())
@@ -288,7 +287,7 @@ async fn observe<'project>(
     }
     if let Some(state) = &state {
         let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
-        inventory.undeclared = inventory.settle(&named.id, crate::retirement::resources::undeclared(state, named, &hosted, &accounts, &project).await).unwrap_or_default();
+        inventory.undeclared = inventory.settle(&named.id, crate::retirement::resources::undeclared(state, named, &hosted, accounts, project).await).unwrap_or_default();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let input = match &assigned {
@@ -304,7 +303,7 @@ async fn observe<'project>(
     let excluded = !plan.backup_unavailable() && plan.inventory().is_some_and(crate::inventory::Inventory::excludes_operators);
     let (deployment, opening) = match (assigned, state.as_ref().zip(basis)) {
         (Some(chosen), Some((state, basis))) if !plan.partial() => {
-            let mut deployment = Deployment { document, named, host, bound, execution: None, input, schemas, native, basis, images, placement: chosen, held, machines };
+            let mut deployment = Deployment { operator, named, execution: None, input, schemas, basis, images, placement: chosen, machines };
             if !matches!(review, Review::Direct) {
                 plan.executable = Executable::capture(&deployment, &plan, state).await?.map(Box::new);
                 if let Review::Execute(saved) = review {
@@ -313,23 +312,18 @@ async fn observe<'project>(
             }
             (Some(deployment), None)
         }
-        (_, Some((_, basis))) if excluded => (None, Some(Opening { document, named, host, bound, held, native, basis })),
+        (_, Some((_, basis))) if excluded => (None, Some(Opening { operator, named, basis })),
         _ => (None, None),
     };
     Ok(Proposal { plan, deployment, opening })
 }
 
-pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
+pub async fn inspect(run: &Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
     match environment {
-        Target::Local => {
-            let bound = processors()?;
-            run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, bound).await?.plan()).await).await
-        }
+        Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.plan()).await).await,
         Target::Named(name) => {
             let named = self::environment(document, name)?;
-            let deadline = run.deadline();
-            let bound = processors()?;
-            Ok(run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Capture)).await).await?.plan)
+            Ok(run.bounded(async || Box::pin(observe(run, document, named, host, Review::Capture)).await).await?.plan)
         }
     }
 }

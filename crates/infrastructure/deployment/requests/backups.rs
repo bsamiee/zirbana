@@ -6,7 +6,7 @@ use zirbana::reference::{Address, Id, Kind, LOCAL};
 
 use super::{ArchiveId, Effect, Reply, Request, defined};
 use crate::DeploymentError;
-use crate::continuity::{self, BackupError, Database};
+use crate::continuity::{self, Database};
 use crate::host::{Host, Run};
 use crate::plan::Target;
 
@@ -27,10 +27,12 @@ impl Request for BackupCreate {
     const ABOUT: &'static str = "Capture PostgreSQL databases and publish them to the declared backup bucket";
     const EFFECT: Effect = Effect::Create;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        defined(lifetime, host, async |run, definition| match Box::pin(continuity::backup(run, definition.document(), &self.environment, host, self.database.as_ref())).await {
-            Err(DeploymentError::Backup(BackupError::Independent(backups))) => reply.send_partial(backups, |backups| [BackupError::Independent(backups).into()]),
-            backups => reply.send(&backups?),
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let backups = Box::pin(continuity::backup(run, definition.document(), &self.environment, host, self.database.as_ref())).await?;
+            reply.send_partial(backups, |backups| backups.failure())
         })
         .await
     }
@@ -51,7 +53,9 @@ impl Request for BackupList {
     const ABOUT: &'static str = "List archives for the environment, including databases removed from the definition";
     const EFFECT: Effect = Effect::Read;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&continuity::backups(run, definition.document(), &self.environment, host, self.database.as_ref()).await?)).await
     }
 }
@@ -80,7 +84,9 @@ impl Request for BackupTest {
     const ABOUT: &'static str = "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
     const EFFECT: Effect = Effect::Create;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { self.environment.name() }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         match self {
             Self { environment, live: Some(request), instance: None, database: None, archive: None, machine: None } =>
                 defined(lifetime, host, async |run, definition| reply.send(&continuity::recover(run, definition.document(), &environment, host, &request).await?)).await,

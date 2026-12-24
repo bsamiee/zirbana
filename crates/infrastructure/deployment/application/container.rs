@@ -11,6 +11,7 @@ use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::environment::Environment;
+use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, ProcessReference};
@@ -18,7 +19,6 @@ use zirbana_docker::containers::Provenance;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Label, Project};
-use zirbana_placement::PlanError;
 use zirbana_placement::resources::Run;
 use zirbana_registry::PinnedImage;
 
@@ -81,8 +81,11 @@ impl ProcessContainer {
         let app_name = app.id.name();
         let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
         let once = stated.run.is_task();
-        let invalid = |reason: &str| DeploymentError::AppOption { app: app_name.clone(), reason: format!("{reference} {reason}") };
-        let memory = stated.memory.map(|bytes| i64::try_from(bytes.0.get()).map_err(|_| invalid("declares more memory than Docker can represent"))).transpose()?;
+        let invalid = |reason: &str| DeploymentError::Unsupported { target: app_name.clone(), reason: format!("{reference} {reason}") };
+        let memory = stated
+            .memory
+            .map(|bytes| i64::try_from(bytes.0.get()).map_err(|_| Site::from(&app.id).keys(&["processes", process.as_ref(), "memory"]).refuse("exceeds the memory Docker can represent")))
+            .transpose()?;
         let nano_cpus = stated.cpus.map(|cores| i64::from(cores.get()) * 1_000_000_000);
         let device = stated.gpus.map(|devices| {
             let assigned = match mode {
@@ -140,7 +143,7 @@ impl ProcessContainer {
             ..ContainerCreateBody::default()
         };
         let keep = Supervision { start: Start::Manual, restart: if once { Restart::Never } else { Restart::Always }, ready, stop: stated.keep.stop, .. };
-        let container = Container { id: Id::try_from(process.clone()).map_err(PlanError::from)?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
+        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
         let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };
         let pinned = PinnedImage { reference: image.reference.name.clone(), digest: image.reference.digest.clone(), credential: None };
         let mut spec = spec(project, &container, base, daemon.gateway, &pinned, &nev![bridge.clone()])?;

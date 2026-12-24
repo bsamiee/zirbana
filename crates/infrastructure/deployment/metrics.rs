@@ -15,7 +15,6 @@ use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, CONTAINER_NAME
 use serde::Serialize;
 use serde_with::serde_as;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
-use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout_at};
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
@@ -29,14 +28,14 @@ use zirbana_telemetry::signals::resource_metrics;
 
 use self::containers::{ContainerSamples, SampleFailure};
 use self::endpoints::EndpointSample;
-use crate::host::paths::EngineHome;
-use crate::host::{Host, Run, processors};
-use crate::machines::connections::Connections;
+use crate::DeploymentError;
+use crate::accounts::requirements::Scope;
+use crate::host::{Host, Run};
 use crate::observation::telemetry::APPLICATION;
+use crate::operator::Operator;
 use crate::plan::Target;
 use crate::report::outcomes::Outcome;
-use crate::state::local;
-use crate::{DeploymentError, DriverError, inventory, remote};
+use crate::state::Snapshot;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -184,12 +183,12 @@ impl Sampling {
 
     async fn within<T, E>(&self, operation: &'static str, work: impl Future<Output = Result<T, E>>) -> Result<T, DeploymentError>
     where DeploymentError: From<E> {
-        Ok(timeout_at(self.deadline(), work).await.map_err(|source| CollectionError { operation, source })??)
+        Ok(timeout_at(self.deadline(), work).await.map_err(|source| DeploymentError::Elapsed { operation, source })??)
     }
 
     async fn slot(&self) -> Result<SemaphorePermit<'_>, DeploymentError> {
         let waiting = OptionFuture::from(self.until.map(|until| timeout_at(until, self.slots.acquire()))).await.transpose();
-        let waited = waiting.map_err(|source| CollectionError { operation: "acquire a container sampling slot", source })?;
+        let waited = waiting.map_err(|source| DeploymentError::Elapsed { operation: "acquire a container sampling slot", source })?;
         let slot = match waited {
             Some(slot) => slot,
             None => self.slots.acquire().await,
@@ -198,76 +197,61 @@ impl Sampling {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("metrics deadline elapsed while attempting to {operation}")]
-pub struct CollectionError {
-    operation: &'static str,
-    source: Elapsed,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: &Host) -> Result<Collection, DeploymentError> {
-    let parallel = processors()?;
-    let sampling = Sampling { parallel, slots: Semaphore::new(parallel.get()), until: run.deadline().map(Instant::from_std) };
+pub async fn collect(run: &Run, document: &Document, target: &Target, host: &Host) -> Result<Collection, DeploymentError> {
+    let unlimited = run.unlimited();
+    let sampling = Sampling { parallel: run.parallel, slots: Semaphore::new(run.parallel.get()), until: run.deadline() };
     let namespace = document.backend.clone();
-    run.interruptible(async || match target.environment(document)? {
-        Some(environment) => {
-            let (machines, prometheus) = tokio::join!(remote_machines(document, environment, host, &sampling), endpoints::sample(document, environment, &sampling));
-            Ok(Collection { namespace, environment: environment.id.name().clone(), machines, prometheus })
-        }
-        None => {
-            let environment = literal!(Name, LOCAL);
-            let machines = BTreeMap::from([(environment.clone(), Box::pin(local_machine(document, host, &sampling)).await?)]);
-            Ok(Collection { namespace, environment, machines, prometheus: Vec::new() })
-        }
-    })
-    .await
+    unlimited
+        .bounded(async || match target.environment(document)? {
+            Some(environment) => {
+                let (machines, prometheus) = tokio::join!(remote_machines(&unlimited, document, environment, host, &sampling), endpoints::sample(document, environment, &sampling));
+                Ok(Collection { namespace, environment: environment.id.name().clone(), machines, prometheus })
+            }
+            None => {
+                let environment = literal!(Name, LOCAL);
+                let machines = BTreeMap::from([(environment.clone(), Box::pin(local_machine(&unlimited, document, host, &sampling)).await?)]);
+                Ok(Collection { namespace, environment, machines, prometheus: Vec::new() })
+            }
+        })
+        .await
 }
 
-async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {
-    let project = crate::ownership::checkout(&document.backend, &host.root);
-    let (docker, stored, observed) = tokio::join!(
-        sampling.within("reach local Docker", crate::development::guest::reached(EngineHome::User(&host.home))),
-        sampling.within("read local service placements", local(host, &project, &document.backend)),
-        facts::Host::observe(&Machine::Local),
-    );
-    let docker = docker?;
-    let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok().map(|state| &state.contents.record), sampling).await?;
-    containers.failures.extend(stored.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
-    Ok(MachineSample { containers: Ok(containers), host: Some(observed.map_err(DeploymentError::from).map(HostSample::from)) })
+async fn local_machine(run: &Run, document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {
+    let operator = Operator::open(run, document, None, host, Scope::Access).await?;
+    let absent = Snapshot::default();
+    let (docker, state, observed) =
+        tokio::join!(sampling.within("reach local Docker", operator.docker(None, &absent)), sampling.within("read local service placements", operator.state()), facts::Host::observe(&Machine::Local),);
+    let mut containers = ContainerSamples::observe(&docker?, &operator.project, state.as_ref().ok().map(|state| &state.contents.record), sampling).await?;
+    containers.failures.extend(state.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
+    Ok(MachineSample { containers: Ok(containers), host: Some(observed.map(HostSample::from).map_err(DeploymentError::from)) })
 }
 
-async fn remote_machines(document: &Document, environment: &Environment, controller: &Host, sampling: &Sampling) -> BTreeMap<Name, MachineSample> {
+async fn remote_machines(run: &Run, document: &Document, environment: &Environment, controller: &Host, sampling: &Sampling) -> BTreeMap<Name, MachineSample> {
     let access = async {
-        let (held, native) = inventory::access_inputs(document, environment, controller).await;
-        let storage = remote::environment_store(document, controller, &held).await?;
-        let state = storage.read(environment.id.name()).await?;
-        let accounts = crate::accounts::Accounts::new(&held.names, native);
-        Ok::<_, DeploymentError>((held.names, accounts, state))
+        let operator = Operator::open(run, document, Some(environment), controller, Scope::Access).await?;
+        let state = operator.state().await?;
+        Ok::<_, DeploymentError>((operator, state))
     };
     let access = Box::pin(sampling.within("read machine access inputs", access)).await.map_err(Arc::new);
-    let project = crate::ownership::project(&document.backend, environment.id.name());
-    let connections = access.as_ref().map(|(names, accounts, state)| (Connections::new(&controller.home, &project, environment, accounts, names), state));
+    let access = access.as_ref().map(|(operator, state)| (operator, operator.connections(environment), state));
     let sampled = stream::iter(&environment.machines).map(async |machine| {
         let name = machine.id.name();
         let reached = async {
-            if !machine.uses_ssh() {
-                return Err(Arc::new(DeploymentError::Unsupported { target: name.clone(), reason: format!("{} has no SSH transport for Docker metrics", machine.capacity) }));
-            }
-            let (connections, state) = connections.as_ref().map_err(|error| Arc::clone(error))?;
-            let reachable = Box::pin(sampling.within("reach machine", remote::server::observe(connections, machine, state))).await.map_err(Arc::new)?;
-            Ok((reachable.connected(name).map_err(Arc::new)?, &state.contents.record))
+            let (operator, connections, state) = access.as_ref().map_err(|error| Arc::clone(error))?;
+            let connection = Box::pin(sampling.within("reach machine", connections.client(machine, state))).await.map_err(Arc::new)?;
+            Ok((connection, &operator.project, &state.contents.record))
         };
         let sample = match Box::pin(reached).await {
             Err(error) => MachineSample { containers: Err(error), host: None },
-            Ok((connection, record)) => {
+            Ok((connection, project, record)) => {
                 let containers = async {
                     let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection))?;
-                    ContainerSamples::observe(&docker, &project, Some(record), sampling).await
+                    ContainerSamples::observe(&docker, project, Some(record), sampling).await
                 };
                 let sampled = connection.clone().into();
-                let host = async { sampling.within("sample machine host", async { facts::Host::observe(&sampled).await.map_err(DriverError::from) }).await.map(HostSample::from) };
+                let host = async { sampling.within("sample machine host", async { facts::Host::observe(&sampled).await.map_err(DeploymentError::from) }).await.map(HostSample::from) };
                 let (containers, host) = tokio::join!(containers, host);
                 MachineSample { containers: containers.map_err(Arc::new), host: Some(host) }
             }

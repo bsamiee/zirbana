@@ -1,4 +1,3 @@
-use core::fmt;
 use core::future::pending;
 use core::num::NonZero;
 use std::collections::btree_map::Entry;
@@ -7,7 +6,6 @@ use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use sqlx::postgres::PgConnectOptions;
@@ -27,18 +25,31 @@ use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind, resource_name};
 use zirbana_postgres::Endpoints;
 
+use crate::DeploymentError;
+use crate::continuity::schedule::{self, Scheduled};
+use crate::continuity::{Backups, Database};
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::services::ServiceTarget;
 use crate::services::postgres::recorded_roles;
-use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub const VARIABLE: &str = "ZIRBANA_OUTBOX_RELAY";
+pub const VARIABLE: &str = "ZIRBANA_MAINTENANCE";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Duty {
+    Relay(Vec<Binding>),
+    Archive(Box<Scheduled>),
+}
+
+impl Duty {
+    pub(crate) fn command() -> Vec<String> { ["internal", "maintain"].map(str::to_owned).into() }
+}
 
 #[derive(Debug)]
 pub(crate) struct Routes {
@@ -46,18 +57,8 @@ pub(crate) struct Routes {
     postgres: BTreeSet<Name>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Database {
-    instance: Name,
-    name: String,
-}
-
-impl fmt::Display for Database {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}/{}", self.instance, self.name) }
-}
-
 #[derive(Deserialize, Serialize)]
-struct Binding {
+pub(crate) struct Binding {
     port: NonZero<u16>,
     database: String,
     #[serde(serialize_with = "expose")]
@@ -66,7 +67,7 @@ struct Binding {
 }
 
 impl Binding {
-    fn options(&self) -> Result<PgConnectOptions, DriverError> {
+    fn options(&self) -> Result<PgConnectOptions, DeploymentError> {
         let role = engine_role(&self.database, EngineRole::Mover);
         Ok(Endpoints { server: self.port, administrator: &role, superuser: false, password: &self.password, .. }.options(&self.database)?)
     }
@@ -115,12 +116,12 @@ async fn observed<'record>(
     (docker, project): (&Docker, &Project),
     databases: impl Iterator<Item = (InstanceRecord<'record>, Vec<String>)>,
     bound: NonZero<usize>,
-) -> Result<BTreeMap<Database, RelayWork>, DriverError> {
+) -> Result<BTreeMap<Database, RelayWork>, DeploymentError> {
     let read = async |(stored, names)| relay_work(ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints, stored.name, names).await;
     Ok(stream::iter(databases).map(read).buffered(bound.get()).try_collect::<Vec<_>>().await?.into_iter().flatten().collect())
 }
 
-async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, RelayWork)>, DriverError> {
+async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, RelayWork)>, DeploymentError> {
     let schema = Schema::default();
     let mut observed = Vec::new();
     for name in databases {
@@ -131,7 +132,7 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
         .await;
         match found {
             Ok(Ok(work)) => observed.extend(work.map(|work| (Database { instance: instance.clone(), name }, work))),
-            Ok(Err(source)) => return Err(DriverError::Queues { database: name, source }),
+            Ok(Err(source)) => return Err(DeploymentError::Queues { database: name, source }),
             Err(source) if source.code() == Some("3D000") => {}
             Err(source) => return Err(source.into()),
         }
@@ -268,13 +269,13 @@ impl Routes {
             return Ok(None);
         }
         let executable = EngineHome::System.path(Location::Engine { version });
-        let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse().map_err(PlanError::from)?;
-        let work = serde_json::to_string(&encoded)?;
+        let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse()?;
+        let work = serde_json::to_string(&Duty::Relay(encoded))?;
         let values =
             [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(PlanError::from)).collect::<Result<_, _>>()?;
         let daemon = Daemon {
-            id: Id::parse_name(OUTBOX_RELAY).map_err(PlanError::from)?,
-            command: CommandLine { program, arguments: vec!["internal".to_owned(), OUTBOX_RELAY.to_owned()] },
+            id: Id::parse_name(OUTBOX_RELAY)?,
+            command: CommandLine { program, arguments: Duty::command() },
             scope: Scope::System,
             env: values,
             keep: Supervision { start: Start::Boot, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, .. },
@@ -288,13 +289,13 @@ impl Routes {
 // --- [RELAYS]
 
 async fn relays(bindings: &[Binding]) -> Result<RelayGroup<String>, DeploymentError> {
-    let opened = bindings.iter().map(|binding| Ok(((binding.port, binding.database.as_str()), binding.options()?))).collect::<Result<BTreeMap<_, _>, DriverError>>()?;
+    let opened = bindings.iter().map(|binding| Ok(((binding.port, binding.database.as_str()), binding.options()?))).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
     let load =
         |port: NonZero<u16>, name: &str| opened.get(&(port, name)).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("PostgreSQL work has no database {name} on port {port}")));
     let mut group = RelayGroup::default();
     for Binding { port, database, homes, .. } in bindings {
         let relay = homes.iter().try_fold(OutboxRelay::new(load(*port, database)?, Schema::default()), |relay, home| {
-            let refused = |source| DriverError::Queues { database: database.clone(), source };
+            let refused = |source| DeploymentError::Queues { database: database.clone(), source };
             relay.with_destination(load(home.port, &home.database)?, Schema::default(), home.queues.iter().map(String::as_str)).map_err(refused)
         })?;
         group.start(format!("{database} on port {port}"), relay).await;
@@ -303,12 +304,19 @@ async fn relays(bindings: &[Binding]) -> Result<RelayGroup<String>, DeploymentEr
 }
 
 pub(crate) async fn finish<T>(relays: RelayGroup<String>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let failures = relays.close().await.into_iter().map(|((_, database), source)| DriverError::Queues { database, source }).collect();
-    DeploymentError::cleaned(result, NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors))))
+    let failures = relays.close().await.into_iter().map(|((_, database), source)| DeploymentError::Queues { database, source });
+    DeploymentError::cleaned(result, DeploymentError::all(failures))
 }
 
-pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<(), DeploymentError> {
-    let relays = relays(&zirbana::decoding::read::<Vec<Binding>>(encoded.as_bytes())?).await?;
-    let result = lifetime.held(async || pending().await).await;
-    finish(relays, result).await
+// --- [MAINTENANCE]
+
+pub async fn maintain(run: &Run, encoded: &str) -> Result<Option<Backups>, DeploymentError> {
+    match zirbana::decoding::read(encoded.as_bytes())? {
+        Duty::Relay(bindings) => {
+            let relays = relays(&bindings).await?;
+            let result = run.held(async || pending().await).await;
+            finish(relays, result).await.map(|()| None)
+        }
+        Duty::Archive(scheduled) => schedule::run(run, *scheduled).await.map(Some),
+    }
 }

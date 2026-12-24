@@ -21,15 +21,14 @@ use tokio::time::timeout;
 use zirbana_configuration::Target;
 use zirbana_deployment::host::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
+use zirbana_deployment::ownership::{NAMESPACE, labelled};
 use zirbana_docker::{Docker, Label};
 use zirbana_leases::Client;
 use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 
 use super::server::sqlstate;
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::{home, removed, session};
+use crate::support::{home, own_home, removed, session};
 
 const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
 const DEADLINE: Duration = Duration::from_secs(90);
@@ -159,8 +158,7 @@ async fn presence(connection: &mut PgConnection, names: &Values) -> Result<(bool
 async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releases_the_server() -> Result<(), Box<dyn Error>> {
     let home = home()?;
     let docker = local_docker().await?;
-    let scope = home_identity(EngineHome::User(home.path()))?;
-    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
+    let scope = own_home(&docker, home.path())?;
     let mut session = session(home.path()).await?;
     let app = tempfile::tempdir()?;
     fs_err::tokio::create_dir_all(app.path().join("sql")).await?;
@@ -239,7 +237,7 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     removed(&docker, servers.into_values().collect()).await?;
     assert!(listed(&docker, &scope, label.as_ref()).await?.is_empty());
     timeout(DEADLINE, session.wait()).await??.exit_ok()?;
-    Ok(cleanup.closed().await?)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -297,8 +295,7 @@ await lines.next();
 ";
     let home = home()?;
     let docker = local_docker().await?;
-    let scope = home_identity(EngineHome::User(home.path()))?;
-    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
+    own_home(&docker, home.path())?;
     let project = tempfile::tempdir()?;
     let mut command = match target {
         Target::Python => {
@@ -358,15 +355,14 @@ await lines.next();
     drop(console);
     timeout(DEADLINE, test.wait()).await??.exit_ok()?;
     timeout(DEADLINE, session.wait()).await??.exit_ok()?;
-    Ok(cleanup.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_shared_fixture_replaces_its_missing_pooler_while_the_database_stays_live() -> Result<(), Box<dyn Error>> {
     let home = home()?;
     let docker = local_docker().await?;
-    let scope = home_identity(EngineHome::User(home.path()))?;
-    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
+    let scope = own_home(&docker, home.path())?;
     let mut session = session(home.path()).await?;
     let app = tempfile::tempdir()?;
     let (mut attached, label) = Attached::start(home.path(), app.path(), 0).await?;
@@ -407,5 +403,5 @@ async fn a_shared_fixture_replaces_its_missing_pooler_while_the_database_stays_l
     attached.close().await?;
     removed(&docker, after.into_values().collect()).await?;
     timeout(DEADLINE, session.wait()).await??.exit_ok()?;
-    Ok(cleanup.closed().await?)
+    Ok(())
 }

@@ -21,11 +21,11 @@ use zirbana_postgres::statistics::ServerSample as PostgresSample;
 use zirbana_valkey::ServerSample as ValkeySample;
 
 use super::Sampling;
+use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::record::{InstanceRecord, Record};
 use crate::report::outcomes::ErrorReport;
 use crate::services::ServiceTarget;
-use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -162,13 +162,13 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     (Some((id.clone(), ContainerSample { name, application, postgres, redis, pooler, status })), failures)
 }
 
-async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DriverError> {
+async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DeploymentError> {
     let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
     let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
     Ok(ValkeySample::from_info(core::str::from_utf8(&output).map_err(io::Error::other)?, Timestamp::now()))
 }
 
-async fn pool_sample(target: ServiceTarget<'_>) -> Result<Option<PoolerSample>, DriverError> {
+async fn pool_sample(target: ServiceTarget<'_>) -> Result<Option<PoolerSample>, DeploymentError> {
     Ok(target.postgres()?.endpoints.with_pooler(async |connection| PoolerSample::observe(connection).await).await?)
 }
 

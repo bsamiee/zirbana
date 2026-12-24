@@ -23,16 +23,15 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_placement::catalog::{ServiceEngine, ports};
 use zirbana_placement::resources::resolved;
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::unique;
+use crate::support::{own_project, unique};
 
 #[tokio::test]
 async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, home) = (local_docker().await?, tempfile::tempdir()?);
     let backend = Name::try_new(unique("host-renew"))?;
     let project = project(&backend, &Name::try_new("local")?);
-    let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+    own_project(&docker, &project.to_string())?;
     let engine = ServiceEngine::Valkey;
     let image = pinned(engine.image());
     let [port] = ports(engine) else { return Err(io::Error::other("Valkey must have one service listener").into()) };
@@ -43,7 +42,7 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
     let now = Timestamp::now();
     let original = now.checked_add(1.hour())?;
     let window = Duration::from_secs(30);
-    let result = Box::pin(async {
+    Box::pin(async {
         let gateway = docker.daemon().await?.gateway;
         let apply = async |revision: &str, instant: Timestamp, records: &BTreeMap<String, Deadline>| {
             let declaration = json!({
@@ -138,9 +137,5 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
         assert_eq!(labelled(second.labels.as_ref(), Label::Deadline).map(str::parse).transpose()?, Some(extended), "replacement keeps the renewed deadline instead of extending it");
         Ok::<_, Box<dyn core::error::Error>>(())
     })
-    .await;
-    let cleaned = cleanup.closed().await;
-    result?;
-    cleaned?;
-    Ok(())
+    .await
 }

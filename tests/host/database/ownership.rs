@@ -2,17 +2,16 @@ use core::assert_matches;
 use core::error::Error;
 use std::collections::{BTreeSet, HashSet};
 
-use nonempty_collections::NEVec;
 use serde_json::json;
 use sqlx::postgres::types::Oid;
 use sqlx::{Connection, FromRow, PgConnection};
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana_deployment::DriverError;
+use zirbana_deployment::DeploymentError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::changes::HazardKind;
 
 use super::server::login;
-use crate::support::services::{LocalServices, driver, endpoints, shared};
+use crate::support::services::{LocalServices, deployment_failure, endpoints, shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -130,11 +129,11 @@ async fn app_rows(admin: &mut PgConnection) -> Result<Vec<(i64, String)>, sqlx::
 async fn approval_drops_only_the_app_tables_named_in_its_review() -> Result<(), Box<dyn Error>> {
     let (case, mut admin, before) = partitioned().await?;
     let zone = r#"ALTER TABLE "Fleet"."Trips" ADD COLUMN zone int NOT NULL DEFAULT 3;"#;
-    let review = driver(declare(&case, &[MANAGED, zone, APP], &[]).await);
+    let review = deployment_failure(declare(&case, &[MANAGED, zone, APP], &[]).await);
     let named = ["fleet.trips_p10", "public.q_upload receipts", "public.template_fleet_trips"].map(|path| (HazardKind::DropTable, path));
     assert_matches!(
-        review.as_ref().map(NEVec::split_first),
-        Some((DriverError::Postgres(PostgresError::Hazards { database, hazards }), []))
+        review,
+        Some(DeploymentError::Postgres(PostgresError::Hazards { database, hazards }))
             if database == DATABASE && hazards.iter().map(|hazard| (hazard.kind, hazard.path.as_str())).collect::<BTreeSet<_>>() == BTreeSet::from(named)
     );
     before.assert_withdrawn(&Snapshot::read(&mut admin).await?, []);
@@ -145,16 +144,16 @@ async fn approval_drops_only_the_app_tables_named_in_its_review() -> Result<(), 
     let zones = sqlx::query_as::<_, (i64, i32)>(r#"SELECT n, zone FROM "Fleet"."Trips" ORDER BY n"#).fetch_all(&mut admin).await?;
     assert_eq!(zones, [(13, 3), (700, 3)], "the declared column reaches both managed partitions");
     admin.close().await?;
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
 async fn withdrawing_both_parents_is_refused_until_the_managed_parent_returns() -> Result<(), Box<dyn Error>> {
     let (case, mut admin, before) = partitioned().await?;
-    let refused = driver(declare(&case, &[NAMESAKES], &[HazardKind::DropTable]).await);
+    let refused = deployment_failure(declare(&case, &[NAMESAKES], &[HazardKind::DropTable]).await);
     assert_matches!(
-        refused.as_ref().map(NEVec::split_first),
-        Some((DriverError::Postgres(PostgresError::Refused { subject, reason }), []))
+        refused,
+        Some(DeploymentError::Postgres(PostgresError::Refused { subject, reason }))
             if subject == "database `transit_db`" && reason.contains("Fleet.Trips")
     );
     before.assert_withdrawn(&Snapshot::read(&mut admin).await?, []);
@@ -162,5 +161,5 @@ async fn withdrawing_both_parents_is_refused_until_the_managed_parent_returns() 
     declare(&case, &[MANAGED, NAMESAKES], &[HazardKind::DropTable]).await?;
     before.assert_withdrawn(&Snapshot::read(&mut admin).await?, ["fleet.trips", "fleet.trips_default", "fleet.trips_p10"]);
     admin.close().await?;
-    Ok(case.closed().await?)
+    Ok(())
 }

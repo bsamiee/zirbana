@@ -22,9 +22,9 @@ use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 use zirbana_registry::PinnedImage;
 
 use super::traefik::listeners;
+use crate::DeploymentError;
 use crate::containers::spec;
 use crate::ownership::{NAMESPACE, WorkloadLabel, unit_name};
-use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -95,7 +95,7 @@ pub(crate) fn specs(
                 Definition::Described(containers) => containers.into_iter().map(|container| unit(&name, category, ports, container)).partition_result(),
                 Definition::Specified(containers) => containers.into_iter().map(|spec| specified(&name, spec)).partition_result(),
             };
-            failures.extend(refused.into_iter().map(DriverError::from));
+            failures.extend(refused.into_iter().map(DeploymentError::from));
             (name, engine, image, units)
         })
         .collect::<Vec<_>>();
@@ -108,8 +108,8 @@ pub(crate) fn specs(
     });
     let clashes: Vec<Refusal> =
         iter::chain(repeated(claims, |alias| format!("another container is named `{alias}`")), repeated(listening, |port| format!("port {port} is recorded for more than one container"))).collect();
-    failures.extend(NEVec::try_from_vec(clashes).map(|refusals| DriverError::from(PlanError::Refused(refusals))));
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
+    failures.extend(NEVec::try_from_vec(clashes).map(|refusals| DeploymentError::from(PlanError::Refused(refusals))));
+    DeploymentError::all(failures)?;
     let fronts = units
         .iter()
         .filter_map(|&(name, unit)| match unit.exposure {
@@ -132,7 +132,7 @@ pub(crate) fn specs(
             Either::Left(container) => container,
             Either::Right(ContainerSpec { body, probe, uploads, .. }) => {
                 let labels = (alias == *instance).then(label).into_iter().collect();
-                let row = Container { id: Id::try_from(alias).map_err(PlanError::from)?, image: (), lifetime, keep: Supervision { start: Start::Manual, restart, ready: None, .. }, on: (), .. };
+                let row = Container { id: Id::try_from(alias)?, image: (), lifetime, keep: Supervision { start: Start::Manual, restart, ready: None, .. }, on: (), .. };
                 let body = ContainerCreateBody { labels: Some(labels), ..body };
                 return Ok(ContainerSpec { started: true, probe, uploads, ..spec(&project, &row, body, daemon.gateway, image, &nev![shared.clone()])? });
             }
@@ -164,7 +164,7 @@ pub(crate) fn specs(
             ..ContainerCreateBody::default()
         };
         let keep = Supervision { start: Start::Manual, restart, ready: Some(ready), stop, .. };
-        let row = Container { id: Id::try_from(alias).map_err(PlanError::from)?, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
+        let row = Container { id: Id::try_from(alias)?, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
         Ok(ContainerSpec { started: true, uploads, ..spec(&project, &row, base, daemon.gateway, image, &networks)? })
     };
     let (assembled, errors): (Vec<_>, Vec<_>) = services

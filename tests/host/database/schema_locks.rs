@@ -7,7 +7,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use tokio::time::{interval, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana_deployment::{DeploymentError, DriverError};
+use zirbana_deployment::DeploymentError;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects, is_current, reconcile};
@@ -91,13 +91,9 @@ async fn an_expired_lock_wait_keeps_the_committed_changes_and_the_next_apply_fin
     let mut holder = pool.begin().await?;
     sqlx::raw_sql(blocker).execute(&mut *holder).await?;
     let failure = timeout(BACKSTOP, apply(&case, budget)).await?.err().ok_or("apply succeeded while blocked")?.downcast::<DeploymentError>()?;
-    let failures = match *failure {
-        DeploymentError::Driver(errors) => Ok(errors),
-        other => Err(other),
-    }?;
     assert_matches!(
-        failures.split_first(),
-        (DriverError::Postgres(refused @ PostgresError::SchemaApply { database, statement, .. }), []) if database == DATABASE && statement.contains(blocked) && refused.code() == Some("55P03"),
+        &*failure,
+        DeploymentError::Postgres(refused @ PostgresError::SchemaApply { database, statement, .. }) if database == DATABASE && statement.contains(blocked) && refused.code() == Some("55P03"),
         "{blocker} with a {budget} lock timeout"
     );
     assert_eq!(indexes(&pool, "orders.line").await?, interrupted, "state after {blocker} interrupted apply");
@@ -109,7 +105,7 @@ async fn an_expired_lock_wait_keeps_the_committed_changes_and_the_next_apply_fin
     let recovered = paid().fetch_one(&pool).await?;
     assert_eq!(completed, is_committed.then_some(recovered), "retry must preserve the completed column after {blocker}");
     assert_orders(&pool, &["bolt", "nut"]).await?;
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -138,7 +134,7 @@ async fn a_lock_released_within_the_budget_lets_the_same_apply_finish() -> Resul
     writer.commit().await?;
     applying.await??;
     assert_orders(&pool, &["bolt", "nut", "washer"]).await?;
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[rstest]

@@ -109,18 +109,17 @@ impl Session {
         command: &'static str,
         Scope { directory, within }: Scope,
         token: CancellationToken,
-        work: impl AsyncFnOnce(&mut Run, &Host) -> Result<T, DeploymentError>,
+        work: impl AsyncFnOnce(&Run, &Host) -> Result<T, DeploymentError>,
     ) -> Result<T, DeploymentError> {
         let State { host, within: limit, .. } = self.0.as_ref();
         let started = Timestamp::now();
-        let mut run = Run::new(command, started).with_cancellation(token);
-        run.bound(within.into_iter().chain(*limit).min());
+        let run = Run::new(command, started).with_cancellation(token).within(within).within(*limit);
         let root = match directory {
             Some(path) => run.bounded(async || fs_err::tokio::canonicalize(host.root.join(path)).await.map_err(DeploymentError::from)).await?,
             None => host.root.clone(),
         };
         let host = Host { root, started, ..host.clone() };
-        work(&mut run, &host).await
+        work(&run, &host).await
     }
 
     pub(crate) async fn call(
@@ -128,7 +127,7 @@ impl Session {
         context: RequestContext<RoleServer>,
         (command, background): (&'static str, bool),
         scope: Scope,
-        work: impl AsyncFnOnce(&mut Run, &Host) -> Result<Answer, DeploymentError> + 'static,
+        work: impl AsyncFnOnce(&Run, &Host) -> Result<Answer, DeploymentError> + 'static,
     ) -> Result<CallToolResponse, ErrorData> {
         let stop = self.0.stopped.child_token();
         let limit = scope.within.into_iter().chain(self.0.within).min();

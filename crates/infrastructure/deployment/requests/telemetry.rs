@@ -30,8 +30,8 @@ use zirbana_telemetry::storage::{self, QueryKind, Severity};
 use zirbana_telemetry::{Signal, TelemetryStore};
 
 use super::{Effect, HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
-use crate::host::{Host, Run, processors};
-use crate::observation::{self, Failure, queries};
+use crate::host::{Host, Run};
+use crate::observation::{self, queries};
 use crate::{DeploymentError, metrics, plan};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,7 +58,9 @@ impl Request for Metrics {
     const ABOUT: &'static str = "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
     const EFFECT: Effect = Effect::Change;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { self.environment.name() }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { environment, otlp, retain, history } = self;
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
@@ -66,7 +68,7 @@ impl Request for Metrics {
             let sent = reply.send(&sampled);
             let publishing = (retain || otlp).then(|| observation::publish(run, &sampled, document, &environment, observation::history_path(host, history), otlp));
             let published = OptionFuture::from(publishing).await.unwrap_or(Ok(()));
-            DeploymentError::all([sent, published].into_iter().filter_map(Result::err).chain(sampled.has_failures().then_some(DeploymentError::PartialMetrics)))
+            DeploymentError::all([sent, published].into_iter().filter_map(Result::err).chain(sampled.has_failures().then_some(DeploymentError::Unresolved("metric samples"))))
         })
         .await
     }
@@ -98,10 +100,12 @@ impl Request for Cost {
     const ABOUT: &'static str = "Report provider catalog tariffs and optional account billing evidence";
     const EFFECT: Effect = Effect::Read;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let (target, dates) = (plan::Target::Named(self.environment), self.billed.map(|BillingPeriod { from, until }| from..until));
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        let dates = self.billed.map(|BillingPeriod { from, until }| from..until);
         defined(lifetime, host, async |run, definition| {
-            let costs = run.bounded(async || observation::cost::read(definition.document(), &target, host, processors()?, dates).await).await?;
+            let costs = run.bounded(async || observation::cost::read(run, definition.document(), &self.environment, host, dates).await).await?;
             reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
         })
         .await
@@ -126,12 +130,14 @@ impl Request for ReleaseImport {
     const ABOUT: &'static str = "Import recorded release operations from a named environment into observation history";
     const EFFECT: Effect = Effect::Change;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let store = TelemetryStore::new(&observation::history_path(host, self.history));
             let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
             let partial = imported.exported.as_ref().is_some_and(|export| !export.is_complete());
-            reply.send_partial(imported, |_| partial.then(|| Failure::PartialExport.into()))
+            reply.send_partial(imported, |_| partial.then(|| DeploymentError::Unresolved("telemetry exports")))
         })
         .await
     }
@@ -198,7 +204,7 @@ impl Request for Query {
     const ABOUT: &'static str = "Read retained OpenTelemetry evidence or project a service or error report";
     const EFFECT: Effect = Effect::ReadLocal;
 
-    async fn answer(self, run: &mut Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { kind, signal, history, since, until, namespace, environment, service, host, deployment, trace, severity, contains, metric, step, before, limit, baseline } = self;
         let filter = storage::Query {
             signal,
@@ -261,7 +267,7 @@ impl Request for Probe {
     const ABOUT: &'static str = "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
     const EFFECT: Effect = Effect::Change;
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = self;
         let is_http = method.is_some() || !headers.is_empty() || expect_from.is_some() || expect_to.is_some();
         let target = match Target::try_from(endpoint)? {
@@ -292,7 +298,7 @@ impl Request for Probe {
             })
             .await
         } else {
-            run.bounded(async || record(probe.check().await).await?.ok_or_else(|| Failure::ProbeUnavailable.into())).await
+            run.bounded(async || record(probe.check().await).await?.ok_or_else(|| DeploymentError::ProbeUnavailable)).await
         }
     }
 }
@@ -336,7 +342,7 @@ impl Request for Objective {
     const ABOUT: &'static str = "Evaluate a service level objective against stored independent probes";
     const EFFECT: Effect = Effect::Change;
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, target, window, until, alerts, webhook, webhook_timeout } = self;
         let objective = ServiceLevelObjective::new(target, window.into(), identity.every.into(), alerts)?;
         let webhook = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
@@ -352,7 +358,7 @@ impl Request for Objective {
                 }
                 None => Vec::new(),
             };
-            DeploymentError::all(sent.into_iter().chain(undelivered.into_iter().map(|(alert, source)| Failure::Notification { alert, source }.into())))
+            DeploymentError::all(sent.into_iter().chain(undelivered.into_iter().map(|(alert, source)| DeploymentError::Notification { alert: Box::new(alert), source })))
         })
         .await
     }
@@ -387,7 +393,7 @@ impl Request for Retention {
     const ABOUT: &'static str = "Show or change how long the observation history keeps each signal and probe checks";
     const EFFECT: Effect = Effect::Replace;
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, signal, age, checks } = self;
         (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
         let path = observation::history_path(host, history);

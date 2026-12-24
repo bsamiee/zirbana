@@ -1,20 +1,24 @@
 use oci_spec::distribution::Reference;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
-use zirbana_docker::Docker;
+use zirbana_docker::{Docker, DockerError};
 use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
 use zirbana_postgres::docker::rehearse;
 use zirbana_registry::{AuthConfig, Client};
 
-use super::BackupError;
 use crate::DeploymentError;
 use crate::ownership::NAMESPACE;
 use crate::services::ServiceTarget;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn portable(snapshot: &Snapshot) -> Result<Reference, BackupError> {
-    snapshot.image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some()).ok_or_else(|| BackupError::Image(snapshot.image.clone()))
+pub(super) fn portable(snapshot: &Snapshot) -> Result<Reference, DeploymentError> {
+    snapshot
+        .image
+        .parse::<Reference>()
+        .ok()
+        .filter(|reference| reference.digest().is_some())
+        .ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{}`", snapshot.image) }.into())
 }
 
 pub(super) async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Snapshot, NamedTempFile), DeploymentError> {

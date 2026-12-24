@@ -3,19 +3,18 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::NEVec;
 use serde::Serialize;
 use serde_with::serde_as;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{LOCAL, Segment};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::development::{Lifetime, LocalEnvironment};
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::journal::ReleaseSource;
 use crate::plan::Target;
 use crate::report::Plan;
@@ -76,7 +75,7 @@ impl ApplyReport {
     #[must_use]
     pub fn into_failure(self) -> Option<DeploymentError> {
         match self {
-            Self::Applied(applied) => NEVec::try_from_vec(applied.failures).map(DeploymentError::Machines),
+            Self::Applied(applied) => DeploymentError::each(Segment::Machine, applied.failures).err(),
             Self::PartialPlan(plan) => Some(DeploymentError::PartialPlan(plan)),
         }
     }
@@ -111,15 +110,14 @@ impl fmt::Display for Applied {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn apply(run: &mut Run, document: &Document, environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<Applied, DeploymentError> {
+pub async fn apply(run: &Run, document: &Document, environment: &Target, host: &Host) -> Result<Applied, DeploymentError> {
     if let Target::Named(name) = environment {
-        return Box::pin(crate::plan::Proposal::prepare(run, document, name, host, parallel).await?.apply(run, None)).await;
+        return Box::pin(crate::plan::Proposal::prepare(run, document, name, host).await?.apply(run, None)).await;
     }
-    let bound = parallel.map_or_else(processors, Ok)?;
     run.bounded(async || {
-        let local = LocalEnvironment::declared(document, host, Lifetime::Kept, bound).await?;
+        let local = LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?;
         let (plan, started) = Box::pin(local.start()).await?;
-        let failures = started.err().into_iter().flatten().map(|error| (literal!(Name, LOCAL), error)).collect();
+        let failures = started.err().map(|error| (literal!(Name, LOCAL), error)).into_iter().collect();
         Ok(Applied { plan, release: None, machines: BTreeMap::new(), failures })
     })
     .await

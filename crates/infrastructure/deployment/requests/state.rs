@@ -25,7 +25,9 @@ impl Request for Inspect {
     const ABOUT: &'static str = "Read stored release identities, claims, assignments and operation receipts";
     const EFFECT: Effect = Effect::Read;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::inspect(run, definition.document(), host, &self.environment).await?)).await
     }
 }
@@ -45,7 +47,9 @@ impl Request for Revisions {
     const ABOUT: &'static str = "List retained deployment revisions with the newest first";
     const EFFECT: Effect = Effect::Read;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::history(run, definition.document(), host, &self.environment, self.limit).await?)).await
     }
 }
@@ -65,7 +69,9 @@ impl Request for Repair {
     const ABOUT: &'static str = "Settle interrupted operations from their recorded and native evidence";
     const EFFECT: Effect = Effect::Change;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let repaired = Box::pin(inspection::repair(run, definition.document(), host, &self.environment, self.machine.as_ref().map(Id::name))).await?;
             reply.send_partial(repaired, |repaired| repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
@@ -89,7 +95,9 @@ impl Request for Adopt {
     const ABOUT: &'static str = "Record the native identity of a declared existing machine";
     const EFFECT: Effect = Effect::Change;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&Box::pin(inspection::adopt(run, definition.document(), host, &self.environment, self.machine.name())).await?)).await
     }
 }
@@ -107,7 +115,9 @@ impl Request for Unlock {
     const ABOUT: &'static str = "Release the claim on an environment's state after the previous holder has stopped";
     const EFFECT: Effect = Effect::Replace;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::unlock(run, definition.document(), host, self.environment).await?)).await
     }
 }

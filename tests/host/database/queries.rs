@@ -18,18 +18,14 @@ use zirbana::names::Name;
 use zirbana::project::Project;
 use zirbana_deployment::development::sessions::held;
 use zirbana_deployment::host::Host;
-use zirbana_deployment::host::paths::EngineHome;
-use zirbana_deployment::ownership::home_identity;
-use zirbana_deployment::{DeploymentError, DriverError, configuration};
-use zirbana_docker::Label;
+use zirbana_deployment::{DeploymentError, configuration};
 use zirbana_leases::{LeaseKey, Process};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::statements::{DescribeError, Position};
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::docker_host;
 use crate::support::services::LocalServices;
-use crate::support::{home, session};
+use crate::support::{home, own_home, session};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -51,17 +47,14 @@ async fn hosted(run: impl AsyncFnOnce(&Host, &Name) -> Result<(), Box<dyn Error>
     let services = LocalServices::new("queries").await?;
     let home = home()?;
     let host = &Host { home: home.path().to_owned(), ..services.host.clone() };
-    let fixtures = Cleanup::labelled(&services.docker, Label::Home, home_identity(EngineHome::User(&host.home))?, None);
+    own_home(&services.docker, &host.home)?;
     let mut leases = session(&host.home).await?;
     let holder = Box::pin(held(&host.home, &host.engine, &LeaseKey::from(Process::current()?))).await?;
     let outcome = Box::pin(run(host, &services.backend)).await;
     drop(holder);
     let ended = timeout(DEADLINE, leases.wait()).await;
-    let (applied, fixtures) = tokio::join!(Box::pin(services.closed()), Box::pin(fixtures.closed()));
     outcome?;
-    ended??.exit_ok()?;
-    applied?;
-    Ok(fixtures?)
+    Ok(ended??.exit_ok()?)
 }
 
 fn write(host: &Host, app: &str, files: &[(&str, &str)]) -> io::Result<()> {
@@ -266,10 +259,8 @@ async fn a_rejected_statement_identifies_its_query_and_sql_character(
         write(host, "shop", &[TYPESCRIPT.manifest, ("sql/records.sql", schema), ("queries/search.sql", &search)])?;
         assert_matches!(
             generated(host, backend, extensions).await?,
-            Err(DeploymentError::QueryFiles { app, resource, directory, source: deref!(DeploymentError::Driver(failures)) })
-                if (app.as_ref(), resource.as_ref(), &directory) == ("shop", "db", &host.root.join("shop/queries"))
-                    && matches!(failures.first(), DriverError::Postgres(PostgresError::Statement(DescribeError::Rejected { name, position, error }))
-                        if (name.as_str(), *position, error.code()) == ("search", Some(at), state)),
+            Err(DeploymentError::QueryFiles { app, resource, directory, source: deref!(DeploymentError::Postgres(PostgresError::Statement(DescribeError::Rejected { name, position, error }))) })
+                if (app.as_ref(), resource.as_ref(), &directory, name.as_str(), position, error.code()) == ("shop", "db", &host.root.join("shop/queries"), "search", Some(at), state),
             "expected SQLSTATE {state} at {at:?} for {search:?} against {schema} with {extensions:?}"
         );
         Ok(())

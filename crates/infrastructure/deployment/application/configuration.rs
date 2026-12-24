@@ -3,12 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
 use itertools::{Either, Itertools};
-use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::errors::Refusal;
+use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Key, VariableName};
 use zirbana::project::Document;
@@ -63,7 +62,7 @@ pub(crate) fn local((document, project): (&Document, &Project), app: &App, insta
     }
     let stated = inherited(app)?.into_iter().map(|(name, value)| match value.into_string() {
         Ok(value) => Ok((name, value)),
-        Err(_) => Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("Docker needs UTF-8 text for `{name}`") }),
+        Err(_) => Err(DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("Docker needs UTF-8 text for `{name}`") }),
     });
     let stated = stated.collect::<Result<Vec<_>, _>>()?;
     let peers = document.apps.iter().flat_map(|peer| peer.processes().map(|(process, _)| ProcessReference { app: peer.id.clone(), process: process.clone() })).collect::<Vec<_>>();
@@ -79,7 +78,7 @@ pub(crate) fn settings<T: From<String>>(app: &App, environment: Option<&Environm
         Ok(value) => Either::Left((name, value)),
         Err(refusal) => Either::Right(refusal),
     });
-    NEVec::try_from_vec(missing).map_or(Ok(stated), |missing| Err(DeploymentError::Unset(missing)))
+    DeploymentError::all(missing.into_iter().map(DeploymentError::from)).map(|()| stated)
 }
 
 pub(crate) fn inherited(app: &App) -> Result<BTreeMap<VariableName, OsString>, DeploymentError> { settings(app, None, |key| std::env::var_os(app_variable(&app.id, key).as_ref())) }
@@ -88,7 +87,7 @@ fn unstated(app: &App, key: &Key) -> Refusal { unset(&Secret::Named(app_variable
 
 pub fn site_configuration(app: &App, environment: Option<&Environment>, values: impl IntoIterator<Item = (VariableName, SecretString)>) -> Result<Vec<u8>, DeploymentError> {
     if let Some((key, _)) = app.settings.iter().find(|(_, setting)| matches!(setting, Setting::Secret {})) {
-        return Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("cannot publish the secret setting `{key}` from a file server") });
+        return Err(Site::from(&app.id).key("settings").key(key).refuse("is a secret, which a file server would publish").into());
     }
     let public = app.connections().flat_map(|(_, connection)| connection.fields.into_iter().filter_map(|field| (!field.confidential).then_some(field.variable))).collect::<BTreeSet<_>>();
     let stated = plain(app, environment).map(|(key, value)| (VariableName::from(key).to_string(), value.to_string()));

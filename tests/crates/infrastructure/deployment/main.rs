@@ -300,6 +300,6 @@ fn a_file_server_publishes_no_password_and_refuses_a_secret_setting() -> Result<
 
     let closed = declared(r#""privateKey":{"secret":{}}"#)?;
     let refused = closed.apps.first().ok_or("the docs app")?;
-    assert_matches!(site_configuration(refused, None, values()?), Err(DeploymentError::AppOption { app: named, .. }) if named.as_ref() == "docs");
+    assert_matches!(site_configuration(refused, None, values()?), Err(DeploymentError::Refused { refusals, .. }) if refusals.iter().all(|refusal| refusal.at.to_string() == "`app:docs` settings.privateKey"));
     Ok(())
 }

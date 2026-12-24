@@ -48,9 +48,9 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
     let key = LeaseKey::from(holder);
     let mut lease = held(home, engine, &key).await?;
     let host = EngineHome::User(home);
-    let docker = guest::reached(host).await?;
+    let docker = guest::connect(host).await?;
     let root = OnceCell::new();
-    let (bound, owner) = (processors()?, session(host, &engine.version, key.as_ref())?);
+    let (bound, owner) = (processors(), session(host, &engine.version, key.as_ref())?);
     let acquire = async |asked: LeaseRequest<Request>, _| {
         let root = match &asked.request {
             Request::Postgres(postgres) if postgres.structure.is_some() => root.get_or_try_init(|| source_root(home)).await?.as_path(),
@@ -78,18 +78,14 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
-        let (bound, identity, docker) = (processors()?, home_identity(home)?, guest::reached(home).await?);
+        let (bound, identity, docker) = (processors(), home_identity(home)?, guest::connect(home).await?);
         docker.remove_scope(removable(&identity, engine, None), bound).await?;
         Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, docker, identity, bound))
     };
     let (listener, docker, identity, bound) = match listening.await {
         Ok(ready) => ready,
         Err(error) => {
-            let refused = match &error {
-                DeploymentError::Session { source, .. } => report_ready(&mut report, Err(source)),
-                error => report_ready(&mut report, Err(error)),
-            };
-            refused.unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
+            report_ready(&mut report, Err(&error)).unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
             return Err(error);
         }
     };

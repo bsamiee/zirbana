@@ -5,14 +5,13 @@ use std::io::ErrorKind;
 use std::{env, process};
 
 use futures::future::{Either, select};
-use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
 use zirbana::app::process::Stop;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
 use zirbana_terminal::process::{ExitStatus, Group, Output};
@@ -21,7 +20,7 @@ use zirbana_terminal::pty;
 use crate::accounts::credentials::is_app_variable;
 use crate::development::cleanup::collect_if_due;
 use crate::development::{Lifetime, LocalEnvironment, Session};
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
 use crate::plan::local_resources;
 use crate::requests::{Exec, defined};
@@ -30,18 +29,24 @@ use crate::{Cancel, DeploymentError, Operation};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Exec {
-    pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
+    pub async fn attach(&self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (command, mut session) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
-            let ended = pty::run(command, async { select(pin!(session.wait()), pin!(run.cancelled())).await.factor_first().0 }).await;
+            let (command, mut session) = run.bounded(async || prepare(run, definition.document(), self.app.name(), &self.command, host).await).await?;
+            let interrupted = async {
+                match select(pin!(session.wait()), pin!(lifetime.cancelled())).await {
+                    Either::Left((failure, _)) => failure,
+                    Either::Right((cancel, _)) => lifetime.ended(cancel),
+                }
+            };
+            let ended = pty::run(command, interrupted).await;
             session.finish(ended.map_err(DeploymentError::from).flatten()).await
         })
         .await
     }
 
-    pub async fn capture(&self, lifetime: &mut Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
+    pub async fn capture(&self, lifetime: &Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (mut command, mut session) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
+            let (mut command, mut session) = run.bounded(async || prepare(run, definition.document(), self.app.name(), &self.command, host).await).await?;
             let mut lost = None;
             let interrupted = async {
                 match select(pin!(session.wait()), pin!(run.interrupted())).await {
@@ -60,28 +65,27 @@ impl Exec {
     }
 }
 
-async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Session), DeploymentError> {
+async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Session), DeploymentError> {
     let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
     let (program, arguments) = command.split_first().ok_or_else(|| failed(Operation::Run)(ErrorKind::InvalidInput.into()))?;
-    let app = document
-        .apps
-        .iter()
-        .find(|held| held.id.name() == app)
-        .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
+    let app = document.apps.iter().find(|held| held.id.name() == app).ok_or_else(|| DeploymentError::Undeclared {
+        kind: Kind::App,
+        name: app.clone(),
+        held: document.apps.iter().map(|held| held.id.name().clone()).collect(),
+    })?;
     let settings = crate::application::configuration::inherited(app)?;
     let declared = local_resources(document)?;
     let dependencies = declared.dependencies(document);
     let addresses = dependencies.needed(&app.id);
     let instances = &declared.instances;
     let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
-    let bound = processors()?;
-    crate::configuration::write_bounded(&document.backend, [app], host, bound).await?;
+    crate::configuration::write_bounded(&document.backend, [app], host, run.parallel).await?;
     let session = if needed.is_empty() {
         collect_if_due(&host.home).await;
         Session::default()
     } else {
         let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
-        Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, bound).start()).await?.1.map_err(DeploymentError::observations)?
+        Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, run.parallel).start()).await?.1?
     };
     let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new()) {
         Ok(shares) => shares,

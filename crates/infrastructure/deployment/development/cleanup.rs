@@ -16,9 +16,9 @@ use semver::Version;
 use tokio::task;
 use validated::Validated;
 use zirbana_build::WorkingTree;
-use zirbana_docker::Docker;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
+use zirbana_docker::{Docker, DockerError};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
@@ -64,7 +64,7 @@ pub(crate) async fn collect_if_due(folder: &Path) {
 }
 
 pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
-    let bound = processors()?;
+    let bound = processors();
     let path = home.path(Location::MaintenanceLock);
     let holding = task::spawn_blocking(move || {
         Lock::try_acquire(&path, Access::Exclusive).inspect(|held| {
@@ -93,7 +93,8 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
     };
     let objects = async {
         let (docker, unreachable) = match guest::connect(home).await {
-            Ok(docker) => (docker, None),
+            Ok(docker) => (Some(docker), None),
+            Err(DockerError::Stopped { .. }) => (None, None),
             Err(failure) => (None, Some(failure.into())),
         };
         let expired = OptionFuture::from(docker.as_ref().map(|docker| expire(docker, home, now, bound)));

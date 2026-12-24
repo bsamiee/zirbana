@@ -11,7 +11,6 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytesize::ByteSize;
 use futures::stream;
-use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use serde::{Deserialize, Serialize};
@@ -22,9 +21,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 use zirbana::decoding::read;
+use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
+use zirbana::reference::Segment;
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
@@ -173,8 +174,8 @@ impl Studio {
     async fn apply(&self, project: &Project) -> Result<Applied, DeploymentError> { self.apply_until(project, CancellationToken::new()).await }
 
     async fn apply_until(&self, project: &Project, token: CancellationToken) -> Result<Applied, DeploymentError> {
-        let proposal = Proposal::prepare(&mut Run::new("plan", Timestamp::now()), project.document(), &self.environment, &self.host, None).await?;
-        Box::pin(proposal.apply(&mut Run::new("apply", Timestamp::now()).with_cancellation(token), None)).await
+        let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), project.document(), &self.environment, &self.host).await?;
+        Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()).with_cancellation(token), None)).await
     }
 
     async fn interrupt(&self, lookup: fn(&mut Incus) -> &mut Reply) -> Result<(OperationId, Operation), Box<dyn Error>> {
@@ -193,7 +194,7 @@ impl Studio {
     }
 
     async fn repair(&self) -> Result<Vec<(OperationId, Result<OperationOutcome, String>)>, DeploymentError> {
-        let report = repair(&mut Run::new("state repair", Timestamp::now()), self.project.document(), &self.host, &self.environment, Some(&literal!(Name, "web"))).await?;
+        let report = repair(&Run::new("state repair", Timestamp::now()), self.project.document(), &self.host, &self.environment, Some(&literal!(Name, "web"))).await?;
         Ok(report.operations)
     }
 
@@ -233,10 +234,14 @@ impl Studio {
 #[track_caller]
 fn failure(result: Result<Applied, DeploymentError>, target: &OperationTarget) -> Result<DeploymentError, Box<dyn Error>> {
     match result {
-        Err(DeploymentError::Provisioning(errors)) => {
-            let (resource, source) = errors.into_iter().exactly_one()?;
+        Err(DeploymentError::At { subject: Subject::Declared(address), source }) => {
+            let resource = match address.segments() {
+                [Segment::Disk(name)] => OperationTarget::Disk(name.clone()),
+                [Segment::Snapshot(name)] => OperationTarget::Snapshot(name.clone()),
+                _ => return Err(format!("{address} is neither a disk nor a snapshot").into()),
+            };
             assert_eq!(&resource, target, "{source:?}");
-            Ok(source)
+            Ok(*source)
         }
         other => Err(format!("expected a failure for {target}, got {other:?}").into()),
     }

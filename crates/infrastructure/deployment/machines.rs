@@ -18,12 +18,11 @@ use zirbana::daemon::Scope;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::{Name, VariableName};
-use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Change;
-use zirbana_docker::{Daemon, Docker, Project};
+use zirbana_docker::{Daemon, Docker};
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, RELEASE, prepare};
 use zirbana_machine::facts::network::Interface;
@@ -38,16 +37,16 @@ use zirbana_registry::PinnedImage;
 use zirbana_ssh::forwarding::Forward;
 use zirbana_state::records::Revision;
 
-use crate::accounts::Accounts;
+use crate::DeploymentError;
 use crate::host::Host;
 use crate::host::paths::{EngineHome, Location};
 use crate::inventory::{demand, ssh};
+use crate::operator::Operator;
 use crate::record::Record;
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::apply_with_ports;
 use crate::state::Claim;
-use crate::{DeploymentError, DriverError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -58,16 +57,13 @@ pub mod daemons;
 // --- [MODELS] --------------------------------------------------------------------------
 
 pub(crate) struct Rollout<'deployment> {
-    pub project: &'deployment Project,
-    pub document: &'deployment Document,
+    pub operator: &'deployment Operator<'deployment>,
     pub environment: &'deployment Environment,
     pub host: &'deployment Host,
     pub runs: &'deployment [Run],
     pub images: &'deployment HashMap<Reference, PinnedImage>,
     pub bound: NonZero<usize>,
     pub deadline: Instant,
-    pub secrets: &'deployment BTreeMap<String, SecretString>,
-    pub native: bool,
     pub unsettled: BTreeMap<Name, Docker>,
 }
 
@@ -84,18 +80,18 @@ impl Rollout<'_> {
         let requested = grouped::<_, _, Vec<_>>(requested);
         let hosts = stream::iter(endpoints)
             .map(async |(name, (connection, engine, daemon))| {
-                let workloads = ssh::GpuWorkloads::from_runs(self.project, requested.get(name).into_iter().flatten().copied());
-                let host = Box::pin(ssh::collect(connection, Ok(engine), self.project, &workloads, self.bound)).await;
+                let workloads = ssh::GpuWorkloads::from_runs(&self.operator.project, requested.get(name).into_iter().flatten().copied());
+                let host = Box::pin(ssh::collect(connection, Ok(engine), &self.operator.project, &workloads, self.bound)).await;
                 (name, (workloads, host, daemon.info.id.as_deref()))
             })
             .buffer_unordered(self.bound.get())
             .collect::<BTreeMap<_, _>>();
-        let overlay = OptionFuture::from(self.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(async |network| Accounts::new(self.secrets, self.native).mesh_peers(network).await));
+        let overlay = OptionFuture::from(self.operator.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(|network| self.operator.accounts.mesh_peers(network)));
         let (observed, peers) = tokio::join!(hosts, overlay);
         let live = observed.iter().filter_map(|(&name, (_, result, _))| Some((name, result.as_ref().ok()?)));
         let (evidence, mut diagnostics) = demand::evidence(live, peers.iter().flatten().flatten());
         let overlay_error = peers.as_ref().and_then(|outcome| outcome.as_ref().err());
-        let (routes, accepted) = placement.admit(self.document, self.environment, &evidence);
+        let (routes, accepted) = placement.admit(self.operator.document, self.environment, &evidence);
         match accepted {
             Ok(()) => {}
             Err(PlanError::Conflicts(conflicts)) =>
@@ -184,7 +180,7 @@ impl Target {
         claim: &Claim,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
-        let Rollout { project, host, bound, images, .. } = *rollout;
+        let Rollout { operator: Operator { document, project, .. }, host, bound, images, .. } = *rollout;
         let parts = services.names().cloned().collect::<Vec<_>>();
         let mut initial = Some(initial);
         let preserved = claim.state().contents.record.clone();
@@ -236,7 +232,7 @@ impl Target {
         };
         let (record, failed) = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
         crate::services::record_services(claim, &record).await?;
-        NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+        DeploymentError::all(failed)?;
         let mut tunnels = Vec::new();
         let reconciled = async {
             let mut managed = Record::default();
@@ -249,7 +245,7 @@ impl Target {
                 }
                 managed.instances.insert(name.clone(), stored);
             }
-            crate::application::seeds::reconcile(&services, (&docker, &managed), (rollout.document, &self.instances), (revision, Some((&hosted, id))), claim).await
+            crate::application::seeds::reconcile(&services, (&docker, &managed), (document, &self.instances), (revision, Some((&hosted, id))), claim).await
         }
         .await;
         let failures = match reconciled {
@@ -281,7 +277,7 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
                             let daemon = docker.daemon().await.map_err(|_| error)?;
                             Ok((connection, docker, daemon))
                         } else {
-                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await.map_err(DriverError::from)?;
+                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await?;
                             let client = machine.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
                             let prepared = Docker::connect(zirbana_docker::Host::from(&client))?;
                             let daemon = prepared.daemon().await?;
@@ -297,5 +293,5 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
 
 async fn after_close<T>(result: Result<T, DeploymentError>, forwards: Vec<Forward>, bound: NonZero<usize>) -> Result<T, DeploymentError> {
     let failed = stream::iter(forwards).map(Forward::close).buffered(bound.get()).filter_map(async |answer| answer.err().map(DeploymentError::from)).collect::<Vec<_>>().await;
-    DeploymentError::cleaned(result, NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors))))
+    DeploymentError::cleaned(result, NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::from(errors))))
 }

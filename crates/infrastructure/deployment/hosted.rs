@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
@@ -29,7 +28,7 @@ use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
-use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError};
+use zirbana_postgres::{DatabaseSpec, Endpoints};
 use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
@@ -38,7 +37,6 @@ use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Allocation, Provisioning, Steps, allocation, dispatched, intent, origin, refused, requested};
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest};
-use crate::services::raised;
 use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -372,10 +370,10 @@ impl Cluster<'_> {
             ..
         };
         let server = postgres::server(endpoints, bound);
-        let observed = server.observe(&spec, &postgres::passwords(record)).await.map_err(raised)?;
+        let observed = server.observe(&spec, &postgres::passwords(record)).await?;
         let planned = spec.plan(&observed, bound).map_err(|refusals| postgres::refused(&refusals, name, &requests))?;
-        let (_, failures) = server.apply::<PostgresError>(&planned, &|role| record.share_secret(role, Generated::Password), async |_| Vec::new()).await;
-        NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
+        let (_, failures) = server.apply(&planned, &|role| record.share_secret(role, Generated::Password), async |_| Vec::new()).await;
+        DeploymentError::all(failures)?;
         let held = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
         let owner = |database: &str| Uuid::new_v5(&attempt, database.as_bytes());
         let kept = |database: &str| {

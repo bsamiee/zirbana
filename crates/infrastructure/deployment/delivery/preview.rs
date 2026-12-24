@@ -6,7 +6,6 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zirbana::environment::Scheduling;
-use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::route::Visibility;
@@ -15,11 +14,11 @@ use zirbana_state::records::{Fingerprint, Revision};
 
 use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
+use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run, released};
-use crate::inventory::access_inputs;
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
+use crate::operator::Operator;
 use crate::plan::Proposal;
-use crate::remote::environment_store;
 use crate::retirement::{self, Selection};
 use crate::rollout::{Applied, Promotion};
 use crate::state::{ClaimStore, Snapshot};
@@ -57,16 +56,13 @@ pub enum PreviewError {
     Gateway { template: Name, pull: NonZero<u64> },
     #[error("could not read the retained preview definition")]
     Declaration(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Name(#[from] InvalidValue),
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, DeploymentError> {
+pub(crate) async fn state(run: &Run, document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, DeploymentError> {
     let index = index(document, environment, repository)?;
-    let (held, _) = access_inputs(document, crate::plan::environment(document, environment)?, host).await;
-    let storage = environment_store(document, host, &held).await?;
+    let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?;
     let (release, recorded) = tokio::join!(storage.read(environment), storage.read(&index));
     let (release, recorded) = (release?, recorded?);
     let entries = preview_index(&recorded, repository);
@@ -109,7 +105,7 @@ fn preview_index(state: &Snapshot, repository: NonZero<u64>) -> BTreeMap<NonZero
 // --- [DEPLOYMENT] ----------------------------------------------------------------------
 
 pub(crate) async fn apply_preview(
-    run: &mut Run,
+    run: &Run,
     (mut document, declaration): (Document, Value),
     (environment, storage): (&Name, &ClaimStore),
     host: &Host,
@@ -141,7 +137,7 @@ pub(crate) async fn apply_preview(
         let resumed = current.map(|entry| OperationId { revision: entry.revision, ..operation.clone() });
         let id = resumed.filter(|id| state.journal().get(id).is_some_and(|prior| prior.receipts().contains(&receipt))).unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
-        let applied = Box::pin(Proposal::prepare(run, &document, &target, host, None).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
+        let applied = Box::pin(Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
         if applied.failures.is_empty() {
             claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?;
         }
@@ -152,7 +148,7 @@ pub(crate) async fn apply_preview(
 }
 
 pub(crate) async fn retire_preview(
-    run: &mut Run,
+    run: &Run,
     (document, declaration): (&Document, &Value),
     (environment, storage): (&Name, &ClaimStore),
     host: &Host,
@@ -170,7 +166,7 @@ pub(crate) async fn retire_preview(
         let prior = state.journal().unsettled_for(&operation.target, operation.action).filter(|(_, prior)| prior.at() >= active.revision.at);
         let operation = prior.map_or(operation, |(id, _)| id.clone());
         claim.intend(&operation, now, None).await?;
-        let planned = run.bounded(async || retirement::plan(&retained, &target, host, Selection::Workloads).await).await?;
+        let planned = run.bounded(async || retirement::plan(run, &retained, &target, host, Selection::Workloads).await).await?;
         let applied = Box::pin(planned.apply(run, &retained, host)).await?;
         if !applied.partial() {
             claim.complete(&operation, NativeReceipt::Removed, Timestamp::now()).await?;
@@ -183,8 +179,8 @@ pub(crate) async fn retire_preview(
 
 fn scope(document: &mut Document, production: &Name, template: &Name, preview: Preview, action: OperationAction, at: Timestamp) -> Result<(Name, OperationId), DeploymentError> {
     let (repository, pull) = (preview.source.repository, preview.pull);
-    let original = document.environment(template).ok_or_else(|| DeploymentError::absent(document, template))?;
-    let placement = zirbana_placement::placement::placed(document, original).map_err(|refusals| DeploymentError::Refused { environment: Some(template.clone()), refusals })?;
+    let original = crate::plan::environment(document, template)?;
+    let placement = crate::plan::placement(document, original)?;
     let feasible = original.scheduling == Scheduling::Machine
         && original.machines.iter().all(|machine| machine.uses_ssh() && !machine.capacity.launches())
         && original.assets().next().is_none()
@@ -197,7 +193,7 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
     feasible.ok_or_else(|| PreviewError::Template(template.clone()))?;
     let environment = original.id.clone();
     let secrets = original.secret_configuration().clone();
-    let target = preview.environment(production).map_err(PreviewError::from)?;
+    let target = preview.environment(production)?;
     document.environment(target.name()).is_none().ok_or_else(|| PreviewError::Conflict(target.name().clone()))?;
     let name = target.name().clone();
     let declared = document.environments.iter_mut().find(|held| held.id.name() == template).ok_or_else(|| PreviewError::Template(template.clone()))?;
@@ -207,7 +203,7 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
     Ok((name, OperationId { revision: Revision::new(at), target: OperationTarget::Preview { repository, pull, environment }, action }))
 }
 
-fn index(document: &Document, environment: &Name, repository: NonZero<u64>) -> Result<Name, PreviewError> {
+fn index(document: &Document, environment: &Name, repository: NonZero<u64>) -> Result<Name, DeploymentError> {
     let name = Name::try_new(format!("previews-{}", preview_namespace(repository, environment)))?;
     document.environment(&name).is_none().ok_or_else(|| PreviewError::Conflict(name.clone()))?;
     Ok(name)

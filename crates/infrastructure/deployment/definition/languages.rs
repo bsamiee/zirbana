@@ -1,9 +1,8 @@
 use std::path::Path;
 
-use validated::Validated;
-
 use crate::DeploymentError;
 use crate::definition::DefinitionError;
+use crate::errors::both;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,7 +41,7 @@ impl Language {
     pub(crate) async fn detect(folder: &Path) -> Result<Self, DeploymentError> {
         let present = async |language: Self| fs_err::tokio::try_exists(folder.join(language.file())).await.map_err(|source| DeploymentError::from(DefinitionError::Read(source)));
         let (typescript, python) = tokio::join!(present(Self::TypeScript), present(Self::Python));
-        match Validated::from(typescript).map2(Validated::from(python), |typescript, python| (typescript, python)).ok().map_err(DeploymentError::observations)? {
+        match both(typescript, python)? {
             (true, false) => Ok(Self::TypeScript),
             (false, true) => Ok(Self::Python),
             (false, false) => Err(DefinitionError::Missing.into()),

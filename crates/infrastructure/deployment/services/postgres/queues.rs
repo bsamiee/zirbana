@@ -21,7 +21,7 @@ use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{PostgresError, Server};
 
 use super::DatabaseRequest;
-use crate::DriverError;
+use crate::DeploymentError;
 use crate::record::Instance;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -59,7 +59,7 @@ impl QueueRequest {
         streams: &BTreeSet<MessageBinding>,
         bindings: &Bindings<'_, ServiceEngine>,
         relay_targets: usize,
-    ) -> Result<Self, DriverError> {
+    ) -> Result<Self, DeploymentError> {
         let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
             .into_iter()
             .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
@@ -73,13 +73,13 @@ impl QueueRequest {
                         (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
                     }
                     DeliveryMode::Forwarded(app) => {
-                        let (instance, share) = bindings.work_database(name).ok_or_else(|| DriverError::MissingReceiver { queue: name.clone(), database: database.to_owned() })?;
+                        let (instance, share) = bindings.work_database(name).ok_or_else(|| DeploymentError::MissingReceiver { queue: name.clone(), database: database.to_owned() })?;
                         let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
                         let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
                         (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] }, Vec::new())
                     }
                 };
-                Ok::<_, DriverError>((QueueDefinition { name: resource_name(name, category), stream, location }, producers))
+                Ok::<_, DeploymentError>((QueueDefinition { name: resource_name(name, category), stream, location }, producers))
             })
             .process_results(|requests| requests.unzip())?;
         Ok(Self { definitions, relay_targets, producers: producers.into_iter().flatten().collect() })
@@ -135,7 +135,7 @@ pub(super) async fn review<'request>(
     stored: &Instance,
     live: &LiveState,
     draining: &BTreeSet<String>,
-) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DriverError>) {
+) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DeploymentError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
         let wanted = desired.iter().find(|request| request.native_name == database).map_or(&[][..], |request| &request.queues.definitions);
@@ -151,10 +151,10 @@ pub(super) async fn review<'request>(
                     current => current? == Some(true),
                 };
                 let held = server.endpoints.with_session(database, async |connection| Ok(retained(connection).await));
-                let retains_relay = !is_current || held.await?.map_err(|source| DriverError::Queues { database: database.to_owned(), source })?;
+                let retains_relay = !is_current || held.await?.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source })?;
                 Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.contains(database), is_current, retains_relay })))
             };
-            observed.await.map_err(|source: DriverError| Box::new((database, source))).transpose()
+            observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
         });
         reviewing.buffered(server.concurrency.get()).filter_map(core::future::ready).collect::<Vec<_>>().await
     };
@@ -176,7 +176,7 @@ pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request
 
 // --- [EXECUTION]
 
-pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)) -> Result<(), DriverError> {
+pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)) -> Result<(), DeploymentError> {
     let QueueWork { roles, wanted, is_draining, is_current, .. } = *work;
     let writer = roles.writer.as_str();
     let sends = wanted.iter().any(|queue| matches!(&queue.location, QueueLocation::Remote { senders, .. } if senders.iter().any(|sender| sender == writer)));
@@ -202,7 +202,7 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
         Ok(transaction.commit().await?)
     };
     let attempt =
-        async || server.endpoints.with_session(database, async |connection| Ok(changed(connection).await)).await?.map_err(|source| DriverError::Queues { database: database.to_owned(), source });
-    let is_blocked = |failure: &DriverError| matches!(failure, DriverError::Queues { source: JobsError::Schema { source, .. }, .. } if source.code() == Some("55P03"));
+        async || server.endpoints.with_session(database, async |connection| Ok(changed(connection).await)).await?.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source });
+    let is_blocked = |failure: &DeploymentError| matches!(failure, DeploymentError::Queues { source: JobsError::Schema { source, .. }, .. } if source.code() == Some("55P03"));
     attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
 }

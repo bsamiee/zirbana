@@ -20,7 +20,7 @@ use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::{Endpoints, Server, ServerSpec};
 
-use super::{Failure, Inventory};
+use super::Inventory;
 use crate::containers::pinned;
 use crate::services::ServiceTarget;
 use crate::services::postgres::{DatabaseRequest, InstalledServer, invalid, passwords, recorded_roles};
@@ -201,7 +201,7 @@ impl Inventory {
             let mut plans = BTreeMap::new();
             for (instance, service) in self.settle(machine, services).into_iter().flatten() {
                 if let Some((service, failures)) = self.settle(instance.address(), service) {
-                    self.failures.extend(failures.into_iter().map(|source| Failure::Unread { subject: instance.address().into(), source }));
+                    self.failures.extend(failures.into_iter().map(|error| error.at(instance.address())));
                     plans.insert(instance.name().clone(), service);
                 }
             }

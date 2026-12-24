@@ -15,13 +15,12 @@ use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::ownership::project;
 use zirbana_docker::projects::plan::{Change, Plan};
-use zirbana_docker::{Docker, DockerError, Label, Project};
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::resources::resolved;
 use zirbana_registry::PinnedImage;
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::unique;
+use crate::support::{own_project, unique};
 
 pub(super) const BASE: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 const BOUND: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(1);
@@ -76,11 +75,8 @@ pub(super) async fn trial(purpose: &str, run: impl AsyncFnOnce(&Trial) -> Result
     let backend = unique(purpose);
     let project = project(&Name::try_new(backend.clone()).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
     let docker = local_docker().await?;
-    let cleanup = Cleanup::labelled(&docker, Label::Project, format!("{backend}.local"), None);
-    let outcome = run(&Trial { docker, backend, project }).await;
-    let cleaned = cleanup.closed().await;
-    outcome?;
-    cleaned.map_err(Into::into)
+    own_project(&docker, &project.to_string())?;
+    run(&Trial { docker, backend, project }).await
 }
 
 pub(super) async fn native(arguments: &[&str]) -> io::Result<String> { String::from_utf8(native_output(arguments).await?.stdout).map(|text| text.trim_end().to_owned()).map_err(io::Error::other) }

@@ -180,9 +180,8 @@ pub(crate) struct Failure {
 impl Failure {
     pub(crate) fn new(error: &DeploymentError, partial: Option<Value>) -> Self {
         let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
-        let next = error.recovery().map(|recovery| {
-            let (request, environment) = recovery.request();
-            let request = CallToolRequestParams::new(tool_name(request));
+        let next = error.recovery().map(|(recovery, environment)| {
+            let request = CallToolRequestParams::new(tool_name(recovery.request()));
             match environment {
                 Some(environment) => request.with_arguments(JsonObject::from_iter([("environment".to_owned(), json!(environment))])),
                 None => request,
@@ -277,9 +276,9 @@ impl Visitor for Registered {
     fn visit<R: Request>(&mut self) { self.0.add_route(route(tool::<R>(R::NAME, R::ABOUT, R::EFFECT), R::NAME, answer::<R>)); }
 }
 
-async fn answer<R: Request>(request: R, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
+async fn answer<R: Request>(request: R, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
     let mut values = Values::default();
-    let answered = request.answer(run, host, &mut values).await;
+    let answered = requests::answer(request, run, host, &mut values).await;
     let Values(mut sent) = values;
     let value = if R::REPEATS { (answered.is_ok() || !sent.is_empty()).then(|| json!({ "results": sent })) } else { sent.pop() };
     Ok(Answer::of(value, answered))
@@ -288,18 +287,18 @@ async fn answer<R: Request>(request: R, run: &mut Run, host: &Host) -> Result<An
 fn command<R: DeserializeOwned + JsonSchema + clap::Args + 'static>(
     name: &'static str,
     about: &'static str,
-    capture: impl AsyncFnOnce(R, &mut Run, &Host, (&mut Capture, &mut Capture)) -> Result<zirbana_terminal::process::Output<Cancel>, DeploymentError> + Clone + 'static,
+    capture: impl AsyncFnOnce(R, &Run, &Host, (&mut Capture, &mut Capture)) -> Result<zirbana_terminal::process::Output<Cancel>, DeploymentError> + Clone + 'static,
 ) -> ToolRoute<Session> {
-    route(tool::<R>(name, about, Effect::Run).with_output_schema::<Execution>(), name, async move |request: R, run: &mut Run, host: &Host| {
+    route(tool::<R>(name, about, Effect::Run).with_output_schema::<Execution>(), name, async move |request: R, run: &Run, host: &Host| {
         let mut streams = (captured(), captured());
         Execution::captured(capture(request, run, host, (&mut streams.0, &mut streams.1)).await, streams)
     })
 }
 
-fn route<R: DeserializeOwned + 'static>(tool: Tool, command: &'static str, work: impl AsyncFnOnce(R, &mut Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static) -> ToolRoute<Session> {
+fn route<R: DeserializeOwned + 'static>(tool: Tool, command: &'static str, work: impl AsyncFnOnce(R, &Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static) -> ToolRoute<Session> {
     let background = !tool.annotations.as_ref().and_then(|hints| hints.read_only_hint).unwrap_or_default();
     ToolRoute::new(tool, async move |session: Session, context: RequestContext<RoleServer>, Arguments { scope, request }: Arguments<R>| {
-        session.call(context, (command, background), scope, async move |run: &mut Run, host: &Host| work(request, run, host).await).await
+        session.call(context, (command, background), scope, async move |run: &Run, host: &Host| work(request, run, host).await).await
     })
 }
 
@@ -341,9 +340,9 @@ const fn captured() -> Capture {
     Capture::new(LIMIT)
 }
 
-async fn config(_: EmptyObject, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> { defined(run, host, async |_, definition| Ok(Answer::of(Some(definition.value()?), Ok(())))).await }
+async fn config(_: EmptyObject, run: &Run, host: &Host) -> Result<Answer, DeploymentError> { defined(run, host, async |_, definition| Ok(Answer::of(Some(definition.value()?), Ok(())))).await }
 
-async fn logs(request: Logs, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
+async fn logs(request: Logs, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
     const LINES: usize = 100;
     let (mut stdout, mut stderr) = (captured(), captured());
     let read = Logs { tail: request.tail.or(Some(LINES)), ..request }.read(run, host, (&mut stdout, &mut stderr)).await;

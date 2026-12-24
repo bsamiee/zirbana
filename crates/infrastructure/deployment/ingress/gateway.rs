@@ -19,11 +19,11 @@ use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 
 use super::publication::BackendLocation;
 use super::refused;
+use crate::DeploymentError;
 use crate::containers::{pinned, read_file, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::services::traefik::{ADMINISTRATION, USER};
-use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -180,9 +180,9 @@ pub(super) async fn retained_proxy(docker: &Docker, project: &Project) -> Result
     id.map(Some).ok_or_else(|| DeploymentError::Destination { name, reason: "the native ingress identity could not be confirmed".to_owned() })
 }
 
-pub(crate) async fn observed(docker: &Docker, proxy: &str) -> Result<LoadedConfiguration, DriverError> { queried(docker, proxy, ADMINISTRATION.configuration_url()).await }
+pub(crate) async fn observed(docker: &Docker, proxy: &str) -> Result<LoadedConfiguration, DeploymentError> { queried(docker, proxy, ADMINISTRATION.configuration_url()).await }
 
-async fn queried<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, url: String) -> Result<T, DriverError> {
+async fn queried<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, url: String) -> Result<T, DeploymentError> {
     let command = ["wget", "-qO", "-"].map(str::to_owned).into_iter().chain([url]).collect();
     let response = docker.output(proxy, ExecConfig { cmd: Some(command), ..ExecConfig::default() }).await?;
     Ok(zirbana::decoding::read(&response).map_err(io::Error::other)?)

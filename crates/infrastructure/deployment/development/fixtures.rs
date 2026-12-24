@@ -30,7 +30,7 @@ const DATABASE: &str = "fixture";
 pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner, root: &Path, asked: LeaseRequest<Request>) -> Result<Fixture, DeploymentError> {
     let postgres = match &asked.request {
         Request::Postgres(postgres) => postgres,
-        other => return Err(DeploymentError::Unfixed { category: ServiceKind::from(other) }),
+        other => return Err(DeploymentError::Unsupported { target: instance(other.into()), reason: format!("this engine makes no fixture of a {} yet", ServiceKind::from(other)) }),
     };
     let name = instance(ServiceKind::RelationalDatabase);
     let invalid = postgres::invalid(&name);

@@ -77,7 +77,7 @@ pub(crate) async fn rollback(
     let docker = |name: &Name| engines.get(name).ok_or_else(|| refused(name, "the retained release's ingress engine is unreachable"));
     let gateway = Gateway::new(docker(owner.name())?, project, &owner);
     let proxy = retained_proxy(gateway.docker, project).await?.filter(|id| *id == current.proxy).ok_or_else(|| refused(owner.name(), "the native ingress proxy differs from the release receipt"))?;
-    let bound = crate::host::processors()?;
+    let bound = crate::host::processors();
     let resolved = stream::iter(&prior.release.backends)
         .map(async |(archived, held)| {
             let (address, backend) = gateway.endpoint((docker(&held.machine)?, held.origin), &held.machine, &held.container, held.port).await?;
@@ -88,8 +88,7 @@ pub(crate) async fn rollback(
         .await
         .into_iter()
         .collect::<Validated<Vec<_>, _>>()
-        .ok()
-        .map_err(DeploymentError::observations)?;
+        .ok()?;
     let backends = backend_locations(owner.name(), resolved.iter().map(|(_, live)| live))?;
     let addresses = resolved.into_iter().map(|(archived, (live, _))| (archived, live)).collect();
     let routes = prior.release.routes()?.with_upstreams(&addresses)?;

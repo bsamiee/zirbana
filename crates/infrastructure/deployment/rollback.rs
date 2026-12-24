@@ -4,12 +4,11 @@ use core::num::NonZero;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Id, Kind, ProcessReference, Segment};
 use zirbana_docker::Docker;
 use zirbana_docker::projects::replacement::Switch;
 use zirbana_state::StateFailure;
@@ -32,7 +31,7 @@ mod preparation;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rollback {
     backend: Name,
-    environment: Name,
+    pub(crate) environment: Name,
     current: Revision,
     active: Revision,
     ingress: Revision,
@@ -50,8 +49,8 @@ impl Rollback {
     #[must_use]
     pub const fn changes(&self) -> &[Change] { self.changes.as_slice() }
 
-    pub async fn restore(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
-        let (fresh, prepared) = run.bounded(async || prepare(document, &self.environment, host, Some(self.target.id), Some(self.revision)).await).await?;
+    pub async fn restore(self, run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
+        let (fresh, prepared) = run.bounded(async || prepare(run, document, &self.environment, host, Some(self.target.id), Some(self.revision)).await).await?;
         let Some(prepared) = prepared else {
             let same = |plan: &Self| (plan.backend.clone(), plan.environment.clone(), plan.active, plan.target, plan.revision);
             return (same(&fresh) == same(&self)).then_some(fresh).ok_or_else(|| RestoreError::Changed(self.environment.clone()).into());
@@ -92,9 +91,9 @@ impl Rollback {
                     .await;
                 let (succeeded, failed): (Vec<_>, Vec<_>) = restaged.into_iter().partition_result();
                 let rollback_undo = succeeded.into_iter().flatten().collect::<Vec<_>>();
-                if let Some(failed) = NEVec::try_from_vec(failed) {
+                if let Err(failed) = DeploymentError::each(Segment::Machine, failed) {
                     let undone = undo_restaged(&rollback_undo, prepared.bound).await;
-                    return DeploymentError::cleaned(Err(DeploymentError::Machines(failed)), undone);
+                    return DeploymentError::cleaned(Err(failed), undone);
                 }
                 if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &claim, prepared.within).await {
                     let undone = if ingress_dispatched(&claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };
@@ -203,8 +202,8 @@ impl From<RestoreError> for DeploymentError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn plan(run: &mut Run, document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
-    run.bounded(async || prepare(document, environment, host, requested, None).await.map(|(plan, _)| plan)).await
+pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
+    run.bounded(async || prepare(run, document, environment, host, requested, None).await.map(|(plan, _)| plan)).await
 }
 
 async fn undo_restaged(restaged: &[(&Name, &Docker, Switch)], bound: NonZero<usize>) -> Result<(), DeploymentError> {

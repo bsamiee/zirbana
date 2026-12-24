@@ -238,7 +238,7 @@ pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind
     let interrupted =
         state.journal().unsettled_for(&target, OperationAction::Publish).filter(|(_, held)| Publication::recorded(held).is_ok_and(|held| held.is_none_or(|held| held.release == release)));
     let id = interrupted.map_or(OperationId { revision, target, action: OperationAction::Publish }, |(id, _)| id.clone());
-    gateway.switch(proxy, release, None, (claim, id), (observation_deadline(within)?, within, crate::host::processors()?), async |_, _| Ok(())).await
+    gateway.switch(proxy, release, None, (claim, id), (observation_deadline(within)?, within, crate::host::processors()), async |_, _| Ok(())).await
 }
 
 // --- [HISTORY]
@@ -252,7 +252,7 @@ pub(super) fn backend_locations<'release>(machine: &Name, sources: impl Iterator
         })
         .collect::<Validated<_, _>>()
         .ok()
-        .map_err(DeploymentError::observations)
+        .map_err(DeploymentError::from)
 }
 
 fn active_publications(state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Operation)> {
@@ -321,6 +321,6 @@ pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Res
 pub(crate) async fn live_backends(docker: &Docker, project: &Project) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(BTreeSet::new()) };
     let (routes, sockets) = tokio::join!(observed(docker, &proxy), docker.tcp_peers(&proxy));
-    let (routes, sockets) = (routes.map_err(DeploymentError::from), sockets.map_err(DeploymentError::from));
-    Validated::from(sockets).map2(Validated::from(routes), |sockets, routes| sockets.into_iter().chain(routes.upstreams()).collect()).ok().map_err(DeploymentError::observations)
+    let (routes, sockets) = (routes, sockets.map_err(DeploymentError::from));
+    Validated::from(sockets).map2(Validated::from(routes), |sockets, routes| sockets.into_iter().chain(routes.upstreams()).collect()).ok().map_err(DeploymentError::from)
 }
