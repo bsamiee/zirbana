@@ -147,7 +147,11 @@ impl DeliveryError {
     pub fn refuses_batch(&self) -> bool {
         match self {
             Self::Status { status, .. } => matches!(*status, StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY),
-            Self::Grpc(status) => status.code() == Code::InvalidArgument || is_oversized(status),
+            Self::Grpc(status) => match status.code() {
+                Code::InvalidArgument => true,
+                Code::ResourceExhausted => status.get_details_retry_info().is_none(),
+                _ => is_oversized(status),
+            },
             Self::RequestSize { .. } | Self::Encode(_) => true,
             Self::Setting { .. } | Self::Transport(_) | Self::ResponseSize { .. } | Self::Deadline(_) | Self::Response(_) => false,
         }
