@@ -18,7 +18,7 @@ use uuid::Uuid;
 use zirbana_telemetry::storage::{ErrorEvent, Query, Retention, RouteComparison, RouteStatistics, StoreError};
 use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 
-use crate::fixtures::{attribute, gauge, retention};
+use crate::fixtures::{RETENTION, attribute, gauge};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -61,13 +61,13 @@ async fn read_only_history_observes_commits_and_leaves_an_absent_database_absent
     assert_matches!((empty_page.before, empty_page.records.as_slice()), (None, []));
     assert_matches!(fs_err::read_dir(directory.path())?.next(), None, "reading an absent history created files");
 
-    let writer = TelemetryStore::open(&path, retention()).await?;
+    let writer = TelemetryStore::open(&path).await?;
     let reader = TelemetryStore::open_read_only(&path).await?;
     let request = gauge("cart", [(20_000_000_000, 13)]);
-    let retained = writer.record(&Batch::Metrics(request.clone()), at, None).await?;
+    let retained = writer.record(&Batch::Metrics(request.clone()), at, None, &[]).await?;
 
     let changed = gauge("cart", [(20_000_000_000, 21)]);
-    assert_matches!(reader.record(&Batch::Metrics(changed), at, None).await, Err(StoreError::ReadOnly));
+    assert_matches!(reader.record(&Batch::Metrics(changed), at, None, &[]).await, Err(StoreError::ReadOnly));
 
     let committed_page = reader.batches(&query, Some(Signal::Metrics), at).await?;
     assert_matches!(committed_page.records.as_slice(), [record] if Some(record.sequence) == retained.sequence && record.received == at && matches!(&record.batch, Batch::Metrics(batch) if *batch == request));
@@ -83,24 +83,25 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     let unrelated = gauge("mail", [(20_000_000_000, 21)]);
     let mut newer = gauge("ship", [(20_000_000_000, 34)]);
     newer.resource_metrics.first_mut().and_then(|metric| metric.resource.as_mut()).ok_or_else(|| io::Error::other("missing resource on fixture"))?.attributes.push(attribute("host.name", "cart"));
-    let keep = Retention { bytes: u64::try_from(changed.encoded_len() + newer.encoded_len())?.try_into()?, ..retention() };
-    let history = TelemetryStore::open(&path, keep).await?;
+    let keep = Retention { bytes: u64::try_from(changed.encoded_len() + newer.encoded_len())?.try_into()?, ..RETENTION };
+    let history = TelemetryStore::open(&path).await?;
+    history.retain(Signal::Metrics, keep, Timestamp::from_second(30)?).await?;
     let identity = Some(Uuid::from_u128(31));
     let at = Timestamp::from_second;
-    let original = history.record(&Batch::Metrics(first.clone()), at(30)?, identity).await?;
-    let replay = history.record(&Batch::Metrics(first), at(31)?, identity).await?;
+    let original = history.record(&Batch::Metrics(first.clone()), at(30)?, identity, &[]).await?;
+    let replay = history.record(&Batch::Metrics(first), at(31)?, identity, &[]).await?;
     assert_matches!((original.sequence, original.evicted, replay.sequence, replay.evicted), (Some(_), 0, None, 0));
 
-    let mail = history.record(&Batch::Metrics(unrelated), at(32)?, None).await?;
-    let current = history.record(&Batch::Metrics(changed.clone()), at(33)?, identity).await?;
+    let mail = history.record(&Batch::Metrics(unrelated), at(32)?, None, &[]).await?;
+    let current = history.record(&Batch::Metrics(changed.clone()), at(33)?, identity, &[]).await?;
     assert_eq!((mail.evicted, current.evicted), (0, 0));
     assert!(current.sequence > mail.sequence && mail.sequence > original.sequence);
     let arrival = at(34)?;
-    let shipped = history.record(&Batch::Metrics(newer.clone()), arrival, None).await?;
+    let shipped = history.record(&Batch::Metrics(newer.clone()), arrival, None, &[]).await?;
     assert_eq!(shipped.evicted, 1);
     drop(history);
 
-    let reopened = TelemetryStore::open(&path, keep).await?;
+    let reopened = TelemetryStore::open(&path).await?;
     let time = at(20)?;
     let filter = Query { since: Some(time), until: Some(time), limit: Some(NonZero::<u32>::MIN), ..Query::default() };
     let first_page = reopened.batches(&filter, Some(Signal::Metrics), arrival).await?;
@@ -120,10 +121,10 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     let later = at(95)?;
     let oversized = gauge("cart", [(20_000_000_000, 55); 16]);
     let bytes = oversized.encoded_len();
-    assert_matches!(reopened.record(&Batch::Metrics(oversized), later, identity).await, Err(StoreError::TooLarge { bytes: found, limit }) if found == bytes && limit == keep.bytes.get());
+    assert_matches!(reopened.record(&Batch::Metrics(oversized), later, identity, &[]).await, Err(StoreError::TooLarge { bytes: found, limit }) if found == bytes && limit == keep.bytes.get());
     let survivors = reopened.batches(&Query { limit: None, before: None, ..filter }, Some(Signal::Metrics), arrival).await?;
     assert_matches!(survivors.records.as_slice(), [ship, cart] if [Some(ship.sequence), Some(cart.sequence)] == [shipped.sequence, current.sequence]);
-    let refreshed = reopened.record(&Batch::Metrics(changed), later, None).await?;
+    let refreshed = reopened.record(&Batch::Metrics(changed), later, None, &[]).await?;
     assert_eq!(refreshed.evicted, 2);
     assert!(refreshed.sequence > shipped.sequence);
     let refreshed_page = reopened.batches(&selected, Some(Signal::Metrics), later).await?;
@@ -134,7 +135,7 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
 #[tokio::test]
 async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measurement_window() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let history = TelemetryStore::open(&directory.path().join("events.sqlite"), retention()).await?;
+    let history = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
     let trace_id = [0x13; 16];
     let resource = Some(Resource { attributes: vec![attribute("service.name", "cart")], ..Resource::default() });
     let log = |trace: [u8; 16], time_unix_nano, observed_time_unix_nano, event: &str| LogRecord {
@@ -150,14 +151,14 @@ async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measureme
     };
     let log_batch = logs(vec![log(trace_id, 18_000_000_000, 20_000_000_000, "earlier"), selected.clone(), log([0x32; 16], 21_000_000_000, 0, "another request")]);
     let at = Timestamp::from_second;
-    let recorded_logs = history.record(&Batch::Logs(log_batch), at(23)?, None).await?;
+    let recorded_logs = history.record(&Batch::Logs(log_batch), at(23)?, None, &[]).await?;
     let selected_logs = logs(vec![selected]);
     let span = Span { trace_id: trace_id.into(), span_id: [0x26; 8].into(), name: "checkout".to_owned(), start_time_unix_nano: 19_000_000_000, end_time_unix_nano: 23_000_000_000, ..Span::default() };
     let spans = |spans| ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans { resource: resource.clone(), scope_spans: vec![ScopeSpans { spans, ..ScopeSpans::default() }], ..ResourceSpans::default() }],
     };
     let span_batch = spans(vec![span.clone(), Span { trace_id: vec![0x32; 16], span_id: vec![0x24; 8], ..span.clone() }]);
-    let recorded_trace = history.record(&Batch::Traces(span_batch), at(24)?, None).await?;
+    let recorded_trace = history.record(&Batch::Traces(span_batch), at(24)?, None, &[]).await?;
     let selected_trace = spans(vec![span]);
 
     let query = Query { since: Some(at(20)?), until: Some(at(22)?), service: Some("cart".to_owned()), trace: Some(hex::encode(trace_id)), ..Query::default() };
@@ -173,13 +174,13 @@ async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measureme
 #[tokio::test]
 async fn latencies_count_each_request_once_and_compare_deployments_within_a_hundredth() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let store = TelemetryStore::open(&directory.path().join("events.sqlite"), retention()).await?;
+    let store = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
     let now = Timestamp::from_second(30)?;
     let resource = |deployment: &str| vec![attribute("service.name", "cart"), attribute("deployment.id", deployment)];
     let spans = (1..=100).map(|millis| if millis > 90 { failed(request(millis, millis)) } else { request(millis, millis) }).collect::<Vec<_>>();
-    store.record(&traces(resource("before"), spans.clone()), now, None).await?;
-    store.record(&traces(resource("before"), spans), now, None).await?;
-    store.record(&traces(resource("after"), (1..=100).map(|millis| request(1_000 + millis, 2 * millis)).collect()), now, None).await?;
+    store.record(&traces(resource("before"), spans.clone()), now, None, &[]).await?;
+    store.record(&traces(resource("before"), spans), now, None, &[]).await?;
+    store.record(&traces(resource("after"), (1..=100).map(|millis| request(1_000 + millis, 2 * millis)).collect()), now, None, &[]).await?;
 
     let latencies = async |deployment: &str| store.latencies(&Query { deployment: Some(deployment.to_owned()), since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, now).await;
     let before = latencies("before").await?;
@@ -190,7 +191,7 @@ async fn latencies_count_each_request_once_and_compare_deployments_within_a_hund
         assert!((exact..=exact + exact / 100).contains(&measured), "{measured} for {exact}");
     }
     let after = Query { deployment: Some("after".to_owned()), since: Some(Timestamp::UNIX_EPOCH), ..Query::default() };
-    let comparison = store.compare(&after, "before".to_owned(), now).await?;
+    let comparison = store.compare(&after, "before", now).await?;
     let [RouteComparison { current: Some(current), baseline: Some(baseline), .. }] = comparison.records.as_slice() else { return Err(io::Error::other("expected one compared route").into()) };
     assert_eq!((*baseline, current.requests, current.failed), (*latency, 100, 0));
     assert!((94_000_000..=97_000_000).contains(&(current.p95_ns - baseline.p95_ns)), "{current:?}");
@@ -200,17 +201,17 @@ async fn latencies_count_each_request_once_and_compare_deployments_within_a_hund
 #[tokio::test]
 async fn errors_group_exceptions_and_return_the_newest_failures_with_their_record() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let store = TelemetryStore::open(&directory.path().join("events.sqlite"), retention()).await?;
+    let store = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
     let now = Timestamp::from_second(40)?;
     let exception = |message: &str| vec![attribute("exception.type", "Declined"), attribute("exception.message", message), attribute("code.function.name", "charge")];
     let declined = Span { events: vec![Event { time_unix_nano: 21 * SECOND, name: "exception".to_owned(), attributes: exception("card expired"), ..Event::default() }], ..failed(request(1, 5)) };
     let resource = |deployment: &str| vec![attribute("service.name", "cart"), attribute("deployment.id", deployment)];
     let timeout = failed(request(2, 10));
-    store.record(&traces(resource("first"), vec![request(3, 1), declined.clone(), timeout.clone()]), now, None).await?;
+    store.record(&traces(resource("first"), vec![request(3, 1), declined.clone(), timeout.clone()]), now, None, &[]).await?;
     let record = |second: u64, severity: SeverityNumber, attributes| LogRecord { time_unix_nano: second * SECOND, severity_number: severity.into(), attributes, ..LogRecord::default() };
     let refused = record(25, SeverityNumber::Error, vec![]);
     let written = vec![record(24, SeverityNumber::Info, vec![]), record(30, SeverityNumber::Error, exception("no funds")), refused.clone()];
-    store.record(&logs(resource("second"), written), now, None).await?;
+    store.record(&logs(resource("second"), written), now, None, &[]).await?;
 
     let query = Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() };
     let page = store.errors(&query, now).await?;

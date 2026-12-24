@@ -15,9 +15,9 @@ use serde::Serialize;
 use sqlx::QueryBuilder;
 use sqlx::types::{Json, Text};
 
-use super::records::trace_id;
-use super::{Page, Query, ServiceIdentity, StoreError, TelemetryStore, from_nanoseconds, nanoseconds};
-use crate::signals::{Batch, Encoding, Signal, attribute, record_time, text, timestamp};
+use super::database::UnixNanos;
+use super::{Page, Query, ServiceIdentity, StoreError, TelemetryStore};
+use crate::signals::{Batch, Encoding, Signal, attribute, text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,30 +53,31 @@ pub enum ErrorEvent {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct ErrorRecord {
-    record: u64,
+pub(super) struct ErrorRow {
+    position: u64,
     event: Option<i64>,
-    trace: Option<String>,
     span: Option<String>,
-    at: i64,
+    at: UnixNanos,
     #[serde(flatten)]
     origin: ExceptionOrigin,
     message: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
-struct ErrorRow {
+struct Occurrence {
     batch: i64,
-    record: u32,
+    position: u32,
     event: Option<i64>,
     trace: Option<String>,
-    at: i64,
+    #[sqlx(try_from = "UnixNanos")]
+    at: Timestamp,
     #[sqlx(flatten)]
     origin: ExceptionOrigin,
     message: Option<String>,
     #[sqlx(flatten)]
     service: ServiceIdentity,
-    first: i64,
+    #[sqlx(try_from = "UnixNanos")]
+    first: Timestamp,
     first_deployment: Option<String>,
     span_events: u64,
     occurrences: u64,
@@ -87,34 +88,31 @@ struct ErrorRow {
 
 // --- [RECORDS]
 
-impl ErrorRecord {
-    pub(super) fn from_log(log: &LogRecord, record: u64, received: Timestamp) -> Option<Self> {
+impl ErrorRow {
+    pub(super) fn from_log(log: &LogRecord, position: u64, at: Timestamp) -> Option<Self> {
         let origin = ExceptionOrigin::read(&log.attributes, &[]);
         (origin.kind.is_some() || log.severity_number >= SeverityNumber::Error.into()).then(|| Self {
-            record,
+            position,
             event: None,
-            trace: trace_id(&log.trace_id).map(|trace| trace.to_string()),
             span: None,
-            at: nanoseconds(record_time(log, received)),
+            at: at.into(),
             origin,
             message: text(&log.attributes, EXCEPTION_MESSAGE).map(str::to_owned),
         })
     }
 
-    pub(super) fn from_span(span: &Span, record: u64, received: Timestamp) -> Vec<Self> {
-        let ended = timestamp(span.end_time_unix_nano).or_else(|| timestamp(span.start_time_unix_nano)).unwrap_or(received);
-        let failure = |event, at, origin, message: Option<&str>| Self {
-            record,
+    pub(super) fn from_span(span: &Span, position: u64, ended: Timestamp) -> Vec<Self> {
+        let failure = |event, at: Timestamp, origin, message: Option<&str>| Self {
+            position,
             event: Some(event),
-            trace: trace_id(&span.trace_id).map(|trace| trace.to_string()),
             span: span_id(&span.span_id).map(|span| span.to_string()),
-            at: nanoseconds(at),
+            at: at.into(),
             origin,
             message: message.map(str::to_owned),
         };
-        let exceptions = (0..).zip(&span.events).filter(|(_, event)| event.name == "exception").filter_map(|(position, event)| {
+        let exceptions = (0..).zip(&span.events).filter(|(_, event)| event.name == "exception").filter_map(|(index, event)| {
             let origin = Some(ExceptionOrigin::read(&event.attributes, &span.attributes)).filter(|origin| origin.kind.is_some())?;
-            Some(failure(position, timestamp(event.time_unix_nano).unwrap_or(ended), origin, text(&event.attributes, EXCEPTION_MESSAGE)))
+            Some(failure(index, timestamp(event.time_unix_nano).unwrap_or(ended), origin, text(&event.attributes, EXCEPTION_MESSAGE)))
         });
         let exceptions = exceptions.collect::<Vec<_>>();
         if exceptions.is_empty() && is_failed(span) { vec![failure(-1, ended, ExceptionOrigin::default(), None)] } else { exceptions }
@@ -146,16 +144,16 @@ pub(super) fn span_id(bytes: &[u8]) -> Option<SpanId> { Some(SpanId::from_bytes(
 impl TelemetryStore {
     pub async fn errors(&self, query: &Query, now: Timestamp) -> Result<Page<ErrorEvent>, StoreError> {
         let selection = query.window(now)?;
-        let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
+        let Some(readers) = self.database.readers() else { return Ok(selection.page(Vec::new())) };
         let mut snapshot = readers.begin().await?;
         let mut select = QueryBuilder::new(
             "WITH selected AS (
-                 SELECT record.rowid AS id, record.*, resource.namespace, resource.service, resource.environment, resource.deployment,
-                        row_number() OVER (PARTITION BY record.trace, record.span, record.event, iif(record.trace IS NULL OR record.span IS NULL, record.rowid, NULL)
-                                           ORDER BY record.batch DESC, record.rowid) AS occurrence
-                 FROM telemetry_error AS record ",
+                 SELECT error.*, record.batch, record.position, record.trace, resource.namespace, resource.service, resource.environment, resource.deployment,
+                        row_number() OVER (PARTITION BY record.trace, error.span, error.event, iif(record.trace IS NULL OR error.span IS NULL, error.id, NULL)
+                                           ORDER BY record.batch DESC, error.id) AS occurrence
+                 FROM telemetry_error AS error JOIN telemetry_record AS record ON record.id = error.record ",
         );
-        selection.push_records(&mut select, "at");
+        selection.push(&mut select, ["error.at"; 2]);
         let rows = select
             .push(
                 "), ranked AS (
@@ -166,7 +164,7 @@ impl TelemetryStore {
              SELECT *, count(*) OVER () AS total FROM ranked WHERE rank = 1 ORDER BY at DESC, id DESC LIMIT ",
             )
             .push_bind(selection.limit.get())
-            .build_query_as::<ErrorRow>()
+            .build_query_as::<Occurrence>()
             .fetch_all(&mut *snapshot)
             .await?;
         let total = rows.first().map_or(0, |row| row.total);
@@ -177,41 +175,26 @@ impl TelemetryStore {
             .and_then(async |(sequence, Text(signal), payload)| Ok((sequence, Batch::decode(signal, Encoding::Protobuf, &payload).map_err(sqlx::Error::Decode)?)))
             .try_collect::<BTreeMap<_, _>>()
             .await?;
-        let records = rows.into_iter().filter_map(|row| row.event(&batches).transpose()).collect::<Result<Vec<_>, _>>()?;
+        let records = rows.into_iter().filter_map(|row| row.event(&batches)).collect::<Vec<_>>();
         Ok(Page { omitted: NonZero::new(total - records.len() as u64), ..selection.page(records) })
     }
 }
 
-impl ErrorRow {
-    fn event(self, batches: &BTreeMap<i64, Batch>) -> sqlx::Result<Option<ErrorEvent>> {
-        let Self { batch, record, event, trace, at, origin, message, service, first, first_deployment, span_events, occurrences, .. } = self;
-        let time = |nanos| from_nanoseconds(nanos).map_err(sqlx::Error::Decode);
-        let (at, position) = (time(at)?, record as usize);
-        Ok(match (&origin.kind, event) {
-            (Some(_), _) => Some(ErrorEvent::Exception(Box::new(ExceptionGroup {
-                service,
-                origin,
-                first: time(first)?,
-                last: at,
-                span_events,
-                log_records: occurrences - span_events,
-                latest_trace: trace,
-                message,
-                first_deployment,
-            }))),
-            (None, Some(_)) => batches.get(&batch).and_then(|held| held.spans().nth(position)).map(|(resource, span)| ErrorEvent::FailedSpan {
-                at,
-                latest_trace: trace,
-                resource: resource.to_vec(),
-                span: Box::new(span.clone()),
-            }),
-            (None, None) => batches.get(&batch).and_then(|held| held.log_records().nth(position)).map(|(resource, log)| ErrorEvent::ErrorLog {
-                at,
-                latest_trace: trace,
-                resource: resource.to_vec(),
-                log: Box::new(log.clone()),
-            }),
-        })
+impl Occurrence {
+    fn event(self, batches: &BTreeMap<i64, Batch>) -> Option<ErrorEvent> {
+        let Self { batch, position, event, trace: latest_trace, at, origin, message, service, first, first_deployment, span_events, occurrences: total, .. } = self;
+        match (&origin.kind, event) {
+            (Some(_), _) =>
+                Some(ErrorEvent::Exception(Box::new(ExceptionGroup { service, origin, first, last: at, span_events, log_records: total - span_events, latest_trace, message, first_deployment }))),
+            (None, Some(_)) => {
+                let (resource, span) = batches.get(&batch)?.spans().nth(position as usize)?;
+                Some(ErrorEvent::FailedSpan { at, latest_trace, resource: resource.to_vec(), span: Box::new(span.clone()) })
+            }
+            (None, None) => {
+                let (resource, log) = batches.get(&batch)?.log_records().nth(position as usize)?;
+                Some(ErrorEvent::ErrorLog { at, latest_trace, resource: resource.to_vec(), log: Box::new(log.clone()) })
+            }
+        }
     }
 }
 

@@ -1,12 +1,11 @@
 use core::fmt;
 use core::num::NonZero;
-use core::pin::pin;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::error::Report;
 use std::io;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{self, DefaultBodyLimit, Path, Request, State};
@@ -15,7 +14,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Router};
 use jiff::Timestamp;
 use negotiator::preferred_media_types;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{LogsService, LogsServiceServer};
@@ -30,7 +28,6 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::{Registry, Unit};
 use prost::Message;
-use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
@@ -38,7 +35,6 @@ use tonic::Code;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tower_http::decompression::RequestDecompressionLayer;
-use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::signals::{Batch, Encoding, Signal};
 use crate::storage::{Query, QueryKind, StoreError, TelemetryStore};
@@ -49,7 +45,7 @@ use crate::storage::{Query, QueryKind, StoreError, TelemetryStore};
 pub struct Limits {
     pub body_bytes: NonZero<u32> = const { NonZero::new(4 * 1024 * 1024).unwrap() },
     pub requests: NonZero<u16> = const { NonZero::new(8).unwrap() },
-    pub body_timeout: Duration = Duration::from_secs(10),
+    pub timeout: Duration = Duration::from_secs(10),
 }
 
 #[derive(Clone)]
@@ -67,9 +63,6 @@ struct Shared {
     queries: Semaphore,
 }
 
-#[derive(Clone)]
-struct BodyReceived(Arc<AtomicBool>);
-
 struct ReceiverStatistics {
     registry: Registry,
     accepted: Family<SignalLabel, Counter>,
@@ -81,11 +74,6 @@ struct ReceiverStatistics {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct SignalLabel {
     signal: &'static str,
-}
-
-#[derive(Deserialize)]
-struct Baseline {
-    baseline: Option<String>,
 }
 
 struct Refusal(StatusCode, Code, String);
@@ -141,14 +129,9 @@ async fn exposition(State(receiver): State<Arc<Shared>>, headers: HeaderMap) -> 
     (status, [(CONTENT_TYPE, content_type), (VARY, "Accept")], body).into_response()
 }
 
-async fn run_query(
-    State(receiver): State<Arc<Shared>>,
-    Path(kind): Path<QueryKind>,
-    extract::Query(query): extract::Query<Query>,
-    extract::Query(Baseline { baseline }): extract::Query<Baseline>,
-) -> Result<Response, (StatusCode, String)> {
+async fn run_query(State(receiver): State<Arc<Shared>>, Path(kind): Path<QueryKind>, extract::Query(query): extract::Query<Query>) -> Result<Response, (StatusCode, String)> {
     let _slot = receiver.queries.try_acquire().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Query capacity is busy".to_owned()))?;
-    receiver.store.search(kind, &query, baseline, Timestamp::now()).await.map(|result| axum::Json(result).into_response()).map_err(|error| {
+    receiver.store.search(kind, &query, Timestamp::now()).await.map(|result| axum::Json(result).into_response()).map_err(|error| {
         let status = if matches!(error, StoreError::Query(_)) { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
         (status, Report::new(&error).to_string())
     })
@@ -162,8 +145,6 @@ macro_rules! exports {
             #[tonic::async_trait]
             impl $service for Shared {
                 async fn export(&self, request: tonic::Request<$request>) -> Result<tonic::Response<$reply>, tonic::Status> {
-                    let complete = request.extensions().get::<BodyReceived>().ok_or_else(|| tonic::Status::internal("Missing body reception state"))?;
-                    complete.0.store(true, Ordering::Relaxed);
                     self.ingest(Batch::$signal(request.into_inner())).await.map_err(|Refusal(_, code, message)| tonic::Status::new(code, message))?;
                     Ok(tonic::Response::new($reply::default()))
                 }
@@ -178,8 +159,7 @@ macro_rules! exports {
                     .accept_compressed(CompressionEncoding::Gzip)
                     .send_compressed(CompressionEncoding::Gzip);
                 let state = Arc::clone(receiver);
-                let handler = post(move |complete, headers, body| receive(state, Signal::$signal, complete, headers, body))
-                    .layer((RequestBodyLimitLayer::new(max_bytes), RequestDecompressionLayer::new(), DefaultBodyLimit::max(max_bytes)));
+                let handler = post(move |headers, body| receive(state, Signal::$signal, headers, body)).layer((RequestDecompressionLayer::new(), DefaultBodyLimit::max(max_bytes)));
                 let routes = Routes::from(Router::new().route(&format!("/v1/{}", Signal::$signal), handler)).add_service(service).into_axum_router();
                 let router = router.merge(routes.route_layer(from_fn_with_state((Arc::clone(receiver), Signal::$signal), accept_export)));
             )+
@@ -194,24 +174,13 @@ exports!(
     Traces: TraceService, TraceServiceServer, ExportTraceServiceRequest, ExportTraceServiceResponse;
 );
 
-async fn accept_export(State((receiver, signal)): State<(Arc<Shared>, Signal)>, mut request: Request, next: Next) -> Response {
-    let labels = SignalLabel { signal: signal.into() };
-    let started = Instant::now();
+async fn accept_export(State((receiver, signal)): State<(Arc<Shared>, Signal)>, request: Request, next: Next) -> Response {
+    let (labels, started) = (SignalLabel { signal: signal.into() }, Instant::now());
+    let media = content_type(request.headers()).map(str::to_owned);
+    let unavailable = |reason: &str| Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, reason.to_owned()).response(media.as_deref());
     let response = match receiver.exports.try_acquire() {
-        Ok(_slot) => {
-            let media = content_type(request.headers()).map(str::to_owned);
-            let complete = BodyReceived(Arc::new(AtomicBool::new(false)));
-            request.extensions_mut().insert(complete.clone());
-            let mut response = pin!(next.run(request));
-            match timeout(receiver.limits.body_timeout, &mut response).await {
-                Ok(answer) if answer.status() == StatusCode::PAYLOAD_TOO_LARGE && !complete.0.load(Ordering::Relaxed) =>
-                    Refusal(StatusCode::PAYLOAD_TOO_LARGE, Code::ResourceExhausted, format!("OTLP request exceeds {} bytes", receiver.limits.body_bytes)).response(media.as_deref()),
-                Ok(response) => response,
-                Err(_) if complete.0.load(Ordering::Relaxed) => response.await,
-                Err(_) => Refusal(StatusCode::REQUEST_TIMEOUT, Code::DeadlineExceeded, "Timed out receiving OTLP telemetry".to_owned()).response(media.as_deref()),
-            }
-        }
-        Err(_) => Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, "Telemetry receiver is busy".to_owned()).response(content_type(request.headers())),
+        Ok(_slot) => timeout(receiver.limits.timeout, next.run(request)).await.unwrap_or_else(|_| unavailable("Timed out receiving OTLP telemetry")),
+        Err(_) => unavailable("Telemetry receiver is busy"),
     };
     let is_accepted = response.status().is_success() && tonic::Status::from_header_map(response.headers()).is_none_or(|status| status.code() == Code::Ok);
     if is_accepted {
@@ -222,8 +191,7 @@ async fn accept_export(State((receiver, signal)): State<(Arc<Shared>, Signal)>, 
     response
 }
 
-async fn receive(receiver: Arc<Shared>, signal: Signal, Extension(complete): Extension<BodyReceived>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Response {
-    complete.0.store(true, Ordering::Relaxed);
+async fn receive(receiver: Arc<Shared>, signal: Signal, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Response {
     let media = content_type(&headers);
     let stored = async {
         let encoding = media.and_then(Encoding::from_content_type);
@@ -251,7 +219,7 @@ fn content_type(headers: &HeaderMap) -> Option<&str> { headers.get(CONTENT_TYPE)
 
 impl Shared {
     async fn ingest(&self, batch: Batch) -> Result<(), Refusal> {
-        let retained = self.store.record(&batch, Timestamp::now(), None).await.map_err(|error| match error {
+        let retained = self.store.record(&batch, Timestamp::now(), None, &[]).await.map_err(|error| match error {
             StoreError::TooLarge { .. } => Refusal(StatusCode::PAYLOAD_TOO_LARGE, Code::ResourceExhausted, error.to_string()),
             error => {
                 tracing::error!(error = %Report::new(error), "Could not store OTLP telemetry");

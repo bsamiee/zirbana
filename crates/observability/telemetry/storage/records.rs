@@ -1,122 +1,175 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use opentelemetry::trace::TraceId;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::trace::v1::Span;
-use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
 use serde::Serialize;
 
-use super::exceptions::ErrorRecord;
-use super::latency::RequestRecord;
-use super::{Selection, ServiceIdentity, nanoseconds};
-use crate::signals::{metric_points, record_time, text, timestamp};
+use super::database::UnixNanos;
+use super::exceptions::ErrorRow;
+use super::latency::RequestRow;
+use crate::metrics::{Instrument, Point, Reading, points};
+use crate::signals::{Batch, json, metric_points, record_time, timestamp};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const INSERT: &str = "
+    INSERT OR IGNORE INTO telemetry_resource (attributes) SELECT value FROM json_each(?2, '$.resources');
+
+    WITH described AS MATERIALIZED (SELECT entry.key, resource.id FROM json_each(?2, '$.resources') AS entry CROSS JOIN telemetry_resource AS resource ON resource.attributes = entry.value)
+    INSERT INTO telemetry_record (batch, position, resource, first, last, trace, severity)
+    SELECT ?1, value ->> 'position', described.id, value ->> 'first', value ->> 'last', value ->> 'trace', value ->> 'severity'
+    FROM json_each(?2, '$.records') AS entry CROSS JOIN described ON described.key = entry.value ->> 'resource';
+
+    INSERT INTO telemetry_text (rowid, body)
+    SELECT record.id, entry.value ->> 'text'
+    FROM json_each(?2, '$.records') AS entry CROSS JOIN telemetry_record AS record ON (record.batch, record.position) = (?1, entry.value ->> 'position')
+    WHERE entry.value ->> 'text' IS NOT NULL;
+
+    INSERT INTO telemetry_request (record, span, ended, kind, route, method, duration, failed)
+    SELECT record.id, value ->> 'span', value ->> 'ended', value ->> 'kind', value ->> 'route', value ->> 'method', value ->> 'duration', value ->> 'failed'
+    FROM json_each(?2, '$.requests') AS entry CROSS JOIN telemetry_record AS record ON (record.batch, record.position) = (?1, entry.value ->> 'position');
+
+    INSERT INTO telemetry_error (record, event, span, at, kind, function, file, frame, message)
+    SELECT record.id, value ->> 'event', value ->> 'span', value ->> 'at', value ->> 'kind', value ->> 'function', value ->> 'file', value ->> 'frame', value ->> 'message'
+    FROM json_each(?2, '$.errors') AS entry CROSS JOIN telemetry_record AS record ON (record.batch, record.position) = (?1, entry.value ->> 'position');
+
+    WITH described AS MATERIALIZED (SELECT entry.key, resource.id FROM json_each(?2, '$.resources') AS entry CROSS JOIN telemetry_resource AS resource ON resource.attributes = entry.value)
+    INSERT OR IGNORE INTO telemetry_series (resource, name, unit, instrument, attributes)
+    SELECT described.id, value ->> 'name', value ->> 'unit', value ->> 'instrument', value -> 'attributes'
+    FROM json_each(?2, '$.points') AS entry CROSS JOIN described ON described.key = entry.value ->> 'resource';
+
+    WITH described AS MATERIALIZED (SELECT entry.key, resource.id FROM json_each(?2, '$.resources') AS entry CROSS JOIN telemetry_resource AS resource ON resource.attributes = entry.value)
+    INSERT INTO telemetry_point (series, at, batch, position, value)
+    SELECT series.id, entry.value ->> 'at', ?1, entry.value ->> 'position', entry.value ->> 'value'
+    FROM json_each(?2, '$.points') AS entry CROSS JOIN described ON described.key = entry.value ->> 'resource'
+    CROSS JOIN telemetry_series AS series ON (series.resource, series.name, series.attributes, series.unit, series.instrument)
+        = (described.id, entry.value ->> 'name', entry.value -> 'attributes', entry.value ->> 'unit', entry.value ->> 'instrument');
+";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) trait Record {
-    fn index(&self, resource: &mut ResourceRecord, position: u64, received: Timestamp);
+    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>);
 
-    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool;
+    fn retain(&mut self, held: &mut impl FnMut() -> bool) -> bool { held() }
 }
 
 impl Record for Metric {
-    fn index(&self, resource: &mut ResourceRecord, _position: u64, received: Timestamp) {
-        let Some(data) = &self.data else { return };
-        let point = |nanos, trace: &[u8]| Measurement::new([timestamp(nanos).unwrap_or(received); 2], trace);
-        metric_points!(data, series => resource.measurements.extend(series.data_points.iter().flat_map(|held| {
-            core::iter::once(point(held.time_unix_nano, &[])).chain(held.exemplars.iter().map(move |sample| point(held.time_unix_nano, &sample.trace_id)))
-        })), series => resource.measurements.extend(series.data_points.iter().map(|held| point(held.time_unix_nano, &[]))));
+    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>) {
+        for Point { time_unix_nano, attributes, exemplars, readings } in points(self) {
+            let at = timestamp(time_unix_nano).unwrap_or(rows.received);
+            let traces = exemplars.iter().filter_map(|sample| trace_id(&sample.trace_id)).map(Some);
+            rows.records.extend(traces.chain([None]).map(|trace| RecordRow { trace, ..RecordRow::new(rows.position, rows.resources.len(), [at; 2]) }));
+            rows.points.extend(readings.into_iter().map(|Reading { name, unit, instrument, quantile, value }| PointRow {
+                resource: rows.resources.len(),
+                position: rows.position,
+                name,
+                unit,
+                instrument,
+                attributes: labels(attributes).chain(quantile.map(|quantile| ("quantile", quantile.into()))).collect(),
+                at: at.into(),
+                value,
+            }));
+            rows.position += 1;
+        }
     }
 
-    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool {
-        let dated = |nanos| selection.overlaps([timestamp(nanos).unwrap_or(received); 2]);
+    fn retain(&mut self, held: &mut impl FnMut() -> bool) -> bool {
         self.data.as_mut().is_some_and(|data| {
-            metric_points!(data, series => retain(&mut series.data_points, |point| {
-                dated(point.time_unix_nano) && (retain(&mut point.exemplars, |sample| trace(&sample.trace_id)) || selection.trace.is_none())
-            }), series => selection.trace.is_none() && retain(&mut series.data_points, |point| dated(point.time_unix_nano)))
+            metric_points!(data, series => {
+                series.data_points.retain(|_| held());
+                !series.data_points.is_empty()
+            })
         })
     }
 }
 
 impl Record for LogRecord {
-    fn index(&self, resource: &mut ResourceRecord, position: u64, received: Timestamp) {
-        resource.measurements.insert(Measurement::new([record_time(self, received); 2], &self.trace_id));
-        resource.errors.extend(ErrorRecord::from_log(self, position, received));
+    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>) {
+        let at = record_time(self, rows.received);
+        let body = self.body.as_ref().and_then(|body| match body.value.as_ref()? {
+            Value::StringValue(text) => Some(Cow::Borrowed(text.as_str())),
+            _ => Some(Cow::Owned(json(body).to_string())),
+        });
+        rows.errors.extend(ErrorRow::from_log(self, rows.position, at));
+        rows.records.push(RecordRow { trace: trace_id(&self.trace_id), severity: Some(self.severity_number), text: body, ..RecordRow::new(rows.position, rows.resources.len(), [at; 2]) });
+        rows.position += 1;
     }
-
-    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool { selection.overlaps([record_time(self, received); 2]) && trace(&self.trace_id) }
 }
 
 impl Record for Span {
-    fn index(&self, resource: &mut ResourceRecord, position: u64, received: Timestamp) {
-        resource.measurements.insert(Measurement::new(span_range(self, received), &self.trace_id));
-        resource.requests.extend(RequestRecord::from_span(self));
-        resource.errors.extend(ErrorRecord::from_span(self, position, received));
+    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>) {
+        let (start, end) = (timestamp(self.start_time_unix_nano), timestamp(self.end_time_unix_nano));
+        let (start, end) = (start.or(end).unwrap_or(rows.received), end.or(start).unwrap_or(rows.received));
+        rows.requests.extend(RequestRow::from_span(self, rows.position));
+        rows.errors.extend(ErrorRow::from_span(self, rows.position, end));
+        rows.records.push(RecordRow { trace: trace_id(&self.trace_id), ..RecordRow::new(rows.position, rows.resources.len(), [start.min(end), start.max(end)]) });
+        rows.position += 1;
     }
-
-    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool { selection.overlaps(span_range(self, received)) && trace(&self.trace_id) }
 }
 
 #[derive(Serialize)]
-pub(crate) struct ResourceRecord {
-    #[serde(flatten)]
-    identity: ServiceIdentity,
-    host: Option<String>,
-    deployment: Option<String>,
-    version: Option<String>,
-    measurements: BTreeSet<Measurement>,
-    requests: Vec<RequestRecord>,
-    errors: Vec<ErrorRecord>,
+pub(crate) struct Rows<'batch> {
+    #[serde(skip)]
+    received: Timestamp,
+    #[serde(skip)]
+    position: u64,
+    resources: Vec<BTreeMap<&'batch str, serde_json::Value>>,
+    records: Vec<RecordRow<'batch>>,
+    requests: Vec<RequestRow<'batch>>,
+    errors: Vec<ErrorRow>,
+    points: Vec<PointRow<'batch>>,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct Measurement {
-    first: i64,
-    last: i64,
+#[derive(Serialize)]
+struct RecordRow<'batch> {
+    resource: usize,
+    position: u64,
+    first: UnixNanos,
+    last: UnixNanos,
     trace: Option<String>,
+    severity: Option<i32>,
+    text: Option<Cow<'batch, str>>,
 }
 
-impl Measurement {
-    fn new([first, last]: [Timestamp; 2], trace: &[u8]) -> Self { Self { first: nanoseconds(first), last: nanoseconds(last), trace: trace_id(trace).map(|id| id.to_string()) } }
+#[derive(Serialize)]
+struct PointRow<'batch> {
+    resource: usize,
+    position: u64,
+    name: Cow<'batch, str>,
+    unit: &'batch str,
+    instrument: Instrument,
+    attributes: BTreeMap<&'batch str, serde_json::Value>,
+    at: UnixNanos,
+    value: Option<f64>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn time_range(resources: &[ResourceRecord]) -> Option<[i64; 2]> {
-    resources.iter().flat_map(|resource| &resource.measurements).map(|point| [point.first, point.last]).reduce(|[first, last], [start, end]| [first.min(start), last.max(end)])
+impl<'batch> Rows<'batch> {
+    pub(super) fn new(batch: &'batch Batch, received: Timestamp) -> Self {
+        let mut rows = Self { received, position: 0, resources: Vec::new(), records: Vec::new(), requests: Vec::new(), errors: Vec::new(), points: Vec::new() };
+        batch.index(&mut rows);
+        rows
+    }
+
+    pub(crate) fn describe(&mut self, attributes: &'batch [KeyValue]) { self.resources.push(labels(attributes).collect()); }
+
+    pub(super) fn range(&self) -> Option<[UnixNanos; 2]> { Some([self.records.iter().map(|record| record.first).min()?, self.records.iter().map(|record| record.last).max()?]) }
 }
 
-impl ResourceRecord {
-    pub(crate) fn new<'record, R: Record + 'record>(attributes: &[KeyValue], records: impl Iterator<Item = (&'record R, u64)>, received: Timestamp) -> Self {
-        let read = |key| text(attributes, key).map(str::to_owned);
-        let mut resource = Self {
-            identity: ServiceIdentity { namespace: read(SERVICE_NAMESPACE), name: read(SERVICE_NAME), environment: read(DEPLOYMENT_ENVIRONMENT_NAME) },
-            host: read(HOST_NAME),
-            deployment: read(DEPLOYMENT_ID),
-            version: read(SERVICE_VERSION),
-            measurements: BTreeSet::new(),
-            requests: Vec::new(),
-            errors: Vec::new(),
-        };
-        for (record, position) in records {
-            record.index(&mut resource, position, received);
-        }
-        resource
+impl RecordRow<'_> {
+    fn new(position: u64, resources: usize, [first, last]: [Timestamp; 2]) -> Self {
+        Self { resource: resources, position, first: first.into(), last: last.into(), trace: None, severity: None, text: None }
     }
 }
 
-pub(super) fn trace_id(bytes: &[u8]) -> Option<TraceId> { Some(TraceId::from_bytes(bytes.try_into().ok()?)).filter(|trace| *trace != TraceId::INVALID) }
+fn labels(attributes: &[KeyValue]) -> impl Iterator<Item = (&str, serde_json::Value)> { attributes.iter().map(|held| (held.key.as_str(), held.value.as_ref().map_or_default(json))) }
 
-pub(crate) fn retain<T>(items: &mut Vec<T>, keep: impl FnMut(&mut T) -> bool) -> bool {
-    items.retain_mut(keep);
-    !items.is_empty()
-}
-
-fn span_range(span: &Span, received: Timestamp) -> [Timestamp; 2] {
-    let (start, end) = (timestamp(span.start_time_unix_nano), timestamp(span.end_time_unix_nano));
-    let (start, end) = (start.or(end).unwrap_or(received), end.or(start).unwrap_or(received));
-    [start.min(end), start.max(end)]
-}
+pub(super) fn trace_id(bytes: &[u8]) -> Option<String> { Some(TraceId::from_bytes(bytes.try_into().ok()?)).filter(|trace| *trace != TraceId::INVALID).map(|trace| trace.to_string()) }

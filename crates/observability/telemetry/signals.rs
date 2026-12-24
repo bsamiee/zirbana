@@ -2,6 +2,8 @@ use core::error::Error;
 
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
+#[cfg(feature = "storage")]
+use opentelemetry_proto::tonic::common::v1::AnyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 macro_rules! signals {
     ($($module:ident: $signal:ident($request:ident) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident),+ $(,)?) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString, strum::VariantArray)]
         #[serde(rename_all = "snake_case")]
         #[strum(serialize_all = "snake_case")]
         pub enum Signal { $($signal),+ }
@@ -54,19 +56,21 @@ macro_rules! signals {
             })+
 
             #[cfg(feature = "storage")]
-            pub(crate) fn resources(&self, received: Timestamp) -> Vec<crate::storage::ResourceRecord> {
-                let mut positions = 0_u64..;
-                match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
-                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records).zip(positions.by_ref());
-                    crate::storage::ResourceRecord::new(described(group.resource.as_ref()), records, received)
-                }).collect()),+ }
+            pub(crate) fn index<'batch>(&'batch self, rows: &mut crate::storage::Rows<'batch>) {
+                match self { $(Self::$signal(request) => request.$groups.iter().for_each(|group| {
+                    group.$scopes.iter().flat_map(|scope| &scope.$records).for_each(|record| crate::storage::Record::index(record, rows));
+                    rows.describe(described(group.resource.as_ref()));
+                })),+ }
             }
 
             #[cfg(feature = "storage")]
-            pub(crate) fn retain(&mut self, describes: impl Fn(&[KeyValue]) -> bool, selection: &crate::storage::Selection, received: Timestamp, mut trace: impl FnMut(&[u8]) -> bool) -> bool {
-                use crate::storage::{Record, retain};
-                match self { $(Self::$signal(request) => retain(&mut request.$groups, |group| {
-                    describes(described(group.resource.as_ref())) && retain(&mut group.$scopes, |scope| retain(&mut scope.$records, |record| record.narrow(selection, received, &mut trace)))
+            pub(crate) fn retain(&mut self, mut held: impl FnMut() -> bool) {
+                match self { $(Self::$signal(request) => request.$groups.retain_mut(|group| {
+                    group.$scopes.retain_mut(|scope| {
+                        scope.$records.retain_mut(|record| crate::storage::Record::retain(record, &mut held));
+                        !scope.$records.is_empty()
+                    });
+                    !group.$scopes.is_empty()
                 })),+ }
             }
         }
@@ -109,19 +113,17 @@ impl Encoding {
 
 macro_rules! metric_points {
     ($data:expr, $metric:ident => $points:expr) => {
-$crate::signals::metric_points!($data, $metric => $points, $metric => $points)
-    };
-    ($data:expr, $metric:ident => $points:expr, $summary:pat => $quantiles:expr) => {
         match $data {
             opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric) => $points,
             opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric) => $points,
             opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric) => $points,
             opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric) => $points,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($summary) => $quantiles,
+            opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($metric) => $points,
         }
     };
 }
 
+#[cfg(feature = "storage")]
 pub(crate) use metric_points;
 
 impl Batch {
@@ -151,6 +153,20 @@ pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Re
 
 pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
     attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()
+}
+
+#[cfg(feature = "storage")]
+pub(crate) fn json(value: &AnyValue) -> serde_json::Value {
+    match &value.value {
+        None | Some(Value::StringValueStrindex(_)) => serde_json::Value::Null,
+        Some(Value::StringValue(text)) => text.as_str().into(),
+        Some(Value::BoolValue(flag)) => (*flag).into(),
+        Some(Value::IntValue(number)) => (*number).into(),
+        Some(Value::DoubleValue(number)) => (*number).into(),
+        Some(Value::ArrayValue(array)) => array.values.iter().map(json).collect(),
+        Some(Value::KvlistValue(list)) => list.values.iter().map(|entry| (entry.key.clone(), entry.value.as_ref().map_or_default(json))).collect(),
+        Some(Value::BytesValue(bytes)) => hex::encode(bytes).into(),
+    }
 }
 
 #[must_use]

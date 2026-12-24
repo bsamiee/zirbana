@@ -13,6 +13,7 @@ use zirbana_telemetry::storage::Retention;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const DEADLINE: Duration = Duration::from_secs(8);
+pub(crate) const RETENTION: Retention = Retention { age: Duration::from_secs(60), batches: NonZero::<u32>::MAX, bytes: NonZero::<u64>::MAX };
 pub(crate) const PROTOBUF: &str = "application/x-protobuf";
 pub(crate) const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
@@ -43,5 +44,3 @@ pub(crate) fn gauge(service: &str, points: impl IntoIterator<Item = (u64, i64)>)
         }],
     }
 }
-
-pub(crate) const fn retention() -> Retention { Retention { age: Duration::from_secs(60), batches: NonZero::<u32>::MAX, bytes: NonZero::<u64>::MAX } }

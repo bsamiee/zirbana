@@ -1,9 +1,10 @@
 #![cfg_attr(any(feature = "export", feature = "receive", feature = "storage"), feature(default_field_values))]
-#![cfg_attr(feature = "receive", feature(error_reporter))]
-#![cfg_attr(feature = "storage", feature(try_blocks_heterogeneous))]
+#![cfg_attr(any(feature = "receive", all(feature = "export", feature = "storage")), feature(error_reporter))]
 
 #[cfg(feature = "export")]
 pub mod export;
+#[cfg(any(feature = "export", feature = "prometheus"))]
+mod http;
 pub mod metrics;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;

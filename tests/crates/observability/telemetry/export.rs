@@ -111,8 +111,8 @@ async fn an_export_past_a_stated_limit_is_refused_before_it_is_sent_or_read() ->
     for answered in peer.await? {
         answered?;
     }
-    assert_matches!(oversized, Err(DeliveryError::Size { direction: "request", limit }) if limit == whole.get() - 1);
+    assert_matches!(oversized, Err(DeliveryError::RequestSize { limit }) if limit == whole.get() - 1);
     assert_matches!(accepted, Ok(Delivery::Accepted { warning: Some(_) }));
-    assert_matches!(unread, Err(DeliveryError::Size { direction: "response", limit }) if limit == read.get() - 1);
+    assert_matches!(unread, Err(DeliveryError::ResponseSize { limit }) if limit == read.get() - 1);
     Ok(())
 }

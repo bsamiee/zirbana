@@ -9,14 +9,13 @@ use std::sync::{Arc, OnceLock};
 
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::GzEncoder;
-use http_body_util::{BodyExt, Collected, Limited};
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
 use percent_encoding::percent_decode_str;
 use prost::Message;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
 use reqwest::redirect::Policy;
-use reqwest::{Body, Client, ClientBuilder, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use tokio::time::{Instant, timeout};
@@ -26,6 +25,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tonic::{Code, Extensions, Request};
 use tonic_types::StatusExt;
 
+use crate::http::read_body;
 use crate::signals::{Batch, Encoding, Signal, decode_json};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -171,8 +171,10 @@ pub enum DeliveryError {
     Transport(#[from] reqwest::Error),
     #[error("OTLP receiver returned HTTP {status}{}", message.as_deref().map_or_else(String::new, |text| format!(": {text}")))]
     Status { status: StatusCode, retry_after: Option<Duration>, message: Option<String> },
-    #[error("OTLP {direction} exceeded {limit} bytes")]
-    Size { direction: &'static str, limit: usize },
+    #[error("OTLP request exceeded {limit} bytes")]
+    RequestSize { limit: usize },
+    #[error("OTLP response exceeded {limit} bytes")]
+    ResponseSize { limit: usize },
     #[error("OTLP receiver returned gRPC status")]
     Grpc(#[source] Box<tonic::Status>),
     #[error("OTLP export exceeded its deadline")]
@@ -186,6 +188,16 @@ impl From<tonic::Status> for DeliveryError {
 }
 
 impl DeliveryError {
+    #[must_use]
+    pub fn refuses_batch(&self) -> bool {
+        match self {
+            Self::Status { status, .. } => matches!(*status, StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY),
+            Self::Grpc(status) => status.code() == Code::InvalidArgument || is_oversized(status),
+            Self::RequestSize { .. } | Self::Encode(_) => true,
+            Self::Setting { .. } | Self::Transport(_) | Self::ResponseSize { .. } | Self::Deadline(_) | Self::Response(_) => false,
+        }
+    }
+
     fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Status {
@@ -333,7 +345,7 @@ fn header_list(text: &str) -> Result<HeaderMap, Box<dyn Error + Send + Sync>> {
 
 impl Route {
     async fn attempt(&self, batch: &Batch) -> Result<Receipt, DeliveryError> {
-        let sendable = |bytes| (bytes <= self.request_bytes).ok_or(DeliveryError::Size { direction: "request", limit: self.request_bytes });
+        let sendable = |bytes| (bytes <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes });
         match &self.transport {
             Transport::Grpc { endpoint, channel } => {
                 sendable(batch.encoded_len())?;
@@ -350,9 +362,7 @@ impl Route {
                 sendable(body.len())?;
                 let answer = client.post(url.clone()).headers(self.headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
                 let (status, headers) = (answer.status(), answer.headers().clone());
-                let reply = Limited::new(Body::from(answer), self.response_bytes).collect().await.map(Collected::to_bytes);
-                let oversized = DeliveryError::Size { direction: "response", limit: self.response_bytes };
-                let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(oversized, |error| error.without_url().into()));
+                let reply = read_body(answer, self.response_bytes).await.map_err(DeliveryError::from).and_then(|reply| reply.ok_or(DeliveryError::ResponseSize { limit: self.response_bytes }));
                 let media = headers.get(CONTENT_TYPE).and_then(|media| Encoding::from_content_type(media.to_str().ok()?));
                 if !status.is_success() {
                     return Err(DeliveryError::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(retry_delay), message: reply.ok().and_then(|reply| error_message(&reply, media)) });

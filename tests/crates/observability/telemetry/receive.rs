@@ -18,12 +18,12 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tonic_types::Status;
-use zirbana_telemetry::prometheus::scrape;
+use zirbana_telemetry::prometheus::{Scrape, scrape};
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::storage::{Query, Retention};
 use zirbana_telemetry::{Batch, OtlpReceiver, Signal, TelemetryStore};
 
-use crate::fixtures::{DEADLINE, OPENMETRICS, PROTOBUF, attribute, gauge, retention};
+use crate::fixtures::{DEADLINE, OPENMETRICS, PROTOBUF, RETENTION, attribute, gauge};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,11 +35,12 @@ const PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
 #[tokio::test]
 async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evictions() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
-    let history = TelemetryStore::open(&directory.path().join("events.sqlite"), Retention { batches: NonZero::<u32>::MIN, ..retention() }).await?;
+    let history = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
+    history.retain(Signal::Metrics, Retention { batches: NonZero::<u32>::MIN, ..RETENTION }, Timestamp::now()).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let base = format!("http://{}", listener.local_addr()?);
     let (shutdown, closed) = oneshot::channel::<()>();
-    let limits = Limits { body_bytes: 4096.try_into()?, requests: NonZero::<u16>::MIN, body_timeout: DEADLINE };
+    let limits = Limits { body_bytes: 4096.try_into()?, requests: NonZero::<u16>::MIN, timeout: DEADLINE };
     let receiver = OtlpReceiver::new(history.clone(), limits).serve(listener, async move { closed.await.unwrap_or_default() });
     let observe = async {
         let _shutdown = shutdown;
@@ -92,7 +93,8 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
 
         let resource = Resource { attributes: vec![attribute("service.name", "observation-receiver")], ..Resource::default() };
         let scrape_started = Timestamp::now();
-        let batch = scrape(&client, &scrape_url, DEADLINE, NonZero::<u64>::MAX, resource.clone()).await?;
+        let Scrape { batch, refused } = scrape(&client, &scrape_url, DEADLINE, NonZero::<u64>::MAX, resource.clone()).await?;
+        assert!(refused.is_empty(), "{refused:?}");
         let scrape_window = scrape_started.as_nanosecond()..=Timestamp::now().as_nanosecond();
         let Batch::Metrics(scraped) = batch else { return Err(io::Error::other("receiver scrape returned a non-metric signal").into()) };
         let [group] = scraped.resource_metrics.as_slice() else { return Err(io::Error::other("expected one resource for receiver metrics").into()) };
@@ -100,13 +102,13 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
         assert_eq!(group.resource.as_ref(), Some(&resource));
         let mut metrics = scope.metrics.iter().collect::<Vec<_>>();
         metrics.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-        let [accepted, evicted, duration, refused] = metrics.as_slice() else {
+        let [accepted, evicted, duration, declined] = metrics.as_slice() else {
             return Err(io::Error::other(format!("expected four receiver metrics, found {metrics:?}")).into());
         };
         for (metric, name, labels, value) in [
             (*accepted, "otlp_receiver_accepted_records", vec![attribute("signal", "metrics")], 6),
             (*evicted, "otlp_receiver_evicted_batches", vec![], 2),
-            (*refused, "otlp_receiver_refused_batches", vec![attribute("signal", "metrics")], 1),
+            (*declined, "otlp_receiver_refused_batches", vec![attribute("signal", "metrics")], 1),
         ] {
             assert_eq!(metric.name, name);
             assert_matches!(metric.data.as_ref(), Some(metric::Data::Sum(sum))

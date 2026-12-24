@@ -22,6 +22,7 @@
     <option value="errors">Errors</option>
     <option value="traces">Traces</option>
     <option value="logs">Logs</option>
+    <option value="series">Metric series</option>
     <option value="metrics">Metrics</option>
     <option value="all">All signals</option>
   </select></label>
@@ -34,6 +35,15 @@
   <label>Deployment <input name="deployment"></label>
   <label hidden>Baseline deployment <input name="baseline"></label>
   <label>Trace <input name="trace"></label>
+  <label>Severity <select name="severity">
+    <option value="">Any</option>
+    <option value="info">Info and above</option>
+    <option value="warn">Warn and above</option>
+    <option value="error">Error and above</option>
+  </select></label>
+  <label>Log text <input name="contains"></label>
+  <label>Metric <input name="metric"></label>
+  <label>Step <input name="step" placeholder="5m"></label>
   <button>Apply filters</button>
 </form>
 <p role="status"></p>
@@ -60,9 +70,11 @@
     const traces = record.traces ?? (latest_trace ? [latest_trace] : []);
     const ms = nanos => (nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 });
     const comparison = 'baseline' in record;
+    const sample = record.samples?.at(-1);
     const p95 = side => side ? `p95 ${ms(side.p95_ns)} ms` : 'no requests';
     const title = batch ? `#${sequence} · ${batch.signal} · ${received}`
       : evidence ? [record.kind ?? record.span?.name ?? record.log?.eventName, at ?? last, evidence].filter(Boolean).join(' · ')
+      : sample ? [record.name, ...Object.entries(record.attributes).map(([name, value]) => `${name}=${value}`), `${sample.value ?? 'no value'} ${record.unit}`, sample.at].join(' · ')
       : comparison ? `${subject || 'Unknown service'} · ${p95(record.current)} · baseline ${p95(record.baseline)}`
       : `${subject || 'Unknown service'} · ${record.requests} requests · ${record.failed} failed · p95 ${ms(record.p95_ns)} ms`;
     detail.append(element('summary', title), element('pre', JSON.stringify(batch?.data ?? record, null, 2)));
@@ -71,7 +83,7 @@
       open.type = 'button';
       open.onclick = () => {
         control('view').value = 'all';
-        for (const name of ['service', 'host', 'deployment', 'baseline']) control(name).value = '';
+        for (const name of ['service', 'host', 'deployment', 'baseline', 'severity', 'contains', 'metric']) control(name).value = '';
         control('trace').value = trace;
         load();
       };
@@ -96,6 +108,7 @@
       return;
     }
     if (view !== 'compare') values.delete('baseline');
+    if (view === 'series') for (const name of ['trace', 'severity', 'contains']) values.delete(name);
     const query = new URLSearchParams();
     for (const [name, value] of values) {
       if (value.trim()) query.set(name, ['since', 'until'].includes(name) ? new Date(value).toISOString() : value.trim());
@@ -111,7 +124,7 @@
       page = loaded;
       const rows = page.records.map(row);
       results.replaceChildren(...(rows.length ? rows : [element('p', 'No records matched.')]));
-      status.textContent = `${page.since} · ${page.until}${page.omitted ? ` · ${page.omitted} earlier errors omitted` : ''}`;
+      status.textContent = `${page.since} · ${page.until}${page.omitted ? ` · ${page.omitted} further records omitted` : ''}`;
       earlier.hidden = page.before == null;
     } catch (error) {
       if (pending.signal.aborted) return;
