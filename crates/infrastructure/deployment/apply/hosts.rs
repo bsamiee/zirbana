@@ -276,7 +276,7 @@ impl<'run> Deploying<'run> {
         let (services, refused) = self.resolved(host);
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         let apps = self.placement.runs_on(&host.machine.id).map(|(placed, _)| placed.process.app.clone()).collect::<BTreeSet<_>>();
-        let scope = (self.release.identity.revision, Some((&apps, &host.machine.id)));
+        let scope = Some((&apps, &host.machine.id));
         let services = services.contents(instance);
         let _writing = OptionFuture::from(services.shares_a_proxy().then(|| host.proxies.lock())).await;
         let record = self.claim.state().contents.record.clone();

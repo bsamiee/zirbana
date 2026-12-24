@@ -1,7 +1,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use gix_hash::ObjectId;
 use jiff::Timestamp;
@@ -11,7 +11,7 @@ use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, ProcessReference};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_state::StateFailure;
 use zirbana_state::records::{Fingerprint, Revision};
 
@@ -52,18 +52,12 @@ pub enum OperationTarget {
     Release,
     #[display("{_0}")]
     Machine(Id<{ Kind::Machine }>),
-    #[display("initial contents of {instance}/{database}")]
-    DatabaseSeed { instance: Name, database: String },
     #[display("artifact of {app} for {}/{}{}", platform.os(), platform.architecture(), suffix("/", platform.variant().as_ref()))]
     Artifact { app: Id<{ Kind::App }>, platform: Platform },
     #[display("artifact of {app} for {}/{}{} on {at}", platform.os(), platform.architecture(), suffix("/", platform.variant().as_ref()))]
     ArtifactReplica { app: Id<{ Kind::App }>, platform: Platform, at: Name },
-    #[display("{app}.{process}{}", suffix(" replica ", *replica))]
-    Task { app: Id<{ Kind::App }>, process: Name, replica: Option<NonZero<usize>> },
     #[display("{app}.{process}{} on {machine}", suffix(" replica ", *replica))]
     Process { machine: Id<{ Kind::Machine }>, app: Id<{ Kind::App }>, process: Name, replica: Option<NonZero<usize>> },
-    #[display("{app}.{process} on database {database}")]
-    Seed { app: Id<{ Kind::App }>, process: Name, database: DatabaseIdentity },
     #[display("preview of {repository}#{pull} for {environment}")]
     Preview { repository: NonZero<u64>, pull: NonZero<u64>, environment: Id<{ Kind::Environment }> },
     #[display("routes of {owner} on {machine}")]
@@ -101,15 +95,7 @@ impl OperationId {
         )
     }
 
-    const fn is_exclusive(&self) -> bool { !self.belongs_to_release() && !matches!(self.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. } | OperationTarget::Preview { .. }) }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(deny_unknown_fields)]
-#[display("{cluster}/{oid}")]
-pub struct DatabaseIdentity {
-    pub cluster: u64,
-    pub oid: u32,
+    const fn is_exclusive(&self) -> bool { !self.belongs_to_release() && !matches!(self.target, OperationTarget::Preview { .. }) }
 }
 
 // --- [EVIDENCE]
@@ -132,12 +118,6 @@ pub enum NativeReceipt {
     },
     Machine {
         identity: String,
-    },
-    SeedTasks(BTreeSet<ProcessReference>),
-    Database(DatabaseIdentity),
-    Task {
-        container: String,
-        exit: Option<i64>,
     },
     Process {
         id: String,
@@ -177,17 +157,15 @@ impl NativeReceipt {
     const fn settles(&self, action: OperationAction) -> bool {
         match self {
             Self::Removed => matches!(action, OperationAction::Retire),
-            Self::Task { exit, .. } => matches!(exit, Some(0)),
-            Self::SeedTasks(_) | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. } => false,
+            Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. } => false,
             _ => !matches!(action, OperationAction::Retire),
         }
     }
 
     fn succeeds(&self, held: &Self) -> bool {
         match (held, self) {
-            (Self::Task { container: held, exit: None }, Self::Task { container: next, .. }) | (Self::Machine { identity: held }, Self::Machine { identity: next }) => held == next,
+            (Self::Machine { identity: held }, Self::Machine { identity: next }) => held == next,
             (_, Self::Removed)
-            | (Self::SeedTasks(_), Self::SeedTasks(_) | Self::Database(_))
             | (Self::Workloads { .. }, Self::Workloads { .. })
             | (Self::ReleaseGuard { .. } | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. }, Self::ReleaseGuard { .. })
             | (Self::Route { .. }, Self::Route { .. }) => true,
@@ -343,11 +321,7 @@ impl Journal {
     }
 
     pub(crate) fn replace_releases(&mut self, current: Option<Revision>, at: Timestamp) {
-        let repairs = core::iter::successors(current.and_then(|revision| self.repair_source(revision)), |&revision| self.repair_source(revision)).collect::<BTreeSet<_>>();
-        let replaced = self.0.values_mut().filter(|(id, held)| {
-            let untouched = matches!(id.target, OperationTarget::Task { .. }) && held.receipts.is_empty() && !repairs.contains(&id.revision);
-            Some(id.revision) != current && held.settlement.is_none() && (id.belongs_to_release() || untouched)
-        });
+        let replaced = self.0.values_mut().filter(|(id, held)| Some(id.revision) != current && held.settlement.is_none() && id.belongs_to_release());
         replaced.for_each(|(id, held)| {
             let reason = current.map_or_else(|| "its release was withdrawn".to_owned(), |revision| format!("release {revision} replaced {}", id.revision));
             held.settlement = Some(Settlement { outcome: OperationOutcome::Rejected { reason }, at });

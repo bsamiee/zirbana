@@ -8,10 +8,11 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::Segment;
+use zirbana::reference::{Address, Segment};
 use zirbana_docker::containers::labels;
 use zirbana_docker::projects::replacement::must_stop_before;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label, Project};
+use zirbana_provisioning::record::Record;
 use zirbana_state::records::Revision;
 
 use super::history::{evidence, guard, history, slot, workloads};
@@ -19,6 +20,7 @@ use super::{Change, RestoreError, Rollback, Slot};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
+use crate::application::task::{Attempt, Purpose};
 use crate::host::{Host, Run};
 use crate::journal::{OperationAction, OperationOutcome, OperationTarget};
 use crate::operator::Operator;
@@ -95,12 +97,13 @@ pub(super) async fn prepare(
         (guard == evidence(&state, intervening)?).then_some(()).ok_or(RestoreError::Infrastructure(intervening))?;
     }
     (guard == evidence(&state, target)?).then_some(()).ok_or(RestoreError::Infrastructure(target))?;
-    let target_lineage = lineage(&state, target).collect::<BTreeSet<_>>();
-    let effects = crossed.iter().copied().chain([active]).flat_map(|intervening| lineage(&state, intervening)).filter(|source| !target_lineage.contains(source)).collect::<BTreeSet<_>>();
-    if let Some((id, _)) =
-        state.journal().iter().find(|(id, entry)| effects.contains(&id.revision) && matches!(id.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }) && !entry.receipts().is_empty())
-    {
-        return Err(RestoreError::UnresolvedEffects(Box::new(id.clone())).into());
+    let ran_since = |record: &Record<Address>| {
+        let attempt = Attempt::latest(record)?;
+        let request = record.latest.as_ref().or(record.standing.as_ref())?;
+        Some(attempt.container.is_some() && attempt.purpose != Purpose::Release(identity.fingerprint) && request.at > target.at)
+    };
+    if let Some((address, _)) = state.records.iter().find(|(address, record)| matches!(address.segments(), [Segment::App(_), Segment::Process(_)]) && ran_since(record) == Some(true)) {
+        return Err(RestoreError::UnresolvedEffects(Box::new(address.clone())).into());
     }
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| match (&id.target, id.action, entry.outcome()) {
         (OperationTarget::Ingress { .. }, _, None) => id.revision != revision,

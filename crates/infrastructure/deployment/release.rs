@@ -8,13 +8,11 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::DockerError;
 use zirbana_placement::resources::Run;
 use zirbana_provisioning::graph::Action;
@@ -36,7 +34,6 @@ use crate::state::{Claim, DeploymentIdentity, Snapshot};
 pub(crate) struct Release<'definition> {
     builds: Builds<'definition>,
     predecessors: Vec<Revision>,
-    pub unsettled: Vec<(Address, String)>,
     pub(crate) identity: DeploymentIdentity,
 }
 
@@ -87,19 +84,8 @@ impl<'definition> Release<'definition> {
         let revision = reused.unwrap_or_else(|| Revision::new(host.started));
         let source = reused.map_or_else(|| held.map(|(held, _)| held.revision), |prior| ancestry(state, prior));
         let predecessors = source.into_iter().flat_map(|source| lineage(state, source)).take_while(|&source| source != revision).collect::<Vec<_>>();
-        let unsettled = journal.unsettled().filter(|(id, _)| id.revision != revision).filter_map(|(id, entry)| {
-            let subject = match (&id.target, id.action) {
-                (OperationTarget::Seed { app, process, .. }, OperationAction::Run) => {
-                    let is_unknown = matches!(entry.receipts().first(), Some(NativeReceipt::Task { .. })) && !reusable_seed(state, runs, held.is_some(), (id, entry), (app, process));
-                    is_unknown.then(|| Address::from(app).child(Segment::Process(process.clone())))
-                }
-                _ => None,
-            };
-            Some((subject?, format!("{} for release {} still needs its native outcome recovered for request {}", id.target, id.revision, entry.request())))
-        });
-        let unsettled = unsettled.collect();
         let fingerprint = reused.and(held).map_or(*fingerprints.first(), |(held, _)| held.fingerprint);
-        Ok(Self { builds, predecessors, unsettled, identity: DeploymentIdentity { revision, fingerprint } })
+        Ok(Self { builds, predecessors, identity: DeploymentIdentity { revision, fingerprint } })
     }
 
     pub(crate) const fn operation(&self, target: OperationTarget, action: OperationAction) -> OperationId { OperationId { revision: self.identity.revision, target, action } }
@@ -107,17 +93,6 @@ impl<'definition> Release<'definition> {
     pub(crate) fn begin(&self, state: &mut Snapshot, source: Option<ReleaseSource>, at: Timestamp) -> Result<OperationId, StateFailure> {
         let receipt = self.predecessors.first().map_or_else(|| source.map(NativeReceipt::ReleaseSource), |&source| Some(NativeReceipt::ReleaseRepair { source }));
         state.begin_release(self.identity.clone(), OperationAction::Apply, receipt, at)
-    }
-
-    pub(crate) fn task(&self, state: &Snapshot, target: OperationTarget) -> OperationId {
-        let id = self.operation(target, OperationAction::Run);
-        self.prior(state, &id, |held| !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. })) || !held.receipts().is_empty()).map_or(id, |(prior, _)| prior.clone())
-    }
-
-    fn prior<'state>(&self, state: &'state Snapshot, operation: &OperationId, evidence: impl Fn(&Operation) -> bool) -> Option<(&'state OperationId, &'state Operation)> {
-        core::iter::once(operation.revision)
-            .chain(self.predecessors.iter().copied())
-            .find_map(|revision| state.journal().for_revision(revision).find(|(id, held)| id.target == operation.target && id.action == operation.action && evidence(held)))
     }
 
     pub(crate) async fn artifact(
@@ -167,19 +142,6 @@ impl<'definition> Release<'definition> {
         }));
         acquired.await.into_iter().flatten_ok().collect()
     }
-}
-
-fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
-    resumed
-        && runs.iter().any(|run| {
-            run.process.app == *app && run.process.process == *process && matches!(run.trigger, Trigger::Seed(_)) && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine)
-        })
-        && state.journal().latest_where(&id.target, |other, _| other.action == OperationAction::Run).is_some_and(|(latest, _)| latest == id)
-        && state.journal().for_revision(id.revision).try_fold(false, |seeded, (entry_id, _)| match entry_id.target {
-            OperationTarget::DatabaseSeed { .. } => Some(true),
-            OperationTarget::Release => None,
-            _ => Some(seeded),
-        }) == Some(true)
 }
 
 fn assigned<'document>(document: &'document Document, runs: &[Run]) -> impl Iterator<Item = &'document App> {

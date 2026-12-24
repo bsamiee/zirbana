@@ -3,8 +3,8 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
-use futures::future::join_all;
-use itertools::Itertools;
+use futures::future::{OptionFuture, join_all};
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use tokio::sync::OnceCell;
@@ -23,6 +23,7 @@ use crate::application::configuration::{self, Configuration};
 use crate::application::container::process_name;
 use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
+use crate::application::task::{Attempt, Purpose};
 use crate::application::{Runtime, deployed, finish, seeds, task, withdraw};
 use crate::ingress::{Backend, Gateway, Ingress, origin, routed};
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
@@ -86,14 +87,14 @@ impl<'run> Deploying<'run> {
         configured.await.cloned()
     }
 
-    pub(super) async fn run_process(&self, reference: &ProcessReference) -> Result<(), DeploymentError> {
+    pub(super) async fn run_process(&self, reference: &ProcessReference, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let run = self.placement.processes.iter().find(|run| run.process == *reference).ok_or_else(|| DeploymentError::Unplaced { environment: reference.process.clone() })?;
         let state = self.app(reference.app.name())?;
         if run.trigger.is_task() {
-            return Box::pin(self.run_task(state, &reference.process, run.on.keys().next().0)).await;
+            return Box::pin(self.run_task(state, &reference.process, run.on.keys().next().0, step)).await;
         }
         let started = join_all(run.on.iter().map(|(on, copies)| Box::pin(self.launch(state, reference, on, *copies)))).await;
-        DeploymentError::all(started.into_iter().filter_map(Result::err))
+        DeploymentError::all(started.into_iter().filter_map(Result::err)).map(|()| Outputs::default())
     }
 
     async fn launch(&self, state: &AppRelease<'run>, reference: &ProcessReference, on: &Id<{ Kind::Machine }>, copies: NonZero<usize>) -> Result<(), DeploymentError> {
@@ -139,34 +140,39 @@ impl<'run> Deploying<'run> {
 
     // --- [TASKS]
 
-    async fn run_task(&self, state: &AppRelease<'run>, name: &Name, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+    async fn run_task(&self, state: &AppRelease<'run>, name: &Name, on: &Id<{ Kind::Machine }>, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let (host, app, project) = (self.host(on.name())?, state.app, &self.operator.project);
         let runtime = host.ready()?;
         let (name, process) = app.processes().find(|(held, _)| *held == name).ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() })?;
-        let operation = match &process.run {
-            Trigger::Continuous => return Ok(()),
+        let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
+        let is_here = sent.as_ref().is_none_or(|sent| sent.machine.as_ref() == Some(on));
+        is_here.ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
+        let attempt = match &process.run {
+            Trigger::Continuous => return Ok(Outputs::default()),
             Trigger::Release => {
-                let (recorded, target) = (self.claim.state(), OperationTarget::Task { app: app.id.clone(), process: name.clone(), replica: None });
-                let operation = self.release.task(&recorded, target.clone());
-                if let Some(earlier) = recorded.journal().unsettled_for(&target, OperationAction::Run).filter(|(id, _)| **id != operation) {
-                    task::finish_earlier(&runtime.docker, &ProcessReference { app: app.id.clone(), process: name.clone() }, earlier, self.claim).await?;
+                let purpose = Purpose::Release(self.release.identity.fingerprint);
+                let is_finished = Attempt::finished(step)?.is_some_and(|finished| finished.purpose == purpose);
+                match sent {
+                    Some(sent) if sent.purpose == purpose => sent,
+                    None if is_finished => return Ok(step.standing().cloned().unwrap_or_default()),
+                    earlier => {
+                        OptionFuture::from(earlier.as_ref().map(|earlier| task::finish_earlier(&runtime.docker, &step.change.address, earlier))).await.transpose()?;
+                        Attempt::new(purpose, Some(on.clone()))
+                    }
                 }
-                operation
             }
             Trigger::Seed(key) => {
                 let unbound = || DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("{name} has no bound database request {key} on {on}") };
-                let (instance, native_name) = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&host.target.instances), key)?.ok_or_else(unbound)?;
-                let database = seeds::database_identity(&runtime.docker, project, instance, native_name).await?;
-                seeds::check_cluster(&self.claim.state().contents.record, instance, native_name, database)?;
-                match seeds::recorded(&self.claim.state(), &OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database }) {
-                    Some((recorded, _)) => recorded.clone(),
-                    None => return Ok(()),
+                let bound = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&host.target.instances), key)?.ok_or_else(unbound)?;
+                match seeds::attempt((&runtime.docker, project), &self.claim.state().contents.record, bound, step).await? {
+                    Either::Left(outputs) => return Ok(outputs),
+                    Either::Right(attempt) => attempt,
                 }
             }
         };
         let prepare = async { Ok((state.runnable(on.name())?, self.configured(state, host).await?)) };
         let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN));
-        Box::pin(task::run((&runtime.docker, &runtime.daemon, project), app, (name, process), prepare, (device, Some(on)), &operation, self.claim)).await
+        Box::pin(task::run((&runtime.docker, &runtime.daemon, project), app, (name, process), prepare, device, (attempt, step))).await
     }
 
     // --- [TRAFFIC]

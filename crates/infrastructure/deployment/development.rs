@@ -25,7 +25,6 @@ use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::Resources;
-use zirbana_state::records::Revision;
 
 use crate::application::image::capture;
 use crate::application::process::Launch;
@@ -310,7 +309,7 @@ impl<'run> LocalEnvironment<'run> {
         start((docker, project), *bound, services.reserved_ports(), prepare, recorded, settled).await?;
         DeploymentError::owned(core::mem::take(&mut *failed.lock().unwrap_or_else(PoisonError::into_inner)))?;
         let record = claim.state().contents.record.clone();
-        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), true, claim, settled).await?;
+        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), None, true, claim, settled).await?;
         let unsettled = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
         DeploymentError::owned(failures.into_iter().map(|(owner, error)| (Some(owner), error)).chain(unsettled)).map(|()| moved.into_inner().unwrap_or_else(PoisonError::into_inner))
     }

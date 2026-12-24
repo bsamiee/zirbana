@@ -173,7 +173,7 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
     let (_, misplaced) = state.contents.record.clone().place(owned);
     let invalid = placement.resources.instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, &state).err()?)));
     let failed = misplaced.into_iter().map(|(owner, error)| (owner, error.into())).chain(invalid).chain(topology.unattachable());
-    let mut refused = unread.chain(moved).chain(failed.map(|(owner, error): (_, DeploymentError)| (owner, std::error::Report::new(error).to_string()))).collect::<Vec<_>>();
+    let refused = unread.chain(moved).chain(failed.map(|(owner, error): (_, DeploymentError)| (owner, std::error::Report::new(error).to_string()))).collect::<Vec<_>>();
     let is_accepted = |address: &Address| refused.iter().all(|(refused, _)| refused != address);
     for instance in placement.resources.instances.iter().filter(|instance| is_accepted(&instance.address())) {
         let Hosting::Machine { engine, on } = &instance.placed.hosting else { continue };
@@ -186,7 +186,6 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
     }
     let intended = Intended::new(document, named, &placement, plan, &images, &captured, &claim.state())?;
     let (release, operation) = intended.begin(&authenticated, (builds, inventory), (source, execution), &operator.held.names, claim).await?;
-    refused.extend(release.unsettled.iter().cloned());
     let runs = |app: &Id<{ Kind::App }>| {
         placement.processes.iter().filter(|placed| placed.process.app == *app).flat_map(|placed| placed.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>()
     };
@@ -266,6 +265,9 @@ impl Deploying<'_> {
         if let [Segment::Route(host)] = address.segments() {
             return Box::pin(self.announce(host, step)).await;
         }
+        if let [Segment::App(_), Segment::Process(_)] = address.segments() {
+            return Box::pin(self.run_process(&ProcessReference::try_from(address)?, step)).await;
+        }
         let performed = match address.segments() {
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
@@ -276,7 +278,6 @@ impl Deploying<'_> {
             [Segment::Instance(name)] => step.bounded(self.database(name, step)).await?,
             [Segment::Instance(name), Segment::Release] => step.bounded(Box::pin(self.release_shares(name))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
-            [Segment::App(_), Segment::Process(_)] => step.bounded(self.run_process(&ProcessReference::try_from(address)?)).await?,
             [Segment::App(_) | Segment::Container(_), Segment::Ingress] => step.bounded(self.publish(&address.parent().unwrap_or_else(|| address.clone()))).await?,
             [Segment::App(name), Segment::Release] => self.release_app(name, step.incomplete().into_iter().cloned().collect()).await,
             _ if step.change.recorded || matches!(address.segments(), [Segment::Network(_), ..]) => return self.supply(step).await,

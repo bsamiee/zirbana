@@ -68,7 +68,8 @@ fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
         Command::Request(Requested(request)) => request(project),
         Command::Connect(connect) => project.run(Connect::NAME, Box::new(|run, host| Box::pin(async move { connect.attach(run, host).await.map(Into::into) }))),
         Command::Exec(exec) => project.run(Exec::NAME, Box::new(|run, host| Box::pin(async move { exec.attach(run, host).await.map(Into::into) }))),
-        Command::Logs(logs) => project.run(Logs::NAME, Box::new(|run, host| Box::pin(async move { logs.read(run, host, (tokio::io::stdout(), tokio::io::stderr())).await.map(|()| ExitCode::SUCCESS) }))),
+        Command::Logs(logs) =>
+            project.run(Logs::NAME, Box::new(|run, host| Box::pin(async move { logs.read(run, host, (tokio::io::stdout(), tokio::io::stderr())).await.map(|()| ExitCode::SUCCESS) }))),
         Command::Up => up(project),
         Command::Config { schema: true } => Ok(print(format!("{}\n", serde_json::json!(Document::schema())).as_bytes())?).map(|()| ExitCode::SUCCESS),
         Command::Config { schema: false } => project.run("config", Box::new(|run, host| Box::pin(defined(run, host, async |_, definition| print(definition.bytes()).map(|()| ExitCode::SUCCESS))))),

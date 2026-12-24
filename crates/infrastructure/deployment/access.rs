@@ -26,8 +26,8 @@ use zirbana_terminal::process::{ExitStatus, Output};
 
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
+use crate::application::task::Attempt;
 use crate::host::{Host, Run};
-use crate::journal::{NativeReceipt, OperationAction, OperationTarget};
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Target, local_resources, placement};
@@ -154,7 +154,7 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
                     containers
                         .into_iter()
                         .filter(|container| intent == Intent::Logs || container.state == Some(ContainerSummaryStateEnum::RUNNING))
-                        .filter_map(|container| candidate(subject, project, container, service_matches, task))
+                        .filter_map(|container| candidate(subject, project, container, service_matches, task.as_deref()))
                         .map(|(resource, id, client)| Destination::Container(Box::new(Container { machine: machine.clone(), target: resource, docker: docker.clone(), id, client })))
                         .collect::<Vec<_>>(),
                 )
@@ -216,34 +216,17 @@ fn workload(app: &Id<{ Kind::App }>, process: &Name, replica: Option<NonZero<usi
     replica.and_then(|index| index.try_into().ok()).map_or_else(|| process.clone(), |index| process.child(Segment::Replica(index)))
 }
 
-fn task_log<'state>(subject: &[Segment], state: &'state Snapshot, machine: &Name) -> Option<(&'state str, Option<NonZero<usize>>)> {
+fn task_log(subject: &[Segment], state: &Snapshot, machine: &Name) -> Option<String> {
     let [Segment::App(_), Segment::Process(_), ..] = subject else { return None };
-    state
-        .journal()
-        .iter()
-        .filter_map(|(id, entry)| {
-            let (app, process, replica) = match &id.target {
-                OperationTarget::Task { app, process, replica } => (app, process, *replica),
-                OperationTarget::Seed { app, process, .. } => (app, process, None),
-                _ => return None,
-            };
-            match (id.action, entry.machine(), entry.receipts().last()) {
-                (OperationAction::Run, Some(owner), Some(NativeReceipt::Task { container, .. })) if owner.name() == machine && workload(app, process, replica).segments().starts_with(subject) =>
-                    Some((entry.at(), id.revision, container.as_str(), replica)),
-                _ => None,
-            }
-        })
-        .max()
-        .map(|(_, _, container, replica)| (container, replica))
+    let attempts = state.records.iter().filter(|(address, _)| address.segments().starts_with(subject)).filter_map(|(_, record)| {
+        let at = record.latest.as_ref().or(record.standing.as_ref())?.at;
+        let attempt = Attempt::latest(record).filter(|attempt| attempt.machine.as_ref().is_some_and(|owner| owner.name() == machine))?;
+        Some((at, attempt.container?))
+    });
+    attempts.max().map(|(_, container)| container)
 }
 
-fn candidate(
-    subject: &[Segment],
-    project: &Project,
-    container: ContainerSummary,
-    services: &BTreeMap<Name, (Address, Client)>,
-    task: Option<(&str, Option<NonZero<usize>>)>,
-) -> Option<(Address, String, Client)> {
+fn candidate(subject: &[Segment], project: &Project, container: ContainerSummary, services: &BTreeMap<Name, (Address, Client)>, task: Option<&str>) -> Option<(Address, String, Client)> {
     let labels = container.labels.as_ref();
     let actual = container.names.as_deref()?.first()?.trim_start_matches('/');
     let stored = labelled(labels, Label::Name)?;
@@ -254,7 +237,7 @@ fn candidate(
             let prefix = process_name(project, app.name(), &process, None);
             let index = match (actual.strip_prefix(&prefix)?, task) {
                 ("", _) => None,
-                (_, Some((task_id, task_replica))) if task_id == id.as_str() && stored == actual => task_replica,
+                (_, Some(task)) if task == id.as_str() && stored == actual => None,
                 (suffix, _) => Some(replica(suffix.strip_prefix('.')?)?),
             };
             let session = labelled(labels, Label::Session).is_some() && stored.parse::<Id<{ Kind::Container }>>().is_ok_and(|candidate| candidate.name() == &process);

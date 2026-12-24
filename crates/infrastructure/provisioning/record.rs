@@ -52,6 +52,13 @@ impl<Address> Record<Address> {
     #[must_use]
     pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
 
+    pub fn intend(&mut self, action: Action, work: Value, receipt: Value)
+    where Address: Ord {
+        let (id, at, basis) = (Uuid::new_v4(), Timestamp::now(), self.basis());
+        let (inputs, dependencies) = (Outputs::default(), BTreeSet::new());
+        self.latest = Some(Request { id, at, action, work, inputs, dependencies, scope: None, protected: false, basis, receipt: Some(receipt), outcome: None });
+    }
+
     pub(crate) fn answer<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, (Option<Uuid>, Fault)> {
         let is_answer = |request: &&Request<Address>| {
             let is_same = (request.action, request.basis, &request.scope, &request.work) == (change.action, change.basis, &change.scope, work);

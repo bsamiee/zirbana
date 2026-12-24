@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, ProcessReference, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::Docker;
 use zirbana_docker::projects::replacement::Switch;
 use zirbana_state::StateFailure;
@@ -183,7 +183,7 @@ pub enum RestoreError {
     #[error("release {0} changed infrastructure or has no evidence that it stayed compatible")]
     Infrastructure(Revision),
     #[error("{0} may have changed data or produced external effects that require recovery")]
-    UnresolvedEffects(Box<OperationId>),
+    UnresolvedEffects(Box<Address>),
     #[error("release {0} has unfinished work")]
     Pending(Revision),
     #[error("rollback to {0} is unfinished")]

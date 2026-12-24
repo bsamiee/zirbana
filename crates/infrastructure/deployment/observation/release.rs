@@ -99,11 +99,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
     operations.iter().for_each(|(id, operation)| {
         let start = unix_nanos(operation.at());
         let service = match &id.target {
-            OperationTarget::Artifact { app, .. }
-            | OperationTarget::ArtifactReplica { app, .. }
-            | OperationTarget::Task { app, .. }
-            | OperationTarget::Process { app, .. }
-            | OperationTarget::Seed { app, .. } => Some(app.name().as_ref()),
+            OperationTarget::Artifact { app, .. } | OperationTarget::ArtifactReplica { app, .. } | OperationTarget::Process { app, .. } => Some(app.name().as_ref()),
             _ => None,
         }
         .unwrap_or(env!("CARGO_PKG_NAME"));
@@ -113,13 +109,11 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
                 match receipt {
                     NativeReceipt::Artifact { digest } => digest.to_string(),
                     NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
-                    NativeReceipt::Machine { identity } | NativeReceipt::Process { id: identity, .. } | NativeReceipt::Task { container: identity, .. } | NativeReceipt::Backup { key: identity } =>
-                        identity.clone(),
+                    NativeReceipt::Machine { identity } | NativeReceipt::Process { id: identity, .. } | NativeReceipt::Backup { key: identity } => identity.clone(),
                     NativeReceipt::Workloads { containers } => containers.join(", "),
                     NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(crate::journal::ReleaseSource { commit, .. }) => commit.to_string(),
                     NativeReceipt::Rollback { to, .. } | NativeReceipt::ReleaseRepair { source: to } => to.id.to_string(),
-                    NativeReceipt::Database(database) => database.to_string(),
-                    NativeReceipt::Route { .. } | NativeReceipt::SeedTasks(_) | NativeReceipt::Removed => return None,
+                    NativeReceipt::Route { .. } | NativeReceipt::Removed => return None,
                 }
                 .into(),
             )

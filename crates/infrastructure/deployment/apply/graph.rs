@@ -42,6 +42,11 @@ impl Changes<'_> {
         self.ordered.entry(address).or_insert(change)
     }
 
+    fn record(&mut self, address: Address, needs: impl IntoIterator<Item = Address>) {
+        let run = change(&self.state, address.clone(), Action::Run, Value::Null);
+        self.ordered.insert(address, Change { dependencies: needs.into_iter().collect(), ..run });
+    }
+
     fn supply(&mut self, address: Address, acquisition: Action, needs: impl IntoIterator<Item = Address>, work: Value) {
         let standing = self.state.record(&address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
         let action = match standing {
@@ -287,7 +292,7 @@ impl Deploying<'_> {
             let (tasks, continuous): (Vec<&Run>, Vec<&Run>) = runs.iter().partition(|run| run.trigger.is_task());
             let order = state.app.processes().filter_map(|(name, _)| tasks.iter().find(|run| run.process.process == *name)).map(|run| Address::from(&run.process)).collect::<Vec<_>>();
             for (position, task) in order.iter().enumerate() {
-                changes.add(task.clone(), Action::Run, common.iter().cloned().chain(position.checked_sub(1).and_then(|earlier| order.get(earlier)).cloned()));
+                changes.record(task.clone(), common.iter().cloned().chain(position.checked_sub(1).and_then(|earlier| order.get(earlier)).cloned()));
             }
             continuous.into_iter().for_each(|run| _ = changes.add((&run.process).into(), Action::Update, common.iter().chain(&order).cloned()));
         }

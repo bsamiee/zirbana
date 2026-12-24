@@ -235,6 +235,9 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         }
     }
 
+    #[must_use]
+    pub fn standing(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
+
     pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, ChangeError<Address>> {
         let held = self.request.receipt.as_ref().map(serde_path_to_error::deserialize);
         held.transpose().map_err(|source| self.refused(Fault::unusable("receipt", source)))
@@ -250,7 +253,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         let is_same = |held: &Request<Address>| {
             (&held.work, &held.dependencies, &held.scope, held.protected) == (work, dependencies, scope, *protected) && matches!(&held.outcome, Some(Ok(standing)) if standing == outputs)
         };
-        receipt.is_none() && !matches!(action, Action::Remove | Action::Run) && self.standing.as_ref().is_some_and(is_same)
+        receipt.is_none() && *action != Action::Remove && self.standing.as_ref().is_some_and(is_same)
     }
 
     async fn proceed(&self) -> Result<(), ChangeError<Address>> { self.save(Record { standing: self.standing.clone(), latest: Some(self.request.clone()) }).await }

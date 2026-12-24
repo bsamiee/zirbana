@@ -13,6 +13,7 @@ use zirbana_provisioning::execution::{Execution, Failure, Outputs, Run, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_provisioning::record::Record;
 
+use crate::application::task::{self, Attempt};
 use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
@@ -104,6 +105,11 @@ impl Suppliers<'_> {
                 Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), (step, state), within)).await
             }
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
+            ([Segment::App(_), Segment::Process(_)], _) => {
+                let machine = state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine);
+                let docker = machine.and_then(|machine| self.dockers.get(&machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
+                Box::pin(task::observe(docker, step)).await
+            }
             _ => Err(refused(address, "names nothing a supplier holds")),
         }
     }

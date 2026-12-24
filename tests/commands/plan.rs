@@ -148,7 +148,9 @@ fn usage_errors_precede_loading_the_definition() -> io::Result<()> {
 #[case::tcp("tcp://engine.invalid:2375")]
 #[case::ssh("ssh://engine.invalid")]
 fn an_engine_on_another_machine_leaves_local_work_on_this_computer(#[case] elsewhere: &str) -> io::Result<()> {
-    let project = Project::new(r#"export default { schema: "<version>", backend: "tools", local: { containers: [{ id: "container:web", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] } };"#)?;
+    let project = Project::new(
+        r#"export default { schema: "<version>", backend: "tools", local: { containers: [{ id: "container:web", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] } };"#,
+    )?;
     let runtime = TempDir::new_in("/tmp")?;
     let listener = UnixListener::bind(runtime.path().join("docker.sock"))?;
     listener.set_nonblocking(true)?;
