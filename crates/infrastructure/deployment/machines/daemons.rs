@@ -17,7 +17,7 @@ use zirbana_machine::Machine;
 use zirbana_service_manager::readiness::{Check, Readiness};
 use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
-use super::bootstrap::{destination, engine_path};
+use super::bootstrap::engine_path;
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 
@@ -49,7 +49,7 @@ pub(crate) const fn scope_of(scope: Scope) -> zirbana_service_manager::Scope {
 // --- [CONVERSION]
 
 #[must_use]
-pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, home: &Path) -> Service {
+pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, home: &Path, root: &Path) -> Service {
     let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits: Limits { memory, cpus, files }, after, logs: _, keep, on: () } = daemon;
     let Supervision { start, restart, attempts, ready, stop } = keep;
     let name = format!("{prefix}{}", id.name());
@@ -65,9 +65,9 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
         id: ServiceId::new(name, scope_of(*scope)),
         program: program.as_ref().to_owned(),
         arguments: arguments.clone(),
-        upload: match (program.bare(), binary) {
-            (Some(_), Binary::File(source)) => Some(PathBuf::from(source)),
-            (_, Binary::File(_) | Binary::Present) => None,
+        upload: match binary {
+            Binary::File(source) => Some(root.join(source)),
+            Binary::Present => None,
         },
         environment: env.iter().map(|(key, value)| (key.to_string(), value.clone())).collect(),
         working_directory: cwd.as_ref().map(|folder| PathBuf::from(AsRef::<str>::as_ref(folder))),
@@ -174,7 +174,8 @@ pub fn resolve_programs(
 // --- [MACHINES]
 
 pub(crate) async fn reconcile(
-    connection: &zirbana_ssh::Client,
+    (connection, home): (&zirbana_ssh::Client, &Path),
+    root: &Path,
     project: &Project,
     environment: &Name,
     machine: &Id<{ Kind::Machine }>,
@@ -185,11 +186,10 @@ pub(crate) async fn reconcile(
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) };
     let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
     let host = Machine::from(connection.clone());
-    let (home, _) = destination(&host, machine.name()).await?;
     let found = find_programs(&host, Manager::Systemd.default_path().as_ref(), &wanted, bound).await?;
     let wanted = resolve_programs(wanted, &found).map_err(refused)?;
-    let services = wanted.iter().map(|daemon| service(&prefix, daemon, &home)).collect::<Vec<_>>();
-    let manager = manager(host.clone(), &home);
+    let services = wanted.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
+    let manager = manager(host, home);
     manager.recover(&prefix, bound).await?;
     let observation = manager.observe(&prefix, &services, bound).await?;
     let plan = manager.plan(&prefix, &services, &observation).map_err(|failures| refusals(failures, &prefix).map_or_else(DeploymentError::from, refused))?;

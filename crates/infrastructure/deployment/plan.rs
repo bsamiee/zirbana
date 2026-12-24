@@ -240,7 +240,7 @@ pub(crate) async fn local_daemons(
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let scheduled = resources.containers.iter().any(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).then_some(Scope::User);
     let scopes = resources.daemons.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
-    let wanted = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home)).collect::<Vec<_>>();
+    let wanted = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
     let (installed, proposed) = tokio::join!(cleanup::installations(&host.home, &host.engine, scopes), async {
         let observation = services.observe(&prefix, &wanted, bound).await?;
         services.plan(&prefix, &wanted, &observation)

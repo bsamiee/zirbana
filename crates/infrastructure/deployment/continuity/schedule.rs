@@ -58,7 +58,7 @@ pub(crate) fn required<'declared, P>(named: &'declared Environment, instances: &
 }
 
 pub(crate) async fn schedule(
-    machine: (&zirbana_ssh::Client, &Name),
+    machine: (&zirbana_ssh::Client, &Path),
     (backend, environment): (&Name, &Name),
     wanted: Option<(&ExistingBucket, BackupPolicy, BTreeSet<Database>)>,
     record: &Record,
@@ -97,12 +97,13 @@ pub(crate) async fn schedule(
     arrange(machine, &project(backend, environment), scheduled.as_ref()).await
 }
 
-pub(crate) async fn unschedule(machine: (&zirbana_ssh::Client, &Name), project: &Project) -> Result<(), DeploymentError> { arrange(machine, project, None).await }
+pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Name), project: &Project) -> Result<(), DeploymentError> {
+    let resolved = destination(&Machine::from(connection.clone()), machine).await?;
+    arrange((connection, &resolved.home), project, None).await
+}
 
-async fn arrange((connection, machine): (&zirbana_ssh::Client, &Name), project: &Project, wanted: Option<&Scheduled>) -> Result<(), DeploymentError> {
-    let host = Machine::from(connection.clone());
-    let (home, _) = destination(&host, machine).await?;
-    let services = manager(host, &home);
+async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<&Scheduled>) -> Result<(), DeploymentError> {
+    let services = manager(Machine::from(connection.clone()), home);
     let id = ServiceId::new(service_name(&format!("backup-{project}")), Scope::System);
     services.recover(&id.name, NonZero::<usize>::MIN).await?;
     let change = match wanted {

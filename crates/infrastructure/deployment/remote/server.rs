@@ -223,7 +223,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
             verify_scope(&machine.capacity, held)?;
             verify_reference(machine, held, id)?;
             let machines = machines(accounts, machine).await?;
-            let instance = located(accounts, &machine.capacity, id).await?;
+            let instance = read_machine(&machines, &machine.capacity, id).await?;
             (*policy == ExistingPolicy::Resize || machines.matches_size(&instance)).ok_or_else(|| unsupported(machine, format!("declared {}, found {instance}", machine.capacity)))?;
             identity(machine, held.and_then(record_identity), &instance.id)?;
             let managed = held.and_then(|allocation| allocation.operation.as_ref()).and_then(|operation| state.journal().get(operation)).and_then(Operation::outcome);
@@ -264,7 +264,11 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
 }
 
 pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, id: &str) -> Result<machines::Machine, DeploymentError> {
-    accounts.machines(capacity, None).await?.read(id).await?.ok_or_else(|| AccountError::Unavailable { target: capacity.to_string(), missing: "the recorded machine" }.into())
+    read_machine(&accounts.machines(capacity, None).await?, capacity, id).await
+}
+
+async fn read_machine(machines: &Machines, capacity: &Capacity, id: &str) -> Result<machines::Machine, DeploymentError> {
+    machines.read(id).await?.ok_or_else(|| AccountError::Unavailable { target: capacity.to_string(), missing: "the recorded machine" }.into())
 }
 
 pub(crate) fn unsupported(machine: &Machine, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: machine.id.name().clone(), reason: reason.into() } }
@@ -363,7 +367,7 @@ async fn change(accounts: &Accounts, machine: &Machine, target: MachineIdentity<
             if id.action == OperationAction::Adopt && !machines.is_adopted(target).await? {
                 return Ok(None);
             }
-            let current = located(accounts, &machine.capacity, target.id).await?;
+            let current = read_machine(&machines, &machine.capacity, target.id).await?;
             identity(machine, Some(target.immutable), &current.id)?;
             Ok(Some(current))
         },
@@ -404,7 +408,7 @@ async fn existing(
     let prior = held.and_then(record_identity).unwrap_or(&expected.id);
     let machines = machines(accounts, machine).await?;
     let read = async |native: &str| {
-        let current = located(accounts, &machine.capacity, reference).await?;
+        let current = read_machine(&machines, &machine.capacity, reference).await?;
         identity(machine, Some(native), &current.id)?;
         Ok::<_, DeploymentError>(current)
     };
@@ -563,8 +567,7 @@ pub(super) async fn provision(
             Err(error) => failures.push((machine.id.name().clone(), error)),
         }
     }
-    let logins =
-        stream::iter(&started).map(async |(machine, instance)| (machine, first_login(&connections, machine, instance, claim.state(), rollout.deadline).await)).buffer_unordered(rollout.bound.get());
+    let logins = stream::iter(&started).map(async |(machine, instance)| (machine, first_login(&connections, machine, instance, claim.state(), rollout.deadline).await)).buffered(rollout.bound.get());
     let logins = logins.collect::<Vec<_>>().await;
     for (machine, connected) in logins {
         let name = machine.id.name();
@@ -668,8 +671,9 @@ async fn wait_for<T>(machine: &Machine, subject: impl core::fmt::Display, deadli
 async fn first_login(connections: &Connections<'_>, machine: &Machine, instance: &machines::Machine, state: &Snapshot<Deployed>, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
     let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
     let reference = state.contents.servers.get(machine.id.name()).and_then(|held| held.id.as_deref()).ok_or_else(|| unsupported(machine, "the provider did not return an instance reference"))?;
+    let machines = connections.accounts.machines(&machine.capacity, None).await?;
     let addressed = wait_for(machine, "server SSH address", deadline, async || {
-        let current = located(connections.accounts, &machine.capacity, reference).await?;
+        let current = read_machine(&machines, &machine.capacity, reference).await?;
         identity(machine, Some(&instance.id), &current.id)?;
         Ok(address(&policy, &current).map(|_| current))
     })
@@ -680,21 +684,35 @@ async fn first_login(connections: &Connections<'_>, machine: &Machine, instance:
     timeout_at(deadline, login).await.map_err(|error| unsupported(machine, format!("SSH after first boot {error}")))?
 }
 
-pub(super) async fn initialized(machine: &Machine, connection: zirbana_ssh::Client, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
-    let created = claim.state().contents.servers.get(machine.id.name()).filter(|_| machine.provisioning().is_some()).and_then(|held| held.operation.clone());
-    let Some(operation) = created else { return Ok(connection) };
-    match claim.state().journal().require(&operation)?.outcome() {
-        Some(OperationOutcome::Applied) => Ok(connection),
+pub(super) fn initialization_pending(machine: &Machine, state: &Snapshot<Deployed>) -> Result<Option<(OperationId, String)>, DeploymentError> {
+    let created = state.contents.servers.get(machine.id.name()).filter(|_| machine.provisioning().is_some()).and_then(|held| held.operation.as_ref());
+    let Some(operation) = created else { return Ok(None) };
+    match state.journal().require(operation)?.outcome() {
+        Some(OperationOutcome::Applied) => Ok(None),
         Some(OperationOutcome::Rejected { reason }) => Err(unsupported(machine, reason.clone())),
         None => {
-            let mut host = zirbana_machine::Machine::from(connection);
-            let status = wait(&mut host, deadline.saturating_duration_since(Instant::now())).await?;
-            if let CloudInit::Degraded { detail } = status {
-                tracing::warn!(machine = %machine.id, %detail, "cloud-init completed with warnings");
-            }
-            let native = claim.state().contents.servers.get(machine.id.name()).and_then(record_identity).ok_or_else(|| unsupported(machine, "the server has no recorded identity"))?;
-            claim.complete(&operation, NativeReceipt::Machine { identity: native.to_owned() }, Timestamp::now()).await?;
-            Ok(host.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?)
+            let native = state.contents.servers.get(machine.id.name()).and_then(record_identity).ok_or_else(|| unsupported(machine, "the server has no recorded identity"))?;
+            Ok(Some((operation.clone(), native.to_owned())))
+        }
+    }
+}
+
+pub(super) async fn wait_initialized(machine: &Machine, connection: zirbana_ssh::Client, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
+    let mut host = zirbana_machine::Machine::from(connection);
+    let status = wait(&mut host, deadline.saturating_duration_since(Instant::now())).await?;
+    if let CloudInit::Degraded { detail } = status {
+        tracing::warn!(machine = %machine.id, %detail, "cloud-init completed with warnings");
+    }
+    Ok(host.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?)
+}
+
+pub(super) async fn initialized(machine: &Machine, connection: zirbana_ssh::Client, claim: &mut Claim<'_, Deployed>, deadline: Instant) -> Result<zirbana_ssh::Client, DeploymentError> {
+    match initialization_pending(machine, claim.state())? {
+        None => Ok(connection),
+        Some((operation, native)) => {
+            let ready = wait_initialized(machine, connection, deadline).await?;
+            claim.complete(&operation, NativeReceipt::Machine { identity: native }, Timestamp::now()).await?;
+            Ok(ready)
         }
     }
 }

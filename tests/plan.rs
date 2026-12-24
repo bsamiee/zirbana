@@ -223,7 +223,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let (user, system) = (zirbana_service_manager::Scope::User, zirbana_service_manager::Scope::System);
     let services = ServiceManager { manager: Manager::Systemd, ..manager(Machine::Local, home) };
     let observed = zirbana_service_manager::Observation {
-        files: services.files(&service(prefix, exporter, home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(),
+        files: services.files(&service(prefix, exporter, home, home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(),
         services: BTreeMap::from([
             (ServiceId::new(format!("{prefix}sync"), system), running()),
             (ServiceId::new(format!("{prefix}relay"), user), running()),
@@ -232,7 +232,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         offline: BTreeSet::from([system]),
         ..zirbana_service_manager::Observation::default()
     };
-    let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home)).collect::<Vec<_>>();
+    let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home, home)).collect::<Vec<_>>();
     let daemons = services.plan(prefix, &requested, &observed).map_err(Failure::Daemons)?;
     let install = vec![
         Installation { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },

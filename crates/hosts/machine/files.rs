@@ -1,7 +1,7 @@
 use core::iter;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use hmac_sha256::Hash;
 use tokio::io::AsyncRead;
 use tokio::task::spawn_blocking;
 
@@ -155,26 +154,32 @@ impl Machine {
         .collect()
     }
 
-    pub async fn digest(&self, path: &Path, privilege: Privilege) -> Result<Option<[u8; 32]>, MachineError> {
+    pub async fn digest(&self, path: &Path, privilege: Privilege) -> Result<Option<[u8; 32]>, MachineError> { self.file_digest(path, privilege, false).await }
+
+    pub async fn executable_digest(&self, path: &Path, privilege: Privilege) -> Result<Option<[u8; 32]>, MachineError> { self.file_digest(path, privilege, true).await }
+
+    async fn file_digest(&self, path: &Path, privilege: Privilege, executable: bool) -> Result<Option<[u8; 32]>, MachineError> {
         match self {
             Self::Local => {
                 let file = path.to_owned();
-                match spawn_blocking(move || hash(&file)).await.map_err(io::Error::from)? {
-                    Err(failed) if is_denied(&failed, privilege) => self.command_digest(path, privilege).await,
+                let read = if executable { zirbana_filesystem::downloads::executable_digest } else { zirbana_filesystem::downloads::digest };
+                match spawn_blocking(move || read(&file)).await.map_err(io::Error::from)? {
+                    Err(failed) if is_denied(&failed, privilege) => self.command_digest(path, privilege, executable).await,
                     settled => settled.map_err(MachineError::from),
                 }
             }
             #[cfg(feature = "ssh")]
-            Self::Ssh(_) => self.command_digest(path, privilege).await,
+            Self::Ssh(_) => self.command_digest(path, privilege, executable).await,
         }
     }
 
-    async fn command_digest(&self, path: &Path, privilege: Privilege) -> Result<Option<[u8; 32]>, MachineError> {
+    async fn command_digest(&self, path: &Path, privilege: Privilege, executable: bool) -> Result<Option<[u8; 32]>, MachineError> {
         const DIGEST: &str = r#"
             absent "$1" && exit 3
+            test -z "$2" || { test -f "$1" && test ! -L "$1" && test -x "$1"; } || exit 3
             test -r "$1" || exit 77
             if command -v sha256sum >/dev/null 2>&1; then exec sha256sum < "$1"; else exec shasum -a 256 < "$1"; fi"#;
-        let output = self.escalate(DIGEST, &[path.as_os_str()], privilege).await?;
+        let output = self.escalate(DIGEST, &[path.as_os_str(), OsStr::new(if executable { "x" } else { "" })], privilege).await?;
         match output.status {
             ABSENT => Ok(None),
             _ => {
@@ -221,26 +226,6 @@ fn entries(folder: &Path, prefix: &[u8]) -> io::Result<BTreeMap<PathBuf, Entry>>
         })
         .filter_map(Result::transpose)
         .collect()
-}
-
-fn hash(path: &Path) -> io::Result<Option<[u8; 32]>> {
-    found(fs_err::File::open(path))?
-        .map(|open| {
-            let mut file = BufReader::new(open);
-            let mut hash = Hash::new();
-            loop {
-                let available = file.fill_buf()?;
-                let length = available.len();
-                match length {
-                    0 => break Ok(hash.finalize()),
-                    _ => {
-                        hash.update(available);
-                        file.consume(length);
-                    }
-                }
-            }
-        })
-        .transpose()
 }
 
 fn found<T>(result: io::Result<T>) -> io::Result<Option<T>> {

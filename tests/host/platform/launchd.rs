@@ -20,7 +20,7 @@ use zirbana_service_manager::{ProcessState, Scope, ServiceManager};
 
 use crate::support::{awaited, daemons, home, settled, unique};
 
-// --- [FIXTURE] ---------------------------------------------------------------------------
+// --- [FIXTURE] -------------------------------------------------------------------------
 
 struct Job<'home> {
     home: &'home Path,
@@ -56,7 +56,7 @@ impl<'home> Job<'home> {
 
     async fn apply(&self, rows: &serde_json::Value) -> io::Result<Plan> {
         let prefix = service_prefix(&project(&self.backend, &self.environment));
-        let wanted = daemons(Os::Macos, self.backend.as_ref(), rows)?.iter().map(|daemon| service(&prefix, daemon, self.home)).collect::<Vec<_>>();
+        let wanted = daemons(Os::Macos, self.backend.as_ref(), rows)?.iter().map(|daemon| service(&prefix, daemon, self.home, self.home)).collect::<Vec<_>>();
         let failed = |errors| io::Error::other(format!("{errors:?}"));
         let bound = NonZero::<usize>::MIN;
         let observed = self.services.observe(&prefix, &wanted, bound).await.map_err(failed)?;
@@ -116,7 +116,7 @@ fn plist(path: &Path) -> io::Result<Dictionary> { plist::from_file(path).map_err
 
 fn arguments(list: &Dictionary) -> Option<Vec<&str>> { list.get("ProgramArguments")?.as_array()?.iter().map(Value::as_string).collect() }
 
-// --- [CASES] -----------------------------------------------------------------------------
+// --- [CASES] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_login_daemon_reloads_after_a_plist_edit_and_leaves_no_override() -> io::Result<()> {

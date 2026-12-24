@@ -20,6 +20,8 @@ use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::containers::ports::published;
+use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::plan::Change;
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, RELEASE, prepare};
@@ -161,6 +163,7 @@ pub(crate) struct Outcome {
     pub devices: BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>,
     pub blocked: BTreeSet<Id<{ Kind::App }>>,
     pub failures: Vec<DeploymentError>,
+    pub replaced: bool,
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -196,20 +199,24 @@ impl Target {
         &self,
         (id, (reached, docker, daemon)): (&Id<{ Kind::Machine }>, (zirbana_ssh::Client, Docker, Daemon)),
         services: Services<'_>,
-        rollout: &mut Rollout<'_>,
+        rollout: &Rollout<'_>,
         Allocation { ingress, private, retain_others, devices, revision, hosted }: Allocation<'_>,
+        initial: Observation,
         claim: &mut Claim<'_, Deployed>,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
         let Rollout { project, host, bound, images, .. } = *rollout;
         let parts = services.names().cloned().collect::<Vec<_>>();
-        rollout.unsettled.insert(id.name().clone(), docker.clone());
-        docker.recover_replacements(project, None).await?;
+        let mut initial = Some(initial);
         let preserved = claim.state().contents.record.clone();
+        let mut replaced = false;
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {
             let mut reservations = Vec::new();
             let prepared = async {
-                let mut observed = engine.observe_project(project, bound).await?;
+                let mut observed = match initial.take() {
+                    Some(observed) => observed,
+                    None => engine.observe_project(project, bound).await?,
+                };
                 observed.retain_others = retain_others;
                 let mut record = services.credentials(previous, &observed)?;
                 let mut unavailable = published(&observed.containers);
@@ -243,7 +250,9 @@ impl Target {
                 Ok((record, changes))
             }
             .await;
-            after_close(prepared, reservations, bound).await
+            let (record, changes) = after_close(prepared, reservations, bound).await?;
+            replaced |= changes.plan.levels.iter().flatten().chain(&changes.plan.create).any(has_replacement);
+            Ok((record, changes))
         };
         let (record, failed) = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
         claim
@@ -282,11 +291,19 @@ impl Target {
         };
         let closed = after_close(Ok(()), tunnels, bound).await;
         let failures = failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).chain(closed.err()).collect();
-        Ok(Outcome { connection: reached, docker, daemon, values: BTreeMap::new(), devices, blocked: BTreeSet::new(), failures })
+        Ok(Outcome { connection: reached, docker, daemon, values: BTreeMap::new(), devices, blocked: BTreeSet::new(), failures, replaced })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn has_replacement(change: &Change) -> bool {
+    match change {
+        Change::Replace { .. } | Change::Recreate { .. } => true,
+        Change::Create(spec) => !spec.uploads.is_empty(),
+        _ => false,
+    }
+}
 
 pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
     let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;

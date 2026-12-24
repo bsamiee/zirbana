@@ -109,26 +109,29 @@ impl Download<'_> {
     }
 }
 
-fn executable_digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
+pub fn executable_digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     let metadata = match fs_err::symlink_metadata(path) {
         Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(None),
         held => held?,
     };
-    if metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o755 {
-        let mut file = BufReader::new(fs_err::File::open(path)?);
-        let mut digest = Hash::new();
-        loop {
-            let bytes = file.fill_buf()?;
-            match bytes.len() {
-                0 => break Ok(Some(digest.finalize())),
-                length => {
-                    digest.update(bytes);
-                    file.consume(length);
-                }
+    if metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o755 { digest(path) } else { Ok(None) }
+}
+
+pub fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    let mut file = match fs_err::File::open(path) {
+        Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(None),
+        open => BufReader::new(open?),
+    };
+    let mut digest = Hash::new();
+    loop {
+        let bytes = file.fill_buf()?;
+        match bytes.len() {
+            0 => return Ok(Some(digest.finalize())),
+            length => {
+                digest.update(bytes);
+                file.consume(length);
             }
         }
-    } else {
-        Ok(None)
     }
 }
 

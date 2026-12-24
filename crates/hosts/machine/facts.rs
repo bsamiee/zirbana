@@ -126,8 +126,11 @@ impl Host {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch) {
-    let architecture = match machine {
+fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch) { (Os::from(&*operating_system.to_ascii_lowercase()), kernel.to_owned(), architecture(machine)) }
+
+#[must_use]
+pub fn architecture(machine: &str) -> Arch {
+    match machine {
         "x86_64" => Arch::Amd64,
         "i386" | "i486" | "i586" | "i686" => Arch::i386,
         "aarch64" => Arch::ARM64,
@@ -136,8 +139,7 @@ fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch
         arm if arm.starts_with("armv") && arm.ends_with('l') => Arch::ARM,
         arm if arm == "armbe" || (arm.starts_with("armv") && arm.ends_with('b')) => Arch::ARMbe,
         native => Arch::from(native),
-    };
-    (Os::from(&*operating_system.to_ascii_lowercase()), kernel.to_owned(), architecture)
+    }
 }
 
 fn unreadable<E: Into<Box<dyn Error + Send + Sync>>>(host: &str, subject: &str) -> impl FnOnce(E) -> MachineError {

@@ -56,7 +56,7 @@ fn units_name_no_engine_version_so_an_upgrade_leaves_a_probed_daemon_running() -
         r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"scope":"system","keep":{"ready":{"tcp":9100,"within":"30s"}}},
            {"id":"daemon:relay","command":["/opt/relay/relay"],"keep":{"ready":{"exec":["test","-e","/run/relay"],"within":"30s"}}}"#,
     )? {
-        let files = services.files(&service("zirbana.tools.local.", &daemon, home))?;
+        let files = services.files(&service("zirbana.tools.local.", &daemon, home, home))?;
         let written = files.values().map(|file| String::from_utf8_lossy(&file.bytes)).collect::<String>();
         assert!(written.contains("/engine/current/zirbana internal ready "), "{written}");
         assert!(!written.contains(env!("CARGO_PKG_VERSION")), "{written}");

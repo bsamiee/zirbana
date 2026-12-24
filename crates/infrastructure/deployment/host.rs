@@ -11,6 +11,7 @@ use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind, signal};
+use tokio::sync::OnceCell;
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +52,7 @@ pub const SYSTEM: Os = cfg_select! {
 pub struct Engine {
     pub path: PathBuf,
     pub version: String,
+    digest: OnceCell<[u8; 32]>,
 }
 
 impl Engine {
@@ -60,7 +62,16 @@ impl Engine {
             source @ "0.0.0" => format!("{source}+{:x}.{:x}.{:x}", file.ino(), file.mtime(), file.mtime_nsec()),
             released => released.to_owned(),
         };
-        Ok(Self { path, version })
+        Ok(Self { path, version, digest: OnceCell::new() })
+    }
+
+    pub(crate) async fn digest(&self) -> io::Result<&[u8; 32]> {
+        self.digest
+            .get_or_try_init(async || {
+                let path = self.path.clone();
+                task::spawn_blocking(move || zirbana_filesystem::downloads::digest(&path)).await??.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, self.path.display().to_string()))
+            })
+            .await
     }
 }
 

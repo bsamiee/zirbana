@@ -261,12 +261,24 @@ pub async fn installations(home: &Path, engine: &Engine, scopes: impl IntoIterat
         return Ok(Vec::new());
     }
     let services = manager(Machine::Local, home);
+    let digest = engine.digest().await.map_err(|source| NEVec::new(ServiceError::from(source)))?;
+    let version = crate::machines::bootstrap::installation(
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        cfg_select! {
+            target_env = "musl" => "musl",
+            target_env = "gnu" => "gnu",
+            _ => std::env::consts::FAMILY,
+        },
+        digest,
+    );
     let planned = scopes.into_iter().map(async |scope| {
         let folder = EngineHome::new(scope, home);
-        let installed = fs_err::exists(folder.path(Location::Engine { version: &engine.version }))?;
-        let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|current| current.as_os_str() == engine.version.as_str());
+        let installed = folder.path(Location::Engine { version: &version });
+        let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|current| current.as_os_str() == version.as_str());
+        let matches = selected && Machine::Local.executable_digest(&installed, scope_of(scope).into()).await?.as_ref() == Some(digest);
         let timer = services.plan_schedule(&timer(&services, folder)?).await?;
-        Ok::<_, ServiceError>(Installation { version: engine.version.clone(), differs: !(installed && selected), timer })
+        Ok::<_, ServiceError>(Installation { version: version.clone(), differs: !matches, timer })
     });
     future::join_all(planned).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
 }
