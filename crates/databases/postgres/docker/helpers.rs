@@ -170,7 +170,7 @@ fn body(namespace: &Namespace, image: String, network: String, mounts: Option<Ve
         open_stdin: Some(true),
         stdin_once: Some(true),
         labels: Some(Project::helper(namespace.clone()).labels()),
-        host_config: Some(HostConfig { network_mode: Some(network), mounts, shm_size: Some(1 << 30), auto_remove: Some(true), ..HostConfig::default() }),
+        host_config: Some(HostConfig { network_mode: Some(network), mounts, shm_size: Some(1 << 30), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
 }

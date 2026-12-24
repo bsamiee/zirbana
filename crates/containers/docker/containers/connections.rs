@@ -36,7 +36,7 @@ pub fn probe_image() -> Result<PinnedImage, RegistryError> { PinnedImage::parse(
 
 pub(super) fn dial(address: IpAddr, port: u16, limit: Duration) -> Vec<String> { ["nc", "-z", "-w", &seconds(limit), &address.to_string(), &port.to_string()].map(str::to_owned).into() }
 
-pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
+pub(crate) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
 
 impl Docker {
     pub(crate) async fn network_helper(&self, namespace: &Namespace, network: String, left: Duration) -> Result<Temporary, DockerError> {
@@ -45,7 +45,7 @@ impl Docker {
             entrypoint: Some(vec!["sleep".to_owned()]),
             cmd: Some(vec![seconds(left)]),
             labels: Some(helper_labels(namespace, left)?),
-            host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(network), ..HostConfig::default() }),
+            host_config: Some(HostConfig { network_mode: Some(network), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let helper = Temporary::create(self, body, None).await?;

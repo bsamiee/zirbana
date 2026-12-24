@@ -1,16 +1,27 @@
+use core::fmt;
 use core::num::NonZero;
+use core::pin::Pin;
+use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
+use std::io;
 
-use bollard::models::{ContainerSummary, Network, Volume};
-use bollard::query_parameters::{ListNetworksOptions, RemoveVolumeOptions};
-use futures::future;
+use bollard::container::{AttachContainerResults, LogOutput};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, HostConfig, HostConfigLogConfig, Mount, MountType, Network, Volume};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions, RemoveVolumeOptions};
+use futures::{StreamExt, future};
 use nonempty_collections::NEVec;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
+use tokio::time::interval;
+use tokio_util::io::StreamReader;
 use validated::Validated;
 
 use crate::client::Docker;
+use crate::client::hosts::SYSTEM_SOCKET;
+use crate::containers::connections::{probe_image, seconds};
+use crate::containers::health::NotReady;
 use crate::containers::{labels, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, all, found};
-use crate::projects::{Label, Namespace, Project, each, filters};
+use crate::projects::{Label, Namespace, Project, each, filters, warn};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,16 +41,100 @@ impl Scope<'_> {
             .filter_map(|(label, value)| Some((label, value?)))
     }
 
-    fn filter(&self) -> HashMap<String, Vec<String>> { filters("label", self.stated().map(|(label, value)| format!("{}={value}", self.namespace.key(label))).collect()) }
+    fn filter(&self) -> HashMap<String, Vec<String>> {
+        let stated = self.stated().map(|(label, value)| format!("{}={value}", self.namespace.key(label)));
+        filters("label", stated.chain(self.session.is_none().then(|| self.namespace.key(Label::Session))).collect())
+    }
 
     fn holds(&self, labels: Option<&HashMap<String, String>>) -> bool {
         self.namespace.value(labels, Label::Session).is_some() && self.stated().all(|(label, value)| self.namespace.value(labels, label) == Some(value))
     }
 }
 
+pub struct Reaper {
+    name: String,
+    input: Pin<Box<dyn AsyncWrite + Send>>,
+    answers: Lines<Pin<Box<dyn AsyncBufRead + Send>>>,
+    silence: Duration,
+}
+
+impl fmt::Debug for Reaper {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Reaper").field("name", &self.name).field("silence", &self.silence).finish_non_exhaustive() }
+}
+
+impl Reaper {
+    async fn answered(name: &str, answers: &mut Lines<Pin<Box<dyn AsyncBufRead + Send>>>) -> Result<Option<()>, DockerError> {
+        let reached = |answer: String| match answer.parse() {
+            Ok(0) => Ok(()),
+            Ok(status) => Err(DockerError::NotReady { name: name.to_owned(), reason: NotReady::Failed { command: "curl".to_owned(), status, output: None } }),
+            Err(source) => Err(DockerError::malformed(format!("answer of container {name}"), source)),
+        };
+        answers.next_line().await?.map(reached).transpose()
+    }
+
+    pub async fn lost(self) -> Option<DockerError> {
+        let Self { name, mut input, mut answers, silence } = self;
+        let mut beats = interval(silence / 5);
+        loop {
+            let alive = tokio::select! {
+                _ = beats.tick() => input.write_all(b"\n").await.map(Some).map_err(DockerError::from),
+                answered = Self::answered(&name, &mut answers) => answered,
+            };
+            match alive {
+                Ok(Some(())) => (),
+                Ok(None) => break None,
+                Err(lost) => break Some(lost),
+            }
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
+    pub async fn reaper(&self, scope: Scope<'_>, name: &str, silence: Duration) -> Result<Reaper, DockerError> {
+        let session = (Label::Session, scope.session.unwrap_or(name));
+        let labels = scope.stated().filter(|(label, _)| *label != Label::Session).chain([session]).map(|(label, value)| (scope.namespace.key(label), value.to_owned()));
+        let socket = Mount { typ: Some(MountType::BIND), source: Some(self.host().engine_socket().display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
+        let host = HostConfig {
+            auto_remove: Some(true),
+            network_mode: Some("none".to_owned()),
+            mounts: Some(vec![socket]),
+            log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }),
+            ..HostConfig::default()
+        };
+        let body = ContainerCreateBody {
+            image: Some(self.acquire(&probe_image()?, None).await?.id.to_string()),
+            user: Some("0".to_owned()),
+            entrypoint: Some(["sh", "-c", include_str!("reaper.sh")].map(str::to_owned).into()),
+            env: Some(vec![format!("SILENCE={}", seconds(silence))]),
+            labels: Some(labels.collect()),
+            attach_stdin: Some(true),
+            open_stdin: Some(true),
+            stdin_once: Some(true),
+            stop_timeout: Some(0),
+            host_config: Some(host),
+            ..ContainerCreateBody::default()
+        };
+        let named = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
+        let ContainerCreateResponse { id, warnings } = self.api().create_container(Some(named), body).await?;
+        warn(&id, warnings);
+        let started = async {
+            let options = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
+            let AttachContainerResults { output, mut input } = self.api().attach_container(&id, Some(options)).await?;
+            self.launch(&id).await?;
+            let frames = output.map(|frame| frame.map(LogOutput::into_bytes).map_err(io::Error::other));
+            let mut answers = (Box::pin(StreamReader::new(frames)) as Pin<Box<dyn AsyncBufRead + Send>>).lines();
+            input.write_all(format!("{}\n", serde_json::to_string(&scope.filter())?).as_bytes()).await?;
+            Reaper::answered(name, &mut answers).await?.ok_or_else(|| DockerError::NotReady { name: name.to_owned(), reason: NotReady::Exited })?;
+            Ok(Reaper { name: name.to_owned(), input, answers, silence })
+        };
+        match started.await {
+            Ok(reaper) => Ok(reaper),
+            Err(failure) => DockerError::cleaned(Err(failure), self.remove(&id).await),
+        }
+    }
+
     async fn resources(&self, filters: HashMap<String, Vec<String>>) -> Validated<(Vec<ContainerSummary>, Vec<Network>, Vec<Volume>), DockerError> {
         let networks = async { self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters.clone()) })).await.map_err(DockerError::from) };
         let (containers, networks, volumes) = future::join3(self.containers(filters.clone()), networks, self.volumes(filters.clone())).await;

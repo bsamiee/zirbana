@@ -3,7 +3,7 @@ use core::pin::pin;
 use bollard::container::AttachContainerResults;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfigLogConfig};
-use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, WaitContainerOptions};
 
 use crate::client::{Docker, joined, within};
 use crate::containers::exec::{Exit, ExitCause, Limits, Output, collect};
@@ -23,7 +23,9 @@ pub struct Temporary {
 impl Temporary {
     pub async fn create(docker: &Docker, body: ContainerCreateBody, platform: Option<String>) -> Result<Self, DockerError> {
         let mut body = ContainerCreateBody { healthcheck: body.healthcheck.or_else(|| Some(unchecked())), ..body };
-        body.host_config.get_or_insert_default().log_config.get_or_insert_with(|| HostConfigLogConfig { typ: Some("none".to_owned()), config: None });
+        let host = body.host_config.get_or_insert_default();
+        host.auto_remove = Some(true);
+        host.log_config.get_or_insert_with(|| HostConfigLogConfig { typ: Some("none".to_owned()), config: None });
         let docker = docker.clone();
         let creating = tokio::spawn(async move {
             let options = CreateContainerOptions { platform: platform.unwrap_or_default(), ..CreateContainerOptions::default() };
@@ -42,13 +44,21 @@ impl Temporary {
         within(limits.within, id, async {
             let options = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
             let AttachContainerResults { output, input: _ } = self.docker.api().attach_container(id, Some(options)).await?;
-            let mut start = pin!(self.docker.launch(id));
-            let mut reading = pin!(collect(output, id, limits.bytes));
-            let captured = tokio::select! {
-                settled = &mut start => { settled?; reading.await? }
-                captured = &mut reading => { let captured = captured?; start.await?; captured }
+            let mut exit = pin!(self.docker.wait_exit(id, Some(WaitContainerOptions { condition: "removed".to_owned() })));
+            let mut run = pin!(async {
+                let mut start = pin!(self.docker.launch(id));
+                let mut reading = pin!(collect(output, id, limits.bytes));
+                tokio::select! {
+                    settled = &mut start => { settled?; reading.await }
+                    captured = &mut reading => { let captured = captured?; start.await?; Ok::<_, DockerError>(captured) }
+                }
+            });
+            let (exit, captured) = tokio::select! {
+                biased;
+                ended = &mut exit => (ended?, run.await?),
+                captured = &mut run => { let captured = captured?; (exit.await?, captured) }
             };
-            match self.docker.wait_exit(id, None).await? {
+            match exit {
                 Exit { status, cause: Some(ExitCause::Engine(error)) } => Err(DockerError::operation("wait for container", id)(Error::DockerContainerWaitError { error, code: status })),
                 Exit { status, .. } => Ok(Output { status, ..captured }),
             }
