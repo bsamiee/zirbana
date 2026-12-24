@@ -136,7 +136,7 @@ impl ServiceManager {
         Ok(Plan {
             owners: BTreeSet::from([prefix.to_owned()]),
             after: services.iter().map(|service| (service.id.name.clone(), service.after.clone())).collect(),
-            stages: stages.into_values().collect(),
+            stages: stages.into_values().map(|stage| stage.into_iter().sorted_by(|left, right| left.service.name.cmp(&right.service.name)).collect()).collect(),
             interrupted: held.keys().filter(|path| interruption(prefix, path).is_some()).cloned().collect(),
         })
     }
