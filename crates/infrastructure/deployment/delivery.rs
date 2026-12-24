@@ -1,4 +1,3 @@
-use core::fmt;
 use core::num::NonZero;
 use std::env;
 use std::ffi::OsString;
@@ -26,7 +25,8 @@ use crate::definition::{Definition, DefinitionError};
 use crate::host::{Host, Run};
 use crate::journal::ReleaseSource;
 use crate::plan::{Proposal, Target};
-use crate::rollout::{ApplyReport, Promotion};
+use crate::requests::{Reply, deployed};
+use crate::rollout::Promotion;
 use crate::state::ClaimStore;
 
 mod checkout;
@@ -74,36 +74,9 @@ pub enum Action {
     },
 }
 
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum Report {
-    Pipeline(Value),
-    Plan(Box<crate::report::Plan>),
-    Applied(ApplyReport),
-    Removed(Box<crate::retirement::Applied>),
-}
-
-impl Report {
-    fn into_failure(self) -> Option<DeploymentError> {
-        match self {
-            Self::Applied(report) => report.into_failure(),
-            Self::Plan(plan) => plan.partial().then(|| DeploymentError::PartialPlan(plan)),
-            Self::Removed(removed) => removed.partial().then_some(DeploymentError::Unresolved("preview removals")),
-            Self::Pipeline(_) => None,
-        }
-    }
-}
-
-impl fmt::Display for Report {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pipeline(workflow) => writeln!(out, "{workflow:#}"),
-            Self::Plan(plan) => write!(out, "{plan}"),
-            Self::Applied(applied) => write!(out, "{applied}"),
-            Self::Removed(removed) => write!(out, "{removed}"),
-        }
-    }
-}
+#[derive(Serialize, derive_more::Display)]
+#[display("{_0:#}\n")]
+struct Pipeline(Value);
 
 struct Checkout<'delivery> {
     github: &'delivery GitHub,
@@ -126,14 +99,7 @@ struct Prepared {
 
 // --- [SELECTION]
 
-pub async fn deliver(
-    run: &mut Run,
-    host: &Host,
-    within: Option<Duration>,
-    mut settings: Settings,
-    mut action: Option<Action>,
-    mut emit: impl FnMut(&Report) -> Result<(), DeploymentError>,
-) -> Result<(), DeploymentError> {
+pub async fn deliver(run: &mut Run, host: &Host, within: Option<Duration>, mut settings: Settings, mut action: Option<Action>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let loaded = match action {
         Some(Action::Pipeline { no_definition: true, .. }) => {
             run.bound(within);
@@ -165,10 +131,10 @@ pub async fn deliver(
     };
     let pipeline = |runner: Option<&str>, schedule: Option<&CronExpression>, branch: &str| {
         let runner = runner.ok_or(DeliveryError::Runner)?;
-        Ok::<_, DeploymentError>(Report::Pipeline(Workflow { runner, environment, branch, preview, schedule: schedule.map(AsRef::as_ref) }.document()))
+        Ok::<_, DeploymentError>(Pipeline(Workflow { runner, environment, branch, preview, schedule: schedule.map(AsRef::as_ref) }.document()))
     };
     if let (Some(Action::Pipeline { runner, schedule, .. }), Some(branch)) = (&action, &settings.branch) {
-        return emit(&pipeline(runner.as_deref(), schedule.as_ref(), branch)?);
+        return reply.send(&pipeline(runner.as_deref(), schedule.as_ref(), branch)?);
     }
     let stated = |name| env::var(name).ok().filter(|value| !value.is_empty());
     let token = stated(TOKEN).map(SecretString::from);
@@ -186,38 +152,30 @@ pub async fn deliver(
     let github = run.bounded(async || GitHub::open(client, &repository.owner, &repository.name).await.map_err(DeploymentError::from)).await?;
     let branch = github.branch(settings.branch.as_deref())?;
     if let Some(Action::Pipeline { runner, schedule, .. }) = &action {
-        return emit(&pipeline(runner.as_deref(), schedule.as_ref(), branch)?);
+        return reply.send(&pipeline(runner.as_deref(), schedule.as_ref(), branch)?);
     }
     let trigger = run.bounded(async || triggers::select(action, branch).await).await?;
     let checkout = Checkout { github: &github, host, credential: token.as_ref(), scratch: TempDir::new()?, within };
     match trigger {
         Trigger::Branch => {
             let source = checkout.head(run, branch).await?;
-            Box::pin(promote(run, &checkout, branch, environment, source, None, &mut emit)).await
+            Box::pin(promote(run, &checkout, branch, environment, source, None, reply)).await
         }
-        Trigger::ChangeRequest(number) => Box::pin(reconcile_preview(run, &checkout, branch, environment, number, preview, &mut emit)).await,
-        Trigger::Drift => watch(run, &checkout, branch, environment, &mut emit).await,
+        Trigger::ChangeRequest(number) => Box::pin(reconcile_preview(run, &checkout, branch, environment, number, preview, reply)).await,
+        Trigger::Drift => watch(run, &checkout, branch, environment, reply).await,
         Trigger::Ignored => Ok(()),
     }
 }
 
 // --- [RELEASES]
 
-async fn promote(
-    run: &mut Run,
-    checkout: &Checkout<'_>,
-    branch: &str,
-    environment: &Name,
-    source: ReleaseSource,
-    prepared: Option<Prepared>,
-    emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>,
-) -> Result<(), DeploymentError> {
+async fn promote(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment: &Name, source: ReleaseSource, prepared: Option<Prepared>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let prepared = checkout.reuse_or_prepare(run, source, prepared).await?;
     let state = prepared.state(run, environment, checkout.github.id()).await?;
     (checkout.head(run, branch).await? == source).ok_or(DeliveryError::RevisionAdvanced)?;
     let applied = async {
         let proposal = Proposal::prepare(run, prepared.definition.document(), environment, &prepared.host, None).await?;
-        publish(Report::Applied(ApplyReport::of(Box::pin(proposal.apply(run, Some(Promotion { source, expected: Some(state.basis) }))).await)?), emit)
+        deployed(Box::pin(proposal.apply(run, Some(Promotion { source, expected: Some(state.basis) }))).await, reply)
     };
     Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
 }
@@ -229,7 +187,7 @@ async fn reconcile_preview(
     environment: &Name,
     number: NonZero<u64>,
     configured: Option<(&Name, Duration)>,
-    emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>,
+    reply: &mut dyn Reply,
 ) -> Result<(), DeploymentError> {
     let github = checkout.github;
     let lifetime = configured.map(|(_, lifetime)| lifetime);
@@ -247,7 +205,7 @@ async fn reconcile_preview(
             let basis = observed.generations.get(&preview.pull).copied();
             let host = Host { root: source.path().to_owned(), ..trusted.host };
             let applied = Box::pin(apply_preview(run, (trusted.definition.into_document(), trusted.document), (environment, &observed.storage), &host, template, preview, basis)).await?;
-            publish(Report::Applied(ApplyReport::Applied(Box::new(applied))), emit)
+            deployed(Ok(applied), reply)
         }
         Pull::Retire(promotion) => {
             let prepared = async {
@@ -260,7 +218,7 @@ async fn reconcile_preview(
                     let retired = async {
                         let state = trusted.state(run, environment, github.id()).await?;
                         match state.previews.get(&number) {
-                            Some(active) => retire(run, &trusted, (environment, &state.storage), active, emit).await,
+                            Some(active) => retire(run, &trusted, (environment, &state.storage), active, reply).await,
                             None => Ok(()),
                         }
                     }
@@ -270,7 +228,7 @@ async fn reconcile_preview(
                 Err(error) => (None, Err(error)),
             };
             let promoted = match promotion {
-                Ok(Some(source)) => Box::pin(promote(run, checkout, branch, environment, source, trusted, emit)).await,
+                Ok(Some(source)) => Box::pin(promote(run, checkout, branch, environment, source, trusted, reply)).await,
                 Ok(None) => Ok(()),
                 Err(error) => Err(error.into()),
             };
@@ -279,18 +237,14 @@ async fn reconcile_preview(
     }
 }
 
-async fn retire(
-    run: &mut Run,
-    trusted: &Prepared,
-    (environment, storage): (&Name, &ClaimStore),
-    active: &ActivePreview,
-    emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>,
-) -> Result<(), DeploymentError> {
-    let removed = Box::pin(retire_preview(run, (trusted.definition.document(), &trusted.document), (environment, storage), &trusted.host, active)).await?;
-    removed.map_or(Ok(()), |removed| publish(Report::Removed(Box::new(removed)), emit))
+async fn retire(run: &mut Run, trusted: &Prepared, (environment, storage): (&Name, &ClaimStore), active: &ActivePreview, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    match Box::pin(retire_preview(run, (trusted.definition.document(), &trusted.document), (environment, storage), &trusted.host, active)).await? {
+        Some(applied) => reply.send_partial(applied, |applied| applied.partial().then_some(DeploymentError::Unresolved("preview removals"))),
+        None => Ok(()),
+    }
 }
 
-async fn watch(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment: &Name, emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+async fn watch(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment: &Name, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let source = checkout.head(run, branch).await?;
     let trusted = checkout.prepare(run, source).await?;
     let state = trusted.state(run, environment, checkout.github.id()).await?;
@@ -299,7 +253,7 @@ async fn watch(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment
     for active in state.previews.values() {
         let expiry = async {
             let expired = active.preview.expires <= now || matches!(checkout.pull(run, branch, active.preview.pull, None, now).await?, Pull::Retire(_) | Pull::OtherBranch);
-            if expired { retire(run, &trusted, (environment, &state.storage), active, emit).await } else { Ok(()) }
+            if expired { retire(run, &trusted, (environment, &state.storage), active, reply).await } else { Ok(()) }
         }
         .await;
         failures.extend(expiry.err());
@@ -309,15 +263,10 @@ async fn watch(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment
         let actual = &applied.definition.document().backend;
         (*actual == state.backend).ok_or_else(|| DeliveryError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
         let plan = crate::plan::inspect(run, applied.definition.document(), &Target::Named(environment.clone()), &applied.host).await.map_err(|error| applied.definition.with_source(error))?;
-        publish(Report::Plan(Box::new(plan)), emit)
+        reply.send_partial(plan, |plan| plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))
     }
     .await;
     DeploymentError::all(drift.err().into_iter().chain(failures))
-}
-
-fn publish(report: Report, emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-    let printed = emit(&report).err();
-    DeploymentError::all(printed.into_iter().chain(report.into_failure()))
 }
 
 // --- [CHECKOUTS]

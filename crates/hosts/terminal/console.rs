@@ -69,43 +69,27 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
 
 #[derive(Debug)]
 pub struct OutputStreams<Stdout, Stderr> {
-    stdout: Destination<Stdout>,
-    stderr: Destination<Stderr>,
+    stdout: Option<Stdout>,
+    stderr: Option<Stderr>,
 }
 
 impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
     #[must_use]
-    pub const fn new(stdout: Stdout, stderr: Stderr) -> Self { Self { stdout: Destination::new(stdout), stderr: Destination::new(stderr) } }
+    pub const fn new(stdout: Stdout, stderr: Stderr) -> Self { Self { stdout: Some(stdout), stderr: Some(stderr) } }
 
     #[must_use]
-    pub const fn any_closed(&self) -> bool { self.stdout.is_closed() || self.stderr.is_closed() }
+    pub const fn any_closed(&self) -> bool { self.stdout.is_none() || self.stderr.is_none() }
 
     #[must_use]
-    pub const fn all_closed(&self) -> bool { self.stdout.is_closed() && self.stderr.is_closed() }
+    pub const fn all_closed(&self) -> bool { self.stdout.is_none() && self.stderr.is_none() }
 }
 
 impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {
-    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { self.stdout.write(bytes).await.map_err(|source| Operation::WriteOutput.failure(source)) }
+    pub fn close_stdout(&mut self) { self.stdout = None; }
 
-    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { self.stderr.write(bytes).await.map_err(|source| Operation::WriteError.failure(source)) }
-}
+    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stdout, bytes).await.map_err(|source| Operation::WriteOutput.failure(source)) }
 
-#[derive(Debug)]
-struct Destination<Writer>(Option<Writer>);
-
-impl<Writer> Destination<Writer> {
-    const fn new(writer: Writer) -> Self { Self(Some(writer)) }
-
-    const fn is_closed(&self) -> bool { self.0.is_none() }
-}
-
-impl<Writer: AsyncWrite + Unpin> Destination<Writer> {
-    async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.0 {
-            Some(writer) => write(writer, bytes).await.inspect_err(|_| self.0 = None).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or(error)),
-            None => Ok(()),
-        }
-    }
+    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stderr, bytes).await.map_err(|source| Operation::WriteError.failure(source)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -124,7 +108,12 @@ async fn send_input(source: impl AsyncRead, destination: impl AsyncWrite) -> Res
     }
 }
 
-async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, bytes: &[u8]) -> io::Result<()> {
+    let Some(writer) = destination else { return Ok(()) };
+    write(writer, bytes).await.inspect_err(|_| *destination = None).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or(error))
+}
+
+pub(crate) async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes).await?;
     output.flush().await
 }

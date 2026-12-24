@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,9 +5,8 @@ use futures::future::join_all;
 use globset::GlobBuilder;
 use itertools::Itertools;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
 
-use super::{GeneratedFile, Library, Target, Toolchain, decode, run};
+use super::{GeneratedFile, Library, Target, Workspace, present};
 use crate::csharp;
 use crate::errors::{ProjectError, refused, unread};
 
@@ -78,28 +76,18 @@ struct CompileGlob {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>, slots: &Semaphore) -> Result<Option<GeneratedFile>, ProjectError> {
+pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
     let Some(stem) = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))) else { return Ok(None) };
-    match fs_err::tokio::metadata(project).await {
-        Ok(found) if found.is_file() => (),
-        Err(source) if !matches!(source.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Err(unread(project)(source)),
-        _ => return Ok(None),
+    if !present(fs_err::tokio::metadata(project).await).map_err(unread(project))?.is_some_and(|found| found.is_file()) {
+        return Ok(None);
     }
     let folder = project.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let path = folder.join(FILE);
-    let actual = match fs_err::tokio::canonicalize(&path).await {
-        Ok(actual) => Some(actual),
-        Err(absent) if absent.kind() == ErrorKind::NotFound => None,
-        Err(source) => return Err(unread(&path)(source)),
-    };
+    let actual = present(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
 
-    let evaluate = async |framework: Option<&str>| {
-        let _permit = slots.acquire().await.map_err(|error| unread(project)(std::io::Error::other(error)))?;
-        evaluate(folder, project, framework, toolchain).await
-    };
-    let evaluated = evaluate(None).await?;
+    let evaluated = evaluate(workspace, folder, project, None).await?;
     let frameworks = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.target_framework.trim().is_empty());
-    let evaluations = join_all(frameworks.unique().map(|name| evaluate(Some(name)))).await;
+    let evaluations = join_all(frameworks.unique().map(|name| evaluate(workspace, folder, project, Some(name)))).await;
     let mut targets = Vec::new();
     for evaluation in evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations) {
         let evaluation = evaluation?;
@@ -117,7 +105,7 @@ pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>, slots: &Sem
     }
 }
 
-async fn evaluate(folder: &Path, project: &Path, framework: Option<&str>, toolchain: Toolchain<'_>) -> Result<Evaluation, ProjectError> {
+async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, framework: Option<&str>) -> Result<Evaluation, ProjectError> {
     let mut command = Command::new("dotnet");
     command
         .current_dir(folder)
@@ -133,7 +121,7 @@ async fn evaluate(folder: &Path, project: &Path, framework: Option<&str>, toolch
             "-getItem:Compile,MSBuildItemGlob,PackageReference,ProjectReference",
         ])
         .args(framework.map(|framework| format!("-p:TargetFramework={framework}")));
-    decode(&run(command, project, "MSBuild", toolchain, &[]).await?, project, "MSBuild")
+    workspace.evaluated(command, project, "MSBuild", &[]).await
 }
 
 async fn compiles(Evaluation { items, .. }: &Evaluation, folder: &Path, path: &Path, actual: Option<&Path>) -> bool {

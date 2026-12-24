@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
+use hmac_sha256::Hash;
 use zirbana::machine::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -13,13 +14,14 @@ use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless
 use zirbana_docker::{Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
-use zirbana_lima::{Change, Configuration, Lima, LimaError};
+use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::{Attempts, Limits, Manager, Observation, ProcessState, Restart, Scope, Service, ServiceId, Start, Stop};
+use zirbana_service_manager::supervision::{Restart, Scope, Stop};
+use zirbana_service_manager::{Manager, Service, ServiceId};
 
 use crate::development::cleanup::collect_if_due;
 use crate::host::SYSTEM;
@@ -111,6 +113,7 @@ pub fn configuration(settings: &zirbana::machine::Docker) -> Configuration {
         images: DEBIAN_13.to_vec(),
         cpus,
         memory: memory.map(|Size(bytes)| bytes),
+        disk: None,
         parameters: BTreeMap::from([("release".to_owned(), RELEASE.to_string())]),
         provision: Vec::new(),
         hosts: BTreeMap::from([("host.docker.internal".to_owned(), "host.lima.internal".to_owned())]),
@@ -146,13 +149,26 @@ pub fn provision(installer: String) -> Vec<Provision> {
     ]
 }
 
+async fn provisioned(settings: &zirbana::machine::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {
+    let steps = held.and_then(|held| held.template.get("provision")?.as_array()).into_iter().flatten();
+    let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Hash::hash(content.as_bytes()) == INSTALLER.sha256);
+    let installer = match kept {
+        Some(content) => content.to_owned(),
+        None => String::from_utf8_lossy_owned(INSTALLER.read(&reqwest::Client::new()).await?),
+    };
+    Ok(Configuration { provision: provision(installer), ..configuration(settings) })
+}
+
 pub(crate) async fn needed(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Option<Change>, DriverError> {
     let home = EngineHome::User(&client.home);
     match SYSTEM {
         Os::Macos if endpoint(home)?.is_none() => {
             let canonical = fs_err::tokio::canonicalize(&client.home).await?;
             let lima = lima(EngineHome::User(&canonical), &client.path)?;
-            let change = configuration(&document.local.docker).change(LIMA_INSTANCE, lima.instance(LIMA_INSTANCE).await?.as_ref())?;
+            let change = match lima.instance(LIMA_INSTANCE).await? {
+                None => Change::Create,
+                Some(held) => provisioned(&document.local.docker, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held))?,
+            };
             let change = (needs || change.keeps_running()).then_some(change);
             change.is_some().then(|| lima.require_socket_room(LIMA_INSTANCE)).transpose()?;
             Ok(change)
@@ -182,9 +198,10 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
     if let Some(change) = change.as_ref().filter(|change| !matches!(change, Change::Unchanged)) {
         services.apply(&agent(client, None).await?, bound).await?;
         Lima::install(&http, &release).await?;
-        let installing = matches!(change, Change::Create).then(|| INSTALLER.read(&http));
-        let installer = OptionFuture::from(installing).await.transpose().map_err(LimaError::from)?.map(String::from_utf8_lossy_owned);
-        let configuration = Configuration { provision: installer.map_or_default(provision), ..configuration(&document.local.docker) };
+        let configuration = match change {
+            Change::Create => provisioned(&document.local.docker, None).await?,
+            _ => configuration(&document.local.docker),
+        };
         let canonical = fs_err::tokio::canonicalize(&client.home).await?;
         lima(EngineHome::User(&canonical), &client.path)?.apply(LIMA_INSTANCE, &configuration, change).await?;
     }
@@ -204,12 +221,9 @@ pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>
             let services = manager(Machine::Local, &client.home);
             let canonical = fs_err::tokio::canonicalize(&client.home).await?;
             let agent = login_service(EngineHome::User(&canonical))?;
-            let ServiceId { name, scope } = &agent.id;
-            let files = services.machine.read_all([services.unit_path(&agent.id, agent.start).as_path()], (*scope).into()).await?;
-            let shown = services.status(*scope, name).await?;
-            let loaded = (shown.process != ProcessState::NotLoaded).then(|| (agent.id.clone(), shown));
+            let (name, observed) = (agent.id.name.clone(), services.observe(&agent.id.name, &[]).await?);
             let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
-            Ok(services.plan(&service_name(""), wanted.as_slice(), &Observation { files, services: loaded.into_iter().collect(), ..Observation::default() })?)
+            Ok(services.plan(&name, wanted.as_slice(), &observed)?)
         }
         Os::Linux | Os::Macos => Ok(Plan::default()),
     }
@@ -223,17 +237,10 @@ pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
     Ok(Service {
         id: ServiceId::new(service_name("lima"), Scope::User),
         program: "/usr/bin/lockf".to_owned(),
-        arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE)).collect(),
-        upload: None,
+        arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE).map(str::to_owned)).collect(),
         environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
-        working_directory: None,
-        user: None,
-        limits: Limits::default(),
-        after: iter::empty().collect(),
-        start: Start::Login,
         restart: Restart::Always,
-        attempts: Attempts::Unlimited,
-        readiness: None,
         stop: Stop { signal: None, within: zirbana::app::process::Stop::within().into() },
+        ..
     })
 }

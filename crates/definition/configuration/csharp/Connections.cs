@@ -74,7 +74,7 @@ public sealed record Fault(string Variable, string? Value, string? Expected)
 }
 
 public sealed class ResourceException(string app, IReadOnlyList<Fault> faults)
-    : InvalidOperationException($"app {app} cannot read its resources: {string.Join(", ", faults)}: start it with `zirbana exec {app} -- <command>`")
+    : InvalidOperationException($"app {app} cannot read its resources: {string.Join(", ", faults)}: start it with `zirbana exec app:{app} -- <command>`")
 {
     public string App { get; } = app;
 

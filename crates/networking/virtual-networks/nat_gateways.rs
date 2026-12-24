@@ -133,7 +133,7 @@ impl NatGateways {
         unchanged(self.0.provider(), &known.name, current, |current| current == known || current.state == NatState::Deleting)
     }
 
-    fn refused(&self, known: &NatGateway, reason: &'static str) -> ProviderError { ProviderError::configuration(self.0.provider(), &known.name, reason) }
+    fn refused(&self, known: &NatGateway, reason: &'static str) -> ProviderError { self.0.provider().refuse(&known.name, reason) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

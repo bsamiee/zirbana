@@ -130,7 +130,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
     let bound = processors()?;
     let accounts = Accounts::new(&held.names, native);
     let machines = named.machines.iter().filter(|machine| machine.uses_ssh()).map(|machine| (machine.id.name(), machine)).collect::<BTreeMap<_, _>>();
-    let connections = Connections::new(&project, named, &accounts, &held.names);
+    let connections = Connections::new(&host.home, &project, named, &accounts, &held.names);
     let engines = gathered(required.into_iter().map(|name| (name, ())), bound, async |name, ()| {
         let machine = machines.get(name).ok_or_else(|| RestoreError::MissingMachine(name.clone()))?;
         let connection = server::observe(&connections, machine, &state).await?.connected(name)?;

@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 export type IncusEndpoint = {
     readonly unix: string;
@@ -27,8 +27,9 @@ export type IncusMachine = {
 /** Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing. */
 function machine(options: IncusMachine): {
     readonly "incus.machine": IncusMachine;
-} {
-    return written("Capacity", { "incus.machine": { ...options } });
+};
+function machine(...stated: unknown[]): unknown {
+    return build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, stated);
 }
 
 export const incus: { readonly machine: typeof machine } = { machine };

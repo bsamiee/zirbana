@@ -1,88 +1,75 @@
-use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use itertools::Itertools;
+use futures::future::join;
 use jiff::Timestamp;
 use serde::Deserialize;
-use zirbana_accounts::digitalocean::Client;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::digitalocean::Team;
+use zirbana_costs::prices::Product;
+use zirbana_costs::prices::digitalocean::skus;
 
-use super::{Offer, OfferProvider, not_offered};
+use super::{Catalog, Offer, Terms};
+use crate::servers::Engine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Offers {
-    pub client: Client,
-    pub region: String,
-    pub at: Timestamp,
-}
-
 #[async_trait]
-impl OfferProvider for Offers {
-    async fn list(&self, size: &str, _: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
-        let Self { client, region, at } = self;
-        let response = client.get::<Catalog>(["databases", "options"], &[]).await?;
-        let missing = || not_offered(Provider::Digitalocean, size, region);
-        let postgres = response.options.and_then(|engines| engines.pg).filter(|engine| engine.regions.iter().any(|listed| listed == region)).ok_or_else(missing)?;
-        let support = postgres.layouts.iter().filter(|layout| layout.sizes.iter().any(|listed| listed == size)).map(|layout| layout.num_nodes.filter(|&nodes| nodes > 0).map(|nodes| nodes > 1));
-        let high_availability = support
-            .max_by_key(|outcome| match outcome {
-                Some(false) => 0,
-                None => 1,
-                Some(true) => 2,
-            })
-            .ok_or_else(missing)?;
-        let deadlines = response
-            .version_availability
-            .and_then(|engines| engines.pg)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let release = row.release?;
-                Some([row.end_of_availability, row.end_of_life].into_iter().flatten().map(move |end| (release.clone(), end)))
-            })
-            .flatten()
-            .into_group_map();
-        let availability = postgres.versions.into_iter().map(|version| {
-            let ends = deadlines.get(&version).into_iter().flatten().map(|end| end.parse::<Timestamp>());
-            let (valid, invalid): (Vec<_>, Vec<_>) = ends.partition_result();
-            match invalid.as_slice() {
-                [] => Ok(valid.into_iter().all(|end| *at < end).then_some(version)),
-                reasons => Err(format!("PostgreSQL {version} has unreadable availability: {}", reasons.iter().format(", "))),
-            }
-        });
-        let (available, mut warnings): (Vec<_>, Vec<_>) = availability.partition_result();
-        warnings.extend(high_availability.is_none().then(|| format!("High availability support is unreported for {size}")));
-        Ok(Offer { versions: available.into_iter().flatten().collect(), high_availability, warnings, ..Offer::default() })
+impl Catalog for Team {
+    fn engines(&self) -> &'static [Engine] { &[Engine::Postgres, Engine::Valkey] }
+
+    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
+        let (region, size) = (self.region()?, terms.size);
+        let group = match terms.engine {
+            Engine::Postgres => "pg",
+            Engine::Valkey => "valkey",
+        };
+        let (response, listing) = join(self.client.get::<Listed>(["databases", "options"], &[]), skus(&self.client, &[group])).await;
+        let Listed { mut options, version_availability } = response?;
+        let Some(offered) = options.remove(group).filter(|engine| engine.regions.iter().any(|listed| listed == region)) else { return Ok(None) };
+        let nodes = offered.layouts.iter().filter(|layout| layout.sizes.iter().any(|listed| listed == size)).map(|layout| layout.num_nodes).collect::<Vec<_>>();
+        if nodes.is_empty() {
+            return Ok(None);
+        }
+        let ended = version_availability.get(group).into_iter().flatten().flatten();
+        let ended = ended.filter(|row| [row.end_of_availability, row.end_of_life].into_iter().flatten().any(|end| end <= terms.at)).filter_map(|row| row.release.as_ref()).collect::<BTreeSet<_>>();
+        let (prices, warnings) = listing.quote(size, |product| is_priced_by(size, product));
+        Ok(Some(Offer {
+            engine: terms.engine,
+            versions: offered.versions.into_iter().filter(|version| !ended.contains(version)).collect(),
+            high_availability: if nodes.iter().flatten().any(|&count| count > 1) { Some(true) } else { nodes.iter().all(Option::is_some).then_some(false) },
+            prices,
+            warnings,
+            ..
+        }))
     }
 }
 
-#[derive(Deserialize)]
-struct Catalog {
-    options: Option<Engines<Engine>>,
-    version_availability: Option<Engines<Vec<Version>>>,
+fn is_priced_by(size: &str, product: &Product) -> bool {
+    let count = |unit: &str| size.split('-').find_map(|part| part.strip_suffix(unit)).unwrap_or_default();
+    let class = if matches!(size.split('-').nth(1), Some("s" | "amd" | "intel")) { "Shared" } else { "Dedicated" };
+    [("vcpu", count("vcpu")), ("memory_gb", count("gb")), ("cpu_type", class)].into_iter().all(|(name, value)| product.has(name, value))
 }
 
 #[derive(Deserialize)]
-struct Engines<T> {
-    pg: Option<T>,
-}
-
-#[derive(Deserialize)]
-struct Engine {
+struct Listed {
+    options: BTreeMap<String, Options>,
     #[serde(default)]
+    version_availability: BTreeMap<String, Option<Vec<Version>>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Options {
     regions: Vec<String>,
-    #[serde(default)]
     versions: Vec<String>,
-    #[serde(default)]
     layouts: Vec<Layout>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Layout {
     num_nodes: Option<u32>,
-    #[serde(default)]
     sizes: Vec<String>,
 }
 
@@ -90,6 +77,6 @@ struct Layout {
 struct Version {
     #[serde(rename = "version")]
     release: Option<String>,
-    end_of_availability: Option<String>,
-    end_of_life: Option<String>,
+    end_of_availability: Option<Timestamp>,
+    end_of_life: Option<Timestamp>,
 }

@@ -29,7 +29,7 @@ pub(crate) fn render(queries: &[Query<'_>]) -> Result<python::Tokens, QueryError
         let arguments = description.parameters.iter().enumerate().map(|(index, kind)| (format!("p{}", index + 1), parameter(kind))).collect::<Vec<_>>();
         let function = quote! {
             @staticmethod
-            def $(&name)($(for (key, kind) in &arguments join (, ) => $key: $(*kind))$(if !arguments.is_empty() { , / })) -> tuple[$(python::import("typing", "LiteralString")), tuple[$(if arguments.is_empty() { () } else { $(for (_, kind) in &arguments join (, ) => $(*kind)) })]]:
+            def $(&name)($(for (key, kind) in &arguments join (, ) => $key: $(*kind))$(if !arguments.is_empty() { , / })) -> tuple[LiteralString, tuple[$(if arguments.is_empty() { () } else { $(for (_, kind) in &arguments join (, ) => $(*kind)) })]]:
                 return $(quoted(statement.as_str())), ($(for (key, _) in &arguments join (, ) => $key)$(if arguments.len() == 1 { , }))
         };
         if database.insert(name.clone(), function).is_some() {

@@ -4,9 +4,10 @@ use std::process::Command;
 
 use itertools::Itertools;
 use semver::Version;
+use serde::{Deserialize, Deserializer, de};
 use zirbana_filesystem::Download;
 
-use crate::commands::Privilege;
+use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
@@ -23,7 +24,8 @@ pub const INSTALLER: Download<'static> = Download {
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Membership {
     Root,
     Effective,
@@ -40,8 +42,10 @@ pub enum Change {
     Reconnect,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Installation {
+    #[serde(deserialize_with = "release")]
     pub release: Option<Version>,
     pub reachable: bool,
     pub cli: bool,
@@ -52,86 +56,35 @@ pub struct Installation {
 impl Installation {
     pub async fn observe(machine: &Machine, group: &str) -> Result<Self, MachineError> {
         const STATUS: &str = r#"
-            export LC_ALL=C PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
-            uid=$(id -u) || exit $?
-            membership=root
-            if [ "$uid" != 0 ]; then
-                groups=$(id -nG) || exit $?
-                case " $groups " in
-                    *" $1 "*) membership=active;;
-                    *)
-                        configured=$(id -nG -- "$2") || exit $?
-                        case " $configured " in *" $1 "*) membership=pending;; *) membership=missing;; esac
-                        ;;
-                esac
-            fi
+            group=$1 login=$2
+            holds() { names=$(id -nG "$@") || exit $?; case " $names " in *" $group "*) ;; *) return 1;; esac; }
+            if test "$(id -u)" = 0; then membership=root
+            elif holds; then membership=effective
+            elif holds -- "$login"; then membership=next-login
+            else membership=absent; fi
             service() {
-                if [ -d /run/systemd/system ]; then
-                    case "$(systemctl is-active docker.service 2>/dev/null)" in
-                        active) return 0;;
-                        inactive) systemctl is-active --quiet docker.socket;;
-                        *) return 1;;
-                    esac
-                elif command -v rc-service >/dev/null 2>&1; then
-                    rc-service docker status
+                if test -d /run/systemd/system; then
+                    case $(systemctl is-active docker.service) in active) ;; inactive) systemctl is-active --quiet docker.socket;; *) return 1;; esac
                 else
-                    return 1
+                    rc-service docker status
                 fi
             }
-            service >/dev/null 2>&1 &
-            manager=$!
-            cli=0 reachable=0 release=
-            if command -v docker >/dev/null 2>&1; then
-                cli=1
-                release=$(docker version --format '{{.Server.Version}}' 2>/dev/null) && reachable=1
-            fi
-            if [ "$reachable" = 0 ]; then
+            active=false cli=false reachable=false release=
+            service >/dev/null 2>&1 && active=true
+            command -v docker >/dev/null 2>&1 && cli=true
+            if release=$(docker version --format '{{.Server.Version}}' 2>/dev/null) && test -n "$release"; then
+                reachable=true
+            elif command -v dockerd >/dev/null 2>&1; then
+                release=$(dockerd --version) || exit $?
+                release=${release#Docker version }
+                release=${release%%,*}
+            else
                 release=
-                if command -v dockerd >/dev/null 2>&1; then
-                    release=$(dockerd --version) || exit $?
-                    release=${release#Docker version }
-                    release=${release%%,*}
-                fi
             fi
-            active=0
-            wait "$manager" && active=1
-            printf '%s\0' "$release" "$reachable" "$cli" "$active" "$membership"
+            printf '{"release":"%s","reachable":%s,"cli":%s,"serviceActive":%s,"membership":"%s"}' "$release" "$reachable" "$cli" "$active" "$membership"
         "#;
-        let reply = machine.exec(["sh", "-c", STATUS, "sh", group, &machine.user().await?], &[], Privilege::User).await?;
-        let field = "Docker daemon and login state";
-        let malformed = || machine.malformed(field, None);
-        let text = str::from_utf8(&reply).map_err(|source| machine.malformed(field, Some(Box::new(source))))?;
-        let mut fields = text.strip_suffix('\0').ok_or_else(malformed)?.split('\0');
-        let [release, reachable, cli, active, membership] = fields.next_chunk().map_err(|_| malformed())?;
-        fields.next().is_none().ok_or_else(malformed)?;
-        let flag = |value| match value {
-            "1" => Ok(true),
-            "0" => Ok(false),
-            _ => Err(malformed()),
-        };
-        let reachable = flag(reachable)?;
-        let release = match release.trim_ascii().trim_start_matches('v') {
-            "" if !reachable => None,
-            raw => Some(
-                Version::parse(raw)
-                    .or_else(|original| match raw.split_once('~') {
-                        Some((head, tail)) => {
-                            let separator = if head.contains(['-', '+']) { '.' } else { '-' };
-                            Version::parse(&format!("{head}{separator}{}", tail.replace('~', ".")))
-                        }
-                        None => Err(original),
-                    })
-                    .map_err(|source| machine.malformed(format!("Docker daemon release `{raw}`"), Some(Box::new(source))))?,
-            ),
-        };
-        let membership = match membership {
-            "root" => Ok(Membership::Root),
-            "active" => Ok(Membership::Effective),
-            "pending" => Ok(Membership::NextLogin),
-            "missing" => Ok(Membership::Absent),
-            _ => Err(malformed()),
-        }?;
-        Ok(Self { release, reachable, cli: flag(cli)?, service_active: flag(active)?, membership })
+        let reply = machine.exec(shell(STATUS, [group, &machine.user().await?]), &[], Privilege::User).await?;
+        machine.decode("Docker daemon and login state", &reply)
     }
 
     #[must_use]
@@ -154,6 +107,11 @@ pub struct PreparationError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn release<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Version>, D::Error> {
+    let stated = String::deserialize(deserializer)?.trim_ascii().trim_start_matches('v').replacen('~', "-", 1).replace('~', ".");
+    (!stated.is_empty()).then(|| stated.parse().map_err(de::Error::custom)).transpose()
+}
+
 pub async fn prepare<E: core::error::Error + Send + Sync + 'static>(
     machine: &mut Machine,
     changes: &[Change],
@@ -161,32 +119,22 @@ pub async fn prepare<E: core::error::Error + Send + Sync + 'static>(
     group: &str,
     mut installer: impl AsyncFnMut() -> Result<Vec<u8>, E>,
 ) -> Result<(), PreparationError> {
-    const START: &str = r#"
-        export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
-        if [ -d /run/systemd/system ]; then
-            exec systemctl enable --now docker.service
-        elif command -v rc-service >/dev/null 2>&1; then
-            rc-update add docker default && exec rc-service docker start
-        fi
+    const START: &str = r"
+        test ! -d /run/systemd/system || exec systemctl enable --now docker.service
+        if command -v rc-service >/dev/null 2>&1; then rc-update add docker default && exec rc-service docker start; fi
         printf '%s\n' 'Docker needs a running service or a supported service manager' >&2
         exit 1
-    "#;
-    const JOIN: &str = r#"
-        export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
-        if command -v usermod >/dev/null 2>&1; then
-            exec usermod -aG "$1" "$2"
-        fi
-        exec addgroup "$2" "$1"
-    "#;
+    ";
+    const JOIN: &str = r#"if command -v usermod >/dev/null 2>&1; then exec usermod -aG "$1" "$2"; else exec addgroup "$2" "$1"; fi"#;
     for (index, &change) in changes.iter().enumerate() {
         async {
             match change {
                 Change::Install => {
-                    let script = installer().await.map_err(|source| machine.failed(format!("fetch Docker installer for {minimum}"), Some(Box::new(source))))?;
-                    machine.install_packages(&["sh", "-s", "--", "--version", &minimum.to_string()], &script).await?;
+                    let script = installer().await.map_err(|source| machine.failed(format!("fetch Docker installer for {minimum}"), Some(source.into())))?;
+                    machine.install_packages(&shell(r#"exec sh -s -- --version "$1""#, [minimum.to_string()]), &script).await?;
                 }
-                Change::Start => drop(machine.exec(["sh", "-c", START], &[], Privilege::Root).await?),
-                Change::AddToGroup => drop(machine.exec(["sh", "-c", JOIN, "sh", group, &machine.user().await?], &[], Privilege::Root).await?),
+                Change::Start => drop(machine.exec(shell(START, [""; 0]), &[], Privilege::Root).await?),
+                Change::AddToGroup => drop(machine.exec(shell(JOIN, [group, &machine.user().await?]), &[], Privilege::Root).await?),
                 Change::Reconnect => *machine = machine.reconnect().await?,
             }
             Ok::<(), MachineError>(())

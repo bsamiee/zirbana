@@ -2,8 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
-use crate::reference::{Origin, ResourceOptions, ZoneId};
-use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,25 +41,7 @@ pub struct CloudSql {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "GoogleDnsZone", description = "Cloud DNS managed zone. State the managed zone name or ID in the project as `existing` or `adopt`.")]
-pub struct DnsZone {
-    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
-    pub id: ZoneId,
+#[schemars(rename = "Google")]
+pub struct Zone {
     pub project: String,
-    pub credential: Option<VariableName>,
-    #[serde(flatten)]
-    pub origin: Origin,
-    #[serde(flatten)]
-    pub options: ResourceOptions,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "GoogleStorage", description = "Existing Google Cloud Storage bucket for remote state.")]
-pub struct Storage {
-    #[schemars(description = "Globally unique bucket name.")]
-    pub bucket: String,
-    #[schemars(description = "Credential variable prefix for Google Cloud.")]
-    pub credential: Option<VariableName>,
 }

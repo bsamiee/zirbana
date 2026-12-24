@@ -1,6 +1,6 @@
 use core::assert_matches;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use bollard::errors::Error;
@@ -8,7 +8,7 @@ use bollard::models::ContainerStatsResponse;
 use opentelemetry_proto::tonic::common::v1::any_value;
 use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
 use serde_json::{Value, json};
-use tiny_http::{Method, Response, Server};
+use tiny_http::{Response, Server};
 use tokio::time::Instant;
 use zirbana_docker::statistics::{ContainerState, ContainerUsage, Measurements, SampleError};
 use zirbana_docker::{Docker, Host};
@@ -41,17 +41,14 @@ fn sampled(container: Option<&ContainerState>) -> Result<Measurements, Box<dyn c
             "throttling_data": {"periods": 6, "throttled_periods": 2, "throttled_time": 302_000}
         },
         "precpu_stats": {"cpu_usage":{"total_usage": 2_000_000_123_u64, "usage_in_usermode": 1_000_000_123_u64, "usage_in_kernelmode": 1_000_000_000_u64}},
-        "memory_stats": {"usage": 2048, "limit": 8_589_934_592_u64, "failcnt": 7, "stats": {
-            "total_inactive_file": 256, "inactive_file": 1, "total_rss": 1023, "anon": 719, "total_pgfault": 91, "pgfault": 87, "total_pgmajfault": 4, "pgmajfault": 2
-        }},
+        "memory_stats": {"usage": 2048, "limit": 8_589_934_592_u64, "failcnt": 7, "stats": {"inactive_file": 256, "anon": 1023, "pgfault": 91, "pgmajfault": 4}},
         "networks": {"eth0": {"rx_bytes": 1935, "tx_errors": 0}, "eth1": {"tx_bytes": 55, "rx_dropped": 3}},
         "blkio_stats": {
             "io_service_bytes_recursive": [{"major": 8, "minor": 1, "op": "Read", "value": 12_288}, {"major": 8, "minor": 1, "op": "Write", "value": 8192},
-                {"major": 8, "minor": 1, "op": "Total", "value": 20_480}, {"major": 253, "minor": 0, "op": "read", "value": 0}],
-            "io_serviced_recursive": [{"major": 8, "minor": 1, "op": "Read", "value": 8}]
+                {"major": 8, "minor": 1, "op": "Total", "value": 20_480}, {"major": 253, "minor": 0, "op": "read", "value": 0}]
         }
     }))?;
-    Measurements::new(frame, container)?.ok_or_else(|| "Docker supplied a timestamped sample".into())
+    Measurements::new(frame, container, None)?.ok_or_else(|| "Docker supplied a timestamped sample".into())
 }
 
 fn exported(observation: &ContainerUsage, name: &str) -> Result<Vec<Point>, Unexpected> {
@@ -90,7 +87,10 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
     assert_eq!((container.cpu_limit, container.memory_limit_bytes, container.task_limit), (Some(1.5), Some(4096), None));
     let active = sampled(Some(&container))?;
     assert_eq!(active.time, "2026-12-19T11:08:00.123456789Z".parse::<jiff::Timestamp>()?);
-    assert_eq!((active.cpu_total_ns, active.cpu_user_ns, active.cpu_system_ns, active.total_cores), (Some(3_500_000_123), Some(2_000_000_123), Some(1_500_000_000), Some(0.75)));
+    assert_eq!(
+        (active.cpu.total_usage, active.cpu.usage_in_usermode, active.cpu.usage_in_kernelmode, active.cores.map(|cores| cores.total)),
+        (Some(3_500_000_123), Some(2_000_000_123), Some(1_500_000_000), Some(0.75))
+    );
     assert_eq!(
         (active.working_set_bytes, active.rss_bytes, active.memory_limit_hits, active.minor_faults, active.major_faults, active.tasks),
         (Some(1792), Some(1023), Some(7), Some(87), Some(4), None)
@@ -113,7 +113,6 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
             count(&[("system.device", "253:0"), ("disk.io.direction", "read")], 0, started),
         ])
     );
-    assert_eq!(exported(&observation, "container.disk.operations"), Ok(vec![count(&[("system.device", "8:1"), ("disk.io.direction", "read")], 8, started)]));
     assert_eq!(
         exported(&observation, "container.network.io"),
         Ok(vec![count(&[("network.interface.name", "eth0"), ("network.io.direction", "receive")], 1935, 0), count(&[("network.interface.name", "eth1"), ("network.io.direction", "transmit")], 55, 0)])
@@ -126,9 +125,9 @@ fn a_restart_invalidates_the_cpu_window_and_a_shared_namespace_owns_no_interface
     let restarted = inspected(&json!({"Status": "running", "StartedAt": "2026-12-19T11:07:59Z"}), &json!({"NetworkMode": "container:96fc588427be", "CpuQuota": 400_000, "CpusetCpus": "1,3-4"}))?;
     assert_eq!(restarted.cpu_limit, Some(3.0));
     let reset = sampled(Some(&restarted))?;
-    assert_eq!((reset.cpu_total_ns, reset.cores_since, reset.total_cores, reset.networks), (Some(3_500_000_123), None, None, None));
+    assert_eq!((reset.cpu.total_usage, reset.cores, reset.networks), (Some(3_500_000_123), None, None));
     let uninspected = sampled(None)?;
-    assert_eq!((uninspected.cpu_total_ns, uninspected.total_cores, uninspected.networks), (Some(3_500_000_123), None, None));
+    assert_eq!((uninspected.cpu.total_usage, uninspected.cores, uninspected.networks), (Some(3_500_000_123), None, None));
 
     let partial = Measurements::new(
         serde_path_to_error::deserialize(json!({
@@ -138,12 +137,10 @@ fn a_restart_invalidates_the_cpu_window_and_a_shared_namespace_owns_no_interface
             "blkio_stats": {"io_service_bytes_recursive": []}
         }))?,
         None,
+        None,
     )?
     .ok_or("Docker supplied a timestamped partial sample")?;
-    assert_eq!(
-        (partial.cpu_total_ns, partial.cpu_user_ns, partial.working_set_bytes, partial.throttling, partial.disk_bytes, partial.disk_operations),
-        (Some(0), None, Some(512), None, Some(vec![]), None)
-    );
+    assert_eq!((partial.cpu.total_usage, partial.cpu.usage_in_usermode, partial.working_set_bytes, partial.throttling, partial.disk_bytes), (Some(0), None, Some(512), None, Some(vec![])));
     Ok(())
 }
 
@@ -155,56 +152,39 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
     let docker = Docker::connect(Host::socket(&socket))?;
     let deadline = Duration::from_secs(8);
     let sampler = tokio::task::spawn_blocking(move || {
-        let replies = [
-            (500, r#"{"message":"cgroup collector stalled"}"#),
-            (200, r#"{"State":{"Status":"exited","ExitCode":27}}"#),
-            (200, concat!(r#"{"read":"2026-12-19T11:08:00Z","cpu_stats":{"cpu_usage":{"total_usage":421}}}"#, "\n")),
-            (404, r#"{"message":"container removed during observation"}"#),
-        ];
-        replies
-            .into_iter()
-            .map(|(status, body)| {
-                let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next sample operation"))?;
-                let observed = (request.method().clone(), request.url().to_owned());
-                request.respond(Response::from_string(body).with_status_code(status))?;
-                Ok(observed)
-            })
-            .collect::<io::Result<Vec<_>>>()
+        let replies = BTreeMap::from([
+            ("/v1.57/containers/collector-exited/stats", (500, r#"{"message":"cgroup collector stalled"}"#)),
+            ("/v1.57/containers/collector-exited/json", (200, r#"{"State":{"Status":"exited","ExitCode":27}}"#)),
+            ("/v1.57/containers/collector-retired/stats", (200, concat!(r#"{"read":"2026-12-19T11:08:00Z","cpu_stats":{"cpu_usage":{"total_usage":421}}}"#, "\n"))),
+            ("/v1.57/containers/collector-retired/json", (404, r#"{"message":"container removed during observation"}"#)),
+        ]);
+        let answered = core::iter::repeat_with(|| {
+            let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next sample operation"))?;
+            let path = request.url().split('?').next().unwrap_or_default().to_owned();
+            let (status, body) = replies.get(path.as_str()).copied().ok_or_else(|| io::Error::other(format!("{} {path}", request.method())))?;
+            request.respond(Response::from_string(body).with_status_code(status))?;
+            Ok(path)
+        });
+        answered.take(replies.len()).collect::<io::Result<BTreeSet<_>>>()
     });
     let sampler_calls = async {
-        let exited = docker.statistics("collector-exited", Instant::now() + deadline).await;
-        let retired = docker.statistics("collector-retired", Instant::now() + deadline).await;
+        let exited = docker.statistics("collector-exited", None, Instant::now() + deadline).await;
+        let retired = docker.statistics("collector-retired", None, Instant::now() + deadline).await;
         (exited, retired)
     };
     let ((exited, retired), observed) = tokio::join!(sampler_calls, sampler);
-    let observed = observed??;
-    let endpoints = observed
-        .iter()
-        .map(|(method, url)| {
-            let path = url.split('?').next().and_then(|path| path.split_once("/containers/")).map(|(_, container)| container);
-            (method, path)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        endpoints,
-        [
-            (&Method::Get, Some("collector-exited/stats")),
-            (&Method::Get, Some("collector-exited/json")),
-            (&Method::Get, Some("collector-retired/stats")),
-            (&Method::Get, Some("collector-retired/json"))
-        ]
-    );
+    assert_eq!(observed??.len(), 4, "each sample asks once for statistics and once for the state");
     assert_matches!(exited.sample, Err(SampleError::Docker(Error::DockerResponseServerError { status_code: 500, message })) if message == "cgroup collector stalled");
     assert_eq!(exited.container?.exit_code, Some(27));
     assert_matches!(retired.container, Err(SampleError::Docker(Error::DockerResponseServerError { status_code: 404, message })) if message == "container removed during observation");
     let sample = retired.sample?.ok_or("the sample preceded removal")?;
-    assert_eq!((sample.cpu_total_ns, sample.cores_since, sample.total_cores), (Some(421), None, None));
+    assert_eq!((sample.cpu.total_usage, sample.cores), (Some(421), None));
     Ok(())
 }
 
 #[test]
 fn a_stopped_container_retains_its_exit_and_health_without_fake_resource_measurements() -> Result<(), Box<dyn core::error::Error>> {
-    let blank = |container| Measurements::new(ContainerStatsResponse { read: Some("0001-01-01T00:00:00Z".to_owned()), ..ContainerStatsResponse::default() }, container);
+    let blank = |container| Measurements::new(ContainerStatsResponse { read: Some("0001-01-01T00:00:00Z".to_owned()), ..ContainerStatsResponse::default() }, container, None);
     let exited = inspected(
         &json!({"Status": "exited", "StartedAt": "2026-12-19T11:00:00Z", "FinishedAt": "2026-12-19T11:07:00Z", "ExitCode": 137, "OOMKilled": true, "Health": {"Status": "unhealthy", "FailingStreak": 5}}),
         &json!({"Memory": 4096, "NetworkMode": "host"}),

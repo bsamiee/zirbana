@@ -265,7 +265,6 @@ pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&
 
 pub(crate) fn check(environment_at: &Site, environment: &Environment, apps: &[App]) -> Vec<Refusal> {
     let list = environment_at.key("networks");
-    let machines = &index(environment.machines.iter().map(|machine| (&machine.id, machine)));
     let topology = &index(environment.networks.iter().map(|network| (&network.id, network)));
     let peered = environment.networks.iter().enumerate().flat_map(|(position, network)| {
         let peers = list.index(position).key("peers");
@@ -284,7 +283,7 @@ pub(crate) fn check(environment_at: &Site, environment: &Environment, apps: &[Ap
             peer_faults(network, peer, topology).into_iter().map(move |reason| at.clone().refuse(reason)).collect_vec()
         });
         let unowned = (network.provider.is_none() && network.origin != Origin::Create).then(|| root.key("provider").refuse("a native network ID needs the provider that issued it"));
-        let members = network.subnets.iter().enumerate().flat_map(|(index, subnet)| check_subnet(network, subnet, &root.key("subnets").index(index), machines));
+        let members = network.subnets.iter().enumerate().flat_map(|(index, subnet)| check_subnet(environment, network, subnet, &root.key("subnets").index(index)));
         unowned.into_iter().chain(spelled).chain(disjoint(&blocks)).chain(disjoint(&subnets)).chain(peers).chain(members).collect_vec()
     });
     check_operators(environment_at, environment, ingress).into_iter().chain(networks).chain(peered).collect()
@@ -318,18 +317,14 @@ fn peer_faults(network: &Vpc, peer: &Id<{ Kind::Network }>, topology: &BTreeMap<
         .collect()
 }
 
-fn check_subnet(network: &Vpc, subnet: &Subnet, root: &Site, machines: &BTreeMap<&Id<{ Kind::Machine }>, Option<&Machine>>) -> Vec<Refusal> {
+fn check_subnet(environment: &Environment, network: &Vpc, subnet: &Subnet, root: &Site) -> Vec<Refusal> {
     let Subnet { cidr, machines: members, routes, nat, .. } = subnet;
     let provider = network.provider.as_ref();
     let covered = network.blocks.iter().any(|block| block.trunc().contains(&cidr.trunc()));
     let outside = (!covered).then(|| root.key("cidr").refuse(format!("`{cidr}` is outside the blocks of `{}`", network.id)));
     let unknown = members.iter().enumerate().filter_map(|(index, id)| {
-        let reason = match machines.get(id) {
-            None => format!("`{id}` is not declared"),
-            Some(Some(machine)) if provider.is_some_and(|provider| !provider.hosts(&machine.capacity)) => format!("`{id}` is at another provider, account or region than `{}`", network.id),
-            Some(_) => return None,
-        };
-        Some(root.key("machines").index(index).refuse(reason))
+        let apart = |machine: &Machine| provider.is_some_and(|provider| !provider.hosts(&machine.capacity)).then(|| format!("`{id}` is at another provider, account or region than `{}`", network.id));
+        Some(root.key("machines").index(index).refuse(environment.absent(id).or_else(|| apart(environment.machine(id)?))?))
     });
     let destinations = root.key("routes");
     let routed = routes.iter().enumerate().flat_map(|(index, StaticRoute { to, via })| {

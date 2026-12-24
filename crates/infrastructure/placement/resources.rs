@@ -3,6 +3,7 @@ use core::num::NonZero;
 
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeMap, NEVec};
+use serde::Serialize;
 use zirbana::app::App;
 use zirbana::app::process::{Probe, Process, Ready, Restart, Start, Supervision, Trigger};
 use zirbana::app::source::Source;
@@ -39,7 +40,7 @@ pub struct Resources<M = (), P = ServiceEngine> {
     pub instances: Vec<Instance<P>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub process: ProcessReference,
     pub entry: Option<NEVec<String>>,
@@ -48,6 +49,7 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub memory: Option<Size>,
     pub cpus: Option<NonZero<u16>>,
     pub gpus: Option<NonZero<u16>>,
+    #[serde(rename = "run")]
     pub trigger: Trigger,
     pub on: Assignment,
     pub keep: Supervision<Start, Restart, NonZero<u16>>,

@@ -1,22 +1,24 @@
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use bytesize::MIB;
 use futures::future;
 use itertools::Itertools;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
-use zirbana_accounts::hostinger::Client;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::hostinger::{Client, cents};
+use zirbana_accounts::{ProviderError, Scope};
+use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
 
-use super::{Availability, Charge, Location, LocationKind, Offer, Period, Price, PriceScope, Storage};
+use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
-use crate::machines::hostinger::Machines;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Hostinger;
+use crate::machines::Size;
+use crate::machines::hostinger::{Account, PROVIDER};
+use crate::quotas::Allowance;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,7 +26,7 @@ const PROVIDER: Provider = Provider::Hostinger;
 pub(crate) struct Plan {
     pub(crate) id: Option<String>,
     pub(crate) name: Option<String>,
-    metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    metadata: Option<Map<String, Value>>,
     prices: Option<Vec<PlanPrice>>,
 }
 
@@ -33,8 +35,10 @@ pub(crate) struct Plan {
 struct PlanPrice {
     id: Option<String>,
     currency: Option<String>,
-    price: Option<i64>,
-    first_period_price: Option<i64>,
+    #[serde(default, deserialize_with = "cents")]
+    price: Option<Decimal>,
+    #[serde(default, deserialize_with = "cents")]
+    first_period_price: Option<Decimal>,
     period: Option<u32>,
     #[serde_as(as = "DefaultOnError")]
     #[serde(default)]
@@ -50,94 +54,65 @@ struct DataCenter {
 impl PlanPrice {
     fn price(self) -> Option<Price> {
         let period = self.period_unit?;
-        let first_amount = match self.first_period_price {
-            Some(amount) if amount >= 0 => Some(Decimal::new(amount, 2)),
-            Some(_) => return None,
-            None => None,
-        };
         Some(Price {
-            product: self.id.filter(|id| !id.trim().is_empty())?,
+            product: self.id?,
             scope: PriceScope::Account,
-            currency: self.currency.filter(|currency| !currency.trim().is_empty())?,
-            amount: Decimal::new(self.price.filter(|amount| *amount >= 0)?, 2),
+            currency: self.currency?,
+            amount: self.price?,
             charge: Charge::Prepaid,
             period,
-            count: match period {
-                Period::Once => 1,
-                _ => self.period.filter(|count| *count > 0)?,
-            },
-            first_amount,
+            count: if period == Period::Once { 1 } else { self.period? },
+            first_amount: self.first_period_price,
+            ..
         })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(machines: &Machines) -> Result<Offer, ProviderError> {
-    let client = &machines.client;
-    let (items, centers) = future::join(plans(client), client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
-    let plan = find_plan(items?, &machines.plan)?;
-    let locate = |id: NonZero<u64>, country, availability| Location { kind: LocationKind::DataCenter { country }, id: id.to_string(), availability };
-    let listed = |center: &DataCenter| locate(center.id, center.location.clone().filter(|country| !country.trim().is_empty()), Availability::Unknown);
-    let locations = match (machines.data_center, centers.as_ref()) {
-        (Some(id), Ok(centers)) => [centers.iter().find(|center| center.id == id).map_or_else(|| locate(id, None, Availability::Unavailable), listed)].into(),
-        (Some(id), Err(_)) => [locate(id, None, Availability::Unknown)].into(),
-        (None, Ok(centers)) => centers.iter().map(listed).collect(),
-        (None, Err(_)) => BTreeSet::new(),
-    };
-    let (prices, mut price_warnings): (Vec<_>, Vec<_>) = plan
-        .prices
-        .into_iter()
-        .flatten()
-        .map(|price| {
-            let product = price.id.clone();
-            price.price().ok_or_else(|| incomplete_price(product.as_deref().filter(|id| !id.trim().is_empty()).unwrap_or(&machines.plan)))
-        })
-        .partition_result();
-    let spec = |name| {
-        let field = plan.metadata.as_ref()?.get(name)?;
-        field.as_u64().or_else(|| field.as_str()?.trim().parse().ok()).filter(|count| *count > 0)
-    };
-    let vcpus = spec("cpus").and_then(|cpus| cpus.try_into().ok());
-    let memory_bytes = spec("memory").and_then(|mib| mib.checked_mul(MIB));
-    let architectures = plan
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("architecture"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|arch| !arch.is_empty())
-        .map(architecture)
-        .into_iter()
-        .collect();
-    let storage = spec("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included);
-    let warnings = centers.err().map(|error| error.to_string()).into_iter().collect();
-    price_warnings.extend((prices.is_empty() && price_warnings.is_empty()).then(|| "The Hostinger billing catalog did not report a price for this plan".to_owned()));
-    Ok(Offer { hardware: Hardware { vcpus, memory_bytes, architectures, ..Hardware::default() }, storage, locations, prices, warnings, price_warnings, ..Offer::new(PROVIDER, machines.plan.clone()) })
+impl Allowance for Account {}
+
+#[async_trait]
+impl Catalog for Account {
+    async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
+        let name = size.map(|size| size.name(PROVIDER)).transpose()?;
+        let (plans, centers) = future::join(plans(&self.client), self.client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
+        let warnings = centers.as_ref().err().map(ToString::to_string).into_iter().collect::<Vec<_>>();
+        let selected = self.location().region.as_ref();
+        let listed = centers.as_deref().unwrap_or_default().iter().filter(|center| selected.is_none_or(|id| center.id.to_string() == *id));
+        let listed = listed.map(|center| (center.id.to_string(), center.location.clone(), Availability::Unknown)).collect::<Vec<_>>();
+        let unlisted = selected.filter(|_| listed.is_empty()).map(|id| (id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
+        let locations = listed.into_iter().chain(unlisted).map(|(id, country, availability)| Location { kind: LocationKind::DataCenter { country }, id, availability }).collect::<BTreeSet<_>>();
+        let sold = plans?.into_iter().filter(|plan| plan.id.is_some() && name.is_none_or(|name| plan.id.as_deref() == Some(name)));
+        Ok(sold.map(|plan| Offer { locations: locations.clone(), warnings: warnings.clone(), ..plan.offer() }).collect())
+    }
+}
+
+impl Plan {
+    fn offer(self) -> Offer {
+        let name = self.id.unwrap_or_default();
+        let quoted = self.prices.into_iter().flatten().map(|price| price.price().ok_or_else(|| format!("The billing catalog holds an incomplete price for {name}")));
+        let (prices, incomplete): (Vec<_>, Vec<_>) = quoted.partition_result();
+        let unpriced = (prices.is_empty() && incomplete.is_empty()).then(|| format!("The billing catalog names no price for {name}"));
+        let stated = |field: &str| self.metadata.as_ref()?.get(field);
+        let count = |field: &str| stated(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
+        Offer {
+            provider: PROVIDER,
+            name,
+            hardware: Hardware { architectures: stated("architecture").and_then(Value::as_str).map(architecture).into_iter().collect(), ..Hardware::sized(count("cpus"), count("memory")) },
+            storage: count("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included),
+            locations: BTreeSet::new(),
+            prices,
+            price_warnings: incomplete.into_iter().chain(unpriced).collect(),
+            ..
+        }
+    }
 }
 
 pub(crate) async fn plans(client: &Client) -> Result<Vec<Plan>, ProviderError> { client.get(["billing", "v1", "catalog"], &[("category", "VPS")]).await }
 
 pub(crate) async fn price(client: &Client, name: &str, price: &str) -> Result<Price, ProviderError> {
-    find_plan(plans(client).await?, name)?
-        .prices
-        .into_iter()
-        .flatten()
-        .filter(|item| item.id.as_deref() == Some(price))
-        .at_most_one()
-        .map_err(|_| ProviderError::ambiguous(PROVIDER, format!("price {price} for VPS plan {name}")))?
-        .ok_or_else(|| ProviderError::configuration(PROVIDER, price, "the VPS catalog does not list it"))?
-        .price()
-        .ok_or_else(|| ProviderError::configuration(PROVIDER, name, "the billing catalog has no complete price"))
+    let sold = plans(client).await?.into_iter().filter(|plan| plan.id.as_deref() == Some(name)).flat_map(|plan| plan.prices.into_iter().flatten());
+    let listed = PROVIDER.unique(format_args!("price {price} for VPS plan {name}"), sold.filter(|item| item.id.as_deref() == Some(price)))?;
+    listed.and_then(PlanPrice::price).ok_or_else(|| PROVIDER.refuse(price, "the VPS catalog lists no complete price of this plan under that name"))
 }
-
-fn find_plan(items: Vec<Plan>, name: &str) -> Result<Plan, ProviderError> {
-    items
-        .into_iter()
-        .filter(|plan| plan.id.as_deref() == Some(name))
-        .at_most_one()
-        .map_err(|_| ProviderError::ambiguous(PROVIDER, format!("VPS plan {name}")))?
-        .ok_or_else(|| ProviderError::configuration(PROVIDER, name, "the VPS catalog does not list it"))
-}
-
-fn incomplete_price(product: &str) -> String { format!("The Hostinger billing catalog did not report a complete price for {product}") }

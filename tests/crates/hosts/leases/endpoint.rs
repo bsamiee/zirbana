@@ -33,7 +33,7 @@ async fn an_idle_server_serves_the_client_that_holds_its_lock_and_stops_once_the
     assert_matches!(timeout(WAITING, &mut serving).await, Err(_), "a client between its lock and its first hold keeps the server");
     let late = async {
         let mut client = endpoint.connect().await?.ok_or(LeaseError::Closed)?;
-        client.hold(&LeaseKey::try_new("catalog")?).await?;
+        client.hold(&LeaseKey::try_new("catalog")?, None).await?;
         drop(starting);
         tokio::time::sleep(WAITING).await;
         client.ping().await?;

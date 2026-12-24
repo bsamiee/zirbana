@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {children, compose, leading, linked, sole, version, without, written} from "#/values";
+import {build} from "#/values";
 
 /** Existing bucket located by name in the provider account. */
 export type AccountBucket = {
@@ -1028,7 +1028,7 @@ export type Store = {
 } | {
     readonly "backblaze.b2": AccountBucket;
 } | {
-    readonly "google.storage": import("#/providers/google").GoogleStorage;
+    readonly "google.storage": AccountBucket;
 } | {
     readonly "azure.blob": import("#/providers/azure").AzureBlob;
 } | {
@@ -1163,11 +1163,11 @@ export type Zone = {
 } | {
     readonly "digitalocean.zone": import("#/providers/digitalocean").DigitaloceanZone;
 } | {
-    readonly "aws.route53": import("#/providers/aws").Route53Zone;
+    readonly "aws.route53": import("#/providers/aws").AwsZone;
 } | {
-    readonly "google.dns": import("#/providers/google").GoogleDnsZone;
+    readonly "google.dns": import("#/providers/google").GoogleZone;
 } | {
-    readonly "azure.dns": import("#/providers/azure").AzureDnsZone;
+    readonly "azure.dns": import("#/providers/azure").AzureZone;
 } | {
     readonly externalZone: {
         /** Zone domain, serialized as `zone:<domain>`. */
@@ -1178,8 +1178,9 @@ export type Zone = {
 export type ProcessHandle = Process & import("#/values").Referenced;
 
 /** @param email Contact address for the ACME account. */
-export function acme(email: string, options: Omit<Acme, "email"> = {}): Acme {
-    return written("acme", { ...options, email });
+export function acme(email: string, options?: Omit<Acme, "email">): Acme;
+export function acme(...stated: unknown[]): unknown {
+    return build({"builder":"acme","kind":"acme","arguments":["email"]}, stated);
 }
 
 /**
@@ -1189,9 +1190,8 @@ export function acme(email: string, options: Omit<Acme, "email"> = {}): Acme {
  * @param source Application build input, static files, or prebuilt image.
  */
 export function app<const Processes extends { readonly [key: string]: Process } = Record<never, never>>(name: string, source: Source, options?: Omit<App, "id" | "source" | "processes"> & { readonly processes?: Processes; }): Omit<App, "processes"> & { readonly processes: { readonly [Key in keyof Processes]: ProcessHandle }; };
-export function app(name: string, source: Source, options: Omit<App, "id" | "source" | "processes"> & { readonly processes?: { readonly [key: string]: Process }; } = {}): App {
-    const id = `app:${name}` as const;
-    return written("app", { ...options, id, source, ...(options.processes !== undefined && { processes: children(id, "process", "Process", options.processes) }), ...(options.resources !== undefined && { resources: linked<Request>(options.resources, "process", "Request", "Process", { kind: "app", field: "processes", implied: "process:web" }) }) }, { reference: id, collections: ["processes", "resources", "settings"] }) as App;
+export function app(...stated: unknown[]): unknown {
+    return build({"builder":"app","kind":"app","arguments":["id","source"],"identity":["id","app"],"converted":{"processes":{"children":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}},"resources":{"linked":{"tag":"process","shape":"Request","child":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}}, stated);
 }
 
 /**
@@ -1199,8 +1199,9 @@ export function app(name: string, source: Source, options: Omit<App, "id" | "sou
  *
  * @param store Existing bucket, separate from the backend's state.
  */
-export function backups(store: Store, options: Omit<Backups, "store"> = {}): Backups {
-    return written("backups", { ...options, store });
+export function backups(store: Store, options?: Omit<Backups, "store">): Backups;
+export function backups(...stated: unknown[]): unknown {
+    return build({"builder":"backups","kind":"backups","arguments":["store"]}, stated);
 }
 
 /**
@@ -1208,10 +1209,11 @@ export function backups(store: Store, options: Omit<Backups, "store"> = {}): Bac
  *
  * @param path Package folder, or a .NET project file, relative to the repository root.
  */
-export function node(path: string, options: Omit<Package, "path"> = {}): {
+export function node(path: string, options?: Omit<Package, "path">): {
     readonly node: Package;
-} {
-    return written("Base", { node: { ...options, path } });
+};
+export function node(...stated: unknown[]): unknown {
+    return build({"builder":"node","kind":"Base","tag":"node","arguments":["path"]}, stated);
 }
 
 /**
@@ -1219,10 +1221,11 @@ export function node(path: string, options: Omit<Package, "path"> = {}): {
  *
  * @param path Package folder, or a .NET project file, relative to the repository root.
  */
-export function python(path: string, options: Omit<Package, "path"> = {}): {
+export function python(path: string, options?: Omit<Package, "path">): {
     readonly python: Package;
-} {
-    return written("Base", { python: { ...options, path } });
+};
+export function python(...stated: unknown[]): unknown {
+    return build({"builder":"python","kind":"Base","tag":"python","arguments":["path"]}, stated);
 }
 
 /**
@@ -1230,10 +1233,11 @@ export function python(path: string, options: Omit<Package, "path"> = {}): {
  *
  * @param path Package folder, or a .NET project file, relative to the repository root.
  */
-export function dotnet(path: string, options: Omit<Package, "path"> = {}): {
+export function dotnet(path: string, options?: Omit<Package, "path">): {
     readonly dotnet: Package;
-} {
-    return written("Base", { dotnet: { ...options, path } });
+};
+export function dotnet(...stated: unknown[]): unknown {
+    return build({"builder":"dotnet","kind":"Base","tag":"dotnet","arguments":["path"]}, stated);
 }
 
 /**
@@ -1241,24 +1245,27 @@ export function dotnet(path: string, options: Omit<Package, "path"> = {}): {
  *
  * @param path Package folder, or a .NET project file, relative to the repository root.
  */
-export function rust(path: string, options: Omit<Crate, "path"> = {}): {
+export function rust(path: string, options?: Omit<Crate, "path">): {
     readonly rust: Crate;
-} {
-    return written("Base", { rust: { ...options, path } });
+};
+export function rust(...stated: unknown[]): unknown {
+    return build({"builder":"rust","kind":"Base","tag":"rust","arguments":["path"]}, stated);
 }
 
 /** Upload an executable from the specified file path. */
 export function file(file: string): {
     readonly file: string;
-} {
-    return written("Binary", { file });
+};
+export function file(...stated: unknown[]): unknown {
+    return build({"builder":"file","kind":"Binary","arguments":["file"]}, stated);
 }
 
 /** Existing machine reached over SSH. */
 export function ssh(options: Ssh): {
     readonly ssh: Ssh;
-} {
-    return written("Capacity", { ssh: { ...options } });
+};
+export function ssh(...stated: unknown[]): unknown {
+    return build({"builder":"ssh","kind":"Capacity","tag":"ssh"}, stated);
 }
 
 /**
@@ -1266,9 +1273,9 @@ export function ssh(options: Ssh): {
  *
  * @param name Unique container name within its environment. The serialized ID starts with `container:`.
  */
-export function container(name: string, options: Omit<Container, "id">): Container {
-    const id = `container:${name}` as const;
-    return written("container", { ...options, id }, { reference: id });
+export function container(name: string, options: Omit<Container, "id">): Container;
+export function container(...stated: unknown[]): unknown {
+    return build({"builder":"container","kind":"container","arguments":["id"],"identity":["id","container"]}, stated);
 }
 
 /**
@@ -1276,9 +1283,9 @@ export function container(name: string, options: Omit<Container, "id">): Contain
  *
  * @param name Unique daemon name within its environment. The serialized ID starts with `daemon:`.
  */
-export function daemon(name: string, options: Omit<Daemon, "id">): Daemon {
-    const id = `daemon:${name}` as const;
-    return written("daemon", { ...options, id }, { reference: id });
+export function daemon(name: string, options: Omit<Daemon, "id">): Daemon;
+export function daemon(...stated: unknown[]): unknown {
+    return build({"builder":"daemon","kind":"daemon","arguments":["id"],"identity":["id","daemon"]}, stated);
 }
 
 /**
@@ -1286,9 +1293,9 @@ export function daemon(name: string, options: Omit<Daemon, "id">): Daemon {
  *
  * @param name Unique disk name within its environment. The serialized ID starts with `disk:`.
  */
-export function disk(name: string, options: Omit<Disk, "id">): Disk {
-    const id = `disk:${name}` as const;
-    return written("disk", { ...options, id }, { reference: id });
+export function disk(name: string, options: Omit<Disk, "id">): Disk;
+export function disk(...stated: unknown[]): unknown {
+    return build({"builder":"disk","kind":"disk","arguments":["id"],"identity":["id","disk"]}, stated);
 }
 
 /**
@@ -1296,9 +1303,9 @@ export function disk(name: string, options: Omit<Disk, "id">): Disk {
  *
  * @param name Unique snapshot name within its environment. The serialized ID starts with `snapshot:`.
  */
-export function diskSnapshot(name: string, source: SnapshotSource, options: Omit<DiskSnapshot, "id" | "source"> = {}): DiskSnapshot {
-    const id = `snapshot:${name}` as const;
-    return written("diskSnapshot", { ...options, id, source }, { reference: id });
+export function diskSnapshot(name: string, source: SnapshotSource, options?: Omit<DiskSnapshot, "id" | "source">): DiskSnapshot;
+export function diskSnapshot(...stated: unknown[]): unknown {
+    return build({"builder":"diskSnapshot","kind":"diskSnapshot","arguments":["id","source"],"identity":["id","snapshot"]}, stated);
 }
 
 export type BackendOptions = Omit<Document, "backend" | "apps" | "environments" | "local" | "schema">;
@@ -1308,8 +1315,9 @@ export type BackendOptions = Omit<Document, "backend" | "apps" | "environments" 
  *
  * @param backend Backend name used to identify its deployments and resources.
  */
-export function backend(backend: string, ...declarations: (App | Environment | Local)[] | [...(App | Environment | Local)[], options: BackendOptions]): Document {
-    return written("backend", { ...compose<BackendOptions>("backend", declarations, { app: "apps", environment: "environments" }, { local: "local" }), backend, schema: version }, { collections: ["apps", "environments"] });
+export function backend(backend: string, ...declarations: (App | Environment | Local)[] | [...(App | Environment | Local)[], options: BackendOptions]): Document;
+export function backend(...stated: unknown[]): unknown {
+    return build({"builder":"backend","kind":"backend","arguments":["backend"],"constants":{"schema":"0.0.0"},"declarations":{"app":["apps"],"environment":["environments"],"local":"local"}}, stated);
 }
 
 export type EnvironmentOptions = Omit<Environment, "id" | "addresses" | "backup" | "containers" | "daemons" | "disks" | "images" | "ingress" | "instances" | "machines" | "networks" | "overrides" | "place" | "prometheus" | "retireMachines" | "routes" | "snapshots" | "volumes">;
@@ -1319,19 +1327,21 @@ export type EnvironmentOptions = Omit<Environment, "id" | "addresses" | "backup"
  *
  * @param name Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.
  */
-export function environment(name: string, ...declarations: (ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | VirtualNetwork | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Volume)[] | [...(ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | VirtualNetwork | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Volume)[], options: EnvironmentOptions]): Environment {
-    const id = `environment:${name}` as const;
-    return written("environment", { ...compose<EnvironmentOptions>("environment", declarations, { reservedAddress: "addresses", container: "containers", daemon: "daemons", disk: "disks", machineImage: "images", instance: "instances", machine: "machines", vpc: "networks", override: "overrides", place: "place", scrape: "prometheus", retireMachine: "retireMachines", route: "routes", diskSnapshot: "snapshots", volume: "volumes" }, { backups: "backup", ingress: "ingress" }), id }, { reference: id, collections: ["addresses", "containers", "daemons", "disks", "images", "instances", "machines", "networks", "overrides", "place", "prometheus", "retireMachines", "routes", "snapshots", "volumes"] });
+export function environment(name: string, ...declarations: (ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | VirtualNetwork | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Volume)[] | [...(ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | VirtualNetwork | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Volume)[], options: EnvironmentOptions]): Environment;
+export function environment(...stated: unknown[]): unknown {
+    return build({"builder":"environment","kind":"environment","arguments":["id"],"identity":["id","environment"],"declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"volume":["volumes"],"vpc":["networks"]}}, stated);
 }
 
 /** @param endpoint Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
-export function otlp(endpoint: string, options: Omit<Exporter, "endpoint"> = {}): Exporter {
-    return written("otlp", { ...options, endpoint });
+export function otlp(endpoint: string, options?: Omit<Exporter, "endpoint">): Exporter;
+export function otlp(...stated: unknown[]): unknown {
+    return build({"builder":"otlp","kind":"otlp","arguments":["endpoint"]}, stated);
 }
 
 /** @param machine The machine holding the stable route endpoint. */
-export function ingress(machine: Machine, options: Omit<Ingress, "machine"> = {}): Ingress {
-    return written("ingress", { ...options, machine });
+export function ingress(machine: Machine, options?: Omit<Ingress, "machine">): Ingress;
+export function ingress(...stated: unknown[]): unknown {
+    return build({"builder":"ingress","kind":"ingress","arguments":["machine"]}, stated);
 }
 
 /**
@@ -1340,9 +1350,9 @@ export function ingress(machine: Machine, options: Omit<Ingress, "machine"> = {}
  * @param service Resource category this instance serves, such as `postgres` or `bucket`.
  * @param name Unique instance name within its environment. The serialized ID starts with `instance:`.
  */
-export function instance(service: ResourceKind, name: string, options: Omit<Instance, "service" | "id"> = {}): Instance {
-    const id = `instance:${name}` as const;
-    return written("instance", { ...options, service, id }, { reference: id });
+export function instance(service: ResourceKind, name: string, options?: Omit<Instance, "service" | "id">): Instance;
+export function instance(...stated: unknown[]): unknown {
+    return build({"builder":"instance","kind":"instance","arguments":["service","id"],"identity":["id","instance"]}, stated);
 }
 
 /**
@@ -1350,25 +1360,27 @@ export function instance(service: ResourceKind, name: string, options: Omit<Inst
  *
  * @param time Lifetime before automatic removal.
  */
-export function expiring(time: Duration, options: {
+export function expiring(time: Duration, options?: {
     /** Event that renews the container's lifetime. */
     readonly renew?: Renew;
-} = {}): {
+}): {
     readonly expiring: {
         /** Event that renews the container's lifetime. */
         readonly renew?: Renew;
         /** Lifetime before automatic removal. */
         readonly time: Duration;
     };
-} {
-    return written("Lifetime", { expiring: { ...options, time } });
+};
+export function expiring(...stated: unknown[]): unknown {
+    return build({"builder":"expiring","kind":"Lifetime","tag":"expiring","arguments":["time"]}, stated);
 }
 
 export type LocalOptions = Omit<Local, "containers" | "daemons" | "instances" | "volumes">;
 
 /** Development configuration for the computer running the engine. */
-export function local(...declarations: (Container | Daemon | Instance | Volume)[] | [...(Container | Daemon | Instance | Volume)[], options: LocalOptions]): Local {
-    return written("local", { ...compose<LocalOptions>("local", declarations, { container: "containers", daemon: "daemons", instance: "instances", volume: "volumes" }, { }) }, { collections: ["containers", "daemons", "instances", "volumes"] });
+export function local(...declarations: (Container | Daemon | Instance | Volume)[] | [...(Container | Daemon | Instance | Volume)[], options: LocalOptions]): Local;
+export function local(...stated: unknown[]): unknown {
+    return build({"builder":"local","kind":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"],"volume":["volumes"]}}, stated);
 }
 
 /**
@@ -1377,9 +1389,9 @@ export function local(...declarations: (Container | Daemon | Instance | Volume)[
  * @param name Unique machine name within the backend. The serialized ID starts with `machine:`.
  * @param capacity Server at a provider, or an existing machine reached over SSH.
  */
-export function machine(name: string, capacity: Capacity, options: Omit<Machine, "id" | "capacity"> = {}): Machine {
-    const id = `machine:${name}` as const;
-    return written("machine", { ...options, id, capacity }, { reference: id });
+export function machine(name: string, capacity: Capacity, options?: Omit<Machine, "id" | "capacity">): Machine;
+export function machine(...stated: unknown[]): unknown {
+    return build({"builder":"machine","kind":"machine","arguments":["id","capacity"],"identity":["id","machine"]}, stated);
 }
 
 /**
@@ -1388,13 +1400,14 @@ export function machine(name: string, capacity: Capacity, options: Omit<Machine,
  * @param name Unique image name within its environment. The serialized ID starts with `image:`.
  * @param machine Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.
  */
-export function machineImage(name: string, machine: Machine, options: Omit<MachineImage, "id" | "machine"> = {}): MachineImage {
-    const id = `image:${name}` as const;
-    return written("machineImage", { ...options, id, machine }, { reference: id });
+export function machineImage(name: string, machine: Machine, options?: Omit<MachineImage, "id" | "machine">): MachineImage;
+export function machineImage(...stated: unknown[]): unknown {
+    return build({"builder":"machineImage","kind":"machineImage","arguments":["id","machine"],"identity":["id","image"]}, stated);
 }
 
-export function nat(options: Nat = {}): Nat {
-    return written("nat", { ...options });
+export function nat(options?: Nat): Nat;
+export function nat(...stated: unknown[]): unknown {
+    return build({"builder":"nat","kind":"nat"}, stated);
 }
 
 /**
@@ -1402,8 +1415,9 @@ export function nat(options: Nat = {}): Nat {
  *
  * @param app App receiving the overrides.
  */
-export function override(app: App, options: Omit<Override, "app"> = {}): Override {
-    return written("override", { ...options, app });
+export function override(app: App, options?: Omit<Override, "app">): Override;
+export function override(...stated: unknown[]): unknown {
+    return build({"builder":"override","kind":"override","arguments":["app"]}, stated);
 }
 
 /**
@@ -1411,15 +1425,17 @@ export function override(app: App, options: Omit<Override, "app"> = {}): Overrid
  *
  * @param workload Process, container, daemon, named instance, or resource category to place.
  */
-export function place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance, options: Omit<Place, "workload"> = {}): Place {
-    return written("place", { ...options, workload: sole<ResourceKind | App | ProcessHandle | Container | Daemon | Instance>(workload, { kind: "app", field: "processes", implied: "process:web" }) });
+export function place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance, options?: Omit<Place, "workload">): Place;
+export function place(...stated: unknown[]): unknown {
+    return build({"builder":"place","kind":"place","arguments":["workload"],"converted":{"workload":{"sole":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}, stated);
 }
 
 /** A PostgreSQL database. */
-export function postgres(options: Postgres = {}): {
+export function postgres(options?: Postgres): {
     readonly postgres: Postgres;
-} {
-    return written("Request", { postgres: { ...options } });
+};
+export function postgres(...stated: unknown[]): unknown {
+    return build({"builder":"postgres","kind":"Request","tag":"postgres"}, stated);
 }
 
 /**
@@ -1434,32 +1450,32 @@ export function bucket(name: string, options?: Omit<Bucket, "name">): {
 export function bucket(options?: Bucket): {
     readonly bucket: Bucket;
 };
-export function bucket(...stated: unknown[]): {
-    readonly bucket: Bucket;
-} {
-    const given = leading<Bucket>("name", stated);
-    return written("Request", { bucket: given });
+export function bucket(...stated: unknown[]): unknown {
+    return build({"builder":"bucket","kind":"Request","tag":"bucket","leading":"name"}, stated);
 }
 
 /** Cache with isolated keys and pub/sub channels. The server can evict cached keys. */
-export function cache(options: KeySpace = {}): {
+export function cache(options?: KeySpace): {
     readonly cache: KeySpace;
-} {
-    return written("Request", { cache: { ...options } });
+};
+export function cache(...stated: unknown[]): unknown {
+    return build({"builder":"cache","kind":"Request","tag":"cache"}, stated);
 }
 
 /** Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired. */
-export function kv(options: KeySpace = {}): {
+export function kv(options?: KeySpace): {
     readonly kv: KeySpace;
-} {
-    return written("Request", { kv: { ...options } });
+};
+export function kv(...stated: unknown[]): unknown {
+    return build({"builder":"kv","kind":"Request","tag":"kv"}, stated);
 }
 
 /** Append-only event stream with configurable retention. */
-export function stream(options: Stream = {}): {
+export function stream(options?: Stream): {
     readonly stream: Stream;
-} {
-    return written("Request", { stream: { ...options } });
+};
+export function stream(...stated: unknown[]): unknown {
+    return build({"builder":"stream","kind":"Request","tag":"stream"}, stated);
 }
 
 /**
@@ -1474,13 +1490,8 @@ export function queue(name: string, options?: Omit<NamedQueue, "name">): {
 export function queue(options?: PrivateQueue): {
     readonly queue: PrivateQueue;
 };
-export function queue(...stated: unknown[]): {
-    readonly queue: NamedQueue;
-} | {
-    readonly queue: PrivateQueue;
-} {
-    const given = leading<NamedQueue | PrivateQueue>("name", stated);
-    return written("Request", { queue: given }, "name" in given ? { reference: `queue:${given.name}` } : undefined);
+export function queue(...stated: unknown[]): unknown {
+    return build({"builder":"queue","kind":"Request","tag":"queue","leading":"name","shared":["name","queue"]}, stated);
 }
 
 /**
@@ -1490,17 +1501,19 @@ export function queue(...stated: unknown[]): {
  */
 export function receive(queue: {
     readonly queue: NamedQueue;
-}, options: Omit<Receive, "queue"> = {}): {
+}, options?: Omit<Receive, "queue">): {
     readonly receive: Receive;
-} {
-    return written("Request", { receive: { ...options, queue: without(queue.queue, "from") } });
+};
+export function receive(...stated: unknown[]): unknown {
+    return build({"builder":"receive","kind":"Request","tag":"receive","arguments":["queue"],"converted":{"queue":{"copied":{"tag":"queue","dropped":"from"}}}}, stated);
 }
 
 /** Request sign-in for an app or native client. Identity provider deployment is unavailable. */
-export function identity(options: Identity = {}): {
+export function identity(options?: Identity): {
     readonly identity: Identity;
-} {
-    return written("Request", { identity: { ...options } });
+};
+export function identity(...stated: unknown[]): unknown {
+    return build({"builder":"identity","kind":"Request","tag":"identity"}, stated);
 }
 
 /**
@@ -1508,17 +1521,18 @@ export function identity(options: Identity = {}): {
  *
  * @param name Unique address name within its environment. The serialized ID starts with `address:`.
  */
-export function reservedAddress(name: string, options: Omit<ReservedAddress, "id">): ReservedAddress {
-    const id = `address:${name}` as const;
-    return written("reservedAddress", { ...options, id }, { reference: id });
+export function reservedAddress(name: string, options: Omit<ReservedAddress, "id">): ReservedAddress;
+export function reservedAddress(...stated: unknown[]): unknown {
+    return build({"builder":"reservedAddress","kind":"reservedAddress","arguments":["id"],"identity":["id","address"]}, stated);
 }
 
 /**
  * @param capacity Account and location of the server to retire.
  * @param providerId Provider-assigned ID of the server to retire. The environment must already manage it.
  */
-export function retireMachine(machine: Machine, capacity: Capacity, providerId: string, options: Omit<RetireMachine, "machine" | "capacity" | "providerId"> = {}): RetireMachine {
-    return written("retireMachine", { ...options, machine, capacity, providerId });
+export function retireMachine(machine: Machine, capacity: Capacity, providerId: string, options?: Omit<RetireMachine, "machine" | "capacity" | "providerId">): RetireMachine;
+export function retireMachine(...stated: unknown[]): unknown {
+    return build({"builder":"retireMachine","kind":"retireMachine","arguments":["machine","capacity","providerId"]}, stated);
 }
 
 /**
@@ -1526,8 +1540,9 @@ export function retireMachine(machine: Machine, capacity: Capacity, providerId: 
  *
  * @param target Process, container, or identity endpoint that receives matching requests.
  */
-export function route(target: "identity" | App | ProcessHandle | Container, options: Omit<Route, "target"> = {}): Route {
-    return written("route", { ...options, target: sole<"identity" | App | ProcessHandle | Container>(target, { kind: "app", field: "processes", implied: "process:web" }) });
+export function route(target: "identity" | App | ProcessHandle | Container, options?: Omit<Route, "target">): Route;
+export function route(...stated: unknown[]): unknown {
+    return build({"builder":"route","kind":"route","arguments":["target"],"converted":{"target":{"sole":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}, stated);
 }
 
 /**
@@ -1536,15 +1551,17 @@ export function route(target: "identity" | App | ProcessHandle | Container, opti
  * @param endpoint Exact HTTP or HTTPS metrics endpoint, including its path.
  * @param service Name identifying the service in the captured metrics.
  */
-export function scrape(endpoint: string, service: string, options: Omit<Scrape, "endpoint" | "service"> = {}): Scrape {
-    return written("scrape", { ...options, endpoint, service });
+export function scrape(endpoint: string, service: string, options?: Omit<Scrape, "endpoint" | "service">): Scrape;
+export function scrape(...stated: unknown[]): unknown {
+    return build({"builder":"scrape","kind":"scrape","arguments":["endpoint","service"]}, stated);
 }
 
 /** Value resolved from the environment's secret store. */
 export function secret(): {
     readonly secret: Record<string, never>;
-} {
-    return written("Setting", { secret: {} });
+};
+export function secret(...stated: unknown[]): unknown {
+    return build({"builder":"secret","kind":"Setting","tag":"secret"}, stated);
 }
 
 /**
@@ -1555,8 +1572,9 @@ export function secret(): {
  */
 export function files(folder: string, from?: Base): {
     readonly files: Files;
-} {
-    return written("Source", { files: { folder, ...(from !== undefined && { from }) } });
+};
+export function files(...stated: unknown[]): unknown {
+    return build({"builder":"files","kind":"Source","tag":"files","arguments":["folder","from"]}, stated);
 }
 
 /**
@@ -1566,25 +1584,27 @@ export function files(folder: string, from?: Base): {
  */
 export function image(reference: string): {
     readonly image: Image;
-} {
-    return written("Source", { image: { reference } });
+};
+export function image(...stated: unknown[]): unknown {
+    return build({"builder":"image","kind":"Source","tag":"image","arguments":["reference"]}, stated);
 }
 
 /** Authenticate through a local SSH agent. */
-export function sshAgent(options: {
+export function sshAgent(options?: {
     /** OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent. */
     readonly key?: string;
     /** SSH agent socket path. Defaults to `SSH_AUTH_SOCK`. */
     readonly socket?: string;
-} = {}): {
+}): {
     readonly sshAgent: {
         /** OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent. */
         readonly key?: string;
         /** SSH agent socket path. Defaults to `SSH_AUTH_SOCK`. */
         readonly socket?: string;
     };
-} {
-    return written("SshIdentity", { sshAgent: { ...options } });
+};
+export function sshAgent(...stated: unknown[]): unknown {
+    return build({"builder":"sshAgent","kind":"SshIdentity","tag":"sshAgent"}, stated);
 }
 
 /**
@@ -1597,36 +1617,42 @@ export function sshCertificate(certificate: string): {
         /** Contents of the OpenSSH user certificate file, usually named `-cert.pub`. */
         readonly certificate: string;
     };
-} {
-    return written("SshIdentity", { sshCertificate: { certificate } });
+};
+export function sshCertificate(...stated: unknown[]): unknown {
+    return build({"builder":"sshCertificate","kind":"SshIdentity","tag":"sshCertificate","arguments":["certificate"]}, stated);
 }
 
 /** @param via The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet. */
-export function staticRoute(to: IpNet, via: Machine): StaticRoute {
-    return written("staticRoute", { to, via });
+export function staticRoute(to: IpNet, via: Machine): StaticRoute;
+export function staticRoute(...stated: unknown[]): unknown {
+    return build({"builder":"staticRoute","kind":"staticRoute","arguments":["to","via"]}, stated);
 }
 
 /** Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`. */
 export function s3Compatible(bucket: string, options: Omit<S3Compatible, "bucket">): {
     readonly s3Compatible: S3Compatible;
-} {
-    return written("Store", { s3Compatible: { ...options, bucket } });
+};
+export function s3Compatible(...stated: unknown[]): unknown {
+    return build({"builder":"s3Compatible","kind":"Store","tag":"s3Compatible","arguments":["bucket"]}, stated);
 }
 
 /** Existing PostgreSQL database for remote state. State on it is unavailable. */
-export function postgresStore(url: DatabaseUrl, options: Omit<PostgresStore, "url"> = {}): {
+export function postgresStore(url: DatabaseUrl, options?: Omit<PostgresStore, "url">): {
     readonly postgresStore: PostgresStore;
-} {
-    return written("Store", { postgresStore: { ...options, url } });
+};
+export function postgresStore(...stated: unknown[]): unknown {
+    return build({"builder":"postgresStore","kind":"Store","tag":"postgresStore","arguments":["url"]}, stated);
 }
 
-export function subnet(cidr: IpNet, options: Omit<Subnet, "cidr"> = {}): Subnet {
-    return written("subnet", { ...options, cidr });
+export function subnet(cidr: IpNet, options?: Omit<Subnet, "cidr">): Subnet;
+export function subnet(...stated: unknown[]): unknown {
+    return build({"builder":"subnet","kind":"subnet","arguments":["cidr"]}, stated);
 }
 
 /** @param endpoint Collector base URL. HTTP exporters append the path for each signal. */
-export function telemetry(endpoint: string, options: Omit<Telemetry, "endpoint"> = {}): Telemetry {
-    return written("telemetry", { ...options, endpoint });
+export function telemetry(endpoint: string, options?: Omit<Telemetry, "endpoint">): Telemetry;
+export function telemetry(...stated: unknown[]): unknown {
+    return build({"builder":"telemetry","kind":"telemetry","arguments":["endpoint"]}, stated);
 }
 
 /**
@@ -1635,9 +1661,9 @@ export function telemetry(endpoint: string, options: Omit<Telemetry, "endpoint">
  * @param name Unique network name within its environment. The serialized ID starts with `network:`.
  * @param blocks Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.
  */
-export function vpc(name: string, blocks: readonly [IpNet, ...ReadonlyArray<IpNet>], options: Omit<VirtualNetwork, "id" | "blocks"> = {}): VirtualNetwork {
-    const id = `network:${name}` as const;
-    return written("vpc", { ...options, id, blocks }, { reference: id });
+export function vpc(name: string, blocks: readonly [IpNet, ...ReadonlyArray<IpNet>], options?: Omit<VirtualNetwork, "id" | "blocks">): VirtualNetwork;
+export function vpc(...stated: unknown[]): unknown {
+    return build({"builder":"vpc","kind":"vpc","arguments":["id","blocks"],"identity":["id","network"]}, stated);
 }
 
 /**
@@ -1645,9 +1671,9 @@ export function vpc(name: string, blocks: readonly [IpNet, ...ReadonlyArray<IpNe
  *
  * @param name Unique volume name within its environment. The serialized ID starts with `volume:`.
  */
-export function volume(name: string, options: Omit<Volume, "id"> = {}): Volume {
-    const id = `volume:${name}` as const;
-    return written("volume", { ...options, id }, { reference: id });
+export function volume(name: string, options?: Omit<Volume, "id">): Volume;
+export function volume(...stated: unknown[]): unknown {
+    return build({"builder":"volume","kind":"volume","arguments":["id"],"identity":["id","volume"]}, stated);
 }
 
 /**
@@ -1660,7 +1686,7 @@ export function externalZone(domain: string): {
         /** Zone domain, serialized as `zone:<domain>`. */
         readonly id: `zone:${string}`;
     };
-} {
-    const id = `zone:${domain}` as const;
-    return written("Zone", { externalZone: { id } });
+};
+export function externalZone(...stated: unknown[]): unknown {
+    return build({"builder":"externalZone","kind":"Zone","tag":"externalZone","arguments":["id"],"identity":["id","zone"]}, stated);
 }

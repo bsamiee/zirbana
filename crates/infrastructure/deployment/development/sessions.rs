@@ -5,7 +5,6 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
-use itertools::Itertools;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
@@ -15,7 +14,7 @@ use zirbana::app::process::Ready;
 use zirbana::resource::Request;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::{Exclusive, Policy, Readiness};
+use zirbana_leases::server::{Exclusive, Policy, report_ready};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest, Process};
 
 use crate::development::fixtures::{Lease, source_root};
@@ -69,14 +68,11 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
         };
         DeploymentError::Session { exchange, source }
     });
-    let failed = outcome.failed_requests.into_iter().sorted_by(|(first, _), (second, _)| first.cmp(second)).map(|(_, failure)| failure);
-    let unreleased = outcome.unreleased.into_iter().sorted_by_key(|(handle, _, _)| *handle).map(|(_, _, failure)| failure);
-    DeploymentError::all(ended.err().into_iter().chain(failed).chain(unreleased))
+    DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)))
 }
 
-pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
+pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
     let home = EngineHome::User(home);
-    let report = Readiness::new(report);
     let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
@@ -88,14 +84,14 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
         Ok(ready) => ready,
         Err(error) => {
             let refused = match &error {
-                DeploymentError::Session { source, .. } => report.failed(source),
-                error => report.failed(error),
+                DeploymentError::Session { source, .. } => report_ready(&mut report, Err(source)),
+                error => report_ready(&mut report, Err(error)),
             };
             refused.unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
             return Err(error);
         }
     };
-    report.listening().map_err(failed)?;
+    report_ready(report, Ok(())).map_err(failed)?;
     let clean = async |key: &LeaseKey| {
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await.map_err(DeploymentError::from).inspect(|()| tracing::info!(%key, "removed its objects"))
     };
@@ -106,7 +102,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
         Ok(_guard) => docker.remove_scope(removable(&identity, engine, None), bound).await.map_err(DeploymentError::from),
         Err(source) => Err(failed(source)),
     };
-    DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(outcome.failed_cleanups.into_iter().map(|(_, error)| error)).chain(ended.err()))
+    DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(outcome.failed_cleanups.into_values()).chain(ended.err()))
 }
 
 fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {

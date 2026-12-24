@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use azure_core::http::{Method, Url};
+use futures::TryStreamExt;
 use futures::future::join_all;
-use futures::{TryStreamExt, stream};
 use hickory_resolver::proto::rr::rdata::TXT;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use itertools::Itertools;
@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Client, Page, Resource, Revision, resource_url};
+use zirbana_accounts::azure::{Client, Resource, Revision, resource_url};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{Visibility, Zone, ZoneProvider, named};
@@ -59,7 +59,7 @@ impl ZoneProvider for Zones {
 
     async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
         let body = json!({ "location": "global", "tags": { "operation": request }, "properties": { "zoneType": "Public" } });
-        let operation = self.client.change("create the public DNS zone", Method::Put, &self.url(domain, &[])?, Some(Revision::New), request, Some(&body)).await?;
+        let operation = self.client.change(Method::Put, &self.url(domain, &[])?, Some(Revision::New), request, Some(&body)).await?;
         let made = self.read(domain).await.map_err(|source| ProviderError::sdk(PROVIDER, "read the new DNS zone")(source).unconfirmed())?;
         made.map(|(zone, _)| (zone, operation)).ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed().into())
     }
@@ -67,8 +67,7 @@ impl ZoneProvider for Zones {
     async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
         let apex = zone.apex()?;
         let rows = if keys.iter().any(|key| key.kind == RecordType::CNAME) {
-            let pages = self.client.list(self.url(&zone.domain, &["all"])?, |page: &mut Page<Resource<RecordProperties>>| page.next_link.take());
-            pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok::<_, ProviderError>))).try_flatten().try_collect::<Vec<_>>().await?
+            self.client.list::<Resource<RecordProperties>>(self.url(&zone.domain, &["all"])?).try_collect::<Vec<_>>().await?
         } else {
             let names = keys.iter().map(|key| relative(&key.name, &apex).map(|name| (key.kind, name))).collect::<Result<BTreeSet<_>, _>>()?;
             let aliases = names.iter().filter(|(_, name)| name != "@").map(|(_, name)| (RecordType::CNAME, name.clone()));
@@ -118,7 +117,7 @@ impl ZoneProvider for Zones {
                 .map(async |(key, url, etag, body)| {
                     let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
                     let revision = etag.as_deref().map_or(Revision::New, Revision::Match);
-                    let answer = self.client.change("change the DNS record set", method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
+                    let answer = self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
                     answer.map_err(|source| if source.status() == Some(StatusCode::PRECONDITION_FAILED) { DnsError::Stale(key.to_string()) } else { source.into() })
                 })
                 .collect(),

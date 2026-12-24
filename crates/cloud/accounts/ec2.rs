@@ -1,0 +1,108 @@
+use async_trait::async_trait;
+use aws_sdk_ec2::Client;
+use aws_sdk_ec2::config::Builder;
+use aws_sdk_ec2::config::retry::RetryConfig;
+use aws_sdk_ec2::types::{Filter, ResourceType, Tag, TagSpecification};
+use aws_types::SdkConfig;
+use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
+use uuid::Uuid;
+
+use crate::aws::{Account, home_region, read_error, write_error};
+use crate::errors::ProviderError;
+use crate::provider::{Operation, Provider, Replay, Submission};
+use crate::resource::{Discovery, Location, Lookup, Observation, Owner};
+use crate::supplier::{Resource, Scope, Supplier};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const PROVIDER: Provider = Provider::Aws;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+impl Account {
+    #[must_use]
+    pub fn client(&self, location: &Location) -> Client { Client::new(&self.at(location)) }
+
+    pub fn discover<'scope, T: Send + 'scope>(&'scope self, list: impl Fn(SdkConfig) -> Discovery<'scope, T> + Send + 'scope) -> Discovery<'scope, T> {
+        let regional = move |region: String| {
+            let rows = list(self.at(&Location { region: Some(region.clone()), zone: None })).map_err(ProviderError::unread(region.clone()));
+            rows.map_ok(move |found| Observation { location: Location { region: Some(region.clone()), ..found.location }, ..found })
+        };
+        self.regions().map_ok(|regions| stream::iter(regions).map(Ok)).try_flatten_stream().map_ok(regional).try_flatten_unordered(None).boxed()
+    }
+
+    async fn regions(&self) -> Result<Vec<String>, ProviderError> {
+        match &self.location().region {
+            Some(region) => Ok(vec![region.clone()]),
+            None => {
+                let home = home_region(self.config().region().map_or("", AsRef::as_ref)).to_owned();
+                let answer = self.client(&Location { region: Some(home), zone: None }).describe_regions().send().await.map_err(read_error("list the account's regions"))?;
+                Ok(answer.regions.into_iter().flatten().filter_map(|region| region.region_name).collect())
+            }
+        }
+    }
+}
+
+#[async_trait]
+pub trait Kind: Resource {
+    const FILTER: &'static str;
+    const REPLAY: Replay = Replay::Mark;
+
+    fn list(account: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self>;
+
+    async fn create(account: &Account, request: Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError>;
+
+    async fn apply(_: &Account, _: &Client, found: &Observation<Self>, _: &Self::Change<'_>) -> Result<(), ProviderError> { Err(PROVIDER.unchangeable(&found.identity.id)) }
+
+    async fn delete(account: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError>;
+}
+
+#[async_trait]
+impl<T: Kind> Supplier<T> for Account {
+    fn list(&self) -> Discovery<'_, T> { observations(self, None) }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> { lookup.select(PROVIDER, observations(self, Some(lookup))).await }
+
+    fn replay(&self) -> Replay { T::REPLAY }
+
+    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let created = T::create(self, request, owner).await?;
+        created.map(|id| Submission::new(id, None)).ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the resource created for {owner}")).unconfirmed())
+    }
+
+    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let call = self.client(&found.location).create_tags().resources(&found.identity.id).tags(tag(Owner::KEY, owner));
+        call.send().await.map(|_| None).map_err(write_error("tag the EC2 resource with its owner"))
+    }
+
+    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        T::apply(self, &self.client(&found.location), found, change).await.map(|()| None)
+    }
+
+    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { T::delete(self, &self.client(&found.location), found).await.map(|()| None) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn observations<'scope, T: Kind>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> Discovery<'scope, T> {
+    let filters = lookup.map(|lookup| match lookup {
+        Lookup::Id(id) => vec![Filter::builder().name(T::FILTER).values(id).build()],
+        Lookup::Owner(owner) => vec![Filter::builder().name(format!("tag:{}", Owner::KEY)).values(owner).build()],
+    });
+    account.discover(move |config| T::list(account, Client::new(&config), filters.clone()))
+}
+
+pub fn observation<T>(id: Option<&str>, tags: &[Tag], ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+    let id = id.ok_or_else(|| ProviderError::incomplete(PROVIDER, "an EC2 resource"))?;
+    let marks = || tags.iter().filter_map(|tag| tag.key().zip(tag.value()));
+    let name = marks().find(|(key, name)| *key == "Name" && !name.is_empty()).map(|(_, name)| name.to_owned());
+    Ok(Observation { name, ..Observation::new(id, id, Owner::among(marks()), ready, observed) })
+}
+
+pub fn tag(key: &str, value: impl Into<String>) -> Tag { Tag::builder().key(key).value(value).build() }
+
+#[must_use]
+pub fn owner_tags(resource: ResourceType, owner: Uuid) -> TagSpecification { TagSpecification::builder().resource_type(resource).tags(tag(Owner::KEY, owner)).build() }
+
+#[must_use]
+pub fn once() -> Builder { Builder::new().retry_config(RetryConfig::disabled()) }

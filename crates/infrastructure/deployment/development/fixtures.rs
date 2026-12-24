@@ -21,7 +21,6 @@ use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::{bindings, published};
-use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::{self, removal};
 use zirbana_docker::{Docker, DockerError, Project};
@@ -103,7 +102,7 @@ impl Lease {
             let mut record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server)]) }, &instance, logins, UnwrapErr(SysRng));
             let request = DatabaseRequest { schema: schema.as_ref(), ..DatabaseRequest::new((&backend, &database), (&postgres.extensions, &postgres.settings), postgres.limits, 1) };
             let target = ServiceTarget { docker, project: &project, stored: record.stored(&instance)?, bound };
-            let (_, failures) = postgres::reconcile(target, &[request], &BTreeMap::new(), async |_| Ok(())).await?;
+            let (_, failures) = postgres::reconcile(target, &[request], &BTreeSet::new(), async |_| Ok(())).await?;
             NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
             record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(PlanError::unrecorded(&instance)))
         };
@@ -255,10 +254,10 @@ async fn fixture_server(
         let mut containers = selected.containers(instance, ServiceMode::Fixture, &stored.secrets)?;
         let parameters = installation.parameters(&BTreeMap::new()).map_err(postgres::invalid(instance))?;
         containers.first_mut().command.extend(parameters.into_iter().flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")]));
-        let service = ServiceInstance { name: instance.clone(), image: ImageReference::from(&image), category, engine, containers, ports: &stored.ports };
+        let service = ServiceInstance { name: instance.clone(), image: image.clone(), category, engine, containers, ports: &stored.ports };
         let plan = Plan::new(project, &[], &specs(project, vec![service], &[], runtime, ServiceLifetime::Session { owner, durable: &BTreeSet::new() })?, &live)?;
         allocation.take().into_iter().for_each(|slot| *slot = Some(Allocation::Server(project.clone())));
-        Ok((record, Operations { images: plan.images([&image])?, plan, ..Operations::default() }))
+        Ok((record, Operations { plan, ..Operations::default() }))
     });
     let (mut record, failed) = applying.await?;
     NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;

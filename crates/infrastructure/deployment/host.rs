@@ -199,7 +199,7 @@ impl Run {
     }
 
     pub(crate) async fn cancelled(&self) -> DeploymentError {
-        let cancel = stop(self.cancellation.as_ref(), None, self.budget()).await;
+        let cancel = stop(self.cancellation.as_ref(), None, None).await;
         DeploymentError::Ended { command: self.command, cancel }
     }
 

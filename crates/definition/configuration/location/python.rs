@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
@@ -8,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_with::{OneOrMany, serde_as};
 use toml::{Table, Value};
 
+use super::{GeneratedFile, Target, present};
 use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -73,17 +73,14 @@ impl From<PathBuf> for Places {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(folder: &Path) -> Result<Option<PathBuf>, ProjectError> {
+pub(super) async fn locate(folder: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
     let file = folder.join("pyproject.toml");
-    let text = match fs_err::tokio::read_to_string(&file).await {
-        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
-        text => text.map_err(unread(&file))?,
-    };
+    let Some(text) = present(fs_err::tokio::read_to_string(&file).await).map_err(unread(&file))? else { return Ok(None) };
     let settings = text.parse().map_err(|error| refused(&file, format_args!("holds no TOML: {error}")))?;
     let project = Pyproject { folder, file, settings };
     let (named, namespaces) = (project.names("project.import-names")?, project.names("project.import-namespaces")?);
     if project.read("tool.uv.package")? == Some(false) || named.as_ref().is_some_and(Vec::is_empty) && namespaces.as_ref().is_none_or(Vec::is_empty) {
-        return generated(folder, false).await.map(Some);
+        return generated(folder, false).await;
     }
     let distribution =
         project.read::<String>("project.name")?.or(project.read("tool.poetry.name")?).ok_or_else(|| refused(&project.file, "declares neither a project name nor a Poetry package name"))?;
@@ -101,20 +98,20 @@ pub(super) async fn locate(folder: &Path) -> Result<Option<PathBuf>, ProjectErro
     };
     let spread = spread || project.read("tool.uv.build-backend.namespace")?.unwrap_or(false);
     let backend = project.read::<String>("build-system.build-backend")?;
-    let Some(Places { tried, otherwise }) = places(&project, backend.as_deref().unwrap_or("uv_build"), &imports)? else { return generated(folder, false).await.map(Some) };
+    let Some(Places { tried, otherwise }) = places(&project, backend.as_deref().unwrap_or("uv_build"), &imports)? else { return generated(folder, false).await };
 
     let marked = |package: &Path| if spread { package.to_owned() } else { package.join(MARKER) };
     let candidates = tried.iter().chain(tried.first().map(|_| &otherwise));
     for package in candidates {
         if fs_err::tokio::metadata(marked(package)).await.is_ok_and(|found| if spread { found.is_dir() } else { found.is_file() }) {
-            return generated(package, true).await.map(Some);
+            return generated(package, true).await;
         }
     }
     for package in &tried {
         let module = package.with_added_extension("py");
         (!is_file(&module).await?).ok_or_else(|| shadowed(package, &module))?;
     }
-    generated(&otherwise, true).await.map(Some)
+    generated(&otherwise, true).await
 }
 
 fn places(project: &Pyproject<'_>, backend: &str, imports: &Imports) -> Result<Option<Places>, ProjectError> {
@@ -235,20 +232,15 @@ fn outermost(names: impl IntoIterator<Item = String>) -> Vec<String> {
 
 fn shadowed(package: &Path, module: &Path) -> ProjectError { ProjectError::Taken { target: package.join(RESOURCES), holder: format!("the Python module `{}`", module.display()) } }
 
-async fn generated(package: &Path, nested: bool) -> Result<PathBuf, ProjectError> {
+async fn generated(package: &Path, nested: bool) -> Result<Option<GeneratedFile>, ProjectError> {
     let resources = package.join(RESOURCES);
     let (module, sibling) = (package.with_added_extension("py"), resources.with_extension("py"));
     let hidden = nested && is_file(&module).await? && !is_file(&package.join(MARKER)).await?;
     match (hidden, is_file(&sibling).await?) {
         (true, _) => Err(shadowed(package, &module)),
         (false, true) => Err(shadowed(package, &sibling)),
-        (false, false) => Ok(resources.join(MARKER)),
+        (false, false) => Ok(Some(GeneratedFile { path: resources.join(MARKER), target: Target::Python })),
     }
 }
 
-async fn is_file(path: &Path) -> Result<bool, ProjectError> {
-    match fs_err::tokio::metadata(path).await {
-        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
-        found => found.map(|found| found.is_file()).map_err(unread(path)),
-    }
-}
+async fn is_file(path: &Path) -> Result<bool, ProjectError> { Ok(present(fs_err::tokio::metadata(path).await).map_err(unread(path))?.is_some_and(|found| found.is_file())) }

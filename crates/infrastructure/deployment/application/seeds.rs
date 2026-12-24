@@ -28,12 +28,11 @@ use crate::state::{Claim, Snapshot};
 pub(crate) async fn reconcile(
     services: &Services<'_>,
     (docker, record): (&Docker, &Record),
-    omitted_receivers: &BTreeSet<String>,
     definition @ (_, instances): (&Document, &[Instance]),
     scope @ (_, assigned): (Revision, Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>),
     claim: &Claim,
 ) -> Result<Vec<DeploymentError>, DeploymentError> {
-    let (created, failures) = services.reconcile(docker, record, omitted_receivers, async |instance, created| intend(definition, (instance, created), scope, claim).await).await?;
+    let (created, failures) = services.reconcile(docker, record, async |instance, created| intend(definition, (instance, created), scope, claim).await).await?;
     let state = claim.state();
     let pending = state.journal().unsettled().filter_map(|(id, operation)| match (&id.target, id.action) {
         (OperationTarget::DatabaseSeed { instance, database }, OperationAction::Create)
@@ -155,7 +154,7 @@ pub(super) async fn run(
             check_cluster(record, instance, native_name, database)?;
             let state = claim.state();
             let Some((operation, _)) = recorded(&state, &OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database }) else { return Ok(()) };
-            let prepare = async { Ok((image(app).await?, super::configuration::local(document, app, instances, record)?)) };
+            let prepare = async { Ok((image(app).await?, super::configuration::local((document, project), app, instances, record)?)) };
             Box::pin(task::run(target, app, (&name, process), prepare, (None, None), operation, claim)).await
         };
         match seeding.await {

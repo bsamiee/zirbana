@@ -25,7 +25,7 @@ const INPUT: &str = "ZIRBANA_APP_WEB__STRIPE_KEY";
 fn exec(root: &Project, app: &str, command: &[&OsStr], secret: Option<&OsStr>) -> Command {
     let mut command_line = root.command();
     command_line
-        .args(["exec", app, "--"])
+        .args(["exec", &format!("app:{app}"), "--"])
         .args(command)
         .env("ZIRBANA_APP_WORKER__STRIPE_KEY", "unrelated")
         .env_remove(INPUT)

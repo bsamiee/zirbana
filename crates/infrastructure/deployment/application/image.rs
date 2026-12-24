@@ -38,7 +38,7 @@ impl BuildInput {
             let (path, text) = self.generated.get(&app.id)?;
             Some((app.id.name(), Path::new(path), text.clone()))
         });
-        SourceTree::new(&host.root).write_rendered(files).await
+        SourceTree { root: &host.root, .. }.write(files).await
     }
 
     pub(crate) fn identity(&self) -> (String, &BTreeMap<Id<{ Kind::App }>, (String, String)>) { (self.working.tree().to_string(), &self.generated) }

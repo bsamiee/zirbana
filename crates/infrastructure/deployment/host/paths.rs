@@ -68,10 +68,6 @@ pub enum Location<'name> {
     InstallLock,
     Directory(Directory),
     Engine { version: &'name str },
-    Environment { name: &'name str },
-    Job { name: &'name str },
-    Uploads { name: &'name str },
-    Upload { name: &'name str, file: &'name str },
     Log { name: &'name str },
     Deadline { id: &'name str },
     Socket { version: &'name str },
@@ -105,7 +101,6 @@ impl EngineHome<'_> {
         };
         let joined = |directory: Directory| data().join(directory.to_string());
         let run = |directory: Directory| programs().join(directory.to_string());
-        let uploads = |name| run(Directory::Daemons).join(name);
         let socket = |version, suffix| joined(Directory::Session).join(format!("{version}.{suffix}"));
         match location {
             Location::Data => data(),
@@ -114,10 +109,6 @@ impl EngineHome<'_> {
             Location::Directory(Directory::Engine) => run(Directory::Engine),
             Location::Directory(directory) => joined(directory),
             Location::Engine { version } => run(Directory::Engine).join(version).join(product!()),
-            Location::Environment { name } => joined(Directory::Daemons).join(format!("{name}.env")),
-            Location::Job { name } => joined(Directory::Daemons).join(format!("{name}.plist")),
-            Location::Uploads { name } => uploads(name),
-            Location::Upload { name, file } => uploads(name).join(file),
             Location::Log { name } => joined(Directory::Logs).join(format!("{name}.log")),
             Location::Deadline { id } => joined(Directory::Deadlines).join(id),
             Location::Socket { version } => socket(version, "sock"),

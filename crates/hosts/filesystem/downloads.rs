@@ -9,9 +9,9 @@ use reqwest::{Client, StatusCode};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tar::Archive;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
-use tokio::task;
+use walkdir::WalkDir;
 
-use crate::{directories, replacement};
+use crate::{blocking, directories, existing, replacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,37 +51,29 @@ impl Download<'_> {
             Artifact::Executable(file) => {
                 let file = file.to_owned();
                 let digest = self.sha256;
-                let staged =
-                    task::spawn_blocking(move || if executable_digest(&file)? == Some(digest) { Ok(None) } else { replacement::stage(&file, 0o755).map(Some) }).await.map_err(io::Error::from)??;
+                let staged = blocking(move || if executable_digest(&file)? == Some(digest) { Ok(None) } else { replacement::stage(&file, 0o755).map(Some) }).await?;
                 let Some(staged) = staged else { return Ok(()) };
                 let output = tokio::fs::File::from_std(staged.try_clone()?);
                 drop(self.write(client, BufWriter::new(output)).await?);
-                Ok(task::spawn_blocking(move || {
+                let committing = blocking(move || {
                     staged.set_permissions(Permissions::from_mode(0o755))?;
                     staged.commit()
-                })
-                .await
-                .map_err(io::Error::from)??)
+                });
+                Ok(committing.await?)
             }
             Artifact::Archive { root, executable } => {
                 let missing = || DownloadError::MissingExecutable { url: self.url.to_owned(), executable: executable.to_owned() };
                 let relative = executable.file_name().is_some() && executable.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
                 relative.ok_or_else(missing)?;
-                let receipt = root.join(".sha256");
-                let installed = match fs_err::tokio::read(&receipt).await {
-                    Err(absent) if absent.kind() == ErrorKind::NotFound => false,
-                    bytes => bytes? == self.sha256,
-                };
-                if installed {
-                    let (folder, program) = (root.to_owned(), executable.to_owned());
-                    if task::spawn_blocking(move || executable_in(&folder, &program)).await.map_err(io::Error::from)?? {
-                        return Ok(());
-                    }
+                let (root, executable, digest) = (root.to_owned(), executable.to_owned(), self.sha256);
+                let (folder, program) = (root.clone(), executable.clone());
+                let installed = blocking(move || Ok(existing(fs_err::read(folder.join(".sha256")))?.is_some_and(|held| held == digest) && executable_in(&folder, &program)?));
+                if installed.await? {
+                    return Ok(());
                 }
                 let scratch = tokio::fs::File::from_std(tempfile::tempfile()?);
                 let archive = self.write(client, BufWriter::new(scratch)).await?.into_inner().into_std().await;
-                let (root, executable, digest, error) = (root.to_owned(), executable.to_owned(), self.sha256, missing());
-                task::spawn_blocking(move || unpack(&root, &executable, digest, archive, error)).await.map_err(io::Error::from)?
+                blocking(move || unpack(&root, &executable, digest, archive)).await?.ok_or_else(missing)
             }
         }
     }
@@ -110,18 +102,13 @@ impl Download<'_> {
 }
 
 pub fn executable_digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
-    let metadata = match fs_err::symlink_metadata(path) {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(None),
-        held => held?,
-    };
-    if metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o755 { digest(path) } else { Ok(None) }
+    let held = existing(fs_err::symlink_metadata(path))?;
+    if held.is_some_and(|held| held.is_file() && held.permissions().mode() & 0o7777 == 0o755) { digest(path) } else { Ok(None) }
 }
 
 pub fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
-    let mut file = match fs_err::File::open(path) {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(None),
-        open => BufReader::new(open?),
-    };
+    let Some(file) = existing(fs_err::File::open(path))? else { return Ok(None) };
+    let mut file = BufReader::new(file);
     let mut digest = Hash::new();
     loop {
         let bytes = file.fill_buf()?;
@@ -135,51 +122,39 @@ pub fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     }
 }
 
-fn unpack(root: &Path, executable: &Path, digest: [u8; 32], mut archive: std::fs::File, missing: DownloadError) -> Result<(), DownloadError> {
+fn unpack(root: &Path, executable: &Path, digest: [u8; 32], mut archive: std::fs::File) -> io::Result<bool> {
     archive.rewind()?;
     let root = path::absolute(root)?;
     let parent = root.parent().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
     directories::create(parent)?;
     let staged = tempfile::tempdir_in(parent)?;
     Archive::new(GzDecoder::new(BufReader::new(archive))).unpack(staged.path())?;
-    executable_in(staged.path(), executable)?.ok_or(missing)?;
+    if !executable_in(staged.path(), executable)? {
+        return Ok(false);
+    }
     replacement::replace(&staged.path().join(".sha256"), 0o644, digest.as_slice())?;
-    sync_tree(staged.path())?;
+    WalkDir::new(staged.path()).contents_first(true).into_iter().try_for_each(|entry| match entry? {
+        held if held.file_type().is_dir() || held.file_type().is_file() => directories::sync(held.path()),
+        _ => Ok(()),
+    })?;
     match fs_err::rename(staged.path(), &root) {
         Ok(()) => drop(staged.keep()),
         Err(error) if matches!(error.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists) => {
-            renameat_with(CWD, staged.path(), CWD, &root, RenameFlags::EXCHANGE).map_err(io::Error::from)?;
+            renameat_with(CWD, staged.path(), CWD, &root, RenameFlags::EXCHANGE)?;
             directories::sync(parent)?;
             staged.close()?;
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     }
-    Ok(directories::sync(parent)?)
+    directories::sync(parent).map(|()| true)
 }
 
 fn executable_in(root: &Path, executable: &Path) -> io::Result<bool> {
     let resolved = || -> io::Result<bool> {
         let root = fs_err::canonicalize(root)?;
         let executable = fs_err::canonicalize(root.join(executable))?;
-        Ok(executable.starts_with(root) && runnable(&fs_err::metadata(executable)?))
+        let held = fs_err::metadata(&executable)?;
+        Ok(executable.starts_with(root) && held.is_file() && held.permissions().mode() & 0o111 != 0)
     };
-    match resolved() {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        result => result,
-    }
-}
-
-fn runnable(metadata: &std::fs::Metadata) -> bool { metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 }
-
-fn sync_tree(folder: &Path) -> io::Result<()> {
-    for item in fs_err::read_dir(folder)? {
-        let item = item?;
-        let (path, kind) = (item.path(), item.file_type()?);
-        match (kind.is_dir(), kind.is_file()) {
-            (true, _) => sync_tree(&path)?,
-            (_, true) => fs_err::File::open(path)?.sync_all()?,
-            _ => (),
-        }
-    }
-    directories::sync(folder)
+    Ok(existing(resolved())? == Some(true))
 }

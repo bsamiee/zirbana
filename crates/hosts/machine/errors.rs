@@ -1,6 +1,6 @@
-use core::fmt;
 use std::io;
-use std::process::ExitStatus;
+
+use zirbana_terminal::process::CommandError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,24 +21,33 @@ pub enum MachineError {
         #[source]
         source: Option<Box<dyn core::error::Error + Send + Sync>>,
     },
-    #[error("`{command}` could not run on `{host}`")]
-    Start { host: String, command: String, source: io::Error },
-    #[error("`{command}` on `{host}` exited {status}{}", detail(stderr))]
-    Exited { host: String, command: String, status: u32, stderr: String },
-    #[error("`{command}` on `{host}` ended with {status}{}", detail(stderr))]
-    Ended { host: String, command: String, status: ExitStatus, stderr: String },
+    #[error("a command on `{host}` failed")]
+    Command { host: String, source: CommandError },
     #[error("`{host}` timed out during {operation}")]
     Timeout { host: String, operation: String },
     #[cfg(feature = "ssh")]
     #[error(transparent)]
-    Ssh(#[from] zirbana_ssh::SshError),
+    Ssh(zirbana_ssh::SshError),
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(io::Error),
+}
+
+#[cfg(feature = "ssh")]
+impl From<zirbana_ssh::SshError> for MachineError {
+    fn from(failure: zirbana_ssh::SshError) -> Self {
+        match failure {
+            zirbana_ssh::SshError::Command { host, source } => Self::Command { host, source },
+            failure => Self::Ssh(failure),
+        }
+    }
+}
+
+impl From<io::Error> for MachineError {
+    fn from(failure: io::Error) -> Self { failure.downcast().unwrap_or_else(Self::Io) }
 }
 
 impl MachineError {
     #[must_use]
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::missing_const_for_fn, reason = "The `ssh` feature reads a connection failure here"))]
     pub fn is_retryable(&self) -> bool {
         match self {
             #[cfg(feature = "ssh")]
@@ -48,7 +57,6 @@ impl MachineError {
     }
 
     #[must_use]
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::missing_const_for_fn, reason = "The `ssh` feature reads a connection failure here"))]
     pub fn is_connection_lost(&self) -> bool {
         match self {
             #[cfg(feature = "ssh")]
@@ -56,21 +64,4 @@ impl MachineError {
             _ => false,
         }
     }
-
-    #[must_use]
-    pub fn is_existing_file(&self) -> bool {
-        match self {
-            Self::Io(source) => source.kind() == io::ErrorKind::AlreadyExists,
-            _ => false,
-        }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn detail(stderr: &str) -> impl fmt::Display {
-    fmt::from_fn(move |out| match stderr {
-        "" => Ok(()),
-        text => write!(out, ": {text}"),
-    })
 }

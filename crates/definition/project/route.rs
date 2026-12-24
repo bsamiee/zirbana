@@ -1,3 +1,4 @@
+use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +47,7 @@ pub struct Route {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hostname {
     pub zone: ZoneId,
     pub subdomain: Option<Domain>,
@@ -75,11 +76,12 @@ pub enum Target {
 
 // --- [EDGE]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[serde(deny_unknown_fields)]
 pub enum Edge {
     #[serde(rename = "cloudflare.tunnel")]
     #[schemars(transform = builder(&[]))]
+    #[display("Cloudflare Tunnel{}", if _0.cache { " with caching" } else { "" })]
     Tunnel(cloudflare::Tunnel),
 }
 
@@ -102,6 +104,21 @@ pub struct Ingress {
 impl Ingress {
     pub const HTTP_PORT: u16 = 80;
     pub const HTTPS_PORT: u16 = 443;
+}
+
+impl fmt::Display for Ingress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { machine, addresses, ttl, certificates } = self;
+        write!(f, "{machine}")?;
+        if !addresses.is_empty() {
+            write!(f, " at {}", addresses.iter().format(", "))?;
+        }
+        ttl.iter().try_for_each(|ttl| write!(f, " with DNS TTL {ttl}s"))?;
+        certificates.iter().try_for_each(|Acme { email, directory }| {
+            write!(f, " with ACME for {email}")?;
+            directory.iter().try_for_each(|directory| write!(f, " via {directory}"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -136,11 +153,10 @@ pub(crate) fn check(root: &Site, environment: &Environment, declared: &BTreeMap<
                     Ok(_) => None,
                     Err(reason) => Some(reason),
                 },
-            [Segment::Container(name)] => match environment.containers.iter().filter(|container| container.id.name() == name).at_most_one() {
-                Ok(None) => Some(format!("`{}` holds no `{address}`", environment.id)),
-                Ok(Some(container)) if container.port.is_none() => Some(format!("`{address}` states no `port`")),
-                Ok(Some(_)) | Err(_) => None,
-            },
+            [Segment::Container(name)] => {
+                let mut containers = environment.containers.iter().filter(|container| container.id.name() == name);
+                environment.absent(address.clone()).or_else(|| containers.all(|container| container.port.is_none()).then(|| format!("`{address}` states no `port`")))
+            }
             _ => Some(format!("a route reaches a process, a container or `identity`, and `{address}` is none of them")),
         }
     };

@@ -9,6 +9,7 @@ use zirbana::daemon::{CommandLine, Daemon, Program, Scope};
 use zirbana::errors::{InvalidValue, Refusal};
 use zirbana_deployment::machines::daemons::{manager, resolve_programs, service};
 use zirbana_machine::Machine;
+use zirbana_machine::files::Entry;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_project_tests::decode;
 use zirbana_service_manager::{Manager, ServiceManager};
@@ -57,7 +58,7 @@ fn units_name_no_engine_version_so_an_upgrade_leaves_a_probed_daemon_running() -
            {"id":"daemon:relay","command":["/opt/relay/relay"],"keep":{"ready":{"exec":["test","-e","/run/relay"],"within":"30s"}}}"#,
     )? {
         let files = services.files(&service("zirbana.tools.local.", &daemon, home, home))?;
-        let written = files.values().map(|file| String::from_utf8_lossy(&file.bytes)).collect::<String>();
+        let written = files.values().filter_map(|entry| if let Entry::File(bytes) = entry { Some(String::from_utf8_lossy(bytes)) } else { None }).collect::<String>();
         assert!(written.contains("/engine/current/zirbana internal ready "), "{written}");
         assert!(!written.contains(env!("CARGO_PKG_VERSION")), "{written}");
     }

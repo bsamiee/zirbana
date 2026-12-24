@@ -20,6 +20,7 @@ use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, Label, Project};
+use zirbana_jobs::postgres::RelayGroup;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
@@ -43,7 +44,7 @@ use crate::services::ports::{Operations, apply_with_ports};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::{Services, record_services};
 use crate::state::{Claim, ClaimStore, local};
-use crate::worker::{Maintenance, routes};
+use crate::worker::{finish, routes};
 use crate::{DeploymentError, Exchange};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -75,7 +76,7 @@ pub(crate) struct LocalEnvironment<'run> {
 
 #[derive(Default)]
 pub struct Session {
-    held: Option<(Client<UnixStream>, Maintenance)>,
+    held: Option<(Client<UnixStream>, RelayGroup<String>)>,
     pub files: Vec<PathBuf>,
     pub processes: Vec<Launch>,
     pub ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
@@ -98,10 +99,9 @@ impl Session {
     }
 
     pub async fn wait(&mut self) -> DeploymentError {
-        let Some((lease, work)) = &mut self.held else { return pending().await };
-        tokio::select! {
-            source = lease.closed() => DeploymentError::Session { exchange: Exchange::Hold, source },
-            failure = work.wait() => failure,
+        match &mut self.held {
+            Some((lease, _)) => DeploymentError::Session { exchange: Exchange::Hold, source: lease.closed().await },
+            None => pending().await,
         }
     }
 
@@ -112,7 +112,7 @@ impl Session {
 
     pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         match self.held {
-            Some((_lease, work)) => work.finish(result).await,
+            Some((_lease, relays)) => finish(relays, result).await,
             None => result,
         }
     }
@@ -158,7 +158,7 @@ impl<'run> LocalEnvironment<'run> {
         let (host, prefix, services) = (self.host, service_prefix(&self.project), manager(Machine::Local, &self.host.home));
         let wanted = self.resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
         let scopes = self.scopes();
-        let (installed, planned) = tokio::join!(installations(host, &scopes), async { services.plan(&prefix, &wanted, &services.observe(&prefix, &wanted, self.bound).await?) });
+        let (installed, planned) = tokio::join!(installations(host, &scopes), async { services.plan(&prefix, &wanted, &services.observe(&prefix, &wanted).await?) });
         let installed = installed.map_or_else(Validated::Fail, Validated::Good);
         installed.map2(planned.map_or_else(Validated::Fail, Validated::Good), |installed, planned| (installed, planned)).ok().map_err(|failures| refused(failures, &prefix, None))
     }
@@ -198,15 +198,14 @@ impl<'run> LocalEnvironment<'run> {
                 let observed = docker.observe_project(project, *bound).await?;
                 let record = local(host, project, &document.backend).await?.contents.record;
                 let (_, _, operations) = self.changes(&services, (&docker, &daemon), observed.clone(), record, &services.reserved_ports()).await?;
-                (Some(observed), Some(operations))
+                (Some(observed), Some(operations.plan))
             }
-            None => (None, (!self.needs_docker()).then(Operations::default)),
+            None => (None, (!self.needs_docker()).then(Default::default)),
         };
-        let (acquisitions, containers) = containers.map(|Operations { images, plan, .. }| (images, plan)).unzip();
         let services = services.names().cloned().collect();
-        let (acquisitions, deferred_services) = (acquisitions.unwrap_or_default(), containers.is_none());
-        let report = Local { guest, restarted, install, acquisitions, containers, services, deferred_services, daemons };
-        Ok(Plan::local(document, &self.resources, &report, observed.as_ref()))
+        let deferred_services = containers.is_none();
+        let report = Local { guest, restarted, install, containers, services, deferred_services, daemons };
+        Ok(Plan::local(document, &self.resources, &report, observed.as_ref())?)
     }
 
     pub(crate) async fn start(&self) -> Result<(Plan, Result<Session, NEVec<DeploymentError>>), DeploymentError> {
@@ -230,7 +229,6 @@ impl<'run> LocalEnvironment<'run> {
                 supervisor.recover(&prefix, *bound).await?;
                 let supervised = self.supervision().await?;
                 install_local(host, &self.scopes()).await?;
-                cleanup::record_log_limits(&host.home, &resources.daemons, &prefix).await?;
                 supervised
             }
         };
@@ -242,9 +240,8 @@ impl<'run> LocalEnvironment<'run> {
             (false, Lifetime::Kept) => guest::observe(home).await?,
             (false, Lifetime::Session | Lifetime::Command) => None,
         };
-        let report =
-            Local { guest, restarted, install, containers: Some(zirbana_docker::projects::plan::Plan::default()), services: services.names().cloned().collect(), daemons, ..<Local>::default() };
-        let mut plan = Plan::local(document, resources, &report, None);
+        let report = Local { guest, restarted, install, containers: Some(zirbana_docker::projects::plan::Plan::default()), services: services.names().cloned().collect(), daemons, ..Local::default() };
+        let mut plan = Plan::local(document, resources, &report, None)?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
         let label = LeaseKey::try_new(&project.name).expect("a project's text");
         let lease = OptionFuture::from(engine.as_ref().filter(|_| *lifetime != Lifetime::Kept).map(|_| sessions::held(&host.home, &host.engine, &label))).await.transpose()?;
@@ -257,14 +254,14 @@ impl<'run> LocalEnvironment<'run> {
                 let running = async {
                     let (record, mut relay) = (claim.state().contents.record.clone(), relay);
                     let ports = services.names().map(|name| Ok((name.clone(), record.stored(name)?.instance.ports.clone()))).collect::<Result<_, PlanError>>()?;
-                    relay.retain(&docker, &record, *bound, |_| true).await?;
-                    let work = relay.start(&record)?;
+                    relay.retain(&docker, &record, *bound).await?;
+                    let relays = relay.start(&record).await?;
                     let launching = OptionFuture::from(
                         (*lifetime == Lifetime::Session).then(|| Box::pin(launched((&docker, &daemon, project), (document, input.as_ref()), host, resources, (claim, &record), *bound))),
                     );
                     match launching.await.transpose() {
-                        Ok(processes) => Ok(Session { held: Some((lease, work)), files, processes: processes.unwrap_or_default(), ports, moved, record }),
-                        Err(error) => work.finish(Err(error)).await,
+                        Ok(processes) => Ok(Session { held: Some((lease, relays)), files, processes: processes.unwrap_or_default(), ports, moved, record }),
+                        Err(error) => finish(relays, Err(error)).await,
                     }
                 };
                 running.await.map_err(NEVec::new)
@@ -299,7 +296,7 @@ impl<'run> LocalEnvironment<'run> {
         .await?;
         record_services(claim, &record).await?;
         NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
-        let failures = seeds::reconcile(services, (docker, &record), &BTreeSet::new(), (document, &resources.instances), (Revision::new(host.started), None), claim).await?;
+        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), claim).await?;
         DeploymentError::all(failures).map(|()| moved)
     }
 }

@@ -32,7 +32,7 @@ use crate::{Cancel, DeploymentError, Operation};
 impl Exec {
     pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (command, mut session) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
+            let (command, mut session) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
             let ended = pty::run(command, async { select(pin!(session.wait()), pin!(run.cancelled())).await.factor_first().0 }).await;
             session.finish(ended.map_err(DeploymentError::from).flatten()).await
         })
@@ -41,7 +41,7 @@ impl Exec {
 
     pub async fn capture(&self, lifetime: &mut Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (mut command, mut session) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
+            let (mut command, mut session) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
             let mut lost = None;
             let interrupted = async {
                 match select(pin!(session.wait()), pin!(run.interrupted())).await {

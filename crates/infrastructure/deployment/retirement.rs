@@ -202,7 +202,7 @@ impl Retirement {
                                     .ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
                                 let id = operation(&claim.state(), target, self.revision);
                                 claim.intend(&id, Timestamp::now(), Some(machine.clone())).await?;
-                                if network { docker.remove_owned_network(project, identity).await } else { docker.remove_owned_container(project, identity).await }.map_err(RemovalError::from)?;
+                                docker.remove_owned(project, identity).await.map_err(RemovalError::from)?;
                                 (id, false)
                             }
                             _ => return Err(RemovalError::Drift.into()),

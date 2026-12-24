@@ -52,7 +52,7 @@ use crate::support::{home, unique};
 const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd
 ";
-const ENTRY: [&str; 2] = ["sleep", "infinity"];
+const ENTRY: [&str; 3] = ["sh", "-c", "echo serving; exec sleep infinity"];
 const WITHIN: Duration = Duration::from_mins(2);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -198,6 +198,12 @@ impl Trial {
     fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 
     fn plan_command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
+        let mut command = self.command(checkout, arguments);
+        command.arg(self.path("release.json"));
+        command
+    }
+
+    fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
         command
             .env_clear()
@@ -207,7 +213,6 @@ impl Trial {
             .env("ZIRBANA_MACHINE_WEB_KEY", &self.key)
             .current_dir(checkout)
             .args(arguments)
-            .arg(self.path("release.json"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -433,6 +438,31 @@ async fn a_changed_workload_requires_a_new_review_before_recovery(#[case] role: 
         let running = trial.workloads().await?.into_iter().filter_map(|(unit, held)| (held.state == RUNNING).then_some(unit)).collect::<BTreeSet<_>>();
         assert_eq!(running, serving, "release {} after {change:?} {name}", restored.release.revision);
         assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "cluster and row through PgBouncer after {change:?} {name}");
+        Ok(())
+    })
+    .await
+}
+
+// --- [ADDRESSES]
+
+#[tokio::test]
+async fn logs_read_every_replica_and_a_saved_removal_applies_from_another_checkout() -> Result<(), Box<dyn Error>> {
+    staged("release-address", async |trial| {
+        let Deployment { workloads, .. } = trial.completed().await?;
+        let environment = trial.environment.as_ref();
+        let printed = async |name: &str| -> Result<Vec<String>, Box<dyn Error>> {
+            let printed = succeeded(timeout(WITHIN, trial.command(&trial.runner, &["logs", name, environment]).output()).await??)?;
+            Ok(String::from_utf8(printed)?.lines().map(str::to_owned).sorted().collect())
+        };
+        let each = [1, 2].map(|replica| format!("machine:web/app:web/process:serve/replica:{replica} serving"));
+        assert_eq!((printed("app:web").await?, printed("app:web/process:serve/replica:2").await?), (each.to_vec(), vec!["serving".to_owned()]), "logs of the app and of one replica");
+
+        succeeded(timeout(WITHIN, trial.plan_command(&trial.author, &["destroy", environment, "--workloads", "--out"]).output()).await??)?;
+        assert_eq!(trial.workloads().await?, workloads, "reviewing the removal changes nothing");
+        let refused = timeout(WITHIN, trial.plan_command(&trial.runner, &["apply", "--parallel", "2", "--plan"]).output()).await??;
+        assert_eq!((ExitCode::try_from(refused.status), trial.workloads().await?), (Ok(ExitCode::DataErr), workloads), "{}", String::from_utf8_lossy(&refused.stderr));
+        succeeded(trial.apply(&trial.runner).await?)?;
+        assert_eq!(states(&trial.workloads().await?), BTreeMap::new(), "the saved removal took every workload of {}", trial.project);
         Ok(())
     })
     .await

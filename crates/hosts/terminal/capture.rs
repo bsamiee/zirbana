@@ -26,7 +26,7 @@ impl Capture {
     #[must_use]
     pub const fn new(limit: NonZero<usize>) -> Self { Self { limit, first: Vec::new(), last: VecDeque::new(), omitted: 0 } }
 
-    fn push(&mut self, bytes: &[u8]) {
+    pub fn push(&mut self, bytes: &[u8]) {
         let limit = self.limit.get();
         let (prefix, rest) = bytes.split_at(bytes.len().min(limit - self.first.len()));
         self.first.extend_from_slice(prefix);
@@ -58,6 +58,19 @@ impl Capture {
                     omitted: omitted.saturating_add(clipped).saturating_add(start),
                 }
             }
+        }
+    }
+}
+
+impl Default for Capture {
+    fn default() -> Self { Self::new(const { NonZero::new(1 << 19).unwrap() }) }
+}
+
+impl From<Contents> for Vec<u8> {
+    fn from(contents: Contents) -> Self {
+        match contents {
+            Contents::Whole(bytes) => bytes,
+            Contents::Ends { first, last, omitted } => format!("{first}\n[{omitted} bytes omitted]\n{last}").into_bytes(),
         }
     }
 }

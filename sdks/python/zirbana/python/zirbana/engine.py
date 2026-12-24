@@ -1,6 +1,6 @@
 """Run the native engine from a Python program."""
 
-from asyncio.subprocess import Process, create_subprocess_exec
+from asyncio.subprocess import create_subprocess_exec, Process
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import files, PackageNotFoundError

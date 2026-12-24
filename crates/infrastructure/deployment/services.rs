@@ -16,7 +16,6 @@ use zirbana::container::Container;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::resource::postgres::Setting;
-use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::PlanError;
@@ -36,7 +35,7 @@ use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
-use crate::worker::{QueueActivity, queue_activity};
+use crate::worker::draining_receivers;
 use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -75,7 +74,7 @@ enum Provider {
 fn provider(engine: ServiceEngine) -> Option<Provider> {
     match engine {
         ServiceEngine::Postgres => Some(postgres::Postgres.into()),
-        ServiceEngine::Redis | ServiceEngine::Valkey => Some(valkey::Valkey { engine }.into()),
+        ServiceEngine::Redis | ServiceEngine::Valkey => valkey::engine(engine).map(|engine| valkey::Valkey(engine).into()),
         ServiceEngine::Seaweedfs => Some(seaweedfs::Seaweedfs.into()),
         ServiceEngine::Traefik => Some(traefik::Traefik.into()),
         ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => None,
@@ -114,7 +113,7 @@ impl<'target> ServiceTarget<'target> {
 struct ServiceShares<'shares> {
     requests: &'shares [ShareRequest<'shares>],
     overwritable: &'shares [(Name, String)],
-    queue_activity: &'shares BTreeMap<String, QueueActivity>,
+    draining: &'shares BTreeSet<String>,
 }
 
 struct ShareRequest<'definition> {
@@ -271,35 +270,24 @@ impl<'definition> Services<'definition> {
                 None => (pinned(engine.image()), None),
             };
             volumes.extend(plan.volume.as_ref().map(|unit| Volume { instance: name.clone(), unit: unit.clone(), postgres: installation }));
-            Ok::<_, DeploymentError>((ServiceInstance { name: name.clone(), image: ImageReference::from(&image), category, engine, containers, ports: &stored.instance.ports }, image))
+            Ok::<_, DeploymentError>(ServiceInstance { name: name.clone(), image, category, engine, containers, ports: &stored.instance.ports })
         });
-        let (instances, members): (Vec<_>, Vec<_>) = instances.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let mut parts = specs(self.project, instances, declared, daemon, lifetime)?;
+        let mut parts = specs(self.project, instances.collect::<Result<_, _>>()?, declared, daemon, lifetime)?;
         private.inspect(|private| private.publish(&mut parts, self.entries.iter().map(|plan| (plan.source.name(), plan.source.category)), record, &observed));
         let reloads = postgres::configuration::configure(docker, &mut parts, &mut observed, servers, self.bound).await?;
-        observed.retained_containers.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
-        let origin = ingress.and_then(|scope| Some((scope.origin?, scope.routed)));
-        let (pulled, plan) = planned(self.project, (declared, origin), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
-        let handovers = ingress
-            .into_iter()
-            .flat_map(|scope| {
-                let retained = observed.containers.iter().filter(move |container| scope.protects(container)).filter_map(|container| ContainerScope::declared(self.project, container));
-                scope.routed.iter().cloned().chain(retained)
-            })
-            .map(|id| self.project.container_name(id.name()))
-            .collect();
-        Ok(Operations { images: plan.images(iter::chain(&pulled, &members))?, plan, reloads, volumes, handovers })
+        observed.serving.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
+        let plan = planned(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
+        Ok(Operations { plan, reloads, volumes })
     }
 
     pub(crate) async fn reconcile(
         &self,
         docker: &Docker,
         record: &Record,
-        omitted_receivers: &BTreeSet<String>,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
-        let activity = &queue_activity(self.entries.iter().map(|plan| plan.source), record, omitted_receivers, self.bound).await?;
-        let empty = &BTreeMap::new();
+        let draining = &draining_receivers(self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
+        let empty = &BTreeSet::new();
         let before = &before;
         let mut failures = Vec::new();
         let mut proxies = Vec::new();
@@ -320,7 +308,7 @@ impl<'definition> Services<'definition> {
             .map(async |plan| {
                 let name = plan.source.name();
                 let target = ServiceTarget { docker, project: self.project, stored: record.stored(name)?, bound: self.bound };
-                let shares = ServiceShares { requests: &plan.requests, overwritable: &[], queue_activity: activity.get(name).unwrap_or(empty) };
+                let shares = ServiceShares { requests: &plan.requests, overwritable: &[], draining: draining.get(name).unwrap_or(empty) };
                 let (created, errors) = plan.runtime.provider.reconcile(target, shares, async |created| before(name, created).await).await?;
                 Ok::<_, DeploymentError>((name, created, errors))
             })
@@ -339,7 +327,7 @@ impl<'definition> Services<'definition> {
             if enabled.len() == retained.len() {
                 continue;
             }
-            let shares = ServiceShares { requests: &plan.requests, overwritable: &enabled, queue_activity: empty };
+            let shares = ServiceShares { requests: &plan.requests, overwritable: &enabled, draining: empty };
             let (_, errors) = plan.runtime.provider.reconcile(target, shares, async |_| Ok(())).await?;
             failures.extend(errors);
         }

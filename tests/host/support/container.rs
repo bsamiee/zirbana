@@ -8,7 +8,7 @@ use bollard::query_parameters::{CreateContainerOptions, LogsOptions};
 use futures::TryStreamExt;
 use tokio::time::timeout;
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::containers::exec::Exit;
+use zirbana_docker::containers::exec::{Exit, ExitCause};
 use zirbana_docker::projects::warn;
 use zirbana_docker::{Docker, DockerError, Label, Project};
 
@@ -69,7 +69,7 @@ async fn output(docker: &Docker, id: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
 
 pub(super) fn exit_code(outcome: Result<Exit, DockerError>) -> io::Result<i64> {
     match outcome {
-        Ok(Exit { status, message: Some(error) }) if !error.is_empty() => Err(io::Error::other(Error::DockerContainerWaitError { error, code: status })),
+        Ok(Exit { status, cause: Some(ExitCause::Engine(error)) }) => Err(io::Error::other(Error::DockerContainerWaitError { error, code: status })),
         Ok(Exit { status, .. }) => Ok(status),
         Err(source @ DockerError::Missing { .. }) => Err(io::Error::new(ErrorKind::UnexpectedEof, source)),
         Err(DockerError::Io(source)) => Err(source),

@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStringExt;
@@ -10,13 +9,14 @@ use serde::{Deserialize, Serialize};
 use tokio::task;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, DockerError, Host, Project};
+use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 
 use super::cleanup::entries;
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::machines::daemons::{manager, reconcile, service_prefix};
+use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::NAMESPACE;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -51,13 +51,8 @@ impl CheckoutDocker {
 
     pub(crate) async fn read(records: &Path) -> Result<Option<Self>, CheckoutError> {
         let path = Self::file(records);
-        match fs_err::tokio::read(&path).await {
-            Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
-            read => read
-                .and_then(|bytes| zirbana::decoding::read(&bytes).map_err(|source| io::Error::new(ErrorKind::InvalidData, source)))
-                .map(Some)
-                .map_err(|source| CheckoutError::Record { path, source }),
-        }
+        let decode = |bytes: Vec<u8>| zirbana::decoding::read(&bytes).map_err(|source| io::Error::new(ErrorKind::InvalidData, source));
+        existing(fs_err::tokio::read(&path).await).and_then(|held| held.map(decode).transpose()).map_err(|source| CheckoutError::Record { path, source })
     }
 
     pub(crate) fn require(&self, root: &Path, id: Option<&str>) -> Result<(), CheckoutError> {
@@ -102,14 +97,12 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
     let home = EngineHome::User(folder);
     let path = home.path(Location::CheckoutLock { project: &project.name });
     let Some(holding) = task::spawn_blocking(move || Lock::try_acquire(&path, Access::Exclusive)).await.map_err(io::Error::from)?? else { return Ok(()) };
-    let root = match fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(()),
-        read => PathBuf::from(OsString::from_vec(read?)),
-    };
+    let recorded = existing(fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await)?;
+    let Some(root) = recorded.map(|bytes| PathBuf::from(OsString::from_vec(bytes))) else { return Ok(()) };
     if fs_err::tokio::try_exists(&root).await? {
         return Ok(());
     }
-    reconcile(&manager(Machine::Local, folder), &service_prefix(project), &[], bound).await?;
+    manager(Machine::Local, folder).reconcile(&service_prefix(project), &[], bound).await?;
     if let Some(owner) = CheckoutDocker::read(records).await? {
         let Some(docker) = docker else { return Ok(owner.require(&root, None)?) };
         let incomplete = |source| CheckoutError::Cleanup { root: root.clone(), source: Box::new(source) };
@@ -117,7 +110,7 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
         owner.require(&root, native.id.as_deref())?;
         let removing = async {
             let observed = docker.observe_project(project, bound).await?;
-            docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, Vec::new(), &BTreeSet::new(), bound).await?;
+            docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
             Ok::<_, DeploymentError>(observed)
         };
         let observed = removing.await.map_err(incomplete)?;
