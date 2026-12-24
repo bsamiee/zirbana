@@ -19,7 +19,7 @@ name = "valkey"
 path = "../../../tests/crates/databases/valkey/main.rs"
 
 [features]
-docker = ["dep:bollard", "dep:zirbana-docker"]
+docker = ["dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-telemetry"]
 
 [dependencies]
@@ -37,6 +37,7 @@ serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 zirbana-docker = { workspace = true, optional = true }
+zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]

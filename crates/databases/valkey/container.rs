@@ -6,7 +6,8 @@ use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{ContainerSpec, ImageReference, Project};
+use zirbana_docker::{ContainerSpec, Project};
+use zirbana_registry::PinnedImage;
 
 use crate::server::{ADMINISTRATOR, password_hash};
 
@@ -79,7 +80,7 @@ impl ServerConfig<'_> {
     }
 
     #[must_use]
-    pub fn container(&self, project: &Project, name: &str, image: ImageReference, published: NonZero<u16>) -> ContainerSpec {
+    pub fn container(&self, project: &Project, name: &str, image: PinnedImage, published: NonZero<u16>) -> ContainerSpec {
         let unit = project.container_name(name);
         let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: Some(published.to_string()) };
         let volume = (self.storage == Storage::Durable).then(|| Mount { target: Some(DATA.to_owned()), source: Some(unit.clone()), typ: Some(MountType::VOLUME), ..Mount::default() });
