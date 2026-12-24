@@ -1,4 +1,3 @@
-use core::fmt;
 use core::num::NonZero;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -55,18 +54,8 @@ pub enum Credential {
     Bearer(SecretString),
 }
 
-impl Credential {
-    fn parts(&self) -> (Option<&str>, bool, &str) {
-        match self {
-            Self::Password(user, password) => (Some(user), false, password.expose_secret()),
-            Self::Identity(token) => (None, true, token.expose_secret()),
-            Self::Bearer(token) => (None, false, token.expose_secret()),
-        }
-    }
-}
-
 impl PartialEq for Credential {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
+    fn eq(&self, other: &Self) -> bool { RegistryAuth::from(self) == RegistryAuth::from(other) }
 }
 
 impl Eq for Credential {}
@@ -91,14 +80,10 @@ impl From<&Credential> for RegistryAuth {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCredential {
     pub host: Host,
     pub credential: Credential,
-}
-
-impl fmt::Debug for HostCredential {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("HostCredential").field("host", &self.host).finish_non_exhaustive() }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,9 +102,10 @@ impl AuthConfig {
         Self { file: Some(folder.join("config.json")), ..Self::default() }
     }
 
-    pub async fn find(&self, host: &Host) -> Result<Option<Credential>, RegistryError> {
+    pub async fn find(&self, host: &Host) -> Result<Option<HostCredential>, RegistryError> {
+        let named = |credential| HostCredential { host: host.clone(), credential };
         if let Some(held) = self.hosts.get(host) {
-            return Ok(Some(held.clone()));
+            return Ok(Some(named(held.clone())));
         }
         let server = if *host == Host::DOCKER_HUB { "https://index.docker.io/v1/".to_owned() } else { host.to_string() };
         let (document, file) = (self.document.clone(), self.file.clone());
@@ -128,7 +114,7 @@ impl AuthConfig {
             let documents = document.map(|text| text.expose_secret().as_bytes().to_vec()).into_iter().chain(saved);
             Ok::<_, io::Error>(documents.map(|bytes| search(&bytes, &server)).find_map(Result::transpose).transpose())
         });
-        searched.await.map_err(io::Error::from)??.map_err(|source| RegistryError::Credential { host: host.clone(), source })
+        searched.await.map_err(io::Error::from)??.map(|found| found.map(named)).map_err(|source| RegistryError::Credential { host: host.clone(), source })
     }
 }
 

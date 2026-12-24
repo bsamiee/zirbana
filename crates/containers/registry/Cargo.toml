@@ -20,7 +20,7 @@ path = "../../../tests/crates/containers/registry/main.rs"
 
 [features]
 default = ["layout", "server"]
-layout = ["dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:nonempty-collections", "dep:tar", "dep:tempfile", "tokio/fs", "tokio/io-util"]
+layout = ["dep:flate2", "dep:tar", "dep:tempfile", "tokio/fs", "tokio/io-util"]
 server = ["layout", "dep:axum", "tokio/net"]
 
 [dependencies]
@@ -33,10 +33,9 @@ derive_more = { workspace = true, features = ["display"] }
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
-hex = { workspace = true, optional = true }
-hmac-sha256 = { workspace = true, optional = true }
+hex.workspace = true
+hmac-sha256.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
-nonempty-collections = { workspace = true, optional = true }
 oci-client.workspace = true
 oci-spec.workspace = true
 secrecy = { workspace = true, features = ["serde"] }

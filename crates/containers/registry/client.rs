@@ -1,30 +1,29 @@
 use core::fmt;
-use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
-use backon::{ExponentialBuilder, Retryable};
-use bytes::Bytes;
-use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
-use oci_client::client::{ClientConfig, LayerDescriptor};
-use oci_client::errors::OciDistributionError;
-use oci_client::manifest::{IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, ImageIndexEntry, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciImageIndex};
-use oci_client::secrets::RegistryAuth;
+use oci_client::client::ClientConfig;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Arch, Descriptor, Digest, Os, Platform};
+use oci_spec::image::{Arch, Descriptor, Digest, ImageIndexBuilder, MediaType, Os, Platform, SCHEMA_VERSION};
 use serde_json::Value;
 use tokio::sync::Semaphore;
+#[cfg(feature = "layout")]
+use {
+    crate::layout::{self, Layout},
+    oci_client::client::LayerDescriptor,
+    serde::de::DeserializeOwned,
+    tokio::task,
+};
 
 use crate::credentials::{AuthConfig, Host, HostCredential};
-use crate::errors::{RegistryError, digest, is_rate_limited};
-use crate::index::{Chunks, Content, Manifest, Root, Variant, attested, decode, embedded, gather, variants};
-#[cfg(feature = "layout")]
-use crate::layout::{self, Layout};
+use crate::errors::{RegistryError, digest};
+use crate::index::{Content, Document, Manifest, Variant, all, attested, select, variants};
 use crate::platforms;
-use crate::transfer::{Transfer, by_digest};
+use crate::repository::Repository;
+use crate::transfer::Transfer;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,8 +53,13 @@ impl PinnedImage {
     }
 
     pub async fn with_credentials(self, credentials: &AuthConfig) -> Result<Self, RegistryError> {
-        let host = Host::from(&parse(&self.reference)?);
-        Ok(Self { credential: credentials.find(&host).await?.map(|credential| HostCredential { host, credential }), ..self })
+        let credential = credentials.find(&Host::from(&parse(&self.reference)?)).await?;
+        Ok(Self { credential, ..self })
+    }
+
+    pub fn with_digest(&self, digest: Digest) -> Result<Self, RegistryError> {
+        let named = parse(&self.reference)?.clone_with_digest(digest.to_string());
+        Ok(Self::new(&named, digest, self.credential.clone()))
     }
 }
 
@@ -73,6 +77,8 @@ pub struct InspectedImage {
 }
 
 impl InspectedImage {
+    pub fn variant(&self, platform: &Platform) -> Result<&Variant, RegistryError> { select(&self.variants, platform) }
+
     #[must_use]
     pub fn linux_architectures(&self) -> Vec<Arch> {
         self.variants
@@ -87,9 +93,12 @@ impl InspectedImage {
 
 pub struct Client {
     anonymous: oci_client::Client,
-    authenticated: oci_client::Client,
+    signed: oci_client::Client,
+    writing: oci_client::Client,
     credentials: AuthConfig,
     mirrors: BTreeMap<Host, Host>,
+    requests: Semaphore,
+    uploads: Semaphore,
 }
 
 impl fmt::Debug for Client {
@@ -103,45 +112,52 @@ impl Client {
     }
 
     pub fn with_config(options: impl Fn() -> ClientConfig, credentials: AuthConfig, mirrors: BTreeMap<Host, Host>) -> Result<Self, RegistryError> {
-        let client = || oci_client::Client::try_from(ClientConfig { platform_resolver: None, ..options() }).map_err(|source| RegistryError::Client { source: Box::new(source) });
-        Ok(Self { anonymous: client()?, authenticated: client()?, credentials, mirrors })
+        let client = |config| oci_client::Client::try_from(ClientConfig { platform_resolver: None, ..config }).map_err(|source| RegistryError::Client { source: Box::new(source) });
+        Ok(Self {
+            anonymous: client(options())?,
+            signed: client(options())?,
+            writing: client(ClientConfig { use_monolithic_push: true, read_timeout: None, ..options() })?,
+            credentials,
+            mirrors,
+            requests: Semaphore::new(16),
+            uploads: Semaphore::new(4),
+        })
     }
 
-    pub async fn inspect_all<'read>(&self, references: impl IntoIterator<Item = &'read Reference>, bound: NonZero<usize>) -> HashMap<&'read Reference, Result<InspectedImage, RegistryError>> {
-        let requests = &Semaphore::new(bound.get());
-        let references = references.into_iter().collect::<HashSet<_>>();
-        stream::iter(references).map(async |reference| (reference, self.resolve(reference, None, (requests, bound)).await)).buffer_unordered(bound.get()).collect().await
+    #[must_use]
+    pub const fn credentials(&self) -> &AuthConfig { &self.credentials }
+
+    // --- [READING]
+
+    pub async fn inspect_all<'read>(&self, references: impl IntoIterator<Item = &'read Reference>) -> HashMap<&'read Reference, Result<InspectedImage, RegistryError>> {
+        let distinct = references.into_iter().collect::<HashSet<_>>();
+        future::join_all(distinct.into_iter().map(async |reference| (reference, self.inspect(reference).await))).await.into_iter().collect()
     }
 
-    pub async fn inspect(&self, reference: &Reference, platform: Option<&Platform>, bound: NonZero<usize>) -> Result<InspectedImage, RegistryError> {
-        self.resolve(reference, platform, (&Semaphore::new(bound.get()), bound)).await
-    }
-
-    pub async fn digest(&self, reference: &Reference) -> Result<Digest, RegistryError> {
-        let found = self.read(reference, async |client, auth| client.fetch_manifest_digest(reference, auth).await).await?;
-        digest(&reference.whole(), &found)
-    }
-
-    pub async fn tags(&self, reference: &Reference) -> Result<Vec<String>, RegistryError> {
-        self.read(reference, async |client, auth| client.list_tags(reference, auth, None, None).await.map(|listed| listed.tags)).await
-    }
-
-    pub async fn referrers(&self, reference: &Reference, artifact_type: Option<&str>) -> Result<OciImageIndex, RegistryError> {
-        self.read(reference, async |client, auth| {
-            client.store_auth_if_needed(reference.resolve_registry(), auth).await;
-            client.pull_referrers(reference, artifact_type).await
+    pub async fn inspect(&self, reference: &Reference) -> Result<InspectedImage, RegistryError> {
+        self.read(reference, None, async |repository| {
+            let document = repository.read(&repository.reference).await?;
+            let image = PinnedImage::new(&repository.reference, document.digest.clone(), repository.credential.clone());
+            Ok(InspectedImage { image, variants: variants(&repository, document, None).await? })
         })
         .await
     }
 
+    pub async fn digest(&self, reference: &Reference) -> Result<Digest, RegistryError> { self.read(reference, None, async |repository| Ok(repository.read(&repository.reference).await?.digest)).await }
+
+    pub async fn tags(&self, reference: &Reference) -> Result<Vec<String>, RegistryError> { self.read(reference, None, async |repository| repository.tags().await).await }
+
+    pub async fn referrers(&self, image: &PinnedImage, artifact_type: Option<&str>) -> Result<Vec<Descriptor>, RegistryError> {
+        let listing = async |repository: Repository<'_>| Ok(repository.referrers(&image.digest, artifact_type).await?.manifests().clone());
+        self.read(&parse(&image.reference)?, image.credential.as_ref(), listing).await
+    }
+
     pub async fn attestations(&self, image: &PinnedImage, variant: &Variant) -> Result<Vec<Value>, RegistryError> {
-        let source = self.repository(image).await?;
-        let Manifest::Index(index) = source.root(&source.reference).await?.manifest else { return Ok(Vec::new()) };
-        let stated = index.manifests.iter().map(|entry| &entry.descriptor).filter(|entry| attested(entry) == Some(variant.manifest.as_ref()));
-        stream::iter(stated)
-            .then(async |entry| match source.manifest(entry).await?.1 {
-                Manifest::Image(attestation) =>
-                    stream::iter(attestation.layers()).then(async |layer| decode(layer.digest().as_ref(), &gather(&source, layer).await?)).try_collect::<Vec<Value>>().await,
+        let (source, document) = self.open(image).await?;
+        let Manifest::Index(index) = document.manifest else { return Ok(Vec::new()) };
+        stream::iter(index.manifests().iter().filter(|entry| attested(entry) == Some(variant.manifest.as_ref())))
+            .then(async |entry| match source.manifest(entry).await?.manifest {
+                Manifest::Image(attestation) => stream::iter(attestation.layers()).then(|layer| source.json(layer)).try_collect::<Vec<Value>>().await,
                 Manifest::Index(_) => Ok(Vec::new()),
             })
             .try_concat()
@@ -149,197 +165,120 @@ impl Client {
     }
 
     #[cfg(feature = "layout")]
-    pub async fn publish(&self, reference: &Reference, layout: &Layout) -> Result<Digest, RegistryError> {
-        let (client, auth) = self.account(reference).await?;
-        Transfer::new(&**layout.content(), None, client, &auth, reference).await.publish(layout.root().await?).await
-    }
-
-    pub async fn copy(&self, image: &PinnedImage, target: &Reference) -> Result<Digest, RegistryError> {
-        let (source, (client, auth)) = (self.repository(image).await?, self.account(target).await?);
-        let from = &source.reference;
-        let shared = (from.resolve_registry() == target.resolve_registry()).then_some(from);
-        let transfer = Transfer::new(&source, shared, client, &auth, target).await;
-        let (root, referrers) = future::join(source.root(from), self.referrers(from, None)).await;
-        let published = transfer.publish(root?).await?;
-        for entry in referrers?.manifests {
-            let size = u64::try_from(entry.size).map_err(io::Error::other)?;
-            transfer.manifest(&Descriptor::new(entry.media_type.as_str().into(), size, digest(&from.whole(), &entry.digest)?)).await?;
-        }
-        Ok(published)
-    }
-
-    pub async fn join(&self, reference: &Reference, images: &[Digest]) -> Result<Digest, RegistryError> {
-        let (client, auth) = self.account(reference).await?;
-        let source = &Repository { client, reference: reference.clone(), auth: auth.clone(), requests: None };
-        if let [only] = images {
-            return Transfer::new(source, None, client, &auth, reference).await.publish(source.root(&by_digest(reference, only)).await?).await;
-        }
-        let entries = stream::iter(images).then(async |image| {
-            let Root { digest, bytes, manifest } = source.root(&by_digest(reference, image)).await?;
-            let subject = digest.as_ref();
-            match &manifest {
-                Manifest::Index(_) => Ok::<_, RegistryError>(decode::<OciImageIndex>(subject, &bytes)?.manifests),
-                Manifest::Image(built) => Ok(vec![ImageIndexEntry {
-                    media_type: manifest.media_type().to_string(),
-                    digest: digest.to_string(),
-                    size: i64::try_from(bytes.len()).map_err(io::Error::other)?,
-                    platform: Some(decode(subject, &gather(source, built.config()).await?)?),
-                    annotations: None,
-                    artifact_type: None,
-                }]),
-            }
-        });
-        let manifests = entries.try_concat().await?.into_iter().unique_by(|entry| entry.digest.clone()).collect::<Vec<_>>();
-        let available = manifests.iter().filter_map(|entry| entry.platform.clone()).map(platforms::described).filter(platforms::is_runnable).map(|platform| platforms::display(&platform).to_string());
-        let available = available.collect::<Vec<_>>();
-        if let Some(required) = available.iter().duplicates().next().cloned() {
-            return Err(RegistryError::Platform { required, available });
-        }
-        let index = OciImageIndex { schema_version: 2, media_type: Some(OCI_IMAGE_INDEX_MEDIA_TYPE.to_owned()), manifests, artifact_type: None, annotations: None };
-        let published = client.push_manifest_list(reference, &auth, index).await.map_err(|refused| RegistryError::request(reference, refused))?;
-        digest(&reference.whole(), &published.digest)
-    }
-
-    #[cfg(feature = "layout")]
-    pub async fn unpack<T: Send + 'static>(
+    pub async fn unpack<C: DeserializeOwned + Send + 'static, T: Send + 'static>(
         &self,
         image: &PinnedImage,
-        variant: &Variant,
-        visit: impl FnOnce(&mut layout::Files) -> io::Result<T> + Send + 'static,
-    ) -> Result<(oci_spec::image::ImageConfiguration, T), RegistryError> {
-        let source = self.repository(image).await?;
-        let from = &source.reference;
-        let Manifest::Image(manifest) = source.root(&by_digest(from, &variant.manifest)).await?.manifest else {
-            return Err(RegistryError::Platform { required: platforms::display(&variant.platform).to_string(), available: Vec::new() });
-        };
-        let configuration = decode(variant.config.as_ref(), &gather(&source, manifest.config()).await?)?;
+        visit: impl FnOnce(&C, &mut layout::Files) -> io::Result<T> + Send + 'static,
+    ) -> Result<(C, T), RegistryError> {
+        let (source, document) = self.open(image).await?;
+        let Manifest::Image(manifest) = document.manifest else { return Err(RegistryError::Index { image: image.reference.clone() }) };
+        let configuration = source.json::<C>(manifest.config()).await?;
         let layers = stream::iter(manifest.layers()).then(async |layer| {
-            let held = tempfile::tempfile()?;
-            let descriptor = LayerDescriptor { digest: layer.digest().as_ref(), urls: layer.urls() };
-            source.client.pull_blob(from, &descriptor, tokio::fs::File::from_std(held.try_clone()?)).await.map_err(|refused| RegistryError::request(from, refused))?;
+            let (held, descriptor) = (tempfile::tempfile()?, LayerDescriptor { digest: layer.digest().as_ref(), urls: layer.urls() });
+            source.client.pull_blob(&source.reference, &descriptor, tokio::fs::File::from_std(held.try_clone()?)).await.map_err(|refused| source.failed(refused))?;
             Ok::<_, RegistryError>((layer.media_type().clone(), held))
         });
         let layers = layers.try_collect::<Vec<_>>().await?;
-        let visited = tokio::task::spawn_blocking(move || visit(&mut layout::files(layers)?)).await.map_err(io::Error::from)??;
-        Ok((configuration, visited))
+        let visiting = task::spawn_blocking(move || visit(&configuration, &mut layout::files(layers)?).map(|visited| (configuration, visited)));
+        Ok(visiting.await.map_err(io::Error::from)??)
     }
 
-    #[must_use]
-    pub const fn credentials(&self) -> &AuthConfig { &self.credentials }
-
-    async fn credential(&self, reference: &Reference) -> Result<Option<HostCredential>, RegistryError> {
-        let host = Host::from(reference);
-        Ok(self.credentials.find(&host).await?.map(|credential| HostCredential { host, credential }))
-    }
-
-    async fn account(&self, reference: &Reference) -> Result<(&oci_client::Client, RegistryAuth), RegistryError> { self.credential(reference).await.map(|held| self.connection(held.as_ref())) }
-
-    async fn repository(&self, image: &PinnedImage) -> Result<Repository<'_>, RegistryError> {
-        let reference = parse(&image.reference)?;
-        let (client, auth) = match &image.credential {
-            Some(held) => self.connection(Some(held)),
-            None => self.account(&reference).await?,
+    async fn open<'client>(&'client self, image: &PinnedImage) -> Result<(Repository<'client>, Document), RegistryError> {
+        let opening = async |repository: Repository<'client>| {
+            let document = repository.read(&repository.reference).await?;
+            Ok((repository, document))
         };
-        Ok(Repository { client, reference, auth, requests: None })
+        self.read(&parse(&image.reference)?, image.credential.as_ref(), opening).await
     }
 
-    fn connection(&self, held: Option<&HostCredential>) -> (&oci_client::Client, RegistryAuth) {
-        held.map_or((&self.anonymous, RegistryAuth::Anonymous), |held| (&self.authenticated, (&held.credential).into()))
-    }
-
-    async fn read<T>(&self, reference: &Reference, operation: impl AsyncFn(&oci_client::Client, &RegistryAuth) -> Result<T, OciDistributionError>) -> Result<T, RegistryError> {
-        let refused = match operation(&self.anonymous, &RegistryAuth::Anonymous).await {
-            Ok(value) => return Ok(value),
-            Err(source) => RegistryError::request(reference, source),
+    async fn read<'client, T>(
+        &'client self,
+        reference: &Reference,
+        held: Option<&HostCredential>,
+        operation: impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>,
+    ) -> Result<T, RegistryError> {
+        let (host, anonymous) = (Host::from(reference), async |target: Reference| operation(Repository::new(&self.anonymous, target, None, &self.requests).await).await);
+        let signed = async |credential: HostCredential| operation(Repository::new(&self.signed, reference.clone(), Some(credential), &self.requests).await).await;
+        if let Some(credential) = held {
+            return signed(credential.clone()).await;
+        }
+        let refused = match anonymous(reference.clone()).await {
+            Err(refused) if refused.is_unauthorized() || refused.is_rate_limited() => refused,
+            answered => return answered,
         };
-        let held = if refused.is_unauthorized() || refused.is_rate_limited() { self.credential(reference).await? } else { None };
-        match held {
-            Some(held) => operation(&self.authenticated, &(&held.credential).into()).await.map_err(|source| RegistryError::request(reference, source)),
-            None => Err(refused),
+        let limited = refused.is_rate_limited();
+        let answered = match self.credentials.find(&host).await {
+            Ok(Some(credential)) => signed(credential).await,
+            Ok(None) if limited => Err(refused),
+            Ok(None) => Err(RegistryError::Unauthorized { reference: reference.whole(), host: host.clone() }),
+            Err(unread) => Err(unread),
+        };
+        match (answered, reference.digest().zip(self.mirrors.get(&host)).filter(|_| limited)) {
+            (Err(error), Some((digest, mirror))) => anonymous(Reference::with_digest(mirror.to_string(), reference.repository().to_owned(), digest.to_owned())).await.map_err(|_| error),
+            (answered, _) => answered,
         }
     }
 
-    async fn resolve(&self, reference: &Reference, wanted: Option<&Platform>, requests: (&Semaphore, NonZero<usize>)) -> Result<InspectedImage, RegistryError> {
-        let anonymous = async |target: &Reference| inspect(&self.anonymous, target, (RegistryAuth::Anonymous, None), wanted, requests).await;
-        let authenticated = async |held: HostCredential| inspect(&self.authenticated, reference, ((&held.credential).into(), Some(held)), wanted, requests).await;
-        match anonymous(reference).await {
-            Err(refused) if refused.is_unauthorized() => match self.credential(reference).await? {
-                Some(held) => authenticated(held).await,
-                None => Err(RegistryError::Unauthorized { reference: reference.whole(), host: Host::from(reference) }),
-            },
-            Err(limited) if limited.is_rate_limited() => {
-                let retried = match self.credential(reference).await {
-                    Ok(Some(held)) => authenticated(held).await,
-                    Ok(None) => Err(limited),
-                    Err(error) => Err(error),
-                };
-                match (retried, reference.digest().zip(self.mirrors.get(&Host::from(reference)))) {
-                    (Err(error), Some((digest, mirror))) => {
-                        let mirrored = Reference::with_digest(mirror.to_string(), reference.repository().to_owned(), digest.to_owned());
-                        anonymous(&mirrored).await.map_err(|_| error)
-                    }
-                    (result, _) => result,
-                }
-            }
-            outcome => outcome,
-        }
-    }
-}
+    // --- [WRITING]
 
-struct Repository<'client> {
-    client: &'client oci_client::Client,
-    reference: Reference,
-    auth: RegistryAuth,
-    requests: Option<&'client Semaphore>,
-}
-
-impl Repository<'_> {
-    async fn root(&self, target: &Reference) -> Result<Root, RegistryError> {
-        const MEDIA_TYPES: &[&str] = &[IMAGE_MANIFEST_MEDIA_TYPE, IMAGE_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE];
-        let _permit = OptionFuture::from(self.requests.map(Semaphore::acquire)).await.transpose().map_err(io::Error::other)?;
-        let (bytes, reported) = (|| self.client.pull_manifest_raw(target, &self.auth, MEDIA_TYPES))
-            .retry(ExponentialBuilder::default().with_jitter())
-            .when(is_rate_limited)
-            .await
-            .map_err(|source| RegistryError::request(target, source))?;
-        let manifest = decode(&target.whole(), &bytes)?;
-        Ok(Root { digest: digest(&target.whole(), target.digest().unwrap_or(&reported))?, bytes, manifest })
-    }
-}
-
-impl Content for Repository<'_> {
-    async fn manifest(&self, descriptor: &Descriptor) -> Result<(Bytes, Manifest), RegistryError> {
-        match embedded(descriptor)? {
-            Some(bytes) => Ok((bytes.clone().into(), decode(descriptor.digest().as_ref(), &bytes)?)),
-            None => self.root(&by_digest(&self.reference, descriptor.digest())).await.map(|Root { bytes, manifest, .. }| (bytes, manifest)),
-        }
+    #[cfg(feature = "layout")]
+    pub async fn publish(&self, layout: &Layout, target: &Reference) -> Result<PinnedImage, RegistryError> {
+        let target = self.target(target.clone()).await?;
+        Transfer::new(&**layout.content(), None, &target, &self.uploads).publish(&layout.root().await?).await
     }
 
-    async fn blob(&self, descriptor: &Descriptor) -> Result<Chunks, RegistryError> {
-        if let Some(bytes) = embedded(descriptor)? {
-            return Ok(stream::once(core::future::ready(Ok(bytes.into()))).boxed());
+    pub async fn copy(&self, image: &PinnedImage, target: &Reference) -> Result<PinnedImage, RegistryError> {
+        let ((source, document), target) = (self.open(image).await?, self.target(target.clone()).await?);
+        let origin = Some(&source.reference).filter(|from| from.resolve_registry() == target.reference.resolve_registry());
+        let transfer = Transfer::new(&source, origin, &target, &self.uploads);
+        let referrers = source.referrers(&document.digest, None).await?.manifests().clone();
+        all(referrers.iter().map(|artifact| transfer.manifest(artifact))).await?;
+        target.refer(&document.digest, &referrers).await?;
+        transfer.publish(&document).await
+    }
+
+    pub async fn join(&self, repository: &Reference, images: &[Digest]) -> Result<PinnedImage, RegistryError> {
+        let target = self.target(repository.clone()).await?;
+        let parts = all(images.iter().map(async |id| {
+            let document = target.read(&target.at(id)).await?;
+            let mut entry = document.descriptor()?;
+            let listed = if let Manifest::Index(index) = &document.manifest { index.manifests().clone() } else { Vec::new() };
+            let found = variants(&target, document, None).await?;
+            entry.set_platform(found.first().map(|variant| variant.platform.clone()));
+            Ok::<_, RegistryError>((if listed.is_empty() { vec![entry] } else { listed }, found))
+        }));
+        let (entries, found): (Vec<_>, Vec<_>) = parts.await?.into_iter().unzip();
+        let (entries, found) = (entries.concat().into_iter().unique_by(|entry| entry.digest().to_string()).collect::<Vec<_>>(), found.concat());
+        if let Some([one, _]) = found.iter().array_combinations().find(|[one, other]| one.manifest != other.manifest && platforms::matches(&one.platform, &other.platform)) {
+            return Err(RegistryError::platform(&one.platform, &found));
         }
-        let _permit = OptionFuture::from(self.requests.map(Semaphore::acquire)).await.transpose().map_err(io::Error::other)?;
-        self.client.store_auth_if_needed(self.reference.resolve_registry(), &self.auth).await;
-        let layer = LayerDescriptor { digest: descriptor.digest().as_ref(), urls: descriptor.urls() };
-        let chunks = self.client.pull_blob_stream(&self.reference, &layer).await.map_err(|source| RegistryError::request(&self.reference, source))?;
-        Ok(chunks.map_err(OciDistributionError::from).boxed())
+        let index = ImageIndexBuilder::default().schema_version(SCHEMA_VERSION).media_type(MediaType::ImageIndex).manifests(entries).build().map_err(io::Error::other)?;
+        let document = Document::new(Manifest::Index(Box::new(index)))?;
+        target.write(&target.at(&document.digest), &document).await?;
+        Ok(PinnedImage::new(&repository.clone_with_digest(document.digest.to_string()), document.digest, target.credential))
+    }
+
+    #[cfg(feature = "layout")]
+    pub async fn attach(&self, image: &PinnedImage, artifact: &Layout) -> Result<PinnedImage, RegistryError> {
+        let ((source, subject), root) = (self.open(image).await?, artifact.root().await?);
+        let Manifest::Image(mut manifest) = root.manifest else { return Err(RegistryError::Index { image: root.digest.to_string() }) };
+        manifest.set_subject(Some(subject.descriptor()?));
+        let (artifact_type, annotations) = (manifest.artifact_type().clone().or_else(|| Some(manifest.config().media_type().clone())), manifest.annotations().clone());
+        let document = Document::new(Manifest::Image(manifest))?;
+        let target = self.target(source.reference.clone_with_digest(document.digest.to_string())).await?;
+        let attached = Transfer::new(&**artifact.content(), None, &target, &self.uploads).publish(&document).await?;
+        let mut entry = document.descriptor()?;
+        entry.set_artifact_type(artifact_type).set_annotations(annotations);
+        target.refer(&subject.digest, &[entry]).await?;
+        Ok(attached)
+    }
+
+    async fn target(&self, reference: Reference) -> Result<Repository<'_>, RegistryError> {
+        let credential = self.credentials.find(&Host::from(&reference)).await?;
+        Ok(Repository::new(&self.writing, reference, credential, &self.requests).await)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn parse(image: &str) -> Result<Reference, RegistryError> { image.parse().map_err(|source| RegistryError::Reference { image: image.to_owned(), source }) }
-
-async fn inspect(
-    client: &oci_client::Client,
-    reference: &Reference,
-    (auth, credential): (RegistryAuth, Option<HostCredential>),
-    wanted: Option<&Platform>,
-    (requests, bound): (&Semaphore, NonZero<usize>),
-) -> Result<InspectedImage, RegistryError> {
-    let repository = Repository { client, reference: reference.clone(), auth, requests: Some(requests) };
-    let Root { digest: root, manifest, .. } = repository.root(reference).await?;
-    let variants = variants(&repository, (manifest, root.clone()), wanted, bound).await?;
-    Ok(InspectedImage { image: PinnedImage::new(reference, root, credential), variants })
-}

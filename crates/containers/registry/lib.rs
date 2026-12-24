@@ -8,6 +8,7 @@ mod index;
 #[cfg(feature = "layout")]
 pub mod layout;
 pub mod platforms;
+mod repository;
 #[cfg(feature = "server")]
 mod server;
 mod transfer;

@@ -21,14 +21,14 @@ fn stated(document: &str) -> AuthConfig { AuthConfig { document: Some(document.i
 #[case::host_with_no_entry("registry.example".parse()?, None)]
 #[tokio::test]
 async fn docker_s_own_form_gives_each_host_its_user_and_token(#[case] host: Host, #[case] expected: Option<Credential>) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(stated(DOCUMENT).find(&host).await?, expected, "{host}");
+    assert_eq!(stated(DOCUMENT).find(&host).await?.map(|held| held.credential), expected, "{host}");
     Ok(())
 }
 
 #[tokio::test]
 async fn an_identity_token_stays_distinct_from_a_password() -> Result<(), Box<dyn core::error::Error>> {
     let held = stated(r#"{"auths":{"team.azurecr.io":{"auth":"MDAwMDAwMDA6","identitytoken":"refresh"}}}"#).find(&"team.azurecr.io".parse()?).await?;
-    assert_eq!(held, Some(Credential::Identity("refresh".into())));
+    assert_eq!(held.map(|held| held.credential), Some(Credential::Identity("refresh".into())));
     Ok(())
 }
 
@@ -41,7 +41,8 @@ async fn the_stated_document_precedes_the_file_docker_login_writes() -> Result<(
     assert_eq!(config.find(&hub).await?, None, "an absent file holds no credential");
     fs_err::write(&file, DOCUMENT)?;
     let expected = Some(Credential::Password("Aladdin".to_owned(), "open sesame".into()));
-    assert_eq!((config.find(&ghcr).await?, config.find(&hub).await?), (expected.clone(), expected), "the document answers for its own host and the file for the rest");
+    let found = async |host| Ok::<_, RegistryError>(config.find(host).await?.map(|held| held.credential));
+    assert_eq!((found(&ghcr).await?, found(&hub).await?), (expected.clone(), expected), "the document answers for its own host and the file for the rest");
     Ok(())
 }
 

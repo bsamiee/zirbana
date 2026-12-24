@@ -5,9 +5,11 @@ use docker_credential::CredentialRetrievalError;
 use itertools::Itertools;
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_spec::distribution::Reference;
-use oci_spec::image::Digest;
+use oci_spec::image::{Digest, Platform};
 
 use crate::credentials::Host;
+use crate::index::Variant;
+use crate::platforms;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,10 +31,12 @@ pub enum RegistryError {
     Content { expected: Digest, found: Digest },
     #[error("`{subject}` holds JSON of another shape")]
     Decode { subject: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("the OCI layout {} has no complete runnable image", path.as_ref().map_or_else(|| "archive".to_owned(), |path| format!("at `{}`", path.display())))]
+    #[error("the OCI layout {} lacks content that its index names", path.as_ref().map_or_else(|| "archive".to_owned(), |path| format!("at `{}`", path.display())))]
     Layout { path: Option<PathBuf> },
     #[error("the image has no single variant for {required} among {}", available.iter().format(", "))]
     Platform { required: String, available: Vec<String> },
+    #[error("`{image}` is an index of images where one image belongs")]
+    Index { image: String },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -62,6 +66,10 @@ impl RegistryError {
 
     #[must_use]
     pub fn is_missing(&self) -> bool { matches!(self, Self::Request { source, .. } if status(source) == Some(404) || matches!(source.as_ref(), OciDistributionError::ImageManifestNotFoundError(_))) }
+
+    pub(crate) fn platform(required: &Platform, variants: &[Variant]) -> Self {
+        Self::Platform { required: platforms::display(required).to_string(), available: variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect() }
+    }
 
     pub(crate) fn request(reference: &Reference, source: OciDistributionError) -> Self { Self::Request { reference: reference.whole(), source: Box::new(source) } }
 }

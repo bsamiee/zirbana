@@ -6,80 +6,63 @@ use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use backon::{ExponentialBuilder, Retryable};
-use bytes::Bytes;
+use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::{FutureExt, future};
-use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Descriptor, Digest, MediaType};
+use oci_spec::image::{Descriptor, Digest};
 use tokio::sync::{OnceCell, Semaphore};
 
+use crate::client::PinnedImage;
 use crate::errors::{RegistryError, digest};
-use crate::index::{Content, Manifest, Root};
+use crate::index::{Content, Document, Manifest, all};
+use crate::repository::Repository;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Transfer<'copy, S> {
     source: &'copy S,
     origin: Option<&'copy Reference>,
-    client: &'copy oci_client::Client,
-    auth: &'copy RegistryAuth,
-    target: &'copy Reference,
+    target: &'copy Repository<'copy>,
+    uploads: &'copy Semaphore,
     held: Mutex<HashMap<Digest, Arc<OnceCell<()>>>>,
-    uploads: Semaphore,
 }
 
 impl<'copy, S: Content> Transfer<'copy, S> {
-    pub(crate) async fn new(source: &'copy S, origin: Option<&'copy Reference>, client: &'copy oci_client::Client, auth: &'copy RegistryAuth, target: &'copy Reference) -> Self {
-        const UPLOADS: usize = 4;
-        client.store_auth_if_needed(target.resolve_registry(), auth).await;
-        Self { source, origin, client, auth, target, held: Mutex::default(), uploads: Semaphore::new(UPLOADS) }
+    pub(crate) fn new(source: &'copy S, origin: Option<&'copy Reference>, target: &'copy Repository<'copy>, uploads: &'copy Semaphore) -> Self {
+        Self { source, origin, target, uploads, held: Mutex::default() }
     }
 
-    pub(crate) async fn publish(&self, Root { digest: root, bytes, manifest }: Root) -> Result<Digest, RegistryError> {
-        if let Some(expected) = self.target.digest().filter(|expected| *expected != root.as_ref()) {
-            return Err(RegistryError::Content { expected: digest(&self.target.whole(), expected)?, found: root });
+    pub(crate) async fn publish(&self, document: &Document) -> Result<PinnedImage, RegistryError> {
+        let Repository { reference, credential, .. } = self.target;
+        if let Some(expected) = reference.digest().filter(|expected| *expected != document.digest.as_ref()) {
+            return Err(RegistryError::Content { expected: digest(&reference.whole(), expected)?, found: document.digest.clone() });
         }
-        if !self.holds(&root).await? {
-            self.children(&manifest).await?;
+        if !self.target.holds(&document.digest).await? {
+            self.children(&document.manifest).await?;
         }
-        let target = match (self.target.tag(), self.target.digest()) {
-            (Some(tag), Some(_)) => Reference::with_tag(self.target.registry().to_owned(), self.target.repository().to_owned(), tag.to_owned()),
-            (None, Some(_)) => by_digest(self.target, &root),
-            _ => self.target.clone(),
-        };
-        self.put(&target, &manifest.media_type(), bytes).await
+        self.target.write(&reference.tag().map_or_else(|| self.target.at(&document.digest), |tag| self.target.tagged(tag.to_owned())), document).await?;
+        Ok(PinnedImage::new(reference, document.digest.clone(), credential.clone()))
     }
 
     pub(crate) fn manifest<'part>(&'part self, descriptor: &'part Descriptor) -> BoxFuture<'part, Result<(), RegistryError>> {
         async move {
             let id = descriptor.digest();
-            if self.holds(id).await? {
+            if self.target.holds(id).await? {
                 return Ok(());
             }
-            let (bytes, manifest) = self.source.manifest(descriptor).await?;
-            self.children(&manifest).await?;
-            let found = self.put(&by_digest(self.target, id), descriptor.media_type(), bytes).await?;
-            (*id == found).then_some(()).ok_or_else(|| RegistryError::Content { expected: id.clone(), found })
+            let document = self.source.manifest(descriptor).await?;
+            self.children(&document.manifest).await?;
+            self.target.write(&self.target.at(id), &document).await
         }
         .boxed()
     }
 
     async fn children(&self, manifest: &Manifest) -> Result<(), RegistryError> {
         match manifest {
-            Manifest::Image(image) => future::join_all(iter::chain([image.config()], image.layers()).map(|part| self.blob(part))).await,
-            Manifest::Index(index) => future::join_all(index.manifests.iter().map(|entry| self.manifest(&entry.descriptor))).await,
+            Manifest::Image(image) => all(iter::chain([image.config()], image.layers()).map(|part| self.blob(part))).await,
+            Manifest::Index(index) => all(index.manifests().iter().map(|child| self.manifest(child))).await,
         }
-        .into_iter()
-        .collect()
-    }
-
-    async fn holds(&self, id: &Digest) -> Result<bool, RegistryError> {
-        let target = by_digest(self.target, id);
-        match self.client.fetch_manifest_digest(&target, self.auth).await.map_err(|source| RegistryError::request(&target, source)) {
-            Err(absent) if absent.is_missing() => Ok(false),
-            found => found.map(|_| true),
-        }
+        .map(drop)
     }
 
     async fn blob(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
@@ -94,32 +77,18 @@ impl<'copy, S: Content> Transfer<'copy, S> {
     }
 
     async fn upload(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
-        let id = descriptor.digest().as_ref();
-        let failed = |source| RegistryError::request(self.target, source);
-        if self.client.blob_exists(self.target, id).await.map_err(failed)? {
+        let (Repository { client, reference, .. }, id) = (self.target, descriptor.digest().as_ref());
+        if client.blob_exists(reference, id).await.map_err(|source| self.target.failed(source))? {
             return Ok(());
         }
         if let Some(origin) = self.origin
-            && self.client.mount_blob(self.target, origin, id).await.is_ok()
+            && client.mount_blob(reference, origin, id).await.is_ok()
         {
             return Ok(());
         }
         match self.source.blob(descriptor).await {
             Err(_) if descriptor.urls().as_ref().is_some_and(|urls| !urls.is_empty()) => Ok(()),
-            chunks => self.client.push_blob_stream(self.target, chunks?, id, Some(descriptor.size())).await.map(drop).map_err(failed),
+            chunks => client.push_blob_stream(reference, chunks?, id, Some(descriptor.size())).await.map(drop).map_err(|source| self.target.failed(source)),
         }
     }
-
-    async fn put(&self, reference: &Reference, media_type: &MediaType, bytes: Bytes) -> Result<Digest, RegistryError> {
-        let content = media_type.as_ref().parse().map_err(io::Error::other)?;
-        let accepted = self.client.push_manifest_raw(reference, bytes, content).await.map_err(|source| RegistryError::request(reference, source))?;
-        digest(&reference.whole(), &accepted.digest)
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn by_digest(repository: &Reference, digest: &Digest) -> Reference {
-    let digest = digest.to_string();
-    Reference::with_tag_and_digest(repository.registry().to_owned(), repository.repository().to_owned(), digest.clone(), digest)
 }

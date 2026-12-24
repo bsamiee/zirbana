@@ -33,8 +33,8 @@ impl Layout {
 }
 
 async fn manifest(State(blobs): State<Arc<Blobs>>, Path((_, digest)): Path<(String, String)>) -> Result<Response, RegistryError> {
-    let (bytes, manifest) = blobs.stored(&errors::digest("manifest", &digest)?, None).await?;
-    Ok(([(CONTENT_TYPE.as_str(), manifest.media_type().to_string()), ("docker-content-digest", digest)], bytes).into_response())
+    let document = blobs.document(&errors::digest("manifest", &digest)?, None).await?;
+    Ok(([(CONTENT_TYPE.as_str(), document.media_type().to_string()), ("docker-content-digest", digest)], document.bytes).into_response())
 }
 
 async fn blob(State(blobs): State<Arc<Blobs>>, Path((_, digest)): Path<(String, String)>) -> Result<Response, RegistryError> {
