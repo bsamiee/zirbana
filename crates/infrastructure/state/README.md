@@ -64,7 +64,7 @@ After a lost reply, `set` returns the store's failure and the change may have la
 
 First claims on an environment repeat a write that their store must refuse. If the store accepts it, `claim` returns `StateFailure::Unconditional`.
 
-Changes are written as separate records beside a small head, so each costs its own size and one read of the head. `release` merges them, and an idle environment holds a head and one checkpoint.
+Changes are written as separate records beside a small head, so each costs its own size and one read of the head. `release` merges them and removes what crashed programs left, so an idle environment holds a head and one checkpoint.
 
 `transfer` moves an environment to another store. It copies the state, closes the origin and then opens the destination, so one of them accepts claims at most. Run it again after an interruption. Later claims on the origin return `StateFailure::Moved`.
 
