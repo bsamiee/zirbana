@@ -73,7 +73,7 @@ pub(crate) async fn access<'machine>(
     let storage = environment_store(document, host, held).await?;
     let state = storage.read(named.id.name()).await?;
     let project = crate::ownership::project(&document.backend, named.id.name());
-    let connections = Connections::new(&project, named, accounts, &held.names);
+    let connections = Connections::new(&host.home, &project, named, accounts, &held.names);
     let reached = stream::iter(machines)
         .map(async |machine| {
             let opened = server::observe(&connections, machine, &state).await;

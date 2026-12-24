@@ -23,7 +23,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
-use zirbana_machine::facts;
+use zirbana_machine::{Machine, facts};
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::signals::resource_metrics;
 
@@ -153,6 +153,13 @@ impl fmt::Display for HostSample {
         match &self.facts.memory.0 {
             Ok(memory) => write!(out, " · {} memory", bytesize::ByteSize(memory.total.get())),
             Err(error) => write!(out, " · memory unknown ({})", Report::new(error)),
+        }?;
+        match &self.facts.activity.filesystems.0 {
+            Ok(held) => {
+                let used = |filesystem: &&facts::FilesystemUsage| filesystem.used_bytes.saturating_mul(100) / filesystem.capacity_bytes.max(1);
+                held.iter().max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+            }
+            Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
         }
     }
 }
@@ -222,14 +229,15 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
 async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {
     let project = crate::ownership::checkout(&document.backend, &host.root);
     let store = host.records(&project);
-    let (docker, stored) = tokio::join!(
+    let (docker, stored, observed) = tokio::join!(
         sampling.within("reach local Docker", crate::development::guest::connect(EngineHome::User(&host.home))),
         sampling.within("read local service placements", zirbana_state::file::read(&store, &document.backend)),
+        facts::Host::observe(&Machine::Local),
     );
     let docker = docker?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
     let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok(), sampling).await?;
     containers.failures.extend(stored.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
-    Ok(MachineSample { containers: Ok(containers), host: Some(Ok(facts::Host::local().into())) })
+    Ok(MachineSample { containers: Ok(containers), host: Some(observed.map_err(DeploymentError::from).map(HostSample::from)) })
 }
 
 async fn remote_machines(document: &Document, environment: &Environment, controller: &Host, sampling: &Sampling) -> BTreeMap<Name, MachineSample> {
@@ -242,7 +250,7 @@ async fn remote_machines(document: &Document, environment: &Environment, control
     };
     let access = Box::pin(sampling.within("read machine access inputs", access)).await.map_err(Arc::new);
     let project = crate::ownership::project(&document.backend, environment.id.name());
-    let connections = access.as_ref().map(|(names, accounts, state)| (Connections::new(&project, environment, accounts, names), state));
+    let connections = access.as_ref().map(|(names, accounts, state)| (Connections::new(&controller.home, &project, environment, accounts, names), state));
     let sampled = stream::iter(&environment.machines).map(async |machine| {
         let name = machine.id.name();
         let reached = async {

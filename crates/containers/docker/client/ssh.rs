@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::either::Either;
-use zirbana_ssh::commands::Process;
 use zirbana_ssh::forwarding::Target;
 use zirbana_ssh::{Client, SshError};
 
@@ -67,13 +66,13 @@ impl Channels {
     }
 }
 
-struct CommandStream(Process);
+struct CommandStream<Stream>(Stream);
 
-impl AsyncRead for CommandStream {
+impl<Stream: AsyncRead + Unpin> AsyncRead for CommandStream<Stream> {
     fn poll_read(mut self: Pin<&mut Self>, task: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.0).poll_read(task, output).map_err(ended) }
 }
 
-impl AsyncWrite for CommandStream {
+impl<Stream: AsyncWrite + Unpin> AsyncWrite for CommandStream<Stream> {
     fn poll_write(mut self: Pin<&mut Self>, task: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut self.0).poll_write(task, bytes).map_err(ended) }
 
     fn poll_flush(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.0).poll_flush(task).map_err(ended) }

@@ -1,6 +1,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io;
+use std::path::Path;
 use std::time::Instant;
 
 use jiff::Timestamp;
@@ -191,6 +192,7 @@ impl fmt::Display for Recovery {
 }
 
 struct ArchiveSource<'source> {
+    home: &'source Path,
     project: &'source zirbana_docker::Project,
     environment: &'source Environment,
     held: &'source Secrets,
@@ -229,7 +231,7 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
         .bounded(async || {
             let accounts = Accounts::new(&held.names, native);
             let project = project(&document.backend, environment);
-            let archive = ArchiveSource { project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage, deadline };
+            let archive = ArchiveSource { home: &host.home, project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage, deadline };
             Box::pin(saved(requested, &storage, named.backup_policy, async |database| Box::pin(archive.save(database, &mut claim)).await)).await
         })
         .await;
@@ -334,7 +336,7 @@ impl ArchiveSource<'_> {
                     }
                     None => None,
                 };
-                let connections = Connections::new(self.project, self.environment, self.accounts, &self.held.names);
+                let connections = Connections::new(self.home, self.project, self.environment, self.accounts, &self.held.names);
                 let connection = remote::server::observe(&connections, declared, claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 let stored = claim.state().contents.record.stored(&database.instance)?;
@@ -434,7 +436,7 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 state.contents.record.stored(&database.instance)?;
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
-                let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
+                let connection = remote::server::observe(&Connections::new(&host.home, &project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
                 let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
                 (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth, Some(machine.clone()))
             }

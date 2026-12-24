@@ -243,7 +243,7 @@ pub(crate) async fn local_daemons(
     let scopes = resources.daemons.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
     let wanted = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
     let (installed, proposed) = tokio::join!(cleanup::installations(&host.home, &host.engine, scopes), async {
-        let observation = services.observe(&prefix, &wanted, bound).await?;
+        let observation = services.observe(&prefix, &wanted).await?;
         services.plan(&prefix, &wanted, &observation)
     });
     let installed = installed.map_or_else(Validated::Fail, Validated::Good);

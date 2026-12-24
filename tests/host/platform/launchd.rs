@@ -16,7 +16,9 @@ use zirbana_deployment::ownership::project;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::{Action, Plan};
-use zirbana_service_manager::{ProcessState, Scope, ServiceManager};
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{ProcessState, ServiceManager};
+use zirbana_terminal::process::ExitStatus;
 
 use crate::support::{awaited, daemons, home, settled, unique};
 
@@ -58,10 +60,9 @@ impl<'home> Job<'home> {
         let prefix = service_prefix(&project(&self.backend, &self.environment));
         let wanted = daemons(Os::Macos, self.backend.as_ref(), rows)?.iter().map(|daemon| service(&prefix, daemon, self.home, self.home)).collect::<Vec<_>>();
         let failed = |errors| io::Error::other(format!("{errors:?}"));
-        let bound = NonZero::<usize>::MIN;
-        let observed = self.services.observe(&prefix, &wanted, bound).await.map_err(failed)?;
+        let observed = self.services.observe(&prefix, &wanted).await.map_err(failed)?;
         let plan = self.services.plan(&prefix, &wanted, &observed).map_err(failed)?;
-        time::timeout(Duration::from_secs(20), self.services.apply(&plan, bound)).await?.map_err(failed)?;
+        time::timeout(Duration::from_secs(20), self.services.apply(&plan, NonZero::<usize>::MIN)).await?.map_err(failed)?;
         Ok(plan)
     }
 
@@ -106,10 +107,8 @@ async fn launchctl(arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> io::Resu
 }
 
 fn succeeded(output: Output) -> io::Result<Vec<u8>> {
-    match output.status.success() {
-        true => Ok(output.stdout),
-        false => Err(io::Error::other(format!("launchctl exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr)))),
-    }
+    let refused = output.status.exit_ok().map_err(|status| io::Error::other(format!("launchctl exited {status}: {}", String::from_utf8_lossy(&output.stderr))));
+    refused.map(|()| output.stdout)
 }
 
 fn plist(path: &Path) -> io::Result<Dictionary> { plist::from_file(path).map_err(io::Error::other) }
@@ -193,10 +192,10 @@ async fn a_manually_started_daemon_stays_loaded_on_edit_and_is_unloaded_on_remov
     job.bootstrap(&file).await?;
     job.settled(|state| matches!(state, ProcessState::Running { .. })).await?;
     job.apply(&revised).await?;
-    job.settled(|state| *state == ProcessState::Exited { code: 23 }).await?;
+    job.settled(|state| *state == ProcessState::Ended(ExitStatus::Exited(23))).await?;
     let unchanged = job.apply(&revised).await?;
     assert!(matches!(unchanged.stages().flatten().map(|change| &change.action).collect::<Vec<_>>().as_slice(), [Action::Unchanged]), "{unchanged:?}");
-    assert_eq!(job.status().await?, ProcessState::Exited { code: 23 });
+    assert_eq!(job.status().await?, ProcessState::Ended(ExitStatus::Exited(23)));
 
     job.apply(&json!([])).await?;
     job.settled(|state| *state == ProcessState::NotLoaded).await?;
@@ -246,7 +245,7 @@ async fn a_daemon_runs_each_uploaded_binary_revision_and_clears_the_copy_on_swit
     let revised = b"#!/bin/sh\nexit 29\n";
     fs_err::write(&source, initial)?;
     job.apply(&rows).await?;
-    job.settled(|status| *status == ProcessState::Exited { code: 17 }).await?;
+    job.settled(|status| *status == ProcessState::Ended(ExitStatus::Exited(17))).await?;
     assert_eq!(fs_err::metadata(&copy)?.permissions().mode() & 0o777, 0o755);
     let executable = fs_err::File::open(&copy)?;
     job.apply(&rows).await?;
@@ -254,7 +253,7 @@ async fn a_daemon_runs_each_uploaded_binary_revision_and_clears_the_copy_on_swit
 
     fs_err::write(&source, revised)?;
     job.apply(&rows).await?;
-    job.settled(|status| *status == ProcessState::Exited { code: 29 }).await?;
+    job.settled(|status| *status == ProcessState::Ended(ExitStatus::Exited(29))).await?;
     assert_eq!(fs_err::read(&copy)?, revised);
 
     job.apply(&json!([{ "id": "daemon:sample", "command": ["/bin/sleep", "600"] }])).await?;

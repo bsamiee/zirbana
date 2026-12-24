@@ -19,7 +19,8 @@ use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::{Attempts, Limits, Manager, Observation, ProcessState, Restart, Scope, Service, ServiceId, Start, Stop};
+use zirbana_service_manager::supervision::{Attempts, Limits, Restart, Scope, Start, Stop};
+use zirbana_service_manager::{Manager, Service, ServiceId};
 
 use crate::development::cleanup::collect_if_due;
 use crate::host::SYSTEM;
@@ -210,12 +211,9 @@ pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>
             let services = manager(Machine::Local, &client.home);
             let canonical = fs_err::tokio::canonicalize(&client.home).await?;
             let agent = login_service(EngineHome::User(&canonical))?;
-            let ServiceId { name, scope } = &agent.id;
-            let files = services.machine.read_all([services.unit_path(&agent.id, agent.start).as_path()], (*scope).into()).await?;
-            let shown = services.status(*scope, name).await?;
-            let loaded = (shown.process != ProcessState::NotLoaded).then(|| (agent.id.clone(), shown));
+            let observed = services.observe(&agent.id.name, &[]).await?;
             let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
-            Ok(services.plan(&service_name(""), wanted.as_slice(), &Observation { files, services: loaded.into_iter().collect(), ..Observation::default() })?)
+            Ok(services.plan(&service_name(""), wanted.as_slice(), &observed)?)
         }
         Os::Linux | Os::Macos => Ok(Plan::default()),
     }
@@ -235,6 +233,7 @@ pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
         working_directory: None,
         user: None,
         limits: Limits::default(),
+        logs: None,
         after: iter::empty().collect(),
         start: Start::Login,
         restart: Restart::Always,

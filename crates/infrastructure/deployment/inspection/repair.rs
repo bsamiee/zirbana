@@ -341,7 +341,7 @@ async fn locked<T>(
         .await?;
     let mut claim = storage.open(named.id.name(), &owner).await?;
     let (accounts, project) = (Accounts::new(&held.names, native), project(&document.backend, named.id.name()));
-    let connections = Connections::new(&project, named, &accounts, &held.names);
+    let connections = Connections::new(&host.home, &project, named, &accounts, &held.names);
     let outcome = run.bounded(async || work(&mut claim, &connections).await).await;
     released(claim, outcome).await
 }

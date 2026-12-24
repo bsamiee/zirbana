@@ -15,7 +15,7 @@ pub(super) async fn retire(docker: &Docker, name: &Name, project: &Project) -> R
     let home = host.home().await?;
     let manager = manager(host, &home);
     manager.recover(&prefix, bound).await?;
-    let observation = manager.observe(&prefix, &[], bound).await?;
+    let observation = manager.observe(&prefix, &[]).await?;
     let plan = manager.plan(&prefix, &[], &observation)?;
     Ok(manager.apply(&plan, bound).await?)
 }

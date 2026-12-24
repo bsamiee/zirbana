@@ -19,7 +19,8 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::PORT;
 use zirbana_placement::services::Instance;
-use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{Schedule, ScheduledService, ServiceId};
 
 use super::{BackupError, Backups, Coverage, Database, databases, postgres, repository, saved};
 use crate::DeploymentError;

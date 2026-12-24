@@ -9,8 +9,6 @@ use bollard::errors::Error;
 use bollard::query_parameters::WaitContainerOptions;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-#[cfg(target_os = "macos")]
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -53,16 +51,13 @@ pub(crate) fn unique(purpose: &str) -> String {
 pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>> {
     let document = json!({ "schema": Version::VERSION, "backend": backend, "local": { "daemons": rows } });
     let project = Project::from_json(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
-    resolved(project.document(), system).map(|resources| resources.daemons).map_err(|refusals| {
-        let diagnostics = refusals.into_nonempty_iter().map(|refusal| project.diagnostic(None, refusal)).collect();
-        io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), diagnostics })
-    })
+    resolved(project.document(), system).map(|resources| resources.daemons).map_err(|refusals| io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), refusals }))
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-pub(crate) async fn settled(services: &ServiceManager, scope: zirbana_service_manager::Scope, name: &str, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> {
+pub(crate) async fn settled(services: &ServiceManager, scope: zirbana_service_manager::supervision::Scope, name: &str, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> {
     let mut last = None;
     let observing = async {
         loop {
@@ -78,10 +73,10 @@ pub(crate) async fn settled(services: &ServiceManager, scope: zirbana_service_ma
 
 #[cfg(target_os = "macos")]
 pub(crate) fn awaited<T: fmt::Debug>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(seconds));
+    let deadline = time::Instant::now() + Duration::from_secs(u64::from(seconds));
     loop {
         let value = read()?;
-        match deadline.checked_duration_since(std::time::Instant::now()) {
+        match deadline.checked_duration_since(time::Instant::now()) {
             Some(_) if holds(&value) => break Ok(value),
             Some(remaining) => std::thread::sleep(remaining.min(Duration::from_millis(100))),
             None => break Err(io::Error::new(ErrorKind::TimedOut, format!("observation exceeded {seconds}s, last {value:?}"))),

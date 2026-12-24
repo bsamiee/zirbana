@@ -69,7 +69,7 @@ done"#;
         let probes = machine.batch([SPECIFICATION, PROCESSES], [""; 0]);
         let (containers, probes) = future::join(inspected(docker, bound), probes).await;
         let (containers, [specification, processes]) = (containers?, probes?);
-        let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?.stdout)?;
+        let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
         let devices = distinct(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: host.clone().into_owned() })?;
         let named = |container: &ContainerInspectResponse| container.name.as_deref().unwrap_or_default().trim_start_matches('/').to_owned();
@@ -85,7 +85,7 @@ done"#;
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
         let field = "GPU compute processes";
-        let computing = str::from_utf8(&machine.require_success(processes, || field.to_owned())?.stdout)
+        let computing = str::from_utf8(&machine.require_success(processes, || field.to_owned())?)
             .map_err(|source| malformed(field, Some(Box::new(source))))?
             .lines()
             .map(|line| {

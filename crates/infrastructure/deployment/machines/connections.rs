@@ -2,6 +2,7 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -32,6 +33,7 @@ use crate::remote::server::{located, unsupported};
 
 #[derive(Debug)]
 pub(crate) struct Connections<'environment> {
+    home: &'environment Path,
     pub(crate) project: &'environment Project,
     pub(crate) environment: &'environment Environment,
     pub(crate) accounts: &'environment Accounts,
@@ -40,9 +42,15 @@ pub(crate) struct Connections<'environment> {
 }
 
 impl<'environment> Connections<'environment> {
-    pub(crate) fn new(project: &'environment Project, environment: &'environment Environment, accounts: &'environment Accounts, names: &'environment BTreeMap<String, SecretString>) -> Self {
+    pub(crate) fn new(
+        home: &'environment Path,
+        project: &'environment Project,
+        environment: &'environment Environment,
+        accounts: &'environment Accounts,
+        names: &'environment BTreeMap<String, SecretString>,
+    ) -> Self {
         let jumps = environment.machines.iter().filter_map(|machine| Some((machine.connection.jump.as_ref()?.name(), Mutex::new(None)))).collect();
-        Self { project, environment, accounts, names, jumps }
+        Self { home, project, environment, accounts, names, jumps }
     }
 
     pub(crate) async fn open(&self, machine: &Machine, state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
@@ -92,9 +100,15 @@ impl<'environment> Connections<'environment> {
     async fn connect(&self, machine: &Machine, (host, port, user): (Arc<str>, NonZero<u16>, &str), state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let trusted = match identity {
-            Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(public_key(machine, key)?),
+            Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
             Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(public_key(machine, key)?),
-            None => state.contents.hosts.get(machine.id.name()).map(|key| public_key(machine, key)).transpose()?.map_or(HostKeyPolicy::AcceptNew, HostKeyPolicy::Known),
+            None => match state.contents.hosts.get(machine.id.name()) {
+                Some(key) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
+                None => {
+                    let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
+                    HostKeyPolicy::known_hosts(files, host.clone(), port, HostKeyPolicy::AcceptNew).await?
+                }
+            },
         };
         let jump = match jump {
             Some(jump) => Some(Box::pin(self.through(jump, state)).await?),
