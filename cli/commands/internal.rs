@@ -26,7 +26,7 @@ use crate::output::Output;
 
 pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, CliError> {
     match command {
-        Internal::Leases { grace, idle } => {
+        Internal::Leases { grace, idle, reaper } => {
             let prepared = || {
                 let home = project.home.ok_or(CliError::MissingHome)?;
                 detach()?;
@@ -36,7 +36,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
             let (home, engine) = prepared().inspect_err(unready)?;
             blocked(async {
                 let stopped = wait_for_signal([SignalKind::terminate(), SignalKind::hangup()]).map_err(CliError::from).inspect_err(unready)?;
-                let served = sessions::serve(&home, &engine, grace.unsigned_abs(), idle.unsigned_abs(), io::stdout(), stopped.map(|_| ())).await;
+                let served = Box::pin(sessions::serve(&home, &engine, grace.unsigned_abs(), idle.unsigned_abs(), reaper, io::stdout(), stopped.map(|_| ()))).await;
                 Ok(served?)
             })
         }
