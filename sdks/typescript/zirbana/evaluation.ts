@@ -3,7 +3,7 @@ import { constants } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { format, inspect } from 'node:util';
-import { held, position } from './values.ts';
+import { held, position } from '#/values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

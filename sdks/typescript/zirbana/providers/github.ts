@@ -1,14 +1,14 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {refer, written} from "../values.ts";
+import {refer, written} from "#/values";
 
 export type Delivery = {
-    readonly "github.delivery": import("../definition.ts").GitHubDelivery;
+    readonly "github.delivery": import("#/definition").GitHubDelivery;
 };
 
 /** @param production Environment deployed when a revision reaches the production branch. */
-function delivery(production: import("../definition.ts").Environment, options: Omit<import("../definition.ts").GitHubDelivery, "production"> = {}): {
-    readonly "github.delivery": import("../definition.ts").GitHubDelivery;
+function delivery(production: import("#/definition").Environment, options: Omit<import("#/definition").GitHubDelivery, "production"> = {}): {
+    readonly "github.delivery": import("#/definition").GitHubDelivery;
 } {
     return written({ "github.delivery": { ...options, production: refer<`environment:${string}`>(production, { kinds: ["environment"] }, "github.delivery", "production") } });
 }

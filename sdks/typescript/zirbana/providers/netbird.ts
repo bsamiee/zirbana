@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {written} from "../values.ts";
+import {written} from "#/values";
 
 /** @param endpoint Management API root, including its API path. Hosted and self-managed endpoints use the same contract. */
 function network(endpoint: string, options: {

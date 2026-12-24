@@ -13,7 +13,6 @@ export const reference: unique symbol = Symbol('reference');
 
 export const position: unique symbol = Symbol.for(`${manifest.name}.position`);
 
-const packageDirectory = fileURLToPath(new URL('.', import.meta.url));
 
 const alternatives = new Intl.ListFormat('en', { type: 'disjunction' });
 
@@ -64,7 +63,10 @@ export function written<Value>(value: Value): Value {
     const site = getCallSites({ sourceMap: true }).values().map(({ scriptName, lineNumber }) => [
         scriptName.startsWith('file:') ? fileURLToPath(scriptName) : scriptName,
         lineNumber,
-    ] as const).find(([file, line]) => isAbsolute(file) && relative(packageDirectory, file).split(sep, 1)[0] === '..' && line > 0);
+    ] as const).find(([file, line]) => {
+        const path = relative(import.meta.dirname, file);
+        return line > 0 && isAbsolute(file) && (isAbsolute(path) || path.startsWith(`..${sep}`));
+    });
     return Object.defineProperty(value, position, { value: site });
 }
 

@@ -1,16 +1,16 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {written} from "../values.ts";
+import {written} from "#/values";
 
-function machine(options: import("../definition.ts").IncusMachine): {
-    readonly "incus.machine": import("../definition.ts").IncusMachine;
+function machine(options: import("#/definition").IncusMachine): {
+    readonly "incus.machine": import("#/definition").IncusMachine;
 } {
     return written({ "incus.machine": { ...options } });
 }
 
 /** @param image The image fingerprint or alias. */
-function instance(image: string, options: Omit<import("../definition.ts").IncusLaunch, "image"> = {}): {
-    readonly "incus.instance": import("../definition.ts").IncusLaunch;
+function instance(image: string, options: Omit<import("#/definition").IncusLaunch, "image"> = {}): {
+    readonly "incus.instance": import("#/definition").IncusLaunch;
 } {
     return written({ "incus.instance": { ...options, image: image } });
 }

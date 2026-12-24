@@ -17,6 +17,7 @@
   },
   "type": "module",
   "imports": {
+    "#/*": "./*.ts",
     "#manifest": "./package.json"
   },
   "engines": {

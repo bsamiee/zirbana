@@ -1,16 +1,16 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {written} from "../values.ts";
+import {written} from "#/values";
 
-function vps(options: import("../definition.ts").HostingerVps): {
-    readonly "hostinger.vps": import("../definition.ts").HostingerVps;
+function vps(options: import("#/definition").HostingerVps): {
+    readonly "hostinger.vps": import("#/definition").HostingerVps;
 } {
     return written({ "hostinger.vps": { ...options } });
 }
 
 /** @param price The catalog price item ID including the selected currency and prepaid term. */
-function order(price: string, template: number, options: Omit<import("../definition.ts").HostingerLaunch, "price" | "template"> = {}): {
-    readonly "hostinger.order": import("../definition.ts").HostingerLaunch;
+function order(price: string, template: number, options: Omit<import("#/definition").HostingerLaunch, "price" | "template"> = {}): {
+    readonly "hostinger.order": import("#/definition").HostingerLaunch;
 } {
     return written({ "hostinger.order": { ...options, price: price, template: template } });
 }

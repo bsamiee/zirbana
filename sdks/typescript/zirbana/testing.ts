@@ -1,8 +1,8 @@
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
-import type { Request } from './definition.ts';
-import { Engine } from './engine.ts';
-import { held } from './values.ts';
+import type { Request } from '#/definition';
+import { Engine } from '#/engine';
+import { held } from '#/values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

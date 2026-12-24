@@ -1,15 +1,15 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {named, written} from "../values.ts";
+import {named, written} from "#/values";
 
-function virtualMachine(options: import("../definition.ts").AzureVirtualMachine): {
-    readonly "azure.virtualMachine": import("../definition.ts").AzureVirtualMachine;
+function virtualMachine(options: import("#/definition").AzureVirtualMachine): {
+    readonly "azure.virtualMachine": import("#/definition").AzureVirtualMachine;
 } {
     return written({ "azure.virtualMachine": { ...options } });
 }
 
-function flexibleServer(options: import("../definition.ts").AzureFlexibleServer): {
-    readonly "azure.flexibleServer": import("../definition.ts").AzureFlexibleServer;
+function flexibleServer(options: import("#/definition").AzureFlexibleServer): {
+    readonly "azure.flexibleServer": import("#/definition").AzureFlexibleServer;
 } {
     return written({ "azure.flexibleServer": { ...options } });
 }
@@ -30,8 +30,8 @@ function virtualNetwork(subscription: string, resourceGroup: string, region: str
 }
 
 /** @param user Administrator username required by Azure for the VM. */
-function vm(resourceGroup: string, image: import("../definition.ts").AzureVmImage, user: import("../definition.ts").UserName, options: Omit<import("../definition.ts").AzureLaunch, "resourceGroup" | "image" | "user"> = {}): {
-    readonly "azure.vm": import("../definition.ts").AzureLaunch;
+function vm(resourceGroup: string, image: import("#/definition").AzureVmImage, user: import("#/definition").UserName, options: Omit<import("#/definition").AzureLaunch, "resourceGroup" | "image" | "user"> = {}): {
+    readonly "azure.vm": import("#/definition").AzureLaunch;
 } {
     return written({ "azure.vm": { ...options, resourceGroup: resourceGroup, image: image, user: user } });
 }
@@ -41,8 +41,8 @@ function vm(resourceGroup: string, image: import("../definition.ts").AzureVmImag
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<import("../definition.ts").AzureDnsZone, "id">): {
-    readonly "azure.dns": import("../definition.ts").AzureDnsZone;
+function dns(domain: string, options: Omit<import("#/definition").AzureDnsZone, "id">): {
+    readonly "azure.dns": import("#/definition").AzureDnsZone;
 } {
     return written({ "azure.dns": { ...options, id: named("zone", domain, "azure.dns", "domain") } });
 }

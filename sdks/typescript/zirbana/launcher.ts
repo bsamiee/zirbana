@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { Engine } from './engine.ts';
+import { Engine } from '#/engine';
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 

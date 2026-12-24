@@ -1,7 +1,7 @@
 use core::iter;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use genco::lang::js;
 use genco::quote;
@@ -14,6 +14,7 @@ use crate::schema::{Field, SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const VALUES: &str = "#/values";
 pub(crate) const LANGUAGE: Language = Language { header: "// --- [DECLARATIONS] -------------------------------------------------------------------\n\n", modules };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -66,40 +67,31 @@ fn file(site: Site<'_, '_>, builders: &[Builder<'_>]) -> Artifact {
             export const $provider: { $(for built in builders join (; ) => readonly $(built.name): typeof $(built.name)) } = { $(for built in builders join (, ) => $(built.name)) };
         )
     };
-    Artifact { path: file_of(module), source: [LANGUAGE.header, &formatted(&tokens)].concat() }
+    Artifact { path: PathBuf::from(stem(module)).with_extension("ts"), source: [LANGUAGE.header, &formatted(&tokens)].concat() }
 }
 
 // --- [NAMES]
 
-fn file_of(module: &Module<'_>) -> PathBuf {
+fn stem(module: &Module<'_>) -> String {
     match module.segments.as_slice() {
-        [] => PathBuf::from("definition.ts"),
-        segments => iter::chain(["providers"], segments.iter().copied()).collect::<PathBuf>().with_extension("ts"),
+        [] => "definition".to_owned(),
+        segments => format!("providers/{}", segments.join("/")),
     }
 }
 
-fn relative(module: &Module<'_>, file: &Path) -> String {
-    let above = if module.segments.is_empty() { "./".to_owned() } else { "../".repeat(module.segments.len()) };
-    format!("{above}{}", file.display())
-}
-
-fn path(module: &Module<'_>, home: &Module<'_>) -> String { relative(module, &file_of(home)) }
-
-fn values_path(module: &Module<'_>) -> String { relative(module, Path::new("values.ts")) }
-
-fn value_import(module: &Module<'_>, name: &str) -> js::Import { js::import(values_path(module), name) }
+fn specifier(module: &Module<'_>) -> String { format!("#/{}", stem(module)) }
 
 fn builder(module: &Module<'_>, home: &Module<'_>, exported: &str) -> js::Tokens {
     match home.provider() {
         _ if home == module => quote!($exported),
-        Some(provider) => quote!($(js::import(path(module, home), provider)).$exported),
-        None => quote!($(js::import(path(module, home), exported))),
+        Some(provider) => quote!($(js::import(specifier(home), provider)).$exported),
+        None => quote!($(js::import(specifier(home), exported))),
     }
 }
 
 fn named(site: Site<'_, '_>, name: &str) -> js::Tokens {
     match site.read.shapes.get(name) {
-        Some((home, _)) if home != site.module => quote!(import($(quoted(path(site.module, home)))).$name),
+        Some((home, _)) if home != site.module => quote!(import($(quoted(specifier(home)))).$name),
         Some(_) | None => quote!($name),
     }
 }
@@ -112,7 +104,7 @@ fn kept(field: &str) -> String { format!("_{}", AsUpperCamelCase(field)) }
 
 fn worded(site: Site<'_, '_>, word: &str) -> js::Tokens {
     let distinct = site.distinct.contains(word);
-    if distinct { quote!(import($(quoted(values_path(site.module)))).Distinct<$(quoted(word))>) } else { quote!($(quoted(word))) }
+    if distinct { quote!(import($(quoted(VALUES))).Distinct<$(quoted(word))>) } else { quote!($(quoted(word))) }
 }
 
 fn caller(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
@@ -192,7 +184,7 @@ fn annotation(site: Site<'_, '_>, node: &SchemaNode<'_>, referred: bool, words: 
         SchemaType::String => quote!(string),
         SchemaType::Integer | SchemaType::Number => quote!(number),
         SchemaType::Boolean => quote!(boolean),
-        SchemaType::Word(word) if words.contains(word) => quote!(import($(quoted(values_path(site.module)))).Distinct<$(quoted(*word))>),
+        SchemaType::Word(word) if words.contains(word) => quote!(import($(quoted(VALUES))).Distinct<$(quoted(*word))>),
         SchemaType::Word(word) => quote!($(quoted(*word))),
         SchemaType::List { item, non_empty } => match (typed(site, item, referred, &BTreeSet::new()), non_empty) {
             (item, false) => quote!(ReadonlyArray<$item>),
@@ -204,7 +196,7 @@ fn annotation(site: Site<'_, '_>, node: &SchemaNode<'_>, referred: bool, words: 
                 .map(|value| typed(site, value, false, if passed.is_some_and(|held| core::ptr::eq(held, value)) { words } else { &unkeyed }));
             let projected = referred.then(|| read.projected_map(node)).into_iter().flatten().map(|reference| {
                 let row = read.attached.get(reference).map(|row| named(site, row));
-                let marker = value_import(site.module, "reference");
+                let marker = js::import(VALUES, "reference");
                 quote!($[' ']| ($row & { readonly [$marker]: $(named(site, reference)) }))
             });
             quote!({ readonly [key: string]: $(for value in values join ($[' ']|$[' ']) => $value)$(for arm in projected => $arm) })
@@ -233,7 +225,7 @@ fn annotation(site: Site<'_, '_>, node: &SchemaNode<'_>, referred: bool, words: 
             quote!($(for member in members join ($[' ']|$[' ']) => $member))
         }
         SchemaType::Named { name, required } => match (read.attached.get(name), read.identities.get(name)) {
-            (Some(row), _) if referred => quote!($(named(site, row)) & { readonly [$(value_import(site.module, "reference"))]: $(named(site, name)) }),
+            (Some(row), _) if referred => quote!($(named(site, row)) & { readonly [$(js::import(VALUES, "reference"))]: $(named(site, name)) }),
             (_, Some(kind)) if referred => named(site, kind.shape),
             (_, Some(kind)) => quote!($[str]($[const](kind.word):$(string))),
             (_, None) if required.is_empty() => named(site, name),
@@ -277,9 +269,7 @@ fn nullable(field: &Field<'_>, value: js::Tokens) -> js::Tokens { if field.nulla
 
 // --- [BODIES]
 
-fn named_call(site: Site<'_, '_>, built: &Builder<'_>, word: &str, part: &str) -> js::Tokens {
-    quote!($(value_import(site.module, "named"))($(quoted(word)), $part, $(caller(site, built)), $(quoted(part))))
-}
+fn named_call(site: Site<'_, '_>, built: &Builder<'_>, word: &str, part: &str) -> js::Tokens { quote!($(js::import(VALUES, "named"))($(quoted(word)), $part, $(caller(site, built)), $(quoted(part)))) }
 
 fn accepts(site: Site<'_, '_>, step: &Accepted<'_, '_>) -> js::Tokens {
     let Accepted { kinds, rows, builders, words, tags, .. } = step;
@@ -302,7 +292,7 @@ fn accepts(site: Site<'_, '_>, step: &Accepted<'_, '_>) -> js::Tokens {
 fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
     fn spoken(site: Site<'_, '_>, word: &str) -> js::Tokens {
         let distinct = site.distinct.contains(word);
-        if distinct { quote!($(value_import(site.module, "distinct"))($(quoted(word)))) } else { quote!($(quoted(word))) }
+        if distinct { quote!($(js::import(VALUES, "distinct"))($(quoted(word)))) } else { quote!($(quoted(word))) }
     }
 
     fn changed<'built>(site: Site<'_, '_>, built: &'built Builder<'_>) -> Vec<&'built str> {
@@ -312,12 +302,12 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
 
     fn entry(site: Site<'_, '_>, built: &Builder<'_>, entry: &Parameter<'_>, value: &js::Tokens) -> js::Tokens {
         let (field, placed) = (entry.key, &entry.field);
-        let projected = (!site.read.projected_map(&placed.node).is_empty()).then(|| quote!($(value_import(site.module, "project"))($value)));
+        let projected = (!site.read.projected_map(&placed.node).is_empty()).then(|| quote!($(js::import(VALUES, "project"))($value)));
         let selected = projected.as_ref().unwrap_or(value);
         let stepped = site.read.accepted(&placed.node).map(|step| {
             let accepted = accepts(site, &step);
             let printed = typed(site, &placed.node, false, &BTreeSet::new());
-            quote!($(value_import(site.module, "refer"))<$printed>($selected, $accepted, $(caller(site, built)), $(quoted(field))))
+            quote!($(js::import(VALUES, "refer"))<$printed>($selected, $accepted, $(caller(site, built)), $(quoted(field))))
         });
 
         let given = |by: &str| match built.parameters().iter().find(|candidate| candidate.key == by).map(|candidate| candidate.kind) {
@@ -326,8 +316,7 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
         };
         let runs = |paths: &[Vec<Option<&str>>]| quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => null }))])]);
         let keyed = built.keyed_by(field);
-        let through =
-            keyed.fold(stepped.or(projected), |printed, (by, paths)| Some(quote!($(value_import(site.module, "keyed"))($(printed.unwrap_or_else(|| value.clone())), $(given(by)), $(runs(paths))))));
+        let through = keyed.fold(stepped.or(projected), |printed, (by, paths)| Some(quote!($(js::import(VALUES, "keyed"))($(printed.unwrap_or_else(|| value.clone())), $(given(by)), $(runs(paths))))));
         let held = match built.attach(field) {
             Some(attach) => {
                 let own_naming = built.naming();
@@ -335,7 +324,7 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
                 let own = own_naming.map(|naming| named_call(site, built, naming.word, naming.part));
                 let reference = quote!({ $(key(attach.identity)): $own, $(key(attach.name)): $item });
                 let attached = through.unwrap_or_else(|| value.clone());
-                Some(quote!($(value_import(site.module, "attach"))($attached, ($item): $(named(site, attach.shape)) => ($reference), $(caller(site, built)), $(quoted(field)))))
+                Some(quote!($(js::import(VALUES, "attach"))($attached, ($item): $(named(site, attach.shape)) => ($reference), $(caller(site, built)), $(quoted(field)))))
             }
             None => through,
         };
@@ -358,10 +347,10 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
                     let index = positions.get(held.key)?;
                     Some(entry(site, built, held, &quote!($(format!("_{index}")))))
                 }
-                ParameterKind::Version => Some(quote!($(key(held.key)): $(value_import(site.module, "version")))),
+                ParameterKind::Version => Some(quote!($(key(held.key)): $(js::import(VALUES, "version")))),
             });
             let record = quote!({ $(for held in iter::chain(options.first().map(|_| quote!(...$rest)), entries) join (, ) => $held) });
-            let written = |object: &js::Tokens| quote!($(value_import(site.module, "written"))($object));
+            let written = |object: &js::Tokens| quote!($(js::import(VALUES, "written"))($object));
             let tagged = match (tag, arguments.first()) {
                 (Some(Tag { key: tag, said: Some(_) }), Some(argument)) => {
                     let absent = iter::once(quote!($(argument.key))).chain(options.iter().filter(|_| !argument.field.required).map(|entry| option(entry.key)));
@@ -379,6 +368,7 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
         }
     }
 }
+
 // --- [SIGNATURES]
 
 fn documented(built: &Builder<'_>) -> js::Tokens {
@@ -545,7 +535,7 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js:
                 let fields = attached.iter().map(|(attach, required)| {
                     let parameter = kept(attach.field);
                     let field = quoted(attach.field);
-                    let rows = quote!(import($(quoted(values_path(site.module)))).Attached<$(&parameter), $(named(site, attach.shape))>);
+                    let rows = quote!(import($(quoted(VALUES))).Attached<$(&parameter), $(named(site, attach.shape))>);
                     let taken = quote!({ readonly $(key(attach.field)): $rows });
                     if *required { taken } else { quote!(($parameter extends Readonly<Record<string, object>> ? $taken : Pick<$(&returns), $field>)) }
                 });

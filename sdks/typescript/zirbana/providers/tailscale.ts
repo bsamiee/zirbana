@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {written} from "../values.ts";
+import {written} from "#/values";
 
 function tailnet(tailnet: string, options: {
     readonly credential?: string | null;

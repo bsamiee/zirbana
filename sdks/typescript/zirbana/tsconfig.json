@@ -7,7 +7,6 @@
     "tsBuildInfoFile": "../../../.cache/.build/typescript/zirbana.tsbuildinfo",
     "module": "nodenext",
     "types": ["node"],
-    "rewriteRelativeImportExtensions": true,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
     "exactOptionalPropertyTypes": true,

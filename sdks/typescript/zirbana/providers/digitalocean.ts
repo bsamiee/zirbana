@@ -1,23 +1,23 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {named, written} from "../values.ts";
+import {named, written} from "#/values";
 
 /** DigitalOcean Droplet size and optional region. */
-function server(options: import("../definition.ts").DigitaloceanServer): {
-    readonly "digitalocean.server": import("../definition.ts").DigitaloceanServer;
+function server(options: import("#/definition").DigitaloceanServer): {
+    readonly "digitalocean.server": import("#/definition").DigitaloceanServer;
 } {
     return written({ "digitalocean.server": { ...options } });
 }
 
-function postgres(options: import("../definition.ts").DigitaloceanPostgres): {
-    readonly "digitalocean.postgres": import("../definition.ts").DigitaloceanPostgres;
+function postgres(options: import("#/definition").DigitaloceanPostgres): {
+    readonly "digitalocean.postgres": import("#/definition").DigitaloceanPostgres;
 } {
     return written({ "digitalocean.postgres": { ...options } });
 }
 
 /** DigitalOcean Spaces for app object storage in a DigitalOcean region. */
-function spaces(options: import("../definition.ts").ObjectStorage): {
-    readonly "digitalocean.spaces": import("../definition.ts").ObjectStorage;
+function spaces(options: import("#/definition").ObjectStorage): {
+    readonly "digitalocean.spaces": import("#/definition").ObjectStorage;
 } {
     return written({ "digitalocean.spaces": { ...options } });
 }
@@ -57,8 +57,8 @@ function droplet(image: string, options: {
 }
 
 /** DigitalOcean DNS zone in the account selected by the credentials. */
-function zone(domain: string, options: Omit<import("../definition.ts").DigitaloceanZone, "id"> = {}): {
-    readonly "digitalocean.zone": import("../definition.ts").DigitaloceanZone;
+function zone(domain: string, options: Omit<import("#/definition").DigitaloceanZone, "id"> = {}): {
+    readonly "digitalocean.zone": import("#/definition").DigitaloceanZone;
 } {
     return written({ "digitalocean.zone": { ...options, id: named("zone", domain, "digitalocean.zone", "domain") } });
 }

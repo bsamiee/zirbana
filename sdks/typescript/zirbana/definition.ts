@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {attach, distinct, keyed, named, project, refer, reference, version, written} from "./values.ts";
+import {attach, distinct, keyed, named, project, refer, reference, version, written} from "#/values";
 
 /** Existing bucket located by name in the provider account. */
 export type AccountBucket = {
@@ -383,7 +383,7 @@ export type Document = {
     /** Backend name used to identify its deployments and resources. */
     readonly backend: string;
     /** How a code host promotes revisions and manages previews for this backend. */
-    readonly delivery?: import("./providers/github.ts").Delivery | null;
+    readonly delivery?: import("#/providers/github").Delivery | null;
     /** Named deployment environments, such as staging and production. */
     readonly environments?: ReadonlyArray<Environment>;
     /** Default hosted services by resource category. Named environments can override individual categories. */
@@ -1051,7 +1051,7 @@ export type RetireMachine = {
 
 /** Map a hostname and path to an app process, container, or identity endpoint. */
 export type Route = {
-    readonly edge?: import("./providers/cloudflare.ts").Edge | null;
+    readonly edge?: import("#/providers/cloudflare").Edge | null;
     /** URL path prefix that matches the path and its descendants. Defaults to `/`. */
     readonly path?: string | null;
     /** Subdomain within the DNS zone. Defaults to the zone apex for workloads and `auth` for identity. */
@@ -1142,7 +1142,7 @@ export type Server = {
 /** Application setting supplied as a plain value or retrieved from the secret store. */
 export type Setting = {
     readonly setting: string;
-} | import("./values.ts").Distinct<"secret">;
+} | import("#/values").Distinct<"secret">;
 
 /** Shutdown signal name without the `SIG` prefix. */
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
@@ -1370,7 +1370,7 @@ export function app<_Processes extends Readonly<Record<string, Process>> | undef
     readonly needs?: { readonly [key: string]: Request | (Process & { readonly [reference]: ProcessReference }) };
     /** Processes keyed by name. Use a process reference in placement and route definitions. */
     readonly processes?: _Processes;
-}): Omit<App, "processes"> & (_Processes extends Readonly<Record<string, object>> ? { readonly processes: import("./values.ts").Attached<_Processes, ProcessReference> } : Pick<App, "processes">);
+}): Omit<App, "processes"> & (_Processes extends Readonly<Record<string, object>> ? { readonly processes: import("#/values").Attached<_Processes, ProcessReference> } : Pick<App, "processes">);
 export function app(name: string, source: Source, options: Omit<App, "id" | "source" | "needs"> & {
     /** Resource and process requests keyed by the names the app uses to access them. */
     readonly needs?: { readonly [key: string]: Request | (Process & { readonly [reference]: ProcessReference }) };
@@ -1825,7 +1825,7 @@ export function setting(setting: string): {
 }
 
 /** Value resolved from the environment's secret store. */
-export function secret(): import("./values.ts").Distinct<"secret"> {
+export function secret(): import("#/values").Distinct<"secret"> {
     return distinct("secret");
 }
 

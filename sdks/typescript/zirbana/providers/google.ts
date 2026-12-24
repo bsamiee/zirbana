@@ -1,15 +1,15 @@
 // --- [DECLARATIONS] -------------------------------------------------------------------
 
-import {named, written} from "../values.ts";
+import {named, written} from "#/values";
 
-function compute(options: import("../definition.ts").GoogleCompute): {
-    readonly "google.compute": import("../definition.ts").GoogleCompute;
+function compute(options: import("#/definition").GoogleCompute): {
+    readonly "google.compute": import("#/definition").GoogleCompute;
 } {
     return written({ "google.compute": { ...options } });
 }
 
-function cloudSql(options: import("../definition.ts").GoogleCloudSql): {
-    readonly "google.cloudSql": import("../definition.ts").GoogleCloudSql;
+function cloudSql(options: import("#/definition").GoogleCloudSql): {
+    readonly "google.cloudSql": import("#/definition").GoogleCloudSql;
 } {
     return written({ "google.cloudSql": { ...options } });
 }
@@ -31,8 +31,8 @@ function vpc(project: string, options: {
  * @param image The source image resource path for the boot disk.
  * @param user The SSH user enrolled through instance metadata.
  */
-function instance(image: string, user: import("../definition.ts").UserName, options: Omit<import("../definition.ts").GoogleLaunch, "image" | "user"> = {}): {
-    readonly "google.instance": import("../definition.ts").GoogleLaunch;
+function instance(image: string, user: import("#/definition").UserName, options: Omit<import("#/definition").GoogleLaunch, "image" | "user"> = {}): {
+    readonly "google.instance": import("#/definition").GoogleLaunch;
 } {
     return written({ "google.instance": { ...options, image: image, user: user } });
 }
@@ -42,8 +42,8 @@ function instance(image: string, user: import("../definition.ts").UserName, opti
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<import("../definition.ts").GoogleDnsZone, "id">): {
-    readonly "google.dns": import("../definition.ts").GoogleDnsZone;
+function dns(domain: string, options: Omit<import("#/definition").GoogleDnsZone, "id">): {
+    readonly "google.dns": import("#/definition").GoogleDnsZone;
 } {
     return written({ "google.dns": { ...options, id: named("zone", domain, "google.dns", "domain") } });
 }

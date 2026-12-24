@@ -50,10 +50,11 @@ def platform_manifest($version; $platform):
       };
 
 def launcher_manifest($version; platforms):
-    .exports[] |= sub("^\\./(?<entry>.+)\\.ts$"; "./dist/\(.entry).js")
+    del(.devDependencies)
+    | ((.exports, .imports)[] | select(endswith(".ts"))) |= "./dist/\(ltrimstr("./") | rtrimstr(".ts")).js"
     | . + {
         $version,
         bin: {(.name): "dist/launcher.js"},
         files: ["dist/**/*.js", "dist/**/*.d.ts"],
-        optionalDependencies: ([platforms | {(.name): .version}] | add)
+        optionalDependencies: add(platforms | {(.name): .version})
       };
