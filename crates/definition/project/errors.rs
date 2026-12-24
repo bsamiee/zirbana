@@ -1,13 +1,10 @@
 use core::fmt;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::machine::AssetKey;
-use crate::names::Name;
-use crate::reference::{Id, Kind, Owner, ProcessReference, ZoneId};
+use crate::reference::Address;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,7 +19,7 @@ impl InvalidValue {
     pub fn new(expected: impl Into<Cow<'static, str>>, found: impl Into<String>) -> Self { Self { expected: expected.into(), found: found.into() } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
 #[error("{at}: {reason}")]
 pub struct Refusal {
     pub at: Site,
@@ -40,7 +37,6 @@ impl From<InvalidValue> for Refusal {
 pub struct Site {
     pub subject: Subject,
     pub field: Pointer,
-    declaration: Option<Arc<Pointer>>,
 }
 
 impl Site {
@@ -56,25 +52,13 @@ impl Site {
     #[must_use]
     pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
 
-    pub(crate) fn declaration(&self, subject: impl Into<Subject>) -> Self { Self { subject: subject.into(), field: Pointer::default(), declaration: self.position().map(Arc::new) } }
-
-    pub(crate) fn position(&self) -> Option<Pointer> {
-        let field = || self.field.0.iter().cloned();
-        match (&self.declaration, &self.subject) {
-            (Some(declaration), _) => Some(declaration.join(field())),
-            (None, Subject::Backend) => Some(self.field.clone()),
-            (None, Subject::Local) => Some(Pointer(core::iter::once(Segment::Key(crate::reference::LOCAL.to_owned())).chain(field()).collect())),
-            (None, _) => None,
-        }
-    }
-
-    fn within(&self, segments: impl IntoIterator<Item = Segment>) -> Self { Self { subject: self.subject.clone(), field: self.field.join(segments), declaration: self.declaration.clone() } }
+    fn within(&self, segments: impl IntoIterator<Item = Segment>) -> Self { Self { subject: self.subject.clone(), field: self.field.join(segments) } }
 }
 
 impl<T> From<T> for Site
 where Subject: From<T>
 {
-    fn from(subject: T) -> Self { Self { subject: subject.into(), field: Pointer::default(), declaration: None } }
+    fn from(subject: T) -> Self { Self { subject: subject.into(), field: Pointer::default() } }
 }
 
 impl fmt::Display for Site {
@@ -92,22 +76,14 @@ pub enum Subject {
     Backend,
     #[display("`local`")]
     Local,
-    #[display("`{kind}:{name}`")]
-    Named { kind: Kind, name: Name },
-    #[display("{_0}")]
-    Process(ProcessReference),
     #[display("`{_0}`")]
-    Owner(Owner),
-    #[display("network `{_0}`")]
-    Network(Name),
-    #[display("{_0}")]
-    MachineAsset(AssetKey),
-    #[display("`{_0}`")]
-    Zone(ZoneId),
+    Declared(Address),
 }
 
-impl<const KIND: Kind> From<&Id<KIND>> for Subject {
-    fn from(value: &Id<KIND>) -> Self { Self::Named { kind: KIND, name: value.name().clone() } }
+impl<T> From<T> for Subject
+where Address: From<T>
+{
+    fn from(value: T) -> Self { Self::Declared(value.into()) }
 }
 
 // --- [POINTERS]

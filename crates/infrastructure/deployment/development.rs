@@ -130,7 +130,7 @@ pub(crate) async fn started(
         }
         None => (Vec::new(), None),
     };
-    let applications = served.filter(|_| !document.apps.is_empty()).map(|(_, input)| (document, input));
+    let applications = served.filter(|_| !document.apps.is_empty()).map(|(resources, input)| ((document, input), resources));
     let needs = applications.is_some() || !containers.is_empty() || !instances.is_empty();
     let home = EngineHome::User(&host.home);
     let (change, guarding) = guest::prepare_guest(document, host, needs, bound).await?;
@@ -167,7 +167,10 @@ pub(crate) async fn started(
     }
     let relays = work.start(&record).await?;
     let launched = OptionFuture::from(
-        runtime.as_ref().zip(applications).map(|((docker, daemon), definition)| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, instances, &record, bound))),
+        runtime
+            .as_ref()
+            .zip(applications)
+            .map(|((docker, daemon), (definition, resources))| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, resources, &record, bound))),
     )
     .await
     .transpose();

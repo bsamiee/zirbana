@@ -5,7 +5,6 @@ use std::io;
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
-use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry::{Array, KeyValue};
@@ -22,7 +21,7 @@ use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 use zirbana_telemetry::export::{Delivery, DeliveryError};
 use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::{StoreError, WriteResult};
@@ -32,8 +31,8 @@ use super::Failure;
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::inventory::access_inputs;
+use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::plan::Target;
-use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::report::outcomes::Outcome;
 
@@ -98,11 +97,11 @@ pub async fn import<'document>(store: &TelemetryStore, exporter: Option<&OtlpExp
     let (held, _) = access_inputs(document, environment, host).await;
     let storage = environment_store(document, host, &held).await?;
     let environment = environment.id.name();
-    let state = storage.read::<Deployed>(environment).await?;
+    let state = storage.read(environment).await?;
     let at = Timestamp::now();
-    let releases = stream::iter(state.journal().releases().sorted_unstable_by_key(|(revision, _)| (revision.at, revision.id)))
+    let releases = stream::iter(state.journal().revisions())
         .then(async |(revision, operations)| {
-            let signals = signals(&document.backend, environment, revision, operations).into_iter().filter(|batch| !batch.is_empty());
+            let signals = signals(&document.backend, environment, revision, &operations).into_iter().filter(|batch| !batch.is_empty());
             let signals = join_all(signals.map(async |batch| {
                 let deliver = OptionFuture::from(exporter.map(|exporter| exporter.send(&batch)));
                 let (retained, delivered) = tokio::join!(store.record(&batch, at, Some(revision.id)), deliver);
@@ -116,7 +115,7 @@ pub async fn import<'document>(store: &TelemetryStore, exporter: Option<&OtlpExp
     Ok(Import { environment, releases })
 }
 
-fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &[(OperationId, Operation)]) -> [Batch; 2] {
+fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &[(&OperationId, &Operation)]) -> [Batch; 2] {
     let root = operations.iter().find(|(id, _)| matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback))).map(|(_, root)| root.request());
     let trace = TraceId::from_bytes(*revision.id.as_bytes());
     let correlation = if trace == TraceId::INVALID { Vec::new() } else { trace.to_bytes().to_vec() };
@@ -137,13 +136,14 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
             Some(
                 match receipt {
                     NativeReceipt::ProviderOperation { locator, .. } => locator.clone(),
-                    NativeReceipt::Artifact { digest } | NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
+                    NativeReceipt::Artifact { digest } => digest.to_string(),
+                    NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
                     NativeReceipt::Machine { identity }
                     | NativeReceipt::ProviderAllocation { identity, .. }
                     | NativeReceipt::Process { id: identity, .. }
                     | NativeReceipt::Task { container: identity, .. }
                     | NativeReceipt::Backup { key: identity } => identity.clone(),
-                    NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(zirbana_state::journal::ReleaseSource { commit, .. }) => commit.to_string(),
+                    NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(crate::journal::ReleaseSource { commit, .. }) => commit.to_string(),
                     NativeReceipt::Rollback { to, .. } | NativeReceipt::ReleaseRepair { source: to } => to.id.to_string(),
                     NativeReceipt::Route { .. } | NativeReceipt::Removed => return None,
                 }

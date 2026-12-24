@@ -32,21 +32,20 @@ use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::network::Routes;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Run;
-use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::services::Instance;
 use zirbana_registry::PinnedImage;
 use zirbana_ssh::forwarding::Forward;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::Revision;
+use zirbana_state::records::Revision;
 
 use crate::accounts::{AccountError, Accounts};
 use crate::host::Host;
 use crate::host::paths::{EngineHome, Location};
-use crate::inventory::{demand, overlay_addresses, ssh};
-use crate::record::{Deployed, Record};
+use crate::inventory::{demand, ssh};
+use crate::record::Record;
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::apply_with_ports;
+use crate::state::Claim;
 use crate::{DeploymentError, DriverError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -96,22 +95,7 @@ impl Rollout<'_> {
         }));
         let (observed, peers) = tokio::join!(hosts, overlay);
         let live = observed.iter().filter_map(|(&name, (_, result, _))| Some((name, result.as_ref().ok()?)));
-        let duplicate = demand::overlaps(live.clone());
-        let shared = duplicate.flat_map(|(names, reason)| names.into_iter().map(move |name| (name.clone(), [reason.clone()])));
-        let mut diagnostics = grouped::<_, _, Vec<_>>(shared);
-        let machines = live
-            .clone()
-            .map(|(name, observation)| {
-                let limits = observation.limits();
-                (name.clone(), zirbana_placement::scheduling::Limits { available: limits.available && !diagnostics.contains_key(name), ..limits })
-            })
-            .collect();
-        let addresses = live.filter_map(|(name, observation)| Some((name.clone(), observation.addresses()?))).collect();
-        let verified_overlay = match peers.as_ref() {
-            Some(Ok(peers)) => overlay_addresses(&addresses, peers),
-            Some(Err(_)) | None => BTreeMap::new(),
-        };
-        let evidence = Evidence { machines, addresses, overlay_addresses: verified_overlay, ..Evidence::default() };
+        let (evidence, mut diagnostics) = demand::evidence(live, peers.iter().flatten().flatten());
         let overlay_error = peers.as_ref().and_then(|outcome| outcome.as_ref().err());
         let (routes, accepted) = placement.admit(self.document, self.environment, &evidence);
         match accepted {
@@ -202,7 +186,7 @@ impl Target {
         rollout: &Rollout<'_>,
         Allocation { ingress, private, retain_others, devices, revision, hosted }: Allocation<'_>,
         initial: Observation,
-        claim: &mut Claim<'_, Deployed>,
+        claim: &Claim,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
         let Rollout { project, host, bound, images, .. } = *rollout;
@@ -221,7 +205,8 @@ impl Target {
                 let mut record = services.credentials(previous, &observed)?;
                 let mut unavailable = published(&observed.containers);
                 unavailable.extend(refused.iter().copied());
-                let local = claim.state().contents.volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
+                let stored = claim.state();
+                let local = stored.contents.volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
                 unavailable.extend(local.filter_map(|instance| record.instances.get(instance)).flat_map(|held| held.ports.values().copied()));
                 let mut assigned = BTreeSet::new();
                 for (name, port) in services.ports() {
@@ -274,14 +259,12 @@ impl Target {
                 }
                 managed.instances.insert(name.clone(), stored);
             }
-            let held = tokio::sync::Mutex::new(&mut *claim);
             let (created, failures) = services
                 .reconcile(&docker, &managed, async |instance, created| {
-                    crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), *held.lock().await).await
+                    crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), claim).await
                 })
                 .await?;
-            let acknowledged =
-                crate::application::seeds::acknowledge((&docker, project), rollout.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
+            let acknowledged = crate::application::seeds::acknowledge((&docker, project), rollout.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), claim).await;
             Ok::<_, DeploymentError>((failures, acknowledged))
         }
         .await;

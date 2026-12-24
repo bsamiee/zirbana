@@ -55,7 +55,7 @@ with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as connection:
     database = connection.info.dbname
 ```
 
-- Pass a generated fixture from `<package>.app_resources` and run from the project root. Raw `postgres()` requests are unsupported in Python
+- Pass a generated fixture from `<package>.app_resources`, or a request such as `postgres(extensions=["pg_trgm"])`, and run from the project root
 - Fixtures share one server, each with its own database. Pass `instance="own"` for a dedicated server
 - Pass `engine=Engine(directory="/srv/studio")` when tests start outside the project root
 

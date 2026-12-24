@@ -21,9 +21,9 @@ use super::Process;
 const PRODUCTION: &str = r#"export default {
   schema: "<version>",
   backend: "tools",
-  hosted: ["doppler.project"],
+  hosted: [{ "doppler.project": {} }],
   apps: [{
-    id: "app:api", source: { node: { folder: "./apps/api" } },
+    id: "app:api", source: { node: { path: "./apps/api" } },
     resources: { db: { postgres: {} } },
     processes: { web: { entry: ["node", "server.ts"], cpus: 2, memory: "512MiB" } }
   }],
@@ -32,7 +32,7 @@ const PRODUCTION: &str = r#"export default {
     machines: [
       { id: "machine:web", capacity: { ssh: { host: "203.0.113.7" } } },
       { id: "machine:aws", capacity: { "aws.ec2": { region: "us-west-2", instanceType: "c8g.large" } } },
-      { id: "machine:edge", capacity: { "digitalocean.server": { size: "s-2vcpu-4gb", region: "sfo3" } } },
+      { id: "machine:edge", capacity: { "digitalocean.droplet": { size: "s-2vcpu-4gb", region: "sfo3" } } },
       { id: "machine:azure", capacity: { "azure.virtualMachine": { subscription: "demo", region: "westus", size: "Standard_D2s_v5" } } },
       { id: "machine:google", capacity: { "google.compute": { project: "demo", zone: "us-west1-a", machineType: "e2-small" } } },
       { id: "machine:vps", capacity: { "hostinger.vps": { plan: "KVM 2" } } }
@@ -40,12 +40,12 @@ const PRODUCTION: &str = r#"export default {
     instances: [{ id: "instance:main", service: "postgres", serves: ["app:api"] }],
     daemons: [{ id: "daemon:sync", command: ["/bin/sleep", "600"] }],
     place: [
-      { workload: { app: "app:api", process: "web" }, on: "machine:web", replicas: 2 },
+      { workload: "app:api/process:web", on: "machine:web", replicas: 2 },
       { workload: "instance:main", on: "machine:web" },
       { workload: "daemon:sync", on: "machine:web" }
     ],
     networks: [{
-      name: "office", blocks: ["10.1.0.0/16", "fd00::/48"],
+      id: "network:office", blocks: ["10.1.0.0/16", "fd00::/48"],
       subnets: [
         { cidr: "10.1.1.0/24", machines: ["machine:web"], routes: [{ to: "0.0.0.0/0", via: "machine:web" }] },
         { cidr: "fd00::/64", machines: ["machine:web"] }
@@ -235,18 +235,18 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     assert_matches!(unreached.as_slice(), [failure] if failure.ends_with(": ZIRBANA_MACHINE_WEB_KEY is unavailable"), "{verb} reports the direct SSH failure once: {:?}", plan.failures);
 
     let reasons = [
-        "process `web` of `app:api` cannot use web: the machine is unavailable",
-        "process `web` of `app:api` requires 2 copies, assigned 0",
-        "daemon:sync cannot use web: the machine is unavailable",
-        "daemon:sync requires 1 copies, assigned 0",
+        "app:api/process:web cannot use web: the machine is unavailable",
+        "app:api/process:web requires 2 copies, assigned 0",
         "instance:main cannot use web: the machine is unavailable",
         "instance:main requires 1 copies, assigned 0",
+        "daemon:sync cannot use web: the machine is unavailable",
+        "daemon:sync requires 1 copies, assigned 0",
     ];
     assert_eq!(plan.unscheduled.lines().collect::<Vec<_>>(), reasons, "{verb} placement refusal");
     let app = plan.applications.get("api").ok_or_else(|| io::Error::other("the report omitted app api"))?;
     assert_eq!(
         app.resources,
-        BTreeMap::from([("db".to_owned(), Resource { instance: "main".to_owned(), owner: "api.db".to_owned(), unresolved: Value::Null })]),
+        BTreeMap::from([("db".to_owned(), Resource { instance: "main".to_owned(), owner: "app:api/database:db".to_owned(), unresolved: Value::Null })]),
         "{verb} preserves the explicit service binding despite unavailable placement",
     );
     assert_eq!(
@@ -266,9 +266,9 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
 fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() -> io::Result<()> {
     let project = Project::new(
         r#"export default {
-        schema: "<version>", backend: "tools", hosted: ["doppler.project"],
+        schema: "<version>", backend: "tools", hosted: [{ "doppler.project": {} }],
         state: { "cloudflare.r2": { bucket: "deployment-journal", credential: "STATE" } },
-        environments: [{id: "environment:production", backup: { "cloudflare.r2": { bucket: "recovery-copies", credential: "RECOVERY" } }}]
+        environments: [{id: "environment:production", backup: { store: { "cloudflare.r2": { bucket: "recovery-copies", credential: "RECOVERY" } } }}]
     };"#,
     )?;
     let output = Process::captured(&mut project.command(&["plan", "production", "--json"]))?;
@@ -279,7 +279,7 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
     );
     let report: Value = zirbana::decoding::read(&output.stdout).map_err(io::Error::other)?;
     assert_eq!(
-        (report.pointer("/basis"), report.pointer("/sourceTree"), report.pointer("/backup/cloudflare.r2/bucket")),
+        (report.pointer("/basis"), report.pointer("/sourceTree"), report.pointer("/backup/store/cloudflare.r2/bucket")),
         (Some(&Value::Null), None, Some(&Value::from("recovery-copies"))),
         "unreadable state supplies neither a revision nor a source tree, and the report retains the separate backup destination",
     );
@@ -298,7 +298,7 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
     );
     let failures = diagnostics("failures")?;
     let state = failures.iter().filter(|failure| failure.starts_with("environment state: ")).collect::<Vec<_>>();
-    assert_matches!(state.as_slice(), [failure] if failure.ends_with("ZIRBANA_ROOT_KEY must contain an age identity to open the state bucket"), "state refusal: {failures:?}");
+    assert_matches!(state.as_slice(), [failure] if failure.ends_with("ZIRBANA_ROOT_KEY must contain a post-quantum age identity to open the state bucket"), "state refusal: {failures:?}");
     project.assert_unchanged()
 }
 

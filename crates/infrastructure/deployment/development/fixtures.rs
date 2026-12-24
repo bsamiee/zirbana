@@ -16,7 +16,7 @@ use validated::Validated;
 use zirbana::hosting::ServiceKind;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::reference::Owner;
+use zirbana::reference::{Address, Segment};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
 use zirbana_docker::containers::name_of;
@@ -97,7 +97,7 @@ impl Lease {
             OptionFuture::from((!dedicated).then(|| Lock::acquire_async(home.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
         let reader = engine_role(&database, EngineRole::Reader);
         let provisioned = async |server| {
-            let backend = Owner::Backend { name: literal!(Name, "fixture") };
+            let backend = Address::from(Segment::Instance(literal!(Name, "fixture")));
             let migrator = schema.as_ref().map(|_| engine_role(&database, EngineRole::Migrator));
             let logins = [database.as_str(), reader.as_str()].into_iter().chain(migrator.as_deref()).map(|role| (role, CredentialKind::Login));
             let mut record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server)]) }, &instance, logins, UnwrapErr(SysRng));

@@ -41,7 +41,7 @@ async fn a_withdrawn_receiver_finishes_a_job_still_waiting_at_its_source_then_lo
     let case = LocalServices::new("host-late-receiver").await?;
     let database = json!({"postgres":{}});
     let queue = |name: &str| json!({"queue":{"name":name,"retention":"3d"}});
-    let receive = |name, key| json!({"receive":{"queue":queue(name), "database":key}});
+    let receive = |name, key| json!({"receive":{"queue":{"name":name,"retention":"3d"}, "database":key}});
     let mut sender = BTreeMap::from([("db", database.clone()), ("alerts", queue("alerts"))]);
     let mut receiver = BTreeMap::from([("db", database.clone()), ("log", database), ("alerts", receive("alerts", "log"))]);
     let withdrawn = json!({"api":sender, "media":receiver});

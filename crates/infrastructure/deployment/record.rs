@@ -17,18 +17,18 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
 use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
-use zirbana::machine::{Asset, AssetKey, Assets};
+use zirbana::machine::Asset;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana::route::Route;
 use zirbana_compute::machines::Receipt;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_placement::postgres::Installation;
-use zirbana_state::environment::Exposed;
-use zirbana_state::journal::{Journal, OperationId, OperationTarget};
 
 use crate::RecordError;
+use crate::journal::{Journal, OperationId, OperationTarget};
+use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -37,41 +37,69 @@ use crate::RecordError;
 #[serde(default, deny_unknown_fields)]
 pub struct Deployed {
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub servers: BTreeMap<Name, Allocation>,
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<Name, String>,
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub volumes: BTreeMap<Name, Name>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub service_containers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Record::is_empty")]
     pub record: Record,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<Environment>>,
 }
 
 impl Deployed {
+    pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
+        let Self { servers, hosts, volumes, service_containers, record, declared } = self;
+        let machine = |name: &Name| Id::try_from(name.clone()).map_or(OperationTarget::Release, OperationTarget::Machine);
+        let servers = servers.into_iter().map(|(name, held)| (machine(&name), Self { servers: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let hosts = hosts.into_iter().map(|(name, held)| (machine(&name), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let volumes = volumes.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let instances =
+            record.instances.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
+        let environment = Self { service_containers, declared, ..Self::default() };
+        servers.chain(hosts).chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
+            parts.entry(target).or_insert_with(Self::default).join(part);
+            parts
+        })
+    }
+
+    pub(crate) fn join(&mut self, Self { servers, hosts, volumes, service_containers, record, declared }: Self) {
+        self.servers.extend(servers);
+        self.hosts.extend(hosts);
+        self.volumes.extend(volumes);
+        self.service_containers.extend(service_containers);
+        self.record.instances.extend(record.instances);
+        self.declared = declared.or_else(|| self.declared.take());
+    }
+
     pub(crate) fn declaration(&self, journal: &Journal, current: &Environment) -> Environment {
         let live = |target: OperationTarget| journal.current(&target).is_some();
         let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
-        let sources = prior.machine_assets.0.iter().filter(|asset| live(asset.key().into())).filter_map(Asset::dependency).collect::<Vec<_>>();
-        let missing = |key: &AssetKey| current.machine_assets.0.iter().all(|asset| asset.key() != *key);
-        let assets = prior.machine_assets.0.into_iter().filter(|asset| missing(&asset.key()) && (live(asset.key().into()) || sources.contains(&asset.key()))).collect::<Vec<_>>();
+        let sources = prior.assets().filter(|asset| live((*asset).into())).filter_map(Asset::dependency).collect::<Vec<_>>();
+        let held = |asset: Asset<'_>| current.assets().all(|stated| stated.address() != asset.address()) && (live(asset.into()) || sources.contains(&asset.address()));
+        let assets = prior.assets().filter(|asset| held(*asset)).collect::<Vec<_>>();
         let needed = |id: &Id<{ Kind::Machine }>| {
-            live(OperationTarget::Machine(id.clone()))
-                || self.hosts.contains_key(id.name())
-                || self.servers.contains_key(id.name())
-                || assets.iter().any(|asset| asset.scope() == Some(id) || asset.attachment() == Some(id))
+            live(OperationTarget::Machine(id.clone())) || self.hosts.contains_key(id.name()) || self.servers.contains_key(id.name()) || assets.iter().any(|asset| asset.machine() == Some(id))
         };
-        let machines = prior.machines.into_iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|held| held.id != machine.id)).collect::<Vec<_>>();
-        let networks = prior.networks.into_iter().filter(|network| live(OperationTarget::VirtualNetwork(network.name.clone())) && current.networks.iter().all(|held| held.name != network.name));
+        let machines = prior.machines.iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id));
+        let networks = prior.networks.iter().filter(|network| live(OperationTarget::VirtualNetwork(network.id.name().clone())) && current.networks.iter().all(|stated| stated.id != network.id));
         let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
         let published = journal.iter().any(|(id, _)| matches!(id.target, OperationTarget::Route(_) | OperationTarget::Tunnel { .. }) && live(id.target.clone()));
-        let routes = prior.routes.into_iter().filter(|route| published && zoned.iter().all(|held| (&held.zone, &held.edge) != (&route.zone, &route.edge))).collect::<Vec<_>>();
+        let routes = prior.routes.iter().filter(|route| published && zoned.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))).cloned().collect::<Vec<_>>();
         Environment {
-            networks: current.networks.iter().cloned().chain(networks).collect(),
-            machines: current.machines.iter().cloned().chain(machines).collect(),
-            machine_assets: Assets(current.machine_assets.0.iter().cloned().chain(assets).collect()),
+            networks: current.networks.iter().chain(networks).cloned().collect(),
+            machines: current.machines.iter().chain(machines).cloned().collect(),
+            disks: current.disks.iter().chain(prior.disks.iter().filter(|disk| held(Asset::Disk(disk)))).cloned().collect(),
+            snapshots: current.snapshots.iter().chain(prior.snapshots.iter().filter(|snapshot| held(Asset::Snapshot(snapshot)))).cloned().collect(),
+            addresses: current.addresses.iter().chain(prior.addresses.iter().filter(|address| held(Asset::Address(address)))).cloned().collect(),
+            images: current.images.iter().chain(prior.images.iter().filter(|image| held(Asset::Image(image)))).cloned().collect(),
             routes: zoned.into_iter().chain(routes).collect(),
             ..Environment::new(current.id.clone())
         }
@@ -109,6 +137,9 @@ pub struct Record {
 }
 
 impl Record {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool { self.instances.is_empty() }
+
     pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
         self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
     }
@@ -152,7 +183,7 @@ pub struct Ownership {
     engine: ServiceEngine,
     declared: bool,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    shares: BTreeMap<String, Owner>,
+    shares: BTreeMap<String, Address>,
 }
 
 #[serde_as]

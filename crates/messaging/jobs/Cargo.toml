@@ -34,7 +34,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 serde_with.workspace = true
-sqlx = { workspace = true, optional = true, features = ["json", "tls-rustls-aws-lc-rs", "uuid"] }
+sqlx = { workspace = true, optional = true, features = ["json", "postgres", "tls-rustls-aws-lc-rs", "uuid"] }
 thiserror.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
