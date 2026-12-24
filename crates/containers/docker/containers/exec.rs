@@ -1,12 +1,13 @@
 use core::fmt;
 use core::pin::{Pin, pin};
 use core::time::Duration;
+use std::collections::VecDeque;
 
 use bollard::container::LogOutput;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse};
-use bollard::query_parameters::WaitContainerOptions;
+use bollard::query_parameters::{LogsOptions, WaitContainerOptions};
 use futures::future::{self, OptionFuture};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -130,6 +131,19 @@ impl Docker {
             (_, None) => self.container(container).await?.and_then(|held| Exit::from(held.state.as_ref()?).cause),
         };
         Ok(Exit { status, cause })
+    }
+
+    pub async fn tail_logs(&self, container: &str, lines: usize, bytes: usize, limit: Duration) -> Result<String, DockerError> {
+        let options = LogsOptions { stderr: true, stdout: true, tail: lines.to_string(), ..LogsOptions::default() };
+        let collected = self.api().logs(container, Some(options)).try_fold(VecDeque::new(), async |mut tail, frame| {
+            let frame = frame.into_bytes();
+            let kept = frame.iter().skip(frame.len().saturating_sub(bytes));
+            let over = tail.len().saturating_add(kept.len()).saturating_sub(bytes);
+            tail.drain(..over);
+            tail.extend(kept);
+            Ok(tail)
+        });
+        Ok(String::from_utf8_lossy(within(limit, container, collected).await?.make_contiguous()).trim_end().to_owned())
     }
 }
 

@@ -3,7 +3,6 @@ pub mod connections;
 pub mod exec;
 pub mod files;
 pub mod health;
-mod logs;
 pub mod ports;
 pub mod temporary;
 

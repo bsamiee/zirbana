@@ -9,14 +9,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
 use futures::TryFutureExt;
-use futures::future::BoxFuture;
 use http::Uri;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
-use tower_service::Service;
+use tower::service_fn;
 #[cfg(feature = "ssh")]
 use zirbana_ssh::{SshError, forwarding::Target};
 
@@ -90,21 +89,8 @@ impl Dialer {
     }
 }
 
-impl Service<Uri> for Dialer {
-    type Response = TokioIo<Stream>;
-    type Error = DialError;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), DialError>> { Poll::Ready(Ok(())) }
-
-    fn call(&mut self, _: Uri) -> Self::Future {
-        let dialer = self.clone();
-        Box::pin(async move { dialer.dial().await.map(TokioIo::new).map_err(DialError::from) })
-    }
-}
-
 #[derive(Debug)]
-pub(super) struct DialError(Mutex<Option<DockerError>>);
+struct DialError(Mutex<Option<DockerError>>);
 
 impl From<DockerError> for DialError {
     fn from(cause: DockerError) -> Self { Self(Mutex::new(Some(cause))) }
@@ -120,7 +106,10 @@ impl core::error::Error for DialError {}
 
 pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
     const IDLE: usize = 8;
-    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(IDLE).build(dialer);
+    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(IDLE).build(service_fn(move |_: Uri| {
+        let dialer = dialer.clone();
+        Box::pin(async move { dialer.dial().await.map(TokioIo::new).map_err(DialError::from) })
+    }));
     let send = move |request: BollardRequest| {
         let client = client.clone();
         async move {

@@ -9964,7 +9964,7 @@ dependencies = [
  "tiny_http",
  "tokio",
  "tokio-util",
- "tower-service",
+ "tower",
  "tracing",
  "url",
  "uuid",

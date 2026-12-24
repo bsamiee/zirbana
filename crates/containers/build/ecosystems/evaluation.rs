@@ -9,7 +9,7 @@ use nonempty_collections::NEVec;
 use oci_spec::image::Platform;
 use validated::Validated;
 use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::files::File;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, Namespace, Project};
 use zirbana_filesystem::Cache;
@@ -69,8 +69,8 @@ impl Evaluator {
         };
         let container = Temporary::create(docker, body, Some(platforms::display(platform).to_string())).await.map_err(BuildError::from)?;
         let evaluated = async {
-            let paths = files.into_iter().map(|(path, content)| (format!("{REPOSITORY}/{path}"), content)).collect::<Vec<_>>();
-            docker.put_files(container.id(), "/", paths.iter().map(|(path, content)| File { path, content, mode: 0o644, .. })).await?;
+            let uploads = files.into_iter().map(|(path, content)| Upload { path: format!("{REPOSITORY}/{path}"), bytes: content.to_vec().into(), mode: 0o644, .. });
+            docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
             container.run(Limits { .. }).await?.success(container.id(), invocation)
         }
         .await;
