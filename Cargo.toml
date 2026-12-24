@@ -154,10 +154,11 @@ russh = "0.67.1"
 
 redis = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "tokio-comp"] }
 
-# --- [POSTGRESQL]
+# --- [SQL]
 
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["derive", "postgres", "runtime-tokio"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["derive", "runtime-tokio"] }
+sqlx-sqlite = { version = "0.9.1", default-features = false, features = ["bundled"] }
 
 # --- [HTTP]
 

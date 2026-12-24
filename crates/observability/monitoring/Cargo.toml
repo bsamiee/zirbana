@@ -27,7 +27,7 @@ required-features = ["storage"]
 
 [features]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-storage = ["dep:fs-err", "dep:sqlx"]
+storage = ["dep:fs-err", "dep:sqlx", "dep:sqlx-sqlite"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
@@ -40,7 +40,8 @@ opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "log
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 reqwest = { workspace = true, features = ["gzip", "rustls"] }
 serde.workspace = true
-sqlx = { workspace = true, features = ["sqlite"], optional = true }
+sqlx = { workspace = true, optional = true }
+sqlx-sqlite = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 url.workspace = true
