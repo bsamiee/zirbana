@@ -1,14 +1,14 @@
 use core::fmt;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
-#[cfg(feature = "ssh")]
-use std::sync::Arc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
+use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use http::Uri;
 use hyper_util::client::legacy::Client;
@@ -16,12 +16,13 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
-use tokio::time::timeout;
 use tower_service::Service;
+#[cfg(feature = "ssh")]
+use zirbana_ssh::{SshError, forwarding::Target};
 
 #[cfg(feature = "ssh")]
-use crate::client::ssh::Channels;
-use crate::client::{AUTHORITY, Host};
+use crate::client::hosts::SYSTEM_SOCKET;
+use crate::client::{AUTHORITY, Host, within};
 use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -36,15 +37,15 @@ pub(super) struct Stream {
 }
 
 impl AsyncRead for Stream {
-    fn poll_read(mut self: Pin<&mut Self>, task: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_read(task, output) }
+    fn poll_read(mut self: Pin<&mut Self>, task: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_read(task, output).map_err(ended) }
 }
 
 impl AsyncWrite for Stream {
-    fn poll_write(mut self: Pin<&mut Self>, task: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut *self.io).poll_write(task, bytes) }
+    fn poll_write(mut self: Pin<&mut Self>, task: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut *self.io).poll_write(task, bytes).map_err(ended) }
 
-    fn poll_flush(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_flush(task) }
+    fn poll_flush(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_flush(task).map_err(ended) }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_shutdown(task) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_shutdown(task).map_err(ended) }
 }
 
 impl Connection for Stream {
@@ -60,11 +61,14 @@ impl Connection for Stream {
 #[derive(Debug, Clone)]
 pub(super) struct Dialer {
     pub(super) host: Host,
-    #[cfg(feature = "ssh")]
-    pub(super) channels: Channels,
+    uses_command: Arc<AtomicBool>,
 }
 
 impl Dialer {
+    pub(super) fn new(host: Host) -> Self { Self { host, uses_command: Arc::default() } }
+
+    pub(super) fn allows_idle(&self) -> bool { !self.uses_command.load(Ordering::Relaxed) }
+
     pub(super) async fn dial(&self) -> Result<Stream, DockerError> {
         match &self.host {
             Host::Socket(path) | Host::VirtualMachine(path) => {
@@ -73,8 +77,14 @@ impl Dialer {
             }
             #[cfg(feature = "ssh")]
             Host::Ssh(client) => {
-                let (stream, reusable) = self.channels.dial(client).await?;
-                Ok(Stream { io: Box::new(stream), reusable })
+                if self.allows_idle() {
+                    match client.direct(Target::Unix(SYSTEM_SOCKET.into())).await {
+                        Err(source @ SshError::ChannelOpen { .. }) if !source.is_resource_shortage() => self.uses_command.store(true, Ordering::Relaxed),
+                        opened => return Ok(Stream { io: Box::new(opened?), reusable: true }),
+                    }
+                }
+                let process = client.process(["docker", "system", "dial-stdio"]).await?;
+                Ok(Stream { io: Box::new(process.fail_on_exit_status()), reusable: false })
             }
         }
     }
@@ -89,62 +99,34 @@ impl Service<Uri> for Dialer {
 
     fn call(&mut self, _: Uri) -> Self::Future {
         let dialer = self.clone();
-        Box::pin(async move { dialer.dial().await.map(TokioIo::new).map_err(DialError::new) })
+        Box::pin(async move { dialer.dial().await.map(TokioIo::new).map_err(DialError::from) })
     }
 }
 
 #[derive(Debug)]
-pub(super) struct DialError {
-    description: String,
-    cause: Mutex<Option<DockerError>>,
-}
+pub(super) struct DialError(Mutex<Option<DockerError>>);
 
-impl DialError {
-    pub(super) fn new(cause: DockerError) -> Self { Self { description: cause.to_string(), cause: Mutex::new(Some(cause)) } }
-
-    fn take(&self) -> Option<DockerError> { self.cause.lock().unwrap_or_else(PoisonError::into_inner).take() }
+impl From<DockerError> for DialError {
+    fn from(cause: DockerError) -> Self { Self(Mutex::new(Some(cause))) }
 }
 
 impl fmt::Display for DialError {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.description.fmt(out) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(Ok(()), |cause| cause.fmt(out)) }
 }
 
 impl core::error::Error for DialError {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn connect(dialer: &Dialer) -> Result<bollard::Docker, Error> {
-    #[cfg(feature = "ssh")]
-    const SSH_IDLE: usize = 8;
-    let build = |idle| Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(dialer.clone());
-    #[cfg(feature = "ssh")]
-    let (client, direct) = match dialer.host {
-        Host::Ssh(_) => {
-            let pooled = Arc::new(Mutex::new(Some(build(SSH_IDLE))));
-            let held = Arc::downgrade(&pooled);
-            dialer.channels.on_command(move || {
-                if let Some(slot) = held.upgrade() {
-                    slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-                }
-            });
-            (build(0), Some(pooled))
-        }
-        Host::Socket(_) | Host::VirtualMachine(_) => (build(usize::MAX), None),
-    };
-    #[cfg(not(feature = "ssh"))]
-    let client = build(usize::MAX);
+pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
+    const IDLE: usize = 8;
+    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(IDLE).build(dialer);
     let send = move |request: BollardRequest| {
-        #[cfg(feature = "ssh")]
-        let client = direct.as_ref().and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_else(|| client.clone());
-        #[cfg(not(feature = "ssh"))]
         let client = client.clone();
         async move {
-            let uri = request.uri().clone();
-            let response = match request.extensions().get::<Duration>().copied() {
-                Some(limit) => timeout(limit, client.request(request)).await.map_err(|source| io::Error::other(DockerError::TimedOut { subject: uri.path().to_owned(), source }))?,
-                None => client.request(request).await,
-            };
-            response.map_err(|error| Error::from(carried(&error).map_or_else(|| io::Error::other(error), io::Error::other)))
+            let (path, limit) = (request.uri().path().to_owned(), request.extensions().get::<Duration>().copied());
+            let sent = client.request(request).map_err(|error| carried(&error).unwrap_or_else(|| DockerError::Engine(io::Error::other(error).into())));
+            within(limit.unwrap_or(Duration::MAX), &path, sent).await.map_err(|failure| io::Error::other(failure).into())
         }
     };
     bollard::Docker::connect_with_custom_transport(send, Some(format!("http://{AUTHORITY}")), u64::MAX, API_DEFAULT_VERSION)
@@ -153,6 +135,13 @@ pub(super) fn connect(dialer: &Dialer) -> Result<bollard::Docker, Error> {
 pub(crate) fn carried(error: &(dyn core::error::Error + 'static)) -> Option<DockerError> {
     core::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {
         let cause = cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).map_or(cause, |inner| inner);
-        cause.downcast_ref::<DialError>().and_then(DialError::take)
+        cause.downcast_ref::<DialError>()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     })
+}
+
+fn ended(source: io::Error) -> io::Error {
+    cfg_select! {
+        feature = "ssh" => source.downcast::<SshError>().map_or_else(core::convert::identity, |source| io::Error::other(DialError::from(DockerError::from(source)))),
+        _ => source,
+    }
 }
