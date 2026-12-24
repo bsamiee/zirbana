@@ -44,7 +44,8 @@ async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Error>> 
 - `ServiceLevelObjective::evaluate` counts completed intervals and reports missing evidence separately
 - `met` and `firing` are `None` while the results cannot decide them
 - Burn rate rules fire when failures in both windows exceed their share of the error budget
-- `MonitoringStore` keeps checks for 90 days, apart from telemetry in the same file, and longer while a firing alert covers them. `retain` changes the period
+- `MonitoringStore` keeps checks for 90 days, apart from telemetry in the same file. `retain` changes the period
+- Checks a firing alert covers stay until it ends
 - Objectives with a window longer than that period are refused
 
 ## [03]-[ALERTS]
