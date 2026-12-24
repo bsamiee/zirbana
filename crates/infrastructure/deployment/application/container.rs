@@ -63,7 +63,7 @@ pub(super) struct ProcessContainer {
     pub(super) once: bool,
     pub(super) port: Option<NonZero<u16>>,
     pub(super) revision: Option<Uuid>,
-    pub(super) instrumented: bool,
+    pub(super) attributes: Option<usize>,
 }
 
 impl ProcessContainer {
@@ -112,7 +112,7 @@ impl ProcessContainer {
         });
         let listening = port.map(|target| format!("PORT={target}"));
         let served = site.iter().flat_map(|_| iter::once("SERVER_ROOT=/public".to_owned()).chain(port.map(|port| format!("SERVER_PORT={port}"))));
-        let telemetry = release.map_or_default(|(_, document, environment)| {
+        let mut telemetry = release.map_or_default(|(_, document, environment)| {
             let instrumentation = Instrumentation {
                 namespace: document.backend.as_ref(),
                 environment: environment.id.name().as_ref(),
@@ -124,14 +124,16 @@ impl ProcessContainer {
             };
             instrumentation.variables(&app.source)
         });
-        let telemetry = telemetry.into_iter().filter(|(variable, _)| !variables.iter().any(|pair| pair.split_once('=').is_some_and(|(key, _)| key == *variable)));
+        telemetry.retain(|(variable, _)| !variables.contains_key(*variable));
         let revision = release.map(|(runtime, ..)| runtime.release.id);
-        let instrumented = telemetry.clone().any(|(key, _)| key == RESOURCE_ATTRIBUTES);
+        let mut env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(listening).chain(served).collect::<Vec<_>>();
+        let attributes = telemetry.iter().position(|(key, _)| *key == RESOURCE_ATTRIBUTES).map(|offset| env.len() + offset);
+        env.extend(telemetry.into_iter().map(|(key, value)| format!("{key}={value}")));
         let base = ContainerCreateBody {
             entrypoint: entry,
             labels: Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), address.clone()), (NAMESPACE.key(Label::Manager), "application".to_owned())])),
             exposed_ports: exposed.map(|key| vec![key]),
-            env: Some(variables.iter().cloned().chain(listening).chain(served).chain(telemetry.map(|(variable, value)| format!("{variable}={value}"))).collect()),
+            env: Some(env),
             host_config: Some(HostConfig { memory, nano_cpus, device_requests, port_bindings, mounts: (!mounts.is_empty()).then_some(mounts), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
@@ -142,7 +144,7 @@ impl ProcessContainer {
         spec.body.networking_config.iter_mut().for_each(|config| config.endpoints_config = Some(HashMap::from([(bridge.clone(), endpoint.clone())])));
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), .. }).collect();
         let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, ..spec });
-        Ok(Self { reference, replica, volumes, spec, once, port, revision, instrumented })
+        Ok(Self { reference, replica, volumes, spec, once, port, revision, attributes })
     }
 }
 
@@ -166,14 +168,11 @@ fn storage(application: &str, container: &str, target: &str) -> Result<(VolumeCr
     Ok((VolumeCreateRequest { name: Some(name), labels: Some(labels), ..VolumeCreateRequest::default() }, mount))
 }
 
-pub(super) fn attributed(spec: &ContainerSpec, revision: Uuid, instrumented: bool) -> ContainerSpec {
+pub(super) fn attributed(spec: &ContainerSpec, revision: Uuid, attributes: Option<usize>) -> ContainerSpec {
     let mut launch = spec.clone();
     launch.body.labels.get_or_insert_default().insert(NAMESPACE.key(WorkloadLabel::Release), revision.to_string());
-    if instrumented
-        && let Some(attributes) = launch.body.env.iter_mut().flatten().find(|entry| entry.split_once('=').is_some_and(|(key, _)| key == RESOURCE_ATTRIBUTES))
-        && let Some((key, value)) = attributes.split_once('=')
-    {
-        *attributes = format!("{key}={}", release_attributes(value, revision));
+    if let Some(entry) = attributes.and_then(|index| launch.body.env.as_mut()?.get_mut(index)) {
+        *entry = release_attributes(entry, revision);
     }
     launch
 }

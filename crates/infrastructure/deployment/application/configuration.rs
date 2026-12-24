@@ -22,7 +22,7 @@ use crate::{DeploymentError, DriverError};
 
 #[derive(Debug, Default)]
 pub(crate) struct Configuration {
-    pub(crate) variables: Vec<String>,
+    pub(crate) variables: BTreeMap<VariableName, String>,
     pub(crate) site: Option<Vec<u8>>,
 }
 
@@ -39,7 +39,7 @@ pub(crate) fn plain<'written>(app: &'written App, environment: Option<&'written 
 
 pub(crate) fn deployed(app: &App, environment: &Environment, provided: Vec<(VariableName, SecretString)>) -> Result<Configuration, DeploymentError> {
     if matches!(app.source, Source::Files(_)) {
-        return Ok(Configuration { variables: Vec::new(), site: Some(site_configuration(app, Some(environment), provided)?) });
+        return Ok(Configuration { variables: BTreeMap::new(), site: Some(site_configuration(app, Some(environment), provided)?) });
     }
     let provided = provided.into_iter().collect::<BTreeMap<_, _>>();
     let missing = app.settings.iter().filter(|(key, setting)| matches!(setting, Setting::Secret) && !provided.contains_key(&VariableName::from(*key))).map(|(key, _)| unstated(app, key));
@@ -54,7 +54,7 @@ pub(crate) fn local(document: &Document, app: &App, instances: &[Instance], serv
         values.map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(DriverError::from).collect()))
     };
     if matches!(app.source, Source::Files(_)) {
-        return Ok(Configuration { variables: Vec::new(), site: Some(site_configuration(app, None, connected(Access::Loopback)?)?) });
+        return Ok(Configuration { variables: BTreeMap::new(), site: Some(site_configuration(app, None, connected(Access::Loopback)?)?) });
     }
     let stated = settings(app)?.into_iter().map(|(name, value)| match value.into_string() {
         Ok(value) => Ok((name, value)),
@@ -65,10 +65,7 @@ pub(crate) fn local(document: &Document, app: &App, instances: &[Instance], serv
 }
 
 impl Configuration {
-    fn from_variables(values: impl IntoIterator<Item = (VariableName, String)>) -> Self {
-        let values = values.into_iter().collect::<BTreeMap<_, _>>();
-        Self { variables: values.into_iter().map(|(name, value)| format!("{name}={value}")).collect(), site: None }
-    }
+    fn from_variables(values: impl IntoIterator<Item = (VariableName, String)>) -> Self { Self { variables: values.into_iter().collect(), site: None } }
 }
 
 pub(crate) fn settings(app: &App) -> Result<BTreeMap<VariableName, OsString>, DeploymentError> {
