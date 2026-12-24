@@ -170,7 +170,7 @@ impl Waiting<'_> {
         let exited = |status| NotReady::Failed { command: held.path.iter().chain(held.args.iter().flatten()).join(" "), status, output: None };
         match held.state.clone().unwrap_or_default() {
             ContainerState { paused: Some(true), .. } => return Err(self.failed(NotReady::Paused)),
-            ContainerState { restarting: Some(true), exit_code: Some(status), .. } => self.last = exited(status),
+            ContainerState { restarting: Some(true), exit_code, .. } => self.last = exit_code.map_or(NotReady::Unprobed, exited),
             ContainerState { running: Some(true), started_at, .. } => {
                 if self.run != started_at {
                     self.run.clone_from(&started_at);

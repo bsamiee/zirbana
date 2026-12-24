@@ -11,7 +11,7 @@ use opentelemetry_semantic_conventions::metric::{
 };
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 
-use crate::statistics::{ContainerState, ContainerUsage, Measurements, device};
+use crate::statistics::{ContainerState, ContainerUsage, Cores, Measurements, device};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -51,7 +51,7 @@ impl Measurements {
         let seconds = |nanos: Option<u64>| nanos.map(|nanos| Value::AsDouble(Duration::from_nanos(nanos).as_secs_f64()));
         let throttling = |count: fn(&ContainerThrottlingData) -> Option<u64>| self.throttling.as_ref().and_then(count).map(number);
         let available = container.and_then(|held| held.memory_limit_bytes).zip(self.working_set_bytes).map(|(limit, used)| limit.saturating_sub(used));
-        let cores = |cores: Option<f64>| cores.map(Value::AsDouble);
+        let cores = |part: fn(Cores) -> Option<f64>| self.cores.and_then(part).map(Value::AsDouble);
         let split = |whole, instrument, key: &'static str, parts: [(&'static str, Option<Value>); 2]| metric(whole, instrument, parts.map(|(part, value)| ([KeyValue::new(key, part)], value)));
         let network = |name, unit, counts: fn(&ContainerNetworkStats) -> [(&'static str, Option<u64>); 2]| {
             let points = self.networks.iter().flatten().flat_map(move |(interface, io)| {
@@ -62,8 +62,13 @@ impl Measurements {
         let transfers =
             self.disk_bytes.iter().flatten().filter_map(|row| Some(([KeyValue::new(SYSTEM_DEVICE, device(row)?), KeyValue::new(DISK_IO_DIRECTION, row.op.clone()?)], row.value.map(number))));
         let attributed = [
-            split(series(CONTAINER_CPU_TIME, "s"), Instrument::Counter, CPU_MODE, [("user", seconds(self.cpu_user_ns)), ("system", seconds(self.cpu_system_ns))]),
-            split(Series { start: self.cores_since, ..series(CONTAINER_CPU_USAGE, "{cpu}") }, Instrument::Gauge, CPU_MODE, [("user", cores(self.user_cores)), ("system", cores(self.system_cores))]),
+            split(series(CONTAINER_CPU_TIME, "s"), Instrument::Counter, CPU_MODE, [("user", seconds(self.cpu.usage_in_usermode)), ("system", seconds(self.cpu.usage_in_kernelmode))]),
+            split(
+                Series { start: self.cores.map(|used| used.since), ..series(CONTAINER_CPU_USAGE, "{cpu}") },
+                Instrument::Gauge,
+                CPU_MODE,
+                [("user", cores(|cores| cores.user)), ("system", cores(|cores| cores.system))],
+            ),
             split(
                 series(CONTAINER_MEMORY_PAGING_FAULTS, "{fault}"),
                 Instrument::Counter,

@@ -73,8 +73,7 @@ impl Docker {
     }
 
     pub async fn read_file(&self, container: &str, path: &str, limit: usize) -> Result<Option<Vec<u8>>, DockerError> {
-        let download = self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other);
-        let mut archive = TarReader::new(BufReader::new(StreamReader::new(download)));
+        let mut archive = TarReader::new(BufReader::new(self.archive(container, path)));
         let mut file = match archive.try_next().await.map_err(classify) {
             Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })) => return Ok(None),
             Ok(Some(TarEntry::File(file))) => file,
@@ -90,9 +89,11 @@ impl Docker {
     }
 
     pub async fn download_archive(&self, container: &str, path: &str, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, DockerError> {
-        let download = self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other);
-        let mut input = StreamReader::new(download);
-        tokio::io::copy(&mut input, output).await.map_err(classify)
+        tokio::io::copy(&mut self.archive(container, path), output).await.map_err(classify)
+    }
+
+    fn archive(&self, container: &str, path: &str) -> impl AsyncRead + Unpin {
+        StreamReader::new(self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other))
     }
 
     pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {

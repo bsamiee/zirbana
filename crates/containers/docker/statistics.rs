@@ -47,13 +47,8 @@ pub struct ContainerState {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Measurements {
     pub time: Timestamp,
-    pub cpu_total_ns: Option<u64>,
-    pub cpu_user_ns: Option<u64>,
-    pub cpu_system_ns: Option<u64>,
-    pub cores_since: Option<Timestamp>,
-    pub total_cores: Option<f64>,
-    pub user_cores: Option<f64>,
-    pub system_cores: Option<f64>,
+    pub cpu: ContainerCpuUsage,
+    pub cores: Option<Cores>,
     pub online_cpus: Option<u32>,
     pub throttling: Option<ContainerThrottlingData>,
     pub memory_bytes: Option<u64>,
@@ -67,14 +62,20 @@ pub struct Measurements {
     pub disk_bytes: Option<Vec<ContainerBlkioStatEntry>>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct Cores {
+    pub since: Timestamp,
+    pub total: f64,
+    pub user: Option<f64>,
+    pub system: Option<f64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SampleError {
     #[error("Docker returned no current container sample")]
     NoSample,
-    #[error("Docker container sampling exceeded its deadline")]
-    SampleDeadline(#[source] tokio::time::error::Elapsed),
-    #[error("Docker container inspection exceeded its deadline")]
-    InspectionDeadline(#[source] tokio::time::error::Elapsed),
+    #[error("Docker did not answer before the deadline")]
+    Deadline(#[from] tokio::time::error::Elapsed),
     #[error("Docker omitted the container state")]
     NoState,
     #[error("Docker returned an invalid time")]
@@ -102,14 +103,8 @@ impl Docker {
     pub async fn statistics(&self, id: &str, previous: Option<&Measurements>, deadline: Instant) -> ContainerUsage {
         let now = Instant::now();
         let sampling = now + deadline.saturating_duration_since(now) / 2;
-        let read = async |one_shot, limit| {
-            timeout_at(limit, self.api().stats(id, Some(StatsOptions { stream: false, one_shot })).try_next())
-                .await
-                .map_err(SampleError::SampleDeadline)?
-                .map(Option::unwrap_or_default)
-                .map_err(SampleError::from)
-        };
-        let inspecting = async { ContainerState::new(timeout_at(deadline, self.api().inspect_container(id, None)).await.map_err(SampleError::InspectionDeadline)??, Timestamp::now()) };
+        let read = async |one_shot, limit| Ok::<_, SampleError>(timeout_at(limit, self.api().stats(id, Some(StatsOptions { stream: false, one_shot })).try_next()).await??.unwrap_or_default());
+        let inspecting = async { ContainerState::new(timeout_at(deadline, self.api().inspect_container(id, None)).await??, Timestamp::now()) };
         let (frame, container) = future::join(read(previous.is_some(), sampling), inspecting).await;
         let blank = matches!(&frame, Ok(frame) if instant(frame.read.as_deref()).is_ok_and(|time| time.is_none()));
         let direct = OptionFuture::from((blank && !stopped(container.as_ref().ok()) && Instant::now() < deadline).then(|| read(true, deadline))).await;
@@ -166,18 +161,18 @@ impl Measurements {
         frame.os_type.filter(|platform| !platform.is_empty() && platform != "linux").map_or(Ok(()), |platform| Err(SampleError::Platform(platform)))?;
         (time.is_some() || stopped(container)).then_some(()).ok_or(SampleError::NoSample)?;
         let Some(time) = time else { return Ok(None) };
-        let counters = |usage: ContainerCpuUsage| [usage.total_usage, usage.usage_in_usermode, usage.usage_in_kernelmode];
         let cpu = frame.cpu_stats.unwrap_or_default();
-        let spent = counters(cpu.cpu_usage.unwrap_or_default());
+        let spent = cpu.cpu_usage.unwrap_or_default();
         let (since, before) = match previous {
-            Some(earlier) => (Some(earlier.time), [earlier.cpu_total_ns, earlier.cpu_user_ns, earlier.cpu_system_ns]),
-            None => (instant(frame.preread.as_deref())?, counters(frame.precpu_stats.and_then(|stats| stats.cpu_usage).unwrap_or_default())),
+            Some(earlier) => (Some(earlier.time), earlier.cpu.clone()),
+            None => (instant(frame.preread.as_deref())?, frame.precpu_stats.and_then(|stats| stats.cpu_usage).unwrap_or_default()),
         };
         let started = container.and_then(|held| held.started);
-        let window = since.filter(|&since| started.is_some_and(|started| started <= since) && since < time && spent.first() >= before.first());
-        let cores = |current: Option<u64>, prior: Option<u64>| Some(Duration::from_nanos(current?.checked_sub(prior?)?).div_duration_f64(time.duration_since(window?).unsigned_abs()));
-        let ([cpu_total_ns, cpu_user_ns, cpu_system_ns], [total, user, system]) = (spent, before);
-        let (total_cores, user_cores, system_cores) = (cores(cpu_total_ns, total), cores(cpu_user_ns, user), cores(cpu_system_ns, system));
+        let cores = since.filter(|&since| started.is_some_and(|started| started <= since) && since < time).and_then(|since| {
+            let window = time.duration_since(since).unsigned_abs();
+            let used = |counter: fn(&ContainerCpuUsage) -> Option<u64>| Some(Duration::from_nanos(counter(&spent)?.checked_sub(counter(&before)?)?).div_duration_f64(window));
+            Some(Cores { since, total: used(|usage| usage.total_usage)?, user: used(|usage| usage.usage_in_usermode), system: used(|usage| usage.usage_in_kernelmode) })
+        });
         let memory = frame.memory_stats.unwrap_or_default();
         let count = |name: &str| memory.stats.as_ref()?.get(name).copied();
         let major_faults = count("pgmajfault");
@@ -188,13 +183,8 @@ impl Measurements {
         };
         Ok(Some(Self {
             time,
-            cpu_total_ns,
-            cpu_user_ns,
-            cpu_system_ns,
-            cores_since: window.filter(|_| total_cores.or(user_cores).or(system_cores).is_some()),
-            total_cores,
-            user_cores,
-            system_cores,
+            cpu: spent,
+            cores,
             online_cpus: cpu.online_cpus,
             throttling: cpu.throttling_data.filter(|data| data.periods > Some(0)),
             memory_bytes: memory.usage,
@@ -231,10 +221,10 @@ impl fmt::Display for ContainerUsage {
         match &self.sample {
             Ok(Some(sample)) => {
                 let seconds = |nanos: Option<u64>| nanos.map(|nanos| format!("{:.1?}", Duration::from_nanos(nanos)));
-                let cores = sample.total_cores.map(|cores| format!("{cores:.2}"));
+                let cores = sample.cores.map(|cores| format!("{:.2}", cores.total));
                 let throttled = sample.throttling.as_ref().and_then(|data| Some(format!("{} of {} periods for {}", data.throttled_periods?, data.periods?, seconds(data.throttled_time)?)));
                 writeln!(f, "  Sample {}{}", sample.time, fact(" · tasks ", sample.tasks, ""))?;
-                write!(f, "  CPU{}{}{}", fact(" ", cores, " cores"), fact(" · user ", seconds(sample.cpu_user_ns), ""), fact(" · system ", seconds(sample.cpu_system_ns), ""))?;
+                write!(f, "  CPU{}{}{}", fact(" ", cores, " cores"), fact(" · user ", seconds(sample.cpu.usage_in_usermode), ""), fact(" · system ", seconds(sample.cpu.usage_in_kernelmode), ""))?;
                 writeln!(f, "{}{}", fact(" · online CPUs ", sample.online_cpus, ""), fact(" · throttled ", throttled, ""))?;
                 write!(f, "  Memory{}{}", fact(" ", sample.memory_bytes, " B"), fact(" · working set ", sample.working_set_bytes, " B"))?;
                 writeln!(f, "{}", fact(" · limit hits ", sample.memory_limit_hits, ""))?;

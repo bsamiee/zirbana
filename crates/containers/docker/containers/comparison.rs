@@ -1,10 +1,10 @@
-use core::fmt;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use itertools::Itertools;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 
 use crate::containers::{ContainerSpec, fingerprint, labels, ports};
 use crate::errors::{DockerError, decode};
@@ -12,11 +12,15 @@ use crate::projects::Label;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::Display)]
 pub enum Difference {
+    #[display("{_0}")]
     Field(Cow<'static, str>),
+    #[display("Docker could not remove the previous container")]
     Dead,
+    #[display("it has to start again")]
     PendingRestart,
+    #[display("a member it starts after is replaced")]
     Dependency,
 }
 
@@ -24,17 +28,6 @@ impl Difference {
     pub const IMAGE: Self = Self::Field(Cow::Borrowed("Image"));
     pub const NETWORKS: Self = Self::Field(Cow::Borrowed("NetworkSettings.Networks"));
     pub(crate) const NAME: Self = Self::Field(Cow::Borrowed("Name"));
-}
-
-impl fmt::Display for Difference {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(match self {
-            Self::Field(path) => path,
-            Self::Dead => "Docker could not remove the previous container",
-            Self::PendingRestart => "it has to start again",
-            Self::Dependency => "a member it starts after is replaced",
-        })
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -46,42 +39,31 @@ impl ContainerSpec {
         const COMPARED: [Label; 11] =
             [Label::Name, Label::Folder, Label::Readiness, Label::Uploads, Label::Time, Label::Renew, Label::Expiry, Label::Home, Label::Session, Label::Engine, Label::Manager];
         let namespace = &self.project.namespace;
-        let request = self.request();
-        let body = fields(&self.image.reference, &request)?;
-        let stated = digests_of(&body)?;
-        let (wanted, actual) = (self.labels_with(&stated)?, labels(held));
+        let (wanted, actual) = (self.labels()?, labels(held));
         let differs = |key: &String| wanted.get(key) != actual.and_then(|labels| labels.get(key));
         let [configuration, image, deadline] = [Label::ConfigHash, Label::Image, Label::Deadline].map(|label| namespace.key(label));
         let compared = COMPARED.map(|label| namespace.key(label)).into_iter().chain(self.body.labels.iter().flat_map(|declared| declared.keys().filter(|key| **key != deadline).cloned()));
         let receipts = compared.filter(differs).map(|key| Difference::Field(format!("Config.Labels.{key}").into()));
-        let changed = match actual.and_then(|labels| labels.get(&configuration)).map(|text| decode::<BTreeMap<String, String>>(&configuration, text.as_bytes())) {
-            Some(Ok(recorded)) => stated.keys().chain(recorded.keys()).filter(|field| stated.get(*field) != recorded.get(*field)).cloned().collect(),
-            Some(Err(_)) | None => vec!["Config".to_owned()],
+        let digests = |labels: Option<&HashMap<String, String>>| decode::<BTreeMap<String, String>>(&configuration, labels?.get(&configuration)?.as_bytes()).ok();
+        let changed = match (digests(Some(&wanted)), digests(actual)) {
+            (Some(stated), Some(recorded)) => stated.keys().chain(recorded.keys()).filter(|field| stated.get(*field) != recorded.get(*field)).cloned().collect(),
+            _ => vec!["Config".to_owned()],
         };
-        let (config, host) = (serde_json::to_value(&held.config)?, serde_json::to_value(&held.host_config)?);
-        let matches_live = |field: &str, value: &Value| match field {
-            "Image" | "Config.NetworkingConfig" | "Config.Env" | "HostConfig.PortBindings" => true,
-            "Config.Cmd" | "Config.Entrypoint" | "Config.OnBuild" | "Config.Shell" => {
-                let name = field.strip_prefix("Config.").unwrap_or(field);
-                let live = config.get(name).filter(|live| !live.is_null());
-                match value.as_array().map(Vec::as_slice) {
-                    Some([]) if name == "Cmd" && self.body.entrypoint.as_ref().is_none_or(Vec::is_empty) => true,
-                    Some([]) => live.is_none_or(|live| live.as_array().is_some_and(Vec::is_empty)),
-                    Some([entry]) if name == "Entrypoint" && entry.as_str() == Some("") => live.is_none_or(|live| live.as_array().is_some_and(Vec::is_empty)),
-                    _ => live == Some(value),
-                }
+        let (config, host) = (object(&held.config)?, object(&held.host_config)?);
+        let matches_live = |field: &str, value: &Value| {
+            let (section, name) = field.split_once('.').unwrap_or_default();
+            let live = if section == "HostConfig" { host.get(name) } else { config.get(name) }.unwrap_or(&Value::Null);
+            match name {
+                "" | "NetworkingConfig" | "Env" | "PortBindings" => true,
+                "User" | "WorkingDir" | "StopSignal" if empty(value) => true,
+                "Cmd" if empty(value) && self.body.entrypoint.as_ref().is_none_or(Vec::is_empty) => true,
+                "Entrypoint" if *value == json!([""]) => empty(live),
+                "Cmd" | "Entrypoint" | "OnBuild" | "Shell" => value == live || empty(value) && empty(live),
+                "Healthcheck" => value.as_object().into_iter().flatten().all(|(key, setting)| empty(setting) || live.get(key) == Some(setting)),
+                _ => agrees(value, live),
             }
-            "Config.User" | "Config.WorkingDir" | "Config.StopSignal" if empty(value) => true,
-            "Config.Healthcheck" =>
-                value.as_object().into_iter().flatten().filter(|(_, setting)| !empty(setting)).all(|(key, setting)| config.get("Healthcheck").and_then(|live| live.get(key)) == Some(setting)),
-            _ => match field.split_once('.') {
-                Some(("HostConfig", name)) => host.get(name),
-                Some((_, name)) => config.get(name),
-                None => None,
-            }
-            .map_or_else(|| empty(value), |live| agrees(value, live)),
         };
-        let tampered = body.iter().filter(|(field, value)| !matches_live(field, value)).map(|(field, _)| field.clone());
+        let tampered = fields(&self.image.reference, &self.request())?.into_iter().filter(|(field, value)| !matches_live(field, value)).map(|(field, _)| field);
         let environment = held.config.as_ref().and_then(|settings| settings.env.as_deref());
         let recorded = namespace.value(actual, Label::Inherited);
         let extended = recorded.map(|recorded| fingerprint(&inherited(environment, self.body.env.as_deref())).map(|digest| recorded != digest)).transpose()?;
@@ -106,26 +88,16 @@ impl ContainerSpec {
     }
 }
 
-fn fields(image: &str, body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
+pub(super) fn fields(image: &str, body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
     let mut rest = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
-    rest.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(std::collections::HashMap::values_mut)).for_each(|endpoint| endpoint.network_id = None);
-    let named = |section: Option<&str>, field: &str| section.into_iter().chain([field]).join(".");
-    let sections = [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(&body.host_config)?), (None, Value::from_iter([("Image", Some(image))]))];
-    let stated = sections.into_iter().flat_map(|(section, value)| match value {
-        Value::Object(fields) => {
-            let fixed = fields.into_iter().filter(|(field, stated)| !(stated.is_null() || section == Some("HostConfig") && LIVE.contains(&field.as_str())));
-            fixed.map(|(field, stated)| (named(section, &field), stated)).collect::<Vec<_>>()
-        }
-        _ => Vec::new(),
-    });
-    Ok(stated.collect())
+    rest.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::values_mut)).for_each(|endpoint| endpoint.network_id = None);
+    let live = body.host_config.as_ref().map(updatable).transpose()?.unwrap_or_default();
+    let host = object(&body.host_config)?.into_iter().filter(|(field, _)| !live.contains_key(field)).map(|(field, stated)| (format!("HostConfig.{field}"), stated));
+    let config = object(&rest)?.into_iter().map(|(field, stated)| (format!("Config.{field}"), stated));
+    Ok(config.chain(host).chain([("Image".to_owned(), json!(image))]).collect())
 }
 
-fn digests_of(fields: &BTreeMap<String, Value>) -> Result<BTreeMap<String, String>, DockerError> {
-    fields.iter().map(|(field, value)| fingerprint(value).map(|digest| (field.clone(), digest))).collect()
-}
-
-pub(super) fn digests(image: &str, body: &ContainerCreateBody) -> Result<BTreeMap<String, String>, DockerError> { digests_of(&fields(image, body)?) }
+fn object(settings: &impl Serialize) -> Result<Map<String, Value>, DockerError> { Ok(decode::<Option<_>>("container configuration", &serde_json::to_vec(settings)?)?.unwrap_or_default()) }
 
 pub(super) fn inherited<'env>(environment: Option<&'env [String]>, stated: Option<&[String]>) -> BTreeSet<&'env String> {
     let own = stated.into_iter().flatten().map(|entry| variable(entry)).collect::<BTreeSet<_>>();
@@ -155,27 +127,24 @@ fn empty(value: &Value) -> bool {
 
 // --- [LIVE_UPDATES]
 
-const LIVE: [&str; 19] = [
-    "BlkioDeviceReadBps",
-    "BlkioDeviceReadIOps",
-    "BlkioDeviceWriteBps",
-    "BlkioDeviceWriteIOps",
-    "BlkioWeight",
-    "BlkioWeightDevice",
-    "CpuPeriod",
-    "CpuQuota",
-    "CpuRealtimePeriod",
-    "CpuRealtimeRuntime",
-    "CpuShares",
-    "CpusetCpus",
-    "CpusetMems",
-    "Memory",
-    "MemoryReservation",
-    "MemorySwap",
-    "NanoCpus",
-    "PidsLimit",
-    "RestartPolicy",
-];
+fn updatable(host: &HostConfig) -> Result<Map<String, Value>, DockerError> {
+    let stated = decode::<ContainerUpdateBody>("container configuration", &serde_json::to_vec(host)?)?;
+    object(&ContainerUpdateBody {
+        cgroup_parent: None,
+        cpu_count: None,
+        cpu_percent: None,
+        device_cgroup_rules: None,
+        device_requests: None,
+        devices: None,
+        init: None,
+        io_maximum_bandwidth: None,
+        io_maximum_iops: None,
+        memory_swappiness: None,
+        oom_kill_disable: None,
+        ulimits: None,
+        ..stated
+    })
+}
 
 pub(crate) fn live_update(wanted: &HostConfig, held: &HostConfig) -> Result<Option<ContainerUpdateBody>, DockerError> {
     let memory = wanted.memory.filter(|&limit| limit > 0);
@@ -193,16 +162,16 @@ pub(crate) fn live_update(wanted: &HostConfig, held: &HostConfig) -> Result<Opti
     };
     let settings = |host: &HostConfig, memory_swap| {
         let pids_limit = Some(host.pids_limit.filter(|&limit| limit > 0).unwrap_or(-1));
-        serde_json::to_value(HostConfig { memory_swap, pids_limit, restart_policy: Some(restarts(host)), ..host.clone() })
+        updatable(&HostConfig { memory_swap, pids_limit, restart_policy: Some(restarts(host)), ..host.clone() })
     };
     let (wanted, held) = (settings(wanted, swap)?, settings(held, held.memory_swap)?);
     let paths = |devices: &Value| devices.as_array().into_iter().flatten().filter_map(|device| device.get("Path").cloned()).collect::<Vec<_>>();
-    let changed = LIVE.into_iter().filter_map(|field| match [&wanted, &held].map(|host| host.get(field).filter(|value| !empty(value))) {
+    let changed = wanted.keys().chain(held.keys()).unique().filter_map(|field| match [&wanted, &held].map(|host| host.get(field).filter(|value| !empty(value))) {
         [None, None] => None,
         [None, Some(_)] => Some(None),
         [Some(wanted), Some(held)] if agrees(wanted, held) && agrees(held, wanted) => None,
         [Some(wanted), Some(held)] if paths(held).iter().any(|path| !paths(wanted).contains(path)) => Some(None),
-        [Some(wanted), _] => Some(Some((field, wanted.clone()))),
+        [Some(wanted), _] => Some(Some((field.as_str(), wanted.clone()))),
     });
     let Some(mut changed) = changed.collect::<Option<BTreeMap<_, _>>>() else { return Ok(None) };
     if changed.contains_key("Memory")
