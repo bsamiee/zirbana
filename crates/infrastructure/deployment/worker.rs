@@ -28,8 +28,8 @@ use zirbana_postgres::Endpoints;
 
 use crate::DeploymentError;
 use crate::containers::with_loopback;
-use crate::continuity::Backups;
 use crate::continuity::schedule::{self, Scheduled};
+use crate::continuity::{Backups, Database};
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
@@ -58,12 +58,6 @@ pub(crate) struct Routes {
 pub(crate) struct QueueActivity {
     pub(crate) draining: bool,
     pub(crate) previous_destinations: BTreeMap<String, (String, RemoteDatabase)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Database {
-    instance: Name,
-    name: String,
 }
 
 impl Database {

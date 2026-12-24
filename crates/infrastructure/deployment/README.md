@@ -8,14 +8,14 @@ use zirbana_deployment::plan::{Target, inspect};
 use zirbana_deployment::{Definition, DeploymentError};
 
 async fn preview(host: &Host, environment: &Target) -> Result<String, DeploymentError> {
-    let mut run = Run::new("plan", host.started).with_signals()?;
-    let definition = Definition::load(&mut run, host, None).await?;
-    let plan = inspect(&mut run, definition.document(), environment, host).await?;
+    let run = Run::new("plan", host.started).with_signals()?;
+    let definition = Definition::load(&run, host).await?;
+    let plan = inspect(&run.within(definition.document().timeout), definition.document(), environment, host).await?;
     Ok(plan.to_string())
 }
 ```
 
-`Host` identifies the project directory, user home, engine executable and program search path. `Run` owns cancellation and deadlines for one request. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
+`Host` identifies the project directory, user home, engine executable and program search path. `Run` holds the cancellation, time limit and concurrency limit of one request. Clone it to share them between operations. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
 
 - `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations
 - `rollout::apply` plans and applies a change from the document

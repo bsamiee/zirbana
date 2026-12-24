@@ -77,7 +77,7 @@ impl Lease {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let postgres = match &asked.request {
             Request::Postgres(postgres) => postgres,
-            other => return Err(DeploymentError::Unsupported { target: instance(other.into()), reason: "no fixture engine serves this resource".to_owned() }),
+            other => return Err(DeploymentError::Unsupported { target: instance(other.into()), reason: format!("this engine makes no fixture of a {} yet", ServiceKind::from(other)) }),
         };
         let (category, engine) = SERVICE;
         let instance = instance(category);
