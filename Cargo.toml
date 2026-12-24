@@ -491,16 +491,24 @@ debug = "line-tables-only"
 incremental = false
 
 [profile.dev.package."*"]
-opt-level = 1
 debug = false
+
+[profile.dev.package.zirbana-cli]
+incremental = true
+
+[profile.dev.package.zirbana-deployment]
+incremental = true
+
+[profile.dev.package.zirbana-mcp]
+incremental = true
 
 [profile.release]
 lto = "thin"
 
 [profile.dist]
 inherits = "release"
+opt-level = "s"
 strip = "symbols"
-lto = "fat"
 codegen-units = 1
 overflow-checks = true
 panic = "abort"
