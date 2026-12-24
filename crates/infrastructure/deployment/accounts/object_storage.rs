@@ -13,7 +13,6 @@ use zirbana::errors::{Site, Subject};
 use zirbana::hosting::HostedService;
 use zirbana::provider::Store;
 use zirbana_accounts::Location;
-use zirbana_object_storage::buckets::backblaze::Buckets;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_state::StateFailure;
 
@@ -79,7 +78,7 @@ impl Accounts {
             }
             Store::Backblaze(_) => {
                 let [id, secret] = accounts.keys(BACKBLAZE, name)?;
-                Ok(Buckets::connect(AccessKey { id, secret, session_token: None }).await?.storage().clone())
+                Ok(ObjectStorage::backblaze(AccessKey { id, secret, session_token: None }).await?)
             }
             Store::Google(_) | Store::Azure(_) | Store::Postgres(_) => Err(AccountError::Unavailable { target: name.to_owned(), missing: "a store this engine can open" }.into()),
         }

@@ -22,7 +22,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_state::records::Revision;
 
 use crate::accounts::Accounts;
-use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::state::{Claim, Snapshot};
 use crate::{DeploymentError, ownership};
 
@@ -49,6 +49,16 @@ impl Evidence {
             Self::Intent(_) => &[],
         }
     }
+}
+
+fn evidence(entry: Option<&journal::Operation>) -> Result<(Option<Publication>, Option<Evidence>), DeploymentError> {
+    let receipts = entry.into_iter().flat_map(journal::Operation::receipts).filter_map(|receipt| if let NativeReceipt::Route { state } = receipt { Some(state) } else { None });
+    receipts.map(serde_path_to_error::deserialize).try_fold((None, None), |(intent, _), receipt| {
+        Ok(match receipt? {
+            Evidence::Intent(stated) => (Some(*stated), None),
+            sent => (intent, Some(sent)),
+        })
+    })
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,10 +99,10 @@ pub(super) async fn published(
         if let Some(OperationOutcome::Rejected { reason }) = current.and_then(|operation| operation.outcome()) {
             return Err(super::refused(owner.name(), format!("the DNS publication for {host} was rejected: {reason}")));
         }
-        let saved = current.and_then(|operation| operation.receipts().first()).map(decode).transpose()?.flatten();
+        let (saved, sent) = evidence(current)?;
         let unchanged = || super::refused(owner.name(), format!("the pending DNS publication for {host} has a different authority or destination"));
         let (previous, accepted) = match saved {
-            Some(Evidence::Intent(intent)) if bound.is(&intent.zone) => (intent.previous, Some(intent.desired)),
+            Some(intent) if bound.is(&intent.zone) => (intent.previous, Some(intent.desired)),
             Some(_) => return Err(unchanged()),
             None => {
                 let held = journal.latest_where(&id.target, |key, entry| {
@@ -101,7 +111,7 @@ pub(super) async fn published(
                 let previous = match held.filter(|(key, _)| key.action == OperationAction::Publish) {
                     None => Vec::new(),
                     Some((_, operation)) => {
-                        let (prior, desired) = recorded(operation.receipts(), owner.name(), host)?;
+                        let (prior, desired) = recorded(operation, owner.name(), host)?;
                         bound.is(&prior.zone).then_some(desired).ok_or_else(|| super::refused(owner.name(), format!("the DNS authority for {host} differs from the recorded owner")))?
                     }
                 };
@@ -113,10 +123,19 @@ pub(super) async fn published(
             Destination::Records(records) => records.clone(),
         };
         let settled = current.and_then(|operation| operation.outcome()) == Some(&OperationOutcome::Applied);
-        let last = current.and_then(|operation| operation.receipts().last()).map(decode).transpose()?.flatten();
         if !settled {
-            super::observe_until(deadline, async || finished(&bound, last.as_ref().map_or(&[], Evidence::operations)).await).await?;
+            super::observe_until(deadline, async || finished(&bound, sent.as_ref().map_or(&[], Evidence::operations)).await).await?;
         }
+        let is_replaced = !settled && sent.is_none() && accepted.as_ref().is_some_and(|held| *held != desired) && {
+            let held = OptionFuture::from((!external).then(|| bound.plan(holder, &previous, &previous, false))).await.transpose();
+            held.is_ok_and(|held| held.is_none_or(|plan| plan.changes().is_empty()))
+        };
+        if is_replaced && id.revision != revision {
+            let reason = "a corrected plan replaced it before any record changed".to_owned();
+            claim.finish(&id, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
+            continue;
+        }
+        let accepted = accepted.filter(|_| !is_replaced);
         let is_accepted = accepted.is_some();
         let pending = Publication { zone: observed.clone(), owner: holder, previous, desired: accepted.unwrap_or_else(|| desired.clone()) };
         let proposal = OptionFuture::from((!external).then(|| bound.plan(holder, &pending.previous, &pending.desired, is_accepted))).await.transpose()?;
@@ -130,7 +149,7 @@ pub(super) async fn published(
         }
         (changes.is_none() || !settled).ok_or_else(|| super::refused(owner.name(), format!("the settled DNS publication for {host} has drifted")))?;
         let operations = match changes {
-            None if matches!(last, Some(Evidence::Published { .. })) => Vec::new(),
+            None if matches!(sent, Some(Evidence::Published { .. })) => Vec::new(),
             plan => apply(&bound, plan.as_ref(), claim, &id, &pending.desired).await?,
         };
         super::observe_until(deadline, async || confirmed(&bound, &pending, &operations, deadline).await).await?;
@@ -167,7 +186,7 @@ pub(crate) fn obsolete<'state>(
                     .machine()
                     .cloned()
                     .ok_or_else(|| DeploymentError::Destination { name: domain.to_string(), reason: "the recorded publication does not name its ingress machine".to_owned() })?;
-                let (held, records) = recorded(record.receipts(), owner.name(), domain)?;
+                let (held, records) = recorded(record, owner.name(), domain)?;
                 match held.zone.observed.provider {
                     None => Ok(None),
                     Some(_) => {
@@ -198,8 +217,8 @@ impl DnsRetirement {
         if let Some(outcome) = prior.and_then(|operation| operation.outcome()) {
             return Err(super::refused(self.owner.name(), format!("the DNS retirement for {} is already settled ({outcome:?})", self.host()?)));
         }
-        match prior.and_then(|held| held.receipts().first()).map(decode).transpose()?.flatten() {
-            Some(Evidence::Intent(intent)) if (&intent.zone.identity, &intent.previous) == (&self.publication.zone.identity, &self.publication.previous) && intent.desired.is_empty() => Ok(true),
+        match evidence(prior)?.0 {
+            Some(intent) if (&intent.zone.identity, &intent.previous) == (&self.publication.zone.identity, &self.publication.previous) && intent.desired.is_empty() => Ok(true),
             Some(_) => Err(super::refused(self.owner.name(), format!("the recorded DNS retirement differs for {}", self.host()?))),
             None => Ok(false),
         }
@@ -210,8 +229,8 @@ impl DnsRetirement {
         (!super::active_public(docker, project, host).await?).then_some(()).ok_or_else(|| super::refused(self.owner.name(), format!("the proxy still routes {host}")))?;
         let dispatched = self.dispatched(state)?;
         let (_, bound) = serving(named, accounts, &self.publication.zone).await?;
-        let last = state.journal().get(&self.operation).and_then(|entry| entry.receipts().last()).map(decode).transpose()?.flatten();
-        finished(&bound, last.as_ref().map_or(&[], Evidence::operations)).await?.ok_or_else(|| super::refused(self.owner.name(), format!("the DNS provider is still withdrawing {host}")))?;
+        let (_, sent) = evidence(state.journal().get(&self.operation))?;
+        finished(&bound, sent.as_ref().map_or(&[], Evidence::operations)).await?.ok_or_else(|| super::refused(self.owner.name(), format!("the DNS provider is still withdrawing {host}")))?;
         Ok(bound.plan(ownership::owner(project), &self.publication.previous, &[], dispatched).await?)
     }
 
@@ -246,14 +265,13 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
         claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
         return Ok(true);
     }
-    let Some(Evidence::Intent(publication)) = entry.receipts().first().map(decode).transpose()?.flatten() else { return Ok(false) };
+    let (Some(publication), sent) = evidence(Some(entry))? else { return Ok(false) };
     let external = publication.zone.observed.provider.is_none();
     if operation.action == OperationAction::Retire && external {
         return Ok(false);
     }
-    let last = entry.receipts().last().map(decode).transpose()?.flatten();
     let (zone, bound) = serving(named, accounts, &publication.zone).await?;
-    if finished(&bound, last.as_ref().map_or(&[], Evidence::operations)).await?.is_none() {
+    if finished(&bound, sent.as_ref().map_or(&[], Evidence::operations)).await?.is_none() {
         return Ok(false);
     }
     if !external && !bound.plan(ownership::owner(project), &publication.previous, &publication.desired, true).await?.changes().is_empty() {
@@ -263,7 +281,7 @@ pub(crate) async fn repair((named, project): (&Environment, &Project), accounts:
         return Ok(false);
     }
     if operation.action == OperationAction::Publish {
-        if !matches!(last, Some(Evidence::Published { .. })) {
+        if !matches!(sent, Some(Evidence::Published { .. })) {
             receive(claim, operation, Evidence::Published { desired: publication.desired, operations: Vec::new() }).await?;
         }
         claim.finish(operation, OperationOutcome::Applied, Timestamp::now()).await?;
@@ -304,12 +322,9 @@ async fn serving<'environment>(named: &'environment Environment, accounts: &Acco
     Err(failure.map_or_else(|| super::refused(named.id.name(), format!("no declared zone is {}, which holds the records", authority.observed)), DeploymentError::from))
 }
 
-fn recorded(receipts: &[NativeReceipt], owner: &Name, domain: &Domain) -> Result<(Publication, Vec<RecordSet>), DeploymentError> {
-    let [first, .., last] = receipts else {
-        return Err(super::refused(owner, format!("the DNS publication for {domain} has incomplete evidence")));
-    };
-    match (decode(first)?, decode(last)?) {
-        (Some(Evidence::Intent(intent)), Some(Evidence::Published { desired, .. })) => Ok((*intent, desired)),
+fn recorded(entry: &journal::Operation, owner: &Name, domain: &Domain) -> Result<(Publication, Vec<RecordSet>), DeploymentError> {
+    match evidence(Some(entry))? {
+        (Some(intent), Some(Evidence::Published { desired, .. })) => Ok((intent, desired)),
         _ => Err(super::refused(owner, format!("the recorded DNS evidence for {domain} disagrees with publication"))),
     }
 }
@@ -341,13 +356,6 @@ fn settled(bound: &ZoneClient, progress: Progress) -> Result<Option<()>, Deploym
         Progress::Finished | Progress::Expired => Ok(Some(())),
         Progress::Pending { .. } => Ok(None),
         Progress::Awaiting(reason) | Progress::Failed { reason } => Err(DeploymentError::Destination { name: bound.zone().observed.domain.clone(), reason }),
-    }
-}
-
-fn decode(receipt: &NativeReceipt) -> Result<Option<Evidence>, serde_path_to_error::Error<serde_json::Error>> {
-    match receipt {
-        NativeReceipt::Route { state } => serde_path_to_error::deserialize(state).map(Some),
-        _ => Ok(None),
     }
 }
 

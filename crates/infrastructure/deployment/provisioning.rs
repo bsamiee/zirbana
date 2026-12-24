@@ -362,7 +362,7 @@ impl Provisioning<'_> {
                     Dispatch::Submitted(_) => insisting || repeats && (has_advanced || observed != evidence.observed),
                 };
                 if due {
-                    if once {
+                    if once || matches!(evidence.dispatch, Dispatch::Prepared) {
                         evidence.dispatch = Dispatch::Sending;
                         self.claim.receive(id, evidence.receipt(request)?).await?;
                     } else {
@@ -393,10 +393,16 @@ impl Provisioning<'_> {
                 return Err(refused(&id.target, reason));
             }
             let recorded = Evidence::of(entry)?.unwrap_or_else(|| Evidence { intent: intent.clone(), owner: None, dispatch: Dispatch::Prepared, observed: None });
-            if recorded.intent != intent {
-                return Err(refused(&id.target, "was requested with settings that differ from the declared ones"));
-            }
-            return Ok((entry.request(), recorded));
+            let evidence = match recorded.dispatch {
+                _ if recorded.intent == intent => recorded,
+                Dispatch::Prepared if entry.outcome().is_none() => {
+                    let corrected = Evidence { intent, ..recorded };
+                    self.claim.receive(id, corrected.receipt(entry.request())?).await?;
+                    corrected
+                }
+                _ => return Err(refused(&id.target, "was requested with settings that differ from the declared ones, and the provider may hold that request")),
+            };
+            return Ok((entry.request(), evidence));
         }
         let held = allocation(&self.state(), &id.target)?;
         let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), dispatch: Dispatch::Prepared, observed: held.and_then(|held| Some((held.identity?, held.observed))) };

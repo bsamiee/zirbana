@@ -20,9 +20,7 @@ path = "../../../tests/crates/storage/object-storage/main.rs"
 required-features = ["seaweedfs"]
 
 [features]
-backblaze = ["dep:reqwest", "dep:secrecy", "dep:url", "secrecy?/serde", "url?/serde"]
-cloudflare = ["dep:reqwest", "zirbana-accounts/cloudflare"]
-seaweedfs = ["dep:aws-sdk-iam", "dep:percent-encoding", "dep:secrecy", "dep:url"]
+seaweedfs = ["dep:aws-sdk-iam", "dep:percent-encoding"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]
@@ -37,17 +35,17 @@ http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 nonempty-collections.workspace = true
 percent-encoding = { workspace = true, optional = true }
-reqwest = { workspace = true, features = ["json", "query", "rustls"], optional = true }
-secrecy = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json", "query", "rustls"] }
+secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 tokio = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
+url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "std"] }
 validated.workspace = true
 
-zirbana-accounts = { workspace = true, features = ["aws-sdk"] }
+zirbana-accounts = { workspace = true, features = ["aws-sdk", "cloudflare"] }
 
 [dev-dependencies]
 rstest.workspace = true

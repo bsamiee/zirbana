@@ -63,7 +63,8 @@ impl Release {
 
 impl Publication {
     pub(super) fn recorded(operation: &Operation) -> Result<Option<Self>, DeploymentError> {
-        match operation.receipts().first() {
+        let is_applied = operation.outcome() == Some(&OperationOutcome::Applied);
+        match operation.receipts().iter().rev().nth(usize::from(is_applied)) {
             None => Ok(None),
             Some(NativeReceipt::Route { state }) => Ok(Some(serde_path_to_error::deserialize(state)?)),
             Some(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the ingress journal has a different operation's receipt").into()),
@@ -138,11 +139,9 @@ impl Gateway<'_> {
         let serving = serving(self.docker, &proxy);
         let installed = serving.installed(ROUTES).await?.unwrap_or_default();
         let publication = match recorded {
-            Some(held) => {
-                let unchanged = held.proxy == proxy && held.release == release && (installed == release.configuration || !settled && installed == held.change.previous);
-                unchanged.then_some(held).ok_or_else(|| refused(self.owner.name(), "the native proxy changed after this publication was dispatched"))?
-            }
-            None => {
+            Some(held) if held.proxy == proxy && held.release == release && (installed == release.configuration || !settled && installed == held.change.previous) => held,
+            Some(held) if settled || installed != held.change.previous => return Err(refused(self.owner.name(), "the native proxy changed after this publication was dispatched")),
+            _ => {
                 let active = observe_until(deadline, async || Ok(Some(serving.loaded().await?))).await?;
                 expected.is_none_or(|before| before.are_loaded(&active)).ok_or_else(|| refused(self.owner.name(), "the live ingress configuration drifted from the recorded release"))?;
                 let change = serving.prepare(ROUTES, &release.configuration).await?;
