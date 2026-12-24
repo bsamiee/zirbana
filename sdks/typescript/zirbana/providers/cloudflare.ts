@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** Publish the route through a Cloudflare tunnel. */
 export type CloudflareTunnel = {
@@ -35,17 +35,19 @@ export type CloudflareZone = {
 };
 
 /** Publish the route through a Cloudflare tunnel. */
-function tunnel(options: CloudflareTunnel = {}): {
+function tunnel(options?: CloudflareTunnel): {
     readonly "cloudflare.tunnel": CloudflareTunnel;
-} {
-    return written("Edge", { "cloudflare.tunnel": { ...options } });
+};
+function tunnel(...stated: unknown[]): unknown {
+    return build({"builder":"cloudflare.tunnel","kind":"Edge","tag":"cloudflare.tunnel"}, stated);
 }
 
 /** Cloudflare R2 for app object storage. Provisioning is unavailable. */
 function objectStorage(): {
     readonly "cloudflare.objectStorage": Record<string, never>;
-} {
-    return written("HostedService", { "cloudflare.objectStorage": {} });
+};
+function objectStorage(...stated: unknown[]): unknown {
+    return build({"builder":"cloudflare.objectStorage","kind":"HostedService","tag":"cloudflare.objectStorage"}, stated);
 }
 
 /**
@@ -53,10 +55,11 @@ function objectStorage(): {
  *
  * @param bucket Provider-assigned bucket name.
  */
-function r2(bucket: string, options: Omit<import("#/definition").AccountBucket, "bucket"> = {}): {
+function r2(bucket: string, options?: Omit<import("#/definition").AccountBucket, "bucket">): {
     readonly "cloudflare.r2": import("#/definition").AccountBucket;
-} {
-    return written("Store", { "cloudflare.r2": { ...options, bucket } });
+};
+function r2(...stated: unknown[]): unknown {
+    return build({"builder":"cloudflare.r2","kind":"Store","tag":"cloudflare.r2","arguments":["bucket"]}, stated);
 }
 
 /**
@@ -64,11 +67,11 @@ function r2(bucket: string, options: Omit<import("#/definition").AccountBucket, 
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function zone(domain: string, options: Omit<CloudflareZone, "id"> = {}): {
+function zone(domain: string, options?: Omit<CloudflareZone, "id">): {
     readonly "cloudflare.zone": CloudflareZone;
-} {
-    const id = `zone:${domain}` as const;
-    return written("Zone", { "cloudflare.zone": { ...options, id } });
+};
+function zone(...stated: unknown[]): unknown {
+    return build({"builder":"cloudflare.zone","kind":"Zone","tag":"cloudflare.zone","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
 export const cloudflare: { readonly tunnel: typeof tunnel; readonly objectStorage: typeof objectStorage; readonly r2: typeof r2; readonly zone: typeof zone } = { tunnel, objectStorage, r2, zone };

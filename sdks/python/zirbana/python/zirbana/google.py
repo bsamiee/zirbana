@@ -71,7 +71,7 @@ def compute(*, credential: str | None = None, external_ip: bool | None = None, i
         project: The Google Cloud project ID.
         zone: The Compute Engine zone.
     """
-    return cast(zirbana.CapacityGoogleCompute, zirbana._values.written("Capacity", {"credential": credential, "externalIp": external_ip, "image": image, "machineType": machine_type, "network": network, "project": project, "subnetwork": subnetwork, "zone": zone}, tag="google.compute"))
+    return cast(zirbana.CapacityGoogleCompute, zirbana._values.build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, {"credential": credential, "externalIp": external_ip, "image": image, "machineType": machine_type, "network": network, "project": project, "subnetwork": subnetwork, "zone": zone}))
 
 def cloud_sql(*, credential: str | None = None, project: str, region: str, tier: str) -> zirbana.HostedServiceGoogleCloudSql:
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.
@@ -81,10 +81,10 @@ def cloud_sql(*, credential: str | None = None, project: str, region: str, tier:
         region: The Google Cloud region.
         tier: The Cloud SQL instance tier.
     """
-    return cast(zirbana.HostedServiceGoogleCloudSql, zirbana._values.written("HostedService", {"credential": credential, "project": project, "region": region, "tier": tier}, tag="google.cloudSql"))
+    return cast(zirbana.HostedServiceGoogleCloudSql, zirbana._values.build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, {"credential": credential, "project": project, "region": region, "tier": tier}))
 
 def vpc(project: str, /, *, credential: str | None = None) -> zirbana.NetworkProviderGoogleVpc:
-    return cast(zirbana.NetworkProviderGoogleVpc, zirbana._values.written("NetworkProvider", {"project": project, "credential": credential}, tag="google.vpc"))
+    return cast(zirbana.NetworkProviderGoogleVpc, zirbana._values.build({"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc","arguments":["project"]}, {"project": project, "credential": credential}))
 
 def storage(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreGoogleStorage:
     """Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.
@@ -93,7 +93,7 @@ def storage(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreGo
         bucket: Globally unique bucket name.
         credential: Credential variable prefix for Google Cloud.
     """
-    return cast(zirbana.StoreGoogleStorage, zirbana._values.written("Store", {"bucket": bucket, "credential": credential}, tag="google.storage"))
+    return cast(zirbana.StoreGoogleStorage, zirbana._values.build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, {"bucket": bucket, "credential": credential}))
 
 def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, project: str, protect: bool | None = None) -> zirbana.ZoneGoogleDns:
     """A Cloud DNS managed zone in its Google Cloud project.
@@ -105,5 +105,4 @@ def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zi
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"zone:{domain}"
-    return cast(zirbana.ZoneGoogleDns, zirbana._values.written("Zone", {"id": identity, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "project": project, "protect": protect}, tag="google.dns"))
+    return cast(zirbana.ZoneGoogleDns, zirbana._values.build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "project": project, "protect": protect}))

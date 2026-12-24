@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
 export type GoogleCloudSql = {
@@ -58,26 +58,29 @@ export type GoogleStorage = {
 /** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
 function compute(options: GoogleCompute): {
     readonly "google.compute": GoogleCompute;
-} {
-    return written("Capacity", { "google.compute": { ...options } });
+};
+function compute(...stated: unknown[]): unknown {
+    return build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
 }
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
 function cloudSql(options: GoogleCloudSql): {
     readonly "google.cloudSql": GoogleCloudSql;
-} {
-    return written("HostedService", { "google.cloudSql": { ...options } });
+};
+function cloudSql(...stated: unknown[]): unknown {
+    return build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, stated);
 }
 
-function vpc(project: string, options: {
+function vpc(project: string, options?: {
     readonly credential?: string;
-} = {}): {
+}): {
     readonly "google.vpc": {
         readonly credential?: string;
         readonly project: string;
     };
-} {
-    return written("NetworkProvider", { "google.vpc": { ...options, project } });
+};
+function vpc(...stated: unknown[]): unknown {
+    return build({"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc","arguments":["project"]}, stated);
 }
 
 /**
@@ -85,10 +88,11 @@ function vpc(project: string, options: {
  *
  * @param bucket Globally unique bucket name.
  */
-function storage(bucket: string, options: Omit<GoogleStorage, "bucket"> = {}): {
+function storage(bucket: string, options?: Omit<GoogleStorage, "bucket">): {
     readonly "google.storage": GoogleStorage;
-} {
-    return written("Store", { "google.storage": { ...options, bucket } });
+};
+function storage(...stated: unknown[]): unknown {
+    return build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, stated);
 }
 
 /**
@@ -98,9 +102,9 @@ function storage(bucket: string, options: Omit<GoogleStorage, "bucket"> = {}): {
  */
 function dns(domain: string, options: Omit<GoogleDnsZone, "id">): {
     readonly "google.dns": GoogleDnsZone;
-} {
-    const id = `zone:${domain}` as const;
-    return written("Zone", { "google.dns": { ...options, id } });
+};
+function dns(...stated: unknown[]): unknown {
+    return build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
 export const google: { readonly compute: typeof compute; readonly cloudSql: typeof cloudSql; readonly vpc: typeof vpc; readonly storage: typeof storage; readonly dns: typeof dns } = { compute, cloudSql, vpc, storage, dns };

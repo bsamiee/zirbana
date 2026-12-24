@@ -449,15 +449,15 @@ type _HostedServiceDigitaloceanSpacesDigitaloceanSpaces = ObjectStorage
 HostedServiceDigitaloceanSpaces = TypedDict("HostedServiceDigitaloceanSpaces", {"digitalocean.spaces": _HostedServiceDigitaloceanSpacesDigitaloceanSpaces})
 """DigitalOcean Spaces for app object storage. Provisioning is unavailable."""
 
-type _HostedServiceCloudflareObjectStorageFields = HostedServiceCloudflareObjectStorageFields
-HostedServiceCloudflareObjectStorage = TypedDict("HostedServiceCloudflareObjectStorage", {"cloudflare.objectStorage": _HostedServiceCloudflareObjectStorageFields})
+type _HostedServiceCloudflareObjectStorageCloudflareObjectStorage = HostedServiceCloudflareObjectStorageFields
+HostedServiceCloudflareObjectStorage = TypedDict("HostedServiceCloudflareObjectStorage", {"cloudflare.objectStorage": _HostedServiceCloudflareObjectStorageCloudflareObjectStorage})
 """Cloudflare R2 for app object storage. Provisioning is unavailable."""
 
 class HostedServiceCloudflareObjectStorageFields(TypedDict):
     pass
 
-type _HostedServiceDopplerProjectFields = HostedServiceDopplerProjectFields
-HostedServiceDopplerProject = TypedDict("HostedServiceDopplerProject", {"doppler.project": _HostedServiceDopplerProjectFields})
+type _HostedServiceDopplerProjectDopplerProject = HostedServiceDopplerProjectFields
+HostedServiceDopplerProject = TypedDict("HostedServiceDopplerProject", {"doppler.project": _HostedServiceDopplerProjectDopplerProject})
 """A Doppler project named for the backend with one config per environment."""
 
 class HostedServiceDopplerProjectFields(TypedDict):
@@ -654,15 +654,15 @@ class MachineImage(TypedDict):
 type Mesh = MeshTailscaleTailnet | MeshNetbirdNetwork
 """Private connectivity over an existing overlay network."""
 
-type _MeshTailscaleTailnetFields = MeshTailscaleTailnetFields
-MeshTailscaleTailnet = TypedDict("MeshTailscaleTailnet", {"tailscale.tailnet": _MeshTailscaleTailnetFields})
+type _MeshTailscaleTailnetTailscaleTailnet = MeshTailscaleTailnetFields
+MeshTailscaleTailnet = TypedDict("MeshTailscaleTailnet", {"tailscale.tailnet": _MeshTailscaleTailnetTailscaleTailnet})
 
 class MeshTailscaleTailnetFields(TypedDict):
     credential: NotRequired[str]
     tailnet: str
 
-type _MeshNetbirdNetworkFields = MeshNetbirdNetworkFields
-MeshNetbirdNetwork = TypedDict("MeshNetbirdNetwork", {"netbird.network": _MeshNetbirdNetworkFields})
+type _MeshNetbirdNetworkNetbirdNetwork = MeshNetbirdNetworkFields
+MeshNetbirdNetwork = TypedDict("MeshNetbirdNetwork", {"netbird.network": _MeshNetbirdNetworkNetbirdNetwork})
 
 class MeshNetbirdNetworkFields(TypedDict):
     credential: NotRequired[str]
@@ -694,15 +694,15 @@ class Nat(TypedDict):
 type NetworkProvider = NetworkProviderAwsVpc | NetworkProviderAzureVirtualNetwork | NetworkProviderDigitaloceanVpc | NetworkProviderGoogleVpc
 """Cloud provider, account, and location of the private network."""
 
-type _NetworkProviderAwsVpcFields = NetworkProviderAwsVpcFields
-NetworkProviderAwsVpc = TypedDict("NetworkProviderAwsVpc", {"aws.vpc": _NetworkProviderAwsVpcFields})
+type _NetworkProviderAwsVpcAwsVpc = NetworkProviderAwsVpcFields
+NetworkProviderAwsVpc = TypedDict("NetworkProviderAwsVpc", {"aws.vpc": _NetworkProviderAwsVpcAwsVpc})
 
 class NetworkProviderAwsVpcFields(TypedDict):
     credential: NotRequired[str]
     region: str
 
-type _NetworkProviderAzureVirtualNetworkFields = NetworkProviderAzureVirtualNetworkFields
-NetworkProviderAzureVirtualNetwork = TypedDict("NetworkProviderAzureVirtualNetwork", {"azure.virtualNetwork": _NetworkProviderAzureVirtualNetworkFields})
+type _NetworkProviderAzureVirtualNetworkAzureVirtualNetwork = NetworkProviderAzureVirtualNetworkFields
+NetworkProviderAzureVirtualNetwork = TypedDict("NetworkProviderAzureVirtualNetwork", {"azure.virtualNetwork": _NetworkProviderAzureVirtualNetworkAzureVirtualNetwork})
 
 class NetworkProviderAzureVirtualNetworkFields(TypedDict):
     credential: NotRequired[str]
@@ -710,15 +710,15 @@ class NetworkProviderAzureVirtualNetworkFields(TypedDict):
     resourceGroup: str
     subscription: str
 
-type _NetworkProviderDigitaloceanVpcFields = NetworkProviderDigitaloceanVpcFields
-NetworkProviderDigitaloceanVpc = TypedDict("NetworkProviderDigitaloceanVpc", {"digitalocean.vpc": _NetworkProviderDigitaloceanVpcFields})
+type _NetworkProviderDigitaloceanVpcDigitaloceanVpc = NetworkProviderDigitaloceanVpcFields
+NetworkProviderDigitaloceanVpc = TypedDict("NetworkProviderDigitaloceanVpc", {"digitalocean.vpc": _NetworkProviderDigitaloceanVpcDigitaloceanVpc})
 
 class NetworkProviderDigitaloceanVpcFields(TypedDict):
     credential: NotRequired[str]
     region: str
 
-type _NetworkProviderGoogleVpcFields = NetworkProviderGoogleVpcFields
-NetworkProviderGoogleVpc = TypedDict("NetworkProviderGoogleVpc", {"google.vpc": _NetworkProviderGoogleVpcFields})
+type _NetworkProviderGoogleVpcGoogleVpc = NetworkProviderGoogleVpcFields
+NetworkProviderGoogleVpc = TypedDict("NetworkProviderGoogleVpc", {"google.vpc": _NetworkProviderGoogleVpcGoogleVpc})
 
 class NetworkProviderGoogleVpcFields(TypedDict):
     credential: NotRequired[str]
@@ -1306,7 +1306,7 @@ class ProcessHandle(zirbana._values.Written):
     """Process app() returned under a name, for builders that reference one."""
 
 def acme(email: str, /, *, directory: str | None = None) -> Acme:
-    return cast(Acme, zirbana._values.written("acme", {"email": email, "directory": directory}))
+    return cast(Acme, zirbana._values.build({"builder":"acme","kind":"acme","arguments":["email"]}, {"email": email, "directory": directory}))
 
 def app(name: str, source: Source, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, processes: Mapping[str, Process] | None = None, protect: bool | None = None, resources: Mapping[str, Request | App | ProcessHandle] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     """Deployable application with a source, processes, resource requests, and settings.
@@ -1320,8 +1320,7 @@ def app(name: str, source: Source, /, *, aliases: MutableSequence[Address] | tup
         resources: Resource and process requests keyed by the names the app uses to access them.
         settings: Application settings keyed by name. Plain values can be overridden per environment.
     """
-    identity = f"app:{name}"
-    return cast(App, zirbana._values.written("app", {"id": identity, "source": source, "aliases": aliases, "processes": zirbana._values.children(identity, "process", ProcessHandle, "Process", processes), "protect": protect, "resources": zirbana._values.linked(resources, "process", "Request", "Process", ("app", "processes", "process:web")), "settings": settings}, reference = identity, collections=("processes", "resources", "settings",)))
+    return cast(App, zirbana._values.build({"builder":"app","kind":"app","arguments":["id","source"],"identity":["id","app"],"converted":{"processes":{"children":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}},"resources":{"linked":{"tag":"process","shape":"Request","child":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}}, {"id": name, "source": source, "aliases": aliases, "processes": processes, "protect": protect, "resources": resources, "settings": settings}))
 
 def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backups:
     """Bucket and schedule for database recovery copies.
@@ -1330,7 +1329,7 @@ def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backu
         store: Existing bucket, separate from the backend's state.
         schedule: Copies to take while the engine keeps running. Omit to take copies on request.
     """
-    return cast(Backups, zirbana._values.written("backups", {"store": store, "schedule": schedule}))
+    return cast(Backups, zirbana._values.build({"builder":"backups","kind":"backups","arguments":["store"]}, {"store": store, "schedule": schedule}))
 
 def node(path: str, /, *, build: MutableSequence[str] | tuple[str, ...] | None = None, cache: MutableSequence[str] | tuple[str, ...] | None = None, env: Mapping[str, str] | None = None) -> BaseNode:
     """A package folder of a pnpm workspace.
@@ -1341,7 +1340,7 @@ def node(path: str, /, *, build: MutableSequence[str] | tuple[str, ...] | None =
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
     """
-    return cast(BaseNode, zirbana._values.written("Base", {"path": path, "build": build, "cache": cache, "env": env}, tag="node"))
+    return cast(BaseNode, zirbana._values.build({"builder":"node","kind":"Base","tag":"node","arguments":["path"]}, {"path": path, "build": build, "cache": cache, "env": env}))
 
 def python(path: str, /, *, build: MutableSequence[str] | tuple[str, ...] | None = None, cache: MutableSequence[str] | tuple[str, ...] | None = None, env: Mapping[str, str] | None = None) -> BasePython:
     """A project folder of a uv workspace.
@@ -1352,7 +1351,7 @@ def python(path: str, /, *, build: MutableSequence[str] | tuple[str, ...] | None
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
     """
-    return cast(BasePython, zirbana._values.written("Base", {"path": path, "build": build, "cache": cache, "env": env}, tag="python"))
+    return cast(BasePython, zirbana._values.build({"builder":"python","kind":"Base","tag":"python","arguments":["path"]}, {"path": path, "build": build, "cache": cache, "env": env}))
 
 def dotnet(path: str, /, *, build: MutableSequence[str] | tuple[str, ...] | None = None, cache: MutableSequence[str] | tuple[str, ...] | None = None, env: Mapping[str, str] | None = None) -> BaseDotnet:
     """A .NET project file.
@@ -1363,7 +1362,7 @@ def dotnet(path: str, /, *, build: MutableSequence[str] | tuple[str, ...] | None
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
     """
-    return cast(BaseDotnet, zirbana._values.written("Base", {"path": path, "build": build, "cache": cache, "env": env}, tag="dotnet"))
+    return cast(BaseDotnet, zirbana._values.build({"builder":"dotnet","kind":"Base","tag":"dotnet","arguments":["path"]}, {"path": path, "build": build, "cache": cache, "env": env}))
 
 def rust(path: str, /, *, bin: str | None = None, build: MutableSequence[str] | tuple[str, ...] | None = None, cache: MutableSequence[str] | tuple[str, ...] | None = None, env: Mapping[str, str] | None = None) -> BaseRust:
     """A crate folder of a Cargo workspace.
@@ -1375,11 +1374,11 @@ def rust(path: str, /, *, bin: str | None = None, build: MutableSequence[str] | 
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
     """
-    return cast(BaseRust, zirbana._values.written("Base", {"path": path, "bin": bin, "build": build, "cache": cache, "env": env}, tag="rust"))
+    return cast(BaseRust, zirbana._values.build({"builder":"rust","kind":"Base","tag":"rust","arguments":["path"]}, {"path": path, "bin": bin, "build": build, "cache": cache, "env": env}))
 
 def file(file: str, /) -> BinaryFile:
     """Upload an executable from the specified file path."""
-    return cast(BinaryFile, zirbana._values.written("Binary", {"file": file}))
+    return cast(BinaryFile, zirbana._values.build({"builder":"file","kind":"Binary","arguments":["file"]}, {"file": file}))
 
 def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> CapacitySsh:
     """Existing machine reached over SSH.
@@ -1389,7 +1388,7 @@ def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> 
         port: SSH port. Defaults to 22.
         user: SSH username. Defaults to `root`.
     """
-    return cast(CapacitySsh, zirbana._values.written("Capacity", {"host": host, "port": port, "user": user}, tag="ssh"))
+    return cast(CapacitySsh, zirbana._values.build({"builder":"ssh","kind":"Capacity","tag":"ssh"}, {"host": host, "port": port, "user": user}))
 
 def container(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, command: MutableSequence[str] | tuple[str, ...] | None = None, env: Mapping[str, str] | None = None, existing: str | None = None, image: str, keep: Supervision | None = None, lifetime: Lifetime | None = None, logs: Logs | None = None, port: int | None = None, protect: bool | None = None) -> Container:
     """Standalone Docker container with its own lifetime and restart policy.
@@ -1408,8 +1407,7 @@ def container(name: str, /, *, adopt: str | None = None, aliases: MutableSequenc
         port: Listening port used by routes and readiness probes that omit a port.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"container:{name}"
-    return cast(Container, zirbana._values.written("container", {"id": identity, "adopt": adopt, "aliases": aliases, "command": command, "env": env, "existing": existing, "image": image, "keep": keep, "lifetime": lifetime, "logs": logs, "port": port, "protect": protect}, reference = identity))
+    return cast(Container, zirbana._values.build({"builder":"container","kind":"container","arguments":["id"],"identity":["id","container"]}, {"id": name, "adopt": adopt, "aliases": aliases, "command": command, "env": env, "existing": existing, "image": image, "keep": keep, "lifetime": lifetime, "logs": logs, "port": port, "protect": protect}))
 
 def daemon(name: str, /, *, adopt: str | None = None, after: Sequence[Daemon] | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, binary: Binary | None = None, command: MutableSequence[str] | tuple[str, ...], cwd: WorkingDirectory | None = None, env: Mapping[str, str] | None = None, existing: str | None = None, keep: Supervision | None = None, limits: Limits | None = None, logs: Logs | None = None, protect: bool | None = None, scope: Scope | None = None, user: UserName | None = None) -> Daemon:
     """Native service managed by launchd on macOS or systemd on Linux.
@@ -1431,8 +1429,7 @@ def daemon(name: str, /, *, adopt: str | None = None, after: Sequence[Daemon] | 
         scope: Service manager scope. Defaults to the user scope locally and system scope in named environments.
         user: Username for a system service. Defaults to `root`.
     """
-    identity = f"daemon:{name}"
-    return cast(Daemon, zirbana._values.written("daemon", {"id": identity, "adopt": adopt, "after": after, "aliases": aliases, "binary": binary, "command": command, "cwd": cwd, "env": env, "existing": existing, "keep": keep, "limits": limits, "logs": logs, "protect": protect, "scope": scope, "user": user}, reference = identity))
+    return cast(Daemon, zirbana._values.build({"builder":"daemon","kind":"daemon","arguments":["id"],"identity":["id","daemon"]}, {"id": name, "adopt": adopt, "after": after, "aliases": aliases, "binary": binary, "command": command, "cwd": cwd, "env": env, "existing": existing, "keep": keep, "limits": limits, "logs": logs, "protect": protect, "scope": scope, "user": user}))
 
 def disk(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, credential: str | None = None, detached: bool | None = None, existing: str | None = None, on: Machine, placement: DiskPlacement | None = None, protect: bool | None = None, size: Size | None = None, slot: DiskSlot | None = None, snapshot: DiskSnapshot | None = None) -> Disk:
     """Block storage that outlives its machine.
@@ -1449,8 +1446,7 @@ def disk(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Add
         size: Capacity. Required for a new disk. A larger size grows the disk.
         snapshot: Snapshot whose contents a new disk starts with.
     """
-    identity = f"disk:{name}"
-    return cast(Disk, zirbana._values.written("disk", {"id": identity, "adopt": adopt, "aliases": aliases, "credential": credential, "detached": detached, "existing": existing, "on": on, "placement": placement, "protect": protect, "size": size, "slot": slot, "snapshot": snapshot}, reference = identity))
+    return cast(Disk, zirbana._values.build({"builder":"disk","kind":"disk","arguments":["id"],"identity":["id","disk"]}, {"id": name, "adopt": adopt, "aliases": aliases, "credential": credential, "detached": detached, "existing": existing, "on": on, "placement": placement, "protect": protect, "size": size, "slot": slot, "snapshot": snapshot}))
 
 def disk_snapshot(name: str, source: SnapshotSource, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None) -> DiskSnapshot:
     """Point-in-time copy of a disk.
@@ -1463,8 +1459,7 @@ def disk_snapshot(name: str, source: SnapshotSource, /, *, adopt: str | None = N
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"snapshot:{name}"
-    return cast(DiskSnapshot, zirbana._values.written("diskSnapshot", {"id": identity, "source": source, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect}, reference = identity))
+    return cast(DiskSnapshot, zirbana._values.build({"builder":"diskSnapshot","kind":"diskSnapshot","arguments":["id","source"],"identity":["id","snapshot"]}, {"id": name, "source": source, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect}))
 
 def backend(backend: str, /, *declarations: App | Environment | Local, delivery: Delivery | None = None, hosted: Sequence[HostedService] | None = None, network: Mesh | None = None, registry: ImageRepository | None = None, state: Store | None = None, telemetry: Telemetry | None = None, timeout: Duration | None = None) -> Document:
     """Backend definition containing apps, environments, and defaults shared across deployments.
@@ -1479,7 +1474,7 @@ def backend(backend: str, /, *declarations: App | Environment | Local, delivery:
         telemetry: Default OpenTelemetry export destination for application processes.
         timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
     """
-    return cast(Document, zirbana._values.written("backend", {**zirbana._values.compose("backend", declarations, {"app": "apps", "environment": "environments"}, {"local": "local"}), "backend": backend, "delivery": delivery, "hosted": hosted, "network": network, "registry": registry, "state": state, "telemetry": telemetry, "timeout": timeout, "schema": "0.0.0"}, collections=("apps", "environments",)))
+    return cast(Document, zirbana._values.build({"builder":"backend","kind":"backend","arguments":["backend"],"constants":{"schema":"0.0.0"},"declarations":{"app":["apps"],"environment":["environments"],"local":"local"}}, {"backend": backend, "delivery": delivery, "hosted": hosted, "network": network, "registry": registry, "state": state, "telemetry": telemetry, "timeout": timeout}, declarations))
 
 def environment(name: str, /, *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | VirtualNetwork | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Volume, apps: Sequence[App] | None = None, hosted: Sequence[HostedService] | None = None, label: str | None = None, postgres: Mapping[str, SettingValue] | None = None, registry: ImageRepository | None = None, scheduling: Scheduling | None = None, secret_config: str | None = None, self_hosted: Sequence[SelfHostedService] | None = None, telemetry: Telemetry | None = None, zone: Zone | None = None) -> Environment:
     """Deployment environment with its own machines, services, application settings, and routes.
@@ -1497,14 +1492,13 @@ def environment(name: str, /, *declarations: ReservedAddress | Backups | Contain
         telemetry: Override the telemetry collector for this environment.
         zone: Default DNS zone for routes that omit their own zone.
     """
-    identity = f"environment:{name}"
-    return cast(Environment, zirbana._values.written("environment", {**zirbana._values.compose("environment", declarations, {"reservedAddress": "addresses", "container": "containers", "daemon": "daemons", "disk": "disks", "machineImage": "images", "instance": "instances", "machine": "machines", "vpc": "networks", "override": "overrides", "place": "place", "scrape": "prometheus", "retireMachine": "retireMachines", "route": "routes", "diskSnapshot": "snapshots", "volume": "volumes"}, {"backups": "backup", "ingress": "ingress"}), "id": identity, "apps": apps, "hosted": hosted, "label": label, "postgres": postgres, "registry": registry, "scheduling": scheduling, "secretConfig": secret_config, "selfHosted": self_hosted, "telemetry": telemetry, "zone": zone}, reference = identity, collections=("addresses", "containers", "daemons", "disks", "images", "instances", "machines", "networks", "overrides", "place", "prometheus", "retireMachines", "routes", "snapshots", "volumes",)))
+    return cast(Environment, zirbana._values.build({"builder":"environment","kind":"environment","arguments":["id"],"identity":["id","environment"],"declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"volume":["volumes"],"vpc":["networks"]}}, {"id": name, "apps": apps, "hosted": hosted, "label": label, "postgres": postgres, "registry": registry, "scheduling": scheduling, "secretConfig": secret_config, "selfHosted": self_hosted, "telemetry": telemetry, "zone": zone}, declarations))
 
 def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None = None) -> Exporter:
-    return cast(Exporter, zirbana._values.written("otlp", {"endpoint": endpoint, "protocol": protocol}))
+    return cast(Exporter, zirbana._values.build({"builder":"otlp","kind":"otlp","arguments":["endpoint"]}, {"endpoint": endpoint, "protocol": protocol}))
 
 def ingress(machine: Machine, /, *, addresses: MutableSequence[str] | tuple[str, ...] | None = None, certificates: Acme | None = None, ttl: int | None = None) -> Ingress:
-    return cast(Ingress, zirbana._values.written("ingress", {"machine": machine, "addresses": addresses, "certificates": certificates, "ttl": ttl}))
+    return cast(Ingress, zirbana._values.build({"builder":"ingress","kind":"ingress","arguments":["machine"]}, {"machine": machine, "addresses": addresses, "certificates": certificates, "ttl": ttl}))
 
 def instance(service: ResourceKind, name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, hosted: HostedService | None = None, major: int | None = None, protect: bool | None = None, serves: Sequence[App | RequestNamedQueue] | None = None, volume: Volume | None = None) -> Instance:
     """Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.
@@ -1521,8 +1515,7 @@ def instance(service: ResourceKind, name: str, /, *, adopt: str | None = None, a
         serves: Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL.
         volume: Volume holding the data of a self-hosted instance. Selecting a volume is unavailable.
     """
-    identity = f"instance:{name}"
-    return cast(Instance, zirbana._values.written("instance", {"service": service, "id": identity, "adopt": adopt, "aliases": aliases, "existing": existing, "hosted": hosted, "major": major, "protect": protect, "serves": serves, "volume": volume}, reference = identity))
+    return cast(Instance, zirbana._values.build({"builder":"instance","kind":"instance","arguments":["service","id"],"identity":["id","instance"]}, {"service": service, "id": name, "adopt": adopt, "aliases": aliases, "existing": existing, "hosted": hosted, "major": major, "protect": protect, "serves": serves, "volume": volume}))
 
 def expiring(time: Duration, /, *, renew: Renew | None = None) -> LifetimeExpiring:
     """Remove when the lifetime expires. The renewal rule can extend it.
@@ -1531,7 +1524,7 @@ def expiring(time: Duration, /, *, renew: Renew | None = None) -> LifetimeExpiri
         time: Lifetime before automatic removal.
         renew: Event that renews the container's lifetime.
     """
-    return cast(LifetimeExpiring, zirbana._values.written("Lifetime", {"time": time, "renew": renew}, tag="expiring"))
+    return cast(LifetimeExpiring, zirbana._values.build({"builder":"expiring","kind":"Lifetime","tag":"expiring","arguments":["time"]}, {"time": time, "renew": renew}))
 
 def local(*declarations: Container | Daemon | Instance | Volume, docker: Docker | None = None, postgres: Mapping[str, SettingValue] | None = None, self_hosted: Sequence[SelfHostedService] | None = None) -> Local:
     """Development configuration for the computer running the engine.
@@ -1541,7 +1534,7 @@ def local(*declarations: Container | Daemon | Instance | Volume, docker: Docker 
         postgres: Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default.
         self_hosted: Overrides for default self-hosted service implementations on the development computer.
     """
-    return cast(Local, zirbana._values.written("local", {**zirbana._values.compose("local", declarations, {"container": "containers", "daemon": "daemons", "instance": "instances", "volume": "volumes"}, {}), "docker": docker, "postgres": postgres, "selfHosted": self_hosted}, collections=("containers", "daemons", "instances", "volumes",)))
+    return cast(Local, zirbana._values.build({"builder":"local","kind":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"],"volume":["volumes"]}}, {"docker": docker, "postgres": postgres, "selfHosted": self_hosted}, declarations))
 
 def machine(name: str, capacity: Capacity, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, connection: MachineConnection | None = None, existing: str | None = None, protect: bool | None = None) -> Machine:
     """Machine available for deployment in an environment.
@@ -1555,8 +1548,7 @@ def machine(name: str, capacity: Capacity, /, *, adopt: str | None = None, alias
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"machine:{name}"
-    return cast(Machine, zirbana._values.written("machine", {"id": identity, "capacity": capacity, "adopt": adopt, "aliases": aliases, "connection": connection, "existing": existing, "protect": protect}, reference = identity))
+    return cast(Machine, zirbana._values.build({"builder":"machine","kind":"machine","arguments":["id","capacity"],"identity":["id","machine"]}, {"id": name, "capacity": capacity, "adopt": adopt, "aliases": aliases, "connection": connection, "existing": existing, "protect": protect}))
 
 def machine_image(name: str, machine: Machine, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, protect: bool | None = None) -> MachineImage:
     """Machine image captured from a boot disk.
@@ -1569,11 +1561,10 @@ def machine_image(name: str, machine: Machine, /, *, adopt: str | None = None, a
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"image:{name}"
-    return cast(MachineImage, zirbana._values.written("machineImage", {"id": identity, "machine": machine, "adopt": adopt, "aliases": aliases, "existing": existing, "protect": protect}, reference = identity))
+    return cast(MachineImage, zirbana._values.build({"builder":"machineImage","kind":"machineImage","arguments":["id","machine"],"identity":["id","image"]}, {"id": name, "machine": machine, "adopt": adopt, "aliases": aliases, "existing": existing, "protect": protect}))
 
 def nat(*, address: str | None = None, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, protect: bool | None = None, size: int | None = None) -> Nat:
-    return cast(Nat, zirbana._values.written("nat", {"address": address, "adopt": adopt, "aliases": aliases, "existing": existing, "protect": protect, "size": size}))
+    return cast(Nat, zirbana._values.build({"builder":"nat","kind":"nat"}, {"address": address, "adopt": adopt, "aliases": aliases, "existing": existing, "protect": protect, "size": size}))
 
 def override(app: App, /, *, resources: Mapping[str, Origin] | None = None, settings: Mapping[str, SettingValue] | None = None) -> Override:
     """Values of one app that differ in an environment.
@@ -1583,7 +1574,7 @@ def override(app: App, /, *, resources: Mapping[str, Origin] | None = None, sett
         resources: Existing databases and buckets by the app's resource key. Using them is unavailable.
         settings: Replacement values keyed by the app's plain setting names.
     """
-    return cast(Override, zirbana._values.written("override", {"app": app, "resources": resources, "settings": settings}))
+    return cast(Override, zirbana._values.build({"builder":"override","kind":"override","arguments":["app"]}, {"app": app, "resources": resources, "settings": settings}))
 
 def place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance, /, *, on: Machine | Sequence[Machine] | None = None, replicas: Replicas | None = None) -> Place:
     """Placement rule for a workload or service instance, including its eligible machines and replica count.
@@ -1593,7 +1584,7 @@ def place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | In
         on: Eligible machines. Omit to use every machine in the environment.
         replicas: Copies of a continuous process. Defaults to 1. Other workloads support one copy. Hosted services manage their own replicas.
     """
-    return cast(Place, zirbana._values.written("place", {"workload": zirbana._values.sole(workload, "app", "processes", "process:web"), "on": on, "replicas": replicas}))
+    return cast(Place, zirbana._values.build({"builder":"place","kind":"place","arguments":["workload"],"converted":{"workload":{"sole":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}, {"workload": workload, "on": on, "replicas": replicas}))
 
 def postgres(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, extensions: MutableSequence[Extension] | tuple[Extension, ...] | None = None, limits: PostgresLimits | None = None, protect: bool | None = None, queries: str | None = None, settings: Mapping[str, SettingValue] | None = None, structure: str | Structure | None = None) -> RequestPostgres:
     """A PostgreSQL database.
@@ -1607,7 +1598,7 @@ def postgres(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None =
         settings: Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.
         structure: Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.
     """
-    return cast(RequestPostgres, zirbana._values.written("Request", {"aliases": aliases, "extensions": extensions, "limits": limits, "protect": protect, "queries": queries, "settings": settings, "structure": structure}, tag="postgres"))
+    return cast(RequestPostgres, zirbana._values.build({"builder":"postgres","kind":"Request","tag":"postgres"}, {"aliases": aliases, "extensions": extensions, "limits": limits, "protect": protect, "queries": queries, "settings": settings, "structure": structure}))
 
 @overload
 def bucket(name: str, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, expire: Days | None = None, lock: bool | None = None, protect: bool | None = None, public: bool | None = None) -> RequestBucket: ...
@@ -1624,7 +1615,7 @@ def bucket(name: str | None = None, /, *, aliases: MutableSequence[Address] | tu
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
         public: Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`.
     """
-    return cast(RequestBucket, zirbana._values.written("Request", {"name": name, "aliases": aliases, "expire": expire, "lock": lock, "protect": protect, "public": public}, tag="bucket"))
+    return cast(RequestBucket, zirbana._values.build({"builder":"bucket","kind":"Request","tag":"bucket","leading":"name"}, {"name": name, "aliases": aliases, "expire": expire, "lock": lock, "protect": protect, "public": public}))
 
 def cache(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, protect: bool | None = None) -> RequestCache:
     """Cache with isolated keys and pub/sub channels. The server can evict cached keys.
@@ -1633,7 +1624,7 @@ def cache(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = No
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    return cast(RequestCache, zirbana._values.written("Request", {"aliases": aliases, "protect": protect}, tag="cache"))
+    return cast(RequestCache, zirbana._values.build({"builder":"cache","kind":"Request","tag":"cache"}, {"aliases": aliases, "protect": protect}))
 
 def kv(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, protect: bool | None = None) -> RequestKv:
     """Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.
@@ -1642,7 +1633,7 @@ def kv(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None,
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    return cast(RequestKv, zirbana._values.written("Request", {"aliases": aliases, "protect": protect}, tag="kv"))
+    return cast(RequestKv, zirbana._values.build({"builder":"kv","kind":"Request","tag":"kv"}, {"aliases": aliases, "protect": protect}))
 
 def stream(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, from_: str | RequestPostgres | None = None, partition: int | None = None, protect: bool | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
     """Append-only event stream with configurable retention.
@@ -1655,7 +1646,7 @@ def stream(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = N
         retention: Retention for unread entries. Defaults to 7 days.
         size: Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.
     """
-    return cast(RequestStream, zirbana._values.written("Request", {"aliases": aliases, "from": from_, "partition": partition, "protect": protect, "retention": retention, "size": size}, tag="stream"))
+    return cast(RequestStream, zirbana._values.build({"builder":"stream","kind":"Request","tag":"stream"}, {"aliases": aliases, "from": from_, "partition": partition, "protect": protect, "retention": retention, "size": size}))
 
 @overload
 def queue(name: str, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, from_: str | RequestPostgres | None = None, protect: bool | None = None, retention: Duration | None = None) -> RequestNamedQueue: ...
@@ -1672,7 +1663,7 @@ def queue(name: str | None = None, /, *, aliases: MutableSequence[Address] | tup
         retention: Retention of completed and dead-letter jobs. Defaults to 7 days.
         database: PostgreSQL request that stores the queue.
     """
-    return cast(RequestNamedQueue | RequestPrivateQueue, zirbana._values.written("Request", {"name": name, "aliases": aliases, "from": from_, "protect": protect, "retention": retention, "database": database}, tag="queue", reference=None if name is None else f"queue:{name}"))
+    return cast(RequestNamedQueue | RequestPrivateQueue, zirbana._values.build({"builder":"queue","kind":"Request","tag":"queue","leading":"name","shared":["name","queue"]}, {"name": name, "aliases": aliases, "from": from_, "protect": protect, "retention": retention, "database": database}))
 
 def receive(queue: RequestNamedQueue, /, *, database: str | RequestPostgres | None = None) -> RequestReceive:
     """Receive and process jobs from a named queue. Exactly one app can receive from each named queue.
@@ -1681,7 +1672,7 @@ def receive(queue: RequestNamedQueue, /, *, database: str | RequestPostgres | No
         queue: Named queue this app receives from.
         database: This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request.
     """
-    return cast(RequestReceive, zirbana._values.written("Request", {"queue": zirbana._values.without(queue["queue"], "from"), "database": database}, tag="receive"))
+    return cast(RequestReceive, zirbana._values.build({"builder":"receive","kind":"Request","tag":"receive","arguments":["queue"],"converted":{"queue":{"copied":{"tag":"queue","dropped":"from"}}}}, {"queue": queue, "database": database}))
 
 def identity(*, callback: str | None = None, native: MutableSequence[Redirect] | tuple[Redirect, ...] | None = None) -> RequestIdentity:
     """Request sign-in for an app or native client. Identity provider deployment is unavailable.
@@ -1690,7 +1681,7 @@ def identity(*, callback: str | None = None, native: MutableSequence[Redirect] |
         callback: Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE.
         native: Redirect URIs for an optional separate native client.
     """
-    return cast(RequestIdentity, zirbana._values.written("Request", {"callback": callback, "native": native}, tag="identity"))
+    return cast(RequestIdentity, zirbana._values.build({"builder":"identity","kind":"Request","tag":"identity"}, {"callback": callback, "native": native}))
 
 def reserved_address(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, credential: str | None = None, detached: bool | None = None, existing: str | None = None, family: AddressFamily | None = None, interface: str | None = None, on: Machine, protect: bool | None = None, resource_group: str | None = None) -> ReservedAddress:
     """Public address that outlives its machine.
@@ -1708,11 +1699,10 @@ def reserved_address(name: str, /, *, adopt: str | None = None, aliases: Mutable
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
         resource_group: Azure resource group for the public address. Omit elsewhere.
     """
-    identity = f"address:{name}"
-    return cast(ReservedAddress, zirbana._values.written("reservedAddress", {"id": identity, "adopt": adopt, "aliases": aliases, "credential": credential, "detached": detached, "existing": existing, "family": family, "interface": interface, "on": on, "protect": protect, "resourceGroup": resource_group}, reference = identity))
+    return cast(ReservedAddress, zirbana._values.build({"builder":"reservedAddress","kind":"reservedAddress","arguments":["id"],"identity":["id","address"]}, {"id": name, "adopt": adopt, "aliases": aliases, "credential": credential, "detached": detached, "existing": existing, "family": family, "interface": interface, "on": on, "protect": protect, "resourceGroup": resource_group}))
 
 def retire_machine(machine: Machine, capacity: Capacity, provider_id: str, /, *, storage: StorageDisposition | None = None) -> RetireMachine:
-    return cast(RetireMachine, zirbana._values.written("retireMachine", {"machine": machine, "capacity": capacity, "providerId": provider_id, "storage": storage}))
+    return cast(RetireMachine, zirbana._values.build({"builder":"retireMachine","kind":"retireMachine","arguments":["machine","capacity","providerId"]}, {"machine": machine, "capacity": capacity, "providerId": provider_id, "storage": storage}))
 
 def route(target: Literal["identity"] | App | ProcessHandle | Container, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, edge: Edge | None = None, path: str | None = None, protect: bool | None = None, subdomain: str | None = None, timeout: Duration | None = None, visibility: Visibility | None = None, zone: Zone | None = None) -> Route:
     """Map a hostname and path to an app process, container, or identity endpoint.
@@ -1726,7 +1716,7 @@ def route(target: Literal["identity"] | App | ProcessHandle | Container, /, *, a
         timeout: Time the reverse proxy waits for an upstream response. Omit to use the proxy's default.
         zone: DNS zone override for this route. Defaults to the environment's zone.
     """
-    return cast(Route, zirbana._values.written("route", {"target": zirbana._values.sole(target, "app", "processes", "process:web"), "aliases": aliases, "edge": edge, "path": path, "protect": protect, "subdomain": subdomain, "timeout": timeout, "visibility": visibility, "zone": zone}))
+    return cast(Route, zirbana._values.build({"builder":"route","kind":"route","arguments":["target"],"converted":{"target":{"sole":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}, {"target": target, "aliases": aliases, "edge": edge, "path": path, "protect": protect, "subdomain": subdomain, "timeout": timeout, "visibility": visibility, "zone": zone}))
 
 def scrape(endpoint: str, service: str, /, *, maximum: Size | None = None, timeout: Duration | None = None) -> Scrape:
     """An application or service endpoint that publishes Prometheus metrics in this environment.
@@ -1737,11 +1727,11 @@ def scrape(endpoint: str, service: str, /, *, maximum: Size | None = None, timeo
         maximum: Maximum response size to ingest from this endpoint.
         timeout: Time allowed for one scrape before recording the endpoint as unavailable.
     """
-    return cast(Scrape, zirbana._values.written("scrape", {"endpoint": endpoint, "service": service, "maximum": maximum, "timeout": timeout}))
+    return cast(Scrape, zirbana._values.build({"builder":"scrape","kind":"scrape","arguments":["endpoint","service"]}, {"endpoint": endpoint, "service": service, "maximum": maximum, "timeout": timeout}))
 
 def secret() -> SettingSecret:
     """Value resolved from the environment's secret store."""
-    return cast(SettingSecret, zirbana._values.written("Setting", {}, tag="secret"))
+    return cast(SettingSecret, zirbana._values.build({"builder":"secret","kind":"Setting","tag":"secret"}, {}))
 
 def files(folder: str, from_: Base | None = None, /) -> SourceFiles:
     """Static files served directly or produced by an app build.
@@ -1750,7 +1740,7 @@ def files(folder: str, from_: Base | None = None, /) -> SourceFiles:
         folder: Directory to serve, relative to the repository root or the project built by `from`.
         from_: Source project that builds the files to serve.
     """
-    return cast(SourceFiles, zirbana._values.written("Source", {"folder": folder, "from": from_}, tag="files"))
+    return cast(SourceFiles, zirbana._values.build({"builder":"files","kind":"Source","tag":"files","arguments":["folder","from"]}, {"folder": folder, "from": from_}))
 
 def image(reference: str, /) -> SourceImage:
     """Existing container image pinned by digest.
@@ -1758,7 +1748,7 @@ def image(reference: str, /) -> SourceImage:
     Args:
         reference: Container image reference pinned by digest.
     """
-    return cast(SourceImage, zirbana._values.written("Source", {"reference": reference}, tag="image"))
+    return cast(SourceImage, zirbana._values.build({"builder":"image","kind":"Source","tag":"image","arguments":["reference"]}, {"reference": reference}))
 
 def ssh_agent(*, key: str | None = None, socket: str | None = None) -> SshIdentitySshAgent:
     """Authenticate through a local SSH agent.
@@ -1767,7 +1757,7 @@ def ssh_agent(*, key: str | None = None, socket: str | None = None) -> SshIdenti
         key: OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent.
         socket: SSH agent socket path. Defaults to `SSH_AUTH_SOCK`.
     """
-    return cast(SshIdentitySshAgent, zirbana._values.written("SshIdentity", {"key": key, "socket": socket}, tag="sshAgent"))
+    return cast(SshIdentitySshAgent, zirbana._values.build({"builder":"sshAgent","kind":"SshIdentity","tag":"sshAgent"}, {"key": key, "socket": socket}))
 
 def ssh_certificate(certificate: str, /) -> SshIdentitySshCertificate:
     """OpenSSH user certificate for the private key stored under the machine name.
@@ -1775,10 +1765,10 @@ def ssh_certificate(certificate: str, /) -> SshIdentitySshCertificate:
     Args:
         certificate: Contents of the OpenSSH user certificate file, usually named `-cert.pub`.
     """
-    return cast(SshIdentitySshCertificate, zirbana._values.written("SshIdentity", {"certificate": certificate}, tag="sshCertificate"))
+    return cast(SshIdentitySshCertificate, zirbana._values.build({"builder":"sshCertificate","kind":"SshIdentity","tag":"sshCertificate","arguments":["certificate"]}, {"certificate": certificate}))
 
 def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
-    return cast(StaticRoute, zirbana._values.written("staticRoute", {"to": to, "via": via}))
+    return cast(StaticRoute, zirbana._values.build({"builder":"staticRoute","kind":"staticRoute","arguments":["to","via"]}, {"to": to, "via": via}))
 
 def s3_compatible(bucket: str, /, *, credential: str | None = None, endpoint: str, region: str) -> StoreS3Compatible:
     """Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.
@@ -1786,7 +1776,7 @@ def s3_compatible(bucket: str, /, *, credential: str | None = None, endpoint: st
     Args:
         credential: Credential variable prefix for the S3-compatible store.
     """
-    return cast(StoreS3Compatible, zirbana._values.written("Store", {"bucket": bucket, "credential": credential, "endpoint": endpoint, "region": region}, tag="s3Compatible"))
+    return cast(StoreS3Compatible, zirbana._values.build({"builder":"s3Compatible","kind":"Store","tag":"s3Compatible","arguments":["bucket"]}, {"bucket": bucket, "credential": credential, "endpoint": endpoint, "region": region}))
 
 def postgres_store(url: DatabaseUrl, /, *, credential: str | None = None) -> StorePostgresStore:
     """Existing PostgreSQL database for remote state. State on it is unavailable.
@@ -1794,13 +1784,13 @@ def postgres_store(url: DatabaseUrl, /, *, credential: str | None = None) -> Sto
     Args:
         credential: Credential variable prefix for the login's password.
     """
-    return cast(StorePostgresStore, zirbana._values.written("Store", {"url": url, "credential": credential}, tag="postgresStore"))
+    return cast(StorePostgresStore, zirbana._values.build({"builder":"postgresStore","kind":"Store","tag":"postgresStore","arguments":["url"]}, {"url": url, "credential": credential}))
 
 def subnet(cidr: IpNet, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, location: str | None = None, machines: Sequence[Machine] | None = None, nat: Nat | None = None, protect: bool | None = None, routes: Sequence[StaticRoute] | None = None) -> Subnet:
-    return cast(Subnet, zirbana._values.written("subnet", {"cidr": cidr, "adopt": adopt, "aliases": aliases, "existing": existing, "location": location, "machines": machines, "nat": nat, "protect": protect, "routes": routes}))
+    return cast(Subnet, zirbana._values.build({"builder":"subnet","kind":"subnet","arguments":["cidr"]}, {"cidr": cidr, "adopt": adopt, "aliases": aliases, "existing": existing, "location": location, "machines": machines, "nat": nat, "protect": protect, "routes": routes}))
 
 def telemetry(endpoint: str, /, *, logs: Exporter | None = None, metrics: Exporter | None = None, protocol: OtlpProtocol | None = None, request: Size | None = None, response: Size | None = None, traces: Exporter | None = None) -> Telemetry:
-    return cast(Telemetry, zirbana._values.written("telemetry", {"endpoint": endpoint, "logs": logs, "metrics": metrics, "protocol": protocol, "request": request, "response": response, "traces": traces}))
+    return cast(Telemetry, zirbana._values.build({"builder":"telemetry","kind":"telemetry","arguments":["endpoint"]}, {"endpoint": endpoint, "logs": logs, "metrics": metrics, "protocol": protocol, "request": request, "response": response, "traces": traces}))
 
 def vpc(name: str, blocks: MutableSequence[IpNet] | tuple[IpNet, ...], /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, operators: MutableSequence[IpNet] | tuple[IpNet, ...] | None = None, peers: Sequence[VirtualNetwork] | None = None, protect: bool | None = None, provider: NetworkProvider | None = None, subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
     """Private address space with its subnets and routes.
@@ -1815,8 +1805,7 @@ def vpc(name: str, blocks: MutableSequence[IpNet] | tuple[IpNet, ...], /, *, ado
         peers: Other networks in this environment to peer with. Declare each peering once.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"network:{name}"
-    return cast(VirtualNetwork, zirbana._values.written("vpc", {"id": identity, "blocks": blocks, "adopt": adopt, "aliases": aliases, "existing": existing, "operators": operators, "peers": peers, "protect": protect, "provider": provider, "subnets": subnets}, reference = identity))
+    return cast(VirtualNetwork, zirbana._values.build({"builder":"vpc","kind":"vpc","arguments":["id","blocks"],"identity":["id","network"]}, {"id": name, "blocks": blocks, "adopt": adopt, "aliases": aliases, "existing": existing, "operators": operators, "peers": peers, "protect": protect, "provider": provider, "subnets": subnets}))
 
 def volume(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, on: Machine | None = None, protect: bool | None = None) -> Volume:
     """Docker volume that outlives the containers using it. Declared volumes are unavailable.
@@ -1829,8 +1818,7 @@ def volume(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[A
         on: Machine holding the volume. Omit to use the machine of the workload that mounts it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"volume:{name}"
-    return cast(Volume, zirbana._values.written("volume", {"id": identity, "adopt": adopt, "aliases": aliases, "existing": existing, "on": on, "protect": protect}, reference = identity))
+    return cast(Volume, zirbana._values.build({"builder":"volume","kind":"volume","arguments":["id"],"identity":["id","volume"]}, {"id": name, "adopt": adopt, "aliases": aliases, "existing": existing, "on": on, "protect": protect}))
 
 def external_zone(domain: str, /) -> ZoneExternalZone:
     """Domain managed outside the engine. DNS records are observed through DNS queries.
@@ -1838,5 +1826,4 @@ def external_zone(domain: str, /) -> ZoneExternalZone:
     Args:
         domain: Zone domain, serialized as `zone:<domain>`.
     """
-    identity = f"zone:{domain}"
-    return cast(ZoneExternalZone, zirbana._values.written("Zone", {"id": identity}, tag="externalZone"))
+    return cast(ZoneExternalZone, zirbana._values.build({"builder":"externalZone","kind":"Zone","tag":"externalZone","arguments":["id"],"identity":["id","zone"]}, {"id": domain}))

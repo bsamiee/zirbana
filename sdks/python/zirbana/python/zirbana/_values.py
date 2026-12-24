@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from itertools import starmap
 import os
 from pathlib import Path, PurePath
 import traceback
@@ -42,15 +43,7 @@ def _listed(items: Sequence[str], /) -> str:
             return "".join(items)
 
 
-def written(kind: str, record: Mapping[str, object], /, *, tag: str | None = None, reference: str | None = None, collections: Sequence[str] = ()) -> object:
-    """Return the record of a builder call without the options it left out."""
-    stated = {key: value for key, value in record.items() if value is not None}
-    return Written(kind, stated if tag is None else {tag: stated}, reference=reference, collections=collections)
-
-
-def compose(builder: str, declarations: Sequence[object], lists: Mapping[str, str], singles: Mapping[str, str], /) -> dict[str, object]:
-    """Group declarations under the field that holds their kind."""
-    fields = {**lists, **singles}
+def _composed(builder: str, fields: Mapping[str, str | Sequence[str]], declarations: Sequence[object], /) -> dict[str, object]:
     groups = defaultdict[str, list[Written]](list)
     for declaration in declarations:
         match declaration:
@@ -58,49 +51,72 @@ def compose(builder: str, declarations: Sequence[object], lists: Mapping[str, st
                 groups[kind].append(declaration)
             case _:
                 raise TypeError(f"{builder}() takes {_listed(tuple(fields))} as its builder returns it, and was given {declaration!r}")
-    if (repeated := next((kind for kind in singles if len(groups[kind]) > 1), None)) is not None:
-        raise TypeError(f"{builder}() takes one {repeated}")
-    return {fields[kind]: rows[0] if kind in singles else rows for kind, rows in groups.items() if rows}
+
+    def placed(kind: str, rows: list[Written]) -> tuple[str, object]:
+        match fields[kind], rows:
+            case [str(field)], _:
+                return field, rows
+            case str(field), [row]:
+                return field, row
+            case _:
+                raise TypeError(f"{builder}() takes one {kind}")
+
+    return dict(starmap(placed, groups.items()))
 
 
-def children[Handle: Written](parent: str, kind: str, handle: type[Handle], shape: str, rows: Mapping[str, Mapping[str, object]] | None, /) -> dict[str, Handle] | None:
-    """Give each named row the address other builders reference it by."""
-    return None if rows is None else {key: handle(shape, row, reference=f"{parent}/{kind}:{key}") for key, row in rows.items()}
-
-
-def sole(value: object, kind: str, field: str, implied: str, /) -> object:
-    """Resolve a declaration to its only child, or return any other value unchanged."""
+def _sole(value: object, child: Mapping[str, str], /) -> object:
     match value:
-        case Written(kind=held) if held == kind:
-            match value.get(field):
+        case Written(kind=held) if held == child["builder"]:
+            match value.get(child["field"]):
                 case Mapping() as rows if len(rows) > 1:
-                    raise TypeError(f"{value.reference} has several {field}. Choose {_listed(tuple(map(str, rows)))}")
+                    raise TypeError(f"{value.reference} has several {child['field']}. Choose {_listed(tuple(map(str, rows)))}")
                 case Mapping() as rows if rows:
                     return next(iter(rows.values()))
                 case _:
-                    return f"{value.reference}/{implied}"
+                    return f"{value.reference}/{child['kind']}:{child['implied']}"
         case _:
             return value
 
 
-def linked(rows: Mapping[str, object] | None, tag: str, shape: str, child: str, parent: tuple[str, str, str], /) -> dict[str, object] | None:
-    """Write a request for each row that references another declaration's child."""
-
-    def link(row: object) -> object:
-        match sole(row, *parent):
-            case str() as target:
-                return written(shape, {tag: target})
-            case Written(kind=held) as target if held == child:
-                return written(shape, {tag: target})
-            case target:
-                return target
-
-    return None if rows is None else {key: link(row) for key, row in rows.items()}
+def _linked(row: object, link: Mapping[str, Any], /) -> object:
+    match _sole(row, link["child"]):
+        case Written(kind=held) as target if held != link["child"]["row"]:
+            return target
+        case str() | Written() as target:
+            return Written(link["shape"], {link["tag"]: target})
+        case target:
+            return target
 
 
-def without(value: Mapping[str, object], field: str, /) -> dict[str, object]:
-    """Copy a record without one field."""
-    return {key: item for key, item in value.items() if key != field}
+def _converted(value: Any, conversion: Mapping[str, Any], parent: str | None, /) -> object:
+    match conversion:
+        case {"children": child}:
+            return {key: Written(child["row"], row, reference=f"{parent}/{child['kind']}:{key}") for key, row in value.items()}
+        case {"linked": link}:
+            return {key: _linked(row, link) for key, row in value.items()}
+        case {"sole": child}:
+            return _sole(value, child)
+        case _:
+            tag, dropped = conversion["copied"].values()
+            return {key: item for key, item in value[tag].items() if key != dropped}
+
+
+def build(call: Mapping[str, Any], given: Mapping[str, object], declarations: Sequence[object] = (), /) -> object:
+    """Return the record of a builder call without the options it left out."""
+    fields, changes = call.get("declarations", {}), call.get("converted", {})
+    record = {**_composed(call["builder"], fields, declarations), **{key: value for key, value in given.items() if value is not None}, **call.get("constants", {})}
+    match call:
+        case {"identity": [field, kind]}:
+            record[field] = identity = f"{kind}:{record[field]}"
+            reference = None if "tag" in call else identity
+        case {"shared": [field, kind]} if field in record:
+            identity = reference = f"{kind}:{record[field]}"
+        case _:
+            identity = reference = None
+    record |= {field: _converted(record[field], change, identity) for field, change in changes.items() if field in record}
+    lists = [field[0] for field in fields.values() if not isinstance(field, str)]
+    maps = [field for field, change in changes.items() if "children" in change or "linked" in change]
+    return Written(call["kind"], {call["tag"]: record} if "tag" in call else record, reference=reference, collections=lists + maps)
 
 
 def _printed(value: Written, above: Sequence[Written], /) -> tuple[object, str | None]:
@@ -149,4 +165,4 @@ def serialize(value: Written, root: Path, /) -> tuple[object, list[_Position]]:
 
 # --- [EXPORTS] --------------------------------------------------------------------------
 
-__all__ = ["Written", "children", "compose", "linked", "serialize", "sole", "without", "written"]
+__all__ = ["Written", "build", "serialize"]

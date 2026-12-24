@@ -90,7 +90,7 @@ def virtual_machine(*, credential: str | None = None, image: AzureVmImage | None
         subscription: The Azure subscription ID.
         zone: A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.
     """
-    return cast(zirbana.CapacityAzureVirtualMachine, zirbana._values.written("Capacity", {"credential": credential, "image": image, "networkInterface": network_interface, "region": region, "resourceGroup": resource_group, "size": size, "subscription": subscription, "zone": zone}, tag="azure.virtualMachine"))
+    return cast(zirbana.CapacityAzureVirtualMachine, zirbana._values.build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, {"credential": credential, "image": image, "networkInterface": network_interface, "region": region, "resourceGroup": resource_group, "size": size, "subscription": subscription, "zone": zone}))
 
 def flexible_server(*, credential: str | None = None, region: str, size: str, subscription: str, tier: str) -> zirbana.HostedServiceAzureFlexibleServer:
     """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable.
@@ -101,10 +101,10 @@ def flexible_server(*, credential: str | None = None, region: str, size: str, su
         subscription: The Azure subscription ID.
         tier: The Flexible Server SKU tier.
     """
-    return cast(zirbana.HostedServiceAzureFlexibleServer, zirbana._values.written("HostedService", {"credential": credential, "region": region, "size": size, "subscription": subscription, "tier": tier}, tag="azure.flexibleServer"))
+    return cast(zirbana.HostedServiceAzureFlexibleServer, zirbana._values.build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, {"credential": credential, "region": region, "size": size, "subscription": subscription, "tier": tier}))
 
 def virtual_network(subscription: str, resource_group: str, region: str, /, *, credential: str | None = None) -> zirbana.NetworkProviderAzureVirtualNetwork:
-    return cast(zirbana.NetworkProviderAzureVirtualNetwork, zirbana._values.written("NetworkProvider", {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential}, tag="azure.virtualNetwork"))
+    return cast(zirbana.NetworkProviderAzureVirtualNetwork, zirbana._values.build({"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork","arguments":["subscription","resourceGroup","region"]}, {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential}))
 
 def blob(account: str, container: str, /, *, credential: str | None = None) -> zirbana.StoreAzureBlob:
     """Existing Azure Blob Storage container for remote state. State and backups on it are unavailable.
@@ -113,7 +113,7 @@ def blob(account: str, container: str, /, *, credential: str | None = None) -> z
         account: Storage account name.
         credential: Credential variable prefix for Azure.
     """
-    return cast(zirbana.StoreAzureBlob, zirbana._values.written("Store", {"account": account, "container": container, "credential": credential}, tag="azure.blob"))
+    return cast(zirbana.StoreAzureBlob, zirbana._values.build({"builder":"azure.blob","kind":"Store","tag":"azure.blob","arguments":["account","container"]}, {"account": account, "container": container, "credential": credential}))
 
 def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None, resource_group: str, subscription: str) -> zirbana.ZoneAzureDns:
     """A public Azure DNS zone in its subscription and resource group.
@@ -125,5 +125,4 @@ def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zi
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"zone:{domain}"
-    return cast(zirbana.ZoneAzureDns, zirbana._values.written("Zone", {"id": identity, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect, "resourceGroup": resource_group, "subscription": subscription}, tag="azure.dns"))
+    return cast(zirbana.ZoneAzureDns, zirbana._values.build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect, "resourceGroup": resource_group, "subscription": subscription}))

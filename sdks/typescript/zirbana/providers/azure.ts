@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** Existing Azure Blob Storage container for remote state. */
 export type AzureBlob = {
@@ -74,28 +74,31 @@ export type AzureVmImage = {
 /** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
 function virtualMachine(options: AzureVirtualMachine): {
     readonly "azure.virtualMachine": AzureVirtualMachine;
-} {
-    return written("Capacity", { "azure.virtualMachine": { ...options } });
+};
+function virtualMachine(...stated: unknown[]): unknown {
+    return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
 }
 
 /** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
 function flexibleServer(options: AzureFlexibleServer): {
     readonly "azure.flexibleServer": AzureFlexibleServer;
-} {
-    return written("HostedService", { "azure.flexibleServer": { ...options } });
+};
+function flexibleServer(...stated: unknown[]): unknown {
+    return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
 }
 
-function virtualNetwork(subscription: string, resourceGroup: string, region: string, options: {
+function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: {
     readonly credential?: string;
-} = {}): {
+}): {
     readonly "azure.virtualNetwork": {
         readonly credential?: string;
         readonly region: string;
         readonly resourceGroup: string;
         readonly subscription: string;
     };
-} {
-    return written("NetworkProvider", { "azure.virtualNetwork": { ...options, subscription, resourceGroup, region } });
+};
+function virtualNetwork(...stated: unknown[]): unknown {
+    return build({"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork","arguments":["subscription","resourceGroup","region"]}, stated);
 }
 
 /**
@@ -103,10 +106,11 @@ function virtualNetwork(subscription: string, resourceGroup: string, region: str
  *
  * @param account Storage account name.
  */
-function blob(account: string, container: string, options: Omit<AzureBlob, "account" | "container"> = {}): {
+function blob(account: string, container: string, options?: Omit<AzureBlob, "account" | "container">): {
     readonly "azure.blob": AzureBlob;
-} {
-    return written("Store", { "azure.blob": { ...options, account, container } });
+};
+function blob(...stated: unknown[]): unknown {
+    return build({"builder":"azure.blob","kind":"Store","tag":"azure.blob","arguments":["account","container"]}, stated);
 }
 
 /**
@@ -116,9 +120,9 @@ function blob(account: string, container: string, options: Omit<AzureBlob, "acco
  */
 function dns(domain: string, options: Omit<AzureDnsZone, "id">): {
     readonly "azure.dns": AzureDnsZone;
-} {
-    const id = `zone:${domain}` as const;
-    return written("Zone", { "azure.dns": { ...options, id } });
+};
+function dns(...stated: unknown[]): unknown {
+    return build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
 export const azure: { readonly virtualMachine: typeof virtualMachine; readonly flexibleServer: typeof flexibleServer; readonly virtualNetwork: typeof virtualNetwork; readonly blob: typeof blob; readonly dns: typeof dns } = { virtualMachine, flexibleServer, virtualNetwork, blob, dns };

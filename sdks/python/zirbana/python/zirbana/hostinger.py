@@ -34,4 +34,4 @@ def vps(*, credential: str | None = None, data_center: int | None = None, order:
         data_center: The VPS data center ID. Omit it to discover every VPS data center the account can see. Required with `order`.
         plan: The billing catalog item ID of the VPS plan.
     """
-    return cast(zirbana.CapacityHostingerVps, zirbana._values.written("Capacity", {"credential": credential, "dataCenter": data_center, "order": order, "plan": plan}, tag="hostinger.vps"))
+    return cast(zirbana.CapacityHostingerVps, zirbana._values.build({"builder":"hostinger.vps","kind":"Capacity","tag":"hostinger.vps"}, {"credential": credential, "dataCenter": data_center, "order": order, "plan": plan}))

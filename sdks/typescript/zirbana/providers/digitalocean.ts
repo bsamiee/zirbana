@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** A Droplet size and region. Without `image`, the plan prices the offering and creates nothing. */
 export type DigitaloceanDroplet = {
@@ -44,41 +44,45 @@ export type DigitaloceanZone = {
 /** A Droplet size and region. Without `image`, the plan prices the offering and creates nothing. */
 function droplet(options: DigitaloceanDroplet): {
     readonly "digitalocean.droplet": DigitaloceanDroplet;
-} {
-    return written("Capacity", { "digitalocean.droplet": { ...options } });
+};
+function droplet(...stated: unknown[]): unknown {
+    return build({"builder":"digitalocean.droplet","kind":"Capacity","tag":"digitalocean.droplet"}, stated);
 }
 
 /** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
 function postgres(options: DigitaloceanPostgres): {
     readonly "digitalocean.postgres": DigitaloceanPostgres;
-} {
-    return written("HostedService", { "digitalocean.postgres": { ...options } });
+};
+function postgres(...stated: unknown[]): unknown {
+    return build({"builder":"digitalocean.postgres","kind":"HostedService","tag":"digitalocean.postgres"}, stated);
 }
 
 /** DigitalOcean Spaces for app object storage. Provisioning is unavailable. */
 function spaces(options: import("#/definition").ObjectStorage): {
     readonly "digitalocean.spaces": import("#/definition").ObjectStorage;
-} {
-    return written("HostedService", { "digitalocean.spaces": { ...options } });
+};
+function spaces(...stated: unknown[]): unknown {
+    return build({"builder":"digitalocean.spaces","kind":"HostedService","tag":"digitalocean.spaces"}, stated);
 }
 
-function vpc(region: string, options: {
+function vpc(region: string, options?: {
     readonly credential?: string;
-} = {}): {
+}): {
     readonly "digitalocean.vpc": {
         readonly credential?: string;
         readonly region: string;
     };
-} {
-    return written("NetworkProvider", { "digitalocean.vpc": { ...options, region } });
+};
+function vpc(...stated: unknown[]): unknown {
+    return build({"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc","arguments":["region"]}, stated);
 }
 
 /** DigitalOcean DNS zone in the account selected by the credentials. */
-function zone(domain: string, options: Omit<DigitaloceanZone, "id"> = {}): {
+function zone(domain: string, options?: Omit<DigitaloceanZone, "id">): {
     readonly "digitalocean.zone": DigitaloceanZone;
-} {
-    const id = `zone:${domain}` as const;
-    return written("Zone", { "digitalocean.zone": { ...options, id } });
+};
+function zone(...stated: unknown[]): unknown {
+    return build({"builder":"digitalocean.zone","kind":"Zone","tag":"digitalocean.zone","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
 export const digitalocean: { readonly droplet: typeof droplet; readonly postgres: typeof postgres; readonly spaces: typeof spaces; readonly vpc: typeof vpc; readonly zone: typeof zone } = { droplet, postgres, spaces, vpc, zone };
