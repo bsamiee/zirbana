@@ -373,7 +373,7 @@ impl Cluster<'_> {
         let observed = server.observe(&spec, &postgres::passwords(record)).await?;
         let planned = spec.plan(&observed, bound).map_err(|refusals| postgres::refused(&refusals, name, &requests))?;
         let (_, failures) = server.apply(&planned, &|role| record.share_secret(role, Generated::Password), async |_| Vec::new()).await;
-        DeploymentError::all(failures)?;
+        DeploymentError::all(failures.into_iter().map(|(_, failure)| failure))?;
         let held = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
         let owner = |database: &str| Uuid::new_v5(&attempt, database.as_bytes());
         let kept = |database: &str| {

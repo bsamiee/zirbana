@@ -6,6 +6,7 @@ use rstest::rstest;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::time::{interval, timeout};
+use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_jobs::postgres::schema::Schema;
@@ -93,7 +94,8 @@ async fn an_expired_lock_wait_keeps_the_committed_changes_and_the_next_apply_fin
     let failure = timeout(BACKSTOP, apply(&case, budget)).await?.err().ok_or("apply succeeded while blocked")?.downcast::<DeploymentError>()?;
     assert_matches!(
         &*failure,
-        DeploymentError::Postgres(refused @ PostgresError::SchemaApply { database, statement, .. }) if database == DATABASE && statement.contains(blocked) && refused.code() == Some("55P03"),
+        DeploymentError::At { subject: Subject::Declared(owner), source: deref!(DeploymentError::Postgres(refused @ PostgresError::SchemaApply { database, statement, .. })) }
+            if owner.to_string() == "app:shop/database:db" && database == DATABASE && statement.contains(blocked) && refused.code() == Some("55P03"),
         "{blocker} with a {budget} lock timeout"
     );
     assert_eq!(indexes(&pool, "orders.line").await?, interrupted, "state after {blocker} interrupted apply");

@@ -6,6 +6,7 @@ use itertools::Itertools;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
+use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_jobs::postgres::schema::{Definition, Privileges, Schema};
@@ -126,8 +127,8 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     let failure = deployment_failure(apply().await);
     assert_matches!(
         failure,
-        Some(DeploymentError::Queues { database, source: JobsError::Store { code: ErrorCode::Refused, source } })
-            if database == DATABASE && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("ZG001"),
+        Some(DeploymentError::At { subject: Subject::Declared(concerned), source: deref!(DeploymentError::Queues { database, source: JobsError::Store { code: ErrorCode::Refused, source } }) })
+            if concerned.to_string() == "app:media/queue:inbox" && database == DATABASE && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("ZG001"),
         "deployment reports the refusal of the grant that completes the declared catalog"
     );
     assert_eq!(sqlstate(schedule(&mut worker, NAMED, digest).await)?.as_deref(), Some(unsupported), "the worker still meets the previous declaration after the refusal");

@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use serde_json::json;
 use sqlx::postgres::types::Oid;
 use sqlx::{Connection, FromRow, PgConnection};
+use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_postgres::PostgresError;
@@ -16,6 +17,8 @@ use crate::support::services::{LocalServices, deployment_failure, endpoints, sha
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DATABASE: &str = "transit_db";
+
+const OWNER: &str = "app:transit/database:db";
 
 const BASE: &str = r#"
 CREATE SCHEMA "Fleet";
@@ -133,8 +136,8 @@ async fn approval_drops_only_the_app_tables_named_in_its_review() -> Result<(), 
     let named = ["fleet.trips_p10", "public.q_upload receipts", "public.template_fleet_trips"].map(|path| (HazardKind::DropTable, path));
     assert_matches!(
         review,
-        Some(DeploymentError::Postgres(PostgresError::Hazards { database, hazards }))
-            if database == DATABASE && hazards.iter().map(|hazard| (hazard.kind, hazard.path.as_str())).collect::<BTreeSet<_>>() == BTreeSet::from(named)
+        Some(DeploymentError::At { subject: Subject::Declared(owner), source: deref!(DeploymentError::Postgres(PostgresError::Hazards { database, hazards })) })
+            if owner.to_string() == OWNER && database == DATABASE && hazards.iter().map(|hazard| (hazard.kind, hazard.path.as_str())).collect::<BTreeSet<_>>() == BTreeSet::from(named)
     );
     before.assert_withdrawn(&Snapshot::read(&mut admin).await?, []);
     assert_eq!(app_rows(&mut admin).await?, [(13, "app".to_owned()), (700, "app default".to_owned())]);
@@ -153,8 +156,8 @@ async fn withdrawing_both_parents_is_refused_until_the_managed_parent_returns() 
     let refused = deployment_failure(declare(&case, &[NAMESAKES], &[HazardKind::DropTable]).await);
     assert_matches!(
         refused,
-        Some(DeploymentError::Postgres(PostgresError::Refused { subject, reason }))
-            if subject == "database `transit_db`" && reason.contains("Fleet.Trips")
+        Some(DeploymentError::At { subject: Subject::Declared(owner), source: deref!(DeploymentError::Postgres(PostgresError::Refused { subject, reason })) })
+            if owner.to_string() == OWNER && subject == "database `transit_db`" && reason.contains("Fleet.Trips")
     );
     before.assert_withdrawn(&Snapshot::read(&mut admin).await?, []);
     assert_eq!(app_rows(&mut admin).await?, [(13, "app".to_owned()), (700, "app default".to_owned())]);

@@ -274,8 +274,8 @@ impl Server<'_> {
         let observed = self.observe(spec, credentials).await.map_err(PostgresError::independent)?;
         let planned = self.plan(spec, &observed).await;
         let (plan, refused) = planned.map_err(|refusals| PostgresError::independent(refusals.into_nonempty_iter().map(PostgresError::from).collect()))?;
-        let (created, failed) = self.apply(&plan, &|role| credentials.get(role).copied(), async |_| Vec::<PostgresError>::new()).await;
-        NEVec::try_from_vec(refused.into_values().chain(failed).collect()).map_or(Ok(created), |failures| Err(PostgresError::independent(failures)))
+        let (created, failed) = self.apply(&plan, &|role| credentials.get(role).copied(), async |_| Vec::<(_, PostgresError)>::new()).await;
+        NEVec::try_from_vec(refused.into_values().chain(failed.into_iter().map(|(_, failure)| failure)).collect()).map_or(Ok(created), |failures| Err(PostgresError::independent(failures)))
     }
 }
 
@@ -395,8 +395,8 @@ impl Server<'_> {
         &self,
         plan: &ServerPlan,
         credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync),
-        before_schemas: impl AsyncFnOnce(&(dyn Fn(ChangeTarget<'_>) -> bool + Sync)) -> Vec<E>,
-    ) -> (BTreeSet<String>, Vec<E>) {
+        before_schemas: impl AsyncFnOnce(&(dyn Fn(ChangeTarget<'_>) -> bool + Sync)) -> Vec<(Option<String>, E)>,
+    ) -> (BTreeSet<String>, Vec<(Option<String>, E)>) {
         let targets = plan.changes.iter().into_group_map_by(|change| change.target());
         let (roles, databases): (Vec<_>, Vec<_>) = targets.into_iter().sorted_by_key(|(target, _)| *target).partition(|(target, _)| matches!(target, ChangeTarget::Role(_)));
         let settling = async |(target, steps)| {
@@ -414,11 +414,16 @@ impl Server<'_> {
         let stopped = failures.iter().map(|(target, _)| *target).chain(withheld.iter().map(|(target, _)| *target)).collect::<BTreeSet<_>>();
         let is_ready = |target: ChangeTarget<'_>| !stopped.contains(&target);
         let mut raised = before_schemas(&is_ready).await;
-        let schemas = plan.changes.iter().filter(|change| is_ready(change.target())).map(|change| self.apply_schema(change, credential));
-        let schemas = stream::iter(schemas).buffered(limit).collect::<Vec<_>>().await;
-        let pooled = OptionFuture::from(plan.pooler_limits.as_ref().map(|limits| self.limit_pooler(limits))).await;
-        let settled = schemas.into_iter().chain(pooled).filter_map(Result::err);
-        raised.extend(failures.into_iter().map(|(_, failure)| failure).chain(settled).map(E::from));
+        let accepted = plan.changes.iter().filter(|change| is_ready(change.target()));
+        let schemas = stream::iter(accepted).map(async |change| Some((change.database(), self.apply_schema(change, credential).await.err()?))).buffered(limit).collect::<Vec<_>>().await;
+        let pooled = OptionFuture::from(plan.pooler_limits.as_ref().map(|limits| self.limit_pooler(limits))).await.and_then(Result::err);
+        let requiring = |role: &str| plan.changes.iter().filter(|change| change.required_roles().contains(&role)).filter_map(DatabaseChange::database).unique().exactly_one().ok();
+        let failures = failures.into_iter().map(|(target, failure)| match target {
+            ChangeTarget::Database(database) => (Some(database), failure),
+            ChangeTarget::Role(role) => (requiring(role), failure),
+        });
+        let failures = failures.chain(schemas.into_iter().flatten()).chain(pooled.map(|failure| (None, failure)));
+        raised.extend(failures.map(|(database, failure)| (database.map(str::to_owned), E::from(failure))));
         (created.into_iter().flatten().collect(), raised)
     }
 

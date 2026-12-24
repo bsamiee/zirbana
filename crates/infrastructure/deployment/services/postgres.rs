@@ -16,7 +16,7 @@ use zirbana_postgres::databases::{ChangeTarget, DatabaseRefusal, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError, Server};
+use zirbana_postgres::{DatabaseSpec, Endpoints, Server};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
@@ -171,18 +171,12 @@ pub(super) async fn reconcile(
     before(&plan.created()).await?;
     let queues = async |is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)| {
         let ready = work.iter().filter(|(database, _)| !failed.contains_key(**database) && is_ready(ChangeTarget::Database(database)));
-        let applying = stream::iter(ready).map(async |(database, queued)| queues::apply(&server, database, queued, is_ready).await).buffered(server.concurrency.get());
-        applying.filter_map(async |outcome| outcome.err()).collect::<Vec<_>>().await
+        let applying = stream::iter(ready).map(async |(&database, queued)| Some((Some(database.to_owned()), queues::apply(&server, database, queued, is_ready).await.err()?)));
+        applying.buffered(server.concurrency.get()).filter_map(core::future::ready).collect::<Vec<_>>().await
     };
     let (created, unapplied) = server.apply(&plan, &|role| stored.instance.share_secret(role, Generated::Password), queues).await;
     let failed = failed.into_iter().map(|(database, error)| (Some(database), error.into()));
     let unread = unread.into_iter().map(|(database, error)| (Some(database.to_owned()), error));
-    Ok((created, failed.chain(unread).chain(unapplied.into_iter().map(|error| (concerned(&error), error))).collect()))
+    Ok((created, failed.chain(unread).chain(unapplied).collect()))
 }
 
-fn concerned(error: &DeploymentError) -> Option<String> {
-    match error {
-        DeploymentError::Queues { database, .. } | DeploymentError::Postgres(PostgresError::SchemaApply { database, .. }) => Some(database.clone()),
-        _ => None,
-    }
-}

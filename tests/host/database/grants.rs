@@ -10,6 +10,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tokio::time::{sleep, timeout};
+use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
@@ -185,8 +186,8 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let declined = deployment_failure(both(&[]).await);
     assert_matches!(
         declined,
-        Some(DeploymentError::Postgres(PostgresError::Hazards { database, hazards }))
-            if database == PORTFOLIO && [HazardKind::DropColumn, HazardKind::DropSchema].iter().all(|kind| hazards.iter().any(|hazard| hazard.kind == *kind))
+        Some(DeploymentError::At { subject: Subject::Declared(owner), source: deref!(DeploymentError::Postgres(PostgresError::Hazards { database, hazards })) })
+            if owner.to_string() == "app:portfolio/database:db" && database == PORTFOLIO && [HazardKind::DropColumn, HazardKind::DropSchema].iter().all(|kind| hazards.iter().any(|hazard| hazard.kind == *kind))
     );
     assert_eq!(sqlx::query_as::<_, (String, String, bool)>(saved).fetch_one(&mut schema).await?, data);
     both(&["drop-column", "drop-schema"]).await?;
@@ -209,7 +210,8 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     let failed = deployment_failure(blog().await);
     assert_matches!(
         failed,
-        Some(DeploymentError::Postgres(PostgresError::Docker(deref!(DockerError::Exited { command, status: 3, stderr, .. })))) if command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
+        Some(DeploymentError::At { subject: Subject::Declared(owner), source: deref!(DeploymentError::Postgres(PostgresError::Docker(deref!(DockerError::Exited { command, status: 3, stderr, .. })))) })
+            if owner.to_string() == "app:blog/database:db" && command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
     );
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;
