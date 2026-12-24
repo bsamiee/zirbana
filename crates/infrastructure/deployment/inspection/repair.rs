@@ -155,7 +155,8 @@ fn concerning(state: &Snapshot, named: &Environment, selected: Option<&Name>, wo
         let is_machine = address.segments().first() == Some(&Segment::Machine(name.clone()));
         let is_used = recorded.assets().any(|asset| asset.address().contains(address) && [asset.machine(), asset.attachment()].into_iter().flatten().any(|machine| machine.name() == name));
         let ran_on = || state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine).is_some_and(|machine| machine.name() == name);
-        let runs = || state.record(address).and_then(Record::open).and_then(|open| Running::read(open).ok()?).is_some_and(|running| running.containers.values().any(|replica| replica.machine == *name));
+        let runs =
+            || state.record(address).and_then(Record::open).and_then(|open| Running::read(open).ok()?).is_some_and(|running| running.containers.values().any(|replica| replica.machine == *name));
         is_machine || is_used || is_workload(address) && (ran_on() || address.kind() == Kind::Release && runs())
     };
     let open = state.records.iter().filter(|(address, record)| record.open().is_some() && is_workload(address) == workloads).map(|(address, _)| address);

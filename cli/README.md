@@ -78,4 +78,4 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --id i-0123
 zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 ```
 
-`--id` continues with that object. `--absent` lets the next `apply` order again. A decision about a request made of several orders concerns the last one alone.
+`--id` continues with that object. `--absent` lets the next `apply` order again. When a request consists of more than one order, the decision concerns the last one.
