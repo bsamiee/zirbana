@@ -26,6 +26,7 @@ use zirbana_ssh::forwarding::Forward;
 use super::Deploying;
 use crate::application::image::is_built_for;
 use crate::application::{application, launching, seeds};
+use crate::changes::{self, within};
 use crate::ingress::{ContainerScope, Gateway};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Inventory, Provision, Reached, demand, ssh};
@@ -40,7 +41,6 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
 use crate::storage::refused;
-use crate::suppliers::expected;
 use crate::{DeploymentError, continuity, worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -107,7 +107,7 @@ impl<'run> Deploying<'run> {
         let (host, project) = (self.host(name)?, &self.operator.project);
         let (connection, recorded) = (self.login(host).await?.clone(), self.claim.state());
         let trusted = enrolled(host.machine, &recorded, &connection)?;
-        let connection = servers::initialized(host.machine, connection, &recorded, expected(Kind::Runtime).unwrap_or_default()).await?;
+        let connection = servers::initialized(host.machine, connection, &recorded, within(&changes::machine(name, Some(Segment::Runtime)))).await?;
         if recorded.contents.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
         }
@@ -352,7 +352,7 @@ impl<'run> Deploying<'run> {
         DeploymentError::all(removed.into_iter().map(DeploymentError::from))?;
         let (known, needed) = (images(&earlier, name), images(&kept, name));
         let is_one_of = |held: &Image, digests: &[Digest]| digests.iter().any(|digest| held.has_digest(digest));
-        let is_candidate = |held: &Image| self.planning.is_whole && is_built_for(self.operator.document.backend.as_ref(), held) || is_one_of(held, &known);
+        let is_candidate = |held: &Image| self.planning.is_whole() && is_built_for(self.operator.document.backend.as_ref(), held) || is_one_of(held, &known);
         let is_needed = |held: &Image| !is_candidate(held) || is_one_of(held, &needed) || held.tagged.is_some_and(|tagged| tagged >= self.host.started);
         let pruned = docker.prune_images(is_needed, self.bound).await?;
         tracing::info!(machine = %name, images = pruned.len(), "removed what no release needs");

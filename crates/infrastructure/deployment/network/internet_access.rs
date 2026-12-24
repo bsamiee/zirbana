@@ -58,7 +58,7 @@ fn operators(environment: &Environment, network: &Vpc) -> BTreeSet<IngressRule> 
     ports.into_iter().cartesian_product(network.operators.iter().map(IpNet::trunc)).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, ports: port.into(), source }).collect()
 }
 
-pub(super) fn rules(environment: &Environment, network: &Vpc, ingress: Option<&Ingress>) -> BTreeSet<IngressRule> {
+pub(crate) fn rules(environment: &Environment, network: &Vpc, ingress: Option<&Ingress>) -> BTreeSet<IngressRule> {
     let public = network.ingress_ports(ingress).cartesian_product(INTERNET).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, ports: port.into(), source });
     operators(environment, network).into_iter().chain(public).collect()
 }

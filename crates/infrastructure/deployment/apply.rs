@@ -26,15 +26,16 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Target;
 use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::placement::Placement;
-use zirbana_placement::services::Hosting;
+use zirbana_placement::services::{Hosting, ServicePlacement};
 use zirbana_provisioning::execution::{Event, Execution, Failure, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_registry::PinnedImage;
 use zirbana_state::{Scope, StateFailure};
 
-use self::graph::{CONTAINERS, Planning};
+use self::graph::{Assignment, CONTAINERS, Planning};
 use self::releases::{AppRelease, ReleaseRecord};
 use crate::DeploymentError;
+use crate::changes::{change, protected};
 use crate::host::{Host, Run};
 use crate::ingress::Ingress;
 use crate::inventory::{Stays, ssh};
@@ -42,14 +43,14 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::operator::Operator;
-use crate::plan::works::{installed, owned};
+use crate::plan::works::{owned, service_image};
 use crate::plan::{Deployment, Opening};
 use crate::release::{Contents, Release};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, DeploymentIdentity, ReleaseSource, Snapshot, environment};
-use crate::suppliers::{Suppliers, change, failed};
+use crate::suppliers::{Suppliers, failed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -101,7 +102,7 @@ pub(crate) async fn access(
 
 pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
     let Opening { operator, named, basis, .. } = opening;
-    let topology = Topology { backend: &operator.document.backend, environment: named, accounts: &operator.accounts };
+    let topology = operator.topology(named);
     let current = operator
         .claimed(run, (Scope::everything(), format_args!("apply {}", named.id.name())), async |claim| {
             claim.require_basis(*basis).await?;
@@ -115,7 +116,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
             let admitting = Execute { limit: run.parallel, stop: CancellationToken::new(), records: claim.into(), events: Some(&|address, event| reported(address, &event)), .. };
             let admitted = graph.execute(&admitting, async |step, _| {
                 let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
-                Box::pin(topology.admit(&access.desired, step, &claim.state())).await
+                Box::pin(topology.converge(|_| access.desired.clone(), step, &claim.state())).await
             });
             failed(Box::pin(admitted).await)?;
             Ok(claim.state().basis()?)
@@ -127,9 +128,10 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 // --- [APPLICATION]
 
 pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
-    let (operator, target) = (&deployment.operator, deployment.named.id.name());
+    let Assignment { operator, named, apps, .. } = &deployment.assignment;
+    let target = named.id.name();
     let storage = run.bounded(async || operator.store().await).await?;
-    let command = format_args!("apply {target}{}", deployment.apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
+    let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
     let claim = storage.open(target, deployment.scope.clone(), &operator.host.claimant(command)).await?;
     let is_reviewed = plan.executable.take().is_some();
     let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
@@ -149,27 +151,12 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
 }
 
 async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, graph): (&Plan, Graph<Address, Value>), source: Option<ReleaseSource>, claim: &Claim) -> Result<Outcome, DeploymentError> {
-    let Deployment { operator, named, apps, placement, machines, images, builds, schemas: captured, works, contents, refusals, .. } = deployment;
-    let (operator, document) = (&operator, operator.document);
+    let Deployment { assignment, images, builds, schemas: captured, key, refusals, .. } = deployment;
+    let Assignment { operator, named, apps, placement, machines, contents, .. } = &assignment;
     let authenticated = Host { auth_config: operator.held.docker_auth_config.clone(), ..operator.host.clone() };
     let inventory = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
-    let state = claim.state();
-    let protected = crate::changes::protected(document, Some(named));
-    let planning = Planning {
-        document,
-        named,
-        project: &operator.project,
-        topology: Topology { backend: &document.backend, environment: named, accounts: &operator.accounts },
-        placement: &placement,
-        inventory,
-        machines: &machines,
-        state: &state,
-        works: &works.known,
-        contents: &contents,
-        gateway: crate::ingress::owner(named, &placement, &state)?,
-        protected: &protected,
-        is_whole: apps.is_empty(),
-    };
+    let (state, protected) = (claim.state(), protected(operator.document, Some(named)));
+    let planning = Planning::new(&assignment, inventory, &state)?;
     let mut hosts = named.machines.iter().map(|machine| (machine.id.name(), hosts::Host::new(machine, machines.get(machine.id.name()), inventory))).collect::<BTreeMap<_, _>>();
     let is_accepted = |address: &Address| !refusals.contains_key(address);
     for instance in placement.resources.instances.iter().filter(|instance| is_accepted(&instance.address())) {
@@ -183,7 +170,7 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, graph): (&Plan, Gr
     }
     claim.retain().await?;
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    let release = begin(&planning, &authenticated, (&images, &captured), (builds, &covered), (source, &works.key), claim).await?;
+    let release = begin(&planning, &authenticated, (&images, &captured), (builds, &covered), (source, &key), claim).await?;
     let begun = claim.state();
     let runs = |app: &Id<{ Kind::App }>| {
         placement.processes.iter().filter(|placed| placed.process.app == *app).flat_map(|placed| placed.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>()
@@ -197,13 +184,13 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, graph): (&Plan, Gr
         named,
         host: &authenticated,
         plan,
-        placement: &placement,
+        placement,
         planning,
         images: &images,
         captured: &captured,
         release: &release,
         claim,
-        topology: Topology { backend: &document.backend, environment: named, accounts: &operator.accounts },
+        topology: operator.topology(named),
         connections: operator.connections(named),
         bound: run.parallel,
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
@@ -310,7 +297,7 @@ impl Deploying<'_> {
         performed.map(|()| Outputs::default())
     }
 
-    fn owns(&self, unit: &str) -> bool { self.planning.is_whole || self.units.contains(unit) }
+    fn owns(&self, unit: &str) -> bool { self.planning.is_whole() || self.units.contains(unit) }
 
     async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let gateway = if let [Segment::Machine(name), Segment::Forwarding] = step.change.address.segments() { Some(self.host(name)?) } else { None };
@@ -407,24 +394,20 @@ impl Deploying<'_> {
 // --- [IDENTITY]
 
 async fn begin<'run>(
-    Planning { document, named, placement, inventory, contents, .. }: &Planning<'run>,
+    planning: &Planning<'run>,
     host: &Host,
     (images, captured): (&HashMap<Reference, PinnedImage>, &SchemaInputs),
     (builds, covered): (crate::application::image::Builds<'run>, &BTreeSet<Address>),
     (source, key): (Option<ReleaseSource>, &SecretString),
     claim: &Claim,
 ) -> Result<Release<'run>, DeploymentError> {
+    let Assignment { operator, named, placement, contents, .. } = &**planning;
+    let document = operator.document;
     let (images, schemas) = (images.iter().map(|(reference, image)| (reference.to_string(), &image.digest)).collect::<BTreeMap<_, _>>(), captured.digests().collect::<Vec<_>>());
     let beginning = claim.update(|state| {
         let services = placement.resources.instances.iter().map(|instance| {
-            let location = match &instance.placed.hosting {
-                Hosting::Machine { engine, on } => {
-                    let image = installed(instance, state).ok().flatten().map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
-                    Some((*engine, on, crate::containers::pinned(&image).reference))
-                }
-                Hosting::Provider(_) => None,
-            };
-            (instance.name(), instance.placed.major, location, inventory.managed.get(instance.name()).map(|change| &change.configuration))
+            let location = instance.placed.engine().zip(instance.placed.machine()).and_then(|(engine, on)| Some((engine, on, crate::containers::pinned(&service_image(instance, state)?).reference)));
+            (instance.name(), instance.placed.major, location, planning.inventory.managed.get(instance.name()).map(|change| &change.configuration))
         });
         let services = serde_json::to_value(services.collect::<Vec<_>>())?;
         let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, crate::release::without_apps(named));

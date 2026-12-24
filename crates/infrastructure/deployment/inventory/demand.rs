@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::SolveOptions;
+use oci_spec::distribution::Reference;
 use oci_spec::image::Arch;
 use tokio::time::Instant;
 use zirbana::environment::Environment;
@@ -166,7 +167,7 @@ impl Inventory {
         &mut self,
         requested: &Placement<Candidates, Candidates>,
         (document, environment, change): (&Document, &Environment, Change),
-        apps: &BTreeMap<&Name, String>,
+        users: &[(Address, &Reference)],
         (state, reached): (Option<&Snapshot>, &BTreeMap<Name, Reached>),
         deadline: Option<Instant>,
     ) -> Option<Placement> {
@@ -175,13 +176,9 @@ impl Inventory {
         self.quota_diagnostics = diagnostics;
         let (observed, shared) = evidence(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))), &self.peers);
         self.failures.extend(shared.iter().flat_map(|(name, reasons)| reasons.iter().map(move |reason| unread(Segment::Machine(name.clone()), reason.as_str()))));
-        let images = requested
-            .resources
-            .containers
-            .iter()
-            .map(|container| (Address::from(&container.id), container.image.whole()))
-            .chain(requested.processes.iter().filter_map(|process| Some((Address::from(&process.process), apps.get(process.process.app.name())?.clone()))))
-            .collect::<BTreeMap<_, _>>();
+        let process = |app: &Address| requested.processes.iter().map(|run| Address::from(&run.process)).filter(|process| app.contains(process)).collect::<Vec<_>>();
+        let images = users.iter().flat_map(|(user, image)| if user.kind() == Kind::App { process(user) } else { vec![user.clone()] }.into_iter().map(|user| (user, image.whole())));
+        let images = images.collect::<BTreeMap<_, _>>();
         let machines = environment
             .machines
             .iter()
