@@ -65,38 +65,30 @@ pub fn stopped(home: EngineHome<'_>) -> DockerError {
     }
 }
 
-pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> { observed(connect(home).await?).await }
-
-async fn observed(connection: Option<Docker>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
-    let observing = connection.map(async |docker| docker.daemon().await.map(|daemon| (docker, daemon)));
-    Ok(OptionFuture::from(observing).await.transpose()?)
+pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
+    let Some(docker) = connect(home).await? else { return Ok(None) };
+    let daemon = docker.daemon().await?;
+    Ok(Some((docker, daemon)))
 }
 
-pub(crate) async fn docker(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
-    match SYSTEM {
-        Os::Linux if endpoint(home)?.is_none() && !is_answered(home).await? =>
-            Machine::Local
-                .while_locked(
-                    &EngineHome::System.path(Location::InstallLock),
-                    Privilege::Root,
-                    async {
-                        if is_answered(home).await? {
-                            return observe(home).await;
-                        }
-                        let installation = Installation::observe(&Machine::Local, GROUP).await?;
-                        let release = installation.release.clone().unwrap_or(RELEASE);
-                        let fetch = async || INSTALLER.read(&reqwest::Client::new()).await;
-                        prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await.map_err(DriverError::from)?;
-                        match (installation.membership, connect(home).await) {
-                            (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
-                            (_, answered) => observed(answered?).await,
-                        }
-                    },
-                    DeploymentError::from,
-                )
-                .await,
-        Os::Linux | Os::Macos => observe(home).await,
+pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), DeploymentError> {
+    if SYSTEM == Os::Linux && endpoint(home)?.is_none() && !is_answered(home).await? {
+        let installing = async {
+            if is_answered(home).await? {
+                return Ok(());
+            }
+            let installation = Installation::observe(&Machine::Local, GROUP).await?;
+            let release = installation.release.clone().unwrap_or(RELEASE);
+            let fetch = async || INSTALLER.read(&reqwest::Client::new()).await;
+            prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await.map_err(DriverError::from)?;
+            match (installation.membership, connect(home).await) {
+                (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
+                (_, answered) => Ok(answered.map(drop)?),
+            }
+        };
+        Machine::Local.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, installing, DeploymentError::from).await?;
     }
+    observe(home).await?.ok_or_else(|| stopped(home).into())
 }
 
 async fn is_answered(home: EngineHome<'_>) -> Result<bool, DockerError> {

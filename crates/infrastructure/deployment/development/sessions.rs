@@ -87,7 +87,11 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let (listener, docker, identity, bound) = match listening.await {
         Ok(ready) => ready,
         Err(error) => {
-            report.failed(&error).unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
+            let refused = match &error {
+                DeploymentError::Session { source, .. } => report.failed(source),
+                error => report.failed(error),
+            };
+            refused.unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
             return Err(error);
         }
     };

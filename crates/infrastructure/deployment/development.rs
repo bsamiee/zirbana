@@ -238,7 +238,7 @@ impl<'run> LocalEnvironment<'run> {
         let (guest, restarted) = guest::converge(document, host, self.needs_docker(), *bound).await?;
         let daemons = daemons.then(guest::agent(host, document.local.docker.start).await?);
         let engine = match (self.needs_docker(), lifetime) {
-            (true, _) => Some(guest::docker(home).await?.ok_or_else(|| guest::stopped(home))?),
+            (true, _) => Some(guest::docker(home).await?),
             (false, Lifetime::Kept) => guest::observe(home).await?,
             (false, Lifetime::Session | Lifetime::Command) => None,
         };
