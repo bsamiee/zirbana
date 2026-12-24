@@ -1,8 +1,18 @@
-#![feature(error_reporter)]
+#![feature(default_field_values)]
 
-pub mod bucket;
+pub mod claim;
 pub mod encryption;
-pub mod environment;
+mod environment;
+pub mod environments;
 pub mod errors;
-pub mod file;
-pub mod journal;
+pub mod records;
+pub mod store;
+
+pub use claim::{Claim, Holder, Scope};
+pub use encryption::{Readers, StateKey};
+pub use environments::Environments;
+pub use errors::StateFailure;
+pub use records::{Model, Snapshot};
+#[cfg(feature = "postgres")]
+pub use store::Postgres;
+pub use store::{Files, Store};

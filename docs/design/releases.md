@@ -2,7 +2,7 @@
 
 Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes local apply, named releases, rollback, promotion, previews and removal.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub, and state uses local files or an S3-compatible bucket. The operation graph, app selection, per-address claims, weighted and blue-green rollout, artifact promotion, other code hosts and other state stores define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub, and deployments keep state in local files or an S3-compatible bucket. The operation graph, app selection, claims below the environment, weighted and blue-green rollout, artifact promotion, other code hosts and the selection of other state stores define the target.
 
 ## [01]-[PLANS]
 
@@ -19,7 +19,7 @@ Planning a selected change refreshes its targets, shared parents and any live de
 
 ## [02]-[STATE]
 
-Address records hold native identity, owner, dependencies, effective fields and protection. Release records hold per-platform artifacts, configuration and schema references, and rollback receipts. Journals record request intent, native receipt and result. Conditional writes advance unit heads to immutable records. Checkpoints retain dependencies of open requests and retained releases.
+Address records hold native identity, owner, dependencies, effective fields and protection. Release records name the addresses they cover and the requests that changed them. Journals record request intent, native receipt and result. Each claim appends to its own log, and a conditional write to one head per environment opens, merges and closes the logs. Checkpoints retain open requests and the requests of retained releases.
 
 | [INDEX] | [STORE]              | [CONDITIONAL_UPDATE]                |
 | :-----: | :------------------- | :---------------------------------- |
@@ -29,11 +29,11 @@ Address records hold native identity, owner, dependencies, effective fields and 
 |  [04]   | Azure Blob Storage   | Conditional request on current ETag |
 |  [05]   | PostgreSQL           | Transaction under current revision  |
 
-Stores support create-if-absent and compare-and-swap. Writer rate and request limits bound concurrent claims. File state belongs to one computer. Remote state credentials come from outside the store. Plans and records hold references and seal private state to authorized readers. Moving state stops new claims, copies reachable records and establishes one active destination before writes resume.
+Stores support create-if-absent and compare-and-swap. The first claim on an environment proves that its store refuses a stale write. File state belongs to one computer. Remote state credentials come from outside the store. Records and saved artifacts are sealed to named readers, each with their own key. Moving state stops new claims, copies the current records, closes the origin and then opens the destination.
 
 ## [03]-[CLAIMS_AND_RECOVERY]
 
-Claims protect changed addresses exclusively and their dependencies against incompatible changes. Shared records and provider scopes are claimed in a consistent order. A controller records the expiry and generation, renews through the store's clock and stops dispatching when the claim is lost. Agents reject a stale generation. Provider operations use native preconditions where supported. Outstanding requests remain unresolved across generations until their receipts or the provider's repeat guarantees settle them.
+Claims protect changed addresses exclusively and their dependencies against incompatible changes. One conditional write claims every address of a change. A holder renews its claim while it runs. The store's clock decides when an abandoned claim gives way, and a takeover closes the log of the previous holder, so its next write is refused. A controller stops dispatching when the claim is lost. Agents reject a stale generation. Provider operations use native preconditions where supported. Outstanding requests remain unresolved across generations until their receipts or the provider's repeat guarantees settle them.
 
 | [INDEX] | [INTERRUPTION]        | [RECOVERY_EVIDENCE]                          |
 | :-----: | :-------------------- | :------------------------------------------- |

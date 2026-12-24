@@ -21,7 +21,7 @@ use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::scheduling::Applications;
 use zirbana_placement::services::Instance;
-use zirbana_state::journal::Revision;
+use zirbana_state::records::Revision;
 
 use self::configuration::{Configuration, plain};
 use self::container::{Mode, ProcessContainer, ProcessSettings, process_name};

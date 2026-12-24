@@ -5,8 +5,6 @@ use ipnet::{IpNet, Ipv4Net};
 use zirbana::names::Name;
 use zirbana::network::{Nat, Subnet};
 use zirbana_accounts::{Progress, ProviderError};
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::nat_gateways::{NatGateway, NatGateways, NatSpec, NatState, Placement, TimeoutSeconds};
 use zirbana_virtual_networks::networks::{self, Lookup};
 use zirbana_virtual_networks::routes::{NextHop, Route, RouteTable};
@@ -15,8 +13,9 @@ use super::provider_network::ProviderNetwork;
 use super::routes::{self, SubnetRoutes};
 use super::{Network, Topology, allocated, keep, label, refuse, segment, settled};
 use crate::DeploymentError;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, allocation, refused, submission};
-use crate::record::Deployed;
+use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,9 +43,9 @@ impl<'desired> Gateway<'desired> {
         self.api.read(id.map_or(Lookup::Owner(&self.name), Lookup::Id)).await
     }
 
-    async fn ensure(&self, run: &mut Provisioning<'_, '_>, parent: &networks::Network) -> Result<Option<NatGateway>, DeploymentError> {
+    async fn ensure(&self, run: &Provisioning<'_>, parent: &networks::Network) -> Result<Option<NatGateway>, DeploymentError> {
         let target = OperationTarget::Nat { network: self.network.clone(), subnet: self.subnet.cidr };
-        let placement = self.placement(run.state(), parent)?;
+        let placement = self.placement(&run.state(), parent)?;
         let is_placed = |found: &NatGateway| self.spec(&placement, Some(found)).is_ok_and(|spec| found.matches(&NatSpec { size: found.size, ..spec }));
         let acquisition = if self.desired.existing.is_some() { OperationAction::Adopt } else { OperationAction::Create };
         let read = async |known: Option<zirbana_accounts::Lookup<'_>>| match self.read(known).await? {
@@ -83,7 +82,7 @@ impl<'desired> Gateway<'desired> {
         }
     }
 
-    fn placement(&self, state: &Snapshot<Deployed>, parent: &networks::Network) -> Result<Placement, DeploymentError> {
+    fn placement(&self, state: &Snapshot, parent: &networks::Network) -> Result<Placement, DeploymentError> {
         let (_, segment) = segment(state, self.network, self.desired.uplink.map_or(self.subnet.cidr, IpNet::V4))?;
         Ok(Placement { network: parent.id.clone(), subnet: Some(segment.id), default_gateway: false })
     }
@@ -127,7 +126,7 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>) 
     Ok(observed)
 }
 
-pub(super) async fn find(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, state: &Snapshot<Deployed>, subnet: IpNet) -> Result<Option<NatGateway>, DeploymentError> {
+pub(super) async fn find(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, state: &Snapshot, subnet: IpNet) -> Result<Option<NatGateway>, DeploymentError> {
     let Some(api) = vpc.networks.nat_gateways() else { return Ok(None) };
     let network = &vpc.declared.name;
     let held = allocation(state, &OperationTarget::Nat { network: network.clone(), subnet })?;
@@ -136,7 +135,7 @@ pub(super) async fn find(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, sta
     Ok(api.read(id.map_or(Lookup::Owner(&name), Lookup::Id)).await?)
 }
 
-pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in topology.environment.networks.iter().filter(|network| network.subnets.iter().any(|subnet| subnet.nat.is_some())) {
         let name = &declared.name;
@@ -144,7 +143,7 @@ pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, 
         for subnet in &declared.subnets {
             let Some(gateway) = Gateway::of(topology, &vpc, subnet)? else { continue };
             let applied = async {
-                let (parent, actual) = segment(run.state(), name, subnet.cidr)?;
+                let (parent, actual) = segment(&run.state(), name, subnet.cidr)?;
                 let api = vpc.subnet(&parent, subnet).routes(&actual);
                 let planned = planned.get(name).and_then(|network| network.routes.get(&subnet.cidr));
                 let before = api.read().await?;
@@ -171,13 +170,13 @@ pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, 
     settled(failures)
 }
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &Claim, id: &OperationId, (network, prefix): (&Name, IpNet)) -> Result<bool, DeploymentError> {
     let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
     let Some(gateway) = vpc.declared_subnet(prefix).map(|subnet| Gateway::of(topology, &vpc, subnet)).transpose()?.flatten() else { return Ok(false) };
     if id.action == OperationAction::Retire {
         return Ok(false);
     }
-    let parent = allocated(claim.state(), network, &vpc.target())?;
-    let mut run = Provisioning { claim, revision: id.revision, deadline: None };
-    Ok(gateway.ensure(&mut run, &parent).await?.is_some())
+    let parent = allocated(&claim.state(), network, &vpc.target())?;
+    let run = Provisioning { claim, revision: id.revision, deadline: None };
+    Ok(gateway.ensure(&run, &parent).await?.is_some())
 }
