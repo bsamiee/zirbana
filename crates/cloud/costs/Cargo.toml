@@ -37,7 +37,7 @@ jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, optional = true }
 rust_decimal = { workspace = true, features = ["std"] }
 serde.workspace = true
-serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"], optional = true }
+serde_json = { workspace = true, features = ["raw_value"], optional = true }
 serde_path_to_error = { workspace = true, optional = true }
 zirbana-accounts.workspace = true
 

@@ -30,6 +30,7 @@ clap-verbosity-flag.workspace = true
 derive_more.workspace = true
 fs-err.workspace = true
 futures = { workspace = true, features = ["std"] }
+idna_adapter.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["std"] }
 secrecy.workspace = true

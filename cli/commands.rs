@@ -3,6 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::process::ExitCode;
 use std::{env, io};
 
+use futures::future::LocalBoxFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::SecretString;
@@ -39,17 +40,17 @@ impl Project {
         })
     }
 
-    fn run<T>(self, command: &'static str, operation: impl AsyncFnOnce(&Run, &Host) -> Result<T, DeploymentError>) -> Result<T, CliError> {
+    fn run(self, command: &'static str, operation: Box<dyn for<'run> FnOnce(&'run Run, &'run Host) -> LocalBoxFuture<'run, Result<ExitCode, DeploymentError>>>) -> Result<ExitCode, CliError> {
         let within = self.within;
         let host = self.host()?;
         blocked(async {
             let run = Run::new(command, host.started).with_signals()?.within(within);
-            Ok(Box::pin(operation(&run, &host)).await?)
+            Ok(operation(&run, &host).await?)
         })
     }
 
     pub(crate) fn answer<R: Request>(self, Report { request, format }: Report<R>) -> Result<ExitCode, CliError> {
-        self.run(R::NAME, async |run, host| answer(request, run, host, &mut Output::from(format)).await).map(|()| ExitCode::SUCCESS)
+        self.run(R::NAME, Box::new(|run, host| Box::pin(async move { answer(request, run, host, &mut Output::from(format)).await.map(|()| ExitCode::SUCCESS) })))
     }
 }
 
@@ -65,12 +66,12 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
 fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
     match command {
         Command::Request(Requested(request)) => request(project),
-        Command::Connect(connect) => project.run(Connect::NAME, async |run, host| connect.attach(run, host).await).map(Into::into),
-        Command::Exec(exec) => project.run(Exec::NAME, async |run, host| exec.attach(run, host).await).map(Into::into),
-        Command::Logs(logs) => project.run(Logs::NAME, async |run, host| logs.read(run, host, (tokio::io::stdout(), tokio::io::stderr())).await).map(|()| ExitCode::SUCCESS),
+        Command::Connect(connect) => project.run(Connect::NAME, Box::new(|run, host| Box::pin(async move { connect.attach(run, host).await.map(Into::into) }))),
+        Command::Exec(exec) => project.run(Exec::NAME, Box::new(|run, host| Box::pin(async move { exec.attach(run, host).await.map(Into::into) }))),
+        Command::Logs(logs) => project.run(Logs::NAME, Box::new(|run, host| Box::pin(async move { logs.read(run, host, (tokio::io::stdout(), tokio::io::stderr())).await.map(|()| ExitCode::SUCCESS) }))),
         Command::Up => up(project),
         Command::Config { schema: true } => Ok(print(format!("{}\n", serde_json::json!(Document::schema())).as_bytes())?).map(|()| ExitCode::SUCCESS),
-        Command::Config { schema: false } => project.run("config", async |lifetime, host| defined(lifetime, host, async |_, definition| print(definition.bytes())).await).map(|()| ExitCode::SUCCESS),
+        Command::Config { schema: false } => project.run("config", Box::new(|run, host| Box::pin(defined(run, host, async |_, definition| print(definition.bytes()).map(|()| ExitCode::SUCCESS))))),
         Command::Mcp => serve::mcp(project),
         Command::Prune { system } => internal::prune(project, system),
         Command::Internal(command) => internal::execute(project, command),
@@ -78,18 +79,18 @@ fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
 }
 
 fn up(project: Project) -> Result<ExitCode, CliError> {
-    project
-        .run("up", async |lifetime, host| {
-            defined(lifetime, host, async |run, definition| {
+    project.run(
+        "up",
+        Box::new(|lifetime, host| {
+            Box::pin(defined(lifetime, host, async |run, definition| {
                 let session = run.bounded(async || Session::start(definition.document(), host, run.parallel).await).await?;
                 let files = session.files.iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
                 let processes = session.processes.iter().format_with("", |process, line| line(&format_args!("{process}\n")));
                 print(format!("{}{files}{processes}", session.services()).as_bytes())?;
-                session.hold(run).await
-            })
-            .await
-        })
-        .map(|()| ExitCode::SUCCESS)
+                session.hold(run).await.map(|()| ExitCode::SUCCESS)
+            }))
+        }),
+    )
 }
 
 fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { Runtime::Current.block_on(work).map_err(|source| CliError::Io { action: Action::Runtime, source })? }

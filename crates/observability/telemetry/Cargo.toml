@@ -57,7 +57,7 @@ receive = [
     "tokio/net",
     "tokio/time",
 ]
-storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/sync"]
+storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/sync"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
@@ -87,7 +87,8 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, optional = true }
-sqlx = { workspace = true, features = ["json"], optional = true }
+sqlx = { workspace = true, optional = true }
+sqlx-core = { workspace = true, features = ["json"], optional = true }
 sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
 strum = { workspace = true, features = ["std"] }
 thiserror.workspace = true
