@@ -134,10 +134,6 @@ macro_rules! mutation {
     };
 }
 
-macro_rules! mutations {
-    ($($client:ident $module:ident $place:tt { $($call:ident $request:ident),+ $(,)? })+) => { $($(mutation!($client $module $place $call $request id);)+)+ };
-}
-
 macro_rules! listing {
     ($client:ident, $project:ident, $filter:ident, $module:ident) => {
         items($client.list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, concat!("call compute.", stringify!($module), ".list")))
@@ -157,7 +153,8 @@ macro_rules! listing {
 }
 
 macro_rules! resources {
-    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] $labels:ident on $labeled:ident),+ $(,)?) => {$(
+    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] $labels:ident on $labeled:ident { $($call:ident $request:ident),* })+) => {$(
+        $(mutation!($client $module $place $call $request id);)*
         mutation!($client $module $place insert InsertRequest id);
         mutation!($client $module $place delete DeleteRequest id);
         mutation!($client $module $place set_labels SetLabelsRequest $(${ignore($field)} id)?);
@@ -199,19 +196,14 @@ macro_rules! resources {
 }
 
 resources! {
-    Addresses addresses Address address (Region region) [region] RegionSetLabelsRequest on resource,
-    Disks disks Disk disk (Zone zone) [zone] ZoneSetLabelsRequest on resource,
-    Images images Image image (Global) [] GlobalSetLabelsRequest on resource,
-    Instances instances Instance instance (Zone zone) [zone] InstancesSetLabelsRequest on instance,
-    Snapshots snapshots Snapshot snapshot (Global) [] GlobalSetLabelsRequest on resource,
-}
-
-mutations! {
-    Disks disks (Zone zone) { resize ResizeRequest }
-    Instances instances (Zone zone) {
+    Addresses addresses Address address (Region region) [region] RegionSetLabelsRequest on resource {}
+    Disks disks Disk disk (Zone zone) [zone] ZoneSetLabelsRequest on resource { resize ResizeRequest }
+    Images images Image image (Global) [] GlobalSetLabelsRequest on resource {}
+    Instances instances Instance instance (Zone zone) [zone] InstancesSetLabelsRequest on instance {
         add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest,
-        set_disk_auto_delete SetDiskAutoDeleteRequest, set_machine_type SetMachineTypeRequest, start StartRequest, stop StopRequest,
+        set_disk_auto_delete SetDiskAutoDeleteRequest, set_machine_type SetMachineTypeRequest, start StartRequest, stop StopRequest
     }
+    Snapshots snapshots Snapshot snapshot (Global) [] GlobalSetLabelsRequest on resource {}
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
