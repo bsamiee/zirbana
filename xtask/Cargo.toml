@@ -16,7 +16,7 @@ atomic-write-file.workspace = true
 cargo_metadata.workspace = true
 clap.workspace = true
 fs-err.workspace = true
-futures = { workspace = true, features = ["std"] }
+futures = { workspace = true, features = ["alloc"] }
 itertools = { workspace = true, features = ["use_std"] }
 jsonc-parser = { workspace = true, features = ["cst"] }
 oci-spec.workspace = true

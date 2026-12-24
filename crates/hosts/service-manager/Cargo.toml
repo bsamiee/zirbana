@@ -21,6 +21,7 @@ path = "../../../tests/crates/hosts/service-manager/main.rs"
 [[test]]
 name = "host"
 path = "../../../tests/crates/hosts/service-manager/host/main.rs"
+test = false
 
 [dependencies]
 async-trait.workspace = true

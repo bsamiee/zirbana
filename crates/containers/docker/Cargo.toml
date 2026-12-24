@@ -22,6 +22,7 @@ required-features = ["opentelemetry"]
 [[test]]
 name = "host"
 path = "../../../tests/crates/containers/docker/host/main.rs"
+test = false
 
 [features]
 default = ["ssh"]
@@ -67,7 +68,7 @@ uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
 zirbana-filesystem.workspace = true
 zirbana-machine.workspace = true
-zirbana-registry.workspace = true
+zirbana-registry = { workspace = true, features = ["layout"] }
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 

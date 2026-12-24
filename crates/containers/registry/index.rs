@@ -25,6 +25,7 @@ pub(crate) enum Manifest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Index {
     schema_version: u32,
+    #[cfg(feature = "layout")]
     pub(crate) media_type: Option<MediaType>,
     artifact_type: Option<MediaType>,
     pub(crate) manifests: Vec<Indexed>,

@@ -40,7 +40,7 @@ zirbana-reverse-proxy = { path = "crates/networking/reverse-proxy", version = "=
 zirbana-backup = { path = "crates/storage/backup", version = "=0.0.0" }
 zirbana-object-storage = { path = "crates/storage/object-storage", version = "=0.0.0" }
 zirbana-lima = { path = "crates/hosts/lima", version = "=0.0.0" }
-zirbana-registry = { path = "crates/containers/registry", version = "=0.0.0" }
+zirbana-registry = { path = "crates/containers/registry", version = "=0.0.0", default-features = false }
 zirbana-ssh = { path = "crates/hosts/ssh", version = "=0.0.0" }
 zirbana-state = { path = "crates/infrastructure/state", version = "=0.0.0" }
 zirbana-service-manager = { path = "crates/hosts/service-manager", version = "=0.0.0" }

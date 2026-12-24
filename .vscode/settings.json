@@ -82,6 +82,7 @@
 
     // --- [RUST_ANALYZER] ---------------------------------------------------------------
 
+    "rust-analyzer.cargo.targetDir": "target/rust-analyzer",
     "rust-analyzer.check.workspace": false,
 
     // --- [SEARCH] ----------------------------------------------------------------------

@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 use crate::credentials::{AuthConfig, CredentialError, Host, HostCredential};
 use crate::errors::{RegistryError, digest, is_rate_limited};
 use crate::index::{Manifest, Manifests, Variant, decode, embedded, variants};
+#[cfg(feature = "layout")]
 use crate::layout::Layout;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -127,6 +128,7 @@ impl Client {
         digest(&reference.whole(), &published.digest)
     }
 
+    #[cfg(feature = "layout")]
     pub async fn publish(&self, reference: &Reference, layout: &Layout) -> Result<Digest, RegistryError> {
         let (client, auth) = self.writer(reference)?;
         client.store_auth_if_needed(reference.resolve_registry(), &auth).await;

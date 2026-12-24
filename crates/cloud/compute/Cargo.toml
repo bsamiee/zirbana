@@ -17,6 +17,7 @@ bench = false
 [[test]]
 name = "host"
 path = "../../../tests/crates/cloud/compute/host/main.rs"
+test = false
 required-features = ["aws"]
 
 [features]

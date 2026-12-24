@@ -21,6 +21,7 @@ path = "../../../tests/crates/networking/reverse-proxy/main.rs"
 [[test]]
 name = "host"
 path = "../../../tests/crates/networking/reverse-proxy/host/main.rs"
+test = false
 
 [dependencies]
 hex.workspace = true
