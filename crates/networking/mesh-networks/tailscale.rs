@@ -102,7 +102,7 @@ pub struct Tailnet {
 
 impl Tailnet {
     fn observe(Device { id, node_id, hostname, addresses, connected_to_control, advertised_routes, enabled_routes }: Device) -> Observation<Peer> {
-        let id = node_id.filter(|id| !id.is_empty()).unwrap_or(id);
+        let id = node_id.filter(|preferred| !preferred.is_empty()).unwrap_or(id);
         let routes = Routes { advertised: advertised_routes.unwrap_or_default(), enabled: enabled_routes.unwrap_or_default() };
         let peer = Peer { addresses, connected: connected_to_control, routes: Some(routes) };
         Observation { name: Some(hostname), ..Observation::new(&id, &id, None, peer.connected != Some(false), peer) }

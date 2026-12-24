@@ -137,7 +137,7 @@ impl ZoneClient {
                 let observed = combined(key, rows.clone()).or_else(|refused| {
                     let held = rows.clone().filter(|_| is_partial).filter_map(|row| row.observed.value.as_ref());
                     let replaced = held.clone().find(|found| !after.is_some_and(|set| found.is_part_of(set)));
-                    replaced.map(|found| Some(found.with_values(held.flat_map(|found| found.values().clone()).collect()))).ok_or(refused)
+                    replaced.map(|found| Some(found.with_values(held.flat_map(|set| set.values().clone()).collect()))).ok_or(refused)
                 })?;
                 let is_tagged = rows.clone().all(|row| row.is_owned_by(owner));
                 let is_managed = observed.as_ref().is_none_or(|found| Some(found) == prior || Some(found) == after && (resumed || is_tagged) || is_partial);

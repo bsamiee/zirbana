@@ -227,11 +227,9 @@ async fn a_change_interrupted_between_two_ttls_goes_on_over_its_own_addresses(#[
     let held = Authority(vec![addresses(600, &[moved])?, addresses(300, &["198.51.100.7"])?]);
     let zone = ZoneClient::open(Arc::new(held), "example.com", None).await?;
     let planned = zone.plan(SHOP, &[previous], slice::from_ref(&desired), resumed).await;
-    let remaining = planned.map(|plan| plan.changes().iter().map(|change| change.desired().cloned()).collect::<Vec<_>>());
-    match goes_on {
-        true => assert_eq!(remaining?, [Some(desired)], "{moved}"),
-        false => assert_matches!(remaining, Err(DnsError::Refused { .. }), "{moved}"),
-    }
+    let remaining = planned.map(|plan| plan.changes().iter().map(|change| change.desired().cloned()).collect::<Vec<_>>()).map_err(|error| error.to_string());
+    let foreign = || format!("{OWNER} A is refused: another owner holds it or changed it");
+    assert_eq!(remaining, goes_on.then(|| vec![Some(desired)]).ok_or_else(foreign), "{moved}");
     Ok(())
 }
 
