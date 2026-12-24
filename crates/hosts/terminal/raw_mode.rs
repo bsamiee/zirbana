@@ -66,7 +66,7 @@ impl Terminal {
             originals.insert(device.identity, Arc::downgrade(&saved));
             *original = Some(saved);
         }
-        guard.apply()?;
+        apply(&guard.held)?;
         Ok(guard)
     }
 }
@@ -84,22 +84,13 @@ impl Drop for RawGuard<'_> {
 
 impl RawGuard<'_> {
     pub async fn resized(&mut self) -> Result<Winsize, TerminalError> {
-        let mut known = self.size.take();
-        let [_, (output, _)] = &self.held;
-        let size = resized(&output.fd, &mut known, || self.apply()).await?;
-        self.size = known;
-        Ok(size)
+        let Self { held, size } = self;
+        let held = &*held;
+        let [_, (output, _)] = held;
+        resized(&output.fd, size, || apply(held)).await
     }
 
     pub fn restore(mut self) -> Result<(), TerminalError> { self.release() }
-
-    fn apply(&self) -> Result<(), TerminalError> {
-        self.held.iter().filter_map(|(device, original)| Some((device, original.as_deref()?))).try_for_each(|(device, original)| {
-            let mut raw = original.clone();
-            raw.make_raw();
-            device.set(&raw)
-        })
-    }
 
     fn release(&mut self) -> Result<(), TerminalError> {
         let mut originals = SAVED_SETTINGS.lock();
@@ -143,13 +134,21 @@ impl Device {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn apply(held: &[(&Device, Option<Arc<Termios>>)]) -> Result<(), TerminalError> {
+    held.iter().filter_map(|(device, original)| Some((device, original.as_deref()?))).try_for_each(|(device, original)| {
+        let mut raw = original.clone();
+        raw.make_raw();
+        device.set(&raw)
+    })
+}
+
 pub(crate) fn attributes(fd: impl AsFd) -> Result<Termios, TerminalError> { tcgetattr(fd).map_err(|source| Operation::Control("read terminal settings").failure(source)) }
 
 pub(crate) fn set(fd: impl AsFd, settings: &Termios) -> Result<(), TerminalError> {
     retry_on_intr(|| tcsetattr(&fd, OptionalActions::Now, settings)).map_err(|source| Operation::Control("set terminal mode").failure(source))
 }
 
-pub(crate) fn size(fd: impl AsFd) -> Result<Winsize, TerminalError> { tcgetwinsize(fd).map_err(|source| Operation::ReadSize.failure(source)) }
+pub(crate) fn size(fd: impl AsFd) -> Result<Winsize, TerminalError> { tcgetwinsize(fd).map_err(|source| Operation::Control("read terminal size").failure(source)) }
 
 pub(crate) async fn resized(terminal: impl AsFd, known: &mut Option<Winsize>, resuming: impl Fn() -> Result<(), TerminalError>) -> Result<Winsize, TerminalError> {
     let (mut changed, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);

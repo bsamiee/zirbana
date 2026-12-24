@@ -31,14 +31,16 @@ impl Cache {
         if let Some(held) = read().await? {
             return Ok(held);
         }
-        let writing = Lock::acquire_async(self.folder.with_added_extension("locks").join(key), Access::Exclusive).await?;
+        let lock = self.folder.with_added_extension("locks").join(key);
+        let writing = Lock::acquire_async(&lock, Access::Exclusive).await?;
         if let Some(held) = read().await? {
             return Ok(held);
         }
         let produced = produce().await?;
         let replacing = blocking(move || {
             let _writing = writing;
-            replacement::replace(&stored, 0o644, produced.as_slice()).map(|()| produced)
+            replacement::replace(&stored, 0o644, produced.as_slice())?;
+            existing(fs_err::remove_file(&lock)).map(|_| produced)
         });
         Ok(replacing.await?)
     }

@@ -1,7 +1,6 @@
 use core::iter;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::ErrorKind;
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use zirbana_filesystem::existing;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 
@@ -79,10 +79,7 @@ impl Lima {
     }
 
     pub async fn instance(&self, name: &str) -> Result<Option<Instance>, LimaError> {
-        let written = match fs_err::tokio::read(self.home.join(name).join("lima.yaml")).await {
-            Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(None),
-            read => read?,
-        };
+        let Some(written) = existing(fs_err::tokio::read(self.home.join(name).join("lima.yaml")).await)? else { return Ok(None) };
         if !fs_err::tokio::try_exists(&self.program).await? {
             return Err(LimaError::NotInstalled { instance: name.to_owned(), program: self.program.clone() });
         }

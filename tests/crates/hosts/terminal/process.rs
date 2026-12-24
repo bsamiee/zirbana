@@ -2,6 +2,7 @@ use core::error::Error;
 use core::future::pending;
 use core::time::Duration;
 
+use rstest::rstest;
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 use tokio::process::Command;
@@ -21,16 +22,19 @@ fn shell(script: &str) -> Command {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[rstest]
+#[case::leader_ignoring_the_signal("trap '' TERM; sleep 60 & echo $!; wait; sleep 60", 9)]
+#[case::descendant_ignoring_the_signal("(trap '' TERM; exec sleep 60) & echo $!; wait", 15)]
 #[tokio::test]
-async fn an_interrupted_group_ends_with_every_process_it_started() -> Result<(), Box<dyn Error>> {
+async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str, #[case] signal: i32) -> Result<(), Box<dyn Error>> {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let interrupted = async {
         sleep(GRACE).await;
         "cancelled"
     };
-    let mut command = shell("trap '' TERM; sleep 60 & echo $!; wait; sleep 60");
+    let mut command = shell(script);
     let output = Group::capture(&mut command, None, (&mut stdout, &mut stderr), GRACE, interrupted).await?;
-    assert_eq!((output.interruption, output.status), (Some("cancelled"), Some(ExitStatus::Signalled(9))));
+    assert_eq!((output.interruption, output.status), (Some("cancelled"), Some(ExitStatus::Signalled(signal))));
     let child = Pid::from_raw(str::from_utf8(&stdout)?.trim_ascii().parse()?).ok_or("the shell printed its child")?;
     let ended = async {
         while test_kill_process(child) != Err(Errno::SRCH) {

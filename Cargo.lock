@@ -10766,6 +10766,7 @@ dependencies = [
  "clap",
  "derive_more",
  "rlimit",
+ "rstest",
  "rustix",
  "serde",
  "sysexits",
