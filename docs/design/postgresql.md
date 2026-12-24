@@ -8,6 +8,8 @@ PostgreSQL requests provide an isolated database and roles, with selectable serv
 
 Bare requests get their own pinned server. Named services can serve databases with separate roles, settings and resource accounting. Self-hosted instances own storage and PgBouncer. Managed candidates include RDS, Cloud SQL, Azure Flexible Server, DigitalOcean Managed Databases, Neon and Supabase. Select version and settings from the installed catalog and observed support. Resolve required extensions and workload compatibility independently.
 
+Use `settings.idle_in_transaction_session_timeout` to change the one-minute idle transaction limit. [PostgreSQL](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT) accepts a duration such as `5min` or `0` to disable it. `limits.reservedConnections` defaults to one extra direct connection per database. `limits.tempFilePercent` assigns that database a percentage of free disk for temporary files. By default the databases share half the free space.
+
 | [INDEX] | [CONNECTION]          | [USE]                                                     |
 | :-----: | :-------------------- | :-------------------------------------------------------- |
 |  [01]   | `ZIRBANA_DB_URL`      | Session state, schema, direct clients and listen sessions |
@@ -29,7 +31,7 @@ Observe cluster identity alongside volume identity and server configuration befo
 
 ## [03]-[DECLARATIVE_SCHEMA]
 
-`schema` describes the wanted SQL objects. Evaluate the definition in a scratch database with matching engine, extensions, encoding, collation and relevant settings. Compare native catalogs with the live database. Model dependent views, functions, roles, grants and extension members before ordering DDL. For a hosted target, verify the API and SQL role support the same required features.
+SQL files under `structure.folder` describe the desired objects. `structure.allow` permits kinds of change such as `drop-column` across that database. Evaluate the definition in a scratch database with matching engine, extensions, encoding, collation and relevant settings. Compare native catalogs with the live database. Model dependent views, functions, roles, grants and extension members before ordering DDL. For a hosted target, verify the API and SQL role support the same required features.
 
 | [INDEX] | [CHANGE]             | [PLAN]                                                 |
 | :-----: | :------------------- | :----------------------------------------------------- |
@@ -40,7 +42,7 @@ Observe cluster identity alongside volume identity and server configuration befo
 |  [05]   | Lock or rewrite      | Name lock, anticipated wait, disk and maintenance need |
 |  [06]   | Drop or lossy change | Refuse loss without a retained copy and explicit scope |
 
-`schema.aliases` identifies previous names. A rename preserves database object identity when native SQL permits. Consumers of the old name need compatible expansion and later contraction, or the declared release interruption. `schema.backfill` records key ranges and restarts from committed progress. `schema.allow` names the object and permitted hazard. Drops wait for all active and retained releases referencing the objects. Rollback evaluates compatibility against the resulting schema and data.
+Planned rename mappings preserve object identity when native SQL permits. Consumers of an old name need a transition period or a declared interruption. Backfills resume from committed key ranges. Scope destructive changes to individual objects and wait until active and retained releases no longer use them. Rollback must account for the resulting schema and data.
 
 `structure.lockTimeout` bounds each lock wait. A long index build can keep running after it acquires its locks, up to the command deadline. Apply reads the live catalog under the operation's database claim. Each native transaction records the resulting state. A non-transactional statement uses the catalog to establish whether it finished. A retry recomputes the pending difference from native observations. A cancelled concurrent build can leave an invalid index, which is reported and retired or rebuilt as its own operation. The same definition can reconcile a database after a retained partial apply. [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html) · [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) · [Lock timeout](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT)
 

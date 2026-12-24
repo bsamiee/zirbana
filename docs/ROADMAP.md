@@ -88,7 +88,9 @@ Networks and edge. Extend `networking/mesh-networks`, `virtual-networks` and `ed
 
 ## [05]-[COMPANY_SERVICES]
 
-Events and money. In `messaging/webhooks` and `messaging/notifications`, verify incoming events, record delivery attempts and support signed replay, suppression, domain records, mail, SMS and push. Commit the intent with app data. On an unknown payment outcome, reconcile by supplier receipt before retrying. Connect catalog, meters, purchases and payouts in `billing/payments`. Keep local effects in captures or supplier test accounts.
+Recover a marketplace payment after the supplier accepts it and the reply is lost. In `billing/payments`, commit the purchase intent with app data. Match a retry or a delayed webhook to the same supplier receipt before paying the seller. Carry that identity into catalog charges, usage and refunds.
+
+Events and delivery. In `messaging/webhooks` and `messaging/notifications`, verify incoming events, record delivery attempts and support signed replay, suppression, domain records, mail, SMS and push. Keep local effects in captures or supplier test accounts. Redeliver a failed notification without repeating the purchase.
 
 Identity and access. Add directory, organization, SSO, SCIM, device credentials and expiring operator access in `security/identity` and `hosts/ssh`. Coordinate relationship changes in `security/authorization`, API keys, limits and metering in `security/api-keys`, and private issuers and partner mTLS in `networking/certificates`. Make revocation delay observable. Preserve account links, access history and suppression lists through supplier changes.
 
@@ -96,11 +98,11 @@ Traffic and policy. In `networking/reverse-proxy`, enforce limits, WAF rules and
 
 ## [06]-[FLEETS_AND_REGIONS]
 
-Execution. Add `containers/kubernetes` for existing and managed clusters and `containers/k3s` for installation over SSH. Adopt selected objects without taking ownership of their neighbors. Add Fargate, Cloud Run, Container Apps and App Platform in `cloud/compute`. Report the workload features each target can preserve.
+Move one image-backed process from SSH to an existing cluster in `containers/kubernetes`. Keep its database address, switch traffic after readiness and restore the original process if the handoff fails. Preserve neighboring objects during adoption and removal. Extend to managed clusters and install K3s over SSH in `containers/k3s`. Add Fargate, Cloud Run, Container Apps and App Platform in `cloud/compute`. Report the workload features each target can preserve.
 
 Capacity. Use `infrastructure/placement` and `deployment/machines` for autoscaling, wake on request, evacuation, host patching and reboot budgets. Include GPU drivers, partitioning, quota and handover through `hosts/machine`. Charge retained and idle capacity to its owner.
 
-Isolation. In `deployment` and `containers/sandboxes`, place cells and replicas within residency boundaries, route around lost regions and isolate untrusted code with controlled networking, pausing and pool reuse. State the failure and recovery limits for each data service.
+Isolation. In `deployment` and `containers/sandboxes`, place cells and replicas within residency boundaries, route around lost regions and isolate untrusted code with controlled networking, pausing and pool reuse. On regional loss, fence the previous writer before accepting ledger entries elsewhere. Report the last recovered transaction and reconcile missing entries before reopening the failed region.
 
 Devices and media. In `messaging/brokers` and `security/identity`, support MQTT, certificate rotation and staged fleet updates that halt on failure. In `messaging/jobs` and `networking/edge`, account for each upload, transcode, rendition and signed playback.
 
