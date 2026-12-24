@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::task::{JoinSet, yield_now};
 use uuid::{Uuid, uuid};
 use zirbana_accounts::ProviderError;
-use zirbana_backup::{Archive, ArchiveFormat, Repository, RepositoryError, Subject};
+use zirbana_backup::{Archive, ArchiveFormat, Repository, RepositoryError, S3, Subject};
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -139,7 +139,7 @@ impl Store {
         let bucket = Arc::new(Mutex::new(Bucket { writes: archives(held), fault: None, split: BLOCK }));
         let mut serving = JoinSet::new();
         serving.spawn(serve(listener, Arc::clone(&bucket)));
-        Ok(Self { bucket, file, repository: Repository::new(storage, "backups".into(), "production/".into(), format), _serving: serving })
+        Ok(Self { bucket, file, repository: Repository::new(Arc::new(S3 { storage, bucket: "backups".into() }), "production/".into(), format), _serving: serving })
     }
 
     async fn save(&self, fault: Option<Fault>) -> Result<Archive, RepositoryError> {

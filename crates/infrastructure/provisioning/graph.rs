@@ -122,6 +122,7 @@ pub struct Change<Address, Work = ()> {
     pub work: Work,
     pub dependencies: BTreeSet<Address> = BTreeSet::new(),
     pub after: BTreeSet<Address> = BTreeSet::new(),
+    pub part_of: Option<Address> = None,
     pub inputs: BTreeMap<String, Input<Address>> = BTreeMap::new(),
     pub outputs: BTreeMap<String, Output> = BTreeMap::new(),
     pub basis: Option<Uuid> = None,
@@ -136,7 +137,7 @@ pub struct Change<Address, Work = ()> {
 
 impl<Address: Ord, Work> Change<Address, Work> {
     #[must_use]
-    pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(self.inputs.values().map(|input| &input.producer)).collect() }
+    pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(&self.part_of).chain(self.inputs.values().map(|input| &input.producer)).collect() }
 }
 
 // --- [GRAPHS]

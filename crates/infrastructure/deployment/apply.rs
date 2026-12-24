@@ -14,7 +14,6 @@ use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
-use secrecy::ExposeSecret;
 use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -31,16 +30,14 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::Hosting;
+use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::{ChangeError, Event, Execution, Failure, Fault, Outputs, Run as Execute, Step};
 use zirbana_registry::PinnedImage;
+use zirbana_state::StateFailure;
 use zirbana_state::records::{Fingerprint, Revision};
-use zirbana_state::{Files, StateFailure, StateKey};
 
 use self::releases::AppRelease;
-use crate::accounts::Secrets;
-use crate::accounts::credentials::ROOT_KEY;
-use crate::host::paths::{Directory, EngineHome, Location};
-use crate::host::{Host, Run, store};
+use crate::host::{Host, Run};
 use crate::ingress::Ingress;
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, ReleaseSource};
 use crate::machines::connections::Connections;
@@ -53,7 +50,7 @@ use crate::release::Release;
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Claim, ClaimStore, DeploymentIdentity, Snapshot};
+use crate::state::{Claim, DeploymentIdentity, Snapshot};
 use crate::{Cancel, DeploymentError, storage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -80,6 +77,7 @@ struct Deploying<'run> {
     stop: CancellationToken,
     bound: NonZero<usize>,
     is_complete: bool,
+    refused: Vec<(Address, String)>,
     gateway: Option<Id<{ Kind::Machine }>>,
     routed_containers: BTreeSet<Id<{ Kind::Container }>>,
     desired: BTreeSet<String>,
@@ -89,23 +87,6 @@ struct Deploying<'run> {
     networks: Mutex<Networks>,
     ingress: OnceCell<Ingress<'run>>,
     checksums: OnceCell<Vec<u8>>,
-}
-
-// --- [SERVICES] ------------------------------------------------------------------------
-
-pub(crate) async fn environment_store(document: &Document, host: &Host, held: &Secrets) -> Result<ClaimStore, DeploymentError> {
-    let backend = &document.backend;
-    match &document.state {
-        None => Ok(ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), backend, None)),
-        Some(bucket) => {
-            let root = held
-                .names
-                .get(ROOT_KEY)
-                .and_then(|value| value.expose_secret().trim().parse::<StateKey>().ok())
-                .ok_or_else(|| DeploymentError::Unsupported { target: backend.clone(), reason: format!("{ROOT_KEY} must contain a post-quantum age identity to open the state bucket") })?;
-            Ok(ClaimStore::new(store(bucket, &held.names).await?, backend, Some(root)))
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -172,23 +153,35 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
     let inventory = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
     let facts = |name: &Name| inventory.machines.get(name).and_then(|machine| machine.host.as_ref());
     let mut hosts = named.machines.iter().map(|machine| (machine.id.name(), hosts::Host::new(machine, machines.remove(machine.id.name()), facts(machine.id.name())))).collect::<BTreeMap<_, _>>();
-    for instance in &placement.resources.instances {
+    let topology = Topology { backend: &document.backend, environment: named, accounts: &operator.accounts };
+    let state = claim.state();
+    let unread = inventory.unresolved().filter_map(|(subject, reason)| Some((subject?, reason)));
+    let moved = placement.resources.instances.iter().filter_map(|instance| {
+        let on = instance.placed.machine()?;
+        let prior = state.contents.volumes.get(instance.name()).filter(|prior| *prior != on.name())?;
+        Some((instance.address(), format!("{} holds data on {prior}. Moving it to {on} requires a volume transfer", instance.name())))
+    });
+    let owned = placement.resources.instances.iter().map(|instance| {
+        let engine = if let Hosting::Machine { engine, .. } = instance.placed.hosting { engine } else { ServiceEngine::Postgres };
+        (instance, engine)
+    });
+    let (_, misplaced) = state.contents.record.clone().place(owned);
+    let invalid = placement.resources.instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, &state).err()?)));
+    let failed = misplaced.into_iter().map(|(owner, error)| (owner, error.into())).chain(invalid).chain(topology.unattachable());
+    let mut refused = unread.chain(moved).chain(failed.map(|(owner, error): (_, DeploymentError)| (owner, std::error::Report::new(error).to_string()))).collect::<Vec<_>>();
+    let is_accepted = |address: &Address| refused.iter().all(|(refused, _)| refused != address);
+    for instance in placement.resources.instances.iter().filter(|instance| is_accepted(&instance.address())) {
         let Hosting::Machine { engine, on } = &instance.placed.hosting else { continue };
-        if let Some(prior) = claim.state().contents.volumes.get(instance.name()).filter(|prior| *prior != on.name()) {
-            let reason = format!("{} holds data on {prior}. Moving it to {on} requires a volume transfer", instance.name());
-            return Err(DeploymentError::Unsupported { target: named.id.name().clone(), reason });
-        }
         let host = hosts.get_mut(on.name()).ok_or_else(|| DeploymentError::Unplaced { environment: on.name().clone() })?;
         host.target.instances.push(zirbana_placement::services::Instance { placed: *engine, ..instance.clone() });
     }
-    for container in &placement.resources.containers {
+    for container in placement.resources.containers.iter().filter(|container| is_accepted(&(&container.id).into())) {
         let host = hosts.get_mut(container.on.name()).ok_or_else(|| DeploymentError::Unplaced { environment: container.on.name().clone() })?;
         host.target.containers.push(zirbana::container::Container { on: (), ..container.clone() });
     }
     let intended = Intended::new(document, named, &placement, plan, &images, &captured, &claim.state())?;
     let (release, operation) = intended.begin(&authenticated, (input, inventory), (source, execution), &operator.held.names, claim).await?;
-    let topology = Topology { backend: &document.backend, environment: named, accounts: &operator.accounts };
-    topology.preflight()?;
+    refused.extend(release.unsettled.iter().cloned());
     let runs = |app: &Id<{ Kind::App }>| {
         placement.processes.iter().filter(|placed| placed.process.app == *app).flat_map(|placed| placed.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>()
     };
@@ -207,7 +200,8 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
         connections: operator.connections(named),
         stop: CancellationToken::new(),
         bound: run.parallel,
-        is_complete: placement.refused.is_empty() && !inventory.partial(),
+        is_complete: placement.refused.is_empty() && !inventory.partial() && refused.is_empty(),
+        refused,
         gateway: crate::ingress::owner(named, &placement, &claim.state())?,
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
         desired: BTreeSet::new(),
@@ -260,7 +254,7 @@ fn reported(address: &Address, event: &Event<'_, Address, DeploymentError>) {
 // --- [CHANGES]
 
 impl Deploying<'_> {
-    async fn perform(&self, step: &Step<'_, Address>, refusal: Option<String>) -> Result<Outputs, DeploymentError> {
+    async fn perform(&self, step: &Step<'_, Address, DeploymentError>, refusal: Option<String>) -> Result<Outputs, DeploymentError> {
         if let Some(reason) = refusal {
             return Err(DeploymentError::Reported(reason));
         }
@@ -297,7 +291,7 @@ impl Deploying<'_> {
             [Segment::Machine(name)] => self.allocate(name, &run).await,
             [Segment::Machine(name), Segment::Forwarding] => self.forward(name, &run).await,
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name, &run))).await?,
-            [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name))).await?,
+            [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
             [Segment::Machine(name), Segment::Release] => step.bounded(Box::pin(self.finish_containers(name))).await?,
             [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
@@ -309,15 +303,12 @@ impl Deploying<'_> {
             [Segment::App(_) | Segment::Container(_), Segment::Ingress] => step.bounded(self.publish(&address.parent().unwrap_or_else(|| address.clone()))).await?,
             [Segment::App(name), Segment::Release] => self.release_app(name, step.incomplete().into_iter().cloned().collect()).await,
             [Segment::Route(host)] => step.bounded(self.announce(host, expected(Kind::Route).unwrap_or_default())).await?,
-            _ => self.reconciled(address),
+            _ => Ok(()),
         }
         .map(|()| Outputs::default())
     }
 
-    fn withheld(&self) -> impl Iterator<Item = (Address, String)> {
-        let unread = self.plan.inventory().into_iter().flat_map(crate::inventory::Inventory::unresolved).filter_map(|(subject, reason)| Some((subject?, reason)));
-        unread.filter(|(subject, _)| !matches!(subject.segments(), [Segment::Environment(_), ..])).chain(self.release.unsettled.iter().cloned())
-    }
+    fn withheld(&self) -> impl Iterator<Item = (Address, String)> { self.refused.iter().filter(|(subject, _)| !matches!(subject.segments(), [Segment::Environment(_), ..])).cloned() }
 
     async fn recover(&self, execution: &mut Execution<Address, DeploymentError>) {
         let within = Duration::from(Ready::within());
@@ -432,18 +423,14 @@ impl<'run> Intended<'run> {
             let name = instance.name();
             let location = match &instance.placed.hosting {
                 Hosting::Machine { engine, on } => {
-                    let requested = instance.postgres_installation().map_err(crate::services::postgres::invalid(name))?;
-                    let stored = state.contents.record.instances.get(name).and_then(|held| held.postgres.as_deref());
-                    let installation =
-                        requested.map(|requested| if stored.is_some() { requested.preserving(stored) } else { Ok(requested) }).transpose().map_err(crate::services::postgres::invalid(name))?;
-                    let image = installation.map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
+                    let image = installed(instance, state).ok().flatten().map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
                     Some((engine, on, crate::containers::pinned(&image).reference))
                 }
                 Hosting::Provider(_) => None,
             };
-            Ok::<_, DeploymentError>((name, instance.placed.major, location, inventory.and_then(|inventory| inventory.managed.get(name)).map(crate::hosted::Change::configuration)))
+            (name, instance.placed.major, location, inventory.and_then(|inventory| inventory.managed.get(name)).map(crate::hosted::Change::configuration))
         });
-        let services = serde_json::to_value(services.collect::<Result<Vec<_>, _>>()?)?;
+        let services = serde_json::to_value(services.collect::<Vec<_>>())?;
         let containers = placement.resources.containers.iter().filter_map(|container| Some((container.id.to_string(), images.get(&container.image)?.digest.to_string())));
         let images = images.iter().map(|(reference, image)| (reference.to_string(), image.digest.to_string())).collect();
         Ok(Self { document, named, placement, services, schemas: captured.digests().collect(), images, containers: containers.collect() })
@@ -471,7 +458,7 @@ impl<'run> Intended<'run> {
             .update(|state| {
                 state.contents.declared = Some(Box::new(state.contents.declaration(state.journal(), named)));
                 let release = Release::new((document, named), host, &placement.processes, &intent, names, state, built)?;
-                state.contents.record = core::mem::take(&mut state.contents.record).place(owned)?;
+                state.contents.record = core::mem::take(&mut state.contents.record).place(owned).0;
                 let operation = release.begin(state, source, Timestamp::now())?;
                 state.execution = execution;
                 let guard = self.guard(state, &BTreeMap::new())?;
@@ -492,4 +479,11 @@ impl<'run> Intended<'run> {
         let inputs = serde_json::to_value((&guarded, (&held.servers, &held.hosts, &held.volumes, &held.record)))?;
         state.fingerprint(&inputs)
     }
+}
+
+fn installed(instance: &zirbana_placement::services::Instance<zirbana_placement::services::InstancePlacement>, state: &Snapshot) -> Result<Option<Installation>, DeploymentError> {
+    let stored = state.contents.record.instances.get(instance.name()).and_then(|held| held.postgres.as_deref());
+    let requested = instance.placed.machine().and_then(|_| instance.postgres_installation().transpose()).transpose();
+    let installation = requested.and_then(|requested| requested.map(|requested| if stored.is_some() { requested.preserving(stored) } else { Ok(requested) }).transpose());
+    installation.map_err(crate::services::postgres::invalid(instance.name()))
 }

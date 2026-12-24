@@ -12,7 +12,7 @@ use nonempty_collections::NEBTreeSet;
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout_at};
 use zirbana::environment::Environment;
-use zirbana::errors::grouped;
+use zirbana::errors::{Subject, grouped};
 use zirbana::names::{Domain, Name};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
@@ -117,21 +117,22 @@ pub(crate) struct Ingress<'deployment> {
 
 // --- [PLANNING]
 
-pub(crate) fn preflight(environment: &Environment, placement: &Placement) -> Result<(), DeploymentError> {
-    let Some(owner) = placement.ingress.as_ref() else {
-        return placement.routes.is_empty().then_some(()).ok_or_else(|| refused(environment.id.name(), "no ingress gateway has been assigned"));
-    };
-    environment.machines.iter().any(|machine| machine.id == *owner).ok_or_else(|| refused(owner.name(), "the ingress machine is absent from the environment"))?;
-    let reachable = |machine: &Id<{ Kind::Machine }>| machine == owner || placement.path(owner, machine).is_some();
-    placement.routes.iter().try_for_each(|route| {
+pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> Vec<(Subject, DeploymentError)> {
+    let owner = placement.ingress.as_ref().filter(|owner| environment.machines.iter().any(|machine| machine.id == **owner));
+    let refused = |route: &AddressedRoute| {
+        let reachable = |machine: &Id<{ Kind::Machine }>| owner.is_some_and(|owner| machine == owner || placement.path(owner, machine).is_some());
         let placed = match &route.route.target {
+            Target::Identity => return Some((Subject::from(&environment.id), refused(environment.id.name(), "identity service routes require a deployed directory"))),
             Target::Declared(address) if address.kind() == Kind::Container =>
                 placement.resources.containers.iter().find(|container| Address::from(&container.id) == *address).is_some_and(|container| reachable(&container.on)),
             Target::Declared(address) => placement.processes.iter().find(|run| Address::from(&run.process) == *address).is_some_and(|run| run.on.iter().all(|(machine, _)| reachable(machine))),
-            Target::Identity => return Err(refused(owner.name(), "identity service routes require a deployed directory")),
         };
-        placed.ok_or_else(|| refused(owner.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.zone.domain)))
-    })
+        let subject = if let Target::Declared(address) = &route.route.target { address.segments().first().cloned() } else { None };
+        let reason =
+            owner.map_or_else(|| "no ingress gateway has been assigned".to_owned(), |_| format!("no durable private network from the ingress machine to all backends of {}", route.address.fqdn));
+        (!placed).then_some((Address::from(subject?).into(), refused(owner.map_or_else(|| environment.id.name(), Id::name), reason)))
+    };
+    placement.routes.iter().filter_map(refused).collect()
 }
 
 pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&AddressedRoute>> {

@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
 use zirbana::errors::grouped;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
@@ -27,32 +28,27 @@ use crate::state::{Claim, Snapshot};
 pub(crate) async fn reconcile(
     services: &Services<'_>,
     (docker, record): (&Docker, &Record),
-    definition @ (_, instances): (&Document, &[Instance]),
+    definition: (&Document, &[Instance]),
     scope @ (_, assigned): (Revision, Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>),
     retires: bool,
     claim: &Claim,
+    settled: impl Fn(&Address, Result<(), DeploymentError>),
 ) -> Result<Vec<(Address, DeploymentError)>, DeploymentError> {
-    let (created, mut failures) = services.reconcile(docker, record, retires, async |instance, created| intend(definition, (instance, created), scope, claim).await).await?;
-    let state = claim.state();
-    let pending = state.journal().unsettled().filter_map(|(id, operation)| match (&id.target, id.action) {
-        (OperationTarget::DatabaseSeed { instance, database }, OperationAction::Create)
-            if operation.machine() == assigned.map(|(_, machine)| machine)
-                && instances.iter().any(|held| held.name() == instance)
-                && (failures.is_empty() || created.contains(&(instance.clone(), database.clone()))) =>
-        {
-            let owner = latest_tasks(operation, instance).ok().flatten().and_then(|tasks| tasks.first().map(|task| task.app.name().clone()));
-            Some((id.clone(), owner.unwrap_or_else(|| instance.clone())))
-        }
-        _ => None,
-    });
-    let pending = pending.collect::<Vec<_>>();
-    for (id, app) in pending {
-        match repair(docker, services.project, claim, &id).await {
-            Err(error @ DeploymentError::Store(_)) => return Err(error),
-            repaired => failures.extend(repaired.err().map(|error| (Segment::App(app).into(), error))),
-        }
-    }
-    Ok(failures)
+    let seeded = async |instance: &Name, database: &str| {
+        let target = OperationTarget::DatabaseSeed { instance: instance.clone(), database: database.to_owned() };
+        let state = claim.state();
+        let pending = state.journal().unsettled_for(&target, OperationAction::Create).filter(|(_, held)| held.machine() == assigned.map(|(_, machine)| machine));
+        OptionFuture::from(pending.map(|(id, _)| repair(docker, services.project, claim, id))).await.transpose().map(drop)
+    };
+    let intended = async |instance: &Name, created: &BTreeSet<String>| intend(definition, (instance, created), scope, claim).await;
+    let finished = async |(instance, database): (&Name, &str), owner: &Address, result: Result<(), DeploymentError>| {
+        let result = match result {
+            Ok(()) => seeded(instance, database).await,
+            failed => failed,
+        };
+        settled(owner, result);
+    };
+    services.reconcile(docker, record, retires, intended, finished).await
 }
 
 async fn intend(

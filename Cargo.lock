@@ -5572,6 +5572,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "httparse",
  "hyper",
  "itertools 0.15.0",
  "md-5",
@@ -9634,6 +9635,7 @@ dependencies = [
  "google-cloud-compute-v1",
  "google-cloud-gax",
  "google-cloud-sql-v1",
+ "http",
  "httpdate",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -9652,6 +9654,7 @@ dependencies = [
 name = "zirbana-backup"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-lc-rs",
  "aws-sdk-s3",
  "derive_more",
@@ -9664,6 +9667,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 1.1.1",
+ "object_store",
  "rstest",
  "serde",
  "serde_json",
@@ -9807,6 +9811,8 @@ dependencies = [
  "url",
  "uuid",
  "zirbana",
+ "zirbana-accounts",
+ "zirbana-backup",
  "zirbana-bindings",
  "zirbana-build",
  "zirbana-configuration",

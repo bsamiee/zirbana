@@ -9,8 +9,7 @@ use std::{io, thread};
 
 use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
-use object_store::aws::AmazonS3;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task;
@@ -25,7 +24,6 @@ use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
 use zirbana_state::Holder;
 
-use crate::accounts::credentials::Secret;
 use crate::host::paths::{EngineHome, Location};
 use crate::state::Claim;
 use crate::{Cancel, DeploymentError, Operation};
@@ -214,23 +212,6 @@ impl Run {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) async fn store(bucket: &zirbana::provider::Store, held: &std::collections::BTreeMap<String, SecretString>) -> Result<AmazonS3, DeploymentError> {
-    let secret = Secret::from(bucket);
-    let credentials = secret
-        .variables()
-        .chain(secret.ancillary_variables())
-        .filter_map(|variable| {
-            let value = held
-                .get(variable.as_ref())
-                .filter(|value| !value.expose_secret().is_empty())
-                .cloned()
-                .or_else(|| std::env::var(variable.as_ref()).ok().filter(|value| !value.is_empty()).map(SecretString::from))?;
-            Some((variable.into_owned(), value))
-        })
-        .collect();
-    crate::accounts::Accounts::new(&credentials, true).state_bucket(bucket).await
-}
 
 #[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }

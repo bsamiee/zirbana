@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::Serialize;
 use sqlx::types::Json;
 use sqlx::{Connection, FromRow, PgConnection};
@@ -30,21 +29,25 @@ pub struct ExtensionChange {
 // --- [OBSERVATION]
 
 impl Server<'_> {
-    pub(crate) async fn extension_changes(&self, databases: &[DatabaseSpec<'_>], held: &BTreeMap<String, Database>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, NEVec<PostgresError>> {
+    pub(crate) async fn extension_changes(
+        &self,
+        databases: &[DatabaseSpec<'_>],
+        held: &BTreeMap<String, Database>,
+    ) -> Result<(BTreeMap<String, Vec<ExtensionChange>>, Vec<(String, PostgresError)>), PostgresError> {
         let wanted = databases.iter().filter(|database| !database.extensions.is_empty()).collect::<Vec<_>>();
         if wanted.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(Default::default());
         }
         let changes = self.endpoints.with_session(self.endpoints.database, async |connection| {
             let mut outcomes = Vec::with_capacity(wanted.len());
             for DatabaseSpec { name, extensions, settings, .. } in wanted {
                 let installed = held.get(*name).map_or(const { &BTreeMap::new() }, |database| &database.extensions);
-                outcomes.push(changes(&mut *connection, name, extensions, &paths(settings), installed).await.map(|changes| ((*name).to_owned(), changes)));
+                let changes = changes(&mut *connection, name, extensions, &paths(settings), installed).await;
+                outcomes.push(changes.map(|changes| ((*name).to_owned(), changes)).map_err(|failure| ((*name).to_owned(), failure)));
             }
             Ok(outcomes)
         });
-        let (changes, failures): (_, Vec<_>) = changes.await?.into_iter().partition_result();
-        NEVec::try_from_vec(failures).map_or(Ok(changes), Err)
+        Ok(changes.await?.into_iter().partition_result())
     }
 }
 

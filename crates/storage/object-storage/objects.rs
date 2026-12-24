@@ -43,11 +43,18 @@ impl ObjectStorage {
     }
 
     pub async fn delete_objects(&self, bucket: &str, objects: &[ObjectVersion], concurrency: NonZero<usize>) -> Vec<ProviderError> {
-        let batches = stream::iter(objects.chunks(DELETE_LIMIT)).map(async |batch| match self.delete_batch(bucket, batch).await {
-            Err(error) if is_unsupported(&error) => stream::iter(batch).filter_map(|object| self.delete_object(bucket, object)).collect().await,
+        let batches = objects.chunks(DELETE_LIMIT).map(|batch| self.delete_each(bucket, batch)).collect::<Vec<_>>();
+        stream::iter(batches).buffered(concurrency.get()).flat_map(stream::iter).collect().await
+    }
+
+    async fn delete_each(&self, bucket: &str, objects: &[ObjectVersion]) -> Vec<ProviderError> {
+        match self.delete_batch(bucket, objects).await {
+            Err(error) if is_unsupported(&error) => {
+                let single = objects.iter().map(|object| self.delete_object(bucket, object)).collect::<Vec<_>>();
+                stream::iter(single).filter_map(core::convert::identity).collect().await
+            }
             outcome => outcome.unwrap_or_else(|error| vec![error]),
-        });
-        batches.buffered(concurrency.get()).flat_map(stream::iter).collect().await
+        }
     }
 
     async fn delete_object(&self, bucket: &str, ObjectVersion { key, version }: &ObjectVersion) -> Option<ProviderError> {

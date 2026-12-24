@@ -81,6 +81,7 @@ Graphs hold one change per address. Give a part its own address when something e
 - `Change::work` states what a change orders, in any `Serialize` type. The review prints it, the record keeps it and the running change receives it
 - `Change::inputs` names outputs of earlier changes that complete the work, such as a generated password
 - `Change::after` names changes that finish first, whatever their result. `Step::incomplete` lists those that did not complete
+- `Change::part_of` names a larger change that completes this one while it runs, such as a server that prepares each of its databases
 - `Graph::new` takes the changes and the records of what already stands
 - Unknown producers, mismatched output types and cycles are refused, and so is removal or replacement of a protected address
 - Removals wait for the changes that stop using them. One that would strand a consumer is refused
@@ -96,6 +97,7 @@ Every change starts once the changes it needs are done. A failure withholds its 
 - Plans, events and debug output leave out the value of a secret
 - `Change::scope` names the supplier account or host a change works in. No scope means this computer
 - `Run::limit` bounds the changes at work in each scope, and `limits` holds exceptions
+- `Step::settle_part` completes or fails one part. A part that its change leaves open runs by itself afterwards, or is withheld when the change failed
 - `Step::idle` waits for something else to finish. It gives up its place in the scope while it waits
 - `Step::bounded` keeps the place, for work that can be dropped when the run stops or the time of the change ends
 - `Change::within` limits how long one change waits

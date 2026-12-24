@@ -3,7 +3,7 @@ use core::time::Duration;
 
 use async_trait::async_trait;
 use futures::{Stream, stream};
-use google_cloud_auth::credentials::{self, Credentials, external_account, service_account};
+use google_cloud_auth::credentials::{self, CacheableResource, Credentials, external_account, service_account};
 use google_cloud_gax::client_builder::ClientBuilder;
 use google_cloud_gax::client_builder::internal::ClientFactory;
 use google_cloud_gax::error::rpc::Code;
@@ -11,6 +11,7 @@ use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_gax::paginator::internal::PageableResponse;
 use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicyExt};
 use reqwest::StatusCode;
+use reqwest::header::AUTHORIZATION;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::Cache;
@@ -53,6 +54,16 @@ impl Client {
         }
         .map(|credentials| Self { credentials, cache: Cache::default() })
         .map_err(ProviderError::sdk(Provider::Google, "build credential"))
+    }
+
+    pub async fn token(&self) -> Result<String, ProviderError> {
+        const AUTHORIZE: &str = "issue an access token";
+        let issued = self.credentials.headers(http::Extensions::new()).await.map_err(ProviderError::sdk(Provider::Google, AUTHORIZE))?;
+        let bearer = match &issued {
+            CacheableResource::New { data, .. } => data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")),
+            CacheableResource::NotModified => None,
+        };
+        bearer.map(str::to_owned).ok_or_else(|| ProviderError::sdk(Provider::Google, AUTHORIZE)("the credential gave no bearer token"))
     }
 
     pub async fn open<F, T>(&self, builder: ClientBuilder<F, Credentials>) -> Result<T, ProviderError>

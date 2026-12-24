@@ -2,10 +2,12 @@ use core::error::Error;
 use core::fmt::{self, Debug, Display};
 use core::num::NonZero;
 use core::ops::ControlFlow;
+use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 
 use futures::StreamExt;
-use futures::future::{BoxFuture, join, join_all};
+use futures::future::{BoxFuture, join, join_all, select};
 use futures::stream::FuturesUnordered;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -158,30 +160,33 @@ pub struct Execution<Address, E> {
     pub withheld: BTreeMap<Address, BTreeSet<Address>>,
 }
 
-struct Scheduler<'run, Address> {
+type Part<E> = SetOnce<Mutex<Option<Result<Outputs, E>>>>;
+
+struct Scheduler<'run, Address, E> {
     stop: &'run CancellationToken,
     ledger: Option<&'run dyn Ledger<Address>>,
     #[cfg_attr(not(feature = "suppliers"), expect(dead_code, reason = "supplier calls alone submit"))]
     submitted: &'run (dyn Fn(&Address, Option<&str>) + Send + Sync),
     places: BTreeMap<&'run Option<String>, Semaphore>,
     finished: BTreeMap<&'run Address, SetOnce<Option<Outputs>>>,
+    parts: BTreeMap<&'run Address, Part<E>>,
 }
 
 #[derive(derive_more::Debug)]
 #[debug(bound(Address: Debug))]
-pub struct Step<'run, Address> {
+pub struct Step<'run, Address, E> {
     pub change: &'run Change<Address>,
     pub request: Request<Address>,
     pub(crate) standing: Option<Request<Address>>,
     #[debug(skip)]
-    scheduler: &'run Scheduler<'run, Address>,
+    scheduler: &'run Scheduler<'run, Address, E>,
     pub(crate) deadline: Option<Instant>,
     permit: Option<SemaphorePermit<'run>>,
     #[cfg(feature = "suppliers")]
     pub(crate) calls: crate::supplier::Calls,
 }
 
-impl<Address: Clone + Ord> Step<'_, Address> {
+impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     pub fn input<T: DeserializeOwned>(&self, name: &str) -> Result<T, ChangeError<Address>> {
         let value = self.request.inputs.values.get(name).ok_or_else(|| self.missing(name))?;
         serde_path_to_error::deserialize(value).map_err(|source| self.refused(Fault::unusable(name, source)))
@@ -195,6 +200,12 @@ impl<Address: Clone + Ord> Step<'_, Address> {
     pub fn incomplete(&self) -> BTreeSet<&Address> {
         let has_outputs = |earlier: &&Address| self.scheduler.finished.get(earlier).and_then(SetOnce::get).is_none_or(Option::is_some);
         self.change.after.iter().filter(|earlier| !has_outputs(earlier)).collect()
+    }
+
+    pub fn settle_part(&self, part: &Address, result: Result<Outputs, E>) {
+        if let Some(settled) = self.scheduler.parts.get(part) {
+            drop(settled.set(Mutex::new(Some(result))));
+        }
     }
 
     pub async fn idle<T>(&mut self, waiting: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
@@ -239,7 +250,7 @@ impl<Address: Clone + Ord> Step<'_, Address> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Work> {
-    pub async fn execute<E>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
+    pub async fn execute<E>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address, E>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
         let split = |change: Change<Address, Work>| {
             let work = change.work;
             (Change { work: (), ..change }, work)
@@ -255,19 +266,25 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
             submitted: &submitted,
             places: changes.iter().map(|Change { scope, .. }| (scope, places(scope))).collect(),
             finished: changes.iter().map(|change| (&change.address, SetOnce::new())).collect(),
+            parts: changes.iter().filter(|change| change.part_of.is_some()).map(|change| (&change.address, SetOnce::new())).collect(),
         };
         let perform = async |change: &Change<Address>, work: Work| {
-            let waiting = change.needs().into_iter().map(async |needed| scheduler.finished.get(needed)?.wait().await.is_none().then(|| needed.clone()));
+            let whole = change.part_of.as_ref();
+            let waiting = change.needs().into_iter().filter(|needed| Some(*needed) != whole).map(async |needed| scheduler.finished.get(needed)?.wait().await.is_none().then(|| needed.clone()));
             let earlier = change.after.iter().filter_map(|earlier| scheduler.finished.get(earlier)).map(SetOnce::wait);
             let (needs, _) = join(join_all(waiting), join_all(earlier)).await;
             let needs = needs.into_iter().flatten().collect::<BTreeSet<_>>();
             needs.is_empty().ok_or(Either::Right(needs))?;
-            let (mut step, resumed) = match scheduler.prepare(change, &work).await.map_err(|error| Either::Left(error.into()))? {
+            let settled = scheduler.part(change).await.map_err(Either::Right)?;
+            let (mut step, resumed) = match scheduler.prepare(change, &work, settled.is_some()).await.map_err(|error| Either::Left(error.into()))? {
                 ControlFlow::Continue(prepared) => prepared,
                 ControlFlow::Break(applied) => return applied.ok_or(Either::Right(BTreeSet::new())),
             };
             report(&change.address, Event::Started { request: step.request.id, resumed });
-            let result = apply(&mut step, work).await;
+            let result = match settled {
+                Some(settled) => settled,
+                None => apply(&mut step, work).await,
+            };
             step.conclude(result, describe).await.map_err(Either::Left)
         };
         let executing = changes.iter().zip(works).map(async |(change, work)| {
@@ -289,8 +306,23 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
     }
 }
 
-impl<Address: Clone + Ord> Scheduler<'_, Address> {
-    async fn prepare<'step>(&'step self, change: &'step Change<Address>, work: &impl Serialize) -> Result<ControlFlow<Option<Outputs>, (Step<'step, Address>, bool)>, ChangeError<Address>> {
+impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
+    async fn part(&self, change: &Change<Address>) -> Result<Option<Result<Outputs, E>>, BTreeSet<Address>> {
+        let Some((whole, part, ended)) = change.part_of.as_ref().and_then(|whole| Some((whole, self.parts.get(&change.address)?, self.finished.get(whole)?))) else { return Ok(None) };
+        _ = select(pin!(part.wait()), pin!(ended.wait())).await;
+        match (part.get(), ended.get()) {
+            (Some(settled), _) => Ok(settled.lock().unwrap_or_else(PoisonError::into_inner).take()),
+            (None, Some(Some(_))) => Ok(None),
+            (None, _) => Err(BTreeSet::from([whole.clone()])),
+        }
+    }
+
+    async fn prepare<'step>(
+        &'step self,
+        change: &'step Change<Address>,
+        work: &impl Serialize,
+        is_done: bool,
+    ) -> Result<ControlFlow<Option<Outputs>, (Step<'step, Address, E>, bool)>, ChangeError<Address>> {
         let refused = |(request, fault)| ChangeError { address: change.address.clone(), request, fault };
         let permit = self.place(change).await;
         let work = serde_json::to_value(work).map_err(|source| refused((None, Fault::unusable("work", source))))?;
@@ -307,7 +339,7 @@ impl<Address: Clone + Ord> Scheduler<'_, Address> {
         }
         let resumed = held.is_some();
         let (id, at, receipt) = held.map_or_else(|| (Uuid::new_v4(), Timestamp::now(), None), |held| (held.id, held.at, held.receipt.clone()));
-        if self.stop.is_cancelled() && receipt.is_none() {
+        if self.stop.is_cancelled() && receipt.is_none() && !is_done {
             return Ok(ControlFlow::Break(None));
         }
         let Change { action, scope, protected, basis, .. } = change;
@@ -329,8 +361,8 @@ impl<Address: Clone + Ord> Scheduler<'_, Address> {
     async fn place(&self, change: &Change<Address>) -> Option<SemaphorePermit<'_>> { self.places.get(&change.scope)?.acquire().await.ok() }
 }
 
-impl<Address: Clone + Ord> Step<'_, Address> {
-    async fn conclude<E>(mut self, result: Result<Outputs, E>, describe: Option<fn(&E) -> String>) -> Result<Outputs, Failure<Address, E>> {
+impl<Address: Clone + Ord, E> Step<'_, Address, E> {
+    async fn conclude(mut self, result: Result<Outputs, E>, describe: Option<fn(&E) -> String>) -> Result<Outputs, Failure<Address, E>> {
         let result = result.map_err(Failure::Effect).and_then(|outputs| match self.change.outputs.keys().find(|name| outputs.get(name).is_none()) {
             Some(name) => Err(self.missing(name).into()),
             None => Ok(outputs),

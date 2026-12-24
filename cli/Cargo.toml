@@ -65,7 +65,7 @@ http.workspace = true
 jsonrpsee-types.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-object_store = { workspace = true, features = ["aws"] }
+object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
 oci-client.workspace = true
 oci-spec.workspace = true
 plist.workspace = true
@@ -90,6 +90,8 @@ tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["std"] }
+zirbana-accounts.workspace = true
+zirbana-backup.workspace = true
 zirbana-bindings.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true
@@ -109,7 +111,7 @@ zirbana-reverse-proxy.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true
-zirbana-state.workspace = true
+zirbana-state = { workspace = true, features = ["postgres"] }
 zirbana-valkey.workspace = true
 
 [lints]

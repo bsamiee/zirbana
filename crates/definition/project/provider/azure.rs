@@ -66,7 +66,7 @@ pub struct Zone {
 }
 
 #[record]
-#[schemars(rename = "azure.Blob", description = "Existing Azure Blob Storage container for remote state.")]
+#[schemars(rename = "azure.Blob", description = "Existing Azure Blob Storage container. A token stated in `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`.")]
 pub struct Blob {
     #[schemars(description = "Storage account name.")]
     pub account: String,

@@ -97,10 +97,23 @@ impl Client {
         }
     }
 
+    pub async fn token(&self, scope: &str) -> Result<String, ProviderError> {
+        self.0.credential.get_token(&[scope], None).await.map(|issued| issued.token.secret().to_owned()).map_err(ProviderError::sdk(PROVIDER, "issue an access token"))
+    }
+
+    #[must_use]
+    pub fn blob_endpoint(&self, account: &str) -> String {
+        let cloud = match self.0.endpoint.host_str().and_then(|host| host.strip_prefix("management.")) {
+            None | Some("azure.com") => "windows.net",
+            Some(cloud) => cloud,
+        };
+        format!("https://{account}.blob.core.{cloud}")
+    }
+
     async fn request(&self, method: reqwest::Method, url: Url) -> Result<RequestBuilder, ProviderError> {
         let url = self.resolve_url(url)?;
-        let token = self.0.credential.get_token(&[&self.0.scope], None).await.map_err(ProviderError::sdk(PROVIDER, "authorize the request"))?;
-        Ok(self.0.api.at(method, url).bearer_auth(token.token.secret()))
+        let token = self.token(&self.0.scope).await?;
+        Ok(self.0.api.at(method, url).bearer_auth(token))
     }
 
     // --- [QUERIES]

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use zirbana_postgres::databases::{DatabaseRefusal, ServerPlan};
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseSpec, ServerSpec};
@@ -24,3 +25,5 @@ pub(super) const fn spec<'request>(databases: &'request [DatabaseSpec<'request>]
 pub(super) fn server(max_connections: u32) -> LiveState { LiveState { max_connections, reserved_connections: 3, open_files: Some(1_000), free_bytes: Some(FREE), ..LiveState::default() } }
 
 pub(super) fn files(entries: &[(&str, &str)]) -> BTreeMap<PathBuf, Vec<u8>> { entries.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect() }
+
+pub(super) fn accepted((plan, refusals): (ServerPlan, Vec<DatabaseRefusal>)) -> Result<ServerPlan, DatabaseRefusal> { refusals.into_iter().next().map_or(Ok(plan), Err) }

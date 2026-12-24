@@ -5,11 +5,12 @@ use itertools::Itertools;
 use jiff::SignedDuration;
 use zirbana::app::App;
 use zirbana::errors::grouped;
+use zirbana::hosting::ServiceKind;
 use zirbana::machine::Asset;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
-use zirbana::route::{Target, Visibility};
-use zirbana_placement::catalog::ServiceEngine;
+use zirbana::reference::{Address, Id, Kind, Origin, Segment};
+use zirbana::route::Visibility;
+use zirbana_placement::catalog::{Routing, ServiceEngine, interface};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::dependencies::Relation;
 use zirbana_placement::resources::Run;
@@ -181,15 +182,25 @@ impl Deploying<'_> {
                 changes.add(machine(name, Some(Segment::Daemons)), Action::Update, [services]);
             }
         }
-        for instance in &self.placement.resources.instances {
-            let needs = instance.placed.machine().map(|on| machine(on.name(), Some(Segment::Services)));
-            changes.add(instance.address(), Action::Update, needs);
-            for owner in instance.shares.iter().flat_map(|share| iter::once(&share.owner).chain(share.kind.messages().map(|message| &message.name))) {
-                changes.add(owner.clone(), Action::Update, [instance.address()]);
+        let instances = &self.placement.resources.instances;
+        for instance in instances {
+            let address = instance.address();
+            let on = instance.placed.machine();
+            let proxies = instances.iter().filter(|proxy| interface(instance.category).routing == Routing::Proxied && proxy.category == ServiceKind::ReverseProxy && proxy.placed.machine() == on);
+            let needs = proxies.chain([instance]).filter(|_| on.is_some()).map(|used| used.address().child(Segment::Runtime)).collect::<Vec<_>>();
+            if let Some(on) = on {
+                changes.add(address.child(Segment::Runtime), Action::Update, []).part_of = Some(machine(on.name(), Some(Segment::Services)));
+            }
+            changes.add(address.clone(), Action::Update, needs);
+            for share in &instance.shares {
+                changes.add(share.owner.clone(), Action::Update, []).part_of = Some(address.clone());
+                for message in share.kind.messages().filter(|message| message.name != share.owner) {
+                    changes.add(message.name.clone(), Action::Update, [share.owner.clone()]);
+                }
             }
         }
         for container in &self.placement.resources.containers {
-            changes.add(Address::from(&container.id), Action::Update, [machine(container.on.name(), Some(Segment::Services))]);
+            changes.add(Address::from(&container.id), Action::Update, []).part_of = Some(machine(container.on.name(), Some(Segment::Services)));
         }
     }
 
@@ -205,8 +216,8 @@ impl Deploying<'_> {
             let needed = dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.from == Address::from(id)).map(|link| link.to.clone());
             let sent = dependencies.links().iter().filter(|link| link.relation == Relation::Uses && link.from == Address::from(id) && link.to.kind() != Kind::Process).map(|link| link.to.clone());
             let called = dependencies.producers(id).into_iter().filter(|called| waves.get(&called.app) < waves.get(id)).map(|called| Address::from(&called));
-            let shared = needed.chain(sent).filter(|address| changes.0.contains_key(address)).collect::<Vec<_>>();
-            let common = hosts.iter().map(|host| machine(host, Some(Segment::Services))).chain(shared).chain(called).chain([artifacts]).collect::<BTreeSet<_>>();
+            let shared = needed.chain(sent).filter(|address| changes.0.contains_key(address));
+            let common = shared.chain(called).chain([artifacts]).collect::<BTreeSet<_>>();
             let (tasks, continuous): (Vec<&Run>, Vec<&Run>) = runs.iter().partition(|run| run.trigger.is_task());
             let order = state.app.processes().filter_map(|(name, _)| tasks.iter().find(|run| run.process.process == *name)).map(|run| Address::from(&run.process)).collect::<Vec<_>>();
             for (position, task) in order.iter().enumerate() {
@@ -226,8 +237,8 @@ impl Deploying<'_> {
         };
         let Some(gateway) = self.gateway.as_ref().map(Id::name).filter(|_| !owners.is_empty() || !withdrawn.is_empty()) else { return Ok(()) };
         let proxy = machine(gateway, Some(Segment::Ingress));
-        let opened = changes.all(|segments| matches!(segments, [Segment::Network(_), Segment::Ingress]));
-        changes.add(proxy.clone(), Action::Update, iter::once(machine(gateway, Some(Segment::Services))).chain(opened));
+        let opened = changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Ingress] if self.joins(network, gateway)));
+        changes.add(proxy.clone(), Action::Update, iter::once(machine(gateway, Some(Segment::Runtime))).chain(opened));
         let tunnel = proxy.child(Segment::Tunnel);
         let has_tunnel = self.placement.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some());
         if has_tunnel {
@@ -236,9 +247,7 @@ impl Deploying<'_> {
         for (owner, routes) in &owners {
             let publication = owner.child(Segment::Ingress);
             let processes = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] if owner.segments() == segments.get(..1).unwrap_or_default()));
-            let backends = routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { self.hosts_of(address) } else { None }).flatten();
-            let services = backends.map(|host| machine(&host, Some(Segment::Services)));
-            changes.add(publication.clone(), Action::Update, processes.into_iter().chain(services).chain([proxy.clone()]));
+            changes.add(publication.clone(), Action::Update, processes.into_iter().chain([proxy.clone()]));
             for route in routes.iter().filter(|route| route.route.visibility == Visibility::Public) {
                 let host = Address::from(Segment::Route(route.address.fqdn.clone()));
                 let zone = Address::from(&route.address.zone);
@@ -279,7 +288,7 @@ impl Deploying<'_> {
                 .filter(|host| changes.0.contains_key(host))
                 .collect::<Vec<_>>();
             changes.add(release.clone(), Action::Update, []);
-            let held = running.get(state.app.id.name()).into_iter().flatten().map(|on| machine(on, Some(Segment::Services)));
+            let held = running.get(state.app.id.name()).into_iter().flatten().map(|on| machine(on, Some(Segment::Runtime)));
             changes.follow(&release, parts.into_iter().chain(hosts).chain(held));
         }
         if !self.is_complete {
@@ -289,7 +298,7 @@ impl Deploying<'_> {
         for (name, on) in running.iter().filter(|(name, _)| !self.apps.contains_key(*name)) {
             let id = Address::from(Segment::App(name.clone()));
             let withdrawal = Some(id.child(Segment::Ingress)).filter(|withdrawal| changes.0.contains_key(withdrawal));
-            let hosts = on.iter().map(|host| machine(host, Some(Segment::Services)));
+            let hosts = on.iter().map(|host| machine(host, Some(Segment::Runtime)));
             changes.add(id.child(Segment::Release), Action::Remove, withdrawal.into_iter().chain(hosts));
         }
         let released = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
@@ -297,10 +306,10 @@ impl Deploying<'_> {
         for instance in self.placement.resources.instances.iter().filter(|instance| self.holds_unclaimed(instance)) {
             changes.add(instance.address().child(Segment::Release), Action::Remove, released.iter().cloned().chain([instance.address()]));
         }
-        for &name in self.hosts.keys() {
+        for (&name, host) in self.hosts {
             let containers = changes.all(|segments| matches!(segments, [Segment::Container(_), Segment::Ingress]));
-            if retained.contains_key(name) || !containers.is_empty() {
-                changes.add(machine(name, Some(Segment::Release)), Action::Remove, containers.into_iter().chain([machine(name, Some(Segment::Services))]));
+            if retained.contains_key(name) || !containers.is_empty() || self.reviewed.is_none() && self.has_undeclared(host) {
+                changes.add(machine(name, Some(Segment::Release)), Action::Remove, containers.into_iter().chain(released.iter().cloned()).chain([machine(name, Some(Segment::Services))]));
             }
         }
         for network in changes.all(|segments| matches!(segments, [Segment::Network(_), Segment::Ingress])) {
@@ -323,15 +332,6 @@ impl Deploying<'_> {
         let planned = self.plan.assets().iter().find(|(address, _)| *address == asset.address()).and_then(|(_, found)| found.as_ref());
         let held = asset.attachment().and_then(|machine| self.claim.state().contents.servers.get(machine.name())?.id.clone());
         matches!(asset, Asset::Address(_)) && planned.is_some_and(|found| found.observed.attachments().iter().any(|attachment| Some(&attachment.machine) != held.as_ref()))
-    }
-
-    fn hosts_of(&self, address: &Address) -> Option<Vec<Name>> {
-        let process = || {
-            let reference = ProcessReference::try_from(address).ok()?;
-            self.placement.processes.iter().find(|run| run.process == reference).map(|run| run.on.keys().into_iter().map(|host| host.name().clone()).collect())
-        };
-        let container = || self.placement.resources.containers.iter().find(|container| Address::from(&container.id) == *address).map(|container| vec![container.on.name().clone()]);
-        process().or_else(container)
     }
 
     pub(super) fn running_apps(&self) -> BTreeMap<Name, BTreeSet<Name>> {
