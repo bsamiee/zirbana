@@ -57,9 +57,9 @@ Images live in the containerd store. `Docker::daemon` refuses an engine that sti
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
 - Bounded commands, exec streams, files, logs and expiring containers have operations of their own
 - `remove_scope` removes the containers, networks and volumes that hold a home, engine and session label
-- `reaper` starts one container per scope. It holds the engine's socket and removes the scope once its caller ends or stays silent
-- `Reaper::lost` writes to it at a fifth of the stated silence, counted in whole seconds, and returns the failure that ended it
-- `Temporary` owns a helper container that the engine removes when its command ends
+- `reaper` starts one container per scope. It holds the engine's socket and removes the scope once the engine closes its caller's connection
+- `Reaper::lost` returns the failure that ended the reaper. Dropping a `Reaper` removes its scope
+- `Temporary` owns a helper container that runs commands. The engine removes it once its owner drops it or is killed, whatever its commands do
 - `Docker::api` returns the Bollard client for any other Engine operation
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |

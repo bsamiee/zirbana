@@ -1,28 +1,28 @@
 use core::fmt;
 use core::num::NonZero;
 use core::pin::Pin;
-use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use std::path::Path;
 
-use bollard::container::{AttachContainerResults, LogOutput};
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, HostConfig, HostConfigLogConfig, Mount, MountType, Network, Volume};
-use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions, RemoveVolumeOptions};
+use bollard::container::LogOutput;
+use bollard::models::{ContainerCreateBody, ContainerSummary, HostConfig, Mount, MountType, Network, Volume};
+use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions, RemoveVolumeOptions};
 use futures::{StreamExt, future};
 use hmac_sha256::Hash;
 use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
-use tokio::time::interval;
 use tokio_util::io::StreamReader;
 use validated::Validated;
 
-use crate::client::Docker;
 use crate::client::hosts::SYSTEM_SOCKET;
+use crate::client::{Docker, joined};
 use crate::containers::connections::probe_image;
+use crate::containers::exec::Attached;
 use crate::containers::health::NotReady;
 use crate::containers::{labels, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, all, found};
-use crate::projects::{Label, Namespace, Project, each, filters, warn};
+use crate::projects::{Label, Namespace, Project, each, filters};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,11 +56,10 @@ pub struct Reaper {
     name: String,
     input: Pin<Box<dyn AsyncWrite + Send>>,
     answers: Lines<Pin<Box<dyn AsyncBufRead + Send>>>,
-    silence: Duration,
 }
 
 impl fmt::Debug for Reaper {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Reaper").field("name", &self.name).field("silence", &self.silence).finish_non_exhaustive() }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Reaper").field("name", &self.name).finish_non_exhaustive() }
 }
 
 impl Reaper {
@@ -75,65 +74,49 @@ impl Reaper {
     }
 
     pub async fn lost(mut self) -> DockerError {
-        let mut beats = interval(self.silence / 5);
-        let alive = async {
-            loop {
-                tokio::select! {
-                    _ = beats.tick() => self.input.write_all(b"\n").await?,
-                    answered = self.answered() => answered?,
-                }
+        loop {
+            if let Err(lost) = self.answered().await {
+                break lost;
             }
-        };
-        let Err::<!, DockerError>(lost) = alive.await;
-        lost
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub async fn reaper(&self, scope: Scope<'_>, silence: Duration) -> Result<Reaper, DockerError> {
-        let silence = Duration::from_secs(silence.as_secs().max(1));
+    pub async fn reaper(&self, scope: Scope<'_>) -> Result<Reaper, DockerError> {
         let filter = serde_json::to_string(&scope.filter())?;
         let name = format!("{}.reaper.{}", scope.namespace, hex::encode(Hash::hash(filter.as_bytes())));
-        let labels = Scope { session: scope.session.or(Some(&name)), ..scope }.stated().map(|(label, value)| (scope.namespace.key(label), value.to_owned())).collect();
-        let socket = Mount { typ: Some(MountType::BIND), source: Some(self.host().engine_socket().display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
-        let host = HostConfig {
-            auto_remove: Some(true),
-            network_mode: Some("none".to_owned()),
-            mounts: Some(vec![socket]),
-            log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }),
-            ..HostConfig::default()
-        };
-        let body = ContainerCreateBody {
-            image: Some(self.acquire(&probe_image()?, None).await?.id.to_string()),
-            user: Some("0".to_owned()),
-            entrypoint: Some(["sh", "-c", include_str!("reaper.sh")].map(str::to_owned).into()),
-            env: Some(vec![format!("SILENCE={}", silence.as_secs())]),
-            labels: Some(labels),
-            attach_stdin: Some(true),
-            open_stdin: Some(true),
-            stdin_once: Some(true),
-            stop_timeout: Some(0),
-            host_config: Some(host),
-            ..ContainerCreateBody::default()
-        };
-        let named = CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() };
-        let ContainerCreateResponse { id, warnings } = self.api().create_container(Some(named), body).await?;
-        warn(&id, warnings);
-        let started = async {
-            let options = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
-            let AttachContainerResults { output, input } = self.api().attach_container(&id, Some(options)).await?;
-            self.launch(&id).await?;
+        let labels = Scope { session: scope.session.or(Some(&name)), ..scope }.stated().map(|(label, value)| (scope.namespace.key(label), value.to_owned())).collect::<HashMap<_, _>>();
+        let image = joined(tokio::task::spawn_blocking(probe_image).await)??;
+        let image = self.acquire(&image, None).await?.id.to_string();
+        let start = async |socket: &Path| {
+            let socket = Mount { typ: Some(MountType::BIND), source: Some(socket.display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
+            let body = ContainerCreateBody {
+                image: Some(image.clone()),
+                user: Some("0".to_owned()),
+                entrypoint: Some(["sh", "-c", include_str!("reaper.sh")].map(str::to_owned).into()),
+                labels: Some(labels.clone()),
+                host_config: Some(HostConfig { network_mode: Some("none".to_owned()), mounts: Some(vec![socket]), ..HostConfig::default() }),
+                ..ContainerCreateBody::default()
+            };
+            let Attached { id, input, output } = self.start_held(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }, body).await?;
             let frames = output.map(|frame| frame.map(LogOutput::into_bytes).map_err(io::Error::other));
             let answers = (Box::pin(StreamReader::new(frames)) as Pin<Box<dyn AsyncBufRead + Send>>).lines();
-            let mut reaper = Reaper { name, input, answers, silence };
-            reaper.input.write_all(format!("{filter}\n").as_bytes()).await?;
-            reaper.answered().await?;
-            Ok(reaper)
+            let mut reaper = Reaper { name: name.clone(), input, answers };
+            let held = async {
+                reaper.input.write_all(format!("{filter}\n").as_bytes()).await?;
+                reaper.answered().await
+            };
+            match held.await {
+                Ok(()) => Ok(reaper),
+                Err(failure) => DockerError::cleaned(Err(failure), self.remove(&id).await),
+            }
         };
-        match started.await {
-            Err(failure) => DockerError::cleaned(Err(failure), self.remove(&id).await),
+        let (reached, standard) = (self.host().engine_socket(), Path::new(SYSTEM_SOCKET));
+        match start(reached).await {
+            Err(refused) if reached != standard => start(standard).await.map_err(|_| refused),
             started => started,
         }
     }

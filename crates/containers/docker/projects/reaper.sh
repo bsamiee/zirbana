@@ -19,9 +19,9 @@ remove() {
     }
 }
 
-while read -r ${SILENCE:+-t "$SILENCE"} filter; do
-    case $filter in ?*) set -- "$@" "$filter" ;; esac
-    engine --fail --output /dev/null http://engine/_ping
+while read -r filter; do
+    set -- "$@" "$filter"
+    engine --fail --output /dev/null "http://engine/containers/${HOSTNAME:?}/json"
     echo $?
 done
 

@@ -18,6 +18,7 @@ use crate::containers::exec::Limits;
 use crate::containers::id_of;
 use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, found};
+use crate::projects::Namespace;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -97,7 +98,7 @@ impl Docker {
         Ok(self.api().upload_to_container(container, Some(options), body_try_stream(ReaderStream::with_capacity(archive, 64 * 1024))).await?)
     }
 
-    pub async fn replace_file(&self, container: &str, upload: Upload) -> Result<(), DockerError> {
+    pub async fn replace_file(&self, namespace: &Namespace, container: &str, upload: Upload) -> Result<(), DockerError> {
         let destination = format!("/{}", relative(&upload.path)?);
         let id = id_of(&self.container(container).await?.ok_or_else(|| DockerError::missing(container))?)?.to_owned();
         let mode = match self.file_status(&id, &destination).await? {
@@ -107,23 +108,23 @@ impl Docker {
         };
         let (folder, _) = destination.rsplit_once('/').unwrap_or_default();
         let staged = format!("{folder}/.{}.staged", Uuid::new_v4().simple());
-        let (docker, upload) = (self.clone(), Upload { path: staged.clone(), mode, ..upload });
+        let (docker, namespace, upload) = (self.clone(), namespace.clone(), Upload { path: staged.clone(), mode, ..upload });
         joined(
             tokio::spawn(async move {
                 let replaced = async {
                     docker.upload(&id, &[upload]).await?;
-                    docker.move_files(&id, &["mv", "-fT", "--"], &[&staged, &destination]).await
+                    docker.move_files(&namespace, &id, &["mv", "-fT", "--"], &[&staged, &destination]).await
                 };
                 match replaced.await {
                     Ok(()) => Ok(()),
-                    failed => DockerError::cleaned(failed, docker.move_files(&id, &["rm", "-f", "--"], &[&staged]).await),
+                    failed => DockerError::cleaned(failed, docker.move_files(&namespace, &id, &["rm", "-f", "--"], &[&staged]).await),
                 }
             })
             .await,
         )?
     }
 
-    async fn move_files(&self, container: &str, command: &[&str], paths: &[&str]) -> Result<(), DockerError> {
+    async fn move_files(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str]) -> Result<(), DockerError> {
         const ROOT: &str = "/proc/1/root";
         const NOT_FOUND: [i64; 2] = [126, 127];
         let words = |root: &str| command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{path}"))).collect::<Vec<_>>();
@@ -132,9 +133,9 @@ impl Docker {
             Err(DockerError::Exited { status, .. }) if NOT_FOUND.contains(&status) => {
                 let image = self.acquire(&probe_image()?, None).await?.id.to_string();
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), entrypoint: Some(words(ROOT)), host_config: Some(host), ..ContainerCreateBody::default() };
-                let helper = Temporary::create(self, body, None).await?;
-                let moved = async { helper.run(Limits { .. }).await?.success(container, words("").join(" ")) }.await;
+                let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
+                let helper = Temporary::start(self, namespace, body, None).await?;
+                let moved = async { helper.run(words(ROOT), Limits { .. }).await?.success(container, words("").join(" ")) }.await;
                 DockerError::cleaned(moved.map(drop), helper.close().await)
             }
             moved => moved.map(drop),

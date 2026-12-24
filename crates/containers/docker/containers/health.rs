@@ -206,7 +206,7 @@ impl Waiting<'_> {
                 Check::Command(_) => (id, Ipv4Addr::LOCALHOST.into(), left),
                 Check::Http { .. } | Check::Tcp(_) => {
                     let Some(address) = self.address(held.clone()).await? else { return Ok(None) };
-                    (self.helper(id, left).await?, address, left.min((probe.within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5))))
+                    (self.helper(id).await?, address, left.min((probe.within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5))))
                 }
             };
             let words = check.command(address, within);
@@ -250,12 +250,12 @@ impl Waiting<'_> {
         healthy
     }
 
-    async fn helper(&mut self, target: &str, left: Duration) -> Result<&str, DockerError> {
+    async fn helper(&mut self, target: &str) -> Result<&str, DockerError> {
         let helper = match self.helper.take() {
             Some(helper) => helper,
             None => {
                 let (docker, namespace, network) = (self.docker.clone(), self.project.namespace.clone(), format!("container:{target}"));
-                let created = self.creating.get_or_insert_with(|| tokio::spawn(async move { docker.network_helper(&namespace, network, left).await })).await;
+                let created = self.creating.get_or_insert_with(|| tokio::spawn(async move { docker.network_helper(&namespace, network).await })).await;
                 self.creating = None;
                 joined(created)??
             }

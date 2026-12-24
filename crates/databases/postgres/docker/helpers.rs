@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount};
-use bollard::query_parameters::AttachContainerOptions;
 use itertools::Itertools;
 use rand::distr::{Alphanumeric, SampleString};
 use rand::rand_core::UnwrapErr;
@@ -13,10 +12,10 @@ use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::sleep;
 use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::files::Upload;
+use zirbana_docker::containers::health::NotReady;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::projects::Namespace;
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{Docker, DockerError};
 
 use super::containers::{self, SERVER_PORT, SETTINGS_FILE};
 use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
@@ -111,8 +110,9 @@ impl Server<'_> {
     pub(super) async fn with_client<T>(&self, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let container = self.container()?;
         let network = format!("container:{}", container.unit());
-        let body = ContainerCreateBody { cmd: Some(vec!["cat".to_owned()]), ..body(&container.project.namespace, container.image().await?, network, None) };
-        attached(container.docker, body, &[], false, run).await
+        let client = Temporary::start(container.docker, &container.project.namespace, body(container.image().await?, network, None), None).await?;
+        let outcome = run(Helper { docker: container.docker, id: client.id() }).await;
+        PostgresError::cleaned(outcome, client.close().await.map_err(PostgresError::from))
     }
 
     pub(crate) async fn declared(&self, (database, owner): (&str, &str), files: &[(PathBuf, Vec<u8>)]) -> Result<Catalog, PostgresError> {
@@ -154,45 +154,36 @@ pub(super) async fn with_disposable<T>(
     Disposable { image, network, password, settings, in_memory }: Disposable<'_>,
     run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>,
 ) -> Result<T, PostgresError> {
-    let start = "exec 3<&0\n{ cat <&3 >/dev/null; while kill -INT 1; do sleep 1; done; } &\nexec docker-entrypoint.sh \"$@\" 3<&-".to_owned();
     let isolated = ["listen_addresses=127.0.0.1", "archive_mode=off", "ssl=off", "cron.launch_active_jobs=off"];
     let (server, uploads) = containers::server(password, settings, 1 << 30, Some(&isolated));
     let mounts = server.host_config.and_then(|host| host.mounts).filter(|_| in_memory);
-    let body = ContainerCreateBody { entrypoint: Some(vec!["sh".to_owned(), "-c".to_owned(), start, "sh".to_owned()]), cmd: server.cmd, env: server.env, ..body(namespace, image, network, mounts) };
-    attached(docker, body, &uploads, true, run).await
+    let container = Temporary::start(docker, namespace, ContainerCreateBody { env: server.env, ..body(image, network, mounts) }, None).await?;
+    let id = container.id();
+    let serving = async {
+        let command = iter::once("docker-entrypoint.sh".to_owned()).chain(server.cmd.into_iter().flatten()).collect();
+        container.run(command, Limits { within: Duration::MAX, bytes: usize::MAX }).await?.success(id, "postgres".to_owned())?;
+        Err(DockerError::NotReady { name: id.to_owned(), reason: NotReady::Exited })
+    };
+    let outcome = async {
+        docker.upload(id, &uploads).await?;
+        tokio::select! {
+            ended = serving => ended.map_err(PostgresError::from),
+            outcome = async {
+                wait_for_server(docker, id).await?;
+                run(Helper { docker, id }).await
+            } => outcome,
+        }
+    };
+    PostgresError::cleaned(outcome.await, container.close().await.map_err(PostgresError::from))
 }
 
-fn body(namespace: &Namespace, image: String, network: String, mounts: Option<Vec<Mount>>) -> ContainerCreateBody {
+fn body(image: String, network: String, mounts: Option<Vec<Mount>>) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(image),
         working_dir: Some(WORKING_DIRECTORY.to_owned()),
-        attach_stdin: Some(true),
-        open_stdin: Some(true),
-        stdin_once: Some(true),
-        labels: Some(Project::helper(namespace.clone()).labels()),
         host_config: Some(HostConfig { network_mode: Some(network), mounts, shm_size: Some(1 << 30), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
-}
-
-async fn attached<T>(docker: &Docker, body: ContainerCreateBody, uploads: &[Upload], is_server: bool, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-    let container = Temporary::create(docker, body, None).await?;
-    let id = container.id();
-    let mut attachment = None;
-    let outcome = async {
-        docker.upload(id, uploads).await?;
-        let options = AttachContainerOptions { stream: true, stdin: true, ..AttachContainerOptions::default() };
-        attachment = Some(docker.api().attach_container(id, Some(options)).await.map_err(DockerError::from)?);
-        docker.api().start_container(id, None).await.map_err(DockerError::from)?;
-        if is_server {
-            wait_for_server(docker, id).await?;
-        }
-        run(Helper { docker, id }).await
-    }
-    .await;
-    let closed = container.close().await.map_err(PostgresError::from);
-    drop(attachment);
-    PostgresError::cleaned(outcome, closed)
 }
 
 async fn wait_for_server(docker: &Docker, id: &str) -> Result<(), DockerError> {

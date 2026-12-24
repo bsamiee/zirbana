@@ -27,6 +27,7 @@ Captures hold one Git tree rooted at the project and an image definition. The de
 
 - Scope the capture to the application's inputs, including workspace manifests, inherited configuration and local dependencies
 - Resolve npm, pnpm, Yarn, Bun and Python lockfiles, MSBuild imports and Cargo workspace paths under their ecosystem's own rules
+- Read dependency graphs through the ecosystem's own tool in a container with no network, which ends with the build that started it
 - Run custom commands with declared input paths or the whole workspace. Exclude paths outside the recorded build context
 - Files outside version control can build from a filesystem capture. Their provenance records the tree identity without a source revision
 

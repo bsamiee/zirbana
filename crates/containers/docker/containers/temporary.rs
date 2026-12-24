@@ -1,15 +1,18 @@
-use core::pin::pin;
+use core::pin::Pin;
+use core::sync::SyncView;
 
 use bollard::container::AttachContainerResults;
-use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig};
-use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, WaitContainerOptions};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ExecConfig, HostConfig};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
+use oci_spec::image::Platform;
+use tokio::io::AsyncWrite;
+use zirbana_registry::platforms;
 
-use crate::client::{Docker, joined, within};
-use crate::containers::exec::{Exit, ExitCause, Limits, Output, collect};
+use crate::client::{Docker, joined};
+use crate::containers::exec::{Attached, Limits, Output};
 use crate::containers::health::unchecked;
 use crate::errors::DockerError;
-use crate::projects::warn;
+use crate::projects::{Namespace, Project, warn};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,65 +20,49 @@ use crate::projects::warn;
 #[must_use]
 pub struct Temporary {
     docker: Docker,
-    id: Option<String>,
+    id: String,
+    _input: SyncView<Pin<Box<dyn AsyncWrite + Send>>>,
 }
 
 impl Temporary {
-    pub async fn create(docker: &Docker, body: ContainerCreateBody, platform: Option<String>) -> Result<Self, DockerError> {
-        let host = body.host_config.unwrap_or_default();
-        let log_config = host.log_config.or_else(|| Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }));
-        let host_config = Some(HostConfig { auto_remove: Some(true), log_config, ..host });
-        let body = ContainerCreateBody { healthcheck: body.healthcheck.or_else(|| Some(unchecked())), host_config, ..body };
-        let docker = docker.clone();
-        let creating = tokio::spawn(async move {
-            let options = CreateContainerOptions { platform: platform.unwrap_or_default(), ..CreateContainerOptions::default() };
-            let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await?;
-            warn(&id, warnings);
-            Ok(Self { docker, id: Some(id) })
-        });
-        joined(creating.await)?
+    pub async fn start(docker: &Docker, namespace: &Namespace, body: ContainerCreateBody, platform: Option<&Platform>) -> Result<Self, DockerError> {
+        let body = ContainerCreateBody { entrypoint: Some(vec!["cat".to_owned()]), labels: Some(Project::helper(namespace.clone()).labels()), ..body };
+        let options = CreateContainerOptions { platform: platform.map_or_default(|platform| platforms::display(platform).to_string()), ..CreateContainerOptions::default() };
+        let Attached { id, input, output: _ } = docker.start_held(options, body).await?;
+        Ok(Self { docker: docker.clone(), id, _input: SyncView::new(input) })
     }
 
     #[must_use]
-    pub fn id(&self) -> &str { self.id.as_deref().unwrap_or_default() }
+    pub fn id(&self) -> &str { &self.id }
 
-    pub async fn run(&self, limits: Limits) -> Result<Output, DockerError> {
-        let id = self.id();
-        within(limits.within, id, async {
-            let options = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
-            let AttachContainerResults { output, input: _ } = self.docker.api().attach_container(id, Some(options)).await?;
-            let mut exit = pin!(self.docker.wait_exit(id, Some(WaitContainerOptions { condition: "removed".to_owned() })));
-            let mut run = pin!(async {
-                self.docker.launch(id).await?;
-                collect(output, id, limits.bytes).await
-            });
-            let (exit, captured) = tokio::select! {
-                biased;
-                ended = &mut exit => (ended?, run.await?),
-                captured = &mut run => { let captured = captured?; (exit.await?, captured) }
-            };
-            match exit {
-                Exit { status, cause: Some(ExitCause::Engine(error)) } => Err(DockerError::operation("wait for container", id)(Error::DockerContainerWaitError { error, code: status })),
-                Exit { status, .. } => Ok(Output { status, ..captured }),
-            }
-        })
-        .await
+    pub async fn run(&self, command: Vec<String>, limits: Limits) -> Result<Output, DockerError> {
+        self.docker.capture(self.id(), ExecConfig { cmd: Some(command), ..ExecConfig::default() }, None, limits).await
     }
 
-    pub async fn close(mut self) -> Result<(), DockerError> {
-        let Some(id) = self.id.take() else { return Ok(()) };
-        let docker = self.docker.clone();
-        joined(tokio::spawn(async move { docker.remove(&id).await }).await)?
-    }
+    pub async fn close(self) -> Result<(), DockerError> { self.docker.remove(self.id()).await }
 }
 
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        if let (Some(id), Ok(runtime)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
-            let docker = self.docker.clone();
-            drop(runtime.spawn(async move {
-                drop(docker.remove(&id).await.inspect_err(|error| tracing::warn!(container = id, %error, "could not remove a temporary container")));
-            }));
-        }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Docker {
+    pub(crate) async fn start_held(&self, options: CreateContainerOptions, body: ContainerCreateBody) -> Result<Attached, DockerError> {
+        let host = HostConfig { auto_remove: Some(true), ..body.host_config.unwrap_or_default() };
+        let body =
+            ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), stop_timeout: Some(0), healthcheck: Some(unchecked()), host_config: Some(host), ..body };
+        let docker = self.clone();
+        let starting = tokio::spawn(async move {
+            let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await?;
+            warn(&id, warnings);
+            let started = async {
+                let options = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
+                let attached = docker.api().attach_container(&id, Some(options)).await?;
+                docker.launch(&id).await.map(|_| attached)
+            };
+            match started.await {
+                Ok(AttachContainerResults { input, output }) => Ok(Attached { id, input, output }),
+                Err(failure) => DockerError::cleaned(Err(failure), docker.remove(&id).await),
+            }
+        });
+        joined(starting.await)?
     }
 }
