@@ -39,7 +39,6 @@ ipnet = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 microlp.workspace = true
 nonempty-collections.workspace = true
-octocrab.workspace = true
 oci-spec.workspace = true
 percent-encoding.workspace = true
 petgraph = { workspace = true, features = ["std"] }
