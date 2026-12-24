@@ -22,9 +22,8 @@ use zirbana_placement::resources::resolved;
 use zirbana_registry::PinnedImage;
 
 use super::SOCAT;
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
-use crate::support::unique;
+use crate::support::{own_project, unique};
 
 const WHOAMI: &str = "traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44";
 
@@ -81,8 +80,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     };
     let ports = format!("{backend}-ports");
     let listener = matches!(fixture, Fixture::Listener { .. });
-    let names = iter::once(spec.name.clone()).chain(listener.then(|| ports.clone())).collect();
-    let cleanup = Cleanup::named(docker, names, vec![project.network().name], Vec::new(), Vec::new());
+    own_project(docker, &project.to_string())?;
     let additional = iter::once(probe_image()).chain(listener.then(|| PinnedImage::parse(SOCAT))).collect::<Result<Vec<_>, _>>()?;
     stream::iter(iter::once(&pinned).chain(&additional)).map(async |needed| docker.acquire(needed, None).await).buffer_unordered(3).try_collect::<Vec<_>>().await?;
     let since = docker.api().info().await?.system_time.ok_or_else(|| io::Error::other("Docker reported no system time"))?;
@@ -185,10 +183,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
             .collect::<Vec<_>>();
         Ok::<_, Box<dyn Error>>((gate, observed.state, first_start, left))
     };
-    let gate = made.await;
-    let cleaned = cleanup.closed().await;
-    let (gate, state, first_start, left) = gate?;
-    cleaned?;
+    let (gate, state, first_start, left) = made.await?;
     let state = state.ok_or_else(|| io::Error::other(format!("Docker omitted the runtime state of {}", spec.name)))?;
     assert_eq!(left, Vec::<String>::new(), "probe helpers still attached to {}", spec.name);
     let failed = gate.as_ref().err().map(NEVec::split_first);

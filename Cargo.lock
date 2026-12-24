@@ -6024,6 +6024,7 @@ dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
  "indexmap 2.15.0",
+ "serde",
 ]
 
 [[package]]
@@ -9974,6 +9975,7 @@ dependencies = [
  "zirbana-configuration",
  "zirbana-deployment",
  "zirbana-docker",
+ "zirbana-docker-tests",
  "zirbana-jobs",
  "zirbana-jobs-tests",
  "zirbana-leases",
@@ -10032,6 +10034,7 @@ dependencies = [
  "uuid",
  "zirbana-accounts",
  "zirbana-costs",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10205,6 +10208,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10253,11 +10257,20 @@ dependencies = [
  "url",
  "uuid",
  "validated",
+ "zirbana-docker-tests",
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-registry",
  "zirbana-ssh",
  "zirbana-telemetry",
+]
+
+[[package]]
+name = "zirbana-docker-tests"
+version = "0.0.0"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]
@@ -10649,6 +10662,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-provisioning"
+version = "0.0.0"
+dependencies = [
+ "backon",
+ "derive_more",
+ "futures",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "petgraph",
+ "rust_decimal",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zirbana-accounts",
+ "zirbana-state",
+]
+
+[[package]]
 name = "zirbana-registry"
 version = "0.0.0"
 dependencies = [
@@ -10704,6 +10740,7 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "url",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10784,6 +10821,7 @@ dependencies = [
  "russh",
  "rustix",
  "tokio",
+ "zirbana-docker-tests",
  "zirbana-ssh",
  "zirbana-terminal",
 ]
@@ -10926,6 +10964,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-docker-tests",
 ]
 
 [[package]]

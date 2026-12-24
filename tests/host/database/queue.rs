@@ -13,8 +13,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
-use zirbana_deployment::{DeploymentError, DriverError};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::postgres::statistics::ConsumerGroup;
@@ -26,7 +26,7 @@ use zirbana_postgres::{Endpoints, PostgresError};
 
 use super::server::{login, options, sqlstate};
 use super::worker::{lease, leased, relay};
-use crate::support::services::{LocalServices, credential, driver, endpoints, shared};
+use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -219,7 +219,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     assert_eq!(groups, [ConsumerGroup { stream: "api_events".to_owned(), name: "api/notifications".to_owned(), position: 1, lag: 0, dropped: 0, leased: 0 }]);
     let routes = sqlx::query_as::<_, (String, bool, Option<String>)>("SELECT name, stream, remote_app FROM jobs.queue ORDER BY name").fetch_all(&source.mover).await?;
     assert_eq!(routes, [("api_events".to_owned(), true, Some("api".to_owned())), ("uploads".to_owned(), false, Some("media".to_owned()))]);
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[rstest]
@@ -237,7 +237,7 @@ async fn committed_work_keeps_its_last_home_through_refused_moves_and_withdrawal
     let third = queues.source.send("uploads", 43).await?;
     assert_eq!(relay(&queues.source.mover, &queues.media.mover).await?, ["accepted"; 3], "api_db forwards every upload to media_db");
     assert_eq!(queues.media.receive("uploads").await?, [(first, 17), (second, 29), (third, 43)], "media_db after requesting {app}.{database}");
-    Ok(queues.case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -261,7 +261,7 @@ async fn a_lease_blocks_a_move_after_receipts_expire_until_the_worker_finishes_a
     queues.refused(("media", "db"), "api_db").await?;
     assert_eq!(relay(&source.mover, &archive.mover).await?, ["accepted"], "api_db forwards {next} to its new home");
     assert_eq!(archive.receive("uploads").await?, [(next, 29)], "archive_db after the move");
-    Ok(queues.case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -280,7 +280,7 @@ async fn a_receipt_keeps_its_home_after_the_job_expires_and_the_source_is_restor
     admin.close().await?;
     let queues = Queues { source: Database::open(&queues.held, "api_db")?, ..queues };
     queues.refused(("archive", "db"), "media_db").await?;
-    Ok(queues.case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -294,13 +294,13 @@ async fn an_unreachable_home_stops_a_move_until_postgres_accepts_connections_aga
     sqlx::query("ALTER DATABASE media_db ALLOW_CONNECTIONS true").execute(&mut admin).await?;
     admin.close().await?;
     assert_eq!(queues.rows().await?, before, "apply returned {outcome:?}");
-    let errors = driver(outcome).ok_or("expected a database failure")?;
-    assert_matches!(errors.split_first(), (DriverError::Postgres(PostgresError::Session { database, source, .. }), [])
+    let failure = deployment_failure(outcome);
+    assert_matches!(failure, Some(DeploymentError::Postgres(PostgresError::Session { database, source, .. }))
         if database == "media_db" && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55000"));
     queues.move_to_archive().await?;
     let sent = queues.source.send("uploads", 29).await?;
     assert_eq!(relay(&queues.source.mover, &queues.archive.mover).await?, ["accepted"], "api_db forwards {sent}");
     assert_eq!(queues.archive.receive("uploads").await?, [(sent, 29)], "archive_db after media_db returned");
     assert_eq!(queues.archive.receive("archive_copies").await?, [(neighbor, 43)], "the unrelated queue of archive_db");
-    Ok(queues.case.closed().await?)
+    Ok(())
 }

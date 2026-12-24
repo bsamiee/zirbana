@@ -10,12 +10,12 @@ use zirbana::resource::postgres::{Extension, Setting};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, Docker, Project};
+use zirbana_docker_tests::Object;
 use zirbana_placement::postgres::Installation;
 use zirbana_registry::PinnedImage;
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
-use crate::support::unique;
+use crate::support::{own, unique};
 
 const PASSWORD: &str = "zirbana\"trial";
 
@@ -33,9 +33,9 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
     let image = installation.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     let server = unique("host-extensions");
-    let cleanup = Cleanup::containers(&docker, vec![server.clone()]);
+    own(&docker, &[Object::Named(&server)])?;
     let project = Project::new(NAMESPACE, server.clone());
-    let seen = async {
+    let (offered, created, evidence) = async {
         docker.acquire(&image, None).await?;
         let settings = installation.parameters(&BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))])).map_err(io::Error::other)?;
         let body = ContainerCreateBody {
@@ -69,10 +69,7 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
         .await?;
         Ok::<_, Box<dyn Error>>((offered, created, evidence))
     }
-    .await;
-    let cleaned = cleanup.closed().await;
-    let (offered, created, evidence) = seen?;
-    cleaned?;
+    .await?;
     assert_eq!(created, offered, "one database loads every offered extension at its advertised default version");
     assert_eq!(evidence.lines().collect::<Vec<_>>(), ["19|5|7", "1"]);
     Ok(())

@@ -9,7 +9,7 @@ use zirbana_virtual_networks::resources::{NextHop, Resource, State};
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::Cloud;
+use crate::cloud::started;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -31,7 +31,7 @@ fn network(range: &str, subnet: &str, peers: &[&str]) -> Result<NetworkSpec, ipn
 
 #[tokio::test]
 async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Result<(), Box<dyn Error>> {
-    let (_cloud, account) = Cloud::start().await?;
+    let account = started().await?;
     let networks = Arc::new(account) as Arc<dyn Networks>;
     let request = Uuid::new_v4();
     let declared = |peers: &[&str]| -> Result<Topology, Box<dyn Error>> {

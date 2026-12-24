@@ -28,18 +28,11 @@ impl fmt::Display for Subject {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Archive<S = Subject> {
-    pub subject: S,
+pub struct Archive {
+    pub subject: Subject,
     pub id: Uuid,
     pub stored: Timestamp,
     pub bytes: u64,
-}
-
-impl<S> Archive<S> {
-    pub fn map<T>(self, describe: impl FnOnce(S) -> T) -> Archive<T> {
-        let Self { subject, id, stored, bytes } = self;
-        Archive { subject: describe(subject), id, stored, bytes }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

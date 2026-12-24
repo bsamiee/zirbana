@@ -1,8 +1,4 @@
 use core::error::Error;
-use core::iter;
-use core::time::Duration;
-use std::process::Command;
-use std::{io, thread};
 
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
@@ -10,43 +6,17 @@ use zirbana_accounts::{Location, Progress, Scope, Supplier};
 use zirbana_dns::DnsError;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::Zones;
+use zirbana_docker_tests::cloud;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const IMAGE: &str = "motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
 const DOMAIN: &str = "example.com";
 const OWNER: Uuid = Uuid::from_u128(4);
 const TTL: Ttl = Ttl::Seconds(300);
-const PAUSE: Duration = Duration::from_millis(100);
-const ATTEMPTS: usize = 300;
 
-struct Cloud(String);
-
-impl Drop for Cloud {
-    fn drop(&mut self) { drop(docker(&["rm", "--force", "--volumes", &self.0])); }
-}
-
-impl Cloud {
-    async fn start() -> Result<(Self, Zones), Box<dyn Error>> {
-        let cloud = Self(format!("zirbana-dns-{}", Uuid::new_v4().simple()));
-        docker(&["run", "--detach", "--name", &cloud.0, "--publish", "127.0.0.1::5000", IMAGE])?;
-        let answers = || docker(&["exec", &cloud.0, "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/moto-api/')"]).is_ok();
-        let mut attempts = iter::repeat_with(answers).take(ATTEMPTS).inspect(|ready| {
-            if !ready {
-                thread::sleep(PAUSE)
-            }
-        });
-        attempts.any(|ready| ready).ok_or("the cloud did not start")?;
-        let address = docker(&["port", &cloud.0, "5000/tcp"])?;
-        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
-        let account = Account::new(&config.into_builder().endpoint_url(format!("http://{address}")).build(), Location { region: Some("us-east-1".to_owned()), zone: None });
-        Ok((cloud, account.into()))
-    }
-}
-
-fn docker(arguments: &[&str]) -> io::Result<String> {
-    let output = Command::new("docker").args(arguments).output()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()).ok_or_else(|| io::Error::other(String::from_utf8_lossy(&output.stderr).into_owned()))
+async fn started() -> Result<Zones, Box<dyn Error>> {
+    let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
+    Ok(Account::new(&config.into_builder().endpoint_url(cloud()?).build(), Location { region: Some("us-east-1".to_owned()), zone: None }).into())
 }
 
 fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
@@ -57,7 +27,7 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
 
 #[tokio::test]
 async fn a_zone_is_made_once_for_its_request() -> Result<(), Box<dyn Error>> {
-    let (_cloud, zones) = Cloud::start().await?;
+    let zones = started().await?;
     let request = Uuid::new_v4();
     assert!(zones.open(DOMAIN, None).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
     let created = zones.create(DOMAIN, request).await?;
@@ -69,7 +39,7 @@ async fn a_zone_is_made_once_for_its_request() -> Result<(), Box<dyn Error>> {
 
 #[tokio::test]
 async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() -> Result<(), Box<dyn Error>> {
-    let (_cloud, zones) = Cloud::start().await?;
+    let zones = started().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
     let zone = zones.open(DOMAIN, None).await?;
     let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));
@@ -101,7 +71,7 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
 
 #[tokio::test]
 async fn a_challenge_keeps_the_proofs_of_other_orders_at_its_name() -> Result<(), Box<dyn Error>> {
-    let (_cloud, zones) = Cloud::start().await?;
+    let zones = started().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
     let zone = zones.open(DOMAIN, None).await?;
     let [first, second, both] =

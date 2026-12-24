@@ -27,10 +27,9 @@ use zirbana_placement::catalog::Generated;
 use zirbana_state::Files;
 
 use super::fixture::{BASE, id, running};
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::services::credential;
-use crate::support::{home, unique};
+use crate::support::{home, own_project, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -168,7 +167,7 @@ async fn trial(run_case: impl AsyncFnOnce(&Trial, [Checkout; 2]) -> Result<(), B
     fs_err::os::unix::fs::symlink(&trial.daemon, &trial.alias)?;
     let shop = unique("shop");
     let folders = ["first", "second"].map(|path| parent.join(path).join(&shop));
-    let [left, right] = folders.each_ref().map(|folder| Cleanup::labelled(&trial.docker, Label::Project, checkout(backend, folder).name, None));
+    folders.iter().try_for_each(|folder| own_project(&trial.docker, &checkout(backend, folder).name))?;
     let start = async |folder: &Path| {
         fs_err::create_dir_all(folder)?;
         fs_err::write(folder.join("backend.ts"), &definition)?;
@@ -178,16 +177,9 @@ async fn trial(run_case: impl AsyncFnOnce(&Trial, [Checkout; 2]) -> Result<(), B
     };
     let [first, second] = &folders;
     let (one, two) = tokio::join!(start(first), start(second));
-    let result = async {
-        let pair = [one?, two?];
-        fs_err::remove_file(&trial.alias)?;
-        run_case(&trial, pair).await
-    }
-    .await;
-    let (removed, cleaned) = tokio::join!(left.closed(), right.closed());
-    result?;
-    removed?;
-    Ok(cleaned?)
+    let pair = [one?, two?];
+    fs_err::remove_file(&trial.alias)?;
+    run_case(&trial, pair).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

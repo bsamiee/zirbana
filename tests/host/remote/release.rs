@@ -34,18 +34,18 @@ use tokio::time::timeout;
 use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::ownership::{WorkloadLabel, labelled, project, unit};
+use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_docker::{Docker, Host, Label, Project};
+use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
 use zirbana_state::Files;
 use zirbana_state::records::Fingerprint;
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::services::{recorded_port, secret};
-use crate::support::{home, unique};
+use crate::support::{home, own, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -75,7 +75,7 @@ impl Machine {
         fs_err::write(folder.join("authorized_keys"), login.public_key().to_openssh()?)?;
         let socket = folder.join("docker.sock");
         let (api, ssh) = (UnixListener::bind(&socket)?, TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?);
-        native(&["build", "--quiet", "--tag", container, "-"], MACHINE).await?;
+        native(&["build", "--quiet", "--label", container, "--tag", container, "-"], MACHINE).await?;
         let keys = format!("--volume={}:/etc/release:ro", folder.display());
         let relay_socket = format!("--volume={}:/var/run/docker.sock", socket.display());
         native(&["run", "--detach", "--init", "--network=host", "--name", container, &keys, &relay_socket, container, "sleep", "infinity"], "").await?;
@@ -336,8 +336,7 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
     let (backend, environment) = (Name::try_new(unique(case))?, Name::try_new("production")?);
     let project = project(&backend, &environment);
     let machine_name = unique("release-machine");
-    let machine_cleanup = Cleanup::named(&docker, vec![machine_name.clone()], Vec::new(), Vec::new(), vec![machine_name.clone()]);
-    let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+    own(&docker, &[Object::Named(&machine_name), Object::Image(&machine_name), Object::Labelled(&NAMESPACE.key(Label::Project), &project.to_string())])?;
     ["home", "machine"].into_iter().try_for_each(|name| fs_err::create_dir(folder.path().join(name)))?;
     let [host, login] = [PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?, PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?];
     let (machine, serve) = Machine::start(&docker, &machine_name, &folder.path().join("machine"), [&host, &login]).await?;
@@ -364,13 +363,10 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
     let store = ClaimStore::new(Files::new(EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store))), &backend, None);
     let key = login.to_openssh(LineEnding::LF)?.to_string();
     let mut trial = Trial { docker, machine, project, environment, store, folder, author, runner, key };
-    let outcome = tokio::select! {
+    tokio::select! {
         result = async { trial.review().await?; Box::pin(run(&mut trial)).await } => result,
         ended = serve => ended.map_err(Into::into),
-    };
-    let (project_cleanup, host_cleanup) = tokio::join!(Box::pin(cleanup.closed()), Box::pin(machine_cleanup.closed()));
-    outcome?;
-    Ok(project_cleanup.and(host_cleanup)?)
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

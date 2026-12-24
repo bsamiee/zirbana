@@ -22,9 +22,9 @@ use zirbana_registry::PinnedImage;
 
 use super::ServiceMode;
 use super::traefik::listeners;
+use crate::DeploymentError;
 use crate::containers::spec;
 use crate::ownership::{NAMESPACE, WorkloadLabel, unit_name};
-use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -64,26 +64,8 @@ pub(crate) struct ServiceInstance<'record> {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ServiceLifetime<'owner> {
-    Session(&'owner Owner),
-    Development { owner: &'owner Owner, durable: &'owner BTreeSet<String> },
+    Session { owner: &'owner Owner, durable: &'owner BTreeSet<String> },
     Durable,
-}
-
-impl<'owner> ServiceLifetime<'owner> {
-    pub(crate) const fn session(self) -> Option<&'owner Owner> {
-        match self {
-            Self::Session(owner) | Self::Development { owner, .. } => Some(owner),
-            Self::Durable => None,
-        }
-    }
-
-    fn supervision(self, container: &str) -> (Lifetime, Restart, Option<&'owner Owner>) {
-        match self {
-            Self::Development { durable, .. } if durable.contains(container) => (Lifetime::Stable, Restart::Always, None),
-            Self::Session(owner) | Self::Development { owner, .. } => (Lifetime::Ephemeral, Restart::Never, Some(owner)),
-            Self::Durable => (Lifetime::Stable, Restart::Always, None),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +96,7 @@ pub(crate) fn specs(
         .map(|instance| {
             let ServiceInstance { name, image, category, engine, containers, ports } = instance;
             let (units, refused): (Vec<_>, Vec<_>) = containers.into_iter().map(|container| unit(&name, category, ports, container)).partition_result();
-            failures.extend(refused.into_iter().map(DriverError::from));
+            failures.extend(refused.into_iter().map(DeploymentError::from));
             (name, engine, image, units)
         })
         .collect::<Vec<_>>();
@@ -127,8 +109,8 @@ pub(crate) fn specs(
     });
     let clashes: Vec<Refusal> =
         iter::chain(repeated(claims, |alias| format!("another container is named `{alias}`")), repeated(listening, |port| format!("port {port} is recorded for more than one container"))).collect();
-    failures.extend(NEVec::try_from_vec(clashes).map(|refusals| DriverError::from(PlanError::Refused(refusals))));
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
+    failures.extend(NEVec::try_from_vec(clashes).map(|refusals| DeploymentError::from(PlanError::Refused(refusals))));
+    DeploymentError::all(failures)?;
     let fronts = units
         .iter()
         .filter_map(|&(name, unit)| match unit.exposure {
@@ -141,7 +123,10 @@ pub(crate) fn specs(
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|&(name, ..)| project.container_name(name)).unique().collect()));
     let published = fronts.into_iter().map(|(_, _, listen, _)| (listen, listen)).collect::<Vec<_>>();
     let made = |(instance, engine, image): (&Name, ServiceEngine, &PinnedImage), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
-        let (lifetime, restart, owner) = lifetime.supervision(&project.container_name(instance));
+        let (lifetime, restart, owner) = match lifetime {
+            ServiceLifetime::Session { owner, durable } if !durable.contains(&project.container_name(instance)) => (Lifetime::Ephemeral, Restart::Never, Some(owner)),
+            ServiceLifetime::Session { .. } | ServiceLifetime::Durable => (Lifetime::Stable, Restart::Always, None),
+        };
         let ServiceContainer { name, mut command, env, variables, user, port, storage, ready, stop, mut uploads } = container;
         let (networks, bindings) = match exposure {
             Exposure::Proxy => {
@@ -169,7 +154,7 @@ pub(crate) fn specs(
             ..ContainerCreateBody::default()
         };
         let keep = Supervision { start: Start::Manual, restart, ready: Some(ready), stop, .. };
-        let row = Container { id: Id::try_from(alias).map_err(PlanError::from)?, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
+        let row = Container { id: Id::try_from(alias)?, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
         let project = owner.map_or_else(|| project.clone(), |owner| project.clone().owned_by(owner.clone()));
         Ok(ContainerSpec { started: true, uploads, ..spec(&project, &row, base, daemon.gateway, image, &networks)? })
     };

@@ -155,7 +155,7 @@ impl fmt::Display for ClaimRemoval {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
+pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment).await?;
         let state = match storage.inspect(environment).await? {
@@ -167,7 +167,7 @@ pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environmen
     .await
 }
 
-pub async fn history(run: &mut Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
+pub async fn history(run: &Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
     run.bounded(async || {
         let retained = stored(document, host, environment).await?.read(environment).await?;
         let revisions = retained.history().map(|release| release.revision).sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect();
@@ -204,7 +204,7 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
     }
 }
 
-pub async fn unlock(run: &mut Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
+pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
     run.bounded(async || {
         let held = state_inputs(document, host, &environment).await?;
         let storage = match &document.state {

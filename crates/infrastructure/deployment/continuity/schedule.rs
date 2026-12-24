@@ -23,7 +23,7 @@ use zirbana_placement::services::Instance;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId};
 
-use super::{BackupError, Backups, Coverage, Database, databases, postgres, repository, saved};
+use super::{Backups, Coverage, Database, archive, databases, repository, saved};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
@@ -34,15 +34,12 @@ use crate::machines::daemons::{manager, service_name};
 use crate::ownership::project;
 use crate::record::Record;
 use crate::services::ServiceTarget;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub const VARIABLE: &str = "ZIRBANA_BACKUP";
+use crate::worker::{Duty, VARIABLE};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Serialize)]
-struct Scheduled {
+pub(crate) struct Scheduled {
     backend: Name,
     environment: Name,
     store: Store,
@@ -98,7 +95,7 @@ pub(crate) async fn schedule(
             })
         })
         .transpose()?;
-    arrange(machine, &project(backend, environment), scheduled.as_ref()).await
+    arrange(machine, &project(backend, environment), scheduled).await
 }
 
 pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Name), project: &Project) -> Result<(), DeploymentError> {
@@ -106,15 +103,16 @@ pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Na
     arrange((connection, &resolved.home), project, None).await
 }
 
-async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<&Scheduled>) -> Result<(), DeploymentError> {
+async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<Scheduled>) -> Result<(), DeploymentError> {
     let name = service_name(&format!("backup-{project}"));
     let wanted = wanted.map(|scheduled| {
+        let every = scheduled.schedule.every;
         Ok::<_, DeploymentError>(Service {
             id: ServiceId::new(name.clone(), Scope::System),
             program: engine_path(EngineHome::System).display().to_string(),
-            arguments: ["internal", "backup"].map(str::to_owned).into(),
-            environment: [(VARIABLE.to_owned(), serde_json::to_string(scheduled)?)].into(),
-            schedule: Some(Schedule::Interval(scheduled.schedule.every.into())),
+            arguments: Duty::command(),
+            environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
+            schedule: Some(Schedule::Interval(every.into())),
             stop: Stop { signal: None, within: Duration::from_secs(90) },
             ..
         })
@@ -122,13 +120,11 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
     Ok(manager(Machine::from(connection.clone()), home).reconcile(&name, wanted.transpose()?.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
-pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, DeploymentError> {
-    let Scheduled { backend, environment, store, schedule, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
+pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     if databases.is_empty() {
-        return Err(BackupError::NoDatabases(environment).into());
+        return Err(DeploymentError::Unsupported { target: environment, reason: "the backup schedule names no database".to_owned() });
     }
-    lifetime.bound(Some(schedule.every));
-    let deadline = lifetime.deadline();
+    let lifetime = &lifetime.within(Some(schedule.every));
     let started = Timestamp::now();
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let abandoned = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?;
@@ -139,13 +135,10 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
             let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
             let storage = repository((&backend, &environment), &store, &accounts).await?;
             let project = project(&backend, &environment);
-            let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), async |database| {
+            let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, async |database| {
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-                let subject = database.subject();
-                storage.discard_unfinished(&subject, |_, initiated| initiated < abandoned).await?;
-                let (captured, file) = Box::pin(postgres::capture(target, &database.name, deadline)).await?;
-                captured.portable()?;
-                Ok(storage.save(&subject, id, &captured, file.path(), None).await?)
+                storage.discard_unfinished(&database.subject(), |_, initiated| initiated < abandoned).await?;
+                archive(target, &storage, database, lifetime.deadline(), async || Ok(id)).await
             });
             Box::pin(archived).await
         })

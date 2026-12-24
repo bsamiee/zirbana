@@ -6,14 +6,13 @@ use futures::future::join_all;
 use futures::{StreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::{Subnet, Vpc};
-use zirbana::reference::{Id, Kind, Origin};
+use zirbana::reference::{Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::Identity;
 use zirbana_compute::machines::NetworkAttachment;
@@ -430,9 +429,6 @@ fn keep<T>(failures: &mut Vec<(Name, DeploymentError)>, name: &Name, result: Res
     }
 }
 
-fn settled(failures: Vec<(Name, DeploymentError)>) -> Result<(), DeploymentError> {
-    let failures = failures.into_iter().map(|(name, error)| (OperationTarget::VirtualNetwork(name), error)).collect();
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Provisioning(failures)))
-}
+fn settled(failures: Vec<(Name, DeploymentError)>) -> Result<(), DeploymentError> { DeploymentError::all(failures.into_iter().map(|(name, error)| error.at(Segment::Network(name)))) }
 
 fn refuse(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }

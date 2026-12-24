@@ -126,7 +126,7 @@ const fn signal_of(signal: Signal) -> supervision::Signal {
     }
 }
 
-pub(crate) fn refusals(failures: NEVec<ServiceError>, prefix: &str) -> Result<NEVec<Refusal>, NEVec<ServiceError>> {
+pub(crate) fn refused(failures: NEVec<ServiceError>, prefix: &str, environment: Option<&Name>) -> DeploymentError {
     let translate = |failure: &ServiceError| {
         let ServiceError::Unsupported { service, field, manager, found } = failure else { return None };
         let at = Site::from(Segment::Daemon(service.strip_prefix(prefix)?.parse().ok()?));
@@ -137,18 +137,26 @@ pub(crate) fn refusals(failures: NEVec<ServiceError>, prefix: &str) -> Result<NE
         };
         Some(at.refuse(format!("{manager} cannot honor `{found}`")))
     };
-    failures.iter().map(translate).collect::<Option<Vec<_>>>().and_then(NEVec::try_from_vec).ok_or(failures)
+    let refusals = failures.iter().map(translate).collect::<Option<Vec<_>>>().and_then(NEVec::try_from_vec);
+    refusals.map_or_else(|| failures.into(), |refusals| DeploymentError::Refused { refusals, environment: environment.cloned() })
 }
 
 // --- [PROGRAMS]
 
-pub(crate) async fn find_programs<K>(machine: &Machine, folders: &OsStr, daemons: &[Daemon<K, Scope>], bound: NonZero<usize>) -> Result<BTreeMap<(Scope, String), PathBuf>, NEVec<ServiceError>> {
+pub(crate) async fn located(
+    machine: &Machine,
+    folders: &OsStr,
+    daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>,
+    environment: Option<&Name>,
+    bound: NonZero<usize>,
+) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
     let bare = daemons.iter().filter(|daemon| matches!(daemon.binary, Binary::Present)).filter_map(|daemon| Some((daemon.scope, [daemon.command.program.bare()?.to_owned()])));
     let searched = stream::iter(grouped::<_, _, BTreeSet<_>>(bare)).map(async |(scope, names)| {
         let found = machine.find_programs(folders, names, scope_of(scope).into()).await.map_err(ServiceError::from)?;
         Ok::<_, ServiceError>(found.into_iter().map(move |(name, path)| ((scope, name), path)).collect::<Vec<_>>())
     });
-    searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok().map(|found| found.into_iter().flatten().collect())
+    let found = searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
+    resolve_programs(daemons, &found.into_iter().flatten().collect()).map_err(|refusals| DeploymentError::Refused { refusals, environment: environment.cloned() })
 }
 
 pub fn resolve_programs(
@@ -175,7 +183,7 @@ pub fn resolve_programs(
 
 // --- [MACHINES]
 
-pub(crate) async fn reconcile(
+pub(crate) async fn deploy(
     (connection, home): (&zirbana_ssh::Client, &Path),
     root: &Path,
     project: &Project,
@@ -184,12 +192,9 @@ pub(crate) async fn reconcile(
     daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
-    let prefix = service_prefix(project);
-    let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) };
-    let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
-    let host = Machine::from(connection.clone());
-    let found = find_programs(&host, Manager::Systemd.default_path().as_ref(), &wanted, bound).await?;
-    let wanted = resolve_programs(wanted, &found).map_err(refused)?;
+    let (host, prefix) = (Machine::from(connection.clone()), service_prefix(project));
+    let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect();
+    let wanted = located(&host, Manager::Systemd.default_path().as_ref(), wanted, Some(environment), bound).await?;
     let services = wanted.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
-    manager(host, home).reconcile(&prefix, &services, bound).await.map_err(|failures| refusals(failures, &prefix).map_or_else(DeploymentError::from, refused))
+    manager(host, home).reconcile(&prefix, &services, bound).await.map_err(|failures| refused(failures, &prefix, Some(environment)))
 }

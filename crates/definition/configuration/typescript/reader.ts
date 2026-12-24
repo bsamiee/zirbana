@@ -1,13 +1,13 @@
 type Values = Readonly<Record<string, string | undefined>>;
 
-type Form = "text" | "port" | "integer" | "flag" | Rows;
+type Form = "text" | "port" | "integer" | "flag" | Fields;
 
-interface Rows {
+interface Fields {
     readonly [property: string]: string | readonly [variable: string, form: Form, hidden?: true];
 }
 
 interface Reader {
-    readonly forms: Readonly<Record<Exclude<Form, Rows>, readonly [expected: string, parse: (value: string) => unknown]>>;
+    readonly forms: Readonly<Record<Exclude<Form, Fields>, readonly [expected: string, parse: (value: string) => unknown]>>;
     readonly decode: (values: Values, refused: string[], name: string, form: Form) => any;
     readonly read: <Found>(app: string, values: Values, name: string, form: Form) => Found;
 }

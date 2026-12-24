@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use bollard::models::ContainerStateStatusEnum;
 use futures::future::OptionFuture;
-use nonempty_collections::nev;
 use oci_spec::image::Digest;
 use zirbana::names::Name;
 use zirbana::reference::ProcessReference;
@@ -19,7 +18,6 @@ use zirbana_docker::projects::plan::{Change, Plan, Resource};
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label};
 
-use super::LaunchFailure;
 use super::container::ProcessContainer;
 use super::task::exited;
 use crate::DeploymentError;
@@ -106,7 +104,7 @@ impl Launcher<'_> {
             }
             Err(failure) => {
                 let undone = OptionFuture::from(installs.then(|| Box::pin(self.withdraw(&process)))).await.transpose();
-                Err(unrecovered(&process.reference, failure, undone.map(drop)))
+                DeploymentError::cleaned(Err(failure), undone.map(drop))
             }
         }
     }
@@ -185,13 +183,5 @@ async fn is_recorded(receipt: Option<&(PathBuf, String)>) -> std::io::Result<boo
     match fs_err::tokio::read_to_string(file).await {
         Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(false),
         held => Ok(held? == *key),
-    }
-}
-
-fn unrecovered(reference: &ProcessReference, failure: DeploymentError, recovery: Result<(), DeploymentError>) -> DeploymentError {
-    let failed = |source| LaunchFailure { app: reference.app.name().clone(), source: Box::new(source) };
-    match recovery {
-        Ok(()) => failure,
-        Err(recovery) => DeploymentError::Applications(nev![failed(failure), failed(recovery)]),
     }
 }

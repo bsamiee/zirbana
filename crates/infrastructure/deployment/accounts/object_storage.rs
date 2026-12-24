@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AwsCredential};
 use object_store::{CredentialProvider, StaticCredentialProvider};
 use tokio::sync::Mutex;
@@ -95,7 +94,7 @@ impl Accounts {
         let builder = match bucket {
             Store::Aws(spec) => {
                 let config = accounts.aws_in(spec.region.as_deref(), name).await?;
-                let missing = || DeploymentError::Unset(NEVec::new(Site::from(Subject::Backend).key("state").refuse(format!("needs `AWS_REGION` for bucket `{name}`, which is not set"))));
+                let missing = || Site::from(Subject::Backend).key("state").refuse(format!("needs `AWS_REGION` for bucket `{name}`, which is not set"));
                 let region = config.region().filter(|region| !region.as_ref().is_empty()).ok_or_else(missing)?.to_string();
                 let credentials = config.credentials_provider().map(|provider| SharedCredentials { provider, held: Mutex::default() });
                 let builder = config.endpoint_url().map_or_else(|| builder.clone(), |endpoint| builder.clone().with_endpoint(endpoint)).with_region(region);

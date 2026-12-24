@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 use uuid::Uuid;
+use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana_monitoring::probes::ProbeIdentity;
 
@@ -43,7 +44,9 @@ pub trait Request: clap::Args + DeserializeOwned + JsonSchema + 'static {
     const EFFECT: Effect;
     const REPEATS: bool = false;
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
+    fn environment(&self) -> Option<&Name> { None }
+
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,8 +177,12 @@ pub fn each(visitor: &mut impl Visitor) {
     visitor.visit::<Cost>();
 }
 
-pub async fn defined<T>(run: &mut Run, host: &Host, work: impl AsyncFnOnce(&mut Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let within = run.limit();
-    let definition = Definition::load(run, host, within).await?;
-    work(run, &definition).await.map_err(|error| definition.with_source(error))
+pub async fn answer(request: impl Request, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let environment = request.environment().cloned();
+    request.answer(run, host, reply).await.map_err(|error| error.within(environment))
+}
+
+pub async fn defined<T>(run: &Run, host: &Host, work: impl AsyncFnOnce(&Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    let definition = Definition::load(run, host).await?;
+    work(&run.within(definition.document().timeout), &definition).await.map_err(|error| definition.with_source(error))
 }

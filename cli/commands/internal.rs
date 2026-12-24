@@ -5,7 +5,6 @@ use std::process::ExitCode;
 use futures::FutureExt;
 use jiff::Timestamp;
 use tokio::signal::unix::SignalKind;
-use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::development::{cleanup, sessions};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::paths::EngineHome;
@@ -38,7 +37,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
             blocked(async {
                 let stopped = wait_for_signal([SignalKind::terminate(), SignalKind::hangup()]).map_err(CliError::from).inspect_err(unready)?;
                 let served = sessions::serve(&home, &engine, grace.unsigned_abs(), idle.unsigned_abs(), io::stdout(), stopped.map(|_| ())).await;
-                Ok(served.map_err(DeploymentError::from)?)
+                Ok(served?)
             })
         }
         Internal::Hold => {
@@ -46,7 +45,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
             blocked(async {
                 let holder = Process::caller().map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })?;
                 let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);
-                Ok(sessions::attach(&home, &engine, holder, streams).await.map_err(DeploymentError::from)?)
+                Ok(sessions::attach(&home, &engine, holder, streams).await?)
             })
         }
         Internal::Work => blocked(async {
@@ -54,14 +53,11 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
             Ok(serve(Reader::stdin()?, Writer::stdout()?, stopped.map(drop)).await?)
         }),
         Internal::Ready { name, ready } => blocked(async { Ok(wait_ready(&name, &ready).await?) }),
-        Internal::OutboxRelay { encoded } => blocked(async {
-            let mut run = Run::new("outbox-relay", Timestamp::now()).with_signals()?;
-            run.bound(project.within);
-            Ok(worker::run(&mut run, &encoded).await?)
-        }),
-        Internal::Backup { encoded } => blocked(async {
-            let mut run = Run::new("backup", Timestamp::now()).with_signals()?;
-            Ok(Output::Text.send(&schedule::run(&mut run, &encoded).await?)?)
+        Internal::Maintain { encoded } => blocked(async {
+            let run = Run::new("maintain", Timestamp::now()).with_signals()?.within(project.within);
+            let Some(backups) = worker::maintain(&run, &encoded).await? else { return Ok(()) };
+            Output::Text.send(&backups)?;
+            backups.failure().map_or(Ok(()), |failure| Err(failure.into()))
         }),
     }
     .map(|()| ExitCode::SUCCESS)

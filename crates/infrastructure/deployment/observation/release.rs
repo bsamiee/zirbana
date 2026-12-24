@@ -1,7 +1,6 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
@@ -17,6 +16,7 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
 use serde::Serialize;
 use uuid::Uuid;
+use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana_state::records::Revision;
@@ -24,13 +24,11 @@ use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::Export;
 use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 
-use super::Failure;
 use crate::DeploymentError;
-use crate::host::Host;
-use crate::inventory::access_inputs;
+use crate::accounts::requirements::Scope;
+use crate::host::{Host, Run};
 use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use crate::plan::Target;
-use crate::remote::environment_store;
+use crate::operator::Operator;
 
 #[derive(Debug, Serialize)]
 pub struct Import<'document> {
@@ -72,19 +70,23 @@ impl fmt::Display for Import<'_> {
     }
 }
 
-pub async fn import<'document>(store: &TelemetryStore, destination: Option<&str>, document: &'document Document, target: &Target, host: &Host) -> Result<Import<'document>, DeploymentError> {
-    let environment = target.environment(document)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, Failure::Environment))?;
-    let (held, _) = access_inputs(document, environment, host).await;
-    let storage = environment_store(document, host, &held).await?;
+pub async fn import<'document>(
+    run: &Run,
+    store: &TelemetryStore,
+    destination: Option<&str>,
+    document: &'document Document,
+    environment: &'document Environment,
+    host: &Host,
+) -> Result<Import<'document>, DeploymentError> {
+    let state = Operator::open(run, document, Some(environment), host, Scope::Access).await?.state().await?;
     let environment = environment.id.name();
-    let state = storage.read(environment).await?;
     let at = Timestamp::now();
     let releases = stream::iter(state.journal().revisions()).then(async |(revision, operations)| {
         let signals = stream::iter(signals(&document.backend, environment, revision, &operations)).then(async |batch| {
             let sequence = store.record(&batch, at, Some(revision.id), destination.as_slice()).await?;
-            Ok::<_, Failure>(StoredSignal { signal: batch.signal(), sequence })
+            Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence })
         });
-        Ok::<_, Failure>(Deployment { revision, signals: signals.try_collect().await? })
+        Ok::<_, DeploymentError>(Deployment { revision, signals: signals.try_collect().await? })
     });
     Ok(Import { environment, releases: releases.try_collect().await?, exported: None })
 }

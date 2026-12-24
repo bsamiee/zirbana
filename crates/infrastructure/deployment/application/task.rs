@@ -31,7 +31,7 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
     operation: &OperationId,
     claim: &Claim,
 ) -> Result<(), DeploymentError> {
-    let failed = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
+    let failed = |reason| DeploymentError::Unsupported { target: app.id.name().clone(), reason };
     let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
     let recorded = claim.state();
     let held = recorded.journal().get(operation);

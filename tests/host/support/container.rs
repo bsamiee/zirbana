@@ -7,33 +7,29 @@ use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, 
 use bollard::query_parameters::{CreateContainerOptions, LogsOptions};
 use futures::TryStreamExt;
 use tokio::time::timeout;
-use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::exec::{Exit, ExitCause};
 use zirbana_docker::projects::warn;
-use zirbana_docker::{Docker, DockerError, Label, Project};
+use zirbana_docker::{Docker, DockerError};
+use zirbana_docker_tests::Object;
 
-use super::cleanup::Cleanup;
-use super::{paired, unique};
+use super::{own, paired, unique};
 
 // --- [EXECUTION] -----------------------------------------------------------------------
 
 pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) -> Result<(String, i64, Vec<u8>, Vec<u8>), Box<dyn core::error::Error>> {
     let name = unique("host-image-run");
-    let project = Project::new(NAMESPACE, format!("fixture.{name}"));
+    own(docker, &[Object::Named(&name)])?;
     let host = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }), ..HostConfig::default() };
     let body = ContainerCreateBody {
         image: Some(image.to_owned()),
         cmd: Some(command.iter().map(|&argument| argument.to_owned()).collect()),
-        labels: Some(project.labels()),
         tty: Some(false),
         host_config: Some(host),
         ..ContainerCreateBody::default()
     };
     let options = CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() };
-    let mut cleanup = Cleanup::labelled(docker, Label::Project, project.to_string(), None);
     let running = async {
         let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await.map_err(io::Error::other)?;
-        cleanup.acquired_container(id.clone());
         warn(&id, warnings);
         docker.api().start_container(&id, None).await.map_err(io::Error::other)?;
         let exit = exit_code(docker.wait_exit(&id, None).await)?;
@@ -43,9 +39,7 @@ pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) ->
         let (image_id, (stdout, stderr)) = paired(inspected, logs, || [format!("inspect container `{id}`"), format!("read logs for container `{id}`")])?;
         Ok((image_id, exit, stdout, stderr))
     };
-    let ran = timeout(Duration::from_secs(30), running).await.map_err(io::Error::from).flatten();
-    let (output, ()) = paired(ran, cleanup.closed().await, || [format!("run image `{image}`"), format!("clean up after image `{image}`")])?;
-    Ok(output)
+    Ok(timeout(Duration::from_secs(30), running).await.map_err(io::Error::from).flatten()?)
 }
 
 async fn output(docker: &Docker, id: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {

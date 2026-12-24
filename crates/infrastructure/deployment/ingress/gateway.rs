@@ -18,11 +18,11 @@ use zirbana_reverse_proxy::traefik::{Host, Proxy};
 
 use super::publication::BackendLocation;
 use super::refused;
+use crate::DeploymentError;
 use crate::containers::{pinned, read_file, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::services::traefik::{ADMINISTRATION, USER};
-use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -64,7 +64,7 @@ pub(crate) struct ProxyContainer<'docker> {
 }
 
 impl ProxyContainer<'_> {
-    async fn run<const COUNT: usize>(&self, command: [&str; COUNT]) -> Result<Vec<u8>, DriverError> {
+    async fn run<const COUNT: usize>(&self, command: [&str; COUNT]) -> Result<Vec<u8>, DeploymentError> {
         let command = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
         Ok(self.docker.output(&self.container, command).await?)
     }
@@ -72,20 +72,20 @@ impl ProxyContainer<'_> {
 
 #[async_trait]
 impl Host for ProxyContainer<'_> {
-    type Error = DriverError;
+    type Error = DeploymentError;
 
-    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DriverError> { Ok(read_file(self.docker, &self.container, path).await?) }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(read_file(self.docker, &self.container, path).await?) }
 
-    async fn write(&self, path: &str, contents: Option<&[u8]>) -> Result<(), DriverError> {
+    async fn write(&self, path: &str, contents: Option<&[u8]>) -> Result<(), DeploymentError> {
         match contents {
             Some(contents) => Ok(write_file(self.docker, &self.container, path, USER, contents).await?),
             None => self.run(["rm", "-f", path]).await.map(drop),
         }
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>, DriverError> { self.run(["wget", "-qO", "-", url]).await }
+    async fn get(&self, url: &str) -> Result<Vec<u8>, DeploymentError> { self.run(["wget", "-qO", "-", url]).await }
 
-    async fn peers(&self) -> Result<BTreeSet<SocketAddr>, DriverError> {
+    async fn peers(&self) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
         match self.docker.container(&self.container).await? {
             Some(proxy) if is_running(&proxy) => Ok(self.docker.tcp_peers(&self.container).await?),
             _ => Ok(BTreeSet::new()),

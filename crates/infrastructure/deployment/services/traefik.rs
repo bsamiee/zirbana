@@ -14,8 +14,8 @@ use zirbana_reverse_proxy::traefik::{Administration, Proxy, Routes, configuratio
 
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
+use crate::DeploymentError;
 use crate::ingress::ProxyContainer;
-use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,7 +53,7 @@ impl Service for Traefik {
         target: ServiceTarget<'_>,
         shares: ServiceShares<'_>,
         _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
         let buckets = shares.overwritable.iter().map(|(front, bucket)| (front, bucket.as_str()));
         Ok((BTreeSet::new(), load_buckets(target, overwritable(buckets)).await.err().into_iter().collect()))
     }
@@ -93,12 +93,12 @@ fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
     (format!("{front}{BUCKET}{bucket}"), router)
 }
 
-fn serving(target: ServiceTarget<'_>) -> Result<Proxy<ProxyContainer<'_>>, DriverError> {
+fn serving(target: ServiceTarget<'_>) -> Result<Proxy<ProxyContainer<'_>>, DeploymentError> {
     let host = ProxyContainer { docker: target.docker, container: target.container(None)? };
     Ok(Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() })
 }
 
-pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DriverError> {
+pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DeploymentError> {
     let proxy = serving(target)?;
     let (held, active) = (proxy.installed(BUCKETS).await?, proxy.loaded().await?);
     let recorded = held.filter(|held| active.has(held, |id, _| id.contains(BUCKET))).unwrap_or_default();
@@ -111,4 +111,6 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
     Ok(retained)
 }
 
-async fn load_buckets(target: ServiceTarget<'_>, wanted: Routes) -> Result<(), DriverError> { serving(target)?.install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await }
+async fn load_buckets(target: ServiceTarget<'_>, wanted: Routes) -> Result<(), DeploymentError> {
+    serving(target)?.install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await
+}

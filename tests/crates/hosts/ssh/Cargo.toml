@@ -24,6 +24,7 @@ test = false
 rand = { workspace = true, features = ["sys_rng"] }
 russh.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+zirbana-docker-tests.workspace = true
 zirbana-ssh.workspace = true
 
 [dev-dependencies]

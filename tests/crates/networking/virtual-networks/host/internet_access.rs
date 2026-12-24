@@ -9,7 +9,7 @@ use zirbana_virtual_networks::resources::{IngressRule, Protocol};
 use zirbana_virtual_networks::topology::{Action, NetworkSpec, Observed, Part, ResourceKey, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::Cloud;
+use crate::cloud::started;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -41,7 +41,7 @@ fn admitted(observed: &Observed) -> Result<(&BTreeSet<IngressRule>, &BTreeSet<In
 
 #[tokio::test]
 async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_owner() -> Result<(), Box<dyn Error>> {
-    let (_cloud, account) = Cloud::start().await?;
+    let account = started().await?;
     let client = aws_sdk_ec2::Client::new(account.config());
     let networks = Arc::new(account) as Arc<dyn Networks>;
     let (owner, request) = (Uuid::new_v4(), Uuid::new_v4());

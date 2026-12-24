@@ -18,7 +18,7 @@ use zirbana_postgres::schema::comparison::reconcile_owned;
 use zirbana_postgres::{PostgresError, Server};
 
 use super::DatabaseRequest;
-use crate::DriverError;
+use crate::DeploymentError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -94,7 +94,7 @@ impl QueueRequest {
         streams: &BTreeSet<MessageBinding>,
         bindings: &Bindings<'_, ServiceEngine>,
         relay_targets: usize,
-    ) -> Result<Self, DriverError> {
+    ) -> Result<Self, DeploymentError> {
         let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
             .into_iter()
             .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
@@ -108,13 +108,13 @@ impl QueueRequest {
                         (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
                     }
                     DeliveryMode::Forwarded(app) => {
-                        let (instance, share) = bindings.work_database(name).ok_or_else(|| DriverError::MissingReceiver { queue: name.clone(), database: database.to_owned() })?;
+                        let (instance, share) = bindings.work_database(name).ok_or_else(|| DeploymentError::MissingReceiver { queue: name.clone(), database: database.to_owned() })?;
                         let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
                         let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
                         (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] }, Vec::new())
                     }
                 };
-                Ok::<_, DriverError>((QueueDefinition { name: resource_name(name, category), stream, location }, producers))
+                Ok::<_, DeploymentError>((QueueDefinition { name: resource_name(name, category), stream, location }, producers))
             })
             .process_results(|requests| requests.unzip())?;
         Ok(Self { definitions, relay_targets, producers: producers.into_iter().flatten().collect() })
@@ -164,7 +164,7 @@ const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
 
 // --- [PLANNING]
 
-pub(super) async fn plan(server: &Server<'_>, roles: &RoleNames, wanted: &[QueueDefinition], exists: bool, draining: bool) -> Result<QueuePlan, DriverError> {
+pub(super) async fn plan(server: &Server<'_>, roles: &RoleNames, wanted: &[QueueDefinition], exists: bool, draining: bool) -> Result<QueuePlan, DeploymentError> {
     let current = if exists { server.has_current_schema(&roles.writer, &DECLARED.schema_objects()).await } else { Ok(None) };
     match current {
         Ok(Some(true)) => {
@@ -178,10 +178,10 @@ pub(super) async fn plan(server: &Server<'_>, roles: &RoleNames, wanted: &[Queue
     }
 }
 
-async fn observed(connection: &mut PgConnection, owner: &str, roles: &RoleNames) -> Result<(Observed, RelayWork), DriverError> {
+async fn observed(connection: &mut PgConnection, owner: &str, roles: &RoleNames) -> Result<(Observed, RelayWork), DeploymentError> {
     let schema = Schema::default();
     let database = &roles.writer;
-    let failed = |source| DriverError::Queues { database: database.to_owned(), source };
+    let failed = |source| DeploymentError::Queues { database: database.to_owned(), source };
     let workers = WORKER.holders(connection).await.map_err(PostgresError::from)?;
     let producers = PRODUCER.holders(connection).await.map_err(PostgresError::from)?;
     let grantees = PRODUCER.grantees(connection, owner).await.map_err(PostgresError::from)?;
@@ -215,11 +215,11 @@ fn changes(names: &RoleNames, wanted: &[QueueDefinition], held: &Observed, drain
 
 // --- [EXECUTION]
 
-pub(super) async fn apply(server: &Server<'_>, database: &str, plan: &QueuePlan, ready: impl Fn(&str) -> bool) -> Result<(), DriverError> {
+pub(super) async fn apply(server: &Server<'_>, database: &str, plan: &QueuePlan, ready: impl Fn(&str) -> bool) -> Result<(), DeploymentError> {
     if matches!(plan, QueuePlan::Change { changes, .. } if changes.is_empty()) {
         return Ok(());
     }
-    let failed = |source| DriverError::Queues { database: database.to_owned(), source };
+    let failed = |source| DeploymentError::Queues { database: database.to_owned(), source };
     let attempt = async || {
         server
             .endpoints
@@ -250,14 +250,14 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, plan: &QueuePlan,
                         apply_change(&mut transaction, database, &schema, change).await.map_err(failed)?;
                     }
                     transaction.commit().await.map_err(PostgresError::from)?;
-                    Ok(())
+                    Ok::<_, DeploymentError>(())
                 }
                 .await)
             })
             .await?
     };
-    let blocked = |failure: &DriverError| {
-        matches!(failure, DriverError::Postgres(failure)
+    let blocked = |failure: &DeploymentError| {
+        matches!(failure, DeploymentError::Postgres(failure)
             if failure.query().and_then(sqlx::Error::as_database_error).and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55P03"))
     };
     attempt.retry(ExponentialBuilder::default().with_jitter()).when(blocked).await

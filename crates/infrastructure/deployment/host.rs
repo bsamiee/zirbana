@@ -1,8 +1,10 @@
 use core::fmt::Display;
+use core::future::pending;
 use core::num::NonZero;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::{io, thread};
 
 use futures::future::OptionFuture;
@@ -10,7 +12,7 @@ use jiff::{SignedDuration, Timestamp};
 use object_store::aws::AmazonS3;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind, signal};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -91,7 +93,6 @@ impl Host {
         let root = self.root.clone();
         Ok(task::spawn_blocking(move || {
             fs_err::metadata(&root)?.is_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotADirectory, root.display().to_string()))?;
-            crate::ownership::CheckoutDocker::initialize(&folder)?;
             zirbana_filesystem::replace(&folder, 0o644, root.as_os_str().as_encoded_bytes())?;
             Ok::<_, io::Error>(guard)
         })
@@ -114,27 +115,13 @@ impl Host {
 
 // --- [SERVICES] ------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct Signals {
-    interrupted: unix::Signal,
-    terminated: unix::Signal,
-}
-
-impl Signals {
-    async fn received(&mut self) -> Signal {
-        tokio::select! {
-            Some(()) = self.interrupted.recv() => Signal::Int,
-            Some(()) = self.terminated.recv() => Signal::Term,
-            else => core::future::pending().await,
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Run {
+    pub parallel: NonZero<usize>,
     command: &'static str,
-    signals: Option<Signals>,
-    cancellation: Option<CancellationToken>,
+    cancellation: CancellationToken,
+    signals: Option<Arc<Mutex<[unix::Signal; 2]>>>,
+    received: Arc<OnceLock<Signal>>,
     began: Instant,
     before: core::time::Duration,
     timeout: Option<Duration>,
@@ -144,64 +131,86 @@ impl Run {
     #[must_use]
     pub fn new(command: &'static str, started: Timestamp) -> Self {
         let before = Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs();
-        Self { command, signals: None, cancellation: None, began: Instant::now(), before, timeout: None }
+        Self { parallel: processors(), command, cancellation: CancellationToken::new(), signals: None, received: Arc::default(), began: Instant::now(), before, timeout: None }
     }
 
     #[must_use]
-    pub fn with_cancellation(self, token: CancellationToken) -> Self { Self { cancellation: Some(token), ..self } }
+    pub fn with_cancellation(self, cancellation: CancellationToken) -> Self { Self { cancellation, ..self } }
+
+    #[must_use]
+    pub fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
 
     pub fn with_signals(self) -> Result<Self, DeploymentError> {
-        let listen = |kind| signal(kind).map_err(|source| DeploymentError::Io { operation: Operation::Signal, source });
-        let signals = Signals { interrupted: listen(SignalKind::interrupt())?, terminated: listen(SignalKind::terminate())? };
-        Ok(Self { signals: Some(signals), ..self })
+        let signals = [SignalKind::interrupt(), SignalKind::terminate()].try_map(signal).map_err(|source| DeploymentError::Io { operation: Operation::Signal, source })?;
+        Ok(Self { signals: Some(Arc::new(Mutex::new(signals))), ..self })
     }
 
-    pub const fn bound(&mut self, timeout: Option<Duration>) { self.timeout = timeout; }
+    #[must_use]
+    pub fn within(&self, timeout: Option<Duration>) -> Self { Self { timeout: self.timeout.into_iter().chain(timeout).min(), ..self.clone() } }
 
-    pub(crate) const fn limit(&self) -> Option<Duration> { self.timeout }
-
-    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
-        let (_, end) = self.budget()?;
-        Some(end.into_std())
-    }
+    pub(crate) fn deadline(&self) -> Option<Instant> { self.budget().map(|(_, end)| end) }
 
     pub(crate) fn readiness_deadline(&self, declared: Option<Duration>) -> Instant {
         let now = Instant::now();
         let within = declared.or(self.timeout).unwrap_or_else(Ready::within);
         let readiness = now.checked_add(within.into()).unwrap_or_else(|| now + core::time::Duration::from(Ready::within()));
-        self.budget().map_or(readiness, |(_, end)| end.min(readiness))
+        self.deadline().map_or(readiness, |end| end.min(readiness))
     }
 
-    pub async fn bounded<T, E>(&mut self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
+    pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
-        let command = self.command;
-        let budget = self.budget();
-        self.drive(budget, |cancel| Err(E::from(DeploymentError::Ended { command, cancel })), work).await
-    }
-
-    pub(crate) async fn interruptible<T>(&mut self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let command = self.command;
-        self.drive(None, |cancel| Err(DeploymentError::Ended { command, cancel }), work).await
-    }
-
-    pub async fn held(&mut self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> { self.drive(None, |_| Ok(()), work).await }
-
-    async fn drive<T, E>(&mut self, deadline: Option<(Duration, Instant)>, stopped: impl FnOnce(Cancel) -> Result<T, E>, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E> {
         tokio::select! {
             biased;
-            cancel = stop(self.cancellation.as_ref(), self.signals.as_mut(), deadline) => stopped(cancel),
+            cancel = self.interrupted() => Err(self.ended(cancel).into()),
             done = Box::pin(async { work().await }) => done,
         }
     }
 
-    pub(crate) async fn interrupted(&mut self) -> Cancel {
-        let deadline = self.budget();
-        stop(self.cancellation.as_ref(), self.signals.as_mut(), deadline).await
+    #[must_use]
+    pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
+
+    pub async fn held(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        match self.unlimited().bounded(work).await {
+            Err(DeploymentError::Ended { .. }) => Ok(()),
+            done => done,
+        }
     }
 
-    pub(crate) async fn cancelled(&self) -> DeploymentError {
-        let cancel = stop(self.cancellation.as_ref(), None, None).await;
-        DeploymentError::Ended { command: self.command, cancel }
+    pub(crate) async fn interrupted(&self) -> Cancel {
+        tokio::select! {
+            biased;
+            cancel = self.cancelled() => cancel,
+            received = self.signalled() => {
+                let received = *self.received.get_or_init(|| received);
+                self.cancellation.cancel();
+                Cancel::Signal(received)
+            }
+        }
+    }
+
+    pub(crate) async fn cancelled(&self) -> Cancel {
+        let expired = OptionFuture::from(self.budget().map(async |(stated, end)| {
+            sleep_until(end).await;
+            stated
+        }));
+        tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => self.received.get().map_or(Cancel::Requested, |&received| Cancel::Signal(received)),
+            Some(stated) = expired => Cancel::Timeout(stated),
+        }
+    }
+
+    pub(crate) const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
+
+    async fn signalled(&self) -> Signal {
+        let Some(signals) = &self.signals else { return pending().await };
+        let mut signals = signals.lock().await;
+        let [interrupted, terminated] = &mut *signals;
+        tokio::select! {
+            Some(()) = interrupted.recv() => Signal::Int,
+            Some(()) = terminated.recv() => Signal::Term,
+            else => pending().await,
+        }
     }
 
     fn budget(&self) -> Option<(Duration, Instant)> {
@@ -212,20 +221,6 @@ impl Run {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn stop(token: Option<&CancellationToken>, signals: Option<&mut Signals>, deadline: Option<(Duration, Instant)>) -> Cancel {
-    let expired = OptionFuture::from(deadline.map(async |(stated, end)| {
-        sleep_until(end).await;
-        stated
-    }));
-    tokio::select! {
-        biased;
-        Some(()) = OptionFuture::from(token.map(CancellationToken::cancelled)) => Cancel::Requested,
-        Some(stated) = expired => Cancel::Timeout(stated),
-        Some(received) = OptionFuture::from(signals.map(Signals::received)) => Cancel::Signal(received),
-        else => core::future::pending().await,
-    }
-}
 
 pub(crate) async fn store(bucket: &zirbana::provider::Store, held: &std::collections::BTreeMap<String, SecretString>) -> Result<AmazonS3, DeploymentError> {
     let secret = Secret::from(bucket);
@@ -244,6 +239,7 @@ pub(crate) async fn store(bucket: &zirbana::provider::Store, held: &std::collect
     crate::accounts::Accounts::new(&credentials, true).state_bucket(bucket).await
 }
 
-pub fn processors() -> Result<NonZero<usize>, DeploymentError> { thread::available_parallelism().map_err(|source| DeploymentError::Io { operation: Operation::Count, source }) }
+#[must_use]
+pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
 
 pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { claim.release_after(result, DeploymentError::cleanup).await }

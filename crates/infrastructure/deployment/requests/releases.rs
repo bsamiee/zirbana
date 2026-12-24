@@ -40,7 +40,7 @@ impl Request for Generate {
     const ABOUT: &'static str = "Write each app's typed interface and list the files";
     const EFFECT: Effect = Effect::Change;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             let files = run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host).await).await?;
@@ -66,7 +66,9 @@ impl Request for Plan {
     const ABOUT: &'static str = "Show placement, observed resources and proposed changes without applying them";
     const EFFECT: Effect = Effect::Read;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { self.environment.name() }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let plan = crate::plan::inspect(run, definition.document(), &self.environment, host).await?;
             reply.send_partial(plan, |plan| match (self.out, plan) {
@@ -102,7 +104,9 @@ impl Request for Apply {
     const ABOUT: &'static str = "Apply the definition or a saved plan locally or on the environment's machines";
     const EFFECT: Effect = Effect::Replace;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { self.environment.as_ref()?.name() }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let requested = match (self.environment, self.plan) {
             (environment, None) => Either::Left(environment.unwrap_or_default()),
             (None, Some(path)) => Either::Right(Saved::read(lifetime, host, &path).await?),
@@ -111,7 +115,7 @@ impl Request for Apply {
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             match requested {
-                Either::Left(environment) => deployed(Box::pin(crate::rollout::apply(run, document, &environment, self.parallel, host)).await, reply),
+                Either::Left(environment) => deployed(Box::pin(crate::rollout::apply(&run.with_parallel(self.parallel), document, &environment, host)).await, reply),
                 Either::Right(saved) => Box::pin(saved.apply(run, document, host, self.parallel, reply)).await,
             }
         })
@@ -137,7 +141,9 @@ impl Request for Rollback {
     const ABOUT: &'static str = "Plan or restore an earlier retained release";
     const EFFECT: Effect = Effect::Read;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             let plan = rollback::plan(run, document, &self.environment, host, self.to).await?;
@@ -169,7 +175,9 @@ impl Request for Destroy {
     const ABOUT: &'static str = "Plan or remove the resources an environment no longer declares";
     const EFFECT: Effect = Effect::Read;
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let selection = match (self.workloads, self.delete) {
             (false, data) => Selection::Obsolete { data: data.into_iter().collect() },
             (true, data) if data.is_empty() => Selection::Workloads,
@@ -177,7 +185,7 @@ impl Request for Destroy {
         };
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
-            let plan = run.bounded(async || crate::retirement::plan(document, &self.environment, host, selection).await).await?;
+            let plan = run.bounded(async || crate::retirement::plan(run, document, &self.environment, host, selection).await).await?;
             let unresolved = plan.partial().then_some(DeploymentError::Unresolved("removal observations"));
             Box::pin(self.review.complete(plan, unresolved, run, document, host, reply)).await
         })
@@ -195,15 +203,7 @@ pub struct Review {
 }
 
 impl Review {
-    async fn complete(
-        self,
-        plan: impl Answer + Into<Saved>,
-        unresolved: Option<DeploymentError>,
-        run: &mut Run,
-        document: &Document,
-        host: &Host,
-        reply: &mut dyn Reply,
-    ) -> Result<(), DeploymentError> {
+    async fn complete(self, plan: impl Answer + Into<Saved>, unresolved: Option<DeploymentError>, run: &Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         if self.apply {
             plan.into().apply(run, document, host, None, reply).await
         } else {
@@ -221,20 +221,33 @@ enum Saved {
 }
 
 impl Saved {
-    async fn read(run: &mut Run, host: &Host, path: &Path) -> Result<Self, DeploymentError> {
+    async fn read(run: &Run, host: &Host, path: &Path) -> Result<Self, DeploymentError> {
         let bytes = run.bounded(async || fs_err::tokio::read(host.root.join(path)).await.map_err(DeploymentError::from)).await?;
         Ok(zirbana::decoding::read(&bytes)?)
     }
 
     fn write(&self, host: &Host, path: &Path) -> Result<(), DeploymentError> { Ok(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(self)?.as_slice())?) }
 
-    async fn apply(self, run: &mut Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        match self {
+    async fn apply(self, run: &Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        let environment = self.environment().clone();
+        let applied = match self {
             Self::Rollback(_) | Self::Removal(_) if parallel.is_some() =>
                 Err(DeploymentError::Destination { name: "parallel".into(), reason: "only a deployment takes a limit of concurrent operations".into() }),
-            Self::Deployment(plan) => deployed(Box::pin(plan.apply(run, document, host, parallel)).await, reply),
-            Self::Rollback(plan) => reply.send(&plan.restore(run, document, host).await?),
-            Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, |applied| applied.partial().then_some(DeploymentError::Unresolved("removals"))),
+            Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
+            Self::Rollback(plan) => plan.restore(run, document, host).await.and_then(|restored| reply.send(&restored)),
+            Self::Removal(plan) => match plan.apply(run, document, host).await {
+                Ok(applied) => reply.send_partial(applied, |applied| applied.partial().then_some(DeploymentError::Unresolved("removals"))),
+                Err(error) => Err(error),
+            },
+        };
+        applied.map_err(|error| error.within(Some(environment)))
+    }
+
+    const fn environment(&self) -> &Name {
+        match self {
+            Self::Deployment(plan) => &plan.environment,
+            Self::Rollback(plan) => &plan.environment,
+            Self::Removal(plan) => &plan.environment,
         }
     }
 }
@@ -258,8 +271,7 @@ impl Request for Delivery {
     const EFFECT: Effect = Effect::Replace;
     const REPEATS: bool = true;
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let within = run.limit();
-        Box::pin(delivery::deliver(run, host, within, self.settings, self.action, reply)).await
-    }
+    fn environment(&self) -> Option<&Name> { self.settings.environment.as_ref() }
+
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> { Box::pin(delivery::deliver(run, host, self.settings, self.action, reply)).await }
 }

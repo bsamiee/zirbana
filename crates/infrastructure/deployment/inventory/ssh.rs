@@ -24,10 +24,10 @@ use zirbana_machine::facts::{Fact, Host};
 use zirbana_placement::resources::Run;
 use zirbana_placement::scheduling::Limits;
 
+use crate::DeploymentError;
 use crate::application::container::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::report::outcomes::Outcome;
-use crate::{DeploymentError, DriverError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -153,7 +153,7 @@ impl<'placement> GpuWorkloads<'placement> {
     }
 
     pub(crate) fn claim(self, target: &Name, inventory: &zirbana_docker::devices::Accelerators) -> Result<BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>, DeploymentError> {
-        let mut claimed = inventory.claim(&self.requests()).map_err(DriverError::from)?;
+        let mut claimed = inventory.claim(&self.requests())?;
         self.0
             .into_iter()
             .map(|(name, GpuWorkload { process, replica, .. })| {

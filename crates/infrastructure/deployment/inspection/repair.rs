@@ -13,18 +13,16 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Origin};
 use zirbana_compute::machines::PowerState;
 use zirbana_docker::{Docker, Project};
-use zirbana_state::Holder;
 use zirbana_state::records::Revision;
 
 use super::receipts;
 use crate::accounts::Accounts;
-use crate::accounts::requirements::{Scope, required};
-use crate::host::{Host, Run, released};
-use crate::inventory::load_inputs;
+use crate::accounts::requirements::Scope;
+use crate::host::{Host, Run};
 use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::machines::connections::{Connections, enrolled};
-use crate::ownership::project;
-use crate::remote::{environment_store, server};
+use crate::operator::Operator;
+use crate::remote::server;
 use crate::state::{Claim, DeploymentIdentity};
 use crate::{DeploymentError, application, ingress, network, provisioning, retirement, storage};
 
@@ -96,101 +94,101 @@ struct Recovery<'context> {
 
 // --- [REPAIR]
 
-pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
+pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let targets = match selected {
         Some(name) if named.retire_machines.iter().any(|retired| retired.machine.name() == name) => Vec::new(),
         Some(name) => vec![declared_machine(named, name)?],
         None => named.machines.iter().filter(|machine| machine.uses_ssh()).collect(),
     };
-    let project = project(&document.backend, environment);
+    let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
     let within = document.timeout.map_or_else(|| Duration::from(Ready::within()), Duration::from);
-    let owner = host.claimant(format_args!("state repair {environment}"));
     let deadline = run.readiness_deadline(document.timeout);
-    locked(run, (document, named, host), owner, Scope::Repair, async |claim, connections| {
-        let accounts = connections.accounts;
-        let mut queued = claim
-            .state()
-            .journal()
-            .unsettled()
-            .filter(|(id, entry)| selected.is_none_or(|name| responsible(id, entry) == Some(name)))
-            .map(|(id, entry)| (id.clone(), entry.clone()))
-            .collect::<Vec<_>>();
-        queued.sort_by_key(|(_, entry)| entry.at());
-        let mut pending = Vec::new();
-        let mut deferred = Vec::new();
-        let mut operations = Vec::with_capacity(queued.len());
-        let context = Recovery { backend: &document.backend, named, accounts, project: &project, within };
-        for (id, entry) in queued {
-            let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
-                Some(outcome) => Ok(outcome),
-                None => match receipts::recorded(&claim.state(), &id, &entry) {
-                    Some(outcome) => {
-                        claim.finish(&id, outcome.clone(), Timestamp::now()).await?;
-                        Ok(outcome)
-                    }
-                    None if id.target == OperationTarget::Release && selected.is_none() && claim.state().pending().is_some_and(|held| held.revision == id.revision) => {
-                        deferred.push((id, entry));
-                        continue;
-                    }
-                    None if independent(&id) => context.operation(claim, None, &id, &entry).await?,
-                    None => {
-                        pending.push((id, entry));
-                        continue;
-                    }
-                },
-            };
-            operations.push((id, result));
-        }
-        let mut machines = BTreeMap::new();
-        let mut engines = BTreeMap::new();
-        for target in targets {
-            let name = target.id.name();
-            if operations.iter().any(|(id, outcome)| {
-                matches!((&id.target, id.action, outcome),
-                    (OperationTarget::Machine(machine), OperationAction::Retire, Ok(OperationOutcome::Applied)) if *machine == target.id)
-            }) {
-                continue;
-            }
-            let connected = async {
-                let known = claim.state().contents.hosts.contains_key(name) || claim.state().contents.servers.contains_key(name);
-                let Some(()) = known.then_some(()) else { return Ok(false) };
-                let observed = server::repair(connections, target, claim, deadline).await?;
-                let connection = match observed.connection {
-                    Ok(Some(connection)) => connection,
-                    _ if observed.instance.as_ref().is_some_and(|instance| instance.observed.power == PowerState::Stopped) => return Ok(true),
-                    Ok(None) => return Err(DeploymentError::Unsupported { target: name.clone(), reason: "awaiting native allocation evidence".to_owned() }),
-                    Err(error) => return Err(error),
+    operator
+        .claimed(run, format_args!("state repair {environment}"), async |claim| {
+            let (accounts, project, connections) = (&operator.accounts, &operator.project, &operator.connections(named));
+            let mut queued = claim
+                .state()
+                .journal()
+                .unsettled()
+                .filter(|(id, entry)| selected.is_none_or(|name| responsible(id, entry) == Some(name)))
+                .map(|(id, entry)| (id.clone(), entry.clone()))
+                .collect::<Vec<_>>();
+            queued.sort_by_key(|(_, entry)| entry.at());
+            let mut pending = Vec::new();
+            let mut deferred = Vec::new();
+            let mut operations = Vec::with_capacity(queued.len());
+            let context = Recovery { backend: &document.backend, named, accounts, project, within };
+            for (id, entry) in queued {
+                let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
+                    Some(outcome) => Ok(outcome),
+                    None => match receipts::recorded(&claim.state(), &id, &entry) {
+                        Some(outcome) => {
+                            claim.finish(&id, outcome.clone(), Timestamp::now()).await?;
+                            Ok(outcome)
+                        }
+                        None if id.target == OperationTarget::Release && selected.is_none() && claim.state().pending().is_some_and(|held| held.revision == id.revision) => {
+                            deferred.push((id, entry));
+                            continue;
+                        }
+                        None if independent(&id) => context.operation(claim, None, &id, &entry).await?,
+                        None => {
+                            pending.push((id, entry));
+                            continue;
+                        }
+                    },
                 };
-                let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
-                claim.require_current().await?;
-                let recovered = docker.recover_replacements(&project).await;
-                engines.insert(name.clone(), docker);
-                recovered.map(|()| true).map_err(|failures| DeploymentError::Machines(nonempty_collections::nev![(name.clone(), failures.into())]))
+                operations.push((id, result));
             }
-            .await;
-            machines.insert(name.clone(), isolated(connected)?);
-        }
-        for (id, entry) in pending {
-            let docker = responsible(&id, &entry).and_then(|name| engines.get(name));
-            let result = context.operation(claim, docker, &id, &entry).await?;
-            operations.push((id, result));
-        }
-        let committed = match selected {
-            None => commit(claim, &machines).await?,
-            Some(_) => None,
-        };
-        for (id, entry) in deferred {
-            let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
-                Some(outcome) => Ok(outcome),
-                None if matches!(entry.receipts().last(), Some(NativeReceipt::ReleaseGuard { .. })) => Err("the release has unfinished operations".to_owned()),
-                None => context.operation(claim, None, &id, &entry).await?,
+            let mut machines = BTreeMap::new();
+            let mut engines = BTreeMap::new();
+            for target in targets {
+                let name = target.id.name();
+                if operations.iter().any(|(id, outcome)| {
+                    matches!((&id.target, id.action, outcome),
+                    (OperationTarget::Machine(machine), OperationAction::Retire, Ok(OperationOutcome::Applied)) if *machine == target.id)
+                }) {
+                    continue;
+                }
+                let connected = async {
+                    let known = claim.state().contents.hosts.contains_key(name) || claim.state().contents.servers.contains_key(name);
+                    let Some(()) = known.then_some(()) else { return Ok(false) };
+                    let observed = server::repair(connections, target, claim, deadline).await?;
+                    let connection = match observed.connection {
+                        Ok(Some(connection)) => connection,
+                        _ if observed.instance.as_ref().is_some_and(|instance| instance.observed.power == PowerState::Stopped) => return Ok(true),
+                        Ok(None) => return Err(DeploymentError::Unsupported { target: name.clone(), reason: "awaiting native allocation evidence".to_owned() }),
+                        Err(error) => return Err(error),
+                    };
+                    let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
+                    claim.require_current().await?;
+                    let recovered = docker.recover_replacements(project).await;
+                    engines.insert(name.clone(), docker);
+                    recovered.map(|()| true).map_err(DeploymentError::from)
+                }
+                .await;
+                machines.insert(name.clone(), isolated(connected)?);
+            }
+            for (id, entry) in pending {
+                let docker = responsible(&id, &entry).and_then(|name| engines.get(name));
+                let result = context.operation(claim, docker, &id, &entry).await?;
+                operations.push((id, result));
+            }
+            let committed = match selected {
+                None => commit(claim, &machines).await?,
+                Some(_) => None,
             };
-            operations.push((id, result));
-        }
-        Ok(RepairReport { environment: environment.clone(), machine: selected.cloned(), pending: claim.state().pending().cloned(), committed, machines, operations })
-    })
-    .await
+            for (id, entry) in deferred {
+                let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
+                    Some(outcome) => Ok(outcome),
+                    None if matches!(entry.receipts().last(), Some(NativeReceipt::ReleaseGuard { .. })) => Err("the release has unfinished operations".to_owned()),
+                    None => context.operation(claim, None, &id, &entry).await?,
+                };
+                operations.push((id, result));
+            }
+            Ok(RepairReport { environment: environment.clone(), machine: selected.cloned(), pending: claim.state().pending().cloned(), committed, machines, operations })
+        })
+        .await
 }
 
 async fn commit(claim: &Claim, machines: &BTreeMap<Name, Result<bool, String>>) -> Result<Option<DeploymentIdentity>, DeploymentError> {
@@ -273,13 +271,7 @@ impl Recovery<'_> {
     }
 }
 
-fn isolated<T>(result: Result<T, DeploymentError>) -> Result<Result<T, String>, DeploymentError> {
-    match result {
-        Err(error @ DeploymentError::Store(_)) => Err(error),
-        Err(error) => Ok(Err(Report::new(error).to_string())),
-        Ok(value) => Ok(Ok(value)),
-    }
-}
+fn isolated<T>(result: Result<T, DeploymentError>) -> Result<Result<T, String>, DeploymentError> { Ok(DeploymentError::contained(result)?.map_err(|error| Report::new(error).to_string())) }
 
 const fn independent(id: &OperationId) -> bool {
     match (&id.target, id.action) {
@@ -303,55 +295,36 @@ fn responsible<'entry>(id: &'entry OperationId, entry: &'entry Operation) -> Opt
 
 // --- [ADOPTION]
 
-pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
+pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let machine = declared_machine(named, machine)?;
-    let owner = host.claimant(format_args!("state adopt {environment} {}", machine.id.name()));
+    let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
     let deadline = run.readiness_deadline(document.timeout);
-    locked(run, (document, named, host), owner, Scope::Access, async |claim, connections| {
-        let name = machine.id.name();
-        let (ssh_host_key, changed) = match (&machine.origin, &machine.capacity) {
-            (_, Capacity::Ssh(_)) => adopt_ssh(connections, machine, claim).await?,
-            (Origin::Existing(_) | Origin::Adopt(_), _) => {
-                let state = claim.state();
-                let recorded = state.contents.hosts.contains_key(name)
-                    && state.contents.servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| state.journal().get(id)).and_then(Operation::outcome)
-                        == Some(&OperationOutcome::Applied);
-                let host_key = server::adopt(connections, machine, Revision::new(Timestamp::now()), claim, deadline).await?;
-                (host_key, !recorded)
-            }
-            (Origin::Create, _) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a machine declared with `adopt`".to_owned() }),
-        };
-        let allocation = claim.state().contents.servers.get(name).and_then(|server| server.id.clone());
-        Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed })
-    })
-    .await
-}
-
-async fn locked<T>(
-    run: &mut Run,
-    (document, named, host): (&Document, &Environment, &Host),
-    owner: Holder,
-    scope: Scope<'_>,
-    work: impl AsyncFnOnce(&Claim, &Connections<'_>) -> Result<T, DeploymentError>,
-) -> Result<T, DeploymentError> {
-    let (held, native, storage) = run
-        .bounded(async || {
-            let (held, _, native) = load_inputs(document, named, required(document, named, scope), host).await;
-            let storage = environment_store(document, host, &held).await?;
-            Ok::<_, DeploymentError>((held, native, storage))
+    operator
+        .claimed(run, format_args!("state adopt {environment} {}", machine.id.name()), async |claim| {
+            let connections = &operator.connections(named);
+            let name = machine.id.name();
+            let (ssh_host_key, changed) = match (&machine.origin, &machine.capacity) {
+                (_, Capacity::Ssh(_)) => adopt_ssh(connections, machine, claim).await?,
+                (Origin::Existing(_) | Origin::Adopt(_), _) => {
+                    let state = claim.state();
+                    let recorded = state.contents.hosts.contains_key(name)
+                        && state.contents.servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| state.journal().get(id)).and_then(Operation::outcome)
+                            == Some(&OperationOutcome::Applied);
+                    let host_key = server::adopt(connections, machine, Revision::new(Timestamp::now()), claim, deadline).await?;
+                    (host_key, !recorded)
+                }
+                (Origin::Create, _) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a machine declared with `adopt`".to_owned() }),
+            };
+            let allocation = claim.state().contents.servers.get(name).and_then(|server| server.id.clone());
+            Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed })
         })
-        .await?;
-    let claim = storage.open(named.id.name(), &owner).await?;
-    let (accounts, project) = (Accounts::new(&held.names, native), project(&document.backend, named.id.name()));
-    let connections = Connections::new(&host.home, &project, named, &accounts, &held.names);
-    let outcome = run.bounded(async || work(&claim, &connections).await).await;
-    released(claim, outcome).await
+        .await
 }
 
 async fn adopt_ssh(connections: &Connections<'_>, machine: &Machine, claim: &Claim) -> Result<(String, bool), DeploymentError> {
     let name = machine.id.name();
-    let connection = server::observe(connections, machine, &claim.state()).await?.connected(name)?;
+    let connection = connections.client(machine, &claim.state()).await?;
     let host_key = enrolled(machine, &claim.state(), &connection)?;
     let target = OperationTarget::Machine(machine.id.clone());
     let unfinished = claim.state().journal().iter().find(|(id, entry)| id.target == target && id.action == OperationAction::Adopt && entry.outcome().is_none()).map(|(id, _)| id.clone());

@@ -122,10 +122,10 @@ pub(super) fn observed(
             };
             let outcome = match (process, original) {
                 _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
-                _ if labelled(labels, WorkloadLabel::Ingress).is_some() => Err(match selection {
-                    Selection::Obsolete { .. } => Reason::IngressOwner,
-                    Selection::Workloads => Reason::Ingress,
-                }),
+                _ if labelled(labels, WorkloadLabel::Ingress).is_some() => match selection {
+                    Selection::Obsolete { .. } => Err(Reason::IngressOwner),
+                    Selection::Workloads => classify(false, false, Stage::Workload).map(|stage| (stage, None)),
+                },
                 (Some(process), Some(original)) => match ProcessReference::from_hostname(process) {
                     Ok(process) => classify(obsolete && desired.applications.contains(&process), obsolete && original != asset.name, Stage::Workload).map(|stage| (stage, None)),
                     Err(_) => Err(Reason::Transition),

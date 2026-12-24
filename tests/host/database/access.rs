@@ -87,8 +87,8 @@ export default backend('{backend}', {apps}, local(instance('postgres', '{postgre
         );
         let host = self.host();
         fs_err::write(host.root.join("backend.ts"), source)?;
-        let mut run = Run::new("apply", host.started);
-        let applied = Box::pin(defined(&mut run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), &Target::Local, NonZero::new(2), &host)).await)).await?;
+        let run = Run::new("apply", host.started).with_parallel(NonZero::new(2));
+        let applied = Box::pin(defined(&run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), &Target::Local, &host)).await)).await?;
         applied.failures.into_iter().next().map_or(Ok(()), |(_, failure)| Err(failure.into()))
     }
 
@@ -111,7 +111,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         );
         let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
-        let ended = Box::pin(exec.capture(&mut Run::new(Exec::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
+        let ended = Box::pin(exec.capture(&Run::new(Exec::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
         match ended.status {
             Some(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
             _ => Err(format!("{app} printed no connections: {ended:?}\n{}", String::from_utf8_lossy(&stderr)).into()),
@@ -156,7 +156,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
             stdin: Some(format!("\\set QUIET on\n\\pset format unaligned\n\\pset tuples_only on\n{input}")),
         };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
-        let ended = Box::pin(connect.capture(&mut Run::new(Connect::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
+        let ended = Box::pin(connect.capture(&Run::new(Connect::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
         let printed = String::from_utf8(stdout)?;
         let outcomes = printed.lines().collect::<Vec<_>>();
         let outcomes = outcomes.split_inclusive(|line| line.starts_with("= ")).filter_map(|lines| lines.split_last()).map(|(state, rows)| match state.trim_start_matches("= ") {
@@ -222,7 +222,7 @@ async fn direct_queue_listeners_keep_their_session_when_pooled_transactions_chan
         listener.close().await?;
         pooled.close().await?;
     }
-    Ok(backend.services.closed().await?)
+    Ok(())
 }
 
 #[rstest]
@@ -271,7 +271,7 @@ async fn senders_without_databases_can_publish_only_to_their_own_queues(#[values
         assert_eq!(delivered, [Ok(identity(database, database)), Ok(sender.to_owned())], "{receiver} receives {queue} from {sender} on {route}");
         admin.close().await;
     }
-    Ok(backend.services.closed().await?)
+    Ok(())
 }
 
 #[rstest]
@@ -338,5 +338,5 @@ async fn sends_commit_and_roll_back_with_writes_to_the_selected_database(#[value
         assert_eq!(delivered, [Ok(identity(database, database)), Ok(expected.to_owned())], "{receiver} consumes only committed {queue} on {route}");
     }
     tokio::join!(api.close(), media.close(), desk.close());
-    Ok(backend.services.closed().await?)
+    Ok(())
 }

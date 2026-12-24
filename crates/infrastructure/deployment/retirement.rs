@@ -12,19 +12,19 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::DockerError;
+use zirbana_docker::containers::{is_running, labels};
 use zirbana_state::records::{Fingerprint, Revision};
 
-use self::discovery::{Discovery, Inputs, operation};
+use self::discovery::{Discovery, Inputs, Runtime, operation};
 use self::observation::present;
 use self::report::{Effect, Location, Outcome, Stage};
 use self::resources::Resources;
 use crate::DeploymentError;
 use crate::accounts::AccountError;
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
-use crate::ownership::project;
+use crate::ownership::{WorkloadLabel, labelled};
 use crate::provisioning::Provisioning;
-use crate::remote::environment_store;
 use crate::state::{Claim, Snapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +37,7 @@ pub enum Selection {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Retirement {
     backend: Name,
-    environment: Name,
+    pub(crate) environment: Name,
     selection: Selection,
     revision: Revision,
     basis: Fingerprint,
@@ -89,30 +89,26 @@ impl Retirement {
 
     pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
 
-    pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
+    pub async fn apply(&self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         (document.backend == self.backend)
             .then_some(())
             .ok_or_else(|| RemovalError::refused(format!("this retirement plan belongs to backend {}, current backend is {}", self.backend, document.backend)))?;
-        let inputs = run.bounded(async || Inputs::read(document, &self.environment, host, &self.selection).await).await?;
-        let storage = run.bounded(async || environment_store(document, host, &inputs.held).await).await?;
-        let holder = host.claimant(format_args!("{} {}", OperationAction::Retire, self.environment));
-        let claim = storage.open(&self.environment, &holder).await?;
+        let inputs = Inputs::read(run, document, &self.environment, host, &self.selection).await?;
         let deadline = run.readiness_deadline(document.timeout);
-        let result = run
-            .bounded(async || {
+        inputs
+            .operator
+            .claimed(run, format_args!("{} {}", OperationAction::Retire, self.environment), async |claim| {
                 claim.require_basis(self.basis).await?;
                 if let (Selection::Obsolete { .. }, Some(pending)) = (&self.selection, claim.state().pending()) {
                     return Err(RemovalError::Deploying(pending.revision).into());
                 }
-                let project = project(&self.backend, &self.environment);
                 let recorded = recorded(&claim.state(), inputs.named);
                 let accounts = resources::accounts(document, inputs.named, &recorded, &claim.state(), host).await?;
-                let removal = Resources { project: &project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
-                let live = inputs.discover(&removal, &claim.state(), &self.selection, self.revision, processors()?).await?;
-                self.execute(&inputs, &removal, live, &claim, deadline).await
+                let removal = Resources { project: &inputs.operator.project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
+                let live = inputs.discover(&removal, &claim.state(), &self.selection, self.revision, run.parallel).await?;
+                self.execute(&inputs, &removal, live, claim, deadline).await
             })
-            .await;
-        crate::host::released(claim, result).await
+            .await
     }
 
     async fn execute(
@@ -130,6 +126,12 @@ impl Retirement {
             Some(expected) => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::DifferentEngine { expected: expected.clone(), actual: live.engine.clone() })),
             None => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::Drift)),
         }));
+        if matches!(self.selection, Selection::Workloads) {
+            let serves = |live: &Runtime| live.view.containers.iter().any(|held| labelled(labels(held), WorkloadLabel::Ingress).is_some() && is_running(held));
+            for (machine, runtime) in machines.iter().filter(|(machine, live)| self.engines.get(*machine) == Some(&live.engine) && serves(live)) {
+                crate::ingress::detach(project, &runtime.docker, machine, claim, self.revision, deadline.saturating_duration_since(Instant::now())).await?;
+            }
+        }
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);
@@ -288,19 +290,17 @@ impl fmt::Display for Applied {
 
 fn recorded(state: &Snapshot, named: &Environment) -> Environment { state.contents.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone())) }
 
-pub async fn plan(document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
-    let inputs = Inputs::read(document, environment, host, &selection).await?;
-    let storage = environment_store(document, host, &inputs.held).await?;
-    let state = storage.read(environment).await?;
+pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
+    let inputs = Inputs::read(run, document, environment, host, &selection).await?;
+    let state = inputs.operator.state().await?;
     if let (Selection::Obsolete { .. }, Some(pending)) = (&selection, state.pending()) {
         return Err(RemovalError::Deploying(pending.revision).into());
     }
     let revision = Revision::new(host.started);
-    let project = project(&document.backend, environment);
     let recorded = recorded(&state, inputs.named);
     let accounts = resources::accounts(document, inputs.named, &recorded, &state, host).await?;
-    let removal = Resources { project: &project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
-    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&removal, &state, &selection, revision, processors()?).await?;
+    let removal = Resources { project: &inputs.operator.project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
+    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&removal, &state, &selection, revision, run.parallel).await?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
     Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, revision, basis: state.basis()?, engines, actions, outcomes })
 }

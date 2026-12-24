@@ -21,6 +21,7 @@ use zirbana::errors::InvalidValue;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, DockerError, Project};
+use zirbana_docker_tests::Object;
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{
@@ -32,9 +33,8 @@ use zirbana_placement::postgres::PORT;
 use zirbana_registry::PinnedImage;
 
 use super::server::sqlstate;
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
-use crate::support::unique;
+use crate::support::{own, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -142,7 +142,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
     let image = ServiceEngine::Postgres.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     let name = unique(&format!("host-pg-{case}"));
-    let cleanup = Cleanup::containers(&docker, vec![name.clone()]);
+    own(&docker, &[Object::Named(&name)])?;
     Box::pin(docker.acquire(&image, None)).await?;
     let binding = format!("{PORT}/tcp");
     let published = [(binding.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) }]))].into();
@@ -166,10 +166,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
         .ok_or_else(|| io::Error::other(format!("Docker published no port for {binding}")))?
         .parse()?;
     let server = Served { container: name, port };
-    let outcome = time::timeout(Duration::from_secs(120), run(&server)).await;
-    let cleaned = cleanup.closed().await;
-    cleaned?;
-    outcome?
+    time::timeout(Duration::from_secs(120), run(&server)).await?
 }
 
 async fn count(pool: &PgPool, statement: &'static str) -> Result<i64, sqlx::Error> { sqlx::query_scalar::<_, i64>(statement).fetch_one(pool).await }

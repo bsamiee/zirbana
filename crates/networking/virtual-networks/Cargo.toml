@@ -49,6 +49,7 @@ zirbana-accounts.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
 uuid = { workspace = true, features = ["v4"] }
+zirbana-docker-tests.workspace = true
 
 [lints]
 workspace = true
