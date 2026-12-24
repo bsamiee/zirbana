@@ -72,7 +72,7 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
     let declared = local_resources(document)?;
     let dependencies = declared.dependencies(document);
     let addresses = dependencies.needed(&app.id);
-    let Resources { containers, instances, .. } = &declared;
+    let instances = &declared.instances;
     let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
     let bound = processors()?;
     crate::configuration::write_bounded(&document.backend, [app], host, bound).await?;
@@ -80,7 +80,7 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         collect_if_due(&host.home).await;
         Session::default()
     } else {
-        let resources = Resources { containers: containers.clone(), instances: needed, daemons: Vec::new() };
+        let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
         Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, bound).start()).await?.1.map_err(DeploymentError::observations)?
     };
     let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new()) {
