@@ -1,3 +1,5 @@
+#![feature(default_field_values)]
+
 mod placement;
 
 use core::net::{Ipv6Addr, SocketAddr};
