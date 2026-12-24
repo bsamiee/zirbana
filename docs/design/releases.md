@@ -1,8 +1,8 @@
 # [RELEASES]
 
-Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews, promotion and rollback, and is the target for local apply and removal.
+Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews, promotion, rollback and removal, and is the target for local apply.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply and removal through that graph, app selection, claims below the environment, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply through that graph, app selection, claims below the environment, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
 
 ## [01]-[PLANS]
 
@@ -83,4 +83,4 @@ Previews use isolated data, credentials and routes and capture outgoing communic
 
 Drift compares declared, last applied and observed values by owned field. A definition edit and an external mutation produce different reasons. An unreadable observation remains unknown. The same reconciliation can run from a client or an unattended controller. Import and adoption use the [provider contract](providers.md).
 
-Removal resolves from recorded dependencies, verifies ownership and drains consumers before stopping suppliers. Protection is recorded and cleared by a distinct applied change. Retained volumes, archives, buckets and prepaid commitments have their own policy and disposition. Deleting retained data requires the target to be named separately.
+Removal resolves from recorded dependencies, verifies ownership and drains consumers before stopping suppliers. An object that something still needs stays, and the plan names what needs it. Protection is recorded and cleared by a distinct applied change. Retained volumes, archives, buckets and prepaid commitments have their own policy and disposition. Deleting retained data requires the target to be named separately.

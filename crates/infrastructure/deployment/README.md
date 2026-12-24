@@ -59,6 +59,8 @@ Apps commit one by one, each after its own routes. Apps that did not finish get 
 
 Each supplier object has one record at its address, with its declared settings, native identity and open request. `app:<name>/release` records what an app runs, with its images, containers and loaded routes. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
 
+When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed, and then go.
+
 Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
 
 `Outcome` holds the result of a run:

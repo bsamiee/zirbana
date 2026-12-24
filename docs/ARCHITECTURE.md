@@ -25,7 +25,7 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [apply](../crates/infrastructure/deployment/apply.rs) runs a named environment as one [graph of changes](../crates/infrastructure/deployment/apply/graph.rs). [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
 
-[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns. [release](../crates/infrastructure/deployment/release.rs) records what each app runs. [rollback](../crates/infrastructure/deployment/rollback.rs) applies recorded releases again. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
+[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns. [release](../crates/infrastructure/deployment/release.rs) records what each app runs. [rollback](../crates/infrastructure/deployment/rollback.rs) applies recorded releases again. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations, and runs it as a graph in the order of recorded dependencies. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
 Direct `apply` plans from current inputs. A [saved deployment](../crates/infrastructure/deployment/plan/saved.rs) binds a named environment to the reviewed definition, engine, state, schema files, captured sources, image digests, placement and live resource identities. The executor observes the targets again and claims the observed state before acting. The records of the graph distinguish an interrupted execution from an unrelated change. [Releases](design/releases.md) describes the current limits.
 
@@ -35,7 +35,7 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 [Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
-Named apply runs on that graph. Every order to a supplier is recorded at the address of its object, and apply, removal, `state adopt` and `state repair` perform it through the same [dispatch](../crates/infrastructure/deployment/suppliers.rs). The release of an app, its tasks and seeds, public host names, previews and backups are records of the same kind. Rollback is a named apply of recorded releases. Local apply and removal keep their own order.
+Named apply runs on that graph. Every order to a supplier is recorded at the address of its object, and apply, removal, `state adopt` and `state repair` perform it through the same [dispatch](../crates/infrastructure/deployment/suppliers.rs). The release of an app, its tasks and seeds, public host names, previews and backups are records of the same kind. Rollback is a named apply of recorded releases. Local apply keeps its own order.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
@@ -69,7 +69,7 @@ Application-facing libraries consume plain inputs. The packages that interpret t
 
 ## [05]-[PLANNED_EXECUTION]
 
-Local apply, rollback and removal move onto the provisioning graph, and its records replace the rest of the journal. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
+Local apply moves onto the provisioning graph. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
 
 Claims narrow from the environment to the addresses a change writes and reads, including a shared database server. Separate runs then deploy unrelated apps at the same time, as one run does now.
 

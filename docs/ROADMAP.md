@@ -6,7 +6,7 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 ## [01]-[EXECUTABLE_CHANGES]
 
-Run every operation through one graph. Named apply, with the previews, promotions and rollbacks that use it, runs on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move local apply, ingress moves between machines and removal onto it, and delete the order each of them keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
+Run every operation through one graph. Named apply, with the previews, promotions and rollbacks that use it, and removal run on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move local apply onto it, and delete the order it keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
 
 Save every change in a plan. Extend `deployment/plan` from app images on existing hosts to new machines, networks, services beyond PostgreSQL, queues, streams and daemons. Include each host program's bytes, target platform, arguments and supervisor scope in the review.
 
@@ -32,7 +32,7 @@ Replace a replica while serving traffic. Share replacement and recovery in `cont
 
 Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback. Judge compatibility per app, including after its machine was replaced.
 
-Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement. Move ingress to another machine, and withdraw the records of a machine its supplier no longer has.
+Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement. Withdraw the records of a machine its supplier no longer has.
 
 Issue and renew certificates. In `networking/dns` and `networking/certificates`, create, delegate and transfer zones, support DNSSEC, RFC 2136 and provider records, perform ACME DNS challenges, publish the certificate and renew before expiry.
 
