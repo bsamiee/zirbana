@@ -18,7 +18,7 @@ use validated::Validated;
 use crate::client::{Docker, joined};
 use crate::containers::{labels, name_of, summary_id};
 use crate::errors::{DockerError, all, decode};
-use crate::projects::{Label, Namespace, Project, filters};
+use crate::projects::{Label, Namespace, Project, each, filters};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -118,8 +118,9 @@ impl Docker {
             holding.extend(id.filter(|_| !matches!(expired, Ok(true))));
             failures.extend(expired.err().into_iter().flatten());
         }
-        let clearing = stream::iter(records.into_iter().filter(|id| !holding.contains(id))).map(async |id| present(fs_err::tokio::remove_file(sweep.deadlines.join(id)).await).err());
-        failures.extend(clearing.buffer_unordered(sweep.bound.get()).filter_map(async |uncleared| uncleared).collect::<Vec<_>>().await);
+        let ended = records.into_iter().filter(|id| !holding.contains(id)).map(|id| sweep.deadlines.join(id));
+        let cleared = each(ended.map(async |file| present(fs_err::tokio::remove_file(file).await)).collect(), sweep.bound).await;
+        failures.extend(cleared.err().into_iter().flatten());
         all(failures)
     }
 

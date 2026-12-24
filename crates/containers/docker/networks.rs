@@ -3,17 +3,15 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect};
-use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
-use validated::Validated;
 
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
 use crate::containers::{ContainerSpec, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
-use crate::projects::{Label, Namespace, Project, ensured, filters, warn};
+use crate::projects::{Label, Namespace, Project, each, ensured, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -127,18 +125,12 @@ impl Docker {
         Ok(())
     }
 
-    pub(crate) async fn network_members(&self, networks: &[Network], project: &Project, bound: NonZero<usize>) -> Validated<BTreeMap<String, BTreeSet<String>>, DockerError> {
-        stream::iter(networks.iter().filter(|held| project.owns(held.labels.as_ref())))
-            .map(async |network| {
-                let id = network.id.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(network.name.clone().unwrap_or_else(|| project.to_string())))?;
-                Ok(self.endpoints(id).await?.map(|members| (id.to_owned(), members)))
-            })
-            .buffer_unordered(bound.get())
-            .filter_map(async |answer| answer.transpose())
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect()
+    pub(crate) async fn network_members(&self, networks: &[Network], project: &Project, bound: NonZero<usize>) -> Result<BTreeMap<String, BTreeSet<String>>, NEVec<DockerError>> {
+        let members = async |network: &Network| {
+            let id = network.id.as_deref().ok_or_else(|| DockerError::missing(network.name.clone().unwrap_or_else(|| project.to_string())))?;
+            Ok(self.endpoints(id).await?.map(|members| (id.to_owned(), members)))
+        };
+        each(networks.iter().filter(|held| project.owns(held.labels.as_ref())).map(members).collect(), bound).await.map(|members| members.into_iter().flatten().collect())
     }
 
     async fn endpoints(&self, network: &str) -> Result<Option<BTreeSet<String>>, DockerError> {

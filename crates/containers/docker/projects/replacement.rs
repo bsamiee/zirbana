@@ -138,8 +138,12 @@ impl Docker {
         if !spec.started {
             return Ok(());
         }
+        self.launch_until(id, self.wait_ready(spec, id)).await
+    }
+
+    async fn launch_until(&self, id: &str, ready: impl Future<Output = Result<(), NEVec<DockerError>>>) -> Result<(), NEVec<DockerError>> {
         let started = self.launch(id).await?;
-        match self.wait_ready(spec, id).await {
+        match ready.await {
             Err(mut failures) if started == StartContainerResult::Started => {
                 failures.extend(self.stop(id).await.err());
                 Err(failures)
@@ -262,29 +266,16 @@ impl Docker {
 
     pub async fn switch_to_retained(&self, project: &Project, current: Option<&ContainerInspectResponse>, retained: &ContainerInspectResponse) -> Result<(), NEVec<DockerError>> {
         self.acquire_probe(&recorded_probe(project, retained)?).await?;
-        let (id, starting) = (id_of(retained)?, !is_running(retained));
         let stopping = current.filter(|current| must_stop_before(current, retained)).map(id_of).transpose()?;
         if let Some(stopped) = stopping {
             self.stop(stopped).await?;
         }
-        let started = async {
-            if starting {
-                self.launch(id).await?;
-            }
-            self.wait_ready_as_recorded(project, retained).await
-        };
-        let Err(mut failures) = started.await else { return Ok(()) };
-        let undone = async {
-            if starting || stopping.is_some() {
-                self.stop(id).await?;
-            }
-            if let Some(stopped) = stopping {
-                self.launch(stopped).await?;
-            }
-            Ok::<_, DockerError>(())
-        };
-        failures.extend(undone.await.err());
-        Err(failures)
+        let started = self.launch_until(id_of(retained)?, self.wait_ready_as_recorded(project, retained)).await;
+        let undone = OptionFuture::from(stopping.filter(|_| started.is_err()).map(|stopped| self.launch(stopped))).await;
+        started.map_err(|mut failures| {
+            failures.extend(undone.and_then(Result::err));
+            failures
+        })
     }
 }
 

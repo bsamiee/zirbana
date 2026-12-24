@@ -188,8 +188,7 @@ impl Docker {
         let inspections = async {
             let owned = self.project_containers(project).await?;
             let ids = owned.iter().map(|held| summary_id(held).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
-            let inspected = stream::iter(ids).map(async |id| self.container(&id).await).buffer_unordered(bound.get()).filter_map(async |answer| answer.transpose()).collect::<Vec<_>>().await;
-            inspected.into_iter().collect::<Validated<Vec<_>, _>>().ok()
+            each(ids.iter().map(|id| self.container(id)).collect(), bound).await.map(|held| held.into_iter().flatten().collect::<Vec<_>>())
         };
         let listed = self.containers(filters("name", vec![format!("^/{prefix}")]));
         let volumes = async {
@@ -199,25 +198,16 @@ impl Docker {
             })
         };
         let networks = async {
-            match self.api().list_networks(None::<ListNetworksOptions>).await {
-                Ok(networks) => self.network_members(&networks, project, bound).await.map(|members| {
-                    let visible = networks.into_iter().filter(|network| !project.owns(network.labels.as_ref()) || network.id.as_ref().is_some_and(|id| members.contains_key(id)));
-                    (visible.collect(), members)
-                }),
-                Err(error) => Validated::fail(DockerError::from(error)),
-            }
+            let networks = self.api().list_networks(None::<ListNetworksOptions>).await.map_err(DockerError::from)?;
+            let members = self.network_members(&networks, project, bound).await?;
+            let visible = networks.into_iter().filter(|network| !project.owns(network.labels.as_ref()) || network.id.as_ref().is_some_and(|id| members.contains_key(id)));
+            Ok::<_, NEVec<DockerError>>((visible.collect(), members))
         };
         let (inspections, listed, networks, volumes) = future::join4(inspections, listed, networks, volumes).await;
         inspections
             .map_or_else(Validated::Fail, Validated::Good)
-            .map4(Validated::from(listed), networks, volumes, |containers, listed, (networks, network_members), (volumes, volumes_complete)| Observation {
-                containers,
-                networks,
-                network_members,
-                listed,
-                volumes,
-                volumes_complete,
-                ..Observation::default()
+            .map4(Validated::from(listed), networks.map_or_else(Validated::Fail, Validated::Good), volumes, |containers, listed, (networks, network_members), (volumes, volumes_complete)| {
+                Observation { containers, networks, network_members, listed, volumes, volumes_complete, ..Observation::default() }
             })
             .ok()
     }
@@ -231,6 +221,10 @@ impl Docker {
         warn("volumes", warnings);
         Ok((listed.volumes.unwrap_or_default(), complete))
     }
+}
+
+pub(crate) async fn each<T>(attempts: Vec<impl Future<Output = Result<T, DockerError>>>, bound: NonZero<usize>) -> Result<Vec<T>, NEVec<DockerError>> {
+    stream::iter(attempts).buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
 }
 
 pub(crate) async fn ensured<T>(observe: impl AsyncFn() -> Result<Option<T>, DockerError>, create: impl AsyncFnOnce() -> Result<T, DockerError>) -> Result<T, DockerError> {
