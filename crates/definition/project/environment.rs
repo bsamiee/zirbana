@@ -1,6 +1,6 @@
-use core::iter;
 use core::mem::discriminant;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -283,10 +283,22 @@ impl Environment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AddressedRoute {
     pub address: Hostname,
+    #[serde(flatten)]
     pub route: Route,
+}
+
+impl fmt::Display for AddressedRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { address, route: Route { target, path, timeout, visibility, edge, .. } } = self;
+        write!(f, "{visibility} route {}", address.fqdn)?;
+        path.iter().try_for_each(|path| write!(f, "{path}"))?;
+        write!(f, " to {target}")?;
+        edge.iter().try_for_each(|edge| write!(f, " via {edge}"))?;
+        timeout.iter().try_for_each(|limit| write!(f, " with a timeout of {limit}"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]

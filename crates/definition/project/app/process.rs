@@ -75,13 +75,16 @@ pub struct Process {
     pub keep: Lifecycle = Lifecycle { .. },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[schemars(inline)]
 pub enum Trigger {
     #[default]
+    #[display("continuously")]
     Continuous,
+    #[display("once per release")]
     Release,
+    #[display("when database {_0} is created")]
     Seed(#[schemars(transform = Annotation::Key("postgres"))] Key),
 }
 
@@ -155,6 +158,15 @@ impl Ready {
     pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
 }
 
+impl<P: Port> fmt::Display for Ready<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Notify => f.write_str("ready after notification"),
+            Self::Probe { probe, within } => write!(f, "{probe} ready within {within}"),
+        }
+    }
+}
+
 impl<P> FromStr for Ready<P>
 where P: Port
 {
@@ -226,11 +238,15 @@ impl JsonSchema for Ready {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase", bound = "Http<P>: Serialize")]
+#[display(bound(P: Port))]
 pub enum Probe<P = Option<NonZero<u16>>> {
+    #[display("HTTP {_0}")]
     Http(Http<P>),
+    #[display("TCP {_0}")]
     Tcp(NonZero<u16>),
+    #[display("exec [{}]", _0.iter().format(" "))]
     Exec(NEVec<String>),
 }
 
@@ -329,6 +345,22 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
     pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
+}
+
+impl<P: Port> fmt::Display for Supervision<Start, Restart, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
+        write!(f, "start {start}, restart {restart}")?;
+        if let Attempts::Count(count) = attempts {
+            write!(f, " at most {count} times")?;
+        }
+        match ready {
+            Some(ready) => write!(f, ", {ready}"),
+            None => f.write_str(", ready when started"),
+        }?;
+        signal.iter().try_for_each(|signal| write!(f, ", stop with {signal}"))?;
+        write!(f, ", stop within {within}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]

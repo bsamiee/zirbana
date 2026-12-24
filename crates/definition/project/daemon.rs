@@ -77,7 +77,7 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
     #[schemars(description = "Assigned machine, populated by the placement plan.")]
-    #[serde(skip)]
+    #[serde(skip_deserializing, skip_serializing_if = "crate::container::is_undeclared")]
     #[schemars(skip)]
     pub on: O,
 }

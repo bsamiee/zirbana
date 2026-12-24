@@ -15,6 +15,7 @@ use sqlx::postgres::PgSslMode;
 use tokio::time::{Instant, timeout_at};
 use url::Host;
 use uuid::Uuid;
+use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
@@ -403,14 +404,15 @@ impl Cluster<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<String> {
+pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<Refusal> {
+    let refused = |reason: String| Some(Site::from(instance.address()).refuse(reason));
     match &instance.placed.hosting {
         Hosting::Machine { .. } => None,
         Hosting::Provider(HostedService::DigitaloceanPostgres(_)) => instance.shares.iter().find_map(|share| match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } if structure.is_none() && queues.is_empty() && streams.is_empty() => None,
-            _ => Some(format!("{} cannot apply the schema, queues or streams declared for {} on managed PostgreSQL", instance.name(), share.owner)),
+            _ => refused(format!("cannot apply the schema, queues or streams declared for {} on managed PostgreSQL", share.owner)),
         }),
-        Hosting::Provider(offering) => Some(format!("{} requires hosted provisioning for {offering}", instance.name())),
+        Hosting::Provider(offering) => refused(format!("requires hosted provisioning for {offering}")),
     }
 }
 
@@ -427,7 +429,7 @@ pub(crate) async fn reconcile(
     for instance in instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))) {
         let name = instance.name();
         let apply = async {
-            unsupported(instance).map_or(Ok(()), |reason| Err(refuse(name, reason)))?;
+            unsupported(instance).map_or(Ok(()), |refused| Err(refuse(name, refused.reason)))?;
             let change = changes.get(name).ok_or_else(|| refuse(name, "the managed database has no reviewed operation"))?;
             change.require_offer(instance)?;
             let configuration = &change.intent.configuration;

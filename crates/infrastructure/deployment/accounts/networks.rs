@@ -1,7 +1,8 @@
 use core::fmt;
+use std::collections::BTreeSet;
 
 use zirbana::network::{Mesh, Provider};
-use zirbana_mesh_networks::peers::Peers;
+use zirbana_mesh_networks::peers::{Peer, Peers};
 use zirbana_mesh_networks::{netbird, tailscale};
 use zirbana_virtual_networks::networks::{Networks, aws, azure, digitalocean, google};
 
@@ -22,12 +23,13 @@ impl Accounts {
         })
     }
 
-    pub(crate) fn mesh_peers(&self, mesh: &Mesh) -> Result<Peers, AccountError> {
+    pub(crate) async fn mesh_peers(&self, mesh: &Mesh) -> Result<BTreeSet<Peer>, AccountError> {
         let account = self.scope(mesh.credential_scope());
-        Ok(match mesh {
+        let peers: Peers = match mesh {
             Mesh::Netbird { endpoint, .. } => netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?.into(),
             Mesh::Tailscale { tailnet, .. } => account.tailscale(mesh)?.tailnet(tailnet).into(),
-        })
+        };
+        Ok(peers.list().await?)
     }
 
     fn tailscale(&self, target: &Mesh) -> Result<tailscale::Client, AccountError> {

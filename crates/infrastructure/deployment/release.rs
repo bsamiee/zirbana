@@ -313,10 +313,10 @@ fn recreated(state: &Snapshot, inventory: &Inventory, project: &zirbana_docker::
     for (id, entry) in state.journal().for_revision(revision) {
         let changed = match (&id.target, id.action, entry.receipts().last()) {
             (OperationTarget::Process { machine, app, process, replica }, OperationAction::Apply, Some(NativeReceipt::Process { id: native, .. })) => host(machine.name())
-                .and_then(|host| host.containers.as_ref())
+                .and_then(|host| host.containers())
                 .is_some_and(|containers| containers.get(&process_name(project, app.name(), process, *replica)).map(|held| &held.id) != Some(native)),
             (OperationTarget::Machine(machine), OperationAction::Apply, Some(NativeReceipt::Machine { identity })) =>
-                host(machine.name()).is_some_and(|host| matches!(&host.docker, crate::inventory::ssh::Docker::Available { id: Some(native), .. } if native != identity)),
+                host(machine.name()).and_then(|host| host.engine()).is_some_and(|native| native != identity),
             (OperationTarget::Ingress(machine), OperationAction::Publish, _) => crate::ingress::recreated(entry, project, machine.name(), inventory)?,
             (OperationTarget::ManagedDatabase(name), action, _) if entry.outcome() == Some(&OperationOutcome::Applied) =>
                 inventory.managed.get(name).is_some_and(|change| change.requires_revision(action)),

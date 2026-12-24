@@ -319,6 +319,7 @@ impl DeploymentError {
             Self::Machines(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Provisioning(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Observations(errors) => errors.iter().find_map(Self::recovery),
+            Self::PartialPlan(plan) => plan.inventory()?.unread().find_map(Self::recovery),
             Self::Cleanup { source, cleanup } => source.recovery().or_else(|| cleanup.recovery()),
             _ => None,
         }

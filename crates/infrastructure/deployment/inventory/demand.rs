@@ -5,19 +5,20 @@ use itertools::Itertools;
 use microlp::SolveOptions;
 use oci_spec::image::Arch;
 use zirbana::environment::Environment;
-use zirbana::errors::grouped;
+use zirbana::errors::{Site, grouped};
 use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, Kind};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_compute::offers::{Availability, Storage};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::{Change, Role};
 
-use super::{Demand, Inventory, Machine, Provision, overlay_addresses, ssh};
+use super::{Demand, Inventory, Machine, Provision, ssh};
+use crate::DeploymentError;
 use crate::accounts::compute::provider;
 
 impl Demand {
@@ -34,43 +35,44 @@ impl Demand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-enum SharedIdentity {
-    #[display("Linux boot")]
-    Boot,
-    #[display("Docker engine")]
-    Docker,
-}
-
 pub(crate) fn evidence<'observed>(
     hosts: impl IntoIterator<Item = (&'observed Name, &'observed ssh::Observation)>,
     peers: impl IntoIterator<Item = &'observed Peer>,
 ) -> (Evidence, BTreeMap<Name, Vec<String>>) {
     let hosts = hosts.into_iter().collect::<BTreeMap<_, _>>();
-    let shared = overlaps(hosts.iter().map(|(&name, &host)| (name, host))).flat_map(|(names, reason)| names.into_iter().map(move |name| (name.clone(), [reason.clone()])));
-    let shared = grouped::<_, _, Vec<_>>(shared);
+    let shared = shared(&hosts);
     let machines = hosts.iter().map(|(&name, host)| {
         let limits = host.limits();
         (name.clone(), Limits { available: limits.available && !shared.contains_key(name), ..limits })
     });
-    let addresses = hosts.iter().filter_map(|(&name, host)| Some((name.clone(), host.addresses()?))).collect();
-    let running = hosts.iter().flat_map(|(&name, host)| host.running.iter().map(move |(process, &copies)| (Address::from(process), [(name.clone(), copies)])));
+    let addresses = hosts.iter().filter_map(|(&name, host)| Some((name.clone(), host.addresses()?))).collect::<BTreeMap<_, _>>();
+    let running = hosts.iter().flat_map(|(&name, host)| {
+        let processes = host.containers().into_iter().flatten().filter(|(_, held)| held.running).filter_map(|(_, held)| held.process.as_ref());
+        processes.counts().into_iter().map(move |(process, copies)| (Address::from(process), [(name.clone(), copies)]))
+    });
+    let peers = peers.into_iter().into_group_map_by(|peer| peer.name.as_str());
+    let overlay_addresses = addresses.iter().filter_map(|(name, addresses)| {
+        let peer = peers.get(name.as_ref())?.iter().exactly_one().ok().filter(|peer| peer.connected != Some(false))?;
+        let common = addresses.intersection(&peer.addresses).copied().collect::<BTreeSet<_>>();
+        (!common.is_empty()).then(|| (name.clone(), common))
+    });
+    let overlay_addresses = overlay_addresses.collect();
     let pending_disk = hosts.iter().filter(|(_, host)| host.bootstrap).map(|(&name, _)| name.clone()).collect();
-    let overlay_addresses = overlay_addresses(&addresses, peers);
     (Evidence { machines: machines.collect(), running: grouped(running), pending_disk, addresses, overlay_addresses, ..Evidence::default() }, shared)
 }
 
-fn overlaps<'machine>(hosts: impl IntoIterator<Item = (&'machine Name, &'machine ssh::Observation)>) -> impl Iterator<Item = (Vec<&'machine Name>, String)> {
-    let observations = hosts.into_iter().collect::<Vec<_>>();
-    let boot = observations.iter().filter_map(|&(name, host)| Some((host.machine.boot_id.0.as_ref().ok().copied()?, [name])));
-    let docker = observations.iter().filter_map(|&(name, host)| Some((host.docker.identity()?, [name])));
-    let unique = |names: BTreeSet<_>| (names.len() > 1).then(|| names.into_iter().collect::<Vec<_>>());
-    let boots = grouped::<_, _, BTreeSet<_>>(boot).into_values().filter_map(unique).map(|names| (names, [SharedIdentity::Boot]));
-    let engines = grouped::<_, _, BTreeSet<_>>(docker).into_values().filter_map(unique).map(|names| (names, [SharedIdentity::Docker]));
-    grouped::<_, _, BTreeSet<_>>(boots.chain(engines)).into_iter().map(|(names, kinds)| {
-        let reason = format!("Machines {} share the same {}", names.iter().format(", "), kinds.iter().format(" and "));
-        (names, reason)
-    })
+fn shared(hosts: &BTreeMap<&Name, &ssh::Observation>) -> BTreeMap<Name, Vec<String>> {
+    let identities = hosts.iter().flat_map(|(&name, host)| {
+        let boot = host.machine.boot_id.0.as_ref().ok().map(ToString::to_string);
+        let docker = host.engine().map(ToOwned::to_owned);
+        [boot.map(|id| ((0, "Linux boot", id), [name])), docker.map(|id| ((1, "Docker engine", id), [name]))].into_iter().flatten()
+    });
+    let sharing = grouped::<_, _, BTreeSet<_>>(identities).into_iter().filter(|(_, names)| names.len() > 1).map(|((rank, kind, _), names)| (names, [(rank, kind)]));
+    let reasons = grouped::<_, _, BTreeSet<_>>(sharing).into_iter().flat_map(|(names, kinds)| {
+        let reason = format!("Machines {} share the same {}", names.iter().format(", "), kinds.iter().map(|(_, kind)| kind).format(" and "));
+        names.into_iter().map(move |name| (name.clone(), [reason.clone()]))
+    });
+    grouped(reasons)
 }
 
 impl Machine {
@@ -140,7 +142,8 @@ impl Inventory {
         let (quotas, diagnostics) = self.quotas(&allocating);
         self.quota_diagnostics = diagnostics;
         let (observed, shared) = evidence(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))), &self.peers);
-        self.failures.extend(shared.values().flatten().unique().cloned());
+        let refused = |name: &Name, reason: &String| Site::from(Address::from(Segment::Machine(name.clone()))).refuse(reason.as_str());
+        self.failures.extend(shared.iter().flat_map(|(name, reasons)| reasons.iter().map(move |reason| refused(name, reason).into())));
         let images = requested
             .resources
             .containers
@@ -155,7 +158,7 @@ impl Inventory {
                 let name = declaration.id.name();
                 let machine = self.machines.get(name)?;
                 let mut limits = machine.limits(declaration);
-                limits.available &= !shared.contains_key(name) && machine.constraints.is_empty();
+                limits.available &= !shared.contains_key(name);
                 let arches = machine.architectures();
                 limits.incompatible.extend(images.iter().filter_map(|(unit, image)| {
                     let supported = self.platforms.get(image);
@@ -188,13 +191,13 @@ impl Inventory {
                 schedule.solve(options)
             })
             .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
+            .map_err(std::io::Error::from)?
+            .map_err(DeploymentError::from)
         }
         .await;
         let accepted = match plan {
             Ok(placement) => {
-                self.failures.extend(placement.refused.iter().map(|(address, conflicts)| format!("{address} is withheld: {}", conflicts.iter().format(", "))));
+                self.failures.extend(placement.refused.iter().map(|(address, conflicts)| Site::from(address.clone()).refuse(format!("withheld by {}", conflicts.iter().format(", "))).into()));
                 Some(placement)
             }
             Err(error) => {
