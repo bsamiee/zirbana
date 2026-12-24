@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig};
 use bollard::query_parameters::{InspectImageOptions, ListContainersOptions};
 use futures::{StreamExt, TryStreamExt, stream};
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{ANNOTATION_REVISION, Digest, Platform};
 use rstest::rstest;
@@ -120,8 +120,8 @@ async fn read(docker: &Docker, application: &Application, manifests: &BTreeMap<S
 pub(crate) fn repository_named(name: &str) -> Reference { Reference::with_tag("docker.io".to_owned(), format!("zirbana/{name}"), String::new()) }
 
 pub(crate) async fn loaded(docker: &Docker, capture: &Capture, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
-    let registry = Client::new(AuthConfig::default()).map_err(BuildError::from)?;
-    capture.build(&Build { registry: &registry, repository, destination: Destination::Engine(docker), .. }).await
+    let registry = Client::new(AuthConfig::default());
+    capture.build(&Build { registry: &registry, repository, destination: Destination::Engines(&nev![docker]), .. }).await
 }
 
 pub(crate) async fn ran(command: &mut Command) -> Result<String, Trial> {
