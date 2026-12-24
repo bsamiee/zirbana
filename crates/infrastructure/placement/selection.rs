@@ -1,38 +1,28 @@
-use core::fmt;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
-use petgraph::Direction::Incoming;
-use petgraph::graph::{DiGraph, EdgeReference, NodeIndex};
-use petgraph::visit::{Dfs, EdgeFiltered, EdgeRef, Reversed, Visitable, Walker};
 use serde::Serialize;
-use zirbana::errors::{Site, grouped};
-use zirbana::reference::{Id, Kind};
+use zirbana::errors::grouped;
 
 use crate::PlanError;
-use crate::dependencies::{Address, Dependencies, Link, Relation};
-use crate::errors::none;
-use crate::scheduling::Workload;
+use crate::address::Address;
+use crate::dependencies::{Dependencies, Link, Relation, reach};
+use crate::errors::{PlacementConflict, none};
+use crate::scheduling::Evidence;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Operation {
-    Deploy,
-    Resize,
-    RollBack,
-    Remove,
-}
-
-impl Operation {
-    const fn needs(self, relation: Relation) -> bool { relation.needs() && (relation.holds() || !matches!(self, Self::Remove)) }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Change {
+    pub chosen: Option<NEBTreeSet<Address>> = None,
+    pub removed: bool = false,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-#[display(rename_all = "kebab-case")]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum Role {
     Included,
     Required,
@@ -40,13 +30,14 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum Reason {
-    #[display("chosen")]
     Chosen,
-    #[display("stays after its app is removed")]
+    Absent,
     Retained,
     #[serde(untagged)]
+    #[display("{_0}")]
     Link(Link),
 }
 
@@ -56,91 +47,114 @@ pub struct Member {
     pub because: BTreeSet<Reason>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Selection {
-    pub operation: Operation,
-    pub addresses: BTreeMap<Address, Member>,
-}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Selection(pub BTreeMap<Address, Member>);
 
 impl Selection {
     #[must_use]
-    pub fn role(&self, address: impl Into<Address>) -> Option<Role> { self.addresses.get(&address.into()).map(|member| member.role) }
+    pub fn role(&self, address: &Address) -> Option<Role> { self.0.get(address).map(|member| member.role) }
 
     #[must_use]
-    pub fn needs(&self, address: impl Into<Address>) -> bool { matches!(self.role(address), Some(Role::Included | Role::Required)) }
+    pub fn needs(&self, address: &Address) -> bool { matches!(self.role(address), Some(Role::Included | Role::Required)) }
 }
 
 impl fmt::Display for Selection {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.addresses.iter().try_for_each(|(address, Member { role, because })| writeln!(out, "{role} {address}: {}", because.iter().format(", ")))
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(address, Member { role, because })| writeln!(out, "{role} {address}: {}", because.iter().format(", "))) }
+}
+
+struct Graph<'link> {
+    outgoing: BTreeMap<&'link Address, Vec<&'link Link>>,
+    incoming: BTreeMap<&'link Address, Vec<&'link Link>>,
+    retained: &'link BTreeSet<Address>,
+}
+
+impl<'link> Graph<'link> {
+    fn from(&self, address: &Address, relation: Relation) -> impl Iterator<Item = &'link Link> {
+        self.outgoing.get(address).into_iter().flatten().copied().filter(move |link| link.relation == relation)
+    }
+
+    fn covered(&self, chosen: &BTreeSet<&'link Address>, retains: bool) -> BTreeSet<&'link Address> {
+        let grown = iter::successors(Some(chosen.clone()), |held| {
+            let stays = |address| retains && self.retained.contains(address) && !self.from(address, Relation::Needs).any(|link| matches!(link.to, Address::Resource(_)) && held.contains(&link.to));
+            let belongs = |links: &[&Link]| {
+                let holders = |relations: &[Relation]| links.iter().filter(|link| relations.contains(&link.relation)).map(|link| held.contains(&link.from)).collect_vec();
+                let owners = holders(&[Relation::Runs, Relation::Needs]);
+                holders(&[Relation::Configures]).contains(&true) || !owners.is_empty() && !owners.contains(&false)
+            };
+            let joined = self.incoming.iter().filter(|(address, links)| !held.contains(*address) && !stays(address) && belongs(links)).map(|(address, _)| *address).collect_vec();
+            (!joined.is_empty()).then(|| held.iter().copied().chain(joined).collect())
+        });
+        grown.last().unwrap_or_default()
+    }
+
+    fn needed(&self, included: &BTreeSet<&'link Address>, removed: bool) -> BTreeSet<&'link Address> {
+        let apps = included.iter().filter(|_| !removed).filter_map(|address| self.incoming.get(address)).flatten().filter(|link| link.relation == Relation::Runs).map(|link| &link.from);
+        reach(&self.outgoing, included.iter().copied().chain(apps), |link| {
+            let follows = !(matches!(link.to, Address::Route(_)) || link.relation == Relation::Runs || removed && link.relation == Relation::Uses);
+            follows.then_some(&link.to)
+        })
+    }
+
+    fn consumers(&self, included: &BTreeSet<&'link Address>, owned: &BTreeSet<&'link Address>, present: &BTreeSet<&Address>) -> BTreeSet<&'link Address> {
+        let shared = included.iter().filter(|address| matches!(address, Address::Resource(_))).flat_map(|address| self.from(address, Relation::Needs)).map(|link| &link.to);
+        reach(&self.incoming, owned.iter().copied().chain(shared), |link| (consumes(link) && present.contains(&link.from)).then_some(&link.from))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Dependencies {
-    pub fn select(&self, apps: &NEBTreeSet<Id<{ Kind::App }>>, operation: Operation) -> Result<Selection, PlanError> {
-        let links = self.links();
-        let addresses = links.iter().flat_map(|link| [&link.from, &link.to]).collect::<BTreeSet<_>>().into_iter().collect_vec();
-        let position = |address: &Address| addresses.binary_search(&address).ok().map(NodeIndex::<u32>::new);
-        let placed = |app: &Id<{ Kind::App }>| position(&app.clone().into()).ok_or_else(|| Site::from(app).refuse("runs nothing in this environment"));
-        let (chosen, absent): (BTreeSet<_>, Vec<_>) = apps.iter().map(placed).partition_result();
-        none(absent).map_err(PlanError::Refused)?;
-        let graph = DiGraph::<(), &Link>::from_edges(links.iter().filter_map(|link| Some((position(&link.from)?, position(&link.to)?, link))));
-        let reached = |starts: Vec<_>, follows: &dyn Fn(Relation) -> bool| {
-            let followed = EdgeFiltered::from_fn(&graph, |edge: EdgeReference<'_, &Link>| follows(edge.weight().relation));
-            Dfs::from_parts(starts, graph.visit_map()).iter(&followed).collect::<BTreeSet<_>>()
+    pub fn select(&self, change: &Change, evidence: &Evidence) -> Result<Selection, PlanError> {
+        let index = |end: fn(&Link) -> &Address| grouped::<_, _, Vec<_>>(self.links.iter().map(|link| (end(link), [link])));
+        let graph = Graph { outgoing: index(|link| &link.from), incoming: index(|link| &link.to), retained: &self.retained };
+        let (known, present, named) = (self.addresses().collect::<BTreeSet<_>>(), self.present(evidence), self.units(change));
+        let (mut chosen, unknown): (BTreeSet<_>, Vec<_>) = named.iter().map(|address| known.get(address).copied().ok_or_else(|| PlacementConflict::Unknown(address.clone()))).partition_result();
+        none(unknown).map_err(PlanError::Conflicts)?;
+        let app = |address: &Address| graph.incoming.get(address).into_iter().flatten().find(|link| link.relation == Relation::Runs).map(|link| &link.from);
+        let (included, needed) = loop {
+            let included = graph.covered(&chosen, change.removed);
+            let needed = graph.needed(&included, change.removed);
+            let absent = needed.difference(&included).copied().filter(|address| !matches!(address, Address::App(_)) && !change.removed && !present.contains(address));
+            let joining = absent.map(|address| app(address).unwrap_or(address)).filter(|address| !present.contains(address)).collect_vec();
+            if joining.is_empty() {
+                break (included, needed);
+            }
+            chosen.extend(joining);
         };
-        let consuming = EdgeFiltered::from_fn(&graph, |edge: EdgeReference<'_, &Link>| edge.weight().relation.consumes());
-        let consumers = |starts: Vec<_>| Dfs::from_parts(starts, graph.visit_map()).iter(Reversed(&consuming)).collect::<BTreeSet<_>>();
-
-        let kept = graph.node_indices().filter(|node| addresses.get(node.index()).is_some_and(|address| self.keeps(operation, address)));
-        let elsewhere = graph.externals(Incoming).filter(|node| !chosen.contains(node)).chain(kept).collect();
-        let held = reached(chosen.iter().copied().collect(), &Relation::holds);
-        let included = &held - &reached(elsewhere, &Relation::holds);
-        let present = reached(included.iter().copied().collect(), &|relation| operation.needs(relation));
-        let consumers = consumers(held.iter().copied().collect());
-        let affected = &(&consumers - &held) - &present;
-
-        let stranded = graph.edge_references().filter(|edge| {
-            let relation = edge.weight().relation;
-            matches!(operation, Operation::Remove) && relation.consumes() && !relation.holds() && held.contains(&edge.target()) && !held.contains(&edge.source())
-        });
-        none(stranded.map(|edge| (*edge.weight()).clone())).map_err(PlanError::Stranded)?;
-
-        let role = |node: &NodeIndex| match (included.contains(node), present.contains(node), affected.contains(node)) {
-            (true, ..) => Some(Role::Included),
-            (_, true, _) => Some(Role::Required),
-            (.., true) => Some(Role::Affected),
-            _ => None,
+        let owned = graph.covered(&chosen, false);
+        let lost = |link: &Link| match link.relation {
+            Relation::Needs => included.contains(&link.to) && !included.contains(&link.from),
+            Relation::Uses => owned.contains(&link.to) && !owned.contains(&link.from),
+            Relation::Runs | Relation::Configures | Relation::RunsOn => false,
         };
-        let explained = graph.edge_references().filter_map(|edge| {
-            let link = *edge.weight();
-            let address = match (role(&edge.source()), role(&edge.target())) {
-                (Some(Role::Included), Some(Role::Included)) if link.relation.holds() => &link.to,
-                (Some(Role::Included | Role::Required), Some(Role::Required)) if operation.needs(link.relation) => &link.to,
-                (Some(Role::Affected), _) if link.relation.consumes() && consumers.contains(&edge.target()) => &link.from,
+        none(self.links.iter().filter(|link| change.removed && lost(link)).cloned().map(PlacementConflict::Stranded)).map_err(PlanError::Conflicts)?;
+
+        let touched = graph.consumers(&included, &owned, &present);
+        let members = known.iter().filter_map(|&address| {
+            let role = match (included.contains(address), needed.contains(address) && !matches!(address, Address::App(_)), touched.contains(address)) {
+                (true, ..) => Role::Included,
+                (_, true, _) => Role::Required,
+                (.., true) => Role::Affected,
                 _ => return None,
             };
-            Some((address, [Reason::Link(link.clone())]))
+            let links = match role {
+                Role::Affected => graph.outgoing.get(address).into_iter().flatten().filter(|link| consumes(link) && touched.contains(&link.to)).collect_vec(),
+                Role::Included | Role::Required => {
+                    let runs = graph.from(address, Relation::Runs).map(|link| &link.to);
+                    runs.chain([address]).filter_map(|address| graph.incoming.get(address)).flatten().filter(|link| needed.contains(&link.from) && link.from != *address).collect()
+                }
+            };
+            let own = [
+                (named.contains(address), Reason::Chosen),
+                (chosen.contains(address) && !named.contains(address), Reason::Absent),
+                (role == Role::Required && owned.contains(address), Reason::Retained),
+            ];
+            let own = own.into_iter().filter_map(|(applies, reason)| applies.then_some(reason));
+            Some((address.clone(), Member { role, because: links.into_iter().map(|link| Reason::Link((*link).clone())).chain(own).collect() }))
         });
-        let mut because = grouped::<_, _, BTreeSet<_>>(explained);
-        let members = graph.node_indices().zip(&addresses).filter_map(|(node, &address)| {
-            let role = role(&node)?;
-            let retained = matches!((operation, role), (Operation::Remove, Role::Required)) && self.retains(address);
-            let own = [(chosen.contains(&node), Reason::Chosen), (retained, Reason::Retained)].into_iter().filter_map(|(holds, reason)| holds.then_some(reason));
-            Some((address.clone(), Member { role, because: because.remove(address).into_iter().flatten().chain(own).collect() }))
-        });
-        Ok(Selection { operation, addresses: members.collect() })
-    }
-
-    fn keeps(&self, operation: Operation, address: &Address) -> bool {
-        let app = matches!(address, Address::App(_) | Address::Route { .. } | Address::Workload(Workload::Process(_)));
-        match operation {
-            Operation::Deploy => false,
-            Operation::Resize | Operation::RollBack if app => self.links().iter().any(|link| link.relation == Relation::RunsOnce && link.to == *address),
-            Operation::Resize | Operation::RollBack => !matches!(address, Address::Machine(_)),
-            Operation::Remove => !app && (self.retains(address) || !matches!(address, Address::Resource(_) | Address::Workload(Workload::Instance(_)))),
-        }
+        Ok(Selection(members.collect()))
     }
 }
+
+const fn consumes(link: &Link) -> bool { !matches!(link.relation, Relation::Runs | Relation::RunsOn) }

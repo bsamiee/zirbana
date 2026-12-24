@@ -456,7 +456,7 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                         None
                     }
                 };
-                Ok(Plan::local(document, &resources, &effects, observed.as_ref())?)
+                Ok(Plan::local(document, &resources, &effects, observed.as_ref()))
             })
             .await
         }

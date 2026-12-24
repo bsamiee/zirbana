@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
-use nonempty_collections::NEBTreeSet;
 use serde::Serialize;
 use zirbana::app::App;
 use zirbana::app::process::{Attempts, Once, Ready, Restart, Start, Stop, Supervision};
@@ -19,13 +18,11 @@ use zirbana::resource::postgres::{Extension, Setting, Structure};
 use zirbana::route::{Edge, Target, Visibility};
 use zirbana_docker::projects::Observation;
 use zirbana_lima::Change;
-use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::placement::{AddressedRoute, Candidates, Hosts, Placement};
+use zirbana_placement::placement::{AddressedRoute, Candidates, Placement};
 use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
-use zirbana_placement::selection::Operation;
 use zirbana_placement::services::{DeliveryMode, Hosting, Instance, MessageBinding, Share, ShareKind};
 use zirbana_registry::PinnedImage;
 use zirbana_state::environment::StateBasis;
@@ -321,7 +318,8 @@ impl Plan {
         }
     }
 
-    pub fn local(document: &Document, resources: &Resources, local: &Local, seen: Option<&Observation>) -> Result<Self, PlanError> {
+    #[must_use]
+    pub fn local(document: &Document, resources: &Resources, local: &Local, seen: Option<&Observation>) -> Self {
         let bindings = Bindings::new(&resources.instances);
         let applications = document
             .apps
@@ -361,11 +359,10 @@ impl Plan {
             .apps
             .iter()
             .map(|app| {
-                let selected = dependencies.select(&NEBTreeSet::new(app.id.clone()), Operation::Deploy)?;
-                let names = resources.instances.iter().map(Instance::<ServiceEngine>::name);
-                Ok((app.id.name().clone(), names.filter(|name| selected.needs(*name)).cloned().collect()))
+                let needed = dependencies.needed(&app.id);
+                (app.id.name().clone(), resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect())
             })
-            .collect::<Result<_, PlanError>>()?;
+            .collect();
         let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::<ServiceEngine>::name).cloned();
         let instances = resources
             .instances
@@ -381,7 +378,7 @@ impl Plan {
             .collect();
         let (containers, daemons) = units(resources, |()| None);
         let scope = Scope::Local { apply: effects(local), up, exec, observed: seen.map(observed) };
-        Ok(Self { backend: document.backend.clone(), executable: None, environment: zirbana::literal!(Name, zirbana::reference::LOCAL), applications, instances, containers, daemons, scope })
+        Self { backend: document.backend.clone(), executable: None, environment: zirbana::literal!(Name, zirbana::reference::LOCAL), applications, instances, containers, daemons, scope }
     }
 
     #[must_use]
@@ -399,7 +396,7 @@ impl Plan {
         Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
     }
 
-    fn project<'image, M: Hosts, P>(
+    fn project<'image, M, P>(
         document: &Document,
         environment: &Environment,
         placement: &Placement<M, P>,

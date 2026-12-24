@@ -1,5 +1,6 @@
 #![feature(default_field_values, ip, type_changing_struct_update)]
 
+pub mod address;
 pub mod catalog;
 pub mod connection;
 pub mod dependencies;

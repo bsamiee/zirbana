@@ -12,7 +12,7 @@ mod variables;
 use core::num::NonZero;
 
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana::app::App;
 use zirbana::errors::{InvalidValue, Refusal};
@@ -25,7 +25,6 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::Resources;
-use zirbana_placement::selection::Operation;
 use zirbana_placement::services::{Hosting, Instance};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, checked, decode};
@@ -72,9 +71,10 @@ fn planned(text: &str) -> Result<Result<Vec<Placement<Candidates, Candidates>>, 
     checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment)).collect()))
 }
 
-fn needed<'resources>(document: &Document, resources: &'resources Resources, app: &App) -> Result<Vec<&'resources Instance>, PlanError> {
-    let selection = resources.dependencies(document).select(&NEBTreeSet::new(app.id.clone()), Operation::Deploy)?;
-    Ok(resources.instances.iter().filter(|instance| selection.needs(instance.name())).collect())
+fn needed<'resources>(document: &Document, resources: &'resources Resources, app: &App) -> Vec<&'resources Instance> {
+    let dependencies = resources.dependencies(document);
+    let needed = dependencies.needed(&app.id);
+    resources.instances.iter().filter(|instance| needed.contains(&instance.address())).collect()
 }
 
 fn realized(text: &str) -> Result<Placement, Failure> {

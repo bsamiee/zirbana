@@ -166,7 +166,6 @@ async fn deploy(
         None => (BTreeMap::new(), BTreeMap::new()),
     };
     let Resources { instances, containers, daemons } = &placement.resources;
-    let applications = zirbana_placement::scheduling::Applications::new(document, placement.processes.iter().map(|run| &run.process.app));
     let mut targets = named.machines.iter().map(|machine| (machine.id.name(), machines::Target::default())).collect::<BTreeMap<_, _>>();
     for instance in instances {
         let Hosting::Machine { engine, on } = &instance.placed.hosting else { continue };
@@ -472,7 +471,7 @@ async fn deploy(
             _ => None,
         })
         .collect();
-    for wave in &applications.waves {
+    for wave in &placement.dependencies.waves() {
         for machine in &named.machines {
             let id = &machine.id;
             let (Some(running), Some(outcome)) = (ready.get(id.name()), prepared.get_mut(id.name())) else { continue };
@@ -481,7 +480,7 @@ async fn deploy(
                 .iter()
                 .filter(|app| assigned.contains(app))
                 .filter_map(|app| {
-                    let failure = crate::application::missing_producer(app, applications.needs.get(app), &running.processes)?;
+                    let failure = crate::application::missing_producer(app, placement.dependencies.producers(app), &running.processes)?;
                     outcome.blocked.insert(app.clone());
                     Some(failure)
                 })

@@ -131,10 +131,10 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
         .apps
         .iter()
         .map(|app| {
-            let present = needed(&definition, &resources, app)?;
-            Ok((app.id.name().as_ref(), present.into_iter().flat_map(|instance| &instance.shares).map(|share| share.native_name.as_str()).sorted_unstable().collect::<Vec<_>>()))
+            let shares = needed(&definition, &resources, app).into_iter().flat_map(|instance| &instance.shares);
+            (app.id.name().as_ref(), shares.map(|share| share.native_name.as_str()).sorted_unstable().collect::<Vec<_>>())
         })
-        .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
+        .collect::<BTreeMap<_, _>>();
     assert_eq!(
         scope,
         BTreeMap::from([

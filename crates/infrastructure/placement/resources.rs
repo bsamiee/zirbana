@@ -18,6 +18,7 @@ use zirbana::reference::{Id, Kind, ProcessReference};
 
 use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface};
+use crate::dependencies::Dependencies;
 use crate::errors::none;
 use crate::placement::{Candidates, candidates_for};
 use crate::services::{Instance, collisions, duplicate_self_hosted_services, local_instances, reverse_proxy};
@@ -50,6 +51,11 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub once: Once,
     pub on: Assignment,
     pub keep: Supervision<Start, Restart, NonZero<u16>>,
+}
+
+impl Resources {
+    #[must_use]
+    pub fn dependencies(&self, document: &Document) -> Dependencies { Dependencies::new(&document.apps, self) }
 }
 
 impl<Assignment> Run<Assignment> {

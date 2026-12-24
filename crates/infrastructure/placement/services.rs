@@ -16,9 +16,9 @@ use zirbana::reference::{Id, Kind, Owner};
 use zirbana::resource::postgres::InvalidSettings;
 
 use self::shares::{RequestedShare, requested};
+use crate::address::Address;
 use crate::catalog::{ServiceEngine, engines, instance, interface, major, requirements};
-use crate::dependencies::Relation;
-use crate::placement::{Candidates, Hosts, candidates};
+use crate::placement::{Candidates, candidates};
 use crate::postgres::{Installation, POOLER};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -53,6 +53,9 @@ impl<P> Instance<P> {
         }
     }
 
+    #[must_use]
+    pub fn address(&self) -> Address { self.name().into() }
+
     pub(crate) fn site(&self, within: &Subject) -> Site { site(self.declared(), &self.shares, within) }
 
     #[must_use]
@@ -61,6 +64,16 @@ impl<P> Instance<P> {
             InstanceIdentity::Declared(id) => Some(id),
             InstanceIdentity::Derived(_) => None,
         }
+    }
+}
+
+impl Instance<InstancePlacement<Candidates>> {
+    pub(crate) fn assigned(self, machine: impl FnOnce(&Name) -> Option<Id<{ Kind::Machine }>>) -> Option<Instance<InstancePlacement>> {
+        let hosting = match &self.placed.hosting {
+            Hosting::Provider(offering) => Hosting::Provider(offering.clone()),
+            Hosting::Machine { engine, .. } => Hosting::Machine { engine: *engine, on: machine(self.name())? },
+        };
+        Some(Instance { placed: InstancePlacement { hosting, ..self.placed }, ..self })
     }
 }
 
@@ -77,23 +90,29 @@ pub enum Hosting<Machine = Id<{ Kind::Machine }>> {
     Provider(HostedService),
 }
 
+impl<Machine> InstancePlacement<Machine> {
+    #[must_use]
+    pub const fn machine(&self) -> Option<&Machine> {
+        match &self.hosting {
+            Hosting::Machine { on, .. } => Some(on),
+            Hosting::Provider(_) => None,
+        }
+    }
+}
+
 pub trait ServicePlacement {
     fn engine(&self) -> Option<ServiceEngine>;
 
     fn provider(&self) -> Option<&HostedService>;
-
-    fn shares_host(&self, other: &Self) -> bool;
 }
 
 impl ServicePlacement for ServiceEngine {
     fn engine(&self) -> Option<ServiceEngine> { Some(*self) }
 
     fn provider(&self) -> Option<&HostedService> { None }
-
-    fn shares_host(&self, _other: &Self) -> bool { true }
 }
 
-impl<Machine: Hosts> ServicePlacement for InstancePlacement<Machine> {
+impl<Machine> ServicePlacement for InstancePlacement<Machine> {
     fn engine(&self) -> Option<ServiceEngine> {
         match self.hosting {
             Hosting::Machine { engine, .. } => Some(engine),
@@ -106,26 +125,6 @@ impl<Machine: Hosts> ServicePlacement for InstancePlacement<Machine> {
             Hosting::Machine { .. } => None,
             Hosting::Provider(offering) => Some(offering),
         }
-    }
-
-    fn shares_host(&self, other: &Self) -> bool { matches!((&self.hosting, &other.hosting), (Hosting::Machine { on: left, .. }, Hosting::Machine { on: right, .. }) if left == right) }
-}
-
-impl Hosts for ServiceEngine {
-    const RELATION: Relation = <() as Hosts>::RELATION;
-
-    fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { iter::empty() }
-}
-
-impl<Machine: Hosts> Hosts for InstancePlacement<Machine> {
-    const RELATION: Relation = Machine::RELATION;
-
-    fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> {
-        let on = match &self.hosting {
-            Hosting::Machine { on, .. } => Some(on),
-            Hosting::Provider(_) => None,
-        };
-        on.into_iter().flat_map(Hosts::machines)
     }
 }
 

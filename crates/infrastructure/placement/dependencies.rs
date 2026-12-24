@@ -1,104 +1,37 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use serde::{Serialize, Serializer};
+use petgraph::Direction::Incoming;
+use petgraph::algo::tarjan_scc;
+use petgraph::graphmap::DiGraphMap;
+use serde::Serialize;
 use zirbana::app::App;
 use zirbana::daemon::OUTBOX_RELAY;
+use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
-use zirbana::names::{Domain, Name};
-use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, Owner, ProcessReference};
-use zirbana::resource::{Request, queue};
-use zirbana::route::Visibility;
+use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::resource::Request;
+use zirbana::resource::queue::Role;
 
+use crate::address::Address;
 use crate::catalog::{Routing, interface};
-use crate::placement::{AddressedRoute, Hosts, Placement};
 use crate::resources::Resources;
-use crate::scheduling::Workload;
+use crate::scheduling::Evidence;
+use crate::selection::Change;
 use crate::services::{DeliveryMode, Instance, ServicePlacement, requested_owner};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ADDRESSES]
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, derive_more::From)]
-pub enum Address {
-    App(Id<{ Kind::App }>),
-    Workload(Workload),
-    Resource(Owner),
-    #[display("{visibility} route {host}{path}")]
-    #[from(ignore)]
-    Route {
-        visibility: Visibility,
-        host: Domain,
-        path: String,
-    },
-    Machine(Id<{ Kind::Machine }>),
-}
-
-impl From<ProcessReference> for Address {
-    fn from(value: ProcessReference) -> Self { Workload::Process(value).into() }
-}
-
-impl From<&Name> for Address {
-    fn from(value: &Name) -> Self { Workload::Instance(value.clone()).into() }
-}
-
-impl From<&AddressedRoute> for Address {
-    fn from(AddressedRoute { address, route }: &AddressedRoute) -> Self {
-        Self::Route { visibility: route.visibility, host: address.fqdn.clone(), path: route.path.as_ref().map_or_else(|| "/".to_owned(), ToString::to_string) }
-    }
-}
-
-impl Serialize for Address {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(self) }
-}
-
-// --- [LINKS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
+#[display(rename_all = "lowercase")]
 pub enum Relation {
-    #[display("declares")]
-    Declares,
-    #[display("runs once")]
-    RunsOnce,
-    #[display("requests")]
-    Requests,
-    #[display("calls")]
-    Calls,
-    #[display("sends to")]
-    SendsTo,
-    #[display("publishes to")]
-    PublishesTo,
-    #[display("forwards to")]
-    ForwardsTo,
-    #[display("is stored in")]
-    StoredIn,
-    #[display("is served by")]
-    ServedBy,
-    #[display("is delivered by")]
-    DeliveredBy,
-    #[display("is proxied by")]
-    ProxiedBy,
-    #[display("starts after")]
-    StartsAfter,
-    #[display("answers at")]
-    AnswersAt,
-    #[display("enters at")]
-    EntersAt,
+    Runs,
+    Needs,
+    Configures,
+    Uses,
     #[display("runs on")]
     RunsOn,
-    #[display("can run on")]
-    CanRunOn,
-}
-
-impl Relation {
-    pub(crate) const fn holds(self) -> bool { !matches!(self, Self::Calls | Self::SendsTo | Self::PublishesTo | Self::ForwardsTo | Self::StartsAfter) }
-
-    pub(crate) const fn needs(self) -> bool { !matches!(self, Self::Declares | Self::RunsOnce | Self::AnswersAt) }
-
-    pub(crate) const fn consumes(self) -> bool { matches!(self, Self::Requests | Self::Calls | Self::SendsTo | Self::PublishesTo | Self::StoredIn | Self::ServedBy | Self::ProxiedBy) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
@@ -110,102 +43,117 @@ pub struct Link {
 }
 
 impl Link {
-    fn new(from: impl Into<Address>, relation: Relation, to: impl Into<Address>) -> Self { Self { from: from.into(), relation, to: to.into() } }
-
-    fn hosted<On: Hosts>(from: impl Into<Address>, on: &On) -> impl Iterator<Item = Self> {
-        let from = from.into();
-        on.machines().map(move |machine| Self::new(from.clone(), On::RELATION, machine.clone()))
-    }
+    pub(crate) fn new(from: impl Into<Address>, relation: Relation, to: impl Into<Address>) -> Self { Self { from: from.into(), relation, to: to.into() } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependencies {
-    links: BTreeSet<Link>,
-    retained: BTreeSet<Address>,
+    pub(crate) roots: BTreeSet<Address>,
+    pub(crate) links: BTreeSet<Link>,
+    pub(crate) retained: BTreeSet<Address>,
 }
 
 impl Dependencies {
-    fn new<On: Hosts, P: ServicePlacement + Hosts>(document: &Document, resources: &Resources<On, P>, runs: impl Iterator<Item = Link>) -> Self {
-        let runs = runs.collect::<BTreeSet<_>>();
-        let running = runs.iter().filter(|link| !link.relation.needs()).map(|link| &link.from).collect::<BTreeSet<_>>();
-        let requests = document.apps.iter().filter(|app| running.contains(&Address::App(app.id.clone()))).flat_map(requests);
-        let containers = resources.containers.iter().flat_map(|container| Link::hosted(Workload::Container(container.id.clone()), &container.on));
-        let daemons = resources.daemons.iter().flat_map(|daemon| {
-            let after = daemon.after.iter().map(|prior| Link::new(Workload::Daemon(daemon.id.clone()), Relation::StartsAfter, Workload::Daemon(prior.clone())));
-            Link::hosted(Workload::Daemon(daemon.id.clone()), &daemon.on).chain(after)
+    pub(crate) fn new<'app, M, P: ServicePlacement>(apps: impl IntoIterator<Item = &'app App> + Clone, resources: &Resources<M, P>) -> Self {
+        let Resources { containers, daemons, instances } = resources;
+        let declared = instances.iter().filter(|instance| instance.declared().is_some()).map(Instance::address).collect_vec();
+        let stored = instances.iter().filter(|instance| instance.category != ServiceKind::Cache).flat_map(|instance| &instance.shares);
+        let stored = stored.flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).map(Address::from);
+
+        let runs = apps.clone().into_iter().flat_map(|app| app.processes().map(|(name, _)| Link::new(&app.id, Relation::Runs, ProcessReference { app: app.id.clone(), process: name.clone() })));
+        let requests = apps.clone().into_iter().flat_map(|app| {
+            app.resources.iter().map(|(key, request)| match (request, request.queue_role()) {
+                (Request::Process(called), _) => Link::new(&app.id, Relation::Uses, called),
+                (_, Some(Role::Sender)) => Link::new(&app.id, Relation::Uses, requested_owner(app, key, request)),
+                _ => Link::new(&app.id, Relation::Needs, requested_owner(app, key, request)),
+            })
         });
-        let services = resources.instances.iter().flat_map(|instance| services(&resources.instances, instance));
-        let declared = resources.instances.iter().filter(|instance| instance.declared().is_some()).map(|instance| instance.name().into());
-        let stored = resources.instances.iter().filter(|instance| instance.category != ServiceKind::Cache).flat_map(|instance| &instance.shares);
-        let stored = stored.flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).map(|owner| owner.clone().into());
-        let retained = declared.chain(stored).collect();
-        Self { links: requests.chain(containers).chain(daemons).chain(services).chain(runs.iter().cloned()).collect(), retained }
+        let ordered = daemons.iter().flat_map(|daemon| daemon.after.iter().map(|prior| Link::new(&daemon.id, Relation::Uses, prior)));
+        let served = instances.iter().flat_map(|instance| {
+            instance.shares.iter().flat_map(|share| {
+                let messages = share.kind.messages().filter(|message| message.name != share.owner).map(|message| match message.delivery {
+                    DeliveryMode::Stored { .. } => Link::new(&message.name, Relation::Needs, &share.owner),
+                    DeliveryMode::Forwarded(_) => Link::new(&share.owner, Relation::Uses, &message.name),
+                });
+                let relayed = share.kind.messages().next().filter(|_| instance.placed.engine().is_some());
+                let relay = relayed.and_then(|_| Id::<{ Kind::Daemon }>::parse_name(OUTBOX_RELAY).ok()).map(|relay| Link::new(&share.owner, Relation::Configures, relay));
+                messages.chain(relay).chain([Link::new(&share.owner, Relation::Needs, instance.address())])
+            })
+        });
+        let fronted = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied);
+        let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
+        let routed = fronted.cartesian_product(proxies).map(|(instance, proxy)| Link::new(instance.address(), Relation::Configures, proxy.address()));
+
+        let programs = containers.iter().map(|container| Address::from(&container.id)).chain(daemons.iter().map(|daemon| Address::from(&daemon.id)));
+        Self {
+            roots: apps.into_iter().map(|app| Address::from(&app.id)).chain(programs).chain(declared.iter().cloned()).collect(),
+            links: runs.chain(requests).chain(ordered).chain(served).chain(routed).collect(),
+            retained: stored.chain(declared).collect(),
+        }
     }
 
     #[must_use]
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
 
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
+
+    pub(crate) fn units(&self, change: &Change) -> BTreeSet<Address> {
+        let everything = || self.roots.iter().filter(|root| !change.removed || !self.retained.contains(*root)).cloned().collect();
+        change.chosen.as_ref().map_or_else(everything, |chosen| chosen.iter().cloned().collect())
+    }
+
+    pub(crate) fn present(&self, evidence: &Evidence) -> BTreeSet<&Address> {
+        let mut present = self.addresses().filter(|address| evidence.lists(address)).collect::<BTreeSet<_>>();
+        present.extend(self.links.iter().filter(|link| link.relation == Relation::Runs && evidence.lists(&link.to)).map(|link| &link.from));
+        let held = self.links.iter().filter(|link| link.relation == Relation::Needs && matches!((&link.from, &link.to), (Address::App(_), Address::Resource(_))) && present.contains(&link.from));
+        let held = held.map(|link| &link.to).collect_vec();
+        present.extend(held);
+        present
+    }
+
+    fn calls(&self) -> impl Iterator<Item = (&Id<{ Kind::App }>, &ProcessReference)> {
+        self.links.iter().filter_map(|link| match (link.relation, &link.from, &link.to) {
+            (Relation::Uses, Address::App(app), Address::Process(called)) if called.app != *app => Some((app, called)),
+            _ => None,
+        })
+    }
+
+    pub fn producers(&self, app: &Id<{ Kind::App }>) -> impl Iterator<Item = &ProcessReference> { self.calls().filter(move |(caller, _)| *caller == app).map(|(_, called)| called) }
+
     #[must_use]
-    pub fn retains(&self, address: &Address) -> bool { self.retained.contains(address) }
+    pub fn waves(&self) -> Vec<Vec<Id<{ Kind::App }>>> {
+        let mut graph = DiGraphMap::<_, ()>::from_edges(self.calls().map(|(app, called)| (&called.app, app)));
+        self.links.iter().filter(|link| link.relation == Relation::Runs).for_each(|link| {
+            if let Address::App(app) = &link.from {
+                graph.add_node(app);
+            }
+        });
+        let layers = tarjan_scc(&graph).into_iter().rev().flatten().scan(BTreeMap::new(), |depths, app| {
+            let depth = graph.neighbors_directed(app, Incoming).filter_map(|producer| depths.get(producer).map(|depth: &usize| depth + 1)).max().unwrap_or_default();
+            depths.insert(app, depth);
+            Some((depth, [app.clone()]))
+        });
+        grouped::<_, _, Vec<_>>(layers).into_values().collect()
+    }
+
+    #[must_use]
+    pub fn needed(&self, app: &Id<{ Kind::App }>) -> BTreeSet<&Address> {
+        let root = self.roots.get(&app.into());
+        reach(&grouped(self.links.iter().map(|link| (&link.from, [link]))), root, |link| Some(&link.to))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Resources {
-    #[must_use]
-    pub fn dependencies(&self, document: &Document) -> Dependencies {
-        let runs = document.apps.iter().flat_map(|app| {
-            app.processes().map(|(name, process)| {
-                let relation = if process.once.is_task() { Relation::RunsOnce } else { Relation::Declares };
-                Link::new(app.id.clone(), relation, ProcessReference { app: app.id.clone(), process: name.clone() })
-            })
-        });
-        Dependencies::new(document, self, runs)
+pub(crate) fn reach<'link>(
+    links: &BTreeMap<&'link Address, Vec<&'link Link>>,
+    from: impl IntoIterator<Item = &'link Address>,
+    next: impl Fn(&'link Link) -> Option<&'link Address>,
+) -> BTreeSet<&'link Address> {
+    let mut reached = from.into_iter().collect::<BTreeSet<_>>();
+    let mut pending = reached.iter().copied().collect_vec();
+    while let Some(address) = pending.pop() {
+        pending.extend(links.get(address).into_iter().flatten().filter_map(|link| next(link)).filter(|address| reached.insert(address)));
     }
-}
-
-impl<Machines: Hosts, Processes: Hosts> Placement<Machines, Processes> {
-    #[must_use]
-    pub fn dependencies(&self, document: &Document) -> Dependencies {
-        let runs = self.processes.iter().flat_map(|run| {
-            let relation = if run.once.is_task() { Relation::RunsOnce } else { Relation::Declares };
-            Link::hosted(run.process.clone(), &run.on).chain([Link::new(run.process.app.clone(), relation, run.process.clone())])
-        });
-        let routes = self.routes.iter().filter_map(|routed| {
-            let (workload, route) = (Workload::routed(&routed.route.target)?, Address::from(routed));
-            let ingress = self.ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::EntersAt, machine.clone()));
-            Some(ingress.into_iter().chain([Link::new(workload, Relation::AnswersAt, route)]))
-        });
-        Dependencies::new(document, &self.resources, runs.chain(routes.flatten()))
-    }
-}
-
-fn requests(app: &App) -> impl Iterator<Item = Link> {
-    app.resources.iter().filter_map(|(key, request)| {
-        let sends = || if app.publishing_database(key).is_ok_and(|database| database.is_some()) { Relation::PublishesTo } else { Relation::SendsTo };
-        let relation = match (request, request.queue_role()) {
-            (Request::Process(called), _) => return (called.app != app.id).then(|| Link::new(app.id.clone(), Relation::Calls, called.clone())),
-            (_, Some(queue::Role::Sender)) => sends(),
-            _ => Relation::Requests,
-        };
-        Some(Link::new(app.id.clone(), relation, requested_owner(app, key, request)))
-    })
-}
-
-fn services<P: ServicePlacement + Hosts>(instances: &[Instance<P>], instance: &Instance<P>) -> Vec<Link> {
-    let server = Address::from(instance.name());
-    let fronted = matches!(interface(instance.category).routing, Routing::Proxied);
-    let proxies = instances.iter().filter(|proxy| fronted && proxy.category == ServiceKind::ReverseProxy && proxy.placed.shares_host(&instance.placed));
-    let shares = instance.shares.iter().flat_map(|share| {
-        let stored = Address::from(share.owner.clone());
-        let messages = share.kind.messages().filter(|message| message.name != share.owner).map(|message| match message.delivery {
-            DeliveryMode::Stored { .. } => Link::new(message.name.clone(), Relation::StoredIn, stored.clone()),
-            DeliveryMode::Forwarded(_) => Link::new(server.clone(), Relation::ForwardsTo, message.name.clone()),
-        });
-        let relay = Id::parse_name(OUTBOX_RELAY).ok().filter(|_| share.kind.messages().next().is_some()).map(Workload::Daemon);
-        let delivered =
-            relay.into_iter().flat_map(|relay| Link::hosted(relay.clone(), &instance.placed).flat_map(move |on| [Link::new(share.owner.clone(), Relation::DeliveredBy, relay.clone()), on]));
-        messages.chain(delivered).chain([Link::new(stored.clone(), Relation::ServedBy, server.clone())]).collect_vec()
-    });
-    shares.chain(proxies.map(|proxy| Link::new(server.clone(), Relation::ProxiedBy, proxy.name()))).chain(Link::hosted(server.clone(), &instance.placed)).collect()
+    reached
 }

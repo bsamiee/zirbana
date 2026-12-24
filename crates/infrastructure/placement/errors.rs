@@ -9,8 +9,9 @@ use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
 use zirbana::reference::{Kind, Owner};
 
+use crate::address::Address;
 use crate::dependencies::Link;
-use crate::scheduling::{Resource, Workload};
+use crate::scheduling::Resource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,8 +23,6 @@ pub enum PlanError {
     Unbound { owner: Owner },
     #[error("{subject} {reason}")]
     Unconnected { subject: Box<Subject>, reason: String },
-    #[error("removal would leave consumers without their provider: {}", _0.iter().format(", "))]
-    Stranded(NEVec<Link>),
     #[error("{}", .0.iter().format("\n"))]
     Conflicts(NEVec<PlacementConflict>),
     #[error("placement ended before a feasible assignment was found ({reason:?}, {} nodes)", stats.nodes_solved)]
@@ -48,29 +47,33 @@ impl PlanError {
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum PlacementConflict {
+    #[display("nothing here is declared as {_0}")]
+    Unknown(Address),
+    #[display("{_0}, which the change removes")]
+    Stranded(Link),
+    #[display("{_0}")]
+    Invalid(Refusal),
     #[display("{workload} requires {copies} copies, assigned {assigned}")]
-    Count { workload: Workload, copies: usize, assigned: usize },
+    Count { workload: Address, copies: usize, assigned: usize },
     #[display("{workload} cannot use {machine}: {reason}")]
-    Unsuitable { workload: Workload, machine: Name, reason: String },
+    Unsuitable { workload: Address, machine: Name, reason: String },
     #[display("{workload} cannot reach {destination} from {machine}")]
-    Unreachable { workload: Workload, machine: Name, destination: String },
-    #[display("{workload} is not running, and {consumer} needs it")]
-    Absent { workload: Workload, consumer: Workload },
+    Unreachable { workload: Address, machine: Name, destination: String },
     #[display("{machine} needs {}", resource.shortage(*required, *held, *observed))]
     Capacity { machine: Name, resource: Resource, required: u128, held: u128, observed: Option<u64> },
     #[display("{machine} cannot publish TCP port {port} for {}", workloads.iter().format(", "))]
-    Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Workload> },
+    Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Address> },
     #[display("quota {name} in {scope} requires {required}, with {remaining} remaining")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
     #[display("no joint assignment for {}", _0.iter().format(", "))]
-    Joint(NEVec<Workload>),
+    Joint(NEVec<Address>),
 }
 
 impl PlacementConflict {
     #[must_use]
     pub const fn machine(&self) -> Option<&Name> {
         match self {
-            Self::Count { .. } | Self::Absent { .. } | Self::Quota { .. } | Self::Joint(_) => None,
+            Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) => None,
             Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } => Some(machine),
         }
     }

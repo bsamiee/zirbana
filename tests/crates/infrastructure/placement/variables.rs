@@ -285,14 +285,8 @@ fn only_an_app_that_reaches_the_bucket_needs_its_proxy() -> Result<(), Failure> 
     ]}"#,
     )?;
     let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
-    let scopes = document
-        .apps
-        .iter()
-        .map(|app| {
-            let instances = needed(&document, &resources, app)?;
-            Ok((app.id.name().as_ref(), instances.into_iter().map(|instance| instance.category).collect::<Vec<_>>()))
-        })
-        .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
+    let scopes =
+        document.apps.iter().map(|app| (app.id.name().as_ref(), needed(&document, &resources, app).into_iter().map(|instance| instance.category).collect::<Vec<_>>())).collect::<BTreeMap<_, _>>();
     assert_eq!(scopes, BTreeMap::from([("blog", vec![ServiceKind::Cache]), ("shop", vec![ServiceKind::ObjectStorage, ServiceKind::ReverseProxy]),]));
     Ok(())
 }
