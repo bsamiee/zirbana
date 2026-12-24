@@ -124,8 +124,16 @@ impl Interface {
     }
 
     pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
-        let reply = machine.exec(["ip", "-json", "-details", "address", "show", "up"], &[], Privilege::User).await?;
-        machine.decode("Linux network interfaces", &reply)
+        #[derive(Deserialize)]
+        struct Device {
+            flags: Vec<String>,
+            #[serde(flatten)]
+            interface: Interface,
+        }
+
+        let reply = machine.exec(["ip", "-json", "-details", "address", "show"], &[], Privilege::User).await?;
+        let devices: Vec<Device> = machine.decode("Linux network interfaces", &reply)?;
+        Ok(devices.into_iter().filter(|device| device.flags.iter().any(|flag| flag == "UP")).map(|device| device.interface).collect())
     }
 }
 

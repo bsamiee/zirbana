@@ -54,7 +54,7 @@ fn host(host: &str, (operating_system, kernel, architecture): (Os, String, Arch)
         operating_system,
         kernel,
         distribution: decode(host, "distribution", release, distribution),
-        boot_id: decode(host, "boot identity", boot, |text| text.trim_ascii().parse().ok()),
+        boot_id: super::boot_id(host, boot),
         cpus: decode(host, "online CPU count", stat, |text| {
             let count = text.lines().filter_map(|line| line.split_ascii_whitespace().next()?.strip_prefix("cpu")?.parse::<u32>().ok()).count();
             NonZero::new(u32::try_from(count).ok()?)

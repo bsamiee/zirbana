@@ -144,6 +144,13 @@ fn unreadable<E: Into<Box<dyn Error + Send + Sync>>>(host: &str, subject: &str) 
     move |source| MachineError::Failed { host: host.to_owned(), operation: format!("read {subject}"), source: Some(source.into()) }
 }
 
+fn boot_id(host: &str, reading: Result<String, MachineError>) -> Fact<Uuid> {
+    reading
+        .and_then(|text| Uuid::parse_str(text.trim_ascii()).map_err(|source| MachineError::Malformed { host: host.to_owned(), subject: "boot identity".to_owned(), source: Some(Box::new(source)) }))
+        .into()
+}
+
+#[cfg(any(target_os = "linux", feature = "ssh"))]
 fn decode<T>(host: &str, subject: &str, text: Result<String, MachineError>, parse: impl FnOnce(&str) -> Option<T>) -> Fact<T> {
     text.and_then(|text| parse(&text).ok_or_else(|| MachineError::Malformed { host: host.to_owned(), subject: subject.to_owned(), source: None })).into()
 }

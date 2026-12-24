@@ -140,7 +140,7 @@ fn linux(command: &str) -> (u32, Vec<u8>) {
     let capacity = "c431 4096 260 91 73 64 51 ext2/ext3\n";
     let mount = r#"{"filesystems":[{"target":"/srv/data","source":"/dev/vdb2","options":"ro,nosuid"}]}"#;
     let (status, output) = match command {
-        "ip -json -details address show up" => (
+        "ip -json -details address show" => (
             0,
             r#"[
             {"ifindex":4,"ifname":"eth7","mtu":1450,"operstate":"UP","flags":["UP","LOWER_UP"],"addr_info":[
@@ -148,7 +148,8 @@ fn linux(command: &str) -> (u32, Vec<u8>) {
                 {"local":"2001:db8::17","prefixlen":64,"scope":"global","tentative":true},{"local":"2001:db8::71","prefixlen":64,"scope":"global","dadfailed":true},
                 {"local":"fe80::23","prefixlen":64,"scope":"link"},{"local":"2001:db8::21","prefixlen":64,"scope":"global","temporary":true}
             ]},
-            {"ifindex":9,"ifname":"tun8","operstate":"OTHER","linkinfo":{"info_kind":"tun"}}
+            {"ifindex":6,"ifname":"eth3","flags":["BROADCAST"],"addr_info":[{"local":"192.0.2.92","prefixlen":25,"scope":"global"}]},
+            {"ifindex":9,"ifname":"tun8","flags":["UP"],"operstate":"OTHER","linkinfo":{"info_kind":"tun"}}
         ]"#,
         ),
         _ => match words.as_slice() {
