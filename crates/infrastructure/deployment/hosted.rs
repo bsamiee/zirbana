@@ -81,17 +81,6 @@ pub(crate) struct Change {
     pub(crate) action: Action,
 }
 
-impl core::fmt::Display for Change {
-    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let Configuration { account, provider, major, .. } = &self.configuration;
-        write!(out, "{} PostgreSQL {major} in {} on team {account}", self.action, provider.region)?;
-        if let Some(server) = &self.observed {
-            write!(out, " from {} ({})", server.observed.capacity.as_ref().map_or("unknown size", |held| &held.size), server.identity.id)?;
-        }
-        write!(out, " to {}", provider.size)
-    }
-}
-
 impl Change {
     pub(crate) async fn observe(
         backend: &Name,
@@ -136,16 +125,6 @@ impl Change {
         };
         Ok(Self { configuration, held, observed, action })
     }
-
-    pub(crate) fn accepts(&self, current: &Self, resuming: bool) -> bool {
-        let is_unchanged = (self.action, &self.held) == (current.action, &current.held)
-            && match (&self.observed, &current.observed) {
-                (Some(expected), Some(live)) => is_unchanged(expected, live),
-                (expected, live) => expected.is_none() && live.is_none(),
-            };
-        let is_continued = resuming && self.held.as_ref().is_none_or(|held| current.held.as_ref() == Some(held));
-        self.configuration == current.configuration && (is_unchanged || is_continued)
-    }
 }
 
 struct Cluster<'cluster> {
@@ -160,7 +139,7 @@ impl Cluster<'_> {
         cluster: &Observation<Server>,
         cluster_owner: Uuid,
         claim: &Claim,
-        bound: NonZero<usize>,
+        (is_included, bound): (&dyn Fn(&Address) -> bool, NonZero<usize>),
     ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
         let (name, pools) = (self.name, self.team as &dyn Supplier<Pool>);
         let access = self.team.connection(cluster, false).await?;
@@ -201,8 +180,14 @@ impl Cluster<'_> {
         };
         let server = postgres::server(endpoints, bound);
         let (observed, unread) = server.observe(&spec, &postgres::passwords(record)).await?;
+        let is_selected = |database: &str| postgres::owner(&requests, database).is_none_or(is_included);
         let (planned, refused) = server.plan(&spec, &observed, unread).await;
-        let failed = refused.into_iter().map(|(database, failure)| (postgres::refused(failure, name, postgres::owner(&requests, &database)), database)).map(|(failure, database)| (database, failure));
+        let planned = planned.of(&spec, is_selected);
+        let failed = refused
+            .into_iter()
+            .filter(|(database, _)| is_selected(database))
+            .map(|(database, failure)| (postgres::refused(failure, name, postgres::owner(&requests, &database)), database))
+            .map(|(failure, database)| (database, failure));
         let failed = Mutex::new(failed.collect::<BTreeMap<_, _>>());
         let fail =
             |database: &str, result: Result<(), DeploymentError>| drop(result.err().and_then(|failure| failed.lock().unwrap_or_else(PoisonError::into_inner).insert(database.to_owned(), failure)));
@@ -218,7 +203,7 @@ impl Cluster<'_> {
         let sizes = spec.pooled_connections(&observed, bound);
         let stored = InstanceRecord { name, instance: record };
         let mut named = BTreeMap::new();
-        for &DatabaseSpec { name: database, .. } in &databases {
+        for &DatabaseSpec { name: database, .. } in databases.iter().filter(|wanted| is_selected(wanted.name)) {
             if failed.lock().unwrap_or_else(PoisonError::into_inner).contains_key(database) {
                 continue;
             }
@@ -294,14 +279,14 @@ pub(crate) async fn share(
     instance: &Instance<InstancePlacement>,
     accounts: &Accounts,
     claim: &Claim,
-    bound: NonZero<usize>,
+    selected: (&dyn Fn(&Address) -> bool, NonZero<usize>),
 ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
     let (name, address) = (instance.name(), server_of(instance.name()));
     unsupported(instance).map_or(Ok(()), |refused| Err(refuse(name, refused.reason)))?;
     let held = claim.state().held(&address)?.ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let team = change.configuration.account(accounts).await?;
     let cluster = change.configuration.recorded(&team, &address, &held).await?;
-    Cluster { name, team: &team }.share(instance, &cluster, held.owner.unwrap_or_default(), claim, bound).await
+    Cluster { name, team: &team }.share(instance, &cluster, held.owner.unwrap_or_default(), claim, selected).await
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
@@ -346,8 +331,12 @@ pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<
 
 pub(crate) fn server_of(name: &Name) -> Address { Address::from(Segment::Instance(name.clone())).child(Segment::Runtime) }
 
+pub(crate) fn is_managed(state: &Snapshot, address: &Address) -> bool {
+    state.record(address).is_some_and(|record| record.standing.iter().chain(&record.latest).any(|request| request.work.get("provider").is_some()))
+}
+
 pub(crate) fn configuration(state: &Snapshot, address: &Address) -> Result<Option<Configuration>, DeploymentError> {
-    let request = state.record(address).and_then(|record| record.standing.as_ref().or_else(|| record.open()));
+    let request = state.record(address).and_then(|record| record.standing.as_ref().or_else(|| record.open())).filter(|request| request.work.get("provider").is_some());
     Ok(request.map(|request| serde_path_to_error::deserialize(&request.work)).transpose()?)
 }
 
@@ -372,16 +361,6 @@ fn extension(instance: &Instance<InstancePlacement>) -> Option<(&Address, &zirba
         ShareKind::Database { extensions, .. } => extensions.first().map(|extension| (&share.owner, extension)),
         _ => None,
     })
-}
-
-fn is_unchanged(expected: &Observation<Server>, current: &Observation<Server>) -> bool {
-    let line = expected.observed.version.as_deref().and_then(|version| version.split('.').next());
-    expected.identity == current.identity
-        && expected.name == current.name
-        && expected.location.region == current.location.region
-        && expected.ready == current.ready
-        && expected.observed.capacity == current.observed.capacity
-        && current.observed.runs(expected.observed.engine, line)
 }
 
 fn endpoint(name: &Name, Endpoint { host, port, .. }: &Endpoint) -> Result<(Host<String>, NonZero<u16>), DeploymentError> {

@@ -14,12 +14,15 @@ use super::{Application, ObservedContainer, Plan, Process, Scope, Service};
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{} / {}", self.backend, self.environment)?;
-        if let Scope::Local { apply, effects, exec, observed } = &self.scope {
-            writeln!(f, "Apply")?;
-            apply.iter().try_for_each(|change| {
-                writeln!(f, "{} {}", change.action, change.address)?;
-                effects.get(&change.address).into_iter().flatten().try_for_each(|effect| writeln!(f, "  {effect}"))
-            })?;
+        self.changes.iter().try_for_each(|changes| write!(f, "Changes\n{changes}"))?;
+        if let Scope::Named { selection, .. } = &self.scope {
+            let mut affected = selection.affected().peekable();
+            if affected.peek().is_some() {
+                writeln!(f, "Outside this change")?;
+                affected.try_for_each(|(address, reasons)| writeln!(f, "affected {address}: {}", reasons.iter().format(", ")))?;
+            }
+        }
+        if let Scope::Local { exec, observed } = &self.scope {
             writeln!(f, "Up selects [{}]", self.applications.keys().format(", "))?;
             exec.iter().try_for_each(|(app, instances)| writeln!(f, "Exec {app} starts instances [{}] for loopback access", instances.iter().format(", ")))?;
             match observed {
@@ -48,7 +51,7 @@ impl fmt::Display for Plan {
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
             writeln!(f, "{} ({keep})", stated(limits))
         })?;
-        if let Scope::Named { scheduling, routes, images, inventory, basis, schemas, ingress, private_paths, backup, backup_coverage } = &self.scope {
+        if let Scope::Named { scheduling, routes, images, inventory, basis, schemas, ingress, private_paths, backup, backup_coverage, .. } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
             basis.iter().try_for_each(|basis| writeln!(f, "State revision {basis}"))?;
             schemas.iter().try_for_each(|schema| writeln!(f, "Schema {} on {} at {}", schema.owner, schema.instance, schema.digest))?;

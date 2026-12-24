@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -10,17 +11,21 @@ use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_accounts::Observation;
 use zirbana_compute::offers::{Availability, Storage};
+use zirbana_docker::containers::{is_running, labels};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::{Change, Role};
+use zirbana_postgres::installation::Installation;
 
-use super::{Demand, Inventory, Machine, Provision, ssh, unread};
+use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
+use crate::ownership::{WorkloadLabel, labelled};
+use crate::state::Snapshot;
 
 impl Demand {
     fn requested(count: usize, Compute { cpus, memory, gpus, .. }: Compute) -> Self {
@@ -60,6 +65,33 @@ pub(crate) fn evidence<'observed>(
     let overlay_addresses = overlay_addresses.collect();
     let pending_disk = hosts.iter().filter(|(_, host)| host.bootstrap).map(|(&name, _)| name.clone()).collect();
     (Evidence { machines: machines.collect(), running: grouped(running), pending_disk, addresses, overlay_addresses, ..Evidence::default() }, shared)
+}
+
+fn recorded(evidence: &mut Evidence, state: &Snapshot) {
+    let instances = &state.contents.record.instances;
+    evidence.retained.clone_from(&state.contents.volumes);
+    evidence.installed.extend(instances.iter().filter_map(|(name, held)| Some((name.clone(), Installation::clone(held.postgres.as_deref()?)))));
+    for (address, request) in state.records.iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?))) {
+        let workload = if let [Segment::Instance(_), Segment::Runtime] = address.segments() { address.parent() } else { None }.unwrap_or_else(|| address.clone());
+        let on = request.work.get("on").and_then(serde_json::Value::as_str).and_then(|on| on.parse::<Id<{ Kind::Machine }>>().ok());
+        match on.filter(|_| matches!(workload.kind(), Kind::Instance | Kind::Container | Kind::Daemon)) {
+            Some(on) => _ = evidence.running.entry(workload).or_default().insert(on.name().clone(), 1),
+            None if workload.kind() != Kind::Process => _ = evidence.present.insert(workload),
+            None => (),
+        }
+    }
+}
+
+fn compute(reached: &BTreeMap<Name, Reached>) -> BTreeMap<Address, Compute> {
+    let containers = reached.values().filter_map(|reached| reached.engine.as_ref()).flat_map(|(_, _, observed)| &observed.containers).filter(|held| is_running(held));
+    let limited = containers.filter_map(|held| {
+        let process = ProcessReference::from_hostname(labelled(labels(held), WorkloadLabel::Application)?).ok()?;
+        let limits = held.host_config.as_ref()?;
+        let memory = limits.memory.and_then(|bytes| NonZero::new(u64::try_from(bytes).ok()?)).map(Size);
+        let cpus = limits.nano_cpus.and_then(|nanos| NonZero::new(u16::try_from(nanos.div_euclid(1_000_000_000)).ok()?));
+        Some((Address::from(&process), Compute { cpus, memory, .. }))
+    });
+    limited.collect()
 }
 
 fn shared(hosts: &BTreeMap<&Name, &ssh::Observation>) -> BTreeMap<Name, Vec<String>> {
@@ -117,7 +149,7 @@ impl Machine {
         Limits { failure_domain: domain, cost, ..capacity }
     }
 
-    fn architectures(&self) -> &[Arch] {
+    pub(crate) fn architectures(&self) -> &[Arch] {
         let resized = self.provision == Some(Provision::Resize);
         self.host
             .as_ref()
@@ -133,10 +165,9 @@ impl Inventory {
     pub(crate) async fn assign(
         &mut self,
         requested: &Placement<Candidates, Candidates>,
-        document: &Document,
-        environment: &Environment,
+        (document, environment, change): (&Document, &Environment, Change),
         apps: &BTreeMap<&Name, String>,
-        retained: Option<&BTreeMap<Name, Name>>,
+        (state, reached): (Option<&Snapshot>, &BTreeMap<Name, Reached>),
         deadline: Option<Instant>,
     ) -> Option<Placement> {
         let allocating = self.machines.iter().filter(|(_, machine)| machine.provision == Some(Provision::Allocate)).map(|(name, _)| name.clone()).collect();
@@ -182,9 +213,10 @@ impl Inventory {
             .filter(|(_, machine)| machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize)))
             .map(|(name, _)| name.clone())
             .collect();
-        let evidence = Evidence { machines, addresses, pending_network, quotas, allocating, retained: retained.cloned().unwrap_or_default(), ..observed };
+        let mut evidence = Evidence { machines, addresses, pending_network, quotas, allocating, compute: compute(reached), ..observed };
+        state.iter().for_each(|state| recorded(&mut evidence, state));
         let plan = async {
-            let schedule = requested.schedule(document, environment, Change::default(), evidence);
+            let schedule = requested.schedule(document, environment, change, evidence);
             tokio::task::spawn_blocking(move || {
                 let mut options = SolveOptions::default();
                 options.time_limit = deadline.map(|end| end.saturating_duration_since(Instant::now()));

@@ -23,12 +23,18 @@ use crate::record::Record;
 #[display(rename_all = "kebab-case")]
 pub enum Action {
     Keep,
+    Check,
     Create,
     Adopt,
     Update,
     Replace,
     Remove,
     Run,
+}
+
+impl Action {
+    #[must_use]
+    pub const fn is_change(self) -> bool { !matches!(self, Self::Keep | Self::Check) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -48,6 +54,8 @@ pub enum Reason {
     Required(String),
     #[display("it was requested")]
     Requested,
+    #[display("it stands as declared")]
+    Standing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -140,6 +148,12 @@ pub struct Change<Address, Work = ()> {
 impl<Address: Ord, Work> Change<Address, Work> {
     #[must_use]
     pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(&self.part_of).chain(self.inputs.values().map(|input| &input.producer)).collect() }
+
+    pub fn require(&mut self, by: &impl Display, basis: Option<Uuid>) {
+        if self.action == Action::Check {
+            (self.action, self.reason, self.basis, self.recorded) = (Action::Update, Reason::Required(by.to_string()), basis, true);
+        }
+    }
 }
 
 // --- [GRAPHS]
@@ -224,6 +238,18 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
     }
 }
 
+impl<Address: Ord, Work> Graph<Address, Work> {
+    #[must_use]
+    pub fn waits(&self) -> BTreeMap<&Address, BTreeSet<&Address>> {
+        self.iter().fold(BTreeMap::new(), |mut waits, change| {
+            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| Some((earlier, self.iter().find(|held| held.address == *earlier)?)));
+            let nearest = earlier.flat_map(|(address, held)| if held.action.is_change() { BTreeSet::from([address]) } else { waits.get(address).cloned().unwrap_or_default() }).collect();
+            waits.insert(&change.address, nearest);
+            waits
+        })
+    }
+}
+
 impl<Address: PartialEq, Work: Serialize> Graph<Address, Work> {
     #[must_use]
     pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool {
@@ -232,9 +258,11 @@ impl<Address: PartialEq, Work: Serialize> Graph<Address, Work> {
 }
 
 impl<Address, Work> Graph<Address, Work> {
+    pub fn changes(&self) -> impl DoubleEndedIterator<Item = &Change<Address, Work>> { self.iter().filter(|change| change.action.is_change()) }
+
     #[must_use]
     pub fn cost(&self) -> Option<Vec<Charge>> {
-        let charges = self.iter().map(|change| change.cost.as_ref()).collect::<Option<Vec<_>>>()?;
+        let charges = self.changes().map(|change| change.cost.as_ref()).collect::<Option<Vec<_>>>()?;
         let totals = charges.into_iter().flatten().fold(BTreeMap::<_, Decimal>::new(), |mut totals, Charge { amount, currency, per }| {
             *totals.entry((currency, per)).or_default() += amount;
             totals
@@ -262,9 +290,10 @@ impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
         write!(out, "{action} {address}")?;
         scope.iter().try_for_each(|scope| write!(out, " in {scope}"))?;
         writeln!(out, ", as {reason}")?;
+        let is_stated = |value: &Value| !(value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty));
         match serde_json::to_value(work) {
             Ok(Value::Null) => Ok(()),
-            Ok(Value::Object(fields)) => fields.iter().try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
+            Ok(Value::Object(fields)) => fields.iter().filter(|(_, value)| is_stated(value)).try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
             Ok(value) => writeln!(out, "  {value}"),
             Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
         }?;
@@ -273,10 +302,18 @@ impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
     }
 }
 
-impl<Address: Display, Work: Serialize> Display for Graph<Address, Work> {
+impl<Address: Display + Ord, Work: Serialize> Display for Graph<Address, Work> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.iter().filter(|change| change.action != Action::Keep).try_for_each(|change| write!(out, "{change}"))?;
-        writeln!(out, "total cost: {}", priced(self.cost().as_deref()))
+        let waits = self.waits();
+        self.changes().try_for_each(|change| {
+            write!(out, "{change}")?;
+            let earlier = waits.get(&change.address).filter(|earlier| !earlier.is_empty());
+            earlier.map_or(Ok(()), |earlier| writeln!(out, "  after: {}", earlier.iter().format(", ")))
+        })?;
+        match self.changes().next() {
+            None => writeln!(out, "nothing to change"),
+            Some(_) => writeln!(out, "total cost: {}", priced(self.cost().as_deref())),
+        }
     }
 }
 

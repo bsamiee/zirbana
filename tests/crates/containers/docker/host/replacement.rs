@@ -87,7 +87,7 @@ async fn a_kept_predecessor_stays_until_its_handover_is_settled(#[case] purpose:
         let keep = |revision| trial.spec("web", revision, true).map(|spec| ContainerSpec { retention: Retention::Keep, ..spec });
         let first = trial.first("web").await?;
         let second = trial.replace(keep("second")?, &first).await.map_err(shown)?;
-        trial.docker.recover_replacements(&trial.project).await.map_err(shown)?;
+        trial.docker.recover_replacements(&trial.project, |_| true).await.map_err(shown)?;
         assert_eq!(trial.docker.predecessors(&trial.project, &web).await?, core::slice::from_ref(&first), "recovery leaves a kept predecessor");
         assert!(trial.replace(keep("third")?, &second).await.is_err(), "an unsettled handover blocks the next replacement");
         trial.docker.settle(&trial.project, &web, handover).await.map_err(shown)?;
@@ -117,7 +117,7 @@ async fn an_interrupted_replacement_goes_forward_only_with_a_named_and_ready_can
         if !named {
             trial.docker.rename(&second, &staged("incoming")).await?;
         }
-        trial.docker.recover_replacements(&trial.project).await.map_err(shown)?;
+        trial.docker.recover_replacements(&trial.project, |_| true).await.map_err(shown)?;
         assert_eq!(trial.held().await?, running([(web, if ready && named { &second } else { &first })]));
         Ok(())
     }))

@@ -56,6 +56,16 @@ impl Operations {
         Self { plan: Plan { steps: self.plan.steps.into_iter().filter(is_due).collect() }, ..self }
     }
 
+    pub(crate) fn of(mut self, is_included: impl Fn(&Address) -> bool) -> Self {
+        let is_kept = |change: &Change| change.resources().iter().filter_map(|resource| self.units.get(resource.name())).all(&is_included);
+        self.plan.steps.retain(|step| is_kept(&step.change));
+        self.servers.retain(|(instance, _)| is_included(&Segment::Instance(instance.clone()).into()));
+        self.volumes.retain(|volume| is_included(&Segment::Instance(volume.instance.clone()).into()));
+        self.unread.retain(|(owner, _)| is_included(owner));
+        self.units.retain(|_, owner| is_included(owner));
+        self
+    }
+
     fn separated(self) -> (Plan, Vec<Group>) {
         let Self { plan, mut servers, mut volumes, units, mut unread } = self;
         let (images, changing): (BTreeMap<_, _>, Vec<_>) = plan.steps.into_iter().partition_map(|step| match step.change {

@@ -5,9 +5,9 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use itertools::Itertools;
+use serde_json::Value;
 use tokio::net::UnixStream;
 use validated::Validated;
 use zirbana::container;
@@ -23,9 +23,9 @@ use zirbana_jobs::postgres::RelayGroup;
 use zirbana_leases::Client;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::Resources;
+use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::plan::Plan as Supervision;
 
-use self::graph::Planned;
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
@@ -173,15 +173,22 @@ impl<'run> LocalEnvironment<'run> {
     pub(crate) async fn inspect(&self) -> Result<Plan, DeploymentError> {
         let store = crate::state::ClaimStore::checkout(&self.host.home, &self.project.name);
         let state = store.read(&zirbana::literal!(Name, zirbana::reference::LOCAL)).await?;
-        let Planned { refused, report, .. } = self.planned(&Arc::new(state)).await?;
+        let (refused, report) = self.planned(&state).await?;
         DeploymentError::owned(refused.into_iter().map(|(owner, error)| (Some(owner), error))).map(|()| report)
     }
 
     pub(crate) async fn apply(&self, run: &Run) -> Result<Applied, DeploymentError> {
         self.claimed(run, async |claim| {
-            let planned = run.bounded(async || self.planned(&claim.state()).await).await?;
-            let session = self.converge(run, claim, planned.is_docker_used, &planned.idle).await?;
-            Ok(Applied { plan: planned.report, outcome: session.outcome })
+            let (_, plan) = run.bounded(async || self.planned(&claim.state()).await).await?;
+            let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: plan.environment.clone() })?;
+            let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
+            let forgetting = claim.update(|state| {
+                state.forget(|address| declared.iter().any(|held| held.contains(address)));
+                Ok::<_, DeploymentError>(())
+            });
+            forgetting.await?;
+            let session = self.converge(run, claim, graph).await?;
+            Ok(Applied { plan, outcome: session.outcome })
         })
         .await
     }
@@ -190,7 +197,7 @@ impl<'run> LocalEnvironment<'run> {
         if self.lifetime == Lifetime::Command && !self.needs_docker() {
             return Ok(Session { home: self.host.home.clone(), ..Session::default() });
         }
-        self.claimed(run, async |claim| self.converge(run, claim, self.needs_docker(), &BTreeSet::new()).await).await
+        self.claimed(run, async |claim| self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), &BTreeMap::new())?).await).await
     }
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -199,8 +206,7 @@ impl<'run> LocalEnvironment<'run> {
         released(claim, worked).await
     }
 
-    async fn converge(&self, run: &Run, claim: &Claim, is_docker_used: bool, unchanged: &BTreeSet<Address>) -> Result<Session, DeploymentError> {
-        let graph = self.graph(&claim.state(), is_docker_used, unchanged)?;
+    async fn converge(&self, run: &Run, claim: &Claim, graph: Graph<Address, Value>) -> Result<Session, DeploymentError> {
         let starting = Starting::new(self, claim, &graph).await?;
         let interrupted = async {
             tokio::select! {

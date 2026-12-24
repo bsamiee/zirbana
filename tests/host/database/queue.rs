@@ -118,7 +118,7 @@ impl Queues {
         assert_eq!(self.rows().await?, before, "api_db, media_db, media_spare and archive_db after requesting {receiver:?}, apply returned {outcome:?}");
         let failure = outcome.err().ok_or_else(|| format!("accepted {receiver:?} while {holder} holds uploads"))?.downcast::<DeploymentError>()?;
         let only_holder = format!("(uploads in main/{holder})");
-        assert_matches!(*failure, DeploymentError::At { source: deref!(DeploymentError::Unsupported { ref target, ref reason }), .. } if target.as_ref() == "main" && reason.contains(&only_holder), "{receiver:?} is refused for {only_holder}");
+        assert_matches!(&*failure, DeploymentError::At { source: deref!(DeploymentError::Unsupported { target, reason }), .. } if target.as_ref() == "main" && reason.contains(&only_holder), "{receiver:?} is refused for {only_holder}");
         Ok(())
     }
 
@@ -295,7 +295,7 @@ async fn an_unreachable_home_stops_a_move_until_postgres_accepts_connections_aga
     admin.close().await?;
     assert_eq!(queues.rows().await?, before, "apply returned {outcome:?}");
     let failure = deployment_failure(outcome);
-    assert_matches!(failure, Some(DeploymentError::At { source: deref!(DeploymentError::Postgres(PostgresError::Session { ref database, ref source, .. })), .. })
+    assert_matches!(&failure, Some(DeploymentError::At { source: deref!(DeploymentError::Postgres(PostgresError::Session { database, source, .. })), .. })
         if database == "media_db" && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55000"));
     queues.move_to_archive().await?;
     let sent = queues.source.send("uploads", 29).await?;

@@ -25,12 +25,13 @@ use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
+use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
-use self::local::{Effect, observed};
+use self::local::observed;
 use self::outcomes::ErrorReport;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
@@ -48,6 +49,8 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub executable: Option<Box<crate::plan::Executable>>,
     pub environment: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Graph<Address, Value>>,
     pub applications: BTreeMap<Name, Application>,
     pub instances: BTreeMap<Name, Service>,
     pub containers: Vec<Container<Supervision<Start, Restart, NonZero<u16>>, Option<Id<{ Kind::Machine }>>>>,
@@ -61,13 +64,12 @@ pub struct Plan {
 #[serde(tag = "scope", rename_all = "lowercase")]
 pub enum Scope {
     Local {
-        apply: Graph<Address, Value>,
-        #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
-        effects: BTreeMap<Address, Vec<Effect>>,
         exec: BTreeMap<Name, Vec<Name>>,
         observed: Option<BTreeMap<String, ObservedContainer>>,
     },
     Named {
+        #[serde(skip_serializing_if = "Selection::is_empty")]
+        selection: Selection,
         scheduling: Scheduling,
         basis: Option<Fingerprint>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -87,8 +89,7 @@ pub enum Scope {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Schema {
     pub instance: Name,
     pub owner: Address,
@@ -189,7 +190,7 @@ impl Plan {
     #[must_use]
     pub fn partial(&self) -> bool {
         let withheld = match &self.scope {
-            Scope::Local { effects, .. } => effects.values().flatten().any(|effect| effect.change == local::Action::Blocked),
+            Scope::Local { .. } => self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::Action::Blocked.to_string()).is_some()),
             Scope::Named { inventory, .. } => inventory.partial(),
         };
         let unconnected =
@@ -212,25 +213,24 @@ impl Plan {
         }
     }
 
-    pub(crate) fn schemas(&self) -> &[Schema] {
-        match &self.scope {
-            Scope::Named { schemas, .. } => schemas,
-            Scope::Local { .. } => &[],
+    pub(crate) fn propose(&mut self, selected: Selection, proposed: Graph<Address, Value>) {
+        if let Scope::Named { selection, .. } = &mut self.scope {
+            *selection = selected;
         }
+        self.changes = Some(proposed);
     }
 
-    pub fn local(document: &Document, resources: &Resources, (apply, effects): (Graph<Address, Value>, BTreeMap<Address, Vec<Effect>>), seen: Option<&Observation>) -> Result<Self, PlanError> {
-        let runs = document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| Run::local(app, name, process)));
-        let runs = runs.map(|run| run.map(|run| Run { on: BTreeMap::new(), ..run })).collect::<Result<Vec<_>, _>>()?;
+    pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Result<Self, PlanError> {
+        let runs = local::runs(document)?.into_iter().map(|run| Run { on: BTreeMap::new(), ..run });
         let dependencies = resources.dependencies(document);
         let needed = |app: &App| {
             let needed = dependencies.needed(&app.id);
             resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
         };
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
-        let scope = Scope::Local { apply, effects, exec, observed: seen.map(observed) };
+        let scope = Scope::Local { exec, observed: seen.map(observed) };
         let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
-        Ok(Self::new((document, None), resources, runs, |()| None, placed, scope))
+        Ok(Self { changes: Some(changes), ..Self::new((document, None), resources, runs, |()| None, placed, scope) })
     }
 
     #[must_use]
@@ -258,6 +258,7 @@ impl Plan {
         copies: impl Fn(&P) -> BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>,
     ) -> Self {
         let scope = Scope::Named {
+            selection: Selection::default(),
             scheduling: environment.scheduling,
             routes: placement.routes.clone(),
             images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).collect(),
@@ -299,6 +300,7 @@ impl Plan {
             backend: document.backend.clone(),
             executable: None,
             environment: environment.map_or_else(|| zirbana::literal!(Name, zirbana::reference::LOCAL), |environment| environment.id.name().clone()),
+            changes: None,
             applications,
             instances: instances.collect(),
             containers: containers.collect(),

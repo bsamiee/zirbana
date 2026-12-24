@@ -4,23 +4,24 @@
 
 ```rust
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::plan::{Target, inspect};
+use zirbana_deployment::plan::{Apps, Target, inspect};
 use zirbana_deployment::{Definition, DeploymentError};
 
 async fn preview(host: &Host, environment: &Target) -> Result<String, DeploymentError> {
     let run = Run::new("plan", host.started).with_signals()?;
     let definition = Definition::load(&run, host).await?;
-    let plan = inspect(&run.within(definition.document().timeout), definition.document(), environment, host, false).await?;
+    let plan = inspect(&run.within(definition.document().timeout), definition.document(), (environment, &Apps::new()), host, false).await?;
     Ok(plan.to_string())
 }
 ```
 
 `Host` identifies the project directory, user home, engine executable and program search path. `Run` holds the cancellation, time limit and concurrency limit of one request. Clone it to share them between operations. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
 
-- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations
+- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations and `Plan::changes` to read the graph `apply` runs
+- Name apps in `Apps` to plan and apply those alone. An empty set covers the environment
 - `rollout::apply` plans and applies a change from the document
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
-- Save [supported deployments](../../../cli/README.md) from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
+- Save any complete plan from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
 - Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
 - `rollback` and `retirement` support saved plans. `continuity` archives and restores data separately
 - `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
@@ -31,7 +32,7 @@ After an interruption, inspect `DeploymentError::recovery()`. A provider can acc
 
 ## [01]-[NAMED_APPLY]
 
-`apply` on a named environment runs one [graph](../provisioning/README.md) of changes. Each change starts once the changes it needs are done, and independent machines, databases and apps proceed at the same time. At most `--parallel` changes run on one machine.
+`plan` builds one [graph](../provisioning/README.md) of changes for a named environment, and `apply` runs it. Each change starts once the changes it needs are done, and independent machines, databases and apps proceed at the same time. At most `--parallel` changes run on one machine.
 
 | [INDEX] | [ADDRESS]                              | [STARTS_AFTER]                                                | [TIME]     |
 | :-----: | :------------------------------------- | :------------------------------------------------------------ | :--------- |
@@ -54,6 +55,10 @@ Services of a machine wait for another machine only when that machine calls them
 
 Failed changes withhold their dependents. Unreadable zones, prices, images and machines count as failures of what needs them. A refused schema, an unreadable database, a service that does not start or a route without a private path concerns its own app alone, also on a shared server.
 
+Services, databases, queues, containers, daemons and processes have a record too, with their image or program digest, settings and containers. A change is planned when the declaration differs from the record, or when a recorded container is gone. Anything else is checked during the run and left out of the review. Release tasks run whenever a plan holds a change.
+
+Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment.
+
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
 
 Each supplier object has one record at its address, with its declared settings, native identity and open request. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
@@ -67,21 +72,21 @@ Repeating `apply` continues with what is missing. Release tasks interrupted unde
 
 ## [02]-[LOCAL_APPLY]
 
-`Session::start` and `rollout::apply` on `Target::Local` run the graph of named apply on this computer, `machine:local`. A session also starts the apps. Its containers, except those that a local apply made, end with its last holder.
+`Session::start` and `rollout::apply` on `Target::Local` build the same changes for this computer, `machine:local`, with the same records. A session also starts the apps. Its containers, except those that a local apply made, end with its last holder.
 
-| [INDEX] | [ADDRESS]                          | [STARTS_AFTER]                                       | [LEFT_OUT]                      |
-| :-----: | :--------------------------------- | :--------------------------------------------------- | :------------------------------ |
-|  [01]   | `machine:local`                    | Nothing. Installs the engine that daemons need       | Same engine and timer           |
-|  [02]   | `machine:local/daemons`            | Engine                                               | Units as declared               |
-|  [03]   | `machine:local/runtime`            | Nothing. Starts the Mac guest or Docker              | Nothing here uses Docker        |
-|  [04]   | `machine:local/services`           | Runtime. Each service and container by itself        | Nothing here uses Docker        |
-|  [05]   | `instance`, databases and queues   | Own service, and services it exchanges messages with | Never, as it reads live state   |
-|  [06]   | `daemon:outbox-relay`              | Databases that exchange messages                     | Local apply, no messages        |
-|  [07]   | Image of an app                    | Runtime                                              | Local apply                     |
-|  [08]   | Tasks and processes of an app      | Image, own databases, called processes, tasks        | Local apply, tasks already done |
-|  [09]   | Release of an app, `machine:local` | Processes of that app, then every app                | Nothing obsolete                |
+| [INDEX] | [ADDRESS]                           | [STARTS_AFTER]                                       | [LEFT_OUT]                      |
+| :-----: | :---------------------------------- | :--------------------------------------------------- | :------------------------------ |
+|  [01]   | `machine:local`                     | Nothing. Installs the engine that daemons need       | Same engine and timer           |
+|  [02]   | `machine:local/daemons`             | Engine. Each daemon by itself                        | Units as declared               |
+|  [03]   | `machine:local/runtime`             | Nothing. Starts the Mac guest or Docker              | Nothing here uses Docker        |
+|  [04]   | `machine:local/services`            | Runtime. Each service and container by itself        | Nothing here uses Docker        |
+|  [05]   | `instance`, databases and queues    | Own service, and services it exchanges messages with | Never, as it reads live state   |
+|  [06]   | `machine:local/daemon:outbox-relay` | Databases that exchange messages                     | Local apply, no messages        |
+|  [07]   | Image of an app                     | Runtime                                              | Local apply                     |
+|  [08]   | Tasks and processes of an app       | Image, own databases, called processes, tasks        | Local apply, tasks already done |
+|  [09]   | Release of an app, `machine:local`  | Processes of that app, then every app                | Nothing obsolete                |
 
-`plan` shows these changes with their effects on native objects, including programs to install such as Lima. It needs no running Docker.
+`plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. It needs no running Docker.
 
 Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
 

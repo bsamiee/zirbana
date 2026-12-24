@@ -36,7 +36,7 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, hosted: &BTreeSe
         [Segment::Network(left), Segment::Peering(right)] => network(left).zip(network(right)).is_some_and(|(first, second)| first.peers.contains(&second.id) || second.peers.contains(&first.id)),
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => named.assets().any(|asset| asset.address() == *address),
         [Segment::Zone(_), Segment::Tunnel] => edge::tunnels(named).contains_key(address),
-        [Segment::Instance(name), Segment::Runtime] => hosted.contains(name),
+        [Segment::Instance(name), Segment::Runtime] => hosted.contains(name) || !crate::hosted::is_managed(state, address),
         _ => true,
     };
     let recorded = state.records.iter().filter(|(address, record)| !record.is_vacant() && !declared(address)).map(|(address, _)| address.clone());

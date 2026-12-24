@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum, PortBinding};
 use itertools::Itertools;
-use serde::Serialize;
+use serde_json::Value;
+use zirbana::errors::grouped;
+use zirbana::project::Document;
 use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{self, Change, Run};
+use zirbana_placement::{PlanError, resources};
 
 use super::ObservedContainer;
 use crate::development::guest::Needed;
@@ -18,16 +21,15 @@ use crate::ownership::{WorkloadLabel, labelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, derive_more::Display)]
-#[display("{kind} {name}: {change}")]
+#[derive(Debug, Clone, derive_more::Display)]
+#[display("{kind} {name}")]
 pub struct Effect {
     pub kind: Resource,
     pub name: String,
     pub change: Action,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 pub enum Resource {
     Program,
@@ -42,8 +44,7 @@ pub enum Resource {
     Image,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 pub enum Action {
     Create,
@@ -71,6 +72,16 @@ pub enum Action {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn runs(document: &Document) -> Result<Vec<resources::Run<()>>, PlanError> {
+    document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| resources::Run::local(app, name, process))).collect()
+}
+
+#[must_use]
+pub fn work<'effect>(effects: impl IntoIterator<Item = &'effect Effect>) -> Value {
+    let changing = effects.into_iter().filter(|effect| effect.is_changing()).map(|effect| (effect.change.to_string(), [effect.to_string()]));
+    grouped::<_, _, Vec<_>>(changing).into_iter().collect()
+}
 
 pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer> {
     let named = seen.containers.iter().filter_map(|container| {

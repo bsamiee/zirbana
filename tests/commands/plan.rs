@@ -353,13 +353,16 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
     if executable {
         assert_eq!((ExitCode::try_from(output.status), stderr.as_ref()), (Ok(ExitCode::Ok), ""), "planning an executable daemon");
         let report: Value = zirbana::decoding::read(&output.stdout).map_err(io::Error::other)?;
-        let actions = report.pointer("/effects/machine:local~1daemons");
+        let changes = report.get("changes").and_then(Value::as_array).ok_or_else(|| io::Error::other("a local plan without changes"))?;
+        let work = |address: &str| changes.iter().find(|change| change.get("address").and_then(Value::as_str) == Some(address)).and_then(|change| change.get("work"));
         let checkout = checkout(&literal!(Name, "zirbana-trial-program"), &fs_err::canonicalize(project.root.path())?);
-        let effect = |change| serde_json::json!([{"kind":"daemon","name":format!("zirbana.{checkout}.sync"),"change":change}]);
+        let effect = |change: &str| serde_json::json!({ change: [format!("daemon zirbana.{checkout}.sync")] });
+        let actions = work("machine:local/daemons");
         assert!(
             actions == Some(&effect("load")) || cfg!(target_os = "linux") && actions == Some(&effect("write")),
             "the only daemon action loads its job or writes the unit for an offline systemd manager: {actions:?}"
         );
+        assert_eq!(work("daemon:sync").and_then(|work| work.pointer("/command/1")), Some(&Value::from("two words")), "the declared daemon is a change of its own: {changes:?}");
     } else {
         assert_eq!(
             (ExitCode::try_from(output.status), stderr.as_ref(), output.stdout.as_slice()),

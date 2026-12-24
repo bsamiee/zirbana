@@ -473,7 +473,9 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         }
         trial.review().await?;
         let saved: Value = read(&fs_err::read(trial.path("release.json"))?)?;
-        let digest = saved.pointer("/deployment/applications/web/capture").and_then(Value::as_str).ok_or_else(|| format!("the saved plan names no capture: {saved}"))?.parse()?;
+        let changes = saved.pointer("/deployment/graph").and_then(Value::as_array).into_iter().flatten();
+        let source = changes.filter(|change| change.get("address") == Some(&json!("app:web/artifacts"))).find_map(|change| change.pointer("/work/source"));
+        let digest = source.and_then(Value::as_str).ok_or_else(|| format!("the saved plan names no capture: {saved}"))?.parse()?;
         let backend = saved.pointer("/deployment/backend").and_then(Value::as_str).unwrap_or_default();
         own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{backend}/web"))])?;
         let (applied, _) = trial.applied(&trial.runner).await?;

@@ -148,7 +148,7 @@ pub(crate) fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &
 
 pub(super) async fn reconcile(
     target: ServiceTarget<'_>,
-    desired: &[DatabaseRequest<'_>],
+    (desired, unselected): (&[DatabaseRequest<'_>], &BTreeSet<String>),
     draining: &BTreeSet<String>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
     settled: impl AsyncFn(&str, Result<(), DeploymentError>),
@@ -165,9 +165,11 @@ pub(super) async fn reconcile(
     let (plan, failed) = server.plan(&spec, &observed, unread).await;
     let failed = failed.into_iter().map(|(database, failure)| (refused(failure, stored.name, owner(desired, &database)), database)).map(|(failure, database)| (database, failure));
     let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(failed).collect::<BTreeMap<_, _>>();
-    let plan = plan.without(&spec, |database| failed.contains_key(database));
+    let failed = failed.into_iter().filter(|(database, _)| !unselected.contains(database)).collect::<BTreeMap<_, _>>();
+    let plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, |database| !unselected.contains(database));
     before(&plan.created()).await?;
-    let ready = desired.iter().map(|request| request.native_name).chain(work.keys().copied()).filter(|database| !failed.contains_key(*database)).collect::<BTreeSet<_>>();
+    let ready =
+        desired.iter().map(|request| request.native_name).chain(work.keys().copied()).filter(|database| !(failed.contains_key(*database) || unselected.contains(*database))).collect::<BTreeSet<_>>();
     for (database, failure) in failed {
         settled(&database, Err(failure)).await;
     }

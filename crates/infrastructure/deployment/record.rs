@@ -43,9 +43,6 @@ pub struct Deployed {
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub volumes: BTreeMap<Name, Name>,
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub service_containers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Record::is_empty")]
     pub record: Record,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,23 +53,22 @@ pub struct Deployed {
 
 impl Deployed {
     pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
-        let Self { hosts, volumes, service_containers, record, declared, checkout } = self;
+        let Self { hosts, volumes, record, declared, checkout } = self;
         let machine = |name: &Name| Id::try_from(name.clone()).map_or(OperationTarget::Release, OperationTarget::Machine);
         let hosts = hosts.into_iter().map(|(name, held)| (machine(&name), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
         let volumes = volumes.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
         let instances =
             record.instances.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
-        let environment = Self { service_containers, declared, checkout, ..Self::default() };
+        let environment = Self { declared, checkout, ..Self::default() };
         hosts.chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
             parts
         })
     }
 
-    pub(crate) fn join(&mut self, Self { hosts, volumes, service_containers, record, declared, checkout }: Self) {
+    pub(crate) fn join(&mut self, Self { hosts, volumes, record, declared, checkout }: Self) {
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
-        self.service_containers.extend(service_containers);
         self.record.instances.extend(record.instances);
         self.declared = declared.or_else(|| self.declared.take());
         self.checkout = checkout.or_else(|| self.checkout.take());

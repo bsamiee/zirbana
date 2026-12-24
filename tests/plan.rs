@@ -7,7 +7,7 @@ use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCre
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
+use zirbana::errors::{InvalidValue, Refusal, Site, Subject, grouped};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::DocumentError;
@@ -21,7 +21,7 @@ use zirbana_deployment::machines::bootstrap::{Installation, timer};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_deployment::report::Plan;
-use zirbana_deployment::report::local::{Action, Effect, Resource as Kind, installed, supervised};
+use zirbana_deployment::report::local::{Action, Effect, Resource as Kind, installed, supervised, work};
 use zirbana_deployment::{DeploymentError, Recovery};
 use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::Observation;
@@ -231,7 +231,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let prepared = vec![effect(Kind::Guest, "zirbana", (&guest).into()), effect(Kind::Container, "zirbana.tools.local.cache", Action::Restart), effect(Kind::Container, "builder", Action::Restart)];
     let here = |part: Option<Segment>| part.into_iter().fold(Segment::Machine(literal!(Name, "local")).into(), |machine: Address, part| machine.child(part));
     let [engine_here, runtime, containers_here, daemons_here] = [None, Some(Segment::Runtime), Some(Segment::Services), Some(Segment::Daemons)].map(here);
-    let effects = BTreeMap::from([
+    let effects = BTreeMap::<_, Vec<_>>::from([
         (engine_here.clone(), install.iter().flat_map(installed).collect()),
         (runtime.clone(), prepared),
         (containers_here.clone(), containers.steps.iter().map(|step| Effect::from(&step.change)).collect()),
@@ -241,12 +241,12 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         address: address.clone(),
         action: zirbana_provisioning::graph::Action::Update,
         reason: Reason::Requested,
-        work: Value::Null,
+        work: effects.get(address).map_or_default(work),
         dependencies: needs.into_iter().cloned().collect(),
         ..
     };
     let ordered = [updated(&engine_here, None), updated(&daemons_here, Some(&engine_here)), updated(&runtime, Some(&daemons_here)), updated(&containers_here, Some(&runtime))];
-    let plan = Plan::local(&document, &resources, (Graph::new(ordered, [])?, effects), None)?;
+    let plan = Plan::local(&document, &resources, Graph::new(ordered, [])?, None)?;
     let (text, report) = (plan.to_string(), serde_json::to_value(&plan)?);
     let rows = report.to_string();
     let exposed = [&text, &rows].iter().any(|printed| printed.contains("registry-reader") || printed.contains("pull-only-fixture"));
@@ -275,15 +275,17 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         ("daemon", "zirbana.tools.local.exporter", "unchanged"),
     ];
     let stages = [("machine:local", engine.as_slice()), ("machine:local/daemons", &supervised_actions), ("machine:local/runtime", &restarted_actions), ("machine:local/services", &docker)];
-    let groups = stages.map(|(address, entries)| {
-        let actions = entries.iter().map(|(kind, name, action)| json!({"kind":kind, "name":name, "change":action})).collect::<Value>();
-        (address, actions)
+    let expected = stages.map(|(address, entries)| {
+        let changing = entries.iter().filter(|(.., action)| *action != "unchanged").map(|(kind, name, action)| (*action, [format!("{kind} {name}")]));
+        (address, grouped::<_, _, Vec<_>>(changing))
     });
-    assert_eq!(report.get("effects"), Some(&groups.into_iter().collect::<Value>()), "structured local effects of each change");
-    let apply = text.lines().skip_while(|line| *line != "Apply").skip(1).take_while(|line| !line.starts_with("Up selects"));
-    let expected =
-        stages.into_iter().flat_map(|(address, entries)| core::iter::once(format!("update {address}")).chain(entries.iter().map(|(kind, name, action)| format!("  {kind} {name}: {action}"))));
-    assert_eq!(apply.collect::<Vec<_>>(), expected.collect::<Vec<_>>(), "apply order for the engine, supervised jobs, guest and Docker");
+    let reported = report.get("changes").and_then(Value::as_array).into_iter().flatten().map(|held| json!([held.get("address"), held.get("work")])).collect::<Vec<_>>();
+    assert_eq!(reported, expected.iter().map(|part| json!(part)).collect::<Vec<_>>(), "structured native work of each change, in the order apply takes");
+    let printed = text.lines().skip_while(|line| *line != "Changes").skip(1).take_while(|line| !line.starts_with("Up selects"));
+    let lines =
+        expected.iter().flat_map(|(address, work)| core::iter::once(format!("update {address}, as it was requested")).chain(work.iter().map(|(action, held)| format!("  {action}: {}", json!(held)))));
+    let is_work = |line: &&str| !["  interruption:", "  after:", "total cost:"].iter().any(|other| line.starts_with(other));
+    assert_eq!(printed.filter(is_work).collect::<Vec<_>>(), lines.collect::<Vec<_>>(), "printed native work for the engine, supervised jobs, guest and Docker");
     Ok(())
 }
 
@@ -298,14 +300,14 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     ]}"#,
     )?;
     let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
-    let nothing = || Ok::<_, Failure>((Graph::new([], []).map_err(|_| Failure::Missing("an empty graph"))?, BTreeMap::new()));
+    let nothing = || Graph::new([], []).map_err(|_| Failure::Missing("an empty graph"));
     let plan = Plan::local(&document, &resources, nothing()?, None)?;
     let rows = serde_json::to_value(&plan)?;
     assert_fields(
         &rows,
         &[
             ("/observed", Value::Null),
-            ("/apply", json!([])),
+            ("/changes", json!([])),
             ("/exec/web", json!(["main-app-jobs-db", "main-app-web-db"])),
             ("/applications/web/resources/db/instance", json!("main-app-web-db")),
             ("/applications/web/resources/messages/role", json!("sender")),

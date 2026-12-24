@@ -11,7 +11,7 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
 use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::names::Name;
-use zirbana::reference::Segment;
+use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::{self, Check};
@@ -187,10 +187,17 @@ pub(crate) async fn supervise(
     (machine, home): (Machine, &Path),
     root: &Path,
     (project, environment): (&Project, Option<&Name>),
-    daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>],
+    (daemons, is_included): (&[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>], &dyn Fn(&Id<{ Kind::Daemon }>) -> bool),
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
     let prefix = service_prefix(project);
     let services = daemons.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
-    manager(machine, home).reconcile(&prefix, &services, bound).await.map_err(|failures| refused(failures, &prefix, environment))
+    let concerns = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
+    let reconciled = async {
+        let manager = manager(machine, home);
+        manager.recover(&prefix, bound).await?;
+        let observed = manager.observe(&prefix, &services).await?;
+        manager.apply(&manager.plan(&prefix, &services, &observed)?.of(concerns), bound).await
+    };
+    reconciled.await.map_err(|failures| refused(failures, &prefix, environment))
 }

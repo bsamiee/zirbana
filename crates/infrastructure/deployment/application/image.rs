@@ -43,6 +43,8 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
+    pub(crate) fn tree(&self) -> impl core::fmt::Display { self.working.tree() }
+
     pub(crate) async fn open(host: &Host, apps: &[&App], bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let home = EngineHome::User(&host.home);
         let working = WorkingTree::read(&home.path(Location::Directory(Directory::Snapshots)), &host.root).await?;
@@ -204,7 +206,7 @@ impl Builds<'_> {
     pub(crate) fn identities(&self) -> Result<NEVec<Value>, serde_json::Error> {
         let identity = |built| serde_json::to_value((self.repository.map(ToString::to_string), built));
         let generated = |sources: &Sources| sources.located.iter().filter_map(|(app, (_, generated))| Some((app.clone(), generated.get()?.clone()))).collect::<BTreeMap<_, _>>();
-        let tree = self.sources.as_ref().map(|sources| serde_json::to_value((sources.working.tree().to_string(), generated(sources))).and_then(identity)).transpose()?;
+        let tree = self.sources.as_ref().map(|sources| serde_json::to_value((sources.tree().to_string(), generated(sources))).and_then(identity)).transpose()?;
         let captures = self.planned.iter().map(|(app, planned)| Some((app, &planned.as_ref()?.capture))).collect::<Option<BTreeMap<_, _>>>();
         Ok(match (captures, tree) {
             (None, Some(tree)) => NEVec::new(tree),

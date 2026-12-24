@@ -119,7 +119,7 @@ impl<'run> Starting<'run> {
             [Segment::Machine(_), Segment::Services] => step.bounded(Box::pin(self.serve(step))).await?,
             [Segment::Machine(_), Segment::Daemons] => step.bounded(self.supervise()).await?,
             [Segment::Machine(_), Segment::Release] => step.bounded(Box::pin(self.clean())).await?,
-            [Segment::Daemon(_)] => step.bounded(self.relay()).await?,
+            [Segment::Machine(_), Segment::Daemon(_)] => step.bounded(self.relay()).await?,
             [Segment::Instance(name)] => step.bounded(Box::pin(self.contents(name, step))).await?,
             [Segment::App(name), Segment::Artifacts] => return step.bounded(Box::pin(self.acquire(name))).await?,
             [Segment::App(app), Segment::Process(name)] => {
@@ -180,7 +180,7 @@ impl<'run> Starting<'run> {
             drop(self.lease.set(tokio::sync::Mutex::new(sessions::held(&host.home, &host.engine, &label).await?)));
         }
         if *lifetime == Lifetime::Session && !document.apps.is_empty() {
-            docker.recover_replacements(&self.project).await?;
+            docker.recover_replacements(&self.project, |_| true).await?;
             docker.ensure_network(&project.namespace, self.project.network()).await?;
         }
         let bound_checkout = checkout.clone().map(|checkout| checkout.bound(&docker, id)).transpose()?.filter(|next| checkout.as_ref() != Some(next));
@@ -199,7 +199,7 @@ impl<'run> Starting<'run> {
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        supervise((Machine::Local, &host.home), &host.root, (project, None), &resources.daemons, *bound).await
+        supervise((Machine::Local, &host.home), &host.root, (project, None), (&resources.daemons, &|_| true), *bound).await
     }
 
     // --- [SERVICES]
@@ -232,7 +232,7 @@ impl<'run> Starting<'run> {
 
     async fn contents(&self, instance: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, host, resources, .. } = self.environment;
-        let services = self.environment.resolved(&self.inputs).0.contents(instance);
+        let services = self.environment.resolved(&self.inputs).0.contents(instance, |_| true);
         let _writing = OptionFuture::from(services.shares_a_proxy().then(|| self.proxies.lock())).await;
         let settled = async |owner: &Address, result: Result<(), DeploymentError>| {
             let identified = match result {

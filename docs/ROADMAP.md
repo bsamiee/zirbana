@@ -1,6 +1,6 @@
 # [ROADMAP]
 
-Extend [saved deployments](design/releases.md) beyond existing machines, PostgreSQL and app images. Keep a serving process and its data available as the definition, capacity and runner change.
+Keep a serving process and its data available as the definition, capacity and runner change.
 
 Paths start at `crates/` unless they name a repository root. `deployment/` means `crates/infrastructure/deployment/`. A future package starts with its first independently useful operation. The [contracts](design/) describe behavior in detail.
 
@@ -8,11 +8,9 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 Run every operation through one graph. Named and local apply, with the sessions, previews and promotions that use them, run on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move rollback, ingress moves between machines and removal onto it, and delete the order each of them keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
 
-Save every change in a plan. Extend `deployment/plan` from app images on existing hosts to new machines, networks, services beyond PostgreSQL, queues, streams and daemons. Include each host program's bytes, target platform, arguments and supervisor scope in the review.
+Compare what a plan can only assume today. A review states a schema by its digest and calls its interruption unknown. Show the statements `databases/postgres` would run. Read the live unit of each daemon before the review, and the digest of a program that is already on its host. Bind an app whose machine does not exist yet to its own capture in place of the whole checkout.
 
-Allow a team to select one app in `deployment/requests`, `cli/` and `infrastructure/mcp`. Carry the [selection](../crates/infrastructure/placement/README.md#02-selections) of `infrastructure/placement` through plans, claims and execution, and observe every running workload that holds capacity. Show the affected consumers of a shared service, including senders in other apps.
-
-State and concurrency. Narrow the claims of `deployment/` from the environment to the addresses a change writes and reads, so unrelated apps deploy concurrently. Match a resumed plan to the records the graph writes, and move releases, tasks, processes, routes and DNS from `deployment/journal` into them. Add a command in `cli/` that settles a request with a lost reply.
+State and concurrency. Claim the addresses a graph writes and reads in place of the environment, so unrelated apps deploy concurrently. `Planning::scope` in `deployment/apply/graph.rs` states them, and a saved plan already compares those alone. Keep the identity of a release with the apps it covers. Move releases, tasks, processes, routes and DNS from `deployment/journal` into them. Add a command in `cli/` that settles a request with a lost reply.
 
 Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Show in the plan what `cloud/accounts` discovers in an account, with its owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 

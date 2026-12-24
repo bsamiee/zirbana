@@ -4,6 +4,7 @@ mod access;
 pub mod accounts;
 mod application;
 mod apply;
+mod changes;
 pub mod configuration;
 pub mod containers;
 pub mod continuity;

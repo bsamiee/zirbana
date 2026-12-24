@@ -124,7 +124,7 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 | :-----: | :------------------------------------------------------ | :----------------------------------------------------------------------------- |
 |  [01]   | `up`                                                    | Start or join a local session, and release what it alone uses when it ends     |
 |  [02]   | `apply`                                                 | Reconcile persistent local services and daemons                                |
-|  [03]   | `plan production`                                       | Observe resources and describe placement, changes and unresolved work          |
+|  [03]   | `plan production`                                       | List each change with its reason, effects and order, and unresolved work       |
 |  [04]   | `apply production`                                      | Plan from current inputs and deploy the definition                             |
 |  [05]   | `connect`, `exec`, `logs`                               | Reach a resource or run a command with app settings                            |
 |  [06]   | `state inspect`, `history`, `repair`, `adopt`, `unlock` | Inspect ownership and releases, adopt machines, repair or unlock state         |
@@ -135,7 +135,9 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 |  [11]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit                     |
 |  [12]   | `prune`                                                 | Remove what ended sessions, expired containers and unused engines left         |
 
-For a named environment with existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude.
+Name apps to change them alone, as in `zirbana apply production app:shop`. Their dependencies come with them and other apps keep running. `plan` lists each change with its reason and effects, and names who else is affected.
+
+Save a plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. A plan whose inputs changed is refused with the address that changed.
 
 Apps built from source are identified by a digest of their captured inputs, which `plan` prints. With `registry: 'ghcr.io/acme/shop'` on the backend or an environment, images go to that repository with the source each was built from. Anyone who can pull from it can read that source. A second runner then deploys the plan without the source or another build. Without `registry`, the image is built on a machine of the environment and copied to the others.
 

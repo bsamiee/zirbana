@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::num::NonZero;
+use std::collections::BTreeSet;
 use std::io;
 
 use jiff::Timestamp;
@@ -61,7 +62,7 @@ impl LocalServices {
     pub(crate) async fn apply_document(&self, document: &Value) -> Result<(), Box<dyn Error>> {
         let document = decoded(document)?;
         let host = Host { started: Timestamp::now(), ..self.host.clone() };
-        let applied = Box::pin(rollout::apply(&Run::new("apply", host.started).with_parallel(NonZero::new(2)), &document, &Target::Local, &host)).await?;
+        let applied = Box::pin(rollout::apply(&Run::new("apply", host.started).with_parallel(NonZero::new(2)), &document, (&Target::Local, &BTreeSet::new()), &host)).await?;
         applied.outcome.failures.into_iter().next().map_or(Ok(()), |failure: DeploymentError| Err(failure.into()))
     }
 

@@ -84,6 +84,12 @@ impl Plan {
         self
     }
 
+    #[must_use]
+    pub fn of(self, is_selected: impl Fn(&ServiceId) -> bool) -> Self {
+        let stages = self.stages.into_iter().map(|stage| stage.into_iter().filter(|change| is_selected(&change.service)).collect());
+        Self { stages: stages.collect(), ..self }
+    }
+
     pub fn interrupted(&self) -> impl Iterator<Item = &Path> { self.interrupted.iter().map(PathBuf::as_path) }
 }
 

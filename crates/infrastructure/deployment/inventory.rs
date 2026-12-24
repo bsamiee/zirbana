@@ -69,6 +69,8 @@ pub struct Inventory {
     pub undeclared: Vec<Address>,
     #[serde(skip)]
     pub(crate) standing: BTreeSet<Address>,
+    #[serde(skip)]
+    outside: BTreeSet<Name>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,7 +145,6 @@ pub struct Demand {
 
 impl fmt::Display for Inventory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.managed.iter().try_for_each(|(name, operation)| writeln!(f, "database {name} {operation}"))?;
         self.machines.iter().try_for_each(|(name, machine)| {
             write!(f, "machine {name}: {}", machine.capacity)?;
             machine.observed.iter().try_for_each(|offering| write!(f, ", {offering}"))?;
@@ -321,6 +322,15 @@ impl Inventory {
         reading.map_err(|source| self.failures.push(source.into().at(subject))).ok()
     }
 
+    pub(crate) fn narrow(&mut self, concerns: impl Fn(&Subject) -> bool) {
+        let instance = |name: &Name| Subject::from(Segment::Instance(name.clone()));
+        self.failures.retain(|failure| if let DeploymentError::At { subject, .. } = failure { concerns(subject) } else { true });
+        self.missing.retain(|refusal| concerns(&refusal.at.subject));
+        self.databases.retain(|name, _| concerns(&instance(name)));
+        self.buckets.retain(|evidence| concerns(&evidence.owner.clone().into()));
+        self.outside = self.machines.keys().filter(|name| !concerns(&Segment::Machine((*name).clone()).into())).cloned().collect();
+    }
+
     pub(crate) async fn observe_machines(
         &mut self,
         reached: BTreeMap<Name, Result<Access, DeploymentError>>,
@@ -398,11 +408,14 @@ impl Inventory {
         let databases = databases.map(|(name, offer)| (Some(Segment::Instance(name.clone()).into()), format!("its offer is uncertain: {}", offer.warnings.iter().format(", "))));
         let buckets = self.buckets.iter().filter(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty());
         let buckets = buckets.map(|evidence| (Some(evidence.owner.clone()), "the settings of its bucket are unresolved".to_owned()));
-        let machines = self.machines.iter().filter(|(_, machine)| machine.server.is_none() || machine.provision == Some(Provision::Resize)).filter_map(|(name, machine)| {
-            let warnings = machine.observed.as_ref().map_or(&[][..], |offering| &offering.offer.warnings);
-            let reason = machine.catalog_error.as_ref().map(|error| Report::new(error.as_ref()).to_string()).or_else(|| (!warnings.is_empty()).then(|| warnings.iter().join(", ")))?;
-            Some((Some(Segment::Machine(name.clone()).into()), format!("its offer is uncertain: {reason}")))
-        });
+        let machines =
+            self.machines.iter().filter(|(name, _)| !self.outside.contains(*name)).filter(|(_, machine)| machine.server.is_none() || machine.provision == Some(Provision::Resize)).filter_map(
+                |(name, machine)| {
+                    let warnings = machine.observed.as_ref().map_or(&[][..], |offering| &offering.offer.warnings);
+                    let reason = machine.catalog_error.as_ref().map(|error| Report::new(error.as_ref()).to_string()).or_else(|| (!warnings.is_empty()).then(|| warnings.iter().join(", ")))?;
+                    Some((Some(Segment::Machine(name.clone()).into()), format!("its offer is uncertain: {reason}")))
+                },
+            );
         failures.chain(missing).chain(databases).chain(buckets).chain(machines)
     }
 }

@@ -18,7 +18,7 @@ use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run, released};
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
 use crate::operator::Operator;
-use crate::plan::Proposal;
+use crate::plan::{Apps, Proposal};
 use crate::retirement::{self, Selection};
 use crate::rollout::{Applied, Promotion};
 use crate::state::{ClaimStore, Snapshot};
@@ -137,7 +137,7 @@ pub(crate) async fn apply_preview(
         let resumed = current.map(|entry| OperationId { revision: entry.revision, ..operation.clone() });
         let id = resumed.filter(|id| state.journal().get(id).is_some_and(|prior| prior.receipts().contains(&receipt))).unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
-        let applied = Box::pin(Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
+        let applied = Box::pin(Proposal::prepare(run, &document, (&target, &Apps::new()), host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
         if applied.outcome.failures.is_empty() {
             claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?;
         }

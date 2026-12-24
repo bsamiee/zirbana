@@ -156,12 +156,12 @@ pub struct Draft<'claim, A, V> {
 
 impl<A: Address, V: Value> Draft<'_, A, V> {
     pub fn set(&mut self, address: A, value: Option<V>) -> Result<(), StateFailure> {
-        self.require([&address])?;
         let unchanged = match (self.get(&address), &value) {
             (Some(held), Some(next)) => serde_json::to_vec(held)? == serde_json::to_vec(next)?,
             (held, next) => held.is_none() && next.is_none(),
         };
         if !unchanged {
+            self.require([&address])?;
             self.record(Change::Set(address, value.map(Arc::new)));
         }
         Ok(())

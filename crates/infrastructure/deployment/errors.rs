@@ -139,6 +139,8 @@ pub enum DeploymentError {
     Change(#[from] ChangeError<Address>),
     #[error("some {0} remain unresolved")]
     Unresolved(&'static str),
+    #[error("the saved plan for `{environment}` no longer applies because {reason}")]
+    Stale { environment: Name, reason: String },
     #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
     PartialPlan(Box<Plan>),
     #[error("the session process failed during {exchange}")]
@@ -259,6 +261,7 @@ impl DeploymentError {
         self.leaves().find_map(|leaf| match leaf {
             Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
+            Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
             Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open | Fault::Unresolved(_), .. }) => Some((Recovery::RepairState, None)),
             Self::Retirement(error) => match error.as_ref() {
                 retirement::RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
