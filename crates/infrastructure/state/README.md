@@ -66,10 +66,14 @@ First claims on an environment repeat a write that their store must refuse. If t
 
 Changes are written as separate records beside a small head, so each costs its own size and one read of the head. `release` merges them and removes what crashed programs left, so an idle environment holds a head and one checkpoint.
 
-`transfer` moves an environment to another store. It copies the state, closes the origin and then opens the destination, so one of them accepts claims at most. Run it again after an interruption. Later claims on the origin return `StateFailure::Moved`.
+`transfer` moves an environment to another store. It copies the state, closes the origin and then opens the destination, so one of them accepts claims at most. Run it again after an interruption. Until then both can refuse claims, the destination with `StateFailure::Arriving`. Later claims on the origin return `StateFailure::Moved`.
+
+`stored` lists the environments under a root, so a caller can move or share all of them.
 
 ## [04]-[READERS]
 
-Set `key` to seal values. A `StateKey` is a file of post-quantum [age](https://age-encryption.org) identities, as `age-keygen -pq` prints them. `share` replaces the readers of an environment and encrypts its state with a new key, so each reader keeps a private identity and a removed one cannot read later state.
+Set `key` to seal values. A `StateKey` is a file of post-quantum [age](https://age-encryption.org) identities, as `age-keygen -pq` prints them. `share` replaces the readers of an environment and encrypts its state with a new key, so each reader keeps a private identity and a removed one cannot read later state. It refuses readers without the caller's own key.
 
-`Readers::seal` seals a file such as a saved plan to the same readers, and `StateKey::open` opens it. Holders, addresses in claims and readers stay readable in the head. Without a key, values are stored as plain text.
+New environments take the readers of one beside them that `key` can open, or those of `key` alone. `readers` returns them before and after the first claim.
+
+`Readers::seal` seals a file such as a saved plan to the same readers, and `StateKey::open` opens it. Holders, addresses in claims and readers stay readable in the head. Without a key, values are stored as plain text, so `transfer` to an environment without one also removes the seal.
