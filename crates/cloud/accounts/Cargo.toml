@@ -19,11 +19,12 @@ name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
 
 [features]
-aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-sts", "dep:aws-types"]
+aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
 aws-regions = ["aws", "dep:aws-sdk-ec2"]
+aws-sdk = ["dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio"]
-cloudflare = []
+cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:tokio"]
 google-compute = ["dep:google-cloud-compute-v1", "google"]
@@ -37,6 +38,8 @@ aws-credential-types = { workspace = true, optional = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-pricing = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }

@@ -195,6 +195,7 @@ rust_decimal = { version = "1.43.0", default-features = false, features = ["serd
 
 aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
 aws-credential-types = { version = "1.4.0", default-features = false }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-sdk-cloudwatch = { version = "1.150.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-costexplorer = { version = "1.147.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1.292.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
@@ -207,6 +208,7 @@ aws-sdk-s3 = { version = "1.166.0", default-features = false, features = ["behav
 aws-sdk-servicequotas = { version = "1.128.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-smithy-http-client = { version = "1.6.2", default-features = false }
+aws-smithy-runtime-api = { version = "1.23.1", default-features = false, features = ["client"] }
 aws-smithy-types = { version = "1.10.1", default-features = false }
 aws-smithy-types-convert = { version = "0.62.0", default-features = false, features = ["convert-streams"] }
 aws-types = { version = "1.8.0", default-features = false }

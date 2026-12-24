@@ -1,4 +1,4 @@
-use core::{error, iter};
+use core::error;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -6,14 +6,13 @@ use aws_config::BehaviorVersion;
 use aws_config::provider_config::ProviderConfig;
 use aws_config::sts::AssumeRoleProvider;
 use aws_config::web_identity_token::{self, StaticConfiguration};
-use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_sts::config::{Credentials, Region};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_types::SdkConfig;
 #[cfg(feature = "aws-regions")]
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
-use reqwest::StatusCode;
 
+use crate::aws_sdk;
 use crate::errors::ProviderError;
 use crate::provider::{Operation, Progress, Provider};
 #[cfg(feature = "aws-regions")]
@@ -166,27 +165,10 @@ pub async fn account_id(config: &SdkConfig) -> Result<String, ProviderError> {
 
 pub fn read_error<E>(operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    move |source| {
-        let code = source.as_service_error().and_then(ProvideErrorMetadata::code);
-        let status = match code {
-            Some("AuthFailure" | "InvalidClientTokenId" | "UnrecognizedClientException" | "ExpiredToken" | "ExpiredTokenException") => Some(StatusCode::UNAUTHORIZED),
-            Some("UnauthorizedOperation" | "AccessDenied" | "AccessDeniedException") => Some(StatusCode::FORBIDDEN),
-            _ => source.raw_response().and_then(|response| StatusCode::from_u16(response.status().as_u16()).ok()),
-        };
-        ProviderError::Sdk { provider: Provider::Aws, operation, status, after: None, code: code.map(str::to_owned), source: Box::new(source) }
-    }
+    aws_sdk::read_error(Provider::Aws, operation)
 }
 
 pub fn write_error<E>(operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    move |source| {
-        let rejected = matches!(source, SdkError::ConstructionFailure(_))
-            || iter::successors(Some(&source as &(dyn error::Error + 'static)), |cause| cause.source()).any(<dyn error::Error>::is::<CredentialsError>)
-            || matches!(
-                source.as_service_error().and_then(ProvideErrorMetadata::code),
-                Some("InsufficientInstanceCapacity" | "InstanceLimitExceeded" | "VcpuLimitExceeded" | "InsufficientFreeAddressesInSubnet")
-            );
-        let error = read_error(operation)(source);
-        if rejected { error } else { error.mutation() }
-    }
+    aws_sdk::write_error(Provider::Aws, operation)
 }
