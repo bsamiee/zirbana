@@ -29,7 +29,7 @@ Address records hold native identity, owner, dependencies, effective fields and 
 |  [04]   | Azure Blob Storage   | Conditional request on current ETag |
 |  [05]   | PostgreSQL           | Transaction under current revision  |
 
-Stores support create-if-absent and compare-and-swap. The first claim on an environment proves that its store refuses a stale write. File state belongs to one computer. Remote state credentials come from outside the store. Records and saved artifacts are sealed to named readers, each with their own key. Moving state stops new claims, copies the current records, closes the origin and then opens the destination.
+Stores support create-if-absent and compare-and-swap. The first claim on an environment proves that its store refuses a stale write. File state belongs to one computer. Remote state credentials come from outside the store. Records and saved plans are sealed to named readers, each with their own key. [`state share`](../../cli/README.md#01-state) replaces them. Moving state stops new claims, copies the current records, closes the origin and then opens the destination. [`state move`](../../cli/README.md#01-state) does so for each environment of the backend.
 
 ## [03]-[CLAIMS_AND_RECOVERY]
 

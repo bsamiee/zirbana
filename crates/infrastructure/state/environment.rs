@@ -3,7 +3,7 @@ use core::fmt::{self, Display};
 use core::future::ready;
 use core::iter;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -26,6 +26,8 @@ use crate::store::{Store, decode, put};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CLOSED: Bytes = Bytes::from_static(b"closed");
+
+const HEAD: &str = "head";
 
 const HELD: &str = "held";
 
@@ -108,6 +110,26 @@ impl Environment {
         ))
     }
 
+    pub async fn stored(&self) -> Result<BTreeSet<Path>, StateFailure> {
+        let listed = self.store.list(&self.root).await?;
+        Ok(listed.iter().filter(|key| key.filename() == Some(HEAD)).filter_map(Path::parent).collect())
+    }
+
+    pub async fn readers(&self) -> Result<Option<Readers>, StateFailure> {
+        if let Some((_, head)) = self.open().await? {
+            return Ok(head.vault.map(|vault| vault.readers));
+        }
+        let Some(key) = &self.key else { return Ok(None) };
+        let parent = Self { root: self.root.parent().unwrap_or_default(), ..self.clone() };
+        for root in parent.stored().await? {
+            let beside = Self { root, ..self.clone() }.open().await?.filter(|(_, head)| head.standing == Standing::Active);
+            if let Some(vault) = beside.and_then(|(_, head)| head.vault).filter(|vault| vault.readers.shares(key)) {
+                return Ok(Some(vault.readers));
+            }
+        }
+        Ok(Some(key.readers().clone()))
+    }
+
     async fn load<A: Address, V: Value>(&self, included: impl Fn(&Claimed) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
         let (mut read, mut missed) = (BTreeMap::new(), None);
         while let Some((version, head)) = self.open().await? {
@@ -150,7 +172,7 @@ impl Environment {
 
     pub async fn claim<A: Address, V: Value>(&self, scope: Scope, holder: &Holder) -> Result<Claim<A, V>, StateFailure> {
         let id = Uuid::new_v4();
-        self.initialize(self.key.as_deref().map(StateKey::readers)).await?;
+        self.initialize(true).await?;
         let presence = self.attend(id).await?;
         let opened = async {
             self.admit(id, &scope, holder).await?;
@@ -235,6 +257,8 @@ impl Environment {
     // --- [READERS]
 
     pub async fn share<A: Address, V: Value>(&self, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
+        let is_reader = self.key.as_deref().is_some_and(|key| readers.shares(key));
+        is_reader.ok_or_else(|| StateFailure::key("is not among the new readers. Add its public key, or change the readers with a key that stays"))?;
         let claim = self.claim::<A, V>(Scope::everything(), holder).await?;
         let shared = claim.fold(Some(readers)).await;
         if shared.is_err() {
@@ -261,9 +285,12 @@ impl Environment {
 
     async fn depart<A: Address, V: Value>(&self, claim: &Claim<A, V>, to: &Self) -> Result<(), StateFailure> {
         let (from, transfer, state) = (self.to_string(), Some(claim.id), claim.state());
-        let readers = self.open().await?.and_then(|(_, head)| head.vault).map(|vault| vault.readers).or_else(|| to.key.as_deref().map(StateKey::readers).cloned());
+        let readers = match &to.key {
+            Some(key) => self.readers().await?.or(to.readers().await?).or_else(|| Some(key.readers().clone())),
+            None => None,
+        };
         let (vault, seal) = Vault::create(readers)?;
-        to.initialize(None).await?;
+        to.initialize(false).await?;
         loop {
             let (version, head) = to.open().await?.ok_or_else(|| to.ended())?;
             let is_free = match &head.standing {
@@ -304,9 +331,9 @@ impl Environment {
 
     // --- [WRITES]
 
-    async fn initialize(&self, readers: Option<&Readers>) -> Result<(), StateFailure> {
+    async fn initialize(&self, is_sealed: bool) -> Result<(), StateFailure> {
         if self.store.read(&self.head()).await?.is_none() {
-            let (vault, seal) = Vault::create(readers.cloned())?;
+            let (vault, seal) = Vault::create(if is_sealed { self.readers().await? } else { None })?;
             let checkpoint = Uuid::new_v4();
             let key = self.checkpoint(checkpoint);
             let empty = seal.seal(&key, b"[]".to_vec())?;
@@ -405,12 +432,12 @@ impl Environment {
     fn active(&self, head: &Head) -> Result<(), StateFailure> {
         match &head.standing {
             Standing::Active => Ok(()),
-            Standing::Arriving { from } => Err(StateFailure::conflict(self, format_args!("is still arriving from {from}"))),
+            Standing::Arriving { from } => Err(StateFailure::Arriving { environment: self.name(), from: from.clone() }),
             Standing::Moved { to } => Err(StateFailure::Moved { environment: self.name(), to: to.clone() }),
         }
     }
 
-    fn head(&self) -> Path { self.root.clone().join("head") }
+    fn head(&self) -> Path { self.root.clone().join(HEAD) }
 
     fn checkpoints(&self) -> Path { self.root.clone().join("checkpoints") }
 

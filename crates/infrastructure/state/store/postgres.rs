@@ -20,7 +20,7 @@ pub struct Postgres {
 impl fmt::Display for Postgres {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let options = self.pool.connect_options();
-        write!(out, "PostgreSQL {}/{}", options.get_host(), options.get_database().unwrap_or_else(|| options.get_username()))
+        write!(out, "PostgreSQL {}:{}/{}", options.get_host(), options.get_port(), options.get_database().unwrap_or_else(|| options.get_username()))
     }
 }
 

@@ -31,7 +31,7 @@ fn a_plan_past_its_timeout_ends_the_outstanding_lima_listing() -> io::Result<()>
     fs_err::set_permissions(&limactl, std::fs::Permissions::from_mode(0o700))?;
     let writer = || open(&reply, OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty());
     assert_matches!(writer(), Err(Errno::NXIO), "the reply pipe has no reader before the listing");
-    let mut engine = Process::start(project.command(&["plan", "--json"]).env_remove("DOCKER_HOST").env("LIMA_REQUESTS", &requests).env("LIMA_REPLY", &reply), Some(tempfile::tempfile()?))?;
+    let mut engine = Process::start(project.command(&["plan", "--json"]).env("DOCKER_HOST", "tcp://engine.invalid:2375").env("LIMA_REQUESTS", &requests).env("LIMA_REPLY", &reply), Some(tempfile::tempfile()?))?;
 
     let request = until(
         || match fs_err::read_to_string(&requests) {

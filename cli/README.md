@@ -47,3 +47,26 @@ Save a complete plan for named environments with published app images (`image(..
 |  [06]   |    77    | Missing permission or login                                                     |
 
 CLI and MCP operations share requests and failure classes from `zirbana-deployment::requests`.
+
+## [01]-[STATE]
+
+State starts in the files of this computer. Move it to a [store](../docs/design/definition.md#05-stores) that the team shares, then name that store in the definition.
+
+```sh
+export ZIRBANA_ROOT_KEY="$(age-keygen -pq)"
+zirbana state move --to '{"google.storage":{"bucket":"studio-state"}}'
+```
+
+Run `state move` with the definition that names the old store, and supply the credentials of both. It moves every environment in that store, declared or not, and prints the value for `state`. `--to local` moves state back into plain files on this computer.
+
+- Environments held by another run stop the move. Environments that already moved stay in the new store
+- Run the same command again after an interruption. A move that was killed holds its claim for up to a minute
+- Later commands with the old definition fail and name the new store
+
+To let another person or a runner read the state, collect the public key of each one with `age-keygen -y` in one file.
+
+```sh
+zirbana state share readers.txt
+```
+
+`state share` seals every environment to those keys alone and refuses a file without your own. A removed reader can still read copies it already made. New environments and plans saved with `--out` take the same readers, and `apply --plan` opens such a plan with `ZIRBANA_ROOT_KEY`. Without a shared store, saved plans stay plain JSON.

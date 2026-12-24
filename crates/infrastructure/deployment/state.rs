@@ -1,5 +1,5 @@
 use core::fmt::Display;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_docker::Project;
 use zirbana_state::records::{Fingerprint, Revision};
-use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
+use zirbana_state::{Environment, Files, Holder, Readers, Scope, StateFailure, StateKey, Store};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
@@ -182,6 +182,18 @@ impl ClaimStore {
 
     pub async fn unlock(&self, environment: &Name) -> Result<Option<Holder>, StateFailure> { Ok(self.environment(environment).take_over(&Scope::everything()).await?.into_iter().next()) }
 
+    pub(crate) async fn stored(&self) -> Result<BTreeSet<Name>, StateFailure> { Ok(self.0.stored().await?.iter().filter_map(|root| Name::try_new(root.filename()?).ok()).collect()) }
+
+    pub(crate) async fn readers(&self, environment: &Name) -> Result<Option<Readers>, StateFailure> { self.environment(environment).readers().await }
+
+    pub(crate) async fn share(&self, environment: &Name, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
+        self.environment(environment).share::<OperationTarget, Snapshot>(readers, holder).await
+    }
+
+    pub(crate) async fn transfer(&self, environment: &Name, to: &Self, holder: &Holder) -> Result<(), StateFailure> {
+        self.environment(environment).transfer::<OperationTarget, Snapshot>(&to.environment(environment), holder).await
+    }
+
     fn environment(&self, name: &Name) -> Environment { Environment { root: self.0.root.clone().join(name.as_ref()), ..self.0.clone() } }
 }
 
@@ -258,7 +270,7 @@ async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Ar
     opened.state.ok_or_else(|| StateFailure::Unconditional { store: store.to_string() }.into())
 }
 
-fn state_key(held: &Secrets, reads: impl Display) -> Result<StateKey, DeploymentError> {
+pub(crate) fn state_key(held: &Secrets, reads: impl Display) -> Result<StateKey, DeploymentError> {
     let missing = || AccountError::MissingCredential { target: reads.to_string(), credential: Secret::Named(literal!(VariableName, ROOT_KEY)) };
     let unusable = |source: StateFailure| AccountError::Unusable { target: format!("`{ROOT_KEY}`, which holds an identity `age-keygen -pq` printed,"), source: source.into() };
     Ok(named(held, ROOT_KEY).ok_or_else(missing)?.expose_secret().parse::<StateKey>().map_err(unusable)?)

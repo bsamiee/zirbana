@@ -89,7 +89,9 @@ impl Container<'_> {
         self.docker.container(&unit).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {unit}") })
     }
 
-    pub(crate) async fn write_limits(&self, limits: &PoolerLimits) -> Result<(), PostgresError> { Ok(self.docker.replace_file(&self.pooler(), upload(LIMITS, limits.to_string())).await?) }
+    pub(crate) async fn write_limits(&self, limits: &PoolerLimits) -> Result<(), PostgresError> {
+        Ok(self.docker.replace_file(&self.project.namespace, &self.pooler(), upload(LIMITS, limits.to_string())).await?)
+    }
 
     pub(crate) async fn open_files(&self) -> Result<u64, PostgresError> { Ok(self.measure(&self.pooler(), "ulimit -Hn").await?.unwrap_or(u64::MAX)) }
 
@@ -149,7 +151,7 @@ impl Server<'_> {
         let (docker, unit, wanted) = (container.docker, container.unit(), SETTINGS_FILE.render(containers::INHERITED, &configuration.parameters()));
         let previous = docker.read_file(&unit, CONFIG, FILE_LIMIT).await?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {
-            docker.replace_file(&unit, upload(CONFIG, content)).await?;
+            docker.replace_file(&container.project.namespace, &unit, upload(CONFIG, content)).await?;
             self.endpoints.with_session(self.endpoints.database, async |connection| SETTINGS_FILE.reload(connection, READY).await).await
         };
         match load(&wanted).await {

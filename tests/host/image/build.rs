@@ -7,13 +7,14 @@ use std::path::Path;
 
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
-use bollard::query_parameters::{ContainerArchiveInfoOptions, InspectImageOptions};
+use bollard::query_parameters::{ContainerArchiveInfoOptions, CreateContainerOptions, InspectImageOptions};
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{ANNOTATION_REVISION, Digest};
 use tempfile::TempDir;
 use zirbana_build::{Application, BuildError, Capture, Content, Image, WorkingTree};
-use zirbana_docker::containers::temporary::Temporary;
+use zirbana_deployment::ownership::NAMESPACE;
+use zirbana_docker::Project;
 use zirbana_docker_tests::Object;
 
 use crate::image::bases::{LONE, Trial, evaluating, fixture, loaded, node, repository_named, write_fixture};
@@ -76,17 +77,18 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
         let stated = inspected.config.and_then(|config| config.labels).ok_or_else(|| io::Error::other(format!("Docker states no image labels for {name}")))?;
         let read_label = |key: &str| stated.get(key).cloned().ok_or_else(|| io::Error::other(format!("Docker states no {key} label for {name}")));
         let created = inspected.created.ok_or_else(|| io::Error::other(format!("Docker states no creation time for {name}")))?.parse::<jiff::Timestamp>().map_err(io::Error::other)?.as_second();
-        let container = Temporary::create(&docker, ContainerCreateBody { image: Some(name.to_owned()), ..ContainerCreateBody::default() }, None).await?;
-        let stat = async |path: &str| docker.api().get_container_archive_info(container.id(), Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await;
+        let unstarted = ContainerCreateBody { image: Some(name.to_owned()), labels: Some(Project::helper(NAMESPACE).labels()), ..ContainerCreateBody::default() };
+        let container = docker.api().create_container(None::<CreateContainerOptions>, unstarted).await?.id;
+        let stat = async |path: &str| docker.api().get_container_archive_info(&container, Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await;
         let files = tokio::join!(
-            docker.read_file(container.id(), "/public/index.html", body.len()),
-            docker.read_file(container.id(), "/public/nested/records.bin", many_bytes.len()),
+            docker.read_file(&container, "/public/index.html", body.len()),
+            docker.read_file(&container, "/public/nested/records.bin", many_bytes.len()),
             stat("/public/index.html"),
             stat("/public/nested/records.bin"),
             stat("/public/alias.html"),
             stat("/public/notes.txt"),
         );
-        container.close().await?;
+        docker.remove(&container).await?;
         let (document, binary, plain, executable, link, excluded) = files;
         assert_eq!(document?.as_deref(), Some(body), "Docker exposes the original bytes of the captured input for {name}");
         let received = binary?.ok_or_else(|| io::Error::other(format!("Docker omitted the binary input for {name}")))?;
