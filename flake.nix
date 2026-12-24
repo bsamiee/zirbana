@@ -14,10 +14,7 @@
   outputs =
     inputs:
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
-      imports = [
-        inputs.platform.flakeModules.default
-        ./images/postgres/image.nix
-      ];
+      imports = [ inputs.platform.flakeModules.default ];
 
       perSystem =
         {
@@ -28,8 +25,14 @@
         }:
         let
           inherit (pkgs.stdenv.hostPlatform) isLinux;
+          tools = {
+            python = { };
+            rust.targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
+          };
         in
         {
+
+          packages = lib.optionalAttrs isLinux (import ./images/postgres/image.nix { inherit lib pkgs; });
 
           # --- [ENVIRONMENTS]
 
@@ -46,11 +49,9 @@
               requires = [ "pack" ];
               packages = [ pkgs.local.uv ];
             };
-            engine = {
-              python = { };
-              rust = {
+            engine = tools // {
+              rust = tools.rust // {
                 components = [ ];
-                targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
               };
               packages = lib.optional isLinux pkgs.zig;
             };
@@ -59,12 +60,8 @@
               pkgs.jactionlint
             ];
             regctl.packages = [ pkgs.regclient.regctl ];
-            default = {
-              requires = [
-                "pack"
-                "engine"
-              ];
-              rust.targets = [ ];
+            default = tools // {
+              requires = [ "pack" ];
               packages = [
                 pkgs.local.cargo-nextest
                 pkgs.local.ruff

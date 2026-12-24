@@ -55,13 +55,10 @@ jobs:
               timeout-minutes: &net 5
               with:
                   persist-credentials: false
-            - &nix
-              id: nix
+            - id: nix
               name: Setup Nix environment
               uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
               timeout-minutes: 15
-              with:
-                  dev-shell: regctl
             - id: cache
               name: Connect the upload service
               uses: Mic92/niks3-action@v1.12.0
@@ -87,16 +84,19 @@ jobs:
                   NIKS3: ${{ steps.cache.outputs.binary-dir }}
                   NIKS3_SERVER_URL: ${{ steps.nix.outputs.upload-url }}
                   TOKEN: ${{ steps.cache.outputs.auth-token-script }}
-              run: '"$NIKS3/niks3" push --auth-token-script "$TOKEN" "$(readlink "$RUNNER_TEMP/images")"'
+              run: '"${NIKS3:?}/niks3" push --auth-token-script "${TOKEN:?}" "$(readlink "$RUNNER_TEMP/images")"'
             - name: Push each image by digest
+              shell: nix develop --no-update-lock-file .#regctl --command bash --noprofile --norc -eo pipefail {0}
               env:
                   SYSTEM: *system
               run: |-
-                  for stream in "$RUNNER_TEMP"/images/*; do
-                    tag="${stream##*/}"
-                    layout="ocidir://$RUNNER_TEMP/oci:$tag"
-                    "$stream" >"$RUNNER_TEMP/image.tar"
-                    regctl image import "$layout" "$RUNNER_TEMP/image.tar"
+                  mkdir -p "$RUNNER_TEMP/digests"
+                  case "$SYSTEM" in
+                    x86_64-linux) cp "$(command -v regctl)" "$RUNNER_TEMP/digests/regctl" ;;
+                  esac
+                  for image in "$RUNNER_TEMP"/images/*; do
+                    tag="${image##*/}"
+                    layout="ocidir://$image:$tag"
                     digest="$(regctl image digest "$layout")"
                     regctl image copy "$layout" "$NAME@$digest"
                     mkdir -p "$RUNNER_TEMP/digests/$tag"
@@ -131,8 +131,6 @@ jobs:
             digest: ${{ steps.index.outputs.digest }}
             spatial: ${{ steps.index.outputs.spatial }}
         steps:
-            - *checkout
-            - *nix
             - *login
             - name: Download platform digests
               uses: actions/download-artifact@v8.0.2
@@ -141,12 +139,16 @@ jobs:
                   pattern: digest-*
                   merge-multiple: true
                   path: ${{ runner.temp }}/digests
+            - name: Install the registry client from the build
+              run: |-
+                  install -D "$RUNNER_TEMP/digests/regctl" "$RUNNER_TEMP/bin/regctl"
+                  printf '%s\n' "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
             - id: index
               name: Push the OCI index by digest
               timeout-minutes: *net
               run: |-
-                  for platforms in "$RUNNER_TEMP"/digests/*; do
-                    tag="${platforms##*/}"
+                  for platforms in "$RUNNER_TEMP"/digests/*/; do
+                    tag="$(basename "$platforms")"
                     mapfile -t digests < <(cat "$platforms"/*)
                     wait "$!"
                     digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
@@ -155,20 +157,21 @@ jobs:
                     printf 'tag=%s\n%s=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]:-digest}" "$digest" >>"$GITHUB_OUTPUT"
                     printf '%s:%s • %s platforms • %s\n\n' "$NAME" "$tag" "${#digests[@]}" "$digest" >>"$GITHUB_STEP_SUMMARY"
                   done
-            - name: Attest image provenance
-              uses: actions/attest@v4.2.2
-              timeout-minutes: *net
-              with:
-                  subject-name: ${{ env.NAME }}
-                  subject-digest: ${{ steps.index.outputs.digest }}
-                  push-to-registry: true
-            - name: Attest spatial image provenance
-              uses: actions/attest@v4.2.2
-              timeout-minutes: *net
-              with:
-                  subject-name: ${{ env.NAME }}
-                  subject-digest: ${{ steps.index.outputs.spatial }}
-                  push-to-registry: true
+            - parallel:
+                  - name: Attest image provenance
+                    uses: actions/attest@v4.2.2
+                    timeout-minutes: *net
+                    with:
+                        subject-name: ${{ env.NAME }}
+                        subject-digest: ${{ steps.index.outputs.digest }}
+                        push-to-registry: true
+                  - name: Attest spatial image provenance
+                    uses: actions/attest@v4.2.2
+                    timeout-minutes: *net
+                    with:
+                        subject-name: ${{ env.NAME }}
+                        subject-digest: ${{ steps.index.outputs.spatial }}
+                        push-to-registry: true
             - name: Tag the indexes
               timeout-minutes: *net
               env:
