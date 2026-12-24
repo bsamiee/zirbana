@@ -1,29 +1,73 @@
+use core::fmt;
+#[cfg(any(feature = "digitalocean", feature = "google"))]
+use core::net::IpAddr;
 use core::num::NonZero;
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
+use ipnet::IpNet;
+use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, Supplier};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
-pub mod aws;
+mod aws;
 #[cfg(feature = "azure")]
-pub mod azure;
+mod azure;
 #[cfg(feature = "digitalocean")]
-pub mod digitalocean;
+pub(crate) mod digitalocean;
 #[cfg(feature = "google")]
-pub mod google;
+mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait]
-pub trait ServerProvider: Send + Sync {
-    async fn read(&self, id: &str) -> Result<Option<Server>, ProviderError>;
+// --- [OBSERVED]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Server {
+    pub engine: Engine,
+    pub version: Option<String>,
+    pub capacity: Option<Capacity>,
+    pub state: Option<String>,
+    pub role: Role,
+    pub network: Option<String>,
+    pub sources: Option<BTreeSet<Source>>,
+    pub endpoints: Vec<Endpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+impl Server {
+    #[must_use]
+    pub fn runs(&self, engine: Engine, version: Option<&str>) -> bool {
+        let is_within = |actual: &str, line: &str| actual == line || actual.strip_prefix(line).is_some_and(|rest| rest.starts_with(['.', '_']));
+        self.engine == engine && version.is_none_or(|version| self.version.as_deref().is_some_and(|actual| is_within(actual, version)))
+    }
+}
+
+impl Resource for Server {
+    type Request<'input> = Request<'input>;
+    type Change<'input> = Change<'input>;
+
+    fn compare(found: &Observation<Self>, change: &Change<'_>, _: Provider) -> Standing {
+        let is_reached = match change {
+            Change::Resize(capacity) => found.observed.capacity.as_ref().is_some_and(|held| held.holds(capacity)),
+            Change::Admit(sources) => found.observed.sources.as_ref() == Some(*sources),
+        };
+        match (is_reached, found.ready) {
+            (true, true) => Standing::Settled,
+            (true, false) => Standing::Underway,
+            (false, true) => Standing::Differs,
+            (false, false) => Standing::Refused(Refusal::State("it is not ready for a change")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum Engine {
@@ -32,51 +76,26 @@ pub enum Engine {
     Valkey,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ServerSpec<'input> {
-    pub name: &'input str,
-    pub engine: Engine,
-    pub version: Option<&'input str>,
-    pub size: &'input str,
-    pub nodes: NonZero<u32>,
-    pub network: Option<&'input str>,
-    pub storage_bytes: Option<NonZero<u64>>,
-}
-
-impl ServerSpec<'_> {
-    #[must_use]
-    pub fn matches_engine(&self, server: &Server) -> bool { self.name == server.name && self.engine == server.engine && self.matches_version(server.version.as_deref()) }
-
-    pub(crate) fn matches_version(&self, actual: Option<&str>) -> bool {
-        self.version.is_none_or(|version| actual.is_some_and(|actual| actual == version || actual.strip_prefix(version).is_some_and(|suffix| suffix.starts_with('.'))))
-    }
-
-    #[must_use]
-    pub fn matches_capacity(&self, server: &Server) -> bool {
-        server.size.as_deref() == Some(self.size) && server.nodes == Some(self.nodes) && self.storage_bytes.is_none_or(|wanted| server.storage_bytes.is_some_and(|present| present >= wanted))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Server {
-    pub provider: Provider,
-    pub id: String,
-    pub immutable_id: Option<String>,
-    pub name: String,
-    pub engine: Engine,
-    pub version: Option<String>,
-    pub size: Option<String>,
-    pub nodes: Option<NonZero<u32>>,
+pub struct Capacity {
+    pub size: String,
+    pub nodes: NonZero<u32>,
     pub storage_bytes: Option<NonZero<u64>>,
-    pub region: String,
-    pub zone: Option<String>,
-    pub ready: bool,
-    pub state: Option<String>,
-    pub role: Role,
-    pub high_availability: Option<bool>,
-    pub endpoints: Vec<Endpoint>,
-    pub connection_name: Option<String>,
+}
+
+impl Capacity {
+    #[must_use]
+    pub fn holds(&self, wanted: &Self) -> bool {
+        self.size == wanted.size && self.nodes == wanted.nodes && wanted.storage_bytes.is_none_or(|bytes| self.storage_bytes.is_some_and(|held| held >= bytes))
+    }
+}
+
+impl fmt::Display for Capacity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} on {} nodes", self.size, self.nodes)?;
+        self.storage_bytes.iter().try_for_each(|bytes| write!(formatter, " with {bytes} bytes"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,12 +116,91 @@ pub struct Endpoint {
     pub tls: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+pub enum Source {
+    #[display("{_0}")]
+    Network(IpNet),
+    #[display("machine {_0}")]
+    Machine(String),
+    #[display("tag {_0}")]
+    Tag(String),
+    #[display("security group {_0}")]
+    SecurityGroup(String),
+    #[display("{_0}")]
+    Other(String),
+}
+
+#[cfg(any(feature = "digitalocean", feature = "google"))]
+impl Source {
+    fn network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
+}
+
+// --- [REQUESTS]
+
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'input> {
+    pub name: &'input str,
+    pub engine: Engine,
+    pub version: Option<&'input str>,
+    pub capacity: &'input Capacity,
+    pub network: Option<&'input Network>,
+    pub sources: &'input BTreeSet<Source>,
+    pub administrator: Option<&'input Login>,
+    pub restore: Option<Restore<'input>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_zone: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Login {
+    pub user: String,
+    pub password: SecretString,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Restore<'input> {
+    Backup { server: &'input str, backup: &'input str },
+    Time { server: &'input str, at: Timestamp },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Change<'input> {
+    Resize(&'input Capacity),
+    Admit(&'input BTreeSet<Source>),
+}
+
+// --- [ACCESS]
+
+#[async_trait]
+pub trait Access: Supplier<Server> {
+    async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError>;
+
+    async fn backups(&self, server: &Observation<Server>) -> Result<Vec<Backup>, ProviderError>;
+}
+
 #[derive(Debug)]
 pub struct Connection {
     pub endpoint: Endpoint,
-    pub user: String,
-    pub password: SecretString,
+    pub login: Option<Login>,
     pub database: Option<String>,
+    pub authority: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Backup {
+    pub id: String,
+    pub created_at: Option<Timestamp>,
+    pub bytes: Option<u64>,
+    pub ready: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -110,6 +208,26 @@ pub struct Connection {
 #[cfg(any(feature = "azure", feature = "google"))]
 const fn postgres_endpoint(host: String, role: Role, private: Option<bool>) -> Endpoint { Endpoint { host, port: 5432, role, private, tls: None } }
 
-fn mismatch(provider: Provider, id: &str, location: &str) -> ProviderError {
-    ProviderError::sdk(provider, "match the database server")(format!("{id} does not identify a supported database server in {location}"))
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+fn is_standby(capacity: &Capacity, provider: Provider) -> Result<bool, ProviderError> {
+    match capacity.nodes.get() {
+        1 => Ok(false),
+        2 => Ok(true),
+        _ => Err(provider.refuse(capacity, Refusal::Unsupported("the provider keeps one standby at most"))),
+    }
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+fn reachable(server: &Observation<Server>, provider: Provider, private: bool) -> Result<Endpoint, ProviderError> {
+    let found = server.observed.endpoints.iter().find(|endpoint| endpoint.private.is_none_or(|held| held == private)).cloned();
+    found.ok_or_else(|| provider.refuse(&server.identity.id, Refusal::State("it has no endpoint on the selected network")))
+}
+
+#[cfg(any(feature = "azure", feature = "google"))]
+fn networks<'input>(sources: &'input BTreeSet<Source>, provider: Provider) -> Result<Vec<&'input IpNet>, ProviderError> {
+    let of = |source: &'input Source| match source {
+        Source::Network(network) => Ok(network),
+        source => Err(provider.refuse(source, Refusal::Unsupported("the provider admits networks alone"))),
+    };
+    sources.iter().map(of).collect()
 }

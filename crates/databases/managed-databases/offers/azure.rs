@@ -1,43 +1,39 @@
-use core::num::NonZero;
-
 use async_trait::async_trait;
 use bytesize::MIB;
-use futures::{TryStreamExt, stream};
+use futures::future::join;
+use futures::{Stream, TryStreamExt, stream};
 use itertools::Itertools;
 use serde::Deserialize;
-use zirbana_accounts::azure::{Client, Page, resource_url};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::azure::{Page, Subscription, resource_url};
+use zirbana_accounts::http::gather;
+use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_costs::prices::azure::hourly;
 
-use super::{Offer, OfferProvider, collect_until_failure, not_offered};
+use super::{Catalog, Offer, Terms, not_offered};
+use crate::servers::Engine;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const PROVIDER: Provider = Provider::Azure;
 
 pub(crate) const API_VERSION: &str = "2026-10-01";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Offers {
-    pub client: Client,
-    pub subscription: String,
-    pub region: String,
-    pub tier: String,
-}
-
 #[async_trait]
-impl OfferProvider for Offers {
-    async fn list(&self, size: &str, _: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
-        let Self { client, subscription, region, tier } = self;
-        let path = ["providers", "Microsoft.DBforPostgreSQL", "locations", region, "capabilities"];
-        let url = resource_url(subscription, &path, API_VERSION)?;
-        let (locations, incomplete) =
-            collect_until_failure(client.list(url, |page: &mut Page<Location>| page.next_link.take()).map_ok(|page| stream::iter(page.value.into_iter().map(Ok))).try_flatten()).await;
+impl Catalog for Subscription {
+    async fn list(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
+        let region = self.region()?;
+        let missing = || not_offered(PROVIDER, terms, &format!("{}/{region}", self.id));
+        (terms.engine == Engine::Postgres).ok_or_else(missing)?;
+        let ((locations, incomplete), (prices, unpriced)) = join(gather(capabilities(self)?), hourly("Azure Database for PostgreSQL", region, Some(terms.size), terms.at, |_| true)).await;
+        let size = terms.size;
         let accepts = |status: Option<&str>| matches!(status, None | Some("Available" | "Default"));
         let editions = locations.iter().filter(|location| accepts(location.status.as_deref())).flat_map(|location| {
             location
                 .supported_server_editions
                 .iter()
-                .filter(|edition| accepts(edition.status.as_deref()) && edition.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(tier)))
+                .filter(|edition| accepts(edition.status.as_deref()) && edition.name.as_ref().is_some_and(|name| terms.tier.is_none_or(|tier| name.eq_ignore_ascii_case(tier))))
                 .map(move |edition| (location, edition))
         });
         let rows = editions
@@ -50,7 +46,7 @@ impl OfferProvider for Offers {
             })
             .collect::<Vec<_>>();
         if rows.is_empty() {
-            return Err(incomplete.unwrap_or_else(|| not_offered(Provider::Azure, &format!("{tier}/{size}"), &format!("{subscription}/{region}"))));
+            return Err(incomplete.unwrap_or_else(missing));
         }
         let versions = rows.iter().flat_map(|(location, _, _)| &location.supported_server_versions).filter(|row| accepts(row.status.as_deref())).filter_map(|row| row.name.clone()).collect();
         let storage = rows.iter().flat_map(|(_, edition, _)| &edition.supported_storage_editions).filter(|row| accepts(row.status.as_deref())).filter_map(|row| row.name.clone()).collect();
@@ -67,7 +63,7 @@ impl OfferProvider for Offers {
         let warnings = rows
             .iter()
             .filter_map(|(location, _, _)| location.restriction(region))
-            .chain(incomplete.map(|error| error.to_string()))
+            .chain([incomplete, unpriced].into_iter().flatten().map(|error| error.to_string()))
             .chain(vcpus_state.is_err().then(|| format!("Azure reports conflicting or partial vCPU counts for {size}")))
             .chain(memory_state.is_err().then(|| format!("Azure reports conflicting or partial memory sizes for {size}")))
             .chain(high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}")))
@@ -75,7 +71,7 @@ impl OfferProvider for Offers {
             .collect();
         let vcpus = vcpus_state.ok().flatten();
         let memory_bytes = memory_state.ok().flatten();
-        Ok(Offer { versions, zones, storage, high_availability, memory_bytes, vcpus, warnings, ..Offer::default() })
+        Ok(Offer { versions, zones, storage, high_availability, memory_bytes, vcpus, prices: prices.into_values().flatten().collect(), warnings, ..Offer::new(terms.engine) })
     }
 }
 
@@ -141,4 +137,19 @@ impl Location {
             _ => Some(format!("No confirmed subscription restriction status for {region}")),
         }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn capabilities(subscription: &Subscription) -> Result<impl Stream<Item = Result<Location, ProviderError>> + Send, ProviderError> {
+    let url = resource_url(&subscription.id, &["providers", "Microsoft.DBforPostgreSQL", "locations", subscription.region()?, "capabilities"], API_VERSION)?;
+    let pages = subscription.client.list(url, |page: &mut Page<Location>| page.next_link.take());
+    Ok(pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok))).try_flatten())
+}
+
+pub(crate) async fn tier_of(subscription: &Subscription, size: &str) -> Result<String, ProviderError> {
+    let locations = capabilities(subscription)?.try_collect::<Vec<_>>().await?;
+    let holds = |edition: &&Edition| edition.supported_server_skus.iter().any(|sku| sku.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(size)));
+    let found = locations.iter().flat_map(|location| &location.supported_server_editions).find(holds).and_then(|edition| edition.name.clone());
+    found.ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such server size")))
 }

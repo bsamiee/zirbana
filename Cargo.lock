@@ -10301,19 +10301,26 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-rds",
- "aws-types",
+ "aws-smithy-types",
+ "aws-smithy-types-convert",
+ "azure_core",
+ "base64 0.23.1",
  "bytesize",
  "derive_more",
  "futures",
  "google-cloud-sql-v1",
+ "google-cloud-wkt",
+ "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
+ "rust_decimal",
  "secrecy",
  "serde",
  "serde_json",
  "uuid",
  "zirbana-accounts",
+ "zirbana-costs",
 ]
 
 [[package]]
