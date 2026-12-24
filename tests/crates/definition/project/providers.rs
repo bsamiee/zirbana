@@ -54,11 +54,17 @@ fn zone_identity_refuses_an_invalid_kind_or_domain(#[case] zone: &str) {
 }
 
 #[rstest]
-#[case::adopted(r#"{"aws.vpc":{"region":"us-west-2","existing":"vpc-0a1b2c3d"}}"#)]
-#[case::without_a_firewall(r#"{"digitalocean.vpc":{"region":"sfo3"}}"#)]
-fn operators_are_refused_on_a_network_the_engine_does_not_filter(#[case] provider: &str) -> Result<(), DocumentError> {
+#[case::adopted(r#"{"aws.vpc":{"region":"us-west-2","existing":"vpc-0a1b2c3d"}}"#, false)]
+#[case::digitalocean(r#"{"digitalocean.vpc":{"region":"sfo3"}}"#, true)]
+fn operator_ranges_require_a_managed_network(#[case] provider: &str, #[case] managed: bool) -> Result<(), DocumentError> {
     let text = production(&format!(r#""networks":[{{"name":"main","blocks":["10.20.0.0/16"],"operators":["203.0.113.0/24"],"provider":{provider}}}]"#));
-    assert_refused(checked(&text)?, &["`environment:production` networks[0].operators"], "SSH ranges nothing would apply");
+    if managed {
+        let project = project(&text)?;
+        let operators = project.document().environments.iter().flat_map(|environment| &environment.networks).flat_map(|network| &network.operators).map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(operators, ["203.0.113.0/24"]);
+    } else {
+        assert_refused(checked(&text)?, &["`environment:production` networks[0].operators"], "the operator range needs a managed firewall");
+    }
     Ok(())
 }
 
