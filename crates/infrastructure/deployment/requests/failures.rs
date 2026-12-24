@@ -8,11 +8,13 @@ use zirbana_configuration::ProjectError;
 use zirbana_docker::DockerError;
 use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
+use zirbana_monitoring::storage::WebhookError;
 use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
+use zirbana_telemetry::storage::StoreError;
 use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
@@ -99,10 +101,8 @@ impl DeploymentError {
             },
             Self::Delivery(error) => delivery(error),
             Self::Observation(error) => match error {
-                Failure::Io(source) => source.into(),
-                Failure::Webhook(status) => Some(*status).into(),
-                Failure::Environment | Failure::Setting(_) | Failure::Period { .. } => FailureClass::Refused,
-                Failure::NotificationPayload(_) => FailureClass::Defect,
+                Failure::Notification { source: WebhookError::Status(status), .. } => Some(*status).into(),
+                Failure::Environment | Failure::Setting(_) | Failure::Store(StoreError::Query(_)) => FailureClass::Refused,
                 _ => FailureClass::Unavailable,
             },
             Self::Store(error) => state(error),
