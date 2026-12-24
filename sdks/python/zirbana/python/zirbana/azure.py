@@ -8,7 +8,7 @@ import zirbana._values
 __all__ = ["Blob", "FlexibleServer", "Image", "ImageId", "ImageMarketplace", "ImageMarketplaceMarketplace", "VirtualMachine", "Zone", "blob", "dns", "flexible_server", "virtual_machine", "virtual_network"]
 
 class Blob(TypedDict):
-    """Existing Azure Blob Storage container for remote state."""
+    """Existing Azure Blob Storage container. A token stated in `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`."""
 
     account: str
     """Storage account name."""
@@ -107,7 +107,7 @@ def virtual_network(subscription: str, resource_group: str, region: str, /, *, c
     return cast(zirbana.NetworkProviderAzureVirtualNetwork, zirbana._values.build({"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork","arguments":["subscription","resourceGroup","region"]}, {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential}))
 
 def blob(account: str, container: str, /, *, credential: str | None = None) -> zirbana.StoreAzureBlob:
-    """Existing Azure Blob Storage container for remote state. State and backups on it are unavailable.
+    """Existing Azure Blob Storage container.
 
     Args:
         account: Storage account name.

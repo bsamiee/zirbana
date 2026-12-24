@@ -14,7 +14,6 @@ use zirbana_registry::AuthConfig;
 use crate::DeploymentError;
 use crate::accounts::requirements::{Scope, required};
 use crate::accounts::{Accounts, Secrets};
-use crate::apply::environment_store;
 use crate::development::guest;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
@@ -57,7 +56,7 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn store(&self) -> Result<ClaimStore, DeploymentError> {
         match self.environment {
-            Some(_) => environment_store(self.document, self.host, &self.held).await,
+            Some(_) => ClaimStore::declared(self.document, self.host, &self.held).await,
             None => Ok(ClaimStore::checkout(self.host, &self.project, &self.document.backend)),
         }
     }

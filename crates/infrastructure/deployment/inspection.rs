@@ -17,8 +17,7 @@ use zirbana_state::{Holder, StateFailure};
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
-use crate::apply::environment_store;
-use crate::host::{Host, Run, store};
+use crate::host::{Host, Run};
 use crate::journal::{Journal, OperationOutcome};
 use crate::record::{Allocation, Deployed, Ownership};
 use crate::state::{ClaimStore, DeploymentIdentity, Snapshot};
@@ -177,7 +176,7 @@ pub async fn history(run: &Run, document: &Document, host: &Host, environment: &
 }
 
 async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
-    environment_store(document, host, &state_inputs(document, host, environment).await?).await
+    ClaimStore::declared(document, host, &state_inputs(document, host, environment).await?).await
 }
 
 async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
@@ -206,11 +205,7 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
 
 pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
     run.bounded(async || {
-        let held = state_inputs(document, host, &environment).await?;
-        let storage = match &document.state {
-            Some(bucket) => ClaimStore::new(store(bucket, &held.names).await?, &document.backend, None),
-            None => environment_store(document, host, &held).await?,
-        };
+        let storage = ClaimStore::unread(document, host, &state_inputs(document, host, &environment).await?).await?;
         let removed = storage.unlock(&environment).await?;
         Ok(ClaimRemoval { environment, removed })
     })
