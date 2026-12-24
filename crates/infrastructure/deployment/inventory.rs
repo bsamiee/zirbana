@@ -26,13 +26,13 @@ use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::Bucket;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_service};
+use zirbana_provisioning::graph::Action;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, Secret};
 use crate::accounts::requirements::{input_variables, unheld};
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering, Secrets};
 use crate::host::Host;
-use crate::journal::OperationTarget;
 use crate::machines::servers::Access;
 use crate::report::outcomes::ErrorReport;
 
@@ -66,7 +66,9 @@ pub struct Inventory {
     #[serde_as(as = "Vec<ErrorReport>")]
     pub failures: Vec<DeploymentError>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub undeclared: Vec<OperationTarget>,
+    pub undeclared: Vec<Address>,
+    #[serde(skip)]
+    pub(crate) standing: BTreeSet<Address>,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,6 +100,12 @@ pub struct Machine {
     pub host: Option<ssh::Observation>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<Name, rollout::Service>,
+}
+
+impl Machine {
+    pub(crate) fn stands(&self, declared: &zirbana::machine::Machine) -> bool {
+        self.server.is_some() && (self.provision.is_none() || declared.origin == Origin::Create && self.provision == Some(Provision::Initialize))
+    }
 }
 
 pub(crate) struct Reached {
@@ -385,7 +393,7 @@ impl Inventory {
             failure => (None, Report::new(failure).to_string()),
         });
         let missing = self.missing.iter().map(move |refusal| (scoped(&refusal.at.subject), refusal.reason.to_string()));
-        let ordered = |name: &Name| self.managed.get(name).is_none_or(crate::hosted::Change::is_order);
+        let ordered = |name: &Name| self.managed.get(name).is_none_or(|change| change.action != Action::Keep);
         let databases = self.databases.iter().filter(move |(name, offer)| !offer.warnings.is_empty() && ordered(name));
         let databases = databases.map(|(name, offer)| (Some(Segment::Instance(name.clone()).into()), format!("its offer is uncertain: {}", offer.warnings.iter().format(", "))));
         let buckets = self.buckets.iter().filter(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty());

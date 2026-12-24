@@ -17,7 +17,7 @@ use super::{AccountError, Accounts};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From)]
 #[serde(rename_all = "camelCase")]
 pub enum AssetDetails {
     Disk(Disk),

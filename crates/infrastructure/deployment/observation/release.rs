@@ -111,18 +111,15 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
         let receipts = operation.receipts().iter().filter_map(|receipt| {
             Some(
                 match receipt {
-                    NativeReceipt::ProviderOperation { locator, .. } => locator.clone(),
                     NativeReceipt::Artifact { digest } => digest.to_string(),
                     NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
-                    NativeReceipt::Machine { identity }
-                    | NativeReceipt::ProviderAllocation { identity, .. }
-                    | NativeReceipt::Process { id: identity, .. }
-                    | NativeReceipt::Task { container: identity, .. }
-                    | NativeReceipt::Backup { key: identity } => identity.clone(),
+                    NativeReceipt::Machine { identity } | NativeReceipt::Process { id: identity, .. } | NativeReceipt::Task { container: identity, .. } | NativeReceipt::Backup { key: identity } =>
+                        identity.clone(),
                     NativeReceipt::Workloads { containers } => containers.join(", "),
                     NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(crate::journal::ReleaseSource { commit, .. }) => commit.to_string(),
                     NativeReceipt::Rollback { to, .. } | NativeReceipt::ReleaseRepair { source: to } => to.id.to_string(),
-                    NativeReceipt::Route { .. } | NativeReceipt::Removed => return None,
+                    NativeReceipt::Database(database) => database.to_string(),
+                    NativeReceipt::Route { .. } | NativeReceipt::SeedTasks(_) | NativeReceipt::Removed => return None,
                 }
                 .into(),
             )

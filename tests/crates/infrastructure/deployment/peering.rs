@@ -1,22 +1,26 @@
 use core::assert_matches;
 use core::error::Error;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde_json::{Value, json};
+use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Project};
+use zirbana::reference::{Address, Segment};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_deployment::journal::OperationTarget;
 use zirbana_deployment::retirement::report::{self, Outcome};
 use zirbana_deployment::retirement::{Retirement, Selection, plan};
-use zirbana_deployment::state::{ClaimStore, DeploymentIdentity};
-use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_deployment::state::ClaimStore;
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::{self, Record};
 use zirbana_state::{Files, Holder, StateFailure};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -31,6 +35,21 @@ enum Request {
     Confirmed,
     Refused,
     Removed,
+}
+
+impl Request {
+    fn record(self, at: Timestamp) -> Record<Address> {
+        let (id, action) = (Uuid::new_v4(), if self == Self::Removed { Action::Remove } else { Action::Create });
+        let object = json!({"identity": {"id": id, "immutable": id}, "owner": id});
+        let outcome = match self {
+            Self::Open => None,
+            Self::Confirmed | Self::Removed => Some(Ok(Outputs { values: BTreeMap::from([("object".to_owned(), object)]), ..Outputs::default() })),
+            Self::Refused => Some(Err("peering limit".to_owned())),
+        };
+        let request =
+            record::Request { id, at, action, work: Value::Null, inputs: Outputs::default(), dependencies: BTreeSet::new(), scope: None, protected: false, basis: None, receipt: None, outcome };
+        if self == Self::Confirmed { Record { standing: Some(request), latest: None } } else { Record { standing: None, latest: Some(request) } }
+    }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -50,27 +69,14 @@ async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Re
     let store = ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), &document.backend, None);
     let holder = Holder { user: "ann".into(), host: "laptop".into(), program: "zirbana 0.1.0".into(), command: "apply production".into(), started };
     let recorded = definition(&NETWORKS, &peerings.iter().map(|(pair, _)| *pair).collect_vec())?;
-    let networks = NETWORKS.iter().map(|name| Ok((OperationTarget::VirtualNetwork(Name::try_new(*name)?), Request::Confirmed)));
-    let connections = peerings.iter().map(|([network, peer], request)| Ok((OperationTarget::Peering { network: Name::try_new(*network)?, peer: Name::try_new(*peer)? }, *request)));
+    let networks = NETWORKS.iter().map(|name| Ok((format!("network:{name}").parse::<Address>()?, Request::Confirmed)));
+    let connections = peerings.iter().map(|([network, peer], request)| Ok((format!("network:{network}/peering:{peer}").parse()?, *request)));
     let requests = networks.chain(connections).collect::<Result<Vec<_>, InvalidValue>>()?;
     let claim = store.open(&environment, &holder).await?;
     claim
         .update(|draft| {
-            let revision = Revision::new(started);
             draft.contents.declared = recorded.environment(&environment).cloned().map(Box::new);
-            draft.begin_release(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&"checkout-a")? }, OperationAction::Apply, None, started)?;
-            let journal = draft.journal_mut();
-            requests.into_iter().try_for_each(|(target, request)| {
-                let id = OperationId { revision, target, action: if request == Request::Removed { OperationAction::Retire } else { OperationAction::Create } };
-                let identity = journal.intend(&id, started, None)?.to_string();
-                match request {
-                    Request::Open => Ok(()),
-                    Request::Confirmed => journal.complete(&id, NativeReceipt::ProviderAllocation { identity, receipt: Value::Null }, started),
-                    Request::Refused => journal.finish(&id, OperationOutcome::Rejected { reason: "peering limit".into() }, started),
-                    Request::Removed => journal.complete(&id, NativeReceipt::Removed, started),
-                }
-            })?;
-            draft.abandon_release(started);
+            draft.records.extend(requests.into_iter().map(|(address, request)| (address, request.record(started))));
             Ok::<_, StateFailure>(())
         })
         .await?;
@@ -79,9 +85,10 @@ async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Re
 }
 
 fn endpoints(target: &OperationTarget) -> Option<(&str, Option<&str>)> {
-    match target {
-        OperationTarget::VirtualNetwork(network) => Some((network.as_ref(), None)),
-        OperationTarget::Peering { network, peer } => Some((network.as_ref(), Some(peer.as_ref()))),
+    let OperationTarget::Resource(address) = target else { return None };
+    match address.segments() {
+        [Segment::Network(network)] => Some((network.as_ref(), None)),
+        [Segment::Network(network), Segment::Peering(peer)] => Some((network.as_ref(), Some(peer.as_ref()))),
         _ => None,
     }
 }

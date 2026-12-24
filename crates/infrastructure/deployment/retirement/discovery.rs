@@ -8,7 +8,7 @@ use validated::Validated;
 use zirbana::environment::Environment;
 use zirbana::names::{Domain, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, Segment};
 use zirbana::route::Visibility;
 use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_docker::Docker;
@@ -201,7 +201,9 @@ impl Inputs<'_> {
             outcomes.extend(kept);
         }
         let declared = named.machines.iter().map(|machine| machine.id.name()).collect::<BTreeSet<_>>();
-        let prior = state.contents.servers.keys().chain(state.contents.hosts.keys()).chain(state.contents.volumes.values()).collect::<BTreeSet<_>>();
+        let held = state.records.iter().filter(|(_, record)| !record.is_vacant()).filter_map(|(address, _)| if let [Segment::Machine(name)] = address.segments() { Some(name.clone()) } else { None });
+        let held = held.collect::<BTreeSet<_>>();
+        let prior = held.iter().chain(state.contents.hosts.keys()).chain(state.contents.volumes.values()).collect::<BTreeSet<_>>();
         outcomes.extend(
             prior
                 .difference(&declared)

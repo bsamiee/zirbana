@@ -1,5 +1,4 @@
-#![feature(default_field_values, map_try_insert, type_changing_struct_update)]
-#![cfg_attr(any(feature = "state", feature = "suppliers"), feature(error_reporter))]
+#![feature(default_field_values, error_reporter, map_try_insert, type_changing_struct_update)]
 #![cfg_attr(feature = "suppliers", feature(trait_alias))]
 
 // --- [MODULES] -------------------------------------------------------------------------

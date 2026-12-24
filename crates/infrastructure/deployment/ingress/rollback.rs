@@ -58,10 +58,8 @@ pub(crate) fn rollback_machines(state: &Snapshot, current: Revision, prior: Revi
 
 pub(crate) fn rollback_source(environment: &Name, state: &Snapshot, stable: Revision, active: Revision) -> Result<Revision, DeploymentError> {
     let pending = |revision| {
-        let unfinished = state
-            .journal()
-            .for_revision(revision)
-            .find(|(id, operation)| operation.outcome().is_none() && matches!(id.target, OperationTarget::Ingress { .. } | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }));
+        let unfinished =
+            state.journal().for_revision(revision).find(|(id, operation)| operation.outcome().is_none() && matches!(id.target, OperationTarget::Ingress { .. } | OperationTarget::Route(_)));
         unfinished.map_or(Ok(()), |(id, _)| {
             let machine = if let OperationTarget::Ingress { machine, .. } = &id.target { machine.name() } else { environment };
             Err(refused(machine, format!("{} requires repair before rollback", id.target)))

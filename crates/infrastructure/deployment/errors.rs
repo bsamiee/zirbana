@@ -29,7 +29,7 @@ use zirbana_monitoring::storage::WebhookError;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::PostgresError;
-use zirbana_provisioning::execution::ChangeError;
+use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
@@ -45,7 +45,6 @@ use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
 use crate::development::checkouts::CheckoutError;
-use crate::journal::{OperationAction, OperationTarget};
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
 use crate::{retirement, rollback};
@@ -130,10 +129,8 @@ pub enum DeploymentError {
     Destination { name: String, reason: String },
     #[error("{target}: {reason}")]
     Unsupported { target: Name, reason: String },
-    #[error("{target} {reason}")]
-    Resource { target: Box<OperationTarget>, reason: String },
-    #[error("{target} has not finished its {action}, as {reason}. The next `apply` continues it")]
-    Unfinished { target: Box<OperationTarget>, action: OperationAction, reason: &'static str },
+    #[error("{address} {reason}")]
+    Resource { address: Box<Address>, reason: String },
     #[error("{0}")]
     Reported(String),
     #[error("app {app} was not released, as {} did not finish", needs.iter().format(", "))]
@@ -262,7 +259,7 @@ impl DeploymentError {
         self.leaves().find_map(|leaf| match leaf {
             Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
-            Self::Store(StateFailure::Conflict { .. }) => Some((Recovery::RepairState, None)),
+            Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open | Fault::Unresolved(_), .. }) => Some((Recovery::RepairState, None)),
             Self::Retirement(error) => match error.as_ref() {
                 retirement::RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
                 retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
@@ -363,6 +360,10 @@ converted! {
     DefinitionError => |value| Self::Definition(Box::new(value)),
     DeliveryError => |value| Self::Delivery(Box::new(value)),
     DnsError => |value| AccountError::from(value).into(),
+    Failure<Address, ProviderError> => |value| match value {
+        Failure::Change(error) => error.into(),
+        Failure::Effect(error) => error.into(),
+    },
     EcosystemError => |value| BuildError::from(value).into(),
     GitHubError => |value| DeliveryError::from(value).into(),
     InvalidValue => |value| Self::from(Refusal::from(value)),

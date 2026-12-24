@@ -6,7 +6,6 @@ use std::error::Report;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -24,7 +23,6 @@ use crate::accounts::AccountError;
 use crate::host::{Host, Run};
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::provisioning::Provisioning;
 use crate::state::{Claim, Snapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +122,8 @@ impl Retirement {
                 crate::ingress::detach(project, &runtime.docker, machine, claim, self.revision).await?;
             }
         }
+        let connections = crate::machines::connections::Connections::new(&inputs.operator.host.home, project, recorded, accounts, &inputs.operator.held.names);
+        let dockers = machines.iter().map(|(machine, runtime)| (machine.clone(), runtime.docker.clone())).collect::<BTreeMap<_, _>>();
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);
@@ -142,7 +142,7 @@ impl Retirement {
                         let Some(Effect::Dns { publication: approved, records: observed }) = current else { return Err(RemovalError::Drift.into()) };
                         (publication == approved && observed.is_subset(records)).then_some(()).ok_or(RemovalError::Drift)?;
                         let proposal = proposals.remove(domain).ok_or(RemovalError::Drift)?;
-                        publication.remove((recorded, project), proposal, accounts, claim, crate::provisioning::expected(Kind::Route).unwrap_or_default()).await?;
+                        publication.remove((recorded, project), proposal, accounts, claim, crate::suppliers::expected(Kind::Route).unwrap_or_default()).await?;
                         Ok::<_, DeploymentError>(Outcome::Removed(publication.operation.clone()))
                     }
                     (OperationTarget::Machine(machine), Effect::Supervisor) => {
@@ -159,7 +159,11 @@ impl Retirement {
                         let blocked = clients || outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
                         (!blocked || current.power.is_none()).then_some(()).ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
                         let request = inputs.named.retire_machines.iter().find(|request| &request.machine == machine).ok_or(RemovalError::Drift)?;
-                        Ok(Outcome::Removed(provider::remove(request, accounts, current, &Provisioning::new(claim, self.revision, target.kind(), &CancellationToken::new())).await?))
+                        let (owned, _) = provider::owned(request, &claim.state())?;
+                        let is_same = (&owned.identity.id, &owned.identity.immutable, request.storage) == (&current.id, &current.immutable_id, current.storage);
+                        is_same.ok_or(RemovalError::Drift)?;
+                        removal.remove(machine.into(), serde_json::to_value(request)?, claim, &connections, &dockers).await?;
+                        Ok(Outcome::Removed(OperationId { revision: self.revision, target: target.clone(), action: OperationAction::Retire }))
                     }
                     (OperationTarget::Container { machine, engine, identity } | OperationTarget::Network { machine, engine, identity }, effect) => {
                         let view = machines.get(machine).ok_or(RemovalError::Drift)?;
@@ -197,18 +201,12 @@ impl Retirement {
                         claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
                         Ok(if recovered { Outcome::Recovered(id) } else { Outcome::Removed(id) })
                     }
-                    (_, Effect::Resource { resource }) => {
+                    (OperationTarget::Resource(address), Effect::Resource { resource }) => {
                         let same = matches!(current, Some(Effect::Resource { resource: found }) if found == resource || found.is_none());
                         same.ok_or(RemovalError::Drift)?;
-                        let run = &Provisioning::new(claim, self.revision, target.kind(), &CancellationToken::new());
-                        if matches!(current, Some(Effect::Resource { resource: None }))
-                            && matches!(target, OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::ManagedDatabase(_) | OperationTarget::Address(_))
-                        {
-                            let id = run.operation(target, OperationAction::Retire);
-                            run.forget(target).await?;
-                            return Ok(Outcome::Recovered(id));
-                        }
-                        Ok(Outcome::Removed(removal.remove(target, machines.values().map(|runtime| &runtime.docker), run).await?))
+                        removal.remove(address.clone(), serde_json::Value::Null, claim, &connections, &dockers).await?;
+                        let id = OperationId { revision: self.revision, target: target.clone(), action: OperationAction::Retire };
+                        Ok(if matches!(current, Some(Effect::Resource { resource: None })) { Outcome::Recovered(id) } else { Outcome::Removed(id) })
                     }
                     _ => Err(RemovalError::Drift.into()),
                 }

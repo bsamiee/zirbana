@@ -22,6 +22,7 @@ use crate::record::Record;
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Action {
+    Keep,
     Create,
     Adopt,
     Update,
@@ -129,6 +130,7 @@ pub struct Change<Address, Work = ()> {
     pub observed: Option<Value> = None,
     pub scope: Option<String> = None,
     pub protected: bool = false,
+    pub recorded: bool = true,
     pub within: Option<SignedDuration> = None,
     pub interruption: Interruption = Interruption::Unknown,
     pub data: DataEffect = DataEffect::Unknown,
@@ -273,7 +275,7 @@ impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
 
 impl<Address: Display, Work: Serialize> Display for Graph<Address, Work> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.iter().try_for_each(|change| write!(out, "{change}"))?;
+        self.iter().filter(|change| change.action != Action::Keep).try_for_each(|change| write!(out, "{change}"))?;
         writeln!(out, "total cost: {}", priced(self.cost().as_deref()))
     }
 }

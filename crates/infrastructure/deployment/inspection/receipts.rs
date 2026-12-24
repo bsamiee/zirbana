@@ -47,7 +47,7 @@ pub(super) async fn settle(project: &Project, claim: &Claim, docker: Option<&Doc
     Ok(Ok(outcome))
 }
 
-pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
+pub(super) fn recorded(id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
     match (&id.target, id.action, entry.receipts().last()) {
         (_, OperationAction::Retire, Some(NativeReceipt::Removed))
         | (OperationTarget::Artifact { .. }, OperationAction::Build, Some(NativeReceipt::Artifact { .. }))
@@ -55,17 +55,8 @@ pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) ->
         | (OperationTarget::Process { .. }, OperationAction::Apply | OperationAction::Retain, Some(NativeReceipt::Process { .. }))
         | (OperationTarget::App(_), OperationAction::Apply, Some(NativeReceipt::Workloads { .. }))
         | (OperationTarget::Backup { .. }, OperationAction::Backup, Some(NativeReceipt::Backup { .. }))
-        | (OperationTarget::Machine(_), OperationAction::Apply | OperationAction::PowerOff | OperationAction::PowerOn | OperationAction::Resize, Some(NativeReceipt::Machine { .. })) =>
-            Some(OperationOutcome::Applied),
+        | (OperationTarget::Machine(_), OperationAction::Apply, Some(NativeReceipt::Machine { .. })) => Some(OperationOutcome::Applied),
         (OperationTarget::Task { .. } | OperationTarget::Seed { .. }, OperationAction::Run, Some(NativeReceipt::Task { exit: Some(code), .. })) if *code != 0 => Some(exit_outcome(*code, None)),
-        (OperationTarget::Machine(machine), OperationAction::Adopt, Some(NativeReceipt::Machine { identity })) => {
-            let name = machine.name();
-            let retained = match state.contents.servers.get(name) {
-                Some(allocation) => allocation.operation.as_ref() == Some(id) && allocation.immutable_id.as_ref() == Some(identity),
-                None => state.contents.hosts.get(name) == Some(identity),
-            };
-            retained.then_some(OperationOutcome::Applied)
-        }
         _ => None,
     }
 }
@@ -85,8 +76,6 @@ async fn evidence(project: &Project, state: &Snapshot, docker: Option<&Docker>, 
         (OperationTarget::Task { app, process, replica }, OperationAction::Run) => task(project, state, docker, id, entry, (app, process, *replica)).await,
         (OperationTarget::Seed { app, process, .. }, OperationAction::Run) => task(project, state, docker, id, entry, (app, process, None)).await,
         (OperationTarget::Container { engine, identity, .. } | OperationTarget::Network { engine, identity, .. }, OperationAction::Retire) => retirement(docker, engine, identity, &id.target).await,
-        (OperationTarget::Machine(_), OperationAction::Create) => Ok(Evidence::Pending("the recorded provider operation or first boot is unresolved")),
-        (OperationTarget::Machine(_), OperationAction::Adopt) => Ok(Evidence::Pending("resume adoption for the recorded machine")),
         (OperationTarget::Release, _) => Ok(Evidence::Pending("the release has no recorded completion receipt")),
         (OperationTarget::App(_), _) => Ok(Evidence::Pending("run `apply` to finish the release of this app")),
         (OperationTarget::Process { .. }, _) => Ok(Evidence::Pending("resume process reconciliation for this release to record the selected native container")),

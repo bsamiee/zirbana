@@ -25,17 +25,19 @@ use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
-use zirbana::reference::Segment;
+use zirbana::reference::{Address, Segment};
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inspection::repair;
-use zirbana_deployment::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_deployment::{Cancel, DeploymentError};
+use zirbana_provisioning::execution::{ChangeError, Fault};
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::Files;
 
 use super::incus;
@@ -133,7 +135,7 @@ struct Studio {
     project: Project,
     host: Host,
     environment: Name,
-    disk: OperationTarget,
+    disk: Address,
     _peer: AbortOnDropHandle<io::Result<()>>,
     _home: TempDir,
 }
@@ -166,7 +168,7 @@ impl Studio {
         let endpoint = Arc::clone(&incus);
         let project = Self::project(home.path(), "20GiB")?;
         let peer = incus::serve(&home.path().join("incus.socket"), move |method, uri, body| endpoint.lock().unwrap_or_else(PoisonError::into_inner).answer(method, uri, body))?;
-        Ok(Self { incus, project, host, environment: literal!(Name, "production"), disk: OperationTarget::Disk(literal!(Name, "data")), _peer: peer, _home: home })
+        Ok(Self { incus, project, host, environment: literal!(Name, "production"), disk: Segment::Disk(literal!(Name, "data")).into(), _peer: peer, _home: home })
     }
 
     fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -178,7 +180,7 @@ impl Studio {
         Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()).with_cancellation(token), None)).await
     }
 
-    async fn interrupt(&self, lookup: fn(&mut Incus) -> &mut Reply) -> Result<(OperationId, Operation), Box<dyn Error>> {
+    async fn interrupt(&self, lookup: fn(&mut Incus) -> &mut Reply) -> Result<Request<Address>, Box<dyn Error>> {
         let reached = Arc::new(Notify::new());
         *lookup(&mut self.peer()) = Reply::Held(Arc::clone(&reached));
         let stop = CancellationToken::new();
@@ -194,9 +196,9 @@ impl Studio {
         Ok(recorded)
     }
 
-    async fn repair(&self) -> Result<Vec<(OperationId, Result<OperationOutcome, String>)>, DeploymentError> {
+    async fn repair(&self) -> Result<Vec<(Address, Result<(), String>)>, DeploymentError> {
         let report = repair(&Run::new("state repair", Timestamp::now()), self.project.document(), &self.host, &self.environment, Some(&literal!(Name, "web"))).await?;
-        Ok(report.operations)
+        Ok(report.resources.into_iter().collect())
     }
 
     async fn state(&self) -> Result<Snapshot, Box<dyn Error>> {
@@ -204,58 +206,64 @@ impl Studio {
         Ok(store.read(&self.environment).await?)
     }
 
-    async fn recorded(&self) -> Result<(OperationId, Operation), Box<dyn Error>> {
-        let state = self.state().await?;
-        let (id, operation) = state.journal().latest_where(&self.disk, |_, _| true).ok_or("missing disk request")?;
-        Ok((id.clone(), operation.clone()))
+    async fn recorded(&self) -> Result<Request<Address>, Box<dyn Error>> {
+        let Record { standing, latest } = self.state().await?.record(&self.disk).cloned().ok_or("missing disk request")?;
+        Ok(latest.or(standing).ok_or("missing disk request")?)
     }
 
-    async fn settled(&self, id: &OperationId) -> Result<Operation, Box<dyn Error>> { Ok(self.state().await?.journal().require(id)?.clone()) }
-
-    async fn pending(&self, id: &OperationId, request: &Operation) -> Result<(), Box<dyn Error>> {
-        assert_matches!(self.repair().await?.as_slice(), [(reported, Err(_))] if reported == id, "{id}");
-        let (recorded, operation) = self.recorded().await?;
-        assert_eq!((&recorded, &operation), (id, request), "repair must keep {id} open");
-        assert_eq!(self.peer().writes.len(), 1, "repair can only observe {id}");
+    async fn pending(&self, request: &Request<Address>) -> Result<(), Box<dyn Error>> {
+        assert_matches!(self.repair().await?.as_slice(), [(reported, Err(_))] if *reported == self.disk, "{}", self.disk);
+        assert_same(&self.recorded().await?, request)?;
+        assert_eq!(self.peer().writes.len(), 1, "repair can only observe {}", request.id);
         Ok(())
     }
 
-    async fn lost_reply(&self) -> Result<(OperationId, Operation, Volume), Box<dyn Error>> {
+    async fn lost_reply(&self) -> Result<(Request<Address>, Volume), Box<dyn Error>> {
         unconfirmed(self.apply(&self.project).await, &self.disk)?;
         self.order().await
     }
 
-    async fn order(&self) -> Result<(OperationId, Operation, Volume), Box<dyn Error>> {
-        let (id, operation) = self.recorded().await?;
+    async fn order(&self) -> Result<(Request<Address>, Volume), Box<dyn Error>> {
+        let request = self.recorded().await?;
         let mut peer = self.peer();
         let volume = match peer.writes.as_slice() {
             [(Method::POST, at, body)] if at == format!("{VOLUMES}?project=studio").as_str() => Ok(read::<Volume>(body)?),
             writes => Err(format!("expected one volume order, got {writes:?}")),
         }?;
-        assert_eq!((id.action, operation.outcome(), volume.config.owner), (OperationAction::Create, None, operation.request()), "pending order for {}", volume.name);
-        assert_eq!(mem::take(&mut peer.sought), BTreeSet::from([volume.name.clone()]), "request {} looks for the disk it orders", operation.request());
-        Ok((id, operation, volume))
+        assert_eq!((request.action, request.outcome.is_none(), volume.config.owner), (Action::Create, true, request.id), "pending order for {}", volume.name);
+        assert_eq!(mem::take(&mut peer.sought), BTreeSet::from([volume.name.clone()]), "request {} looks for the disk it orders", request.id);
+        Ok((request, volume))
     }
 }
 
 #[track_caller]
-fn failure(result: Result<Applied, DeploymentError>, target: &OperationTarget) -> Result<DeploymentError, Box<dyn Error>> {
-    let address = match target {
-        OperationTarget::Disk(name) => Segment::Disk(name.clone()),
-        OperationTarget::Snapshot(name) => Segment::Snapshot(name.clone()),
-        _ => return Err(format!("{target} is neither a disk nor a snapshot").into()),
-    };
-    let expected = Subject::Declared(address.into());
+fn assert_same(recorded: &Request<Address>, expected: &Request<Address>) -> Result<(), serde_json::Error> {
+    assert_eq!(serde_json::to_value(recorded)?, serde_json::to_value(expected)?, "request {} stays as it was recorded", expected.id);
+    Ok(())
+}
+
+#[track_caller]
+fn refusal(result: Result<Applied, DeploymentError>, target: &Address) -> Result<DeploymentError, Box<dyn Error>> {
+    let expected = Subject::Declared(target.clone());
     let found = result?.outcome.failures.into_iter().find_map(|failure| match failure {
         DeploymentError::At { subject, source } if subject == expected => Some(*source),
+        DeploymentError::Change(error) if error.address == *target => Some(error.into()),
         _ => None,
     });
     found.ok_or_else(|| format!("expected a failure for {target}").into())
 }
 
 #[track_caller]
-fn unconfirmed(result: Result<Applied, DeploymentError>, target: &OperationTarget) -> Result<(), Box<dyn Error>> {
-    assert_matches!(failure(result, target)?, DeploymentError::Account(AccountError::Provider(ProviderError::Unconfirmed(_))), "{target}");
+fn failure(result: Result<Applied, DeploymentError>, target: &Address) -> Result<ChangeError<Address>, Box<dyn Error>> {
+    match refusal(result, target)? {
+        DeploymentError::Change(error) => Ok(error),
+        error => Err(error.into()),
+    }
+}
+
+#[track_caller]
+fn unconfirmed(result: Result<Applied, DeploymentError>, target: &Address) -> Result<(), Box<dyn Error>> {
+    assert_matches!(refusal(result, target)?, DeploymentError::Account(AccountError::Provider(ProviderError::Unconfirmed(_))), "{target}");
     Ok(())
 }
 
@@ -269,39 +277,34 @@ async fn a_corrected_plan_replaces_an_order_that_was_never_sent() -> Result<(), 
     }
 
     let mut studio = Studio::new()?;
-    let (id, prepared) = studio.interrupt(|peer| &mut peer.volume).await?;
-    assert_eq!((id.action, prepared.outcome()), (OperationAction::Create, None));
-    assert_eq!(studio.peer().writes, [], "request {} has not left the controller", prepared.request());
+    let prepared = studio.interrupt(|peer| &mut peer.volume).await?;
+    assert_eq!((prepared.action, prepared.receipt.is_none(), prepared.outcome.is_none()), (Action::Create, true, true));
+    assert_eq!(studio.peer().writes, [], "request {} has not left the controller", prepared.id);
 
     let interrupted = mem::take(&mut *studio.peer());
     assert_eq!(interrupted.writes, []);
     let original = mem::replace(&mut studio.project, Studio::project(&studio.host.home, "37GiB")?);
     unconfirmed(studio.apply(&studio.project).await, &studio.disk)?;
-    let planned = format!("volume-{}", prepared.request().simple());
-    assert!(studio.peer().sought.remove(&planned), "the plan looks for {planned} while its request is open");
-    let (replacement, sent, disk) = studio.order().await?;
-    assert_ne!((&replacement, sent.request()), (&id, prepared.request()), "the corrected plan has a request of its own");
+    let (sent, disk) = studio.order().await?;
+    assert_ne!(sent.id, prepared.id, "the corrected plan has a request of its own");
     assert_eq!((disk.content_type.as_str(), disk.config.size.parse::<ByteSize>()?), ("block", ByteSize::gib(37)));
-    let replaced = studio.settled(&id).await?;
-    assert_eq!((replaced.request(), replaced.receipts()), (prepared.request(), prepared.receipts()), "the first request keeps its ID and intent");
-    assert_matches!(replaced.outcome(), Some(OperationOutcome::Rejected { .. }));
 
     let reverted = studio.apply(&original).await;
-    assert_matches!(failure(reverted, &studio.disk)?, DeploymentError::Resource { .. });
-    assert_eq!(studio.recorded().await?, (replacement.clone(), sent.clone()), "a sent order holds against another plan");
-    assert_eq!(studio.peer().writes.len(), 1);
+    assert_matches!(failure(reverted, &studio.disk)?, ChangeError { fault: Fault::Open, .. });
+    assert_same(&studio.recorded().await?, &sent)?;
+    assert_eq!(studio.peer().writes.len(), 1, "a sent order holds against another plan");
 
     studio.peer().volume = disk.visible(CREATED);
-    assert_eq!(studio.repair().await?, [(replacement, Ok(OperationOutcome::Applied))]);
+    assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
     unconfirmed(studio.apply(&Studio::project(&studio.host.home, "53GiB")?).await, &studio.disk)?;
-    let (growth, growing) = studio.recorded().await?;
-    assert_eq!((growth.action, growing.outcome()), (OperationAction::Grow, None));
+    let growing = studio.recorded().await?;
+    assert_eq!((growing.action, growing.outcome.is_none()), (Action::Update, true));
     let peer = studio.peer();
     let resized = match peer.writes.as_slice() {
         [_, (Method::PUT, at, body)] if at == format!("{VOLUMES}/{}?project=studio", disk.name).as_str() => Ok(read::<Resize>(body)?.config),
         writes => Err(format!("expected a resize on {}, got {writes:?}", disk.name)),
     }?;
-    assert_eq!((resized.owner, resized.size.parse::<ByteSize>()?), (sent.request(), ByteSize::gib(53)));
+    assert_eq!((resized.owner, resized.size.parse::<ByteSize>()?), (sent.id, ByteSize::gib(53)));
     Ok(())
 }
 
@@ -312,40 +315,37 @@ async fn a_corrected_plan_replaces_an_order_that_was_never_sent() -> Result<(), 
 #[tokio::test]
 async fn repair_keeps_the_original_request_open_without_its_disk(#[case] listing: fn(Volume) -> Reply) -> Result<(), Box<dyn Error>> {
     let studio = Studio::new()?;
-    let (id, pending, disk) = studio.lost_reply().await?;
+    let (pending, disk) = studio.lost_reply().await?;
     let ordered = BTreeSet::from([disk.name.clone()]);
     studio.peer().volume = listing(disk);
-    studio.pending(&id, &pending).await?;
-    assert_eq!(studio.peer().sought, ordered, "repair of {id} reads its own disk");
+    studio.pending(&pending).await?;
+    assert_eq!(studio.peer().sought, ordered, "repair of {} reads its own disk", pending.id);
     Ok(())
 }
 
 #[tokio::test]
 async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn Error>> {
     let studio = Studio::new()?;
-    let (id, pending, disk) = studio.lost_reply().await?;
-    let retry = studio.apply(&studio.project).await;
-    assert_eq!(studio.peer().writes.len(), 1, "an absent disk with a lost reply cannot be ordered again");
-    assert_matches!(failure(retry, &studio.disk)?, DeploymentError::Resource { .. });
-    assert_eq!(studio.recorded().await?, (id.clone(), pending.clone()));
+    let (pending, disk) = studio.lost_reply().await?;
+    unconfirmed(studio.apply(&studio.project).await, &studio.disk)?;
+    assert_matches!(studio.peer().writes.as_slice(), [first, second] if first == second, "the same request and name go out again, so its supplier can hold one disk at most");
+    assert_eq!(studio.recorded().await?.id, pending.id);
 
     studio.peer().volume = disk.visible(CREATED);
-    assert_eq!(studio.repair().await?, [(id.clone(), Ok(OperationOutcome::Applied))]);
-    let (recorded, recovered) = studio.recorded().await?;
-    assert_eq!((recorded, recovered.request(), recovered.outcome()), (id, pending.request(), Some(&OperationOutcome::Applied)));
+    assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
+    let recovered = studio.recorded().await?;
+    assert_eq!((recovered.id, matches!(recovered.outcome, Some(Ok(_)))), (pending.id, true));
 
     studio.peer().volume = disk.visible(CREATED + SignedDuration::from_secs(1));
     let changed = studio.apply(&studio.project).await?;
     assert!(changed.plan.partial(), "the plan names the disk with another identity");
-    failure(Ok(changed), &studio.disk)?;
-    assert_eq!(studio.peer().writes.len(), 1, "the replacement cannot supply the requested snapshot");
+    assert_matches!(refusal(Ok(changed), &studio.disk)?, DeploymentError::Reported(_));
+    assert_eq!(studio.peer().writes.len(), 2, "the replacement cannot supply the requested snapshot");
 
     studio.peer().volume = disk.visible(CREATED);
-    let snapshot = OperationTarget::Snapshot(literal!(Name, "first"));
+    let snapshot = Segment::Snapshot(literal!(Name, "first")).into();
     unconfirmed(studio.apply(&studio.project).await, &snapshot)?;
-    let repeated = studio.apply(&studio.project).await;
-    assert_matches!(studio.peer().writes.as_slice(), [_, (Method::POST, at, _)] if at == format!("{VOLUMES}/{}/snapshots?project=studio", disk.name).as_str());
-    assert_matches!(failure(repeated, &snapshot)?, DeploymentError::Resource { .. });
+    assert_matches!(studio.peer().writes.as_slice(), [_, _, (Method::POST, at, _)] if at == format!("{VOLUMES}/{}/snapshots?project=studio", disk.name).as_str());
     Ok(())
 }
 
@@ -355,23 +355,23 @@ async fn a_visible_disk_waits_for_its_own_operation_to_finish() -> Result<(), Bo
     let operation = uuid!("fa34a914-5f6d-48ab-9ec1-23ad3ab879e5");
     studio.peer().operation = Some(operation);
     let polling = studio.interrupt(|peer| &mut peer.status).await?;
-    let (id, pending, disk) = studio.order().await?;
-    assert_eq!(polling, (id.clone(), pending.clone()), "the receipt survives interruption at the first poll");
+    let (pending, disk) = studio.order().await?;
+    assert_same(&polling, &pending)?;
 
     studio.peer().volume = disk.visible(CREATED);
-    studio.peer().status = Reply::status(pending.request(), 200);
-    let mismatch = failure(studio.apply(&studio.project).await, &studio.disk)?;
-    assert_matches!(mismatch, DeploymentError::Account(AccountError::Provider(ProviderError::Sdk { provider: Provider::Incus, .. })), "request {} is not operation {operation}", pending.request());
-    assert_eq!(studio.recorded().await?, (id.clone(), pending.clone()));
+    studio.peer().status = Reply::status(pending.id, 200);
+    let mismatch = refusal(studio.apply(&studio.project).await, &studio.disk)?;
+    assert_matches!(mismatch, DeploymentError::Account(AccountError::Provider(ProviderError::Sdk { provider: Provider::Incus, .. })), "request {} is not operation {operation}", pending.id);
+    assert_same(&studio.recorded().await?, &pending)?;
 
     studio.peer().status = Reply::status(operation, 103);
-    studio.pending(&id, &pending).await?;
+    studio.pending(&pending).await?;
 
     studio.peer().status = Reply::status(operation, 200);
     studio.peer().volume = Reply::Absent;
-    studio.pending(&id, &pending).await?;
+    studio.pending(&pending).await?;
     studio.peer().volume = disk.visible(CREATED);
-    assert_eq!(studio.repair().await?, [(id, Ok(OperationOutcome::Applied))]);
+    assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
     assert_eq!(studio.peer().writes.len(), 1);
     Ok(())
 }

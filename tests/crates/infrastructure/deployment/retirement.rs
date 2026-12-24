@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
@@ -18,16 +18,17 @@ use zirbana::machine::{Capacity, Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::incus::{Endpoint, Machine};
-use zirbana::reference::Id;
+use zirbana::reference::{Address, Id};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use zirbana_deployment::record::Allocation;
+use zirbana_deployment::journal::OperationTarget;
 use zirbana_deployment::retirement::report::{self, Outcome, Retained};
 use zirbana_deployment::retirement::{self, Applied, Selection};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
-use zirbana_state::records::Revision;
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::{Files, Holder};
 
 use crate::incus::{found, refused, serve, submitted};
@@ -130,22 +131,24 @@ impl Fleet {
         let owner = claim
             .update(|state| {
                 let mut record = |Retirement { machine, capacity, provider_id, .. }: &Retirement, immutable: Uuid| {
-                    let created = OperationId { revision: Revision::new(started), target: OperationTarget::Machine(machine.clone()), action: OperationAction::Create };
-                    let request = state.journal_mut().intend(&created, started, Some(machine.clone()))?;
-                    state.journal_mut().complete(&created, NativeReceipt::Machine { identity: immutable.to_string() }, started)?;
-                    let allocation = Allocation {
-                        request: request.to_string(),
-                        launch: None,
-                        dispatch: None,
-                        id: Some(provider_id.clone()),
-                        immutable_id: Some(immutable.to_string()),
-                        scope: Some(serde_json::to_value(capacity.provider_scope())?),
-                        operation: Some(created),
-                        submission: None,
+                    let id = Uuid::new_v4();
+                    let outputs = Outputs::default().with("object", &json!({"identity": {"id": provider_id, "immutable": immutable}, "owner": id}))?.with("scope", &capacity.provider_scope())?;
+                    let created = Request {
+                        id,
+                        at: started,
+                        action: Action::Create,
+                        work: Value::Null,
+                        inputs: Outputs::default(),
+                        dependencies: BTreeSet::new(),
+                        scope: None,
+                        protected: false,
+                        basis: None,
+                        receipt: None,
+                        outcome: Some(Ok(outputs)),
                     };
-                    state.contents.servers.insert(machine.name().clone(), allocation);
+                    state.records.insert(machine.into(), Record { standing: Some(created), latest: None });
                     state.contents.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
-                    Ok::<_, Box<dyn Error>>(request)
+                    Ok::<_, Box<dyn Error>>(id)
                 };
                 record(&spare, uuid!("91c3e6da-08f5-4b72-8a1d-5b0e47f2c96a"))?;
                 record(&worker, ORIGINAL)
@@ -179,13 +182,13 @@ impl Fleet {
 }
 
 #[track_caller]
-fn assert_report(outcomes: &[Outcome], completed: Option<&OperationId>, unavailable: &[&str]) {
+fn assert_report(outcomes: &[Outcome], completed: Option<&OperationTarget>, unavailable: &[&str]) {
     let (blocked, settled): (BTreeSet<&str>, Vec<_>) = outcomes
         .iter()
         .filter(|outcome| !matches!(outcome, Outcome::Retained { machine, resource: Retained::Machine } if unavailable.contains(&machine.as_ref())))
         .partition_map(|outcome| match outcome {
             Outcome::Unavailable { location: report::Location::Machine(machine), .. } => Either::Left(machine.as_ref()),
-            Outcome::Removed(id) | Outcome::Recovered(id) => Either::Right(Some(id)),
+            Outcome::Removed(id) | Outcome::Recovered(id) => Either::Right(Some(&id.target)),
             _ => Either::Right(None),
         });
     assert_eq!((settled, blocked), (completed.map(Some).into_iter().collect(), unavailable.iter().copied().collect()), "{outcomes:?}");
@@ -206,7 +209,8 @@ async fn only_confirmed_instance_absence_completes_the_original_delete(#[case] r
     assert_report(&fleet.apply(&fleet.plan(&first).await?, &first).await?.outcomes, None, &["worker", "spare"]);
     assert_eq!(fleet.peer().polled, receipt, "the issued operation expired while the instance was unreadable");
     let pending = fleet.state().await?;
-    let (id, request) = pending.journal().unsettled_for(&OperationTarget::Machine(worker.clone()), OperationAction::Retire).ok_or("missing pending retirement")?;
+    let (address, target) = (Address::from(&worker), OperationTarget::Machine(worker.clone()));
+    let request = pending.record(&address).and_then(Record::open).ok_or("missing pending retirement")?;
 
     let second = fleet.checkout("second")?;
     fleet.peer().instance = unknown;
@@ -221,15 +225,11 @@ async fn only_confirmed_instance_absence_completes_the_original_delete(#[case] r
     assert_eq!(fleet.state().await?.basis()?, pending.basis()?, "{unknown:?} preserves the pending request and ownership");
 
     fleet.peer().instance = Instance::Missing;
-    assert_report(&fleet.apply(&reviewed, &second).await?.outcomes, Some(id), &["spare"]);
+    assert_report(&fleet.apply(&reviewed, &second).await?.outcomes, Some(&target), &["spare"]);
     let after = fleet.state().await?;
-    let removal = after.journal().require(id)?;
-    assert_eq!(
-        (removal.request(), removal.machine(), removal.outcome(), removal.receipts().split_last()),
-        (request.request(), Some(&worker), Some(&OperationOutcome::Applied), Some((&NativeReceipt::Removed, request.receipts()))),
-        "the original request gains its removal"
-    );
-    owned.servers.remove(worker.name());
+    let removal = after.record(&address).ok_or("missing retirement")?;
+    let settled = removal.latest.as_ref().map(|latest| (latest.id, latest.action, matches!(latest.outcome, Some(Ok(_)))));
+    assert_eq!((removal.standing.is_none(), settled), (true, Some((request.id, Action::Remove, true))), "the original request gains its removal");
     owned.hosts.remove(worker.name());
     assert_eq!(serde_json::to_value(&after.contents)?, serde_json::to_value(&owned)?, "only the worker loses its server and host key");
     assert_report(fleet.plan(&second).await?.outcomes(), None, &["spare"]);

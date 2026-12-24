@@ -1,7 +1,6 @@
 use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
-use core::task::Poll;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -18,7 +17,7 @@ use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Lookup, Observation, Recorded, Scope, Supplier};
 use zirbana_managed_databases::offers::Offer;
@@ -31,14 +30,16 @@ use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
 use zirbana_postgres::{DatabaseSpec, Endpoints};
+use zirbana_provisioning::execution::{Outputs, Step};
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::journal::{OperationAction, OperationId, OperationTarget};
-use crate::provisioning::{Allocation, Provisioning, Steps, allocation, dispatched, intent, origin, refused, requested};
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest};
-use crate::state::{Claim, Snapshot};
+use crate::state::{Claim, Snapshot, object};
+use crate::storage::refused;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -65,63 +66,26 @@ impl Configuration {
             .ok_or_else(|| DeploymentError::Destination { name: self.resource.clone(), reason: format!("the current account differs from the recorded team {}", self.account) })
     }
 
-    async fn read(&self, servers: &dyn Supplier<Server>, target: &OperationTarget, lookup: Lookup<'_>, owner: Uuid) -> Result<Option<Observation<Server>>, DeploymentError> {
-        let found = servers.read(lookup).await?;
-        let is_held = found.as_ref().is_none_or(|server| servers.owns(server, Some(owner)) && self.runs(server));
-        is_held.then_some(found).ok_or_else(|| refused(target, "differs from its recorded owner or engine version"))
-    }
-
-    async fn recorded(&self, servers: &dyn Supplier<Server>, target: &OperationTarget, held: &Allocation) -> Result<Option<Observation<Server>>, DeploymentError> {
-        let found = self.read(servers, target, held.lookup(), held.owner).await?;
-        held.check(target, found.as_ref())?;
-        Ok(found)
+    async fn recorded(&self, servers: &dyn Supplier<Server>, address: &Address, held: &Recorded) -> Result<Observation<Server>, DeploymentError> {
+        let found = servers.require(held).await?;
+        self.runs(&found).then_some(found).ok_or_else(|| refused(address, "runs a different engine version from the recorded one"))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Change {
-    intent: Request,
-    action: OperationAction,
-    attempt: Option<Attempt>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    configuration: Configuration,
-    owner: Option<Uuid>,
-    observed: Option<Observation<Server>>,
-}
-
-impl Request {
-    fn matches(&self, other: &Self) -> bool { self.configuration == other.configuration && self.owner == other.owner && self.observes(other.observed.as_ref()) }
-
-    fn observes(&self, current: Option<&Observation<Server>>) -> bool {
-        match (self.observed.as_ref(), current) {
-            (Some(expected), Some(live)) => is_unchanged(expected, live),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Attempt {
-    sequence: NonZero<usize>,
-    request: Uuid,
-    action: OperationAction,
-    intent: Request,
-    dispatched: bool,
-    pending: bool,
+    pub(crate) configuration: Configuration,
+    held: Option<Recorded>,
+    pub(crate) observed: Option<Observation<Server>>,
+    pub(crate) action: Action,
 }
 
 impl core::fmt::Display for Change {
     fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let Configuration { account, provider, major, .. } = &self.intent.configuration;
+        let Configuration { account, provider, major, .. } = &self.configuration;
         write!(out, "{} PostgreSQL {major} in {} on team {account}", self.action, provider.region)?;
-        if let Some(server) = &self.intent.observed {
+        if let Some(server) = &self.observed {
             write!(out, " from {} ({})", server.observed.capacity.as_ref().map_or("unknown size", |held| &held.size), server.identity.id)?;
         }
         write!(out, " to {}", provider.size)
@@ -129,10 +93,6 @@ impl core::fmt::Display for Change {
 }
 
 impl Change {
-    pub(crate) const fn configuration(&self) -> &Configuration { &self.intent.configuration }
-
-    pub(crate) const fn is_order(&self) -> bool { !matches!(self.action, OperationAction::Retain) }
-
     pub(crate) async fn observe(
         backend: &Name,
         environment: &Name,
@@ -141,195 +101,64 @@ impl Change {
         accounts: &Accounts,
         state: &Snapshot,
     ) -> Result<Self, DeploymentError> {
-        let name = instance.name();
-        let target = OperationTarget::ManagedDatabase(name.clone());
+        let (name, address) = (instance.name(), server_of(instance.name()));
         let resource = format!("db-{}", hex::encode(&hmac_sha256::Hash::hash(format!("{backend}/{environment}/{name}").as_bytes())[..12]));
         let major = instance.placed.major.ok_or_else(|| refuse(name, "no supported PostgreSQL major was resolved"))?;
         let team = accounts.database_account(&resource, provider)?;
         let servers: &dyn Supplier<Server> = &team;
         let account = team.account().await?.ok_or_else(|| refuse(name, "no team ID was returned for the managed database account"))?;
-        if configuration(state, &target)?.is_some_and(|prior| prior.account != account) {
+        if configuration(state, &address)?.is_some_and(|prior| prior.account != account) {
             return Err(refuse(name, "changing the managed database account requires a data transfer"));
         }
         let configuration = Configuration { resource, account, provider: provider.clone(), major };
-        let recorded = state
-            .journal()
-            .current(&target)
-            .map(|(id, entry)| {
-                matches!(id.action, OperationAction::Create | OperationAction::Resize).ok_or_else(|| refused(&target, "has a conflicting operation"))?;
-                let request = requested::<Request>(entry)?.ok_or_else(|| refused(&target, "has no recorded database request"))?;
-                Ok::<_, DeploymentError>(Attempt {
-                    sequence: entry.sequence(),
-                    request: entry.request(),
-                    action: id.action,
-                    intent: request,
-                    dispatched: dispatched(entry)?,
-                    pending: entry.outcome().is_none(),
-                })
-            })
-            .transpose()?;
-        let pending = recorded.as_ref().filter(|attempt| attempt.pending);
-        if pending.is_some_and(|attempt| attempt.intent.configuration != configuration) {
-            return Err(refused(&target, "has a pending operation with different settings"));
-        }
-        let held = allocation(state, &target)?;
-        let owner = held.as_ref().map(|held| held.owner);
+        let is_sent = state.record(&address).and_then(Record::open).is_some_and(|request| request.receipt.is_some());
+        let held = state.held(&address)?;
         let observed = match &held {
-            Some(held) => configuration.recorded(servers, &target, held).await?,
+            Some(held) => Some(configuration.recorded(servers, &address, held).await?),
+            None if is_sent => None,
             None => {
-                if servers.discover().try_any(|server| ready(server.name.as_ref() == Some(&configuration.resource))).await? {
-                    return Err(refused(&target, "already exists without a recorded owner"));
-                }
+                let is_taken = servers.discover().try_any(|server| ready(server.name.as_ref() == Some(&configuration.resource))).await?;
+                (!is_taken).ok_or_else(|| refused(&address, "already exists without a recorded owner"))?;
                 None
             }
         };
-        if pending.is_some_and(|attempt| !attempt.dispatched && !attempt.intent.observes(observed.as_ref())) {
-            return Err(refused(&target, "changed before dispatching its recorded operation"));
-        }
-        let action = match (pending, &observed, owner) {
-            (Some(attempt), _, _) => attempt.action,
-            (None, None, None) => OperationAction::Create,
-            (None, None, Some(_)) => return Err(refused(&target, "has no matching database cluster")),
-            (None, Some(server), _) if !server.ready => return Err(refused(&target, "is not ready for a change")),
-            (None, Some(server), _) if configuration.is_sized(server) => OperationAction::Retain,
-            (None, Some(_), _) => OperationAction::Resize,
+        let action = match &observed {
+            None if !is_sent && let Some((owner, extension)) = extension(instance) => {
+                let reason =
+                    format!("the DigitalOcean offer does not establish whether PostgreSQL {major} supplies `{extension}` for {owner}. Use a server with a known extension catalog before ordering");
+                return Err(refuse(name, reason));
+            }
+            None => Action::Create,
+            Some(_) if is_sent => Action::Update,
+            Some(server) if !server.ready => return Err(refused(&address, "is not ready for a change")),
+            Some(server) if configuration.is_sized(server) => Action::Keep,
+            Some(_) => Action::Update,
         };
-        let change = Self { intent: Request { configuration, owner, observed }, action, attempt: recorded };
-        change.require_offer(instance)?;
-        Ok(change)
-    }
-
-    fn require_offer(&self, instance: &Instance<InstancePlacement>) -> Result<(), DeploymentError> {
-        if self.action != OperationAction::Create || self.attempt.as_ref().is_some_and(|attempt| attempt.pending && attempt.dispatched) {
-            return Ok(());
-        }
-        let requested = instance.shares.iter().find_map(|share| match &share.kind {
-            ShareKind::Database { extensions, .. } => extensions.first().map(|extension| (&share.owner, extension)),
-            _ => None,
-        });
-        match requested {
-            Some((owner, extension)) => Err(refuse(
-                instance.name(),
-                format!(
-                    "the DigitalOcean offer does not establish whether PostgreSQL {} supplies `{extension}` for {owner}. Use a server with a known extension catalog before ordering",
-                    self.intent.configuration.major,
-                ),
-            )),
-            None => Ok(()),
-        }
+        Ok(Self { configuration, held, observed, action })
     }
 
     pub(crate) fn accepts(&self, current: &Self, resuming: bool) -> bool {
-        if self.action == current.action && self.attempt == current.attempt && self.intent.matches(&current.intent) {
-            return true;
-        }
-        if !resuming || self.intent.configuration != current.intent.configuration {
-            return false;
-        }
-        let Some(attempt) = &current.attempt else { return false };
-        let follows = self.attempt.as_ref().is_none_or(|previous| attempt.sequence > previous.sequence) && attempt.intent.matches(&self.intent);
-        let continued = self.attempt.as_ref().is_some_and(|previous| previous.pending && attempt.request == previous.request && attempt.intent == previous.intent);
-        if attempt.action != self.action || !(follows || continued) || !attempt.pending && current.action != OperationAction::Retain {
-            return false;
-        }
-        let owner = self.intent.owner.unwrap_or(attempt.request);
-        if current.intent.owner != Some(owner) {
-            return false;
-        }
-        let desired = &self.intent.configuration;
-        let waiting_or_ready = |server: &Observation<Server>| desired.runs(server) && (!server.ready || desired.is_sized(server));
-        match (&self.intent.observed, &current.intent.observed) {
-            (None, None) => self.action == OperationAction::Create && current.action == OperationAction::Create,
-            (None, Some(server)) => self.action == OperationAction::Create && attempt.dispatched && waiting_or_ready(server),
-            (Some(prior), Some(server)) => is_unchanged(prior, server) || attempt.dispatched && prior.identity == server.identity && waiting_or_ready(server),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn requires_revision(&self, applied: OperationAction) -> bool {
-        self.action == applied && matches!(applied, OperationAction::Create | OperationAction::Resize) && self.attempt.as_ref().is_none_or(|attempt| !attempt.pending)
+        let is_unchanged = (self.action, &self.held) == (current.action, &current.held)
+            && match (&self.observed, &current.observed) {
+                (Some(expected), Some(live)) => is_unchanged(expected, live),
+                (expected, live) => expected.is_none() && live.is_none(),
+            };
+        let is_continued = resuming && self.held.as_ref().is_none_or(|held| current.held.as_ref() == Some(held));
+        self.configuration == current.configuration && (is_unchanged || is_continued)
     }
 }
 
 struct Cluster<'cluster> {
     name: &'cluster Name,
-    configuration: &'cluster Configuration,
     team: &'cluster Team,
 }
 
 impl Cluster<'_> {
-    async fn change(&self, run: &Provisioning<'_>, id: &OperationId, plan: &Request) -> Result<Option<Observation<Server>>, DeploymentError> {
-        let (configuration, servers) = (self.configuration, self.team as &dyn Supplier<Server>);
-        let (version, capacity) = (configuration.major.to_string(), configuration.capacity());
-        if id.action == OperationAction::Resize && allocation(&run.state(), &id.target)?.is_none_or(|held| Some(held.owner) != plan.owner) {
-            return Err(refused(&id.target, "changed owner before dispatching the resize"));
-        }
-        let settings = serde_json::to_value(plan)?;
-        let request = run.prepare(id, settings.clone()).await?;
-        let owner = plan.owner.unwrap_or(request);
-        let steps = Steps::of(
-            async |lookup| match lookup {
-                Some(Lookup::Id(cluster)) => configuration.read(servers, &id.target, Lookup::Id(cluster), owner).await,
-                Some(Lookup::Owner(_)) => configuration.read(servers, &id.target, Lookup::Owner(owner), owner).await,
-                None => Ok(None),
-            },
-            |found: Option<&Observation<Server>>, _| found.is_some_and(|server| server.ready && configuration.is_sized(server)),
-            async |found: Option<&Observation<Server>>, token| match (id.action, found) {
-                (OperationAction::Create, None) => {
-                    let sources = BTreeSet::new();
-                    let wanted = servers::Request {
-                        name: &configuration.resource,
-                        engine: Engine::Postgres,
-                        version: Some(&version),
-                        capacity: &capacity,
-                        network: None,
-                        sources: &sources,
-                        administrator: None,
-                        restore: None,
-                    };
-                    Ok(servers.create(wanted, token).await?)
-                }
-                (OperationAction::Resize, Some(server)) => {
-                    let held = Recorded { identity: server.identity.clone(), owner: Some(owner) };
-                    Ok(servers.change(&held, &servers::Change::Resize(&capacity), token).await?)
-                }
-                _ => Err(refused(&id.target, "has no matching database for this operation")),
-            },
-            async |operation| servers.status(operation).await,
-        );
-        let precondition = |found: Option<&Observation<Server>>| {
-            (plan.observes(found) && found.is_none_or(|server| server.ready)).ok_or_else(|| refused(&id.target, "changed identity, version or capacity before dispatch"))
-        };
-        match run.converge_checked(id, Steps { intent: settings, ..steps }, Some(precondition)).await? {
-            Poll::Ready(server) => Ok(server),
-            Poll::Pending => Ok(None),
-        }
-    }
-
-    async fn acquire(&self, run: &Provisioning<'_>, change: &Change) -> Result<(Observation<Server>, Uuid), DeploymentError> {
-        let target = OperationTarget::ManagedDatabase(self.name.clone());
-        if change.action == OperationAction::Retain {
-            let held = allocation(&run.state(), &target)?.ok_or_else(|| refused(&target, "has no recorded database allocation"))?;
-            let live = self.configuration.recorded(self.team, &target, &held).await?;
-            let server = live
-                .filter(|server| change.intent.observes(Some(server)) && Some(held.owner) == change.intent.owner)
-                .ok_or_else(|| refused(&target, "changed owner, identity or capacity before applying"))?;
-            return Ok((server, held.owner));
-        }
-        let id = run.operation(&target, change.action);
-        let plan = intent::<Request>(&run.state(), &id)?.unwrap_or_else(|| change.intent.clone());
-        (plan.configuration == change.intent.configuration).ok_or_else(|| refused(&target, "has an operation with different settings"))?;
-        let server = self.change(run, &id, &plan).await?.ok_or_else(|| refused(&target, "has not finished provisioning"))?;
-        let state = run.state();
-        let (_, entry) = origin(&state, &target).ok_or_else(|| refused(&target, "has no recorded creation request"))?;
-        Ok((server, entry.request()))
-    }
-
     async fn share(
         &self,
         instance: &Instance<InstancePlacement>,
         cluster: &Observation<Server>,
-        attempt: Uuid,
+        cluster_owner: Uuid,
         claim: &Claim,
         bound: NonZero<usize>,
     ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
@@ -380,9 +209,9 @@ impl Cluster<'_> {
         let left = server.apply(&planned, &BTreeSet::new(), &|role| record.share_secret(role, Generated::Password), async |_, _| Ok(()), async |database: &str, result| fail(database, result)).await;
         DeploymentError::all(left)?;
         let held = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
-        let owner = |database: &str| Uuid::new_v5(&attempt, database.as_bytes());
+        let holder = |database: &str| Uuid::new_v5(&cluster_owner, database.as_bytes());
         let kept = |database: &str| {
-            let owner = owner(database);
+            let owner = holder(database);
             let pool = held.iter().find(|pool| pool.is_owned_by(owner));
             pool.map(|pool| (pool, Recorded { identity: pool.identity.clone(), owner: Some(owner) }))
         };
@@ -396,8 +225,8 @@ impl Cluster<'_> {
             let pooled = async {
                 let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| refuse(name, "invalid pool size"))?;
                 let changed = match kept(database) {
-                    Some((_, pool)) => pools.change(&pool, &size, attempt).await,
-                    None => pools.create(pools::Request { server: cluster, database, user: database, size }, owner(database)).await,
+                    Some((_, pool)) => pools.change(&pool, &size, cluster_owner).await,
+                    None => pools.create(pools::Request { server: cluster, database, user: database, size }, holder(database)).await,
                 }?;
                 let pool = OptionFuture::from(changed.id.as_deref().map(|id| pools.read(Lookup::Id(id)))).await.transpose()?.flatten();
                 let pool = pool.ok_or_else(|| refuse(name, "the provider holds no such pool"))?;
@@ -435,21 +264,44 @@ pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine
     }
 }
 
-pub(crate) async fn converge(
+pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+    let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
+    let team = configuration.account(accounts).await?;
+    let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
+    let held = match state.held(&step.change.address)? {
+        Some(held) => held,
+        None => {
+            let sources = BTreeSet::new();
+            let wanted = servers::Request {
+                name: &configuration.resource,
+                engine: Engine::Postgres,
+                version: Some(&version),
+                capacity: &capacity,
+                network: None,
+                sources: &sources,
+                administrator: None,
+                restore: None,
+            };
+            Recorded { identity: step.create(servers, wanted).await?.identity, owner: Some(step.request.id) }
+        }
+    };
+    step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
+    Ok(object(&held)?)
+}
+
+pub(crate) async fn share(
     change: &Change,
     instance: &Instance<InstancePlacement>,
     accounts: &Accounts,
-    run: &Provisioning<'_>,
+    claim: &Claim,
     bound: NonZero<usize>,
 ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
-    let name = instance.name();
+    let (name, address) = (instance.name(), server_of(instance.name()));
     unsupported(instance).map_or(Ok(()), |refused| Err(refuse(name, refused.reason)))?;
-    change.require_offer(instance)?;
-    let configuration = &change.intent.configuration;
-    let team = configuration.account(accounts).await?;
-    let managed = Cluster { name, configuration, team: &team };
-    let (cluster, attempt) = managed.acquire(run, change).await?;
-    managed.share(instance, &cluster, attempt, run.claim, bound).await
+    let held = claim.state().held(&address)?.ok_or_else(|| refused(&address, "has no recorded native identity"))?;
+    let team = change.configuration.account(accounts).await?;
+    let cluster = change.configuration.recorded(&team, &address, &held).await?;
+    Cluster { name, team: &team }.share(instance, &cluster, held.owner.unwrap_or_default(), claim, bound).await
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
@@ -458,15 +310,13 @@ pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot
 }
 
 pub(crate) async fn release_pools(change: &Change, name: &Name, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
-    let target = OperationTarget::ManagedDatabase(name.clone());
-    let held = allocation(state, &target)?.ok_or_else(|| refused(&target, "has no recorded database allocation"))?;
-    let team = change.intent.configuration.account(accounts).await?;
+    let Some(Recorded { identity, owner: Some(owner) }) = state.held(&server_of(name))? else { return Ok(()) };
+    let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
-    let server = held.identity.as_ref().map(|identity| identity.id.as_str());
-    for pool in pools.discover().try_filter(|pool| ready(Some(pool.observed.server.as_str()) == server)).try_collect::<Vec<_>>().await? {
-        let owner = unclaimed.iter().map(|database| Uuid::new_v5(&held.owner, database.as_bytes())).find(|owner| pool.is_owned_by(*owner));
-        if owner.is_some() {
-            pools.remove(&Recorded { identity: pool.identity.clone(), owner }, held.owner).await?;
+    for pool in pools.discover().try_filter(|pool| ready(pool.observed.server == identity.id)).try_collect::<Vec<_>>().await? {
+        let holder = unclaimed.iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).find(|holder| pool.is_owned_by(*holder));
+        if holder.is_some() {
+            pools.remove(&Recorded { identity: pool.identity.clone(), owner: holder }, owner).await?;
         }
     }
     Ok(())
@@ -474,8 +324,7 @@ pub(crate) async fn release_pools(change: &Change, name: &Name, unclaimed: &BTre
 
 pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<Machine>>, offers: &BTreeMap<Name, Offer>, state: &Snapshot) -> Result<(), DeploymentError> {
     let name = instance.name();
-    let target = OperationTarget::ManagedDatabase(name.clone());
-    let prior = configuration(state, &target)?;
+    let prior = configuration(state, &server_of(name))?;
     let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting else {
         return prior.is_none().ok_or_else(|| refuse(name, "moving the managed database to a machine requires a data transfer"));
     };
@@ -495,40 +344,34 @@ pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<
     Ok(())
 }
 
-pub(crate) async fn repair(accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
-    let OperationTarget::ManagedDatabase(name) = &id.target else { return Ok(false) };
-    let Some(plan) = intent::<Request>(&claim.state(), id)? else { return Ok(false) };
-    let team = plan.configuration.account(accounts).await?;
-    let cluster = Cluster { name, configuration: &plan.configuration, team: &team };
-    let run = Provisioning::observing(claim, id.revision);
-    Ok(cluster.change(&run, id, &plan).await?.is_some())
+pub(crate) fn server_of(name: &Name) -> Address { Address::from(Segment::Instance(name.clone())).child(Segment::Runtime) }
+
+pub(crate) fn configuration(state: &Snapshot, address: &Address) -> Result<Option<Configuration>, DeploymentError> {
+    let request = state.record(address).and_then(|record| record.standing.as_ref().or_else(|| record.open()));
+    Ok(request.map(|request| serde_path_to_error::deserialize(&request.work)).transpose()?)
 }
 
-pub(crate) fn configuration(state: &Snapshot, target: &OperationTarget) -> Result<Option<Configuration>, DeploymentError> {
-    origin(state, target).map(|(_, entry)| requested::<Request>(entry)).transpose().map(|request| request.flatten().map(|request| request.configuration))
-}
-
-pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, target: &OperationTarget) -> Result<Option<Observation<Server>>, DeploymentError> {
-    let Some(configuration) = configuration(state, target)? else { return Ok(None) };
-    let held = allocation(state, target)?.ok_or_else(|| refused(target, "has no recorded database allocation"))?;
-    configuration.recorded(&configuration.account(accounts).await?, target, &held).await
-}
-
-pub(crate) async fn remove(accounts: &Accounts, target: &OperationTarget, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
-    let configuration = configuration(&run.state(), target)?.ok_or_else(|| refused(target, "has no recorded database request"))?;
-    let held = allocation(&run.state(), target)?.ok_or_else(|| refused(target, "has no recorded database allocation"))?;
+pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<Observation<Server>>, DeploymentError> {
+    let Some((configuration, held)) = configuration(state, address)?.zip(state.held(address)?) else { return Ok(None) };
     let team = configuration.account(accounts).await?;
     let servers: &dyn Supplier<Server> = &team;
-    let steps = Steps::of(
-        async |_| configuration.recorded(servers, target, &held).await,
-        |found: Option<&Observation<Server>>, _| found.is_none(),
-        async |live: Option<&Observation<Server>>, request| {
-            let server = live.ok_or_else(|| refused(target, "has no database to remove"))?;
-            Ok(servers.remove(&Recorded { identity: server.identity.clone(), owner: Some(held.owner) }, request).await?)
-        },
-        async |operation| servers.status(operation).await,
-    );
-    run.retire(target, steps).await
+    let found = servers.read(Lookup::Id(&held.identity.id)).await?;
+    let is_same = found.as_ref().is_none_or(|found| found.is(team.provider(), &held.identity) && servers.owns(found, held.owner));
+    is_same.then_some(found).ok_or_else(|| refused(address, "differs from its recorded owner"))
+}
+
+pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+    let address = &step.change.address.clone();
+    let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
+    step.remove(&configuration.account(accounts).await? as &dyn Supplier<Server>, &held).await?;
+    Ok(Outputs::default())
+}
+
+fn extension(instance: &Instance<InstancePlacement>) -> Option<(&Address, &zirbana::resource::postgres::Extension)> {
+    instance.shares.iter().find_map(|share| match &share.kind {
+        ShareKind::Database { extensions, .. } => extensions.first().map(|extension| (&share.owner, extension)),
+        _ => None,
+    })
 }
 
 fn is_unchanged(expected: &Observation<Server>, current: &Observation<Server>) -> bool {

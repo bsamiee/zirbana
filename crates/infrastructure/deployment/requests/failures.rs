@@ -141,7 +141,6 @@ impl DeploymentError {
             | Self::Session { .. }
             | Self::Telemetry(_)
             | Self::Reported(_)
-            | Self::Unfinished { .. }
             | Self::Unreleased { .. }
             | Self::Unresolved(_)
             | Self::Valkey(_) => FailureClass::Unavailable,

@@ -19,15 +19,15 @@ use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::machine::Asset;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Route;
-use zirbana_accounts::Submission;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_postgres::installation::Installation;
+use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
-use crate::journal::{Journal, OperationId, OperationTarget};
+use crate::journal::{Journal, OperationTarget};
 use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -36,9 +36,6 @@ use crate::state::Exposed;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Deployed {
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub servers: BTreeMap<Name, Allocation>,
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<Name, String>,
@@ -56,22 +53,20 @@ pub struct Deployed {
 
 impl Deployed {
     pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
-        let Self { servers, hosts, volumes, service_containers, record, declared } = self;
+        let Self { hosts, volumes, service_containers, record, declared } = self;
         let machine = |name: &Name| Id::try_from(name.clone()).map_or(OperationTarget::Release, OperationTarget::Machine);
-        let servers = servers.into_iter().map(|(name, held)| (machine(&name), Self { servers: BTreeMap::from([(name, held)]), ..Self::default() }));
         let hosts = hosts.into_iter().map(|(name, held)| (machine(&name), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
         let volumes = volumes.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
         let instances =
             record.instances.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
         let environment = Self { service_containers, declared, ..Self::default() };
-        servers.chain(hosts).chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
+        hosts.chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
             parts
         })
     }
 
-    pub(crate) fn join(&mut self, Self { servers, hosts, volumes, service_containers, record, declared }: Self) {
-        self.servers.extend(servers);
+    pub(crate) fn join(&mut self, Self { hosts, volumes, service_containers, record, declared }: Self) {
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
         self.service_containers.extend(service_containers);
@@ -79,19 +74,17 @@ impl Deployed {
         self.declared = declared.or_else(|| self.declared.take());
     }
 
-    pub(crate) fn declaration(&self, journal: &Journal, current: &Environment) -> Environment {
-        let live = |target: OperationTarget| journal.current(&target).is_some();
+    pub(crate) fn declaration(&self, (records, journal): (&BTreeMap<Address, Requests<Address>>, &Journal), current: &Environment) -> Environment {
+        let live = |address: &Address| records.get(address).is_some_and(|record| !record.is_vacant());
         let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
-        let sources = prior.assets().filter(|asset| live((*asset).into())).filter_map(Asset::dependency).collect::<Vec<_>>();
-        let held = |asset: Asset<'_>| current.assets().all(|stated| stated.address() != asset.address()) && (live(asset.into()) || sources.contains(&asset.address()));
+        let sources = prior.assets().filter(|asset| live(&asset.address())).filter_map(Asset::dependency).collect::<Vec<_>>();
+        let held = |asset: Asset<'_>| current.assets().all(|stated| stated.address() != asset.address()) && (live(&asset.address()) || sources.contains(&asset.address()));
         let assets = prior.assets().filter(|asset| held(*asset)).collect::<Vec<_>>();
-        let needed = |id: &Id<{ Kind::Machine }>| {
-            live(OperationTarget::Machine(id.clone())) || self.hosts.contains_key(id.name()) || self.servers.contains_key(id.name()) || assets.iter().any(|asset| asset.machine() == Some(id))
-        };
+        let needed = |id: &Id<{ Kind::Machine }>| live(&id.into()) || self.hosts.contains_key(id.name()) || assets.iter().any(|asset| asset.machine() == Some(id));
         let machines = prior.machines.iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id));
-        let networks = prior.networks.iter().filter(|network| live(OperationTarget::VirtualNetwork(network.id.name().clone())) && current.networks.iter().all(|stated| stated.id != network.id));
+        let networks = prior.networks.iter().filter(|network| live(&(&network.id).into()) && current.networks.iter().all(|stated| stated.id != network.id));
         let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
-        let published = journal.iter().any(|(id, _)| matches!(id.target, OperationTarget::Route(_) | OperationTarget::Tunnel { .. }) && live(id.target.clone()));
+        let published = live(&Segment::Tunnel.into()) || journal.iter().any(|(id, _)| matches!(id.target, OperationTarget::Route(_)) && journal.current(&id.target).is_some());
         let routes = prior.routes.iter().filter(|route| published && zoned.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))).cloned().collect::<Vec<_>>();
         Environment {
             networks: current.networks.iter().chain(networks).cloned().collect(),
@@ -104,28 +97,6 @@ impl Deployed {
             ..Environment::new(current.id.clone())
         }
     }
-}
-
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Allocation {
-    pub request: String,
-    pub launch: Option<String>,
-    pub dispatch: Option<Dispatch>,
-    #[serialize_always]
-    pub id: Option<String>,
-    pub immutable_id: Option<String>,
-    pub scope: Option<serde_json::Value>,
-    pub operation: Option<OperationId>,
-    pub submission: Option<Submission>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Dispatch {
-    Prepared,
-    Sending,
 }
 
 #[serde_as]

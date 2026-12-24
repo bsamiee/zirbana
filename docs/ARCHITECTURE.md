@@ -31,11 +31,11 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 ## [03]-[INTERRUPTION_AND_OWNERSHIP]
 
-[State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. Deployment claims the whole environment and stores its own operation journal in those values. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
+[State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. Deployment claims the whole environment and stores each supplier record as a value of its own. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
 [Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
-Named apply runs on that graph. Deployment records its requests in its own [journal](../crates/infrastructure/deployment/provisioning.rs), which removal, rollback and `state repair` read. Local apply, rollback and removal keep their own order.
+Named apply runs on that graph. Every order to a supplier is recorded at the address of its object, and apply, removal, `state adopt` and `state repair` perform it through the same [dispatch](../crates/infrastructure/deployment/suppliers.rs). A [journal](../crates/infrastructure/deployment/journal.rs) holds releases, processes, tasks, routes and DNS records. Local apply, rollback and removal keep their own order.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
@@ -69,7 +69,7 @@ Application-facing libraries consume plain inputs. The packages that interpret t
 
 ## [05]-[PLANNED_EXECUTION]
 
-Local apply, rollback and removal move onto the provisioning graph, and its records replace the journal. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
+Local apply, rollback and removal move onto the provisioning graph, and its records replace the rest of the journal. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
 
 Claims narrow from the environment to the addresses a change writes and reads, including a shared database server. Separate runs then deploy unrelated apps at the same time, as one run does now.
 

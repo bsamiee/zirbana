@@ -1,22 +1,33 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use core::error::Error;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_with::{SerializeAs, serde_as};
+use serde_with::{MapPreventDuplicates, SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::{Address, Id, Kind, LOCAL};
+use zirbana_accounts::Recorded;
 use zirbana_docker::Project;
+use zirbana_provisioning::execution::{Ledger, Outputs};
+use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
 
+use crate::DeploymentError;
 use crate::host::Host;
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::record::Deployed;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const OBJECT: &str = "object";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,6 +55,9 @@ impl SerializeAs<SecretString> for Exposed {
 #[serde(default, deny_unknown_fields)]
 pub struct Snapshot {
     pub contents: Deployed,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub records: BTreeMap<Address, Record<Address>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<DeploymentIdentity>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -62,6 +76,17 @@ impl Snapshot {
     pub const fn journal(&self) -> &Journal { &self.journal }
 
     pub const fn journal_mut(&mut self) -> &mut Journal { &mut self.journal }
+
+    #[must_use]
+    pub fn record(&self, address: &Address) -> Option<&Record<Address>> { self.records.get(address) }
+
+    pub(crate) fn standing(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.standing.is_some()).map(|(address, _)| address) }
+
+    pub(crate) fn output<T: DeserializeOwned>(&self, address: &Address, name: &str) -> Result<Option<T>, DeploymentError> {
+        Ok(self.record(address).and_then(|record| record.outputs()?.values.get(name)).map(serde_path_to_error::deserialize).transpose()?)
+    }
+
+    pub fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> { self.output(address, OBJECT) }
 
     pub fn basis(&self) -> Result<Fingerprint, StateFailure> { Ok(Fingerprint::of(self)?) }
 
@@ -118,24 +143,28 @@ impl Snapshot {
         let identity = current.ok_or_else(|| StateFailure::Conflict { subject: id.to_string(), reason: "requires a matching pending deployment".to_owned() })?;
         self.journal.complete(id, NativeReceipt::ReleaseGuard { digest }, at)?;
         self.pending = None;
+        let retiring = self.contents.declared.iter().flat_map(|declared| &declared.retire_machines).map(|request| Address::from(&request.machine)).collect::<BTreeSet<_>>();
+        self.records.retain(|address, record| !record.is_vacant() || retiring.contains(address));
         self.releases.extend((self.applied() != Some(&identity)).then(|| identity.clone()));
         Ok(identity)
     }
 
     fn split(self) -> BTreeMap<OperationTarget, Self> {
-        let Self { contents, pending, releases, journal, execution, release_key } = self;
+        let Self { contents, records, pending, releases, journal, execution, release_key } = self;
         let environment = Self { pending, releases, execution, release_key, ..Self::default() };
         let contents = contents.split().into_iter().map(|(target, contents)| (target, Self { contents, ..Self::default() }));
         let journals = journal.split().into_iter().map(|(target, journal)| (target, Self { journal, ..Self::default() }));
-        contents.chain(journals).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
+        let records = records.into_iter().map(|(address, record)| (OperationTarget::Resource(address.clone()), Self { records: BTreeMap::from([(address, record)]), ..Self::default() }));
+        contents.chain(journals).chain(records).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             let held: Self = parts.remove(&target).unwrap_or_default();
             parts.insert(target, held.with(part));
             parts
         })
     }
 
-    fn with(mut self, Self { contents, pending, releases, journal, execution, release_key }: Self) -> Self {
+    fn with(mut self, Self { contents, records, pending, releases, journal, execution, release_key }: Self) -> Self {
         self.contents.join(contents);
+        self.records.extend(records);
         self.journal.join(journal);
         self.releases.extend(releases);
         Self { pending: self.pending.or(pending), execution: self.execution.or(execution), release_key: self.release_key.or(release_key), ..self }
@@ -163,7 +192,7 @@ impl ClaimStore {
 
     pub async fn open(&self, environment: &Name, holder: &Holder) -> Result<Claim, StateFailure> {
         let held = self.environment(environment).claim(Scope::everything(), holder).await?;
-        Ok(Claim { environment: environment.clone(), held })
+        Ok(Claim { environment: environment.clone(), held, joined: Mutex::default() })
     }
 
     pub async fn unlock(&self, environment: &Name) -> Result<Option<Holder>, StateFailure> { Ok(self.environment(environment).take_over(&Scope::everything()).await?.into_iter().next()) }
@@ -176,17 +205,33 @@ impl ClaimStore {
 pub struct Claim {
     environment: Name,
     held: zirbana_state::Claim<OperationTarget, Snapshot>,
+    joined: Mutex<Option<(u64, Arc<Snapshot>)>>,
+}
+
+impl Ledger<Address> for Claim {
+    fn read(&self, address: &Address) -> Option<Record<Address>> { self.held.state().get(&OperationTarget::Resource(address.clone()))?.records.get(address).cloned() }
+
+    fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>> {
+        let part = Snapshot { records: BTreeMap::from([(address.clone(), record)]), ..Snapshot::default() };
+        Box::pin(async move { self.held.set(OperationTarget::Resource(address.clone()), Some(part)).await.map_err(Into::into) })
+    }
 }
 
 impl Claim {
     #[must_use]
-    pub fn state(&self) -> Arc<Snapshot> { Arc::new(joined(&self.held.state())) }
+    pub fn state(&self) -> Arc<Snapshot> { self.joined(&self.held.state()) }
+
+    fn joined(&self, held: &zirbana_state::Snapshot<OperationTarget, Snapshot>) -> Arc<Snapshot> {
+        let mut current = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = current.as_ref().filter(|(version, _)| *version == held.version()).map(|(_, state)| Arc::clone(state));
+        known.unwrap_or_else(|| Arc::clone(&current.insert((held.version(), Arc::new(joined(held)))).1))
+    }
 
     pub async fn update<T, E>(&self, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
         self.held
             .update(|state| {
-                let mut draft = joined(state);
+                let mut draft = Snapshot::clone(&self.joined(state));
                 let output = change(&mut draft)?;
                 let (parts, held) = (draft.split(), zirbana_state::Snapshot::clone(state));
                 held.iter().filter(|(target, _)| !parts.contains_key(target)).try_for_each(|(target, _)| state.set(target.clone(), None))?;
@@ -235,6 +280,8 @@ impl Claim {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn object(held: &Recorded) -> Result<Outputs, serde_json::Error> { Outputs::default().with(OBJECT, held) }
 
 pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await }
 

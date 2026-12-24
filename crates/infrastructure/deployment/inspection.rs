@@ -10,7 +10,9 @@ use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::reference::Address;
 use zirbana_placement::services::hosted_service;
+use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Holder, StateFailure};
 
@@ -20,8 +22,8 @@ use crate::accounts::{AccountError, Secrets};
 use crate::apply::environment_store;
 use crate::host::{Host, Run, store};
 use crate::journal::{Journal, OperationOutcome};
-use crate::record::{Allocation, Deployed, Ownership};
-use crate::state::{ClaimStore, DeploymentIdentity, Snapshot};
+use crate::record::{Deployed, Ownership};
+use crate::state::{ClaimStore, DeploymentIdentity, OBJECT, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -53,7 +55,7 @@ pub struct StateRecord {
     pub revisions: Vec<Revision>,
     pub pending: Option<DeploymentIdentity>,
     pub applied: Option<DeploymentIdentity>,
-    pub servers: BTreeMap<Name, Allocation>,
+    pub resources: BTreeMap<Address, Record<Address>>,
     pub hosts: BTreeMap<Name, String>,
     pub volumes: BTreeMap<Name, Name>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -77,7 +79,8 @@ impl StateRecord {
         let revisions = state.history().map(|release| release.revision).collect();
         let journal = state.journal().clone();
         let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
-        let Deployed { servers, hosts, volumes, service_containers, record, .. } = state.contents;
+        let resources = state.records;
+        let Deployed { hosts, volumes, service_containers, record, .. } = state.contents;
         let instances = record
             .instances
             .into_iter()
@@ -86,9 +89,11 @@ impl StateRecord {
                 (name, Instance { ports, system_identifier, volume_created_at, ownership })
             })
             .collect();
-        Ok(Self { basis, holder, revisions, pending, applied, servers, hosts, volumes, service_containers, instances, journal })
+        Ok(Self { basis, holder, revisions, pending, applied, resources, hosts, volumes, service_containers, instances, journal })
     }
 }
+
+fn object(record: &Record<Address>) -> Option<&str> { record.outputs()?.values.get(OBJECT)?.pointer("/identity/id")?.as_str() }
 
 impl fmt::Display for Inspection {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -104,8 +109,12 @@ impl fmt::Display for Inspection {
             identity.iter().try_for_each(|value| writeln!(out, "{label} release {} ({})", value.revision, value.fingerprint))?;
         }
         recorded.revisions.iter().try_for_each(|revision| writeln!(out, "Committed revision {revision}"))?;
-        for (name, allocation) in &recorded.servers {
-            writeln!(out, "Machine {name} provider allocation {}", allocation.id.as_deref().unwrap_or("pending"))?;
+        for (address, record) in &recorded.resources {
+            object(record).iter().try_for_each(|id| writeln!(out, "{address} is {id}"))?;
+            record.open().iter().try_for_each(|request| {
+                let state = if request.receipt.is_some() { "sent" } else { "not sent" };
+                writeln!(out, "{address} has request {} to {} it since {}, {state}", request.id, request.action, request.at)
+            })?;
         }
         recorded.hosts.keys().try_for_each(|name| writeln!(out, "Machine {name} has a recorded SSH identity"))?;
         recorded.volumes.iter().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))?;

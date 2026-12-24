@@ -19,6 +19,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_placement::resources::Run;
+use zirbana_provisioning::graph::Action;
 use zirbana_registry::PinnedImage;
 use zirbana_state::StateFailure;
 use zirbana_state::records::Revision;
@@ -258,15 +259,14 @@ fn recreated(state: &Snapshot, inventory: &Inventory, project: &zirbana_docker::
             (OperationTarget::Machine(machine), OperationAction::Apply, Some(NativeReceipt::Machine { identity })) =>
                 host(machine.name()).and_then(|host| host.engine()).is_some_and(|native| native != identity),
             (OperationTarget::Ingress { machine, .. }, OperationAction::Publish, _) => crate::ingress::recreated(entry, project, machine.name(), inventory)?,
-            (OperationTarget::ManagedDatabase(name), action, _) if entry.outcome() == Some(&OperationOutcome::Applied) =>
-                inventory.managed.get(name).is_some_and(|change| change.requires_revision(action)),
             _ => false,
         };
         if changed {
             return Ok(true);
         }
     }
-    Ok(false)
+    let is_resumed = |name: &Name| state.record(&crate::hosted::server_of(name)).is_some_and(|record| record.open().is_some());
+    Ok(inventory.managed.iter().any(|(name, change)| change.action != Action::Keep && !is_resumed(name)))
 }
 
 async fn resident<'docker, 'digest>(platform: &Platform, sources: impl IntoIterator<Item = (&'docker Docker, &'digest Digest)>) -> Result<Option<(&'docker Docker, Runnable)>, DockerError> {

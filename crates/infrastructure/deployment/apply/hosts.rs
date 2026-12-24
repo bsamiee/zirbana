@@ -26,17 +26,16 @@ use crate::application::{launching, seeds};
 use crate::ingress::{ContainerScope, Gateway};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
-use crate::journal::OperationTarget;
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::ownership::{labelled, unit};
-use crate::provisioning::Provisioning;
 use crate::record::{Instance, Record};
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, start};
 use crate::services::{Services, record_instance};
+use crate::suppliers::expected;
 use crate::{DeploymentError, continuity, worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -82,38 +81,34 @@ impl<'run> Deploying<'run> {
 
     pub(super) fn provision(&self, name: &Name) -> Option<Provision> { self.plan.inventory()?.machines.get(name)?.provision }
 
+    pub(super) fn is_known(&self, name: &Name) -> bool { self.provision(name).is_none() && self.hosts.get(name).is_some_and(|host| host.planned.is_some() && host.facts.is_some()) }
+
     // --- [CONNECTIONS]
 
-    async fn login(&self, host: &'run Host<'run>, run: &Provisioning<'_>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
+    pub(super) async fn login(&self, host: &'run Host<'run>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
         host.login
             .get_or_try_init(async || {
                 let changes = matches!(self.provision(host.machine.id.name()), Some(Provision::Allocate | Provision::Initialize | Provision::Resize));
                 match (host.planned.as_ref().filter(|_| !changes), &host.machine.capacity) {
                     (Some(planned), _) => Ok(planned.connection.clone()),
                     (None, Capacity::Ssh(_)) => Err(servers::unsupported(host.machine, "the SSH connection was not resolved")),
-                    (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, run)).await,
+                    (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, &self.claim.state())).await,
                 }
             })
             .await
     }
 
-    pub(super) async fn forward(&self, name: &Name, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
-        let (host, is_gateway) = (self.host(name)?, self.topology.gateways().any(|gateway| gateway == name));
-        let connection = OptionFuture::from(is_gateway.then(|| self.login(host, run))).await.transpose()?;
-        Box::pin(self.topology.forward(&host.machine.id, connection, run)).await
-    }
-
     // --- [RUNTIME]
 
-    pub(super) async fn prepare(&self, name: &Name, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
+    pub(super) async fn prepare(&self, name: &Name) -> Result<(), DeploymentError> {
         let (host, project) = (self.host(name)?, &self.operator.project);
-        let connection = self.login(host, run).await?.clone();
-        let trusted = enrolled(host.machine, &run.state(), &connection)?;
+        let (connection, recorded) = (self.login(host).await?.clone(), self.claim.state());
+        let trusted = enrolled(host.machine, &recorded, &connection)?;
         self.reviewed.map_or(Ok(()), |reviewed| reviewed.require_ssh(name, &trusted))?;
-        if run.state().contents.hosts.get(name) != Some(&trusted) {
+        let connection = servers::initialized(host.machine, connection, &recorded, expected(Kind::Runtime).unwrap_or_default()).await?;
+        if recorded.contents.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
         }
-        let connection = servers::initialized(host.machine, connection, run).await?;
         let requested = self.placement.runs_on(&host.machine.id).filter(|(placed, _)| placed.gpus.is_some());
         let workloads = GpuWorkloads::from_runs(project, requested);
         let standing = host.planned.as_ref().filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
@@ -178,14 +173,16 @@ impl<'run> Deploying<'run> {
         conflicts.is_empty().ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: conflicts.join(", ") })
     }
 
-    pub(super) fn paths<T>(&self, read: impl FnOnce(&Paths<'_>) -> T) -> T {
-        let known = self.hosts.iter().filter(|(_, host)| host.runtime.initialized()).filter_map(|(&name, host)| Some((name, host.facts()?))).collect::<BTreeMap<_, _>>();
+    pub(super) fn paths<T>(&self, read: impl FnOnce(&Paths<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let known = self.hosts.iter().filter(|(name, host)| host.runtime.initialized() || self.is_known(name)).filter_map(|(&name, host)| Some((name, host.facts()?))).collect::<BTreeMap<_, _>>();
         let peers = self.plan.inventory().map_or(&[][..], |inventory| &inventory.peers);
         let (evidence, _) = demand::evidence(known.iter().map(|(&name, &facts)| (name, facts)), peers);
         let (routes, _) = self.placement.admit(self.operator.document, self.named, &evidence);
         let interfaces = known.into_iter().map(|(name, facts)| (name, &facts.connectivity.0)).collect();
-        let networks = self.networks.lock().unwrap_or_else(PoisonError::into_inner);
-        read(&Paths { environment: self.named, placement: self.placement, routes: &routes, interfaces, attachments: &networks.attachments, peerings: &networks.peerings })
+        let state = self.claim.state();
+        let peerings = state.standing().filter_map(|address| if let [Segment::Network(network), Segment::Peering(peer)] = address.segments() { Some((network.clone(), peer.clone())) } else { None });
+        let (attachments, peerings) = (self.topology.attachments(&state)?, peerings.collect());
+        read(&Paths { environment: self.named, placement: self.placement, routes: &routes, interfaces, attachments: &attachments, peerings: &peerings })
     }
 
     // --- [SERVICES]
@@ -199,7 +196,7 @@ impl<'run> Deploying<'run> {
         };
         let (services, refused) = self.resolved(host);
         refused.into_iter().filter(|(owner, _)| owner.kind() == Kind::Instance).for_each(|(owner, error)| settled(&owner, Err(error)));
-        let connectivity = self.paths(|paths| Connectivity::observe(self.operator.document, paths));
+        let connectivity = self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths)))?;
         let prepare = async |taken: &BTreeSet<_>, owners: Option<&BTreeSet<Address>>| {
             let (record, operations) = self.drawn(host, &services, &connectivity, (taken, owners)).await?;
             Ok((record, operations.without_removals()))
@@ -326,7 +323,7 @@ impl<'run> Deploying<'run> {
         if !self.has_undeclared(host) {
             return Ok(());
         }
-        let connectivity = self.paths(|paths| Connectivity::observe(self.operator.document, paths));
+        let connectivity = self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths)))?;
         let (_, operations) = self.drawn(host, &self.resolved(host).0, &connectivity, (&BTreeSet::new(), Some(&BTreeSet::new()))).await?;
         docker.apply_plan(project, operations.removals(), self.bound).await?;
         Ok(())
@@ -345,14 +342,14 @@ impl<'run> Deploying<'run> {
 
     // --- [DATABASES]
 
-    pub(super) async fn database(&self, name: &Name, run: &Provisioning<'_>, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+    pub(super) async fn database(&self, name: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let instance = self.placement.resources.instances.iter().find(|instance| instance.name() == name).ok_or_else(|| PlanError::unrecorded(name))?;
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
         if let Hosting::Machine { on, .. } = &instance.placed.hosting {
-            return step.bounded(Box::pin(self.contents(on.name(), name, false, settled))).await?;
+            return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.plan.inventory().and_then(|inventory| inventory.managed.get(name)).ok_or_else(|| PlanError::unrecorded(name))?;
-        let (endpoint, failed) = Box::pin(crate::hosted::converge(change, instance, &self.operator.accounts, run, self.bound)).await?;
+        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         failed.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         Ok(())
@@ -368,31 +365,5 @@ impl<'run> Deploying<'run> {
             }
             (Hosting::Provider(_), None) => Ok(()),
         }
-    }
-
-    // --- [NETWORKS]
-
-    pub(super) async fn network(&self, target: OperationTarget, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
-        let planned = match &target {
-            OperationTarget::VirtualNetwork(name)
-            | OperationTarget::Subnet { network: name, .. }
-            | OperationTarget::Nat { network: name, .. }
-            | OperationTarget::Peering { network: name, .. }
-            | OperationTarget::SubnetRouteTable { network: name, .. } => self.plan.inventory().and_then(|inventory| inventory.connectivity.get(name)),
-            _ => None,
-        };
-        let attachments = Box::pin(self.topology.converge(&target, planned, run)).await?;
-        let mut networks = self.networks.lock().unwrap_or_else(PoisonError::into_inner);
-        networks.attachments.extend(attachments);
-        if let OperationTarget::Peering { network, peer } = target {
-            networks.peerings.insert((network, peer));
-        }
-        Ok(())
-    }
-
-    pub(super) async fn allocate(&self, name: &Name, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
-        let planned = self.plan.inventory().and_then(|inventory| inventory.machines.get(name)?.server.as_ref());
-        let attachment = self.networks.lock().unwrap_or_else(PoisonError::into_inner).attachments.get(name).cloned();
-        Box::pin(servers::converge(&self.connections, self.host(name)?.machine, (planned, attachment.as_ref()), run)).await
     }
 }

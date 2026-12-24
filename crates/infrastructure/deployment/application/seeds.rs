@@ -77,7 +77,7 @@ async fn intend(
                         return Err(DeploymentError::Unsupported { target: instance.clone(), reason });
                     }
                     Some((id, operation)) => {
-                        let recorded = latest_tasks(operation, instance)?.unwrap_or_default();
+                        let recorded = latest_tasks(operation).cloned().unwrap_or_default();
                         if tasks.is_subset(&recorded) {
                             continue;
                         }
@@ -91,7 +91,7 @@ async fn intend(
                         id
                     }
                 };
-                journal.receive(&id, NativeReceipt::ProviderOperation { locator: instance.to_string(), operation: serde_json::to_value(tasks)? })?;
+                journal.receive(&id, NativeReceipt::SeedTasks(tasks))?;
             }
             Ok(())
         })
@@ -102,7 +102,7 @@ pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &Claim, id
     let OperationTarget::DatabaseSeed { instance, database: native_name } = &id.target else { return Ok(false) };
     let held = claim.state();
     let Some(operation) = held.journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
-    let Some(tasks) = latest_tasks(operation, instance)? else { return Ok(false) };
+    let Some(tasks) = latest_tasks(operation).cloned() else { return Ok(false) };
     let machine = operation.machine().cloned();
     let database = database_identity(docker, project, instance, native_name).await?;
     claim
@@ -123,7 +123,7 @@ pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &Claim, id
             for task in intents {
                 journal.intend(&task, now, machine.clone())?;
             }
-            journal.complete(id, NativeReceipt::ProviderAllocation { identity: database.to_string(), receipt: serde_json::to_value(database)? }, now)?;
+            journal.complete(id, NativeReceipt::Database(database), now)?;
             Ok::<_, DeploymentError>(true)
         })
         .await
@@ -160,17 +160,8 @@ pub(super) async fn run(
     Ok(failures)
 }
 
-fn latest_tasks(entry: &Operation, instance: &Name) -> Result<Option<BTreeSet<ProcessReference>>, DeploymentError> {
-    entry
-        .receipts()
-        .iter()
-        .rev()
-        .find_map(|receipt| match receipt {
-            NativeReceipt::ProviderOperation { locator, operation } if locator == instance.as_ref() => Some(serde_path_to_error::deserialize(operation)),
-            _ => None,
-        })
-        .transpose()
-        .map_err(DeploymentError::from)
+fn latest_tasks(entry: &Operation) -> Option<&BTreeSet<ProcessReference>> {
+    entry.receipts().iter().rev().find_map(|receipt| if let NativeReceipt::SeedTasks(tasks) = receipt { Some(tasks) } else { None })
 }
 
 pub(crate) async fn database_identity(docker: &Docker, project: &Project, instance: &Name, database: &str) -> Result<DatabaseIdentity, DeploymentError> {

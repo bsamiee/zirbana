@@ -3,6 +3,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::{Mutex, PoisonError};
 
 use backon::{ConstantBuilder, Retryable};
 use bollard::models::ContainerInspectResponse;
@@ -17,6 +18,7 @@ use zirbana::names::{Domain, Name};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::route::{Acme, Edge, Target, Visibility};
+use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, Label, Project};
@@ -33,7 +35,6 @@ use crate::accounts::Accounts;
 use crate::journal::OperationTarget;
 use crate::network::connectivity::Paths;
 use crate::ownership::{self, WorkloadLabel, labelled};
-use crate::provisioning::Provisioning;
 use crate::state::{Claim, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -109,7 +110,7 @@ pub(crate) struct Ingress<'deployment> {
     pub environment: &'deployment Environment,
     pub placement: &'deployment Placement,
     pub proxy: OnceCell<(String, LoadedConfiguration)>,
-    pub tunnels: OnceCell<BTreeMap<Domain, edge::Entrance>>,
+    pub tunnels: Mutex<BTreeMap<Domain, edge::Entrance>>,
     pub bound: NonZero<usize>,
 }
 
@@ -200,9 +201,10 @@ impl<'deployment> Ingress<'deployment> {
         Ok(())
     }
 
-    pub(crate) async fn connect(&self, accounts: &Accounts, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
-        let tunnelled = self.destinations()?.into_iter().filter_map(|(host, (zone, edge))| Some((host, zone, edge?))).collect::<Vec<_>>();
-        drop(self.tunnels.set(edge::opened((&self.gateway, self.observed), &tunnelled, run, accounts).await?));
+    pub(crate) async fn connect(&self, tunnel: &Address, held: &Recorded, accounts: &Accounts, within: Duration) -> Result<(), DeploymentError> {
+        let tunnelled = self.destinations()?.into_iter().filter_map(|(host, (zone, edge))| Some((host, zone, edge?))).filter(|(_, zone, _)| edge::tunnel_of(zone) == *tunnel).collect::<Vec<_>>();
+        let connected = edge::connected((&self.gateway, self.observed), &tunnelled, accounts, held, within).await?;
+        self.tunnels.lock().unwrap_or_else(PoisonError::into_inner).extend(connected);
         Ok(())
     }
 
@@ -238,7 +240,8 @@ impl<'deployment> Ingress<'deployment> {
         let Gateway { project, owner, .. } = self.gateway;
         let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(()) };
         if edge.is_some() {
-            let entrance = self.tunnels.get().and_then(|tunnels| tunnels.get(host)).ok_or_else(|| refused(owner.name(), format!("the tunnel of {host} is not connected")))?;
+            let entrance = self.tunnels.lock().unwrap_or_else(PoisonError::into_inner).get(host).cloned();
+            let entrance = entrance.ok_or_else(|| refused(owner.name(), format!("the tunnel of {host} is not connected")))?;
             entrance.cache(host, ownership::owner(project)).await?;
             return dns::published((project, owner), (host, zone), dns::Destination::Records(vec![entrance.record(host)?]), claim, revision, accounts, within).await;
         }

@@ -21,7 +21,6 @@ use super::{Effect, Reply, Request, defined};
 use crate::DeploymentError;
 use crate::accounts::requirements;
 use crate::host::{Host, Run};
-use crate::journal::{OperationAction, OperationOutcome, OperationTarget};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
 use crate::ownership::checkout;
@@ -206,14 +205,8 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
 }
 
 fn machines(named: &Environment, state: &Snapshot) -> Vec<zirbana::machine::Machine> {
-    let recorded = state.contents.declared.iter().flat_map(|prior| &prior.machines).filter(|machine| {
-        state
-            .journal()
-            .latest_where(&OperationTarget::Machine(machine.id.clone()), |id, operation| {
-                matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Apply | OperationAction::Retire) && operation.outcome() == Some(&OperationOutcome::Applied)
-            })
-            .is_none_or(|(id, _)| id.action != OperationAction::Retire)
-    });
+    let is_held = |machine: &&zirbana::machine::Machine| state.record(&(&machine.id).into()).is_none_or(|record| !record.is_vacant());
+    let recorded = state.contents.declared.iter().flat_map(|prior| &prior.machines).filter(is_held);
     recorded.chain(&named.machines).unique_by(|machine| &machine.id).cloned().collect()
 }
 

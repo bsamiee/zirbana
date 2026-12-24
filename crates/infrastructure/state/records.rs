@@ -76,14 +76,15 @@ impl<A: Address, V> Release<A, V> {
 pub struct Snapshot<A, V> {
     values: RedBlackTreeMapSync<A, Arc<V>>,
     releases: VectorSync<Arc<Release<A, V>>>,
+    version: u64,
 }
 
 impl<A: Address, V> Clone for Snapshot<A, V> {
-    fn clone(&self) -> Self { Self { values: self.values.clone(), releases: self.releases.clone() } }
+    fn clone(&self) -> Self { Self { values: self.values.clone(), releases: self.releases.clone(), version: self.version } }
 }
 
 impl<A: Address, V> Default for Snapshot<A, V> {
-    fn default() -> Self { Self { values: RedBlackTreeMapSync::new_sync(), releases: VectorSync::new_sync() } }
+    fn default() -> Self { Self { values: RedBlackTreeMapSync::new_sync(), releases: VectorSync::new_sync(), version: 0 } }
 }
 
 impl<A: Address, V: Value> Snapshot<A, V> {
@@ -94,6 +95,9 @@ impl<A: Address, V: Value> Snapshot<A, V> {
 
     #[must_use]
     pub fn is_empty(&self) -> bool { self.values.is_empty() && self.releases.is_empty() }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 { self.version }
 
     pub fn releases(&self) -> impl DoubleEndedIterator<Item = &Release<A, V>> { self.releases.iter().rev().map(AsRef::as_ref) }
 
@@ -106,7 +110,7 @@ impl<A: Address, V: Value> Snapshot<A, V> {
     pub fn within(&self, scope: &Scope) -> Self {
         let values = self.values.iter().filter(|(address, _)| scope.covers(address)).map(|(address, value)| (address.clone(), Arc::clone(value))).collect();
         let releases = self.releases.iter().filter(|release| scope.contested(&Scope::write(&release.addresses)).is_some()).cloned().collect();
-        Self { values, releases }
+        Self { values, releases, version: self.version }
     }
 
     pub(crate) fn replay(changes: impl IntoIterator<Item = Change<A, V>>) -> Self {
@@ -122,6 +126,7 @@ impl<A: Address, V: Value> Snapshot<A, V> {
     }
 
     fn apply(&mut self, change: &Change<A, V>) {
+        self.version += 1;
         match change {
             Change::Set(address, Some(value)) => self.values.insert_mut(address.clone(), Arc::clone(value)),
             Change::Set(address, None) => _ = self.values.remove_mut(address),

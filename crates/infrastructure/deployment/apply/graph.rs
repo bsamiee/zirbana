@@ -1,12 +1,13 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use itertools::Itertools;
-use jiff::SignedDuration;
+use serde_json::Value;
 use zirbana::app::App;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
-use zirbana::machine::Asset;
+use zirbana::machine::{Asset, Capacity};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Visibility;
@@ -15,48 +16,82 @@ use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::dependencies::Relation;
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
-use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason};
+use zirbana_provisioning::graph::{Action, Change, Graph, Invalid, Reason};
 
 use super::Deploying;
-use crate::DeploymentError;
 use crate::application::application;
 use crate::ingress::{published, retained_backends, routed};
-use crate::journal::OperationTarget;
-use crate::provisioning::expected;
+use crate::machines::servers;
+use crate::state::Snapshot;
+use crate::suppliers::{acquisition, change};
+use crate::{DeploymentError, storage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct Changes(BTreeMap<Address, Change<Address, Option<String>>>);
+struct Changes<'run> {
+    ordered: BTreeMap<Address, Change<Address, Value>>,
+    refusals: BTreeMap<Address, String>,
+    standing: &'run BTreeSet<Address>,
+    state: Arc<Snapshot>,
+}
 
-impl Changes {
-    fn add(&mut self, address: Address, action: Action, needs: impl IntoIterator<Item = Address>) -> &mut Change<Address, Option<String>> {
-        let within = expected(address.kind()).and_then(|within| SignedDuration::try_from(within).ok());
+impl Changes<'_> {
+    fn add(&mut self, address: Address, action: Action, needs: impl IntoIterator<Item = Address>) -> &mut Change<Address, Value> {
         let scope = address.segments().iter().find_map(|segment| if let Segment::Machine(name) = segment { Some(name.to_string()) } else { None });
-        let reason = if action == Action::Remove { Reason::Undeclared } else { Reason::Requested };
-        let (interruption, data) = (Interruption::Unknown, DataEffect::Unknown);
-        let change = Change { address: address.clone(), action, reason, work: None, dependencies: needs.into_iter().collect(), scope, within, interruption, data, .. };
-        self.0.entry(address).or_insert(change)
+        let change = Change { dependencies: needs.into_iter().collect(), scope, basis: None, recorded: false, ..change(&self.state, address.clone(), action, Value::Null) };
+        self.ordered.entry(address).or_insert(change)
     }
 
-    fn all(&self, is_chosen: impl Fn(&[Segment]) -> bool) -> BTreeSet<Address> { self.0.keys().filter(|address| is_chosen(address.segments())).cloned().collect() }
+    fn supply(&mut self, address: Address, acquisition: Action, needs: impl IntoIterator<Item = Address>, work: Value) {
+        let standing = self.state.record(&address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
+        let action = match standing {
+            None => acquisition,
+            Some(held) if self.standing.contains(&address) && *held == work => Action::Keep,
+            Some(_) => Action::Update,
+        };
+        let changed = standing.map(|held| fields(held, &work)).filter(|changed| !changed.is_empty());
+        let planned = change(&self.state, address.clone(), action, work);
+        let reason = changed.filter(|_| planned.reason != Reason::Unfinished).map_or(planned.reason, Reason::Declared);
+        self.ordered.insert(address, Change { dependencies: needs.into_iter().collect(), reason, ..planned });
+    }
+
+    fn withdraw(&mut self, address: Address, needs: impl IntoIterator<Item = Address>) {
+        let removal = change(&self.state, address.clone(), Action::Remove, Value::Null);
+        self.ordered.insert(address, Change { dependencies: needs.into_iter().collect(), ..removal });
+    }
+
+    fn graph(self) -> Result<(Graph<Address, Value>, BTreeMap<Address, String>), Invalid<Address>> {
+        let Self { ordered, refusals, state, .. } = self;
+        let is_moved = |change: &Change<Address, Value>| {
+            let held = state.record(&change.address).and_then(|record| record.standing.as_ref()).map(|request| &request.dependencies);
+            change.action == Action::Keep && held.is_none_or(|held| change.needs() != held.iter().collect())
+        };
+        let changes = ordered.into_values().map(|change| if is_moved(&change) { Change { action: Action::Update, ..change } } else { change });
+        let changes = changes.collect::<Vec<_>>();
+        let records = state.records.iter().filter(|(address, _)| changes.iter().any(|change| change.address == **address)).collect::<Vec<_>>();
+        Ok((Graph::new(changes, records)?, refusals))
+    }
+
+    fn all(&self, is_chosen: impl Fn(&[Segment]) -> bool) -> BTreeSet<Address> { self.ordered.keys().filter(|address| is_chosen(address.segments())).cloned().collect() }
 
     fn need(&mut self, address: &Address, needs: impl IntoIterator<Item = Address>) {
-        let needed = needs.into_iter().filter(|needed| self.0.contains_key(needed)).collect::<Vec<_>>();
-        self.0.get_mut(address).into_iter().for_each(|change| change.dependencies.extend(needed.iter().cloned()));
+        let needed = needs.into_iter().filter(|needed| self.ordered.contains_key(needed)).collect::<Vec<_>>();
+        self.ordered.get_mut(address).into_iter().for_each(|change| change.dependencies.extend(needed.iter().cloned()));
     }
 
     fn follow(&mut self, address: &Address, earlier: impl IntoIterator<Item = Address>) {
-        if let Some(change) = self.0.get_mut(address) {
+        if let Some(change) = self.ordered.get_mut(address) {
             change.after.extend(earlier);
         }
     }
 
     fn refuse(&mut self, subject: &Address, reason: String) {
-        let above = iter::successors(Some(subject.clone()), Address::parent).find(|above| self.0.keys().any(|address| above.contains(address)));
-        let dependents = above.map_or_default(|above| self.0.keys().filter(|address| above.contains(address) && *address != subject).cloned().collect::<Vec<_>>());
-        let refusal = &mut self.add(subject.clone(), Action::Run, []).work;
-        *refusal = Some(refusal.take().into_iter().chain([reason]).join("\n"));
+        let above = iter::successors(Some(subject.clone()), Address::parent).find(|above| self.ordered.keys().any(|address| above.contains(address)));
+        let dependents = above.map_or_default(|above| self.ordered.keys().filter(|address| above.contains(address) && *address != subject).cloned().collect::<Vec<_>>());
+        let change = self.add(subject.clone(), Action::Run, []);
+        (change.action, change.recorded, change.basis) = (Action::Run, false, None);
+        let refusal = self.refusals.remove(subject).into_iter().chain([reason]).join("\n");
+        self.refusals.insert(subject.clone(), refusal);
         dependents.into_iter().for_each(|address| self.need(&address, [subject.clone()]));
     }
 }
@@ -65,55 +100,76 @@ impl Changes {
 
 fn machine(name: &Name, part: Option<Segment>) -> Address { part.into_iter().fold(Segment::Machine(name.clone()).into(), |address: Address, part| address.child(part)) }
 
+fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
+    let changed = held.as_object().zip(work.as_object()).map(|(held, work)| held.keys().chain(work.keys()).filter(|field| held.get(*field) != work.get(*field)).cloned().collect());
+    changed.unwrap_or_else(|| if held == work { BTreeSet::new() } else { BTreeSet::from(["its settings".to_owned()]) })
+}
+
 fn app(app: &App, part: Segment) -> Address { Address::from(&app.id).child(part) }
 
 impl Deploying<'_> {
-    pub(super) fn graph(&self) -> Result<Graph<Address, Option<String>>, DeploymentError> {
-        let mut changes = Changes::default();
-        self.networks(&mut changes);
-        self.assets(&mut changes);
-        self.machines(&mut changes);
-        self.forwarding(&mut changes);
-        self.services(&mut changes);
+    pub(super) fn graph(&self) -> Result<(Graph<Address, Value>, BTreeMap<Address, String>), DeploymentError> {
+        let nothing = BTreeSet::new();
+        let standing = self.plan.inventory().map_or(&nothing, |inventory| &inventory.standing);
+        let mut changes = Changes { ordered: BTreeMap::new(), refusals: BTreeMap::new(), standing, state: self.claim.state() };
+        self.networks(&mut changes)?;
+        self.assets(&mut changes)?;
+        self.machines(&mut changes)?;
+        self.forwarding(&mut changes)?;
+        self.services(&mut changes)?;
         self.apps(&mut changes);
         self.routes(&mut changes)?;
         self.moves(&mut changes);
         self.releases(&mut changes)?;
         self.withheld().for_each(|(subject, reason)| changes.refuse(&subject, reason));
-        Graph::new(changes.0.into_values(), []).map_err(|invalid| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: invalid.to_string() })
+        changes.graph().map_err(|invalid| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: invalid.to_string() })
     }
 
     // --- [INFRASTRUCTURE]
 
-    fn networks(&self, changes: &mut Changes) {
+    fn networks(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let network = |name: &Name| Address::from(Segment::Network(name.clone()));
+        let mut supply = |address: Address, acquisition, needs: Vec<Address>| {
+            let work = self.topology.work(&address)?;
+            changes.supply(address, acquisition, needs, work);
+            Ok::<_, DeploymentError>(())
+        };
         for declared in self.topology.provided() {
             let parent = network(declared.id.name());
-            changes.add(parent.clone(), Action::Create, []);
+            supply(parent.clone(), acquisition(&declared.origin), Vec::new())?;
             if declared.origin == Origin::Create {
-                changes.add(parent.child(Segment::Ingress), Action::Update, [parent.clone()]);
+                supply(parent.child(Segment::Ingress), Action::Update, vec![parent.clone()])?;
             }
             for subnet in &declared.subnets {
                 let segment = parent.child(Segment::Subnet(subnet.cidr));
-                changes.add(segment.clone(), Action::Create, [parent.clone()]);
-                if subnet.nat.is_some() {
-                    changes.add(segment.child(Segment::Gateway), Action::Create, [segment]);
+                supply(segment.clone(), acquisition(&subnet.origin), vec![parent.clone()])?;
+                if let Some(nat) = &subnet.nat {
+                    supply(segment.child(Segment::Gateway), acquisition(&nat.origin), vec![segment])?;
                 }
             }
         }
         for (local, peer) in self.topology.peerings() {
-            changes.add(network(&local).child(Segment::Peering(peer.clone())), Action::Create, [network(&local), network(&peer)]);
+            supply(network(&local).child(Segment::Peering(peer.clone())), Action::Create, vec![network(&local), network(&peer)])?;
         }
+        Ok(())
     }
 
-    fn assets(&self, changes: &mut Changes) { self.named.assets().for_each(|asset| _ = changes.add(asset.address(), Action::Create, asset.dependency())); }
+    fn assets(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
+        self.named.assets().try_for_each(|asset| {
+            changes.supply(asset.address(), acquisition(asset.origin()), asset.dependency(), storage::work(asset, self.named)?);
+            Ok(())
+        })
+    }
 
-    fn machines(&self, changes: &mut Changes) {
+    fn machines(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         for (&name, host) in self.hosts {
             let subnets = changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Subnet(cidr)] if self.is_member(network, cidr, name)));
             let networks = |of: &Name| self.topology.members().filter(|(_, member)| member.name() == of).map(|(network, _)| network.clone()).collect::<Vec<_>>();
             let admitted = |of: &Name| networks(of).into_iter().map(|network| Address::from(Segment::Network(network)).child(Segment::Ingress)).collect::<Vec<_>>();
-            changes.add(machine(name, None), Action::Create, subnets);
+            match host.machine.capacity {
+                Capacity::Ssh(_) => _ = changes.add(machine(name, None), Action::Run, subnets),
+                _ => changes.supply(machine(name, None), acquisition(&host.machine.origin), subnets, servers::work(host.machine)?),
+            }
             let captured = self.named.assets().filter(|asset| matches!(asset, Asset::Image(_)) && asset.machine() == Some(&host.machine.id)).map(Asset::address);
             changes.follow(&machine(name, None), captured);
             let runtime = machine(name, Some(Segment::Runtime));
@@ -125,18 +181,19 @@ impl Deploying<'_> {
         for asset in self.named.assets() {
             let Some(target) = asset.attachment() else { continue };
             let attachment = asset.address().child(Segment::Attachment);
-            changes.add(attachment.clone(), Action::Update, [asset.address(), machine(target.name(), None)]);
+            changes.supply(attachment.clone(), Action::Update, [asset.address(), machine(target.name(), None)], serde_json::to_value(target).map_err(DeploymentError::from)?);
             if !self.is_moving(asset) {
                 changes.need(&machine(target.name(), Some(Segment::Runtime)), [attachment]);
             }
         }
+        Ok(())
     }
 
-    fn forwarding(&self, changes: &mut Changes) {
+    fn forwarding(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let gateways = self.topology.gateways().collect::<BTreeSet<_>>();
         for &gateway in &gateways {
             let needs = iter::once(machine(gateway, None)).chain(changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Ingress] if self.joins(network, gateway))));
-            changes.add(machine(gateway, Some(Segment::Forwarding)), Action::Update, needs);
+            changes.supply(machine(gateway, Some(Segment::Forwarding)), Action::Update, needs, Value::Null);
         }
         for declared in self.topology.provided() {
             for subnet in &declared.subnets {
@@ -147,7 +204,7 @@ impl Deploying<'_> {
                         || matches!(segments, [Segment::Network(name), Segment::Subnet(cidr), Segment::Gateway] if name == declared.id.name() && *cidr == subnet.cidr)
                 });
                 let table = segment.child(Segment::RouteTable);
-                changes.add(table.clone(), Action::Update, hops.iter().cloned().chain(parts).chain([segment]));
+                changes.supply(table.clone(), Action::Update, hops.iter().cloned().chain(parts).chain([segment]), self.topology.work(&table)?);
                 let members = subnet.machines.iter().map(|member| machine(member.name(), Some(Segment::Runtime)));
                 let is_gateway = |runtime: &Address| hops.iter().any(|hop| hop.parent() == runtime.parent());
                 members.filter(|runtime| !is_gateway(runtime)).for_each(|runtime| changes.need(&runtime, [table.clone()]));
@@ -155,17 +212,22 @@ impl Deploying<'_> {
         }
         let tables = changes.all(|segments| matches!(segments, [.., Segment::RouteTable]));
         let state = self.claim.state();
-        for (_, member) in self.topology.members().filter(|(_, member)| !gateways.contains(member.name()) && state.journal().current(&OperationTarget::Gateway((*member).clone())).is_some()) {
-            changes.add(machine(member.name(), Some(Segment::Forwarding)), Action::Remove, tables.iter().cloned().chain([machine(member.name(), None)]));
+        for (_, member) in self
+            .topology
+            .members()
+            .filter(|(_, member)| !gateways.contains(member.name()) && state.record(&machine(member.name(), Some(Segment::Forwarding))).is_some_and(|record| !record.is_vacant()))
+        {
+            changes.withdraw(machine(member.name(), Some(Segment::Forwarding)), tables.iter().cloned().chain([machine(member.name(), None)]));
         }
         for (network, peer) in self.topology.obsolete_peerings(&state) {
-            changes.add(Address::from(Segment::Network(network)).child(Segment::Peering(peer)), Action::Remove, tables.clone());
+            changes.withdraw(Address::from(Segment::Network(network)).child(Segment::Peering(peer)), tables.clone());
         }
+        Ok(())
     }
 
     // --- [WORKLOADS]
 
-    fn services(&self, changes: &mut Changes) {
+    fn services(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let bindings = Bindings::new(&self.placement.resources.instances);
         let callers = self.placement.processes.iter().filter_map(|run| Some((run, self.operator.document.apps.iter().find(|app| app.id == run.process.app)?))).flat_map(|(run, app)| {
             let bound = bindings.resolve(app).filter_map(|(_, _, row)| if let Ok(Binding::Service(row)) = row { row.instance.placed.machine().map(Id::name) } else { None }).collect::<Vec<_>>();
@@ -176,7 +238,7 @@ impl Deploying<'_> {
         for &name in self.hosts.keys() {
             let services = machine(name, Some(Segment::Services));
             changes.add(services.clone(), Action::Update, [machine(name, Some(Segment::Runtime))]);
-            let peers = callers.get(name).into_iter().flatten().chain(gateway).filter(|peer| *peer != name);
+            let peers = callers.get(name).into_iter().flatten().chain(gateway).filter(|peer| *peer != name && !self.is_known(peer));
             changes.follow(&services, peers.map(|peer| machine(peer, Some(Segment::Runtime))));
             if self.reviewed.is_none() {
                 changes.add(machine(name, Some(Segment::Daemons)), Action::Update, [services]);
@@ -187,9 +249,11 @@ impl Deploying<'_> {
             let address = instance.address();
             let on = instance.placed.machine();
             let proxies = instances.iter().filter(|proxy| interface(instance.category).routing == Routing::Proxied && proxy.category == ServiceKind::ReverseProxy && proxy.placed.machine() == on);
-            let needs = proxies.chain([instance]).filter(|_| on.is_some()).map(|used| used.address().child(Segment::Runtime)).collect::<Vec<_>>();
-            if let Some(on) = on {
-                changes.add(address.child(Segment::Runtime), Action::Update, []).part_of = Some(machine(on.name(), Some(Segment::Services)));
+            let needs = proxies.chain([instance]).map(|used| used.address().child(Segment::Runtime)).collect::<Vec<_>>();
+            match (on, self.plan.inventory().and_then(|inventory| inventory.managed.get(instance.name()))) {
+                (Some(on), _) => changes.add(address.child(Segment::Runtime), Action::Update, []).part_of = Some(machine(on.name(), Some(Segment::Services))),
+                (None, Some(managed)) => changes.supply(address.child(Segment::Runtime), Action::Create, [], serde_json::to_value(&managed.configuration)?),
+                (None, None) => _ = changes.add(address.child(Segment::Runtime), Action::Run, []),
             }
             changes.add(address.clone(), Action::Update, needs);
             for share in &instance.shares {
@@ -202,9 +266,10 @@ impl Deploying<'_> {
         for container in &self.placement.resources.containers {
             changes.add(Address::from(&container.id), Action::Update, []).part_of = Some(machine(container.on.name(), Some(Segment::Services)));
         }
+        Ok(())
     }
 
-    fn apps(&self, changes: &mut Changes) {
+    fn apps(&self, changes: &mut Changes<'_>) {
         let dependencies = &self.placement.dependencies;
         let waves = dependencies.waves().into_iter().enumerate().flat_map(|(wave, apps)| apps.into_iter().map(move |app| (app, wave))).collect::<BTreeMap<_, _>>();
         let runs = grouped::<_, _, Vec<_>>(self.placement.processes.iter().map(|run| (&run.process.app, [run])));
@@ -216,7 +281,7 @@ impl Deploying<'_> {
             let needed = dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.from == Address::from(id)).map(|link| link.to.clone());
             let sent = dependencies.links().iter().filter(|link| link.relation == Relation::Uses && link.from == Address::from(id) && link.to.kind() != Kind::Process).map(|link| link.to.clone());
             let called = dependencies.producers(id).into_iter().filter(|called| waves.get(&called.app) < waves.get(id)).map(|called| Address::from(&called));
-            let shared = needed.chain(sent).filter(|address| changes.0.contains_key(address));
+            let shared = needed.chain(sent).filter(|address| changes.ordered.contains_key(address));
             let common = shared.chain(called).chain([artifacts]).collect::<BTreeSet<_>>();
             let (tasks, continuous): (Vec<&Run>, Vec<&Run>) = runs.iter().partition(|run| run.trigger.is_task());
             let order = state.app.processes().filter_map(|(name, _)| tasks.iter().find(|run| run.process.process == *name)).map(|run| Address::from(&run.process)).collect::<Vec<_>>();
@@ -229,7 +294,7 @@ impl Deploying<'_> {
 
     // --- [TRAFFIC]
 
-    fn routes(&self, changes: &mut Changes) -> Result<(), DeploymentError> {
+    fn routes(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let owners = routed(self.placement);
         let withdrawn = match self.gateway.as_ref().filter(|_| self.is_complete) {
             Some(gateway) => published(&self.claim.state(), gateway)?.into_iter().filter(|owner| !owners.contains_key(owner)).collect(),
@@ -239,10 +304,11 @@ impl Deploying<'_> {
         let proxy = machine(gateway, Some(Segment::Ingress));
         let opened = changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Ingress] if self.joins(network, gateway)));
         changes.add(proxy.clone(), Action::Update, iter::once(machine(gateway, Some(Segment::Runtime))).chain(opened));
-        let tunnel = proxy.child(Segment::Tunnel);
-        let has_tunnel = self.placement.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some());
-        if has_tunnel {
-            changes.add(tunnel.clone(), Action::Update, [proxy.clone()]);
+        for (tunnel, (zone, _)) in crate::ingress::edge::tunnels(self.named) {
+            if self.placement.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && route.address.zone == *zone.id()) {
+                changes.supply(tunnel.clone(), Action::Create, [], Value::Null);
+                changes.add(tunnel.child(Segment::Runtime), Action::Update, [tunnel, proxy.clone()]);
+            }
         }
         for (owner, routes) in &owners {
             let publication = owner.child(Segment::Ingress);
@@ -252,14 +318,15 @@ impl Deploying<'_> {
                 let host = Address::from(Segment::Route(route.address.fqdn.clone()));
                 let zone = Address::from(&route.address.zone);
                 changes.add(host.clone(), Action::Update, [publication.clone()]).dependencies.insert(publication.clone());
-                changes.need(&host, iter::once(zone).chain(route.route.edge.is_some().then(|| tunnel.clone())));
+                let tunnel = route.route.edge.is_some().then(|| zone.child(Segment::Tunnel).child(Segment::Runtime));
+                changes.need(&host, iter::once(zone).chain(tunnel));
             }
         }
         withdrawn.into_iter().for_each(|owner| _ = changes.add(owner.child(Segment::Ingress), Action::Remove, [proxy.clone()]));
         Ok(())
     }
 
-    fn moves(&self, changes: &mut Changes) {
+    fn moves(&self, changes: &mut Changes<'_>) {
         for asset in self.named.assets().filter(|asset| self.is_moving(*asset)) {
             let Some(target) = asset.attachment() else { continue };
             let hosted = self.placement.runs_on(target).filter(|(run, _)| !run.trigger.is_task()).map(|(run, _)| Address::from(&run.process));
@@ -275,7 +342,7 @@ impl Deploying<'_> {
 
     // --- [RELEASES]
 
-    fn releases(&self, changes: &mut Changes) -> Result<(), DeploymentError> {
+    fn releases(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let running = self.running_apps();
         for state in self.apps.values() {
             let (id, release) = (Address::from(&state.app.id), app(state.app, Segment::Release));
@@ -285,7 +352,7 @@ impl Deploying<'_> {
                 .into_iter()
                 .flatten()
                 .map(|route| Address::from(Segment::Route(route.address.fqdn.clone())))
-                .filter(|host| changes.0.contains_key(host))
+                .filter(|host| changes.ordered.contains_key(host))
                 .collect::<Vec<_>>();
             changes.add(release.clone(), Action::Update, []);
             let held = running.get(state.app.id.name()).into_iter().flatten().map(|on| machine(on, Some(Segment::Runtime)));
@@ -297,7 +364,7 @@ impl Deploying<'_> {
         let retained = retained_backends(&self.claim.state())?;
         for (name, on) in running.iter().filter(|(name, _)| !self.apps.contains_key(*name)) {
             let id = Address::from(Segment::App(name.clone()));
-            let withdrawal = Some(id.child(Segment::Ingress)).filter(|withdrawal| changes.0.contains_key(withdrawal));
+            let withdrawal = Some(id.child(Segment::Ingress)).filter(|withdrawal| changes.ordered.contains_key(withdrawal));
             let hosts = on.iter().map(|host| machine(host, Some(Segment::Runtime)));
             changes.add(id.child(Segment::Release), Action::Remove, withdrawal.into_iter().chain(hosts));
         }
@@ -330,7 +397,7 @@ impl Deploying<'_> {
 
     fn is_moving(&self, asset: Asset<'_>) -> bool {
         let planned = self.plan.assets().iter().find(|(address, _)| *address == asset.address()).and_then(|(_, found)| found.as_ref());
-        let held = asset.attachment().and_then(|machine| self.claim.state().contents.servers.get(machine.name())?.id.clone());
+        let held = asset.attachment().and_then(|machine| self.claim.state().held(&machine.into()).ok()??.identity.id.into());
         matches!(asset, Asset::Address(_)) && planned.is_some_and(|found| found.observed.attachments().iter().any(|attachment| Some(&attachment.machine) != held.as_ref()))
     }
 

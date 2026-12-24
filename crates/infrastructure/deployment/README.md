@@ -34,22 +34,26 @@ After an interruption, inspect `DeploymentError::recovery()`. A provider can acc
 | :-----: | :------------------------------------- | :------------------------------------------------------------ | :--------- |
 |  [01]   | `network`, `subnet`, `peering`         | Networks they belong to                                       | 10 minutes |
 |  [02]   | `disk`, `attachment`                   | Source snapshot, then their machine                           | 10 minutes |
-|  [03]   | `address`, `route-table`, `tunnel`     | Attachment target, forwarding gateway, proxy                  | 5 minutes  |
+|  [03]   | `address`, `route-table`, `tunnel`     | Attachment target, forwarding gateway, nothing                | 5 minutes  |
 |  [04]   | `image`, `snapshot`                    | Source machine or disk                                        | 1 hour     |
 |  [05]   | `machine`, `runtime`, NAT gateway      | Subnets, then its firewall rules, jump host and routes        | 15 minutes |
 |  [06]   | Managed `instance`                     | Nothing                                                       | 45 minutes |
 |  [07]   | `services`, databases and queues       | Runtime of their machine. Each service and database by itself | Own checks |
 |  [08]   | Tasks and processes of an app          | Image, own services and databases, called processes, tasks    | Own checks |
 |  [09]   | Routes of an app at the proxy          | Processes of that app, then drain for `keep.stop.within`      | Own checks |
-|  [10]   | Public host name and certificate       | Loaded routes, tunnel and moved address                       | 15 minutes |
+|  [10]   | Public host name and certificate       | Loaded routes, connected tunnel of its zone and moved address | 15 minutes |
 |  [11]   | Release of an app                      | Every part and route of that app                              | None       |
 |  [12]   | Unused pools, roles, containers, ports | Releases and routes that used them                            | None       |
 
 Time counts from the start of the change. `timeout` and `--timeout` alone limit the whole run. When a run is stopped, supplier requests under way get ten seconds to record their reply. The result lists what is pending.
 
+Services of a machine wait for another machine only when that machine calls them and is new in this run.
+
 Failed changes withhold their dependents. Unreadable zones, prices, images and machines count as failures of what needs them. A refused schema, an unreadable database, a service that does not start or a route without a private path concerns its own app alone, also on a shared server.
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
+
+Each supplier object has one record at its address, with its declared settings, native identity and open request. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
 
 Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
 

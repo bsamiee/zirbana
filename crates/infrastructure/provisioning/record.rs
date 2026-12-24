@@ -6,7 +6,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::execution::{Fault, Outputs};
-use crate::graph::{Action, Change};
+use crate::graph::{Action, Change, Reason};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,10 +46,18 @@ impl<Address> Record<Address> {
     #[must_use]
     pub fn is_vacant(&self) -> bool { self.standing.is_none() && self.latest.as_ref().is_none_or(|request| request.outcome.is_some()) }
 
+    #[must_use]
+    pub fn open(&self) -> Option<&Request<Address>> { self.latest.as_ref().filter(|request| request.outcome.is_none()) }
+
+    #[must_use]
+    pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
+
     pub(crate) fn answer<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, (Option<Uuid>, Fault)> {
         let is_answer = |request: &&Request<Address>| {
             let is_same = (request.action, request.basis, &request.scope, &request.work) == (change.action, change.basis, &change.scope, work);
-            is_same && inputs.is_none_or(|inputs| request.inputs == *inputs) && request.outcome.as_ref().is_none_or(|outcome| outcome.is_ok() && request.protected == change.protected)
+            is_same
+                && inputs.is_none_or(|inputs| change.inputs.is_empty() || request.inputs == *inputs)
+                && request.outcome.as_ref().is_none_or(|outcome| outcome.is_ok() && request.protected == change.protected)
         };
         let sent = self.latest.as_ref().filter(|request| request.outcome.is_none() && request.receipt.is_some()).map(|request| request.id);
         match self.latest.iter().chain(&self.standing).find(is_answer) {
@@ -57,5 +65,13 @@ impl<Address> Record<Address> {
             None if self.basis() != change.basis => Err((None, Fault::Stale)),
             answer => Ok(answer),
         }
+    }
+}
+
+impl<Address: Clone + Ord> Request<Address> {
+    #[must_use]
+    pub fn resumed(&self, address: Address) -> Change<Address, Value> {
+        let Self { action, work, scope, protected, basis, .. } = self.clone();
+        Change { address, action, reason: Reason::Unfinished, work, basis, scope, protected, .. }
     }
 }

@@ -4,17 +4,14 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gix_hash::ObjectId;
-use ipnet::IpNet;
 use jiff::Timestamp;
 use oci_spec::image::{Digest, Platform};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
 use zirbana::errors::grouped;
-use zirbana::machine::Asset;
 use zirbana::names::{Domain, Name};
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_state::StateFailure;
 use zirbana_state::records::{Fingerprint, Revision};
 
@@ -40,15 +37,6 @@ pub enum OperationAction {
     Run,
     Create,
     Adopt,
-    PowerOff,
-    PowerOn,
-    Resize,
-    Grow,
-    Attach,
-    Detach,
-    Capture,
-    Assign,
-    Replace,
     Retire,
     Retain,
     Publish,
@@ -64,14 +52,6 @@ pub enum OperationTarget {
     Release,
     #[display("{_0}")]
     Machine(Id<{ Kind::Machine }>),
-    #[display("retirement of {_0}")]
-    Retirement(Id<{ Kind::Machine }>),
-    #[display("forwarding on {_0}")]
-    Gateway(Id<{ Kind::Machine }>),
-    #[display("guest forwarding on {_0}")]
-    GuestForwarding(Id<{ Kind::Machine }>),
-    #[display("managed database {_0}")]
-    ManagedDatabase(Name),
     #[display("initial contents of {instance}/{database}")]
     DatabaseSeed { instance: Name, database: String },
     #[display("artifact of {app} for {}/{}{}", platform.os(), platform.architecture(), suffix("/", platform.variant().as_ref()))]
@@ -96,28 +76,8 @@ pub enum OperationTarget {
     Container { machine: Id<{ Kind::Machine }>, engine: String, identity: String },
     #[display("Docker network {identity} on {machine} engine {engine}")]
     Network { machine: Id<{ Kind::Machine }>, engine: String, identity: String },
-    #[display("virtual network {_0}")]
-    VirtualNetwork(Name),
-    #[display("internet access of {_0}")]
-    InternetAccess(Name),
-    #[display("subnet {network}/{subnet}")]
-    Subnet { network: Name, subnet: IpNet },
-    #[display("peering between {network} and {peer}")]
-    Peering { network: Name, peer: Name },
-    #[display("tunnel {name} in account {account}")]
-    Tunnel { account: Uuid, name: String },
-    #[display("NAT gateway for {network}/{subnet}")]
-    Nat { network: Name, subnet: IpNet },
-    #[display("route table for {network}/{subnet}")]
-    SubnetRouteTable { network: Name, subnet: IpNet },
-    #[display("disk {_0}")]
-    Disk(Name),
-    #[display("snapshot {_0}")]
-    Snapshot(Name),
-    #[display("address {_0}")]
-    Address(Name),
-    #[display("machine image {_0}")]
-    Image(Name),
+    #[display("{_0}")]
+    Resource(Address),
     #[display("backup of {instance}/{database}")]
     Backup { instance: Name, database: String },
     #[display("service {_0}")]
@@ -129,41 +89,7 @@ impl PartialOrd for OperationTarget {
 }
 
 impl Ord for OperationTarget {
-    fn cmp(&self, other: &Self) -> Ordering { self.to_string().cmp(&other.to_string()) }
-}
-
-impl From<Asset<'_>> for OperationTarget {
-    fn from(asset: Asset<'_>) -> Self {
-        match asset {
-            Asset::Disk(disk) => Self::Disk(disk.id.name().clone()),
-            Asset::Snapshot(snapshot) => Self::Snapshot(snapshot.id.name().clone()),
-            Asset::Address(address) => Self::Address(address.id.name().clone()),
-            Asset::Image(image) => Self::Image(image.id.name().clone()),
-        }
-    }
-}
-
-impl OperationTarget {
-    pub(crate) const fn kind(&self) -> Kind {
-        match self {
-            Self::ManagedDatabase(_) => Kind::Instance,
-            Self::Machine(_) | Self::Retirement(_) => Kind::Machine,
-            Self::Gateway(_) | Self::GuestForwarding(_) => Kind::Forwarding,
-            Self::VirtualNetwork(_) => Kind::Network,
-            Self::InternetAccess(_) => Kind::Membership,
-            Self::Subnet { .. } => Kind::Subnet,
-            Self::Peering { .. } => Kind::Peering,
-            Self::Tunnel { .. } => Kind::Tunnel,
-            Self::Nat { .. } => Kind::Gateway,
-            Self::SubnetRouteTable { .. } => Kind::RouteTable,
-            Self::Disk(_) => Kind::Disk,
-            Self::Snapshot(_) => Kind::Snapshot,
-            Self::Address(_) => Kind::Address,
-            Self::Image(_) => Kind::Image,
-            Self::Route(_) => Kind::Route,
-            _ => Kind::Release,
-        }
-    }
+    fn cmp(&self, other: &Self) -> Ordering { (matches!(self, Self::Resource(_)), self.to_string()).cmp(&(matches!(other, Self::Resource(_)), other.to_string())) }
 }
 
 impl OperationId {
@@ -209,14 +135,8 @@ pub enum NativeReceipt {
     Machine {
         identity: String,
     },
-    ProviderOperation {
-        locator: String,
-        operation: serde_json::Value,
-    },
-    ProviderAllocation {
-        identity: String,
-        receipt: serde_json::Value,
-    },
+    SeedTasks(BTreeSet<ProcessReference>),
+    Database(DatabaseIdentity),
     Task {
         container: String,
         exit: Option<i64>,
@@ -256,33 +176,23 @@ pub enum NativeReceipt {
 }
 
 impl NativeReceipt {
-    pub fn provider_data<T: DeserializeOwned>(&self) -> Result<Option<(&str, T)>, serde_json::Error> {
-        match self {
-            Self::ProviderAllocation { identity, receipt } => T::deserialize(receipt).map(|value| Some((identity.as_str(), value))),
-            _ => Ok(None),
-        }
-    }
-
     const fn settles(&self, action: OperationAction) -> bool {
         match self {
             Self::Removed => matches!(action, OperationAction::Retire),
             Self::Task { exit, .. } => matches!(exit, Some(0)),
-            Self::ProviderOperation { .. } | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. } => false,
+            Self::SeedTasks(_) | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. } => false,
             _ => !matches!(action, OperationAction::Retire),
         }
     }
 
     fn succeeds(&self, held: &Self) -> bool {
         match (held, self) {
-            (Self::Task { container: held, exit: None }, Self::Task { container: next, .. })
-            | (Self::ProviderOperation { locator: held, .. }, Self::ProviderOperation { locator: next, .. })
-            | (Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. }, Self::Machine { identity: next } | Self::ProviderAllocation { identity: next, .. }) => held == next,
+            (Self::Task { container: held, exit: None }, Self::Task { container: next, .. }) | (Self::Machine { identity: held }, Self::Machine { identity: next }) => held == next,
             (_, Self::Removed)
+            | (Self::SeedTasks(_), Self::SeedTasks(_) | Self::Database(_))
             | (Self::Workloads { .. }, Self::Workloads { .. })
             | (Self::ReleaseGuard { .. } | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. }, Self::ReleaseGuard { .. })
-            | (Self::Route { .. }, Self::Route { .. })
-            | (Self::ProviderOperation { .. }, Self::ProviderAllocation { .. })
-            | (Self::ProviderAllocation { .. }, Self::ProviderOperation { .. }) => true,
+            | (Self::Route { .. }, Self::Route { .. }) => true,
             _ => false,
         }
     }
@@ -339,9 +249,6 @@ impl Operation {
     pub fn responsible_machine<'operation>(&'operation self, id: &'operation OperationId) -> Option<&'operation Name> {
         self.machine().map(Id::name).or(match &id.target {
             OperationTarget::Machine(machine)
-            | OperationTarget::Retirement(machine)
-            | OperationTarget::Gateway(machine)
-            | OperationTarget::GuestForwarding(machine)
             | OperationTarget::Ingress { machine, .. }
             | OperationTarget::Process { machine, .. }
             | OperationTarget::Container { machine, .. }

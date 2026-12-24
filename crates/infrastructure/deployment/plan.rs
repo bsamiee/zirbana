@@ -20,6 +20,7 @@ use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::Hosting;
+use zirbana_provisioning::graph::Action;
 use zirbana_registry::platforms::linux_architectures;
 use zirbana_registry::{Client, PinnedImage};
 use zirbana_state::records::Fingerprint;
@@ -273,7 +274,15 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     );
     let networks = inventory.settle(&named.id, networks).unwrap_or_default();
     inventory.connectivity = networks.into_iter().filter_map(|(name, result)| inventory.settle(Address::from(Segment::Network(name.clone())), result).map(|network| (name, network))).collect();
-    inventory.assets = assets.into_iter().filter_map(|(key, found)| inventory.settle(key.clone(), found).map(|resource| (key, resource))).collect();
+    for (address, found) in assets {
+        let Some((found, standing)) = inventory.settle(address.clone(), found) else { continue };
+        inventory.standing.extend(standing);
+        inventory.assets.push((address, found));
+    }
+    inventory.standing.extend(state.iter().flat_map(|state| topology.standing(&inventory.connectivity, state)));
+    let held = |machine: &&zirbana::machine::Machine| inventory.machines.get(machine.id.name()).is_some_and(|held| held.stands(machine));
+    inventory.standing.extend(named.machines.iter().filter(held).map(|machine| Address::from(&machine.id)));
+    inventory.standing.extend(crate::ingress::edge::tunnels(named).into_keys());
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
     let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.contents.volumes), run.deadline()).await;
     if let Some(accepted) = &assigned {
@@ -295,12 +304,13 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
                 .collect::<Vec<_>>()
                 .await;
             inventory.managed = observed.into_iter().filter_map(|(instance, change)| Some((instance.name().clone(), inventory.settle(instance.address(), change)?))).collect();
+            let kept = inventory.managed.iter().filter(|(_, change)| change.action == Action::Keep).map(|(name, _)| crate::hosted::server_of(name));
+            inventory.standing.extend(kept);
         }
     }
     if let Some(state) = &state {
         let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
-        inventory.undeclared =
-            inventory.settle(Address::from(&named.id).child(Segment::Release), crate::retirement::resources::undeclared(state, named, &hosted, accounts, project).await).unwrap_or_default();
+        inventory.undeclared = crate::retirement::resources::undeclared(state, named, &hosted);
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let input = match &assigned {

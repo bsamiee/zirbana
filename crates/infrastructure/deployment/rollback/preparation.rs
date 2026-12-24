@@ -103,7 +103,7 @@ pub(super) async fn prepare(
         return Err(RestoreError::UnresolvedEffects(Box::new(id.clone())).into());
     }
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| match (&id.target, id.action, entry.outcome()) {
-        (OperationTarget::Ingress { .. } | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }, _, None) => id.revision != revision,
+        (OperationTarget::Ingress { .. } | OperationTarget::Route(_), _, None) => id.revision != revision,
         (OperationTarget::Ingress { .. }, OperationAction::Publish, Some(OperationOutcome::Rejected { .. })) => id.revision == revision,
         _ => false,
     }) {

@@ -2,20 +2,20 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use zirbana::environment::Environment;
+use serde_json::Value;
 use zirbana::machine::{Retirement, StorageDisposition};
-use zirbana_accounts::{Identity, Lookup, Observation, Recorded, Resource, Standing, Supplier};
-use zirbana_compute::machines::{Change, Machine, Power, PowerState};
+use zirbana::reference::Address;
+use zirbana_accounts::Recorded;
+use zirbana_provisioning::graph::Action;
 
 use super::RemovalError;
 use super::report::ProviderImpact;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::accounts::compute::{deletes_boot_disk, is_ordered, provider, retention};
-use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use crate::machines::servers::{power_off, provider_scope};
-use crate::provisioning::{Provisioning, Steps};
-use crate::state::{Claim, Snapshot};
+use crate::accounts::compute::{deletes_boot_disk, is_ordered, provider};
+use crate::journal::{NativeReceipt, OperationAction, OperationTarget};
+use crate::machines::servers::{SCOPE, provider_scope, standing};
+use crate::state::Snapshot;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,12 +48,6 @@ pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &S
     Ok(ProviderImpact { provider, id: target.identity.id, immutable_id: target.identity.immutable, storage, volumes, power })
 }
 
-async fn standing(machines: &dyn Supplier<Machine>, target: &Recorded) -> Result<Option<Observation<Machine>>, DeploymentError> {
-    let found = machines.read(Lookup::Id(&target.identity.id)).await?.filter(|found| found.observed.power != PowerState::Deleted);
-    let is_same = found.as_ref().is_none_or(|found| found.is(machines.provider(), &target.identity));
-    Ok(is_same.then_some(found).ok_or_else(|| RemovalError::refused(UNMATCHED))?)
-}
-
 fn serving(request: &Retirement, state: &Snapshot, origin: Timestamp) -> bool {
     let mut active = BTreeSet::new();
     let mut removed = BTreeSet::new();
@@ -73,80 +67,19 @@ fn serving(request: &Retirement, state: &Snapshot, origin: Timestamp) -> bool {
     !active.is_subset(&removed)
 }
 
-// --- [REMOVAL] -------------------------------------------------------------------------
-
-pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
-    let (owned, _) = owned(request, &run.state())?;
-    let same = (&owned.identity.id, &owned.identity.immutable) == (&planned.id, &planned.immutable_id) && request.storage == planned.storage;
-    same.ok_or(RemovalError::Drift)?;
-    let account = accounts.compute(&request.capacity, None).await?;
-    if planned.power.is_some() && run.state().journal().unsettled_for(&OperationTarget::Machine(request.machine.clone()), OperationAction::Retire).is_none() {
-        for action in [OperationAction::PowerOff, OperationAction::Apply] {
-            let id = run.operation(&OperationTarget::Retirement(request.machine.clone()), action);
-            advance(request, account.machines(), &owned, &id, run).await?;
-        }
-    }
-    let id = run.operation(&OperationTarget::Machine(request.machine.clone()), OperationAction::Retire);
-    advance(request, account.machines(), &owned, &id, run).await?;
-    Ok(run.latest(&id))
-}
-
-async fn advance(request: &Retirement, machines: &dyn Supplier<Machine>, owned: &Recorded, id: &OperationId, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
-    let kept = Change::Retain(retention(request.storage));
-    let is_reached = |found: &Observation<Machine>, change| Machine::compare(found, change, machines.provider()) == Standing::Settled;
-    let insists = run.halfway().filter(|_| id.action == OperationAction::PowerOff);
-    let steps = Steps::of(
-        async |_| standing(machines, owned).await,
-        |found: Option<&Observation<Machine>>, _| {
-            found.is_none_or(|found| match id.action {
-                OperationAction::PowerOff => is_reached(found, &Change::Power(Power::Off)),
-                OperationAction::Apply => is_reached(found, &kept),
-                _ => false,
-            })
-        },
-        async |found: Option<&Observation<Machine>>, attempt| {
-            Ok(match id.action {
-                OperationAction::PowerOff => power_off(machines, owned, insists, attempt).await,
-                OperationAction::Apply => machines.change(owned, &kept, attempt).await,
-                _ if found.is_some_and(|found| !is_reached(found, &kept)) => return Err(RemovalError::refused("the retention of its disks changed before its removal").into()),
-                _ => machines.remove(owned, attempt).await,
-            }?)
-        },
-        async |operation| machines.status(operation).await,
-    );
-    let intent = serde_json::to_value((&owned.identity.immutable, request.storage))?;
-    let steps = Steps { machine: Some(request.machine.clone()), intent, repeats: id.action == OperationAction::Apply, insists, ..steps };
-    Ok(run.converge(id, steps).await?.is_ready())
-}
-
-pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
-    let (OperationTarget::Machine(machine) | OperationTarget::Retirement(machine)) = &id.target else { return Ok(false) };
-    let Some(request) = environment.retire_machines.iter().find(|request| &request.machine == machine) else { return Ok(false) };
-    let (target, _) = owned(request, &claim.state())?;
-    let account = accounts.compute(&request.capacity, None).await?;
-    let run = &Provisioning::observing(claim, id.revision);
-    advance(request, account.machines(), &target, id, run).await
-}
+// --- [OWNERSHIP] -----------------------------------------------------------------------
 
 pub(super) fn is_retired(request: &Retirement, state: &Snapshot) -> bool {
-    let target = OperationTarget::Machine(request.machine.clone());
-    let lifetime =
-        |id: &OperationId, held: &Operation| matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Retire) && held.outcome() == Some(&OperationOutcome::Applied);
-    state.journal().latest_where(&target, lifetime).is_some_and(|(id, _)| id.action == OperationAction::Retire) && !state.contents.servers.contains_key(request.machine.name())
+    state
+        .record(&(&request.machine).into())
+        .is_some_and(|record| record.is_vacant() && record.latest.as_ref().is_some_and(|latest| latest.action == Action::Remove && matches!(latest.outcome, Some(Ok(_)))))
 }
 
-fn owned(request: &Retirement, state: &Snapshot) -> Result<(Recorded, Timestamp), DeploymentError> {
+pub(super) fn owned(request: &Retirement, state: &Snapshot) -> Result<(Recorded, Timestamp), DeploymentError> {
     let Retirement { machine, capacity, provider_id, .. } = request;
-    let record = state.contents.servers.get(machine.name()).ok_or_else(|| RemovalError::refused(UNMATCHED))?;
-    let (id, immutable_id) = record.id.as_deref().zip(record.immutable_id.as_deref()).ok_or_else(|| RemovalError::refused(UNMATCHED))?;
-    (record.scope.is_some() && record.scope == provider_scope(capacity)? && id == provider_id).then_some(()).ok_or_else(|| RemovalError::refused(UNMATCHED))?;
-    let origin = record
-        .operation
-        .as_ref()
-        .filter(|source| matches!(source.action, OperationAction::Create | OperationAction::Adopt) && matches!(&source.target, OperationTarget::Machine(owner) if owner == machine))
-        .and_then(|source| state.journal().get(source))
-        .filter(|operation| operation.outcome() == Some(&OperationOutcome::Applied))
-        .ok_or_else(|| RemovalError::refused(UNMATCHED))?;
-    let identity = Identity { id: id.to_owned(), immutable: immutable_id.to_owned() };
-    Ok((Recorded { identity, owner: Some(origin.request()) }, origin.completed_at().unwrap_or(origin.at())))
+    let (address, refused) = (Address::from(machine), || RemovalError::refused(UNMATCHED));
+    let acquired = state.record(&address).and_then(|record| record.standing.as_ref()).ok_or_else(refused)?.at;
+    let held = state.held(&address)?.filter(|held| held.owner.is_some() && held.identity.id == *provider_id).ok_or_else(refused)?;
+    let is_here = state.output::<Value>(&address, SCOPE)? == Some(provider_scope(capacity)?);
+    Ok(is_here.then_some((held, acquired)).ok_or_else(refused)?)
 }

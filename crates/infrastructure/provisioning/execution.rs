@@ -105,7 +105,7 @@ pub enum Failure<Address, E> {
 
 // --- [RECORDING]
 
-trait Ledger<Address>: Send + Sync {
+pub trait Ledger<Address>: Send + Sync {
     fn read(&self, address: &Address) -> Option<Record<Address>>;
 
     fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>>;
@@ -124,9 +124,8 @@ impl<Address: zirbana_state::Address> Ledger<Address> for zirbana_state::Claim<A
     }
 }
 
-#[cfg(feature = "state")]
-impl<'run, Address: zirbana_state::Address, E: Error> From<&'run zirbana_state::Claim<Address, Record<Address>>> for Records<'run, Address, E> {
-    fn from(claim: &'run zirbana_state::Claim<Address, Record<Address>>) -> Self { Self(Some((claim, |error| std::error::Report::new(error).to_string()))) }
+impl<'run, Address, E: Error, L: Ledger<Address>> From<&'run L> for Records<'run, Address, E> {
+    fn from(ledger: &'run L) -> Self { Self(Some((ledger, |error| std::error::Report::new(error).to_string()))) }
 }
 
 // --- [RUNS]
@@ -230,7 +229,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     pub(crate) fn refused(&self, fault: Fault) -> ChangeError<Address> { ChangeError { address: self.change.address.clone(), request: Some(self.request.id), fault } }
 
     pub(crate) async fn save(&self, record: Record<Address>) -> Result<(), ChangeError<Address>> {
-        match self.scheduler.ledger {
+        match self.scheduler.ledger(self.change) {
             Some(ledger) => ledger.write(&self.change.address, record).await.map_err(|source| self.refused(Fault::Unrecorded(source))),
             None => Ok(()),
         }
@@ -332,18 +331,23 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
             Either::Right(secret) => Either::Right((name, secret.clone())),
         });
         let inputs = Outputs { values, secrets };
-        let record = self.ledger.and_then(|ledger| ledger.read(&change.address)).unwrap_or_default();
-        let held = record.answer(change, &work, Some(&inputs)).map_err(refused)?;
-        if let Some(Request { outcome: Some(Ok(outputs)), .. }) = held {
+        let record = self.ledger(change).and_then(|ledger| ledger.read(&change.address)).unwrap_or_default();
+        if change.action == Action::Keep {
+            let outputs = record.standing.and_then(|standing| standing.outcome?.ok());
+            return Ok(ControlFlow::Break(Some(outputs.unwrap_or_default())));
+        }
+        let held = record.answer(change, &work, Some(&inputs)).map_err(refused)?.cloned();
+        if let Some(Request { outcome: Some(Ok(outputs)), .. }) = &held {
             return Ok(ControlFlow::Break(Some(outputs.clone())));
         }
         let resumed = held.is_some();
-        let (id, at, receipt) = held.map_or_else(|| (Uuid::new_v4(), Timestamp::now(), None), |held| (held.id, held.at, held.receipt.clone()));
+        let (id, at, receipt) = held.as_ref().map_or_else(|| (Uuid::new_v4(), Timestamp::now(), None), |held| (held.id, held.at, held.receipt.clone()));
         if self.stop.is_cancelled() && receipt.is_none() && !is_done {
             return Ok(ControlFlow::Break(None));
         }
         let Change { action, scope, protected, basis, .. } = change;
-        let dependencies = change.needs().into_iter().cloned().collect();
+        let dependencies = held.as_ref().map_or_else(|| change.needs().into_iter().cloned().collect(), |held| held.dependencies.clone());
+        let inputs = held.as_ref().filter(|_| change.inputs.is_empty()).map_or(inputs, |held| held.inputs.clone());
         let step = Step {
             change,
             request: Request { id, at, action: *action, work, inputs, dependencies, scope: scope.clone(), protected: *protected, basis: *basis, receipt, outcome: None },
@@ -357,6 +361,8 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
         step.proceed().await?;
         Ok(ControlFlow::Continue((step, resumed)))
     }
+
+    fn ledger(&self, change: &Change<Address>) -> Option<&dyn Ledger<Address>> { self.ledger.filter(|_| change.recorded) }
 
     async fn place(&self, change: &Change<Address>) -> Option<SemaphorePermit<'_>> { self.places.get(&change.scope)?.acquire().await.ok() }
 }

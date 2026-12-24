@@ -27,7 +27,8 @@ use crate::application::{Runtime, deployed, finish, seeds, task, withdraw};
 use crate::ingress::{Backend, Gateway, Ingress, origin, routed};
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::network::connectivity::Connectivity;
-use crate::provisioning::Provisioning;
+use crate::storage::refused;
+use crate::suppliers::expected;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,7 +83,7 @@ impl<'run> Deploying<'run> {
         let id = &host.machine.id;
         let configuration = state.configurations.get(id.name()).ok_or_else(|| DeploymentError::Unplaced { environment: id.name().clone() })?;
         let configured = configuration.get_or_try_init(async || {
-            let connectivity = self.paths(|paths| Connectivity::observe(self.operator.document, paths));
+            let connectivity = self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths)))?;
             let (held, record) = (self.claim.state(), &self.claim.state().contents.record);
             let hosted = self.databases.iter().filter_map(|(&name, cell)| Some((name, cell.get()?))).collect();
             let target = (id, &host.ready()?.docker, &self.operator.project);
@@ -183,7 +184,7 @@ impl<'run> Deploying<'run> {
         let runtime = host.ready()?;
         let gateway = Gateway::new(&runtime.docker, &self.operator.project, &host.machine.id);
         let observed = host.settled.get().ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() })?;
-        let ingress = Ingress { gateway, observed, environment: self.named, placement: self.placement, proxy: OnceCell::new(), tunnels: OnceCell::new(), bound: self.bound };
+        let ingress = Ingress { gateway, observed, environment: self.named, placement: self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
         let private = self.paths(|paths| ingress.private(paths))?;
         ingress.open(&private, runtime.connection.host()).await?;
         drop(self.ingress.set(ingress));
@@ -194,7 +195,11 @@ impl<'run> Deploying<'run> {
         self.ingress.get().ok_or_else(|| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: "the ingress proxy is not running".to_owned() })
     }
 
-    pub(super) async fn connect_tunnels(&self, run: &Provisioning<'_>) -> Result<(), DeploymentError> { self.entrance()?.connect(&self.operator.accounts, run).await }
+    pub(super) async fn connect_tunnel(&self, address: &Address) -> Result<(), DeploymentError> {
+        let tunnel = address.parent().unwrap_or_else(|| address.clone());
+        let held = self.claim.state().held(&tunnel)?.ok_or_else(|| refused(&tunnel, "has no recorded native identity"))?;
+        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, expected(Kind::Tunnel).unwrap_or_default()).await
+    }
 
     pub(super) async fn publish(&self, owner: &Address) -> Result<(), DeploymentError> {
         let (ingress, revision) = (self.entrance()?, self.release.identity.revision);

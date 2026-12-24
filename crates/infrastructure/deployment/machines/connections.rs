@@ -57,8 +57,8 @@ impl<'environment> Connections<'environment> {
         match &machine.capacity {
             Capacity::Ssh(Ssh { host, port, user }) => self.dial(machine, (host.as_ref().into(), *port, user.as_ref()), state).await,
             capacity => {
-                let recorded = state.contents.servers.get(machine.id.name()).and_then(|held| held.id.as_deref());
-                let reference = recorded.or(machine.origin.id());
+                let recorded = state.held(&(&machine.id).into())?;
+                let reference = recorded.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id());
                 let instance = located(self.accounts, capacity, reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?).await?;
                 self.open_instance(machine, &instance, state).await
             }

@@ -305,7 +305,7 @@ async fn retire_edge(
     match accounts.cache_rules(zone, authority)?.filter(|_| records.iter().any(RecordSet::is_proxied)) {
         Some(rules) => {
             rules.delete(host.as_ref(), ownership::owner(project)).await?;
-            super::edge::withdraw((named, project), accounts, state, authority, host).await
+            super::edge::withdraw(named, accounts, state, zone, host).await
         }
         None => Ok(()),
     }
