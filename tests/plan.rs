@@ -251,7 +251,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     assert!(!exposed, "the pull reports its registry without exposing its credentials: {text}{rows}");
     let restarted_actions = [("container", "zirbana.tools.local.cache", "restart"), ("container", "builder", "restart")];
     let engine = [("engine", "1.4.2 user", "write"), ("timer", "zirbana.prune", "reload"), ("engine", "2.1.0 system", "unchanged"), ("timer", "zirbana.prune.system", "load")];
-    let signed_app = format!("ghcr.io/bsamiee/app@{app} with the credential of ghcr.io");
+    let signed_app = format!("ghcr.io/bsamiee/app:1@{app} with the credential of ghcr.io");
     let docker = [
         ("image", member_ref.as_str(), "pull"),
         ("image", signed_app.as_str(), "pull"),
@@ -479,7 +479,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
                      "timeout":null,"zone":null,"visibility":"public","edge":null},
                 ]),
             ),
-            ("/images", json!([busybox, format!("ghcr.io/bsamiee/index@sha256:{} with the credential of ghcr.io", "9".repeat(64))])),
+            ("/images", json!([busybox, format!("{index}@sha256:{} with the credential of ghcr.io", "9".repeat(64))])),
             ("/daemons/0/on", json!("machine:web")),
         ],
     );
