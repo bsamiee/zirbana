@@ -4,6 +4,7 @@ remove() {
     collection=$1 key=$2
     shift 2
     for filter; do
+        case $collection$filter in 'images/json{"label"'*) continue ;; esac
         engine --get "http://engine/$collection" --data all=1 --data-urlencode "filters=$filter"
     done | grep -o "\"$key\"[^\"]*" | sed 's/.*"//' | sort -u | {
         while read -r name; do

@@ -40,6 +40,7 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     let changed_body = b"<p>modified</p>\n";
     fs_err::tokio::write(&served_file, first_body).await?;
     fs_err::tokio::write(&outside, b"developer notes\n").await?;
+    fs_err::tokio::write(folder.join("revision"), unique("host-build")).await?;
     commit(&repository).await?;
     let revision = git(&repository, &["rev-parse", "HEAD"]).await?;
     let independent_index = home.path().join("git-index");
@@ -57,7 +58,7 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     let [first, repeat, changed] = ["first", "repeat", "changed"].map(|kind| repository_named(&format!("{repository_name}-{kind}")));
     [&first, &repeat, &changed].into_iter().try_for_each(|images| own(&docker, &[Object::Image(images.repository())]))?;
     let content = Content::Files { folder: folder.strip_prefix(&project)?.to_owned(), from: None };
-    let request = Image { content, platforms: NEVec::new(platform.clone()), labels: BTreeMap::from([("fixture.label".to_owned(), "kept".to_owned())]), .. };
+    let request = Image { content, platforms: NEVec::new(platform.clone()), labels: BTreeMap::from([("fixture.label".to_owned(), repository_name.clone())]), .. };
     let cache = home.path().join("snapshots");
     let capture = async || WorkingTree::read(&cache, &project).await?.capture(&request, async |_| Err(Trial::from(io::Error::other("a folder of files needs no evaluation")))).await;
     let build_tag = async |images: &Reference, captured: &Capture, body: &[u8]| {
@@ -121,10 +122,10 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     assert_ne!(revision, next_revision, "the control changes the project's Git revision");
     assert_eq!(original, repeated, "a commit outside the served folder preserves the tagged image and build identity");
     let epoch = jiff::Timestamp::UNIX_EPOCH.as_second();
-    assert_eq!((original.3, original.4, original.5), ((tree, "kept".to_owned()), None, epoch), "the first image records the scoped Git tree at the reproducible epoch");
+    assert_eq!((original.3, original.4, original.5), ((tree, repository_name.clone()), None, epoch), "the first image records the scoped Git tree at the reproducible epoch");
     assert_eq!(
         (replacement.3, replacement.4, replacement.5),
-        ((changed_tree, "kept".to_owned()), None, epoch),
+        ((changed_tree, repository_name), None, epoch),
         "the working-copy image records the new scoped Git tree and keeps the reproducible epoch"
     );
     assert_ne!(replacement.2, original.2, "the build identity follows the changed input tree");

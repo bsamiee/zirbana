@@ -51,6 +51,7 @@ export default backend("{backend}", app("portfolio", node("./portfolio"), {{
     fs_err::tokio::create_dir_all(&app).await?;
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     fs_err::tokio::write(app.join("package.json"), r#"{"name":"portfolio","version":"1.0.0","type":"module","engines":{"node":"^24"},"packageManager":"pnpm@13.0.0-alpha.0"}"#).await?;
+    fs_err::tokio::write(app.join("backend"), &backend).await?;
     fs_err::tokio::write(app.join("pnpm-lock.yaml"), include_str!("../fixtures/bases/lone/pnpm-lock.yaml")).await?;
     fs_err::tokio::write(
         app.join("server.js"),

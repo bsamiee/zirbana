@@ -134,12 +134,13 @@ pub(crate) async fn served(docker: &Docker, case: &str, files: &[&str], content:
     let root = TempDir::new()?;
     let repository = root.path().join("mono");
     write_fixture(&repository, &fixture(case, files).await?).await?;
+    let images = repository_named(&unique(&format!("host-base-{case}")));
+    stream::iter(files.first()).map(Ok).try_for_each(async |file| fs_err::tokio::write(repository.join(file).with_file_name("revision"), images.repository()).await).await?;
     commit(&repository).await?;
     let working = WorkingTree::read(&root.path().join("snapshots"), &repository).await?;
-    let images = repository_named(&unique(&format!("host-base-{case}")));
     own(docker, &[Object::Image(images.repository())])?;
     let daemon = docker.daemon().await?;
-    let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), case.to_owned())]);
+    let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), images.repository().to_owned())]);
     let generated = generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect();
     let request = Image { content, platforms: NEVec::new(daemon.platform.clone()), generated, labels: labels.clone() };
     let captured = working.capture(&request, evaluating(docker, &daemon.platform)?).await?;
