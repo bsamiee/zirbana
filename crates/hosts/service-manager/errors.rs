@@ -12,6 +12,8 @@ use zirbana_machine::MachineError;
 use crate::manager::Manager;
 use crate::readiness::CheckError;
 use crate::service::ServiceId;
+use crate::status::ProcessState;
+use crate::supervision::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,6 +41,8 @@ pub enum Field {
     Schedule,
     #[display("time zone")]
     TimeZone,
+    #[display("log limits")]
+    Logs,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -47,8 +51,14 @@ pub enum ServiceError {
     Unsupported { service: String, field: Field, manager: Manager, found: String },
     #[error("`{service}` was not ready within {}", duration(*within))]
     NotReady { service: String, within: Duration, source: Box<CheckError> },
-    #[error("{manager} answered exit {exit} and no status of `{service}`: {output}")]
-    Status { manager: Manager, service: String, exit: u32, output: String },
+    #[error("{manager} has no {scope} instance running")]
+    Offline { manager: Manager, scope: Scope },
+    #[error("systemd could not {operation}")]
+    Bus { operation: String, source: Box<zbus::Error> },
+    #[error("systemd could not {operation}: {result}, {cause}{}", if let ProcessState::Ended(status) = process { format!(" ({status})") } else { String::new() })]
+    Job { operation: String, result: String, cause: String, process: ProcessState },
+    #[error("launchd listed its jobs in another form: {line}")]
+    Listing { line: String },
     #[error("`{service}` is not a name `{prefix}` owns. Follow the prefix with a lowercase letter, then lowercase letters, digits or hyphens")]
     Unowned { service: String, prefix: String },
     #[error("other files override {service}: {}", .paths.iter().map(|path| path.display()).format(", "))]
@@ -71,6 +81,16 @@ pub enum ServiceError {
 
 impl From<ServiceError> for NEVec<ServiceError> {
     fn from(value: ServiceError) -> Self { Self::new(value) }
+}
+
+impl ServiceError {
+    pub(crate) fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::Machine(source) => source.is_connection_lost(),
+            Self::Bus { source, .. } => matches!(source.as_ref(), zbus::Error::InputOutput(_)),
+            _ => false,
+        }
+    }
 }
 
 impl From<io::Error> for ServiceError {

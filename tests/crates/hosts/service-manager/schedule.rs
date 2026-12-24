@@ -6,11 +6,10 @@ use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
 use nonempty_collections::nev;
-use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_machine::Machine;
-use zirbana_service_manager::{Field, File, Manager, ProcessState, Schedule, ScheduleStatus, ScheduledService, Scope, ServiceError, ServiceId, ServiceManager};
-use zirbana_ssh_tests::with_host;
+use zirbana_machine::files::Entry;
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{Field, Manager, Schedule, ScheduledService, ServiceError, ServiceId};
 
 use super::fixtures::{home, property_list, sections, services, unit};
 
@@ -30,12 +29,14 @@ fn export(scope: Scope, schedule: Schedule) -> ScheduledService {
     }
 }
 
-fn files(manager: Manager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> { services(manager, Path::new(home(manager))).schedule_files(scheduled) }
+fn files(manager: Manager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> { services(manager, Path::new(home(manager))).schedule_files(scheduled) }
 
 fn units(scheduled: &ScheduledService, folder: &str) -> Result<[String; 2], Box<dyn Error>> {
     let files = files(Manager::Systemd, scheduled)?;
-    assert_eq!(files.len(), 2, "a timer and its service, and no variables");
-    Ok([unit(&files, &Path::new(folder).join("example.export.timer"))?, unit(&files, &Path::new(folder).join("example.export.service"))?])
+    let timer = Path::new(folder).join("example.export.timer");
+    let link = Path::new(folder).join("timers.target.wants/example.export.timer");
+    assert_eq!((files.len(), files.get(&link)), (3, Some(&Entry::Link(timer.clone()))), "a timer, its service and its link, and no variables");
+    Ok([unit(&files, &timer)?, unit(&files, &Path::new(folder).join("example.export.service"))?])
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -101,31 +102,4 @@ fn weekdays_stay_distinct_and_a_zone_applies_where_the_manager_has_one() -> Resu
     );
     assert_matches!(files(Manager::Launchd, &job), Err(ServiceError::Unsupported { field: Field::TimeZone, .. }), "launchd follows its host's clock");
     Ok(())
-}
-
-#[rstest]
-#[case::armed("enabled", true)]
-#[case::active_but_not_enabled("disabled", false)]
-#[tokio::test]
-async fn a_timer_is_armed_once_active_and_enabled_whatever_its_last_run_did(#[case] enrollment: &'static str, #[case] enabled: bool) -> Result<(), Box<dyn Error>> {
-    let reply = move |command: &str| {
-        let words = shlex::split(command).unwrap_or_default();
-        match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            ["sh", "-c", script] if script.contains("/systemd/private") => (0, Vec::new()),
-            [.., "show", "--property=ActiveState,UnitFileState", "--", "example.export.timer"] => (0, format!("ActiveState=active\nUnitFileState={enrollment}\n").into_bytes()),
-            [.., "list-timers", "--all", "--output=json", "example.export.timer"] =>
-                (0, json!([{"unit":"example.export.timer", "activates":"example.export.service", "next":1_797_742_222_654_321_u64, "last":1_797_742_108_123_456_u64}]).to_string().into_bytes()),
-            [.., "show", _, "--", "example.export.service"] => (0, b"LoadState=loaded\nActiveState=failed\nMainPID=0\nExecMainCode=1\nExecMainStatus=23\n".to_vec()),
-            _ => (127, command.as_bytes().to_vec()),
-        }
-    };
-    with_host(reply, async |host| {
-        let services = ServiceManager { machine: Machine::from(host), ..services(Manager::Systemd, Path::new("/home/dev")) };
-        let timer = services.schedule_status(Scope::User, EXPORT).await?.ok_or("the fixture answers as a running user manager")?;
-        let (next, last) = ("2026-12-20T04:50:22.654321Z".parse()?, "2026-12-20T04:48:28.123456Z".parse()?);
-        assert_eq!(timer, ScheduleStatus { active: true, enabled: Some(enabled), next: Some(next), last: Some(last), last_run: ProcessState::Exited { code: 23 } });
-        assert_eq!(timer.is_armed(), enabled);
-        Ok(())
-    })
-    .await
 }

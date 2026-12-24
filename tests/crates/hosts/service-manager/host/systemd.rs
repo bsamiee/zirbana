@@ -11,8 +11,8 @@ use rstest::rstest;
 use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
-use zirbana_service_manager::readiness::{Check, Readiness};
-use zirbana_service_manager::{Attempts, Control, Folders, Limits, ProcessState, Restart, Schedule, ScheduledService, Scope, Service, ServiceError, ServiceId, ServiceManager, Signal, Start, Stop};
+use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
+use zirbana_service_manager::{Control, Folders, ProcessState, Readiness, Schedule, ScheduledService, Service, ServiceError, ServiceId, ServiceManager};
 use zirbana_ssh_tests::Container;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -38,6 +38,7 @@ fn sleeper(scope: Scope, seconds: &str) -> Service {
         working_directory: Some(PathBuf::from("/tmp")),
         user: None,
         limits: Limits::default(),
+        logs: None,
         after: BTreeSet::new(),
         start: match scope {
             Scope::User => Start::Login,
@@ -57,7 +58,7 @@ fn unready(scope: Scope, within: Duration) -> Service {
 
 async fn converge(services: &ServiceManager, wanted: &[Service]) -> Result<Vec<Action>, NEVec<ServiceError>> {
     services.recover(PREFIX, ONE).await?;
-    let plan = services.plan(PREFIX, wanted, &services.observe(PREFIX, wanted, ONE).await?)?;
+    let plan = services.plan(PREFIX, wanted, &services.observe(PREFIX, wanted).await?)?;
     services.apply(&plan, ONE).await?;
     Ok(plan.stages().flatten().map(|change| change.action.clone()).collect())
 }
@@ -125,7 +126,7 @@ async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn
     services.control(&web.id, Control::Restart).await?;
     assert_ne!(process().await?, running);
     services.control(&web.id, Control::Stop).await?;
-    assert_matches!(process().await?, ProcessState::NotLoaded | ProcessState::Exited { .. } | ProcessState::Signalled { .. });
+    assert_matches!(process().await?, ProcessState::NotLoaded | ProcessState::Ended(_));
     services.control(&web.id, Control::Start).await?;
     assert_matches!(process().await?, ProcessState::Running { .. });
     Ok(())
@@ -139,8 +140,8 @@ async fn an_abandoned_change_is_settled_and_a_user_unit_returns_with_the_next_lo
     converge(&services, core::slice::from_ref(&web)).await.map_err(first)?;
     let abandoned = timeout(Duration::from_secs(3), converge(&services, &[unready(Scope::User, Duration::from_mins(5))])).await;
     assert_matches!(abandoned, Err(_), "the change was dropped while it waited");
-    let observed = services.observe(PREFIX, &[], ONE).await.map_err(first)?;
-    assert_eq!(observed.interrupted.len(), 1);
+    let observed = services.observe(PREFIX, &[]).await.map_err(first)?;
+    assert_eq!(services.plan(PREFIX, &[], &observed).map_err(first)?.interrupted().count(), 1);
     assert_eq!(converge(&services, core::slice::from_ref(&web)).await.map_err(first)?, [Action::Unchanged], "recovery returned the former unit");
 
     container.exec(&["systemctl", "stop", "user@1000.service"])?;

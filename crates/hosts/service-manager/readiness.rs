@@ -12,7 +12,6 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use itertools::Itertools;
 use rustix::io::Errno;
 #[cfg(target_os = "linux")]
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
@@ -27,25 +26,10 @@ use zirbana_machine::{Machine, MachineError};
 use zirbana_ssh::SshError;
 
 use crate::errors::{ServiceError, duration};
-use crate::service::Scope;
+use crate::service::Readiness;
+use crate::supervision::{Check, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Readiness {
-    Notify { within: Duration },
-    Check { check: Check, within: Duration, runner: Vec<String> },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub enum Check {
-    #[display("port {_0}")]
-    Tcp(NonZero<u16>),
-    #[display("http://localhost:{port}{path}")]
-    Http { port: NonZero<u16>, path: String },
-    #[display("`{}`", _0.iter().format(" "))]
-    Command(Vec<String>),
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckError {

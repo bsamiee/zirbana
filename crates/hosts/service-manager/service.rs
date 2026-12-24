@@ -1,29 +1,13 @@
-use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use zirbana_machine::commands::Privilege;
 
-use crate::readiness::Readiness;
+use crate::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Start, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [IDENTITY]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
-pub enum Scope {
-    User,
-    System,
-}
-
-impl Scope {
-    pub(crate) const ALL: [Self; 2] = [Self::User, Self::System];
-}
 
 impl From<Scope> for Privilege {
     fn from(scope: Scope) -> Self {
@@ -48,8 +32,6 @@ impl ServiceId {
     pub(crate) fn is_label(name: &str) -> bool { name.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@' | b':'))) }
 }
 
-// --- [DEFINITION]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     pub id: ServiceId,
@@ -60,6 +42,7 @@ pub struct Service {
     pub working_directory: Option<PathBuf>,
     pub user: Option<String>,
     pub limits: Limits,
+    pub logs: Option<Logs>,
     pub after: BTreeSet<String>,
     pub start: Start,
     pub restart: Restart,
@@ -68,66 +51,13 @@ pub struct Service {
     pub stop: Stop,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Limits {
-    pub memory: Option<NonZero<u64>>,
-    pub cpus: Option<NonZero<u16>>,
-    pub open_files: Option<NonZero<u32>>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    Notify { within: Duration },
+    Check { check: Check, within: Duration, runner: Vec<String> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start {
-    Boot,
-    Login,
-    Manual,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Restart {
-    Never,
-    OnFailure,
-    Always,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attempts {
-    Unlimited,
-    Count(NonZero<u32>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stop {
-    pub signal: Option<Signal>,
-    pub within: Duration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "UPPERCASE")]
-pub enum Signal {
-    Hup,
-    Int,
-    Quit,
-    Kill,
-    Usr1,
-    Usr2,
-    Term,
-    Winch,
-}
-
-// --- [FILES]
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-pub(crate) enum ServicePath {
-    Unit,
-    ManualUnit,
-    Enablement,
-    Timer,
-    TimerEnablement,
-    Environment,
-    Uploads,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString)]
 pub enum FileKind {
     #[strum(serialize = "plist")]
     PropertyList,
@@ -137,6 +67,10 @@ pub enum FileKind {
     Timer,
     #[strum(serialize = "env")]
     Environment,
+    #[strum(serialize = "logs")]
+    Logs,
+    #[strum(serialize = "journal")]
+    Journal,
 }
 
 impl FileKind {
@@ -145,16 +79,10 @@ impl FileKind {
 
     pub(crate) const fn mode(self) -> u32 {
         match self {
-            Self::Service | Self::Timer => 0o644,
-            Self::PropertyList | Self::Environment => 0o600,
+            Self::Service | Self::Timer | Self::Logs => 0o644,
+            Self::PropertyList | Self::Environment | Self::Journal => 0o600,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct File {
-    pub kind: FileKind,
-    pub bytes: Vec<u8>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

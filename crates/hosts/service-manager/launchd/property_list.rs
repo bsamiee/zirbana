@@ -1,17 +1,20 @@
 use core::iter;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use itertools::Either;
 use serde::{Deserialize, Serialize};
+use zirbana_machine::files::Entry;
 
 use super::Launchd;
 use super::calendar::{Calendar, rows};
 use crate::errors::{Field, ServiceError};
 use crate::manager::{InitSystem, ServiceManager};
 use crate::schedule::{Schedule, ScheduledService};
-use crate::service::{File, FileKind, Restart, Scope, Service, ServiceId, Start};
+use crate::service::{Service, ServiceId};
+use crate::supervision::{Restart, Scope, Start};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,10 +59,10 @@ impl<'job> PropertyList<'job> {
         }
     }
 
-    fn file(&self) -> Result<File, ServiceError> {
+    fn file(&self) -> Result<Entry, ServiceError> {
         let mut bytes = Vec::new();
         plist::to_writer_xml(&mut bytes, self).map_err(|source| ServiceError::Encode { subject: self.label.to_owned(), source: Box::new(source) })?;
-        Ok(File { kind: FileKind::PropertyList, bytes })
+        Ok(Entry::File(bytes))
     }
 }
 
@@ -78,15 +81,15 @@ enum KeepAlive {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
-    let Service { id, program, arguments, environment, working_directory, user, limits, start, restart, stop, .. } = service;
+pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+    let Service { id, program, arguments, environment, working_directory, user, limits, logs, start, restart, stop, .. } = service;
     let name = &id.name;
     let keep_alive = match restart {
         Restart::Never => None,
         Restart::OnFailure => Some(KeepAlive::Exited { successful_exit: false }),
         Restart::Always => Some(KeepAlive::Always(true)),
     };
-    let limits = limits.open_files.map(|number_of_files| ResourceLimits { number_of_files });
+    let limits = limits.files.map(|number_of_files| ResourceLimits { number_of_files });
     let program = manager.upload(service).map_or_else(|| Ok(program.clone()), |(copy, _)| manager.text(name, &copy))?;
     let log = manager.text(name, &manager.log_path(id))?;
     let folder = manager.text(name, working_directory.as_deref().unwrap_or(&manager.folders(id.scope).working))?;
@@ -100,10 +103,11 @@ pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         working_directory: Some(&folder),
         ..PropertyList::new(id, &program, arguments, &log)
     };
-    Ok(BTreeMap::from([(manager.unit_path(id, *start), list.file()?)]))
+    let bounded = logs.as_ref().map(serde_json::to_vec).transpose().map_err(|source| ServiceError::Encode { subject: name.clone(), source: Box::new(source) })?;
+    Ok(iter::once((manager.unit_path(id, *start), list.file()?)).chain(bounded.map(|bytes| (manager.state_path(id, "logs"), Entry::File(bytes)))).collect())
 }
 
-pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
+pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
     let ScheduledService { id, schedule, program, arguments, environment, working_directory, background } = scheduled;
     let name = &id.name;
     let (start_calendar_interval, start_interval) = match schedule {
@@ -142,7 +146,10 @@ pub(super) fn command(bytes: &[u8]) -> Option<BTreeSet<String>> {
 
 pub(super) fn is_scheduled(bytes: &[u8]) -> bool { plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|file| file.contains_key("StartCalendarInterval") || file.contains_key("StartInterval")) }
 
-pub(super) fn runs_at_load(bytes: &[u8]) -> bool { plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|file| file.get("RunAtLoad").and_then(plist::Value::as_boolean) == Some(true)) }
+pub(super) fn exit_timeout(bytes: &[u8]) -> Option<Duration> {
+    let list = plist::from_bytes::<plist::Dictionary>(bytes).ok()?;
+    list.get("ExitTimeOut").and_then(plist::Value::as_unsigned_integer).map(Duration::from_secs)
+}
 
 fn variables(environment: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
     iter::chain([("PATH", Launchd.default_path())], environment.iter().map(|(key, value)| (key.as_str(), value.as_str()))).collect()

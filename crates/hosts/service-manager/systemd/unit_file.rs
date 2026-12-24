@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use itertools::{Either, Itertools};
+use zirbana_machine::files::Entry;
 
 use super::{Systemd, TIMERS_TARGET, calendar, login_target};
 use crate::errors::{Field, ServiceError};
 use crate::manager::{InitSystem, ServiceManager};
-use crate::readiness::Readiness;
 use crate::schedule::{Schedule, ScheduledService};
-use crate::service::{Attempts, File, FileKind, Limits, Restart, Service, ServiceId, Start, Stop};
+use crate::service::{Readiness, Service, ServiceId};
+use crate::supervision::{Attempts, Limits, Restart, Start, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,11 +34,12 @@ enum Quote {
 
 // --- [WRITING]
 
-pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
-    let Service { id: id @ ServiceId { name, scope }, program, arguments, upload: _, environment, working_directory, user, limits, after, start, restart, attempts, readiness, stop } = service;
-    let Limits { memory, cpus, open_files } = limits;
+pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+    let Service { id: id @ ServiceId { name, scope }, program, arguments, upload: _, environment, working_directory, user, limits, logs: _, after, start, restart, attempts, readiness, stop } =
+        service;
+    let Limits { memory, cpus, files } = limits;
     let Stop { signal, within } = stop;
-    let held = manager.environment_path(id);
+    let held = manager.state_path(id, "env");
     let path = |path: &Path| directive(manager, name, &manager.text(name, path)?);
     let user = user.as_ref().map(|user| directive(manager, name, user)).transpose()?;
     let program = manager.upload(service).map_or_else(|| Ok(program.clone()), |(copy, _)| manager.text(name, &copy))?;
@@ -68,7 +70,7 @@ pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         user.map(|user| format!("User={user}")),
         memory.map(|bytes| format!("MemoryMax={bytes}")),
         cpus.map(|cpus| format!("CPUQuota={}%", u32::from(cpus.get()) * 100)),
-        open_files.map(|files| format!("LimitNOFILE={files}")),
+        files.map(|files| format!("LimitNOFILE={files}")),
         Some("StandardOutput=journal\nStandardError=journal".to_owned()),
         Some(format!("Restart={restarted}")),
         (*restart != Restart::Never).then(|| "RestartSec=1s\nRestartSteps=5\nRestartMaxDelaySec=32s".to_owned()),
@@ -80,12 +82,13 @@ pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         Start::Boot | Start::Login => Some(format!("[Install]\nWantedBy={}\n", login_target(*scope))),
     };
     let sections = [Some(format!("[Unit]\n{}\n", ordered.chain([attempted]).join("\n"))), Some(format!("[Service]\n{}\n", settings.into_iter().flatten().format("\n"))), installed];
-    let unit = File { kind: FileKind::Service, bytes: sections.into_iter().flatten().join("\n").into_bytes() };
-    Ok(BTreeMap::from([(manager.unit_path(id, *start), unit), (held, variables(environment))]))
+    let unit = manager.unit_path(id, *start);
+    let link = Systemd.enablement(manager, id, false).filter(|_| *start != Start::Manual).map(|link| (link, Entry::Link(unit.clone())));
+    Ok([(unit, Entry::File(sections.into_iter().flatten().join("\n").into_bytes())), (held, variables(environment))].into_iter().chain(link).collect())
 }
 
-pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
-    let ScheduledService { id: id @ ServiceId { name, scope: _ }, schedule, program, arguments, environment, working_directory, background } = scheduled;
+pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+    let ScheduledService { id: id @ ServiceId { name, .. }, schedule, program, arguments, environment, working_directory, background } = scheduled;
     let zone = match schedule {
         Schedule::Calendar { zone, .. } => zone.as_ref().map(|zone| zone.iana_name().ok_or_else(|| manager.unsupported(name, Field::TimeZone, format!("{zone:?}")))).transpose()?,
         Schedule::Interval(_) => Some("UTC"),
@@ -98,32 +101,26 @@ pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -
         }
         Either::Right(every) => format!("OnActiveSec={0}us\nOnUnitActiveSec={0}us\nAccuracySec=1us\n", microseconds(every)),
     };
-    let held = (!environment.is_empty()).then(|| (manager.environment_path(id), variables(environment)));
+    let held = (!environment.is_empty()).then(|| (manager.state_path(id, "env"), variables(environment)));
     let stated = |key: &str, path: &Path| directive(manager, name, &manager.text(name, path)?).map(|path| format!("{key}={path}\n"));
     let options = [
         held.as_ref().map(|(path, _)| stated("EnvironmentFile", path)).transpose()?,
         working_directory.as_deref().map(|path| stated("WorkingDirectory", path)).transpose()?,
         background.then(|| "Nice=1\nIOSchedulingClass=idle\n".to_owned()),
     ];
-    let [timer, service, _] = super::timer_paths(manager, id);
-    let units = [
-        (timer, File { kind: FileKind::Timer, bytes: format!("[Timer]\n{timing}\n[Install]\nWantedBy={TIMERS_TARGET}\n").into_bytes() }),
-        (
-            service,
-            File {
-                kind: FileKind::Service,
-                bytes: format!("[Service]\nType=oneshot\nExecStart=:{}\n{}", line(manager, name, program, arguments)?, options.into_iter().flatten().format("")).into_bytes(),
-            },
-        ),
-    ];
-    Ok(units.into_iter().chain(held).collect())
+    let service = manager.unit_path(id, Start::Boot);
+    let timer = service.with_extension("timer");
+    let link = Systemd.enablement(manager, id, true).map(|link| (link, Entry::Link(timer.clone())));
+    let run = format!("[Service]\nType=oneshot\nExecStart=:{}\n{}", line(manager, name, program, arguments)?, options.into_iter().flatten().format(""));
+    let units = [(timer, format!("[Timer]\n{timing}\n[Install]\nWantedBy={TIMERS_TARGET}\n")), (service, run)];
+    Ok(units.into_iter().map(|(path, unit)| (path, Entry::File(unit.into_bytes()))).chain(link).chain(held).collect())
 }
 
-fn variables(environment: &BTreeMap<String, String>) -> File {
+fn variables(environment: &BTreeMap<String, String>) -> Entry {
     let stated = environment.iter().map(|(key, value)| (key.as_str(), value.as_str()));
     let variables = iter::chain([("PATH", Systemd.default_path())], stated).collect::<BTreeMap<_, _>>();
     let lines = variables.into_iter().format_with("", |(key, value), emit| emit(&format_args!("{key}={}\n", word(value, Position::Variable))));
-    File { kind: FileKind::Environment, bytes: lines.to_string().into_bytes() }
+    Entry::File(lines.to_string().into_bytes())
 }
 
 fn line(manager: &ServiceManager, name: &str, program: &str, arguments: &[String]) -> Result<String, ServiceError> {

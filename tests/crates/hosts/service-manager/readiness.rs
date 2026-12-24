@@ -7,6 +7,7 @@ use std::io::{self, ErrorKind};
 
 use futures::future::OptionFuture;
 use futures::{TryStreamExt, stream};
+use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator, nev};
 use rstest::rstest;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -17,8 +18,10 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_machine::{Machine, MachineError};
-use zirbana_service_manager::readiness::{Check, CheckError, Readiness, wait};
-use zirbana_service_manager::{Scope, ServiceError};
+use zirbana_service_manager::readiness::{CheckError, wait};
+use zirbana_service_manager::supervision::{Check, Scope};
+use zirbana_service_manager::{Readiness, ServiceError};
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -145,7 +148,7 @@ async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_respons
 async fn an_exec_probe_can_use_more_than_one_second_of_its_deadline() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new()?;
     let receipt = home.path().join("ready receipt");
-    let command = vec![
+    let command = nev![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
         r#"sleep 2 && printf 'ready\n' > "$1""#.to_owned(),
@@ -174,7 +177,7 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
     let script_name = script.to_str().ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
     let receipt_path = receipt.to_str().ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
     let within = Duration::from_secs(1);
-    let ready = ready(Check::Command(["/bin/sh", script_name, receipt_path].map(str::to_owned).into()), within);
+    let ready = ready(Check::Command(nev!["/bin/sh", script_name, receipt_path].into_nonempty_iter().map(str::to_owned).collect()), within);
     let outcome = time::timeout(Duration::from_secs(3), wait(&Machine::Local, Scope::User, NAME, &ready)).await;
     let pid = Pid::from_raw(fs_err::tokio::read_to_string(receipt).await?.trim().parse()?).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
     let cleanup = DropGuard::new(pid, |pid| {
@@ -194,7 +197,7 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
     assert_matches!(
         outcome?,
         Err(ServiceError::NotReady { service, within: elapsed, source }) if service == NAME && elapsed == within
-            && matches!(source.as_ref(), CheckError::Machine(MachineError::Exited { command: failed, status: 17, stderr, .. })
+            && matches!(source.as_ref(), CheckError::Machine(MachineError::Command { source: CommandError { command: failed, status: ExitStatus::Exited(17), stderr }, .. })
                 if failed.contains("/bin/sh") && failed.contains(script_name) && stderr == "index is rebuilding\n")
     );
     Ok(())
