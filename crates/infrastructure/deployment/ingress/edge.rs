@@ -59,7 +59,7 @@ pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut 
     let address = &step.change.address.clone();
     let tunnels = client(named, accounts, address).await?;
     let origin = &declared(named, address)?.1.origin;
-    let held = obtain(&*tunnels, (address, origin, state.acquired(address, origin)?), step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
+    let (held, _) = obtain(&*tunnels, (address, origin, state.acquired(address, origin)?), step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
     Ok(object(&held, origin)?)
 }
 

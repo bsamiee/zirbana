@@ -156,7 +156,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         let wanted = servers::Request { name, engine: Engine::Postgres, version: Some(&version), capacity: &capacity, network: None, sources: &sources, administrator: None, restore: None };
         Ok(ordering.create(servers, wanted).await?)
     };
-    let held = obtain(servers, (address, origin, state.acquired(address, origin)?), step, create).await?;
+    let (held, _) = obtain(servers, (address, origin, state.acquired(address, origin)?), step, create).await?;
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
     }

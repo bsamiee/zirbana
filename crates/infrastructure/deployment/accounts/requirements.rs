@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
@@ -17,10 +17,28 @@ use zirbana::reference::{Address, Segment};
 use zirbana::route::{Edge, Visibility};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, hosted_service};
+use zirbana_registry::AuthConfig;
+use zirbana_secret_stores::doppler;
 
-use super::Secrets;
+use super::AccountError;
 use super::credentials::{CLOUDFLARE, DOPPLER_TOKEN, ROOT_KEY, Secret, app_variable, machine_variable};
 use crate::host::Host;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct Secrets {
+    pub docker_auth_config: Option<SecretString>,
+    pub names: BTreeMap<String, SecretString>,
+}
+
+impl Secrets {
+    pub(crate) async fn read(token: &SecretString, project: &Name, config: &Name) -> Result<Self, AccountError> {
+        let absent = || AccountError::Unavailable { target: format!("Doppler config `{config}` of project `{project}`"), missing: "secrets the token reads" };
+        let mut names = doppler::Client::connect(token)?.download(project.as_ref(), config.as_ref()).await?.ok_or_else(absent)?;
+        Ok(Self { docker_auth_config: names.remove(AuthConfig::VARIABLE), names })
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

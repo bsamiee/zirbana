@@ -13,11 +13,13 @@ use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
 
 use crate::DeploymentError;
-use crate::accounts::compute::{ComputeAccount, is_ordered, launch, provider, retention, size};
+use crate::accounts::compute::{is_ordered, launch, provider, retention, size};
+use crate::accounts::providers::Account;
 use crate::accounts::{AccountError, Accounts};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, address, login_key};
 use crate::state::{Claim, Snapshot, object};
+use crate::suppliers::obtain;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -96,7 +98,7 @@ fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, De
     state.acquired(&address, &machine.origin)
 }
 
-async fn compute(accounts: &Accounts, machine: &Machine) -> Result<ComputeAccount, AccountError> { accounts.compute(&machine.capacity, machine.origin.id()).await }
+async fn compute(accounts: &Accounts, machine: &Machine) -> Result<Account, AccountError> { accounts.compute(&machine.capacity, machine.origin.id()).await }
 
 fn launches(machine: &Machine) -> Result<(), DeploymentError> {
     machine.capacity.launches().ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))
@@ -128,46 +130,29 @@ pub(crate) async fn converge(
     if matches!(machine.capacity, Capacity::Ssh(_)) {
         return if held.is_some() { Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")) } else { Ok(Outputs::default()) };
     }
-    let account = compute(connections.accounts, machine).await?;
+    let (account, address, is_new) = (compute(connections.accounts, machine).await?, step.change.address.clone(), held.is_none());
     let machines = account.machines();
-    let held = match (&machine.origin, held) {
-        (Origin::Existing(id), _) => Recorded { identity: located(connections.accounts, &machine.capacity, (id, None)).await?.identity, owner: None },
-        (Origin::Adopt(id), held) => {
-            let adopted = usize::from(held.is_none());
-            let held = match held {
-                Some(held) => held,
-                None => {
-                    let found = located(connections.accounts, &machine.capacity, (id, None)).await?;
-                    Recorded { identity: step.adopt(machines, &found.identity).await?.identity, owner: Some(step.request.id) }
-                }
-            };
-            let found = machines.require(&held).await?;
-            let size = size(&machine.capacity).filter(|_| !fits(&machine.capacity, &found) || step.reached() > adopted);
-            if let Some(size) = &size {
-                (!is_ordered(&machine.capacity)).ok_or_else(|| unsupported(machine, "this provider needs a separate resize or billing request"))?;
-                step.change(machines, &held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
-                step.change(machines, &held, Change::Resize(size), None).await?;
-            }
-            if size.is_some() || !is_running(&found) {
-                step.change(machines, &held, Change::Power(Power::On), None).await?;
-            }
-            held
-        }
-        (Origin::Create, Some(held)) => {
-            machines.require(&held).await?;
-            held
-        }
-        (Origin::Create, None) => {
-            launches(machine)?;
-            let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
-            let label = format!("{}.{}", machine.id.name(), connections.project);
-            let (size, launch) = size(&machine.capacity)
-                .zip(machine.server_connection().and_then(|login| launch(&machine.capacity, &login)))
-                .ok_or_else(|| unsupported(machine, "there is no server creation request"))?;
-            let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, launch: &launch };
-            Recorded { identity: step.create(machines, request).await?.identity, owner: Some(step.request.id) }
-        }
+    let create = async |ordering: &mut Step<'_, _, _>| {
+        launches(machine)?;
+        let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
+        let label = format!("{}.{}", machine.id.name(), connections.project);
+        let launch = size(&machine.capacity).zip(machine.server_connection().and_then(|login| launch(&machine.capacity, &login)));
+        let (size, launch) = launch.ok_or_else(|| unsupported(machine, "there is no server creation request"))?;
+        let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, launch: &launch };
+        Ok(ordering.create(machines, request).await?)
     };
+    let (held, found) = obtain(machines, (&address, &machine.origin, held), step, create).await?;
+    if matches!(machine.origin, Origin::Adopt(_)) {
+        let size = size(&machine.capacity).filter(|_| !fits(&machine.capacity, &found) || step.reached() > usize::from(is_new));
+        if let Some(size) = &size {
+            (!is_ordered(&machine.capacity)).ok_or_else(|| unsupported(machine, "this provider needs a separate resize or billing request"))?;
+            step.change(machines, &held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
+            step.change(machines, &held, Change::Resize(size), None).await?;
+        }
+        if size.is_some() || !is_running(&found) {
+            step.change(machines, &held, Change::Power(Power::On), None).await?;
+        }
+    }
     Ok(object(&held, &machine.origin)?.with(SCOPE, &provider_scope(&machine.capacity)?)?)
 }
 

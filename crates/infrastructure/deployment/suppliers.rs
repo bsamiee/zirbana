@@ -46,19 +46,16 @@ pub(crate) async fn obtain<T: Native>(
     (address, origin, held): (&Address, &Origin, Option<Recorded>),
     step: &mut Step<'_, Address, DeploymentError>,
     create: impl AsyncFnOnce(&mut Step<'_, Address, DeploymentError>) -> Result<Observation<T>, DeploymentError>,
-) -> Result<Recorded, DeploymentError> {
+) -> Result<(Recorded, Observation<T>), DeploymentError> {
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let owner = Some(step.request.id);
-    let (identity, owner) = match (origin, held) {
-        (Origin::Existing(id), _) => (stated(id).await?.identity, None),
-        (_, Some(held)) => (supplier.require(&held).await?.identity, held.owner),
-        (Origin::Adopt(id), None) => {
-            let found = stated(id).await?;
-            (step.adopt(supplier, &found.identity).await?.identity, owner)
-        }
-        (Origin::Create, None) => (create(step).await?.identity, owner),
+    let (found, owner) = match (origin, &held) {
+        (Origin::Existing(id), _) => (stated(id).await?, None),
+        (_, Some(held)) => (supplier.require(held).await?, held.owner),
+        (Origin::Adopt(id), None) => (step.adopt(supplier, &stated(id).await?.identity).await?, owner),
+        (Origin::Create, None) => (create(step).await?, owner),
     };
-    Ok(Recorded { identity, owner })
+    Ok((Recorded { identity: found.identity.clone(), owner }, found))
 }
 
 impl Suppliers<'_> {

@@ -16,7 +16,6 @@ use zirbana::route::{Route, Visibility};
 use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::POOLER;
 use zirbana_placement::selection::Role;
@@ -245,17 +244,6 @@ impl<'plan> Planning<'plan> {
         self.operator.document.apps.iter().filter(move |app| placed.contains(&app.id) && self.includes(&(&app.id).into()))
     }
 
-    fn callers(&self) -> BTreeMap<&Name, BTreeSet<&Name>> {
-        let bindings = Bindings::new(&self.placement.resources.instances);
-        let gateway = self.gateway.as_ref().filter(|_| self.placement.ingress.is_some()).map(Id::name);
-        let bound = self.operator.document.apps.iter().flat_map(|app| {
-            let hosts = bindings.resolve(app).filter_map(|(_, _, row)| if let Ok(Binding::Service(row)) = row { row.instance.placed.machine().map(Id::name) } else { None }).collect::<Vec<_>>();
-            let runs = self.placement.processes.iter().filter(|run| run.process.app == app.id).flat_map(|run| run.on.keys()).map(Id::name).collect::<Vec<_>>();
-            hosts.into_iter().cartesian_product(runs)
-        });
-        grouped(bound.chain(self.hosts().cartesian_product(gateway)).map(|(host, caller)| (host, [caller])))
-    }
-
     fn moving(&self) -> BTreeSet<Address> {
         let is_moving = |asset: &Asset<'_>| {
             let planned = self.inventory.assets.iter().find(|(address, _)| *address == asset.address()).and_then(|(_, found)| found.as_ref());
@@ -359,7 +347,7 @@ struct Relations<'plan> {
 
 impl<'plan> Relations<'plan> {
     fn new(planning: &'plan Planning<'plan>) -> Result<Self, DeploymentError> {
-        let routes = routed(&planning.placement);
+        let (routes, connections) = (routed(&planning.placement), planning.placement.connections(&planning.operator.document.apps));
         let held = if planning.is_complete() { publications(planning.state)? } else { Vec::new() };
         let withdrawn = held.into_iter().filter(|(owner, held)| !(held.is_empty() || routes.contains_key(owner) || planning.is_kept(owner))).map(|(owner, _)| owner).collect();
         Ok(Self {
@@ -367,7 +355,12 @@ impl<'plan> Relations<'plan> {
             routes: routes.into_iter().filter(|(owner, _)| planning.includes(owner)).collect(),
             withdrawn,
             running: planning.running_apps(),
-            callers: planning.callers(),
+            callers: grouped(
+                connections
+                    .keys()
+                    .map(|[source, target]| (target.name(), [source.name()]))
+                    .chain(planning.hosts().cartesian_product(&planning.placement.ingress).map(|(host, entry)| (host, [entry.name()]))),
+            ),
             moving: planning.moving(),
             restoring: planning.unfinished()?.into_iter().map(|(_, publication)| publication.gateway.name().clone()).collect(),
             leaving: planning.leaving()?,
