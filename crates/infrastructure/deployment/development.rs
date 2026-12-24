@@ -186,7 +186,12 @@ impl<'run> LocalEnvironment<'run> {
         .await
     }
 
-    pub(crate) async fn start(&self, run: &Run) -> Result<Session, DeploymentError> { self.claimed(run, async |claim| self.converge(run, claim, self.needs_docker(), &BTreeSet::new()).await).await }
+    pub(crate) async fn start(&self, run: &Run) -> Result<Session, DeploymentError> {
+        if self.lifetime == Lifetime::Command && !self.needs_docker() {
+            return Ok(Session { home: self.host.home.clone(), ..Session::default() });
+        }
+        self.claimed(run, async |claim| self.converge(run, claim, self.needs_docker(), &BTreeSet::new()).await).await
+    }
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project).await).await?;
