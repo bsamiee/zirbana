@@ -57,7 +57,7 @@ impl<'project> Operator<'project> {
     pub(crate) async fn store(&self) -> Result<ClaimStore, DeploymentError> {
         match self.environment {
             Some(_) => ClaimStore::declared(self.document, self.host, &self.held).await,
-            None => Ok(ClaimStore::checkout(self.host, &self.project, &self.document.backend)),
+            None => Ok(ClaimStore::checkout(&self.host.home, &self.project.name)),
         }
     }
 

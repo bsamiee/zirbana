@@ -344,7 +344,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
 
 pub async fn inspect(run: &Run, document: &Document, environment: &Target, host: &Host, saves: bool) -> Result<Plan, DeploymentError> {
     match environment {
-        Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.plan()).await).await,
+        Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.inspect()).await).await,
         Target::Named(name) => {
             let named = self::environment(document, name)?;
             Ok(run.bounded(async || Box::pin(observe(run, document, named, host, Review::Capture { saves })).await).await?.plan)

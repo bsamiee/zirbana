@@ -18,7 +18,6 @@ use zirbana_terminal::process::{ExitStatus, Group, Output};
 use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
-use crate::development::cleanup::collect_if_due;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
 use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
@@ -30,23 +29,23 @@ use crate::{Cancel, DeploymentError, Operation};
 
 impl Exec {
     pub async fn attach(&self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
-        defined(lifetime, host, async |run, definition| {
-            let (command, mut session) = run.bounded(async || prepare(run, definition.document(), self.app.name(), &self.command, host).await).await?;
+        Box::pin(defined(lifetime, host, async |run, definition| {
+            let (command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
             let interrupted = async {
                 match select(pin!(session.wait()), pin!(lifetime.cancelled())).await {
                     Either::Left((failure, _)) => failure,
                     Either::Right((cancel, _)) => lifetime.ended(cancel),
                 }
             };
-            let ended = pty::run(command, interrupted).await;
+            let ended = Box::pin(pty::run(command, interrupted)).await;
             session.finish(ended.map_err(DeploymentError::from).flatten()).await
-        })
+        }))
         .await
     }
 
     pub async fn capture(&self, lifetime: &Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
-        defined(lifetime, host, async |run, definition| {
-            let (mut command, mut session) = run.bounded(async || prepare(run, definition.document(), self.app.name(), &self.command, host).await).await?;
+        Box::pin(defined(lifetime, host, async |run, definition| {
+            let (mut command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
             let mut lost = None;
             let interrupted = async {
                 match select(pin!(session.wait()), pin!(run.interrupted())).await {
@@ -60,7 +59,7 @@ impl Exec {
             let captured = Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), streams, Stop::within().into(), interrupted).await;
             let captured = captured.map_err(|source| DeploymentError::Io { operation: Operation::Run, source });
             session.finish(DeploymentError::cleaned(captured, lost.map_or(Ok(()), Err))).await
-        })
+        }))
         .await
     }
 }
@@ -79,14 +78,12 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     let addresses = dependencies.needed(&app.id);
     let instances = &declared.instances;
     let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
-    crate::configuration::write_bounded(&document.backend, [app], host, run.parallel).await?;
-    let session = if needed.is_empty() {
-        collect_if_due(&host.home).await;
-        Session::default()
-    } else {
-        let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
-        Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, run.parallel).start()).await?.1?
-    };
+    run.bounded(async || crate::configuration::write_bounded(&document.backend, [app], host, run.parallel).await).await?;
+    let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
+    let mut session = Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, run.parallel).start(run)).await?;
+    if let Err(unready) = DeploymentError::all(core::mem::take(&mut session.outcome.failures)) {
+        return session.finish(Err(unready)).await;
+    }
     let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new()) {
         Ok(shares) => shares,
         Err(errors) => return session.finish(Err(errors.into())).await,

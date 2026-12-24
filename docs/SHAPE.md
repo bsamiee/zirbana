@@ -122,7 +122,7 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 
 | [INDEX] | [OPERATION]                                             | [RESULT]                                                                       |
 | :-----: | :------------------------------------------------------ | :----------------------------------------------------------------------------- |
-|  [01]   | `up`                                                    | Start a local session and release its transient resources when it ends         |
+|  [01]   | `up`                                                    | Start or join a local session, and release what it alone uses when it ends     |
 |  [02]   | `apply`                                                 | Reconcile persistent local services and daemons                                |
 |  [03]   | `plan production`                                       | Observe resources and describe placement, changes and unresolved work          |
 |  [04]   | `apply production`                                      | Plan from current inputs and deploy the definition                             |
@@ -138,6 +138,8 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 For a named environment with existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude.
 
 Apps built from source are identified by a digest of their captured inputs, which `plan` prints. With `registry: 'ghcr.io/acme/shop'` on the backend or an environment, images go to that repository with the source each was built from. Anyone who can pull from it can read that source. A second runner then deploys the plan without the source or another build. Without `registry`, the image is built on a machine of the environment and copied to the others.
+
+`up` starts all that can start. A service, database or build that fails holds back what needs it, and the output names both. The session stays while a process of an app serves. Repeating `up` after an interruption continues it. A `release` task runs again once its image, declaration, settings or a database it uses changed.
 
 Rollback and removal have separate plans, which `apply --plan` also runs. A rollback restores a release. Data recovery is a separate operation.
 

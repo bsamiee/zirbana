@@ -20,10 +20,10 @@ use super::Deploying;
 use super::hosts::Host;
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration};
-use crate::application::container::process_name;
+use crate::application::container::{Mode, process_name};
 use crate::application::image::{Engine, Runnable};
-use crate::application::process::Launch;
-use crate::application::{Runtime, deployed, finish, seeds, task, withdraw};
+use crate::application::process::{Launch, Launcher};
+use crate::application::{Runtime, finish, seeds, task, withdraw};
 use crate::ingress::{Backend, Gateway, Ingress, origin, routed};
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::network::connectivity::Connectivity;
@@ -113,9 +113,11 @@ impl<'run> Deploying<'run> {
         let is_routed = self.placement.routes.iter().any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
         let origin = self.paths(|paths| origin(paths, on))?;
         let running = Runtime { is_routed, origin, devices: &runtime.devices, release: self.release.identity.revision };
-        let target = (&runtime.docker, &runtime.daemon, &self.operator.project);
-        let row = (state.app, &reference.process, copies);
-        let (launched, failed) = deployed(target, (self.operator.document, self.named, self.host), row, (image, &configuration), (observed, &self.desired), &running).await?;
+        let target = (&self.operator.project, &runtime.daemon);
+        let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
+        let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
+        let row = (state.app, &reference.process, replicas.as_slice(), mode);
+        let (launched, failed) = Launcher { docker: &runtime.docker, observed, desired: &self.desired }.replicas(target, row, (image, &configuration)).await?;
         self.claim
             .update(|draft| {
                 launched.iter().try_for_each(|launch| {
@@ -154,14 +156,8 @@ impl<'run> Deploying<'run> {
                 operation
             }
             Trigger::Seed(key) => {
-                let unbound = || DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("{name} has no bound database request {key} on {on}") };
-                let (instance, native_name) = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&host.target.instances), key)?.ok_or_else(unbound)?;
-                let database = seeds::database_identity(&runtime.docker, project, instance, native_name).await?;
-                seeds::check_cluster(&self.claim.state().contents.record, instance, native_name, database)?;
-                match seeds::recorded(&self.claim.state(), &OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database }) {
-                    Some((recorded, _)) => recorded.clone(),
-                    None => return Ok(()),
-                }
+                let Some(seed) = seeds::requested((&runtime.docker, project), app, (name, key), &host.target.instances, &self.claim.state()).await? else { return Ok(()) };
+                seed
             }
         };
         let prepare = async { Ok((state.runnable(on.name())?, self.configured(state, host).await?)) };

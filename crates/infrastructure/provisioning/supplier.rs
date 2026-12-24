@@ -179,7 +179,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 return Err(stale.into());
             }
             let sent = receipt.as_ref().map_or_else(Timestamp::now, |receipt| receipt.sent);
-            self.record(Receipt { call, sent, submission: None }).await?;
+            self.record(&Receipt { call, sent, submission: None }).await?;
             let submitted = match wanted.submit(supplier, id).await {
                 Err(error) if is_forced && matches!(error.refusal(), Some(Refusal::Unsupported(_))) => Ok(Submission { id: None, operation: None }),
                 submitted => submitted,
@@ -188,7 +188,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 Ok(submission) => {
                     self.submitted(submission.id.as_deref());
                     following.clone_from(&submission.operation);
-                    receipt = Some(self.record(Receipt { call, sent, submission: Some(submission) }).await?);
+                    self.record(receipt.insert(Receipt { call, sent, submission: Some(submission) })).await?;
                     (acted, is_expired, delays) = (Some(found), false, self::delays());
                 }
                 Err(error) => {
@@ -209,12 +209,6 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
         let stands = is_left || self.calls.has_created;
         if stands && self.standing.is_some() { Ok(()) } else { self.settle(Err(reason), stands).await }
-    }
-
-    async fn record(&mut self, receipt: Receipt) -> Result<Receipt, ChangeError<Address>> {
-        let recorded = serde_json::to_value(&receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?;
-        self.request.receipt = Some(recorded);
-        self.proceed().await.map(|()| receipt)
     }
 }
 

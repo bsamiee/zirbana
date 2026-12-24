@@ -88,7 +88,6 @@ impl DeploymentError {
             Self::Io { source, .. }
             | Self::File(source)
             | Self::Terminal(TerminalError { source, .. })
-            | Self::Checkout(CheckoutError::Record { source, .. })
             | Self::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
             | Self::Machine(MachineError::Io(source)) => source.into(),
             Self::Postgres(source) => postgres(source),

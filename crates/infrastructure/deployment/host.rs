@@ -84,31 +84,11 @@ pub struct Host {
 impl Host {
     pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
 
-    pub(crate) async fn register(&self, project: &Project) -> Result<Lock, DeploymentError> {
-        let home = EngineHome::User(&self.home);
-        let guard = Lock::acquire_async(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await?;
-        let folder = home.path(Location::CheckoutFolder { project: &project.name });
-        let root = self.root.clone();
-        Ok(task::spawn_blocking(move || {
-            fs_err::metadata(&root)?.is_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotADirectory, root.display().to_string()))?;
-            zirbana_filesystem::replace(&folder, 0o644, root.as_os_str().as_encoded_bytes())?;
-            Ok::<_, io::Error>(guard)
-        })
-        .await
-        .map_err(io::Error::from)??)
+    pub(crate) async fn lock(&self, project: &Project) -> io::Result<Lock> {
+        Lock::acquire_async(EngineHome::User(&self.home).path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await
     }
 
-    pub(crate) fn records(&self, project: &Project) -> PathBuf { EngineHome::User(&self.home).path(Location::Checkout { project: &project.name }) }
-
-    pub(crate) fn claimant(&self, command: impl Display) -> Holder {
-        Holder {
-            user: rustix::process::getuid().as_raw().to_string(),
-            host: rustix::system::uname().nodename().to_string_lossy().into_owned(),
-            program: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).to_owned(),
-            command: command.to_string(),
-            started: self.started,
-        }
-    }
+    pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -215,5 +195,15 @@ impl Run {
 
 #[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
+
+pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
+    Holder {
+        user: rustix::process::getuid().as_raw().to_string(),
+        host: rustix::system::uname().nodename().to_string_lossy().into_owned(),
+        program: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).to_owned(),
+        command: command.to_string(),
+        started,
+    }
+}
 
 pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { claim.release_after(result, DeploymentError::cleanup).await }

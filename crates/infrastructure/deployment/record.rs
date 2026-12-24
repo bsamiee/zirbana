@@ -27,6 +27,7 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
+use crate::development::checkouts::Checkout;
 use crate::journal::{Journal, OperationTarget};
 use crate::state::Exposed;
 
@@ -49,29 +50,32 @@ pub struct Deployed {
     pub record: Record,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<Environment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Checkout>,
 }
 
 impl Deployed {
     pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
-        let Self { hosts, volumes, service_containers, record, declared } = self;
+        let Self { hosts, volumes, service_containers, record, declared, checkout } = self;
         let machine = |name: &Name| Id::try_from(name.clone()).map_or(OperationTarget::Release, OperationTarget::Machine);
         let hosts = hosts.into_iter().map(|(name, held)| (machine(&name), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
         let volumes = volumes.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
         let instances =
             record.instances.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
-        let environment = Self { service_containers, declared, ..Self::default() };
+        let environment = Self { service_containers, declared, checkout, ..Self::default() };
         hosts.chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
             parts
         })
     }
 
-    pub(crate) fn join(&mut self, Self { hosts, volumes, service_containers, record, declared }: Self) {
+    pub(crate) fn join(&mut self, Self { hosts, volumes, service_containers, record, declared, checkout }: Self) {
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
         self.service_containers.extend(service_containers);
         self.record.instances.extend(record.instances);
         self.declared = declared.or_else(|| self.declared.take());
+        self.checkout = checkout.or_else(|| self.checkout.take());
     }
 
     pub(crate) fn declaration(&self, (records, journal): (&BTreeMap<Address, Requests<Address>>, &Journal), current: &Environment) -> Environment {

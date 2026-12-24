@@ -23,7 +23,7 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/plan](../crates/infrastructure/deployment/plan.rs) combines placement with native observations and stored ownership. The report distinguishes proposed effects from missing evidence. An offer can exist without an implementation that can provision it.
 
-[deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [apply](../crates/infrastructure/deployment/apply.rs) runs a named environment as one [graph of changes](../crates/infrastructure/deployment/apply/graph.rs). [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
+[deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [apply](../crates/infrastructure/deployment/apply.rs) runs a named environment as one [graph of changes](../crates/infrastructure/deployment/apply/graph.rs), and [development](../crates/infrastructure/deployment/development.rs) runs this computer the same way. [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
 
 [deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns, and [journal](../crates/infrastructure/deployment/journal.rs) the operations it requested. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
@@ -35,7 +35,9 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 [Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
-Named apply runs on that graph. Every order to a supplier is recorded at the address of its object, and apply, removal, `state adopt` and `state repair` perform it through the same [dispatch](../crates/infrastructure/deployment/suppliers.rs). A [journal](../crates/infrastructure/deployment/journal.rs) holds releases, processes, tasks, routes and DNS records. Local apply, rollback and removal keep their own order.
+Named apply runs on that graph. Every order to a supplier is recorded at the address of its object, and apply, removal, `state adopt` and `state repair` perform it through the same [dispatch](../crates/infrastructure/deployment/suppliers.rs). A [journal](../crates/infrastructure/deployment/journal.rs) holds releases, processes, tasks, routes and DNS records. Rollback and removal keep their own order.
+
+`up`, `exec` and local apply use the same change builder, service, database and process steps, and executor as named apply. This computer is `machine:local`. One claimed store per checkout holds its folder, Docker daemon, ports, credentials, new databases and tasks. The claim ends with its process. A second session of a checkout waits for the first to finish starting and then shares what runs.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
@@ -69,7 +71,7 @@ Application-facing libraries consume plain inputs. The packages that interpret t
 
 ## [05]-[PLANNED_EXECUTION]
 
-Local apply, rollback and removal move onto the provisioning graph, and its records replace the rest of the journal. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
+Rollback and removal move onto the provisioning graph, and its records replace the rest of the journal. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
 
 Claims narrow from the environment to the addresses a change writes and reads, including a shared database server. Separate runs then deploy unrelated apps at the same time, as one run does now.
 

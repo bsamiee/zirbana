@@ -53,7 +53,7 @@ impl ProcessSettings {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode<'run> {
+pub(crate) enum Mode<'run> {
     Session,
     Release { runtime: &'run Runtime<'run>, document: &'run Document, environment: &'run Environment },
     Task(Option<&'run DeviceRequest>),
@@ -63,7 +63,6 @@ pub(super) struct ProcessContainer {
     pub(super) reference: ProcessReference,
     pub(super) replica: Option<NonZero<usize>>,
     pub(super) spec: Box<ContainerSpec>,
-    pub(super) once: bool,
     pub(super) port: Option<NonZero<u16>>,
 }
 
@@ -151,7 +150,7 @@ impl ProcessContainer {
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).collect();
         let (retention, drain) = release.map_or((Retention::Remove, Duration::ZERO), |_| (Retention::Keep, spec.drain));
         let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, provenance, ..spec });
-        Ok(Self { reference, replica, spec, once, port })
+        Ok(Self { reference, replica, spec, port })
     }
 }
 
@@ -164,7 +163,7 @@ pub(crate) fn process_name(project: &Project, app: &Name, process: &Name, replic
     }
 }
 
-pub(super) fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
+pub(crate) fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
     DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }
 }
 

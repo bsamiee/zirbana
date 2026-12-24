@@ -52,10 +52,20 @@ impl<Address> Record<Address> {
     #[must_use]
     pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
 
+    pub fn settle(&mut self, outcome: Result<Outputs, String>) {
+        let Some(open) = self.latest.take_if(|request| request.outcome.is_none()) else { return };
+        let is_applied = outcome.is_ok();
+        self.standing.take_if(|_| is_applied);
+        let settled = if is_applied && open.action != Action::Remove { &mut self.standing } else { &mut self.latest };
+        *settled = Some(Request { outcome: Some(outcome), ..open });
+    }
+
     pub(crate) fn answer<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, (Option<Uuid>, Fault)> {
         let is_answer = |request: &&Request<Address>| {
-            let is_same = (request.action, request.basis, &request.scope, &request.work) == (change.action, change.basis, &change.scope, work);
+            let is_done = change.action == Action::Run && request.outcome.is_some();
+            let is_same = (request.action, &request.scope, &request.work) == (change.action, &change.scope, work);
             is_same
+                && (is_done || request.basis == change.basis)
                 && inputs.is_none_or(|inputs| change.inputs.is_empty() || request.inputs == *inputs)
                 && request.outcome.as_ref().is_none_or(|outcome| outcome.is_ok() && request.protected == change.protected)
         };

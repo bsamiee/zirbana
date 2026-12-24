@@ -223,6 +223,12 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         waited.and_then(|waited| waited.ok_or("the run stopped")).map_err(|reason| self.refused(Fault::Unfinished(reason.to_owned())))
     }
 
+    pub async fn record(&mut self, receipt: &impl Serialize) -> Result<(), ChangeError<Address>> {
+        let receipt = serde_json::to_value(receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?;
+        self.request.receipt = Some(receipt);
+        self.proceed().await
+    }
+
     #[cfg(feature = "suppliers")]
     pub(crate) fn submitted(&self, object: Option<&str>) { (self.scheduler.submitted)(&self.change.address, object); }
 

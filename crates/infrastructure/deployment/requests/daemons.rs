@@ -132,7 +132,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         let ownership = checkout(&document.backend, &host.root);
         let _holding = match ACTION {
             DaemonAction::Status => None,
-            DaemonAction::Restart => Some(run.bounded(async || host.register(&ownership).await).await?),
+            DaemonAction::Restart => Some(run.bounded(async || host.lock(&ownership).await.map_err(DeploymentError::from)).await?),
         };
         let name = format!("{}{}", service_prefix(&ownership), self.name.name());
         run.bounded(async || self.complete(run, report, installed(None, &manager(Machine::Local, &host.home), &name).await).await).await

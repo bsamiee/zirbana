@@ -148,7 +148,9 @@ fn usage_errors_precede_loading_the_definition() -> io::Result<()> {
 #[case::tcp("tcp://engine.invalid:2375")]
 #[case::ssh("ssh://engine.invalid")]
 fn an_engine_on_another_machine_leaves_local_work_on_this_computer(#[case] elsewhere: &str) -> io::Result<()> {
-    let project = Project::new(r#"export default { schema: "<version>", backend: "tools", local: { containers: [{ id: "container:web", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] } };"#)?;
+    let project = Project::new(
+        r#"export default { schema: "<version>", backend: "tools", local: { containers: [{ id: "container:web", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] } };"#,
+    )?;
     let runtime = TempDir::new_in("/tmp")?;
     let listener = UnixListener::bind(runtime.path().join("docker.sock"))?;
     listener.set_nonblocking(true)?;
@@ -351,7 +353,7 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
     if executable {
         assert_eq!((ExitCode::try_from(output.status), stderr.as_ref()), (Ok(ExitCode::Ok), ""), "planning an executable daemon");
         let report: Value = zirbana::decoding::read(&output.stdout).map_err(io::Error::other)?;
-        let actions = report.pointer("/apply/daemons");
+        let actions = report.pointer("/effects/machine:local~1daemons");
         let checkout = checkout(&literal!(Name, "zirbana-trial-program"), &fs_err::canonicalize(project.root.path())?);
         let effect = |change| serde_json::json!([{"kind":"daemon","name":format!("zirbana.{checkout}.sync"),"change":change}]);
         assert!(

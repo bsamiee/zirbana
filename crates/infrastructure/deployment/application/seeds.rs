@@ -3,12 +3,12 @@ use std::collections::BTreeSet;
 use futures::future::OptionFuture;
 use jiff::Timestamp;
 use zirbana::app::App;
-use zirbana::app::process::{Process, Trigger};
+use zirbana::app::process::Trigger;
 use zirbana::errors::grouped;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
-use zirbana_docker::{Daemon, Docker, Project};
+use zirbana_docker::{Docker, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
@@ -16,7 +16,6 @@ use zirbana_placement::services::Instance;
 use zirbana_postgres::docker::{Identity, identity};
 use zirbana_state::records::Revision;
 
-use super::{image, task};
 use crate::DeploymentError;
 use crate::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
 use crate::record::Record;
@@ -32,7 +31,7 @@ pub(crate) async fn reconcile(
     scope @ (_, assigned): (Revision, Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>),
     retires: bool,
     claim: &Claim,
-    settled: impl Fn(&Address, Result<(), DeploymentError>),
+    settled: impl AsyncFn(&Address, Result<(), DeploymentError>),
 ) -> Result<Vec<(Address, DeploymentError)>, DeploymentError> {
     let seeded = async |instance: &Name, database: &str| {
         let target = OperationTarget::DatabaseSeed { instance: instance.clone(), database: database.to_owned() };
@@ -46,7 +45,7 @@ pub(crate) async fn reconcile(
             Ok(()) => seeded(instance, database).await,
             failed => failed,
         };
-        settled(owner, result);
+        settled(owner, result).await;
     };
     services.reconcile(docker, record, retires, intended, finished).await
 }
@@ -58,7 +57,7 @@ async fn intend(
     claim: &Claim,
 ) -> Result<(), DeploymentError> {
     let bindings = Bindings::new(instances);
-    let requested = requests(document).filter(|(app, ..)| assigned.is_none_or(|(apps, _)| apps.contains(&app.id))).filter_map(|(app, process, _, key)| {
+    let requested = requests(document).filter(|(app, ..)| assigned.is_none_or(|(apps, _)| apps.contains(&app.id))).filter_map(|(app, process, key)| {
         let task = |(owner, database): (&Name, &str)| (owner == instance && created.contains(database)).then(|| (database.to_owned(), [ProcessReference { app: app.id.clone(), process }]));
         binding(app, &bindings, key).map(|bound| bound.and_then(task)).transpose()
     });
@@ -129,35 +128,18 @@ pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &Claim, id
         .await
 }
 
-pub(super) async fn run(
-    target @ (docker, _, project): (&Docker, &Daemon, &Project),
-    (document, instances): (&Document, &[Instance]),
-    (claim, record): (&Claim, &Record),
-    image: &impl AsyncFn(&App) -> Result<image::Runnable, DeploymentError>,
-    selected: &[Id<{ Kind::App }>],
-) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
-    let bindings = Bindings::new(instances);
-    let mut failures = Vec::<(Name, DeploymentError)>::new();
-    for (app, name, process, request) in requests(document).filter(|(app, ..)| selected.contains(&app.id)) {
-        if failures.iter().any(|(failed, _)| failed == app.id.name()) {
-            continue;
-        }
-        let seeding = async {
-            let unbound = || DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("{name} has no bound database request {request}") };
-            let (instance, native_name) = binding(app, &bindings, request)?.ok_or_else(unbound)?;
-            let database = database_identity(docker, project, instance, native_name).await?;
-            check_cluster(record, instance, native_name, database)?;
-            let state = claim.state();
-            let Some((operation, _)) = recorded(&state, &OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database }) else { return Ok(()) };
-            let prepare = async { Ok((image(app).await?, super::configuration::local((document, project), app, instances, record)?)) };
-            Box::pin(task::run(target, app, (&name, process), prepare, (None, None), operation, claim)).await
-        };
-        match seeding.await {
-            Err(error @ DeploymentError::Store(_)) => return Err(error),
-            seeded => failures.extend(seeded.err().map(|error| (app.id.name().clone(), error))),
-        }
-    }
-    Ok(failures)
+pub(crate) async fn requested(
+    (docker, project): (&Docker, &Project),
+    app: &App,
+    (process, key): (&Name, &Key),
+    instances: &[Instance],
+    state: &Snapshot,
+) -> Result<Option<OperationId>, DeploymentError> {
+    let unbound = || DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("{process} has no bound database request {key}") };
+    let (instance, native_name) = binding(app, &Bindings::new(instances), key)?.ok_or_else(unbound)?;
+    let database = database_identity(docker, project, instance, native_name).await?;
+    check_cluster(&state.contents.record, instance, native_name, database)?;
+    Ok(recorded(state, &OperationTarget::Seed { app: app.id.clone(), process: process.clone(), database }).map(|(id, _)| id.clone()))
 }
 
 fn latest_tasks(entry: &Operation) -> Option<&BTreeSet<ProcessReference>> {
@@ -170,7 +152,7 @@ pub(crate) async fn database_identity(docker: &Docker, project: &Project, instan
     Ok(DatabaseIdentity { cluster, oid })
 }
 
-pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {
+fn check_cluster(record: &Record, instance: &Name, native_name: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {
     match record.instances.get(instance).and_then(|held| held.system_identifier) {
         Some(expected) if database.cluster != expected =>
             Err(DeploymentError::Unsupported { target: instance.clone(), reason: format!("database `{native_name}` reports cluster {}, expected recorded cluster {expected}", database.cluster) }),
@@ -178,16 +160,16 @@ pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str,
     }
 }
 
-fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Process, &Key)> {
+fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Key)> {
     document.apps.iter().flat_map(|app| {
         app.processes().filter_map(move |(name, process)| match &process.run {
-            Trigger::Seed(database) => Some((app, name.clone(), process, database)),
+            Trigger::Seed(database) => Some((app, name.clone(), database)),
             Trigger::Continuous | Trigger::Release => None,
         })
     })
 }
 
-pub(crate) fn binding<'instance>(app: &'instance App, bindings: &Bindings<'instance, ServiceEngine>, database: &Key) -> Result<Option<(&'instance Name, &'instance str)>, DeploymentError> {
+fn binding<'instance>(app: &'instance App, bindings: &Bindings<'instance, ServiceEngine>, database: &Key) -> Result<Option<(&'instance Name, &'instance str)>, DeploymentError> {
     match bindings.get(app, database) {
         Ok(Some(Binding::Service(bound))) => Ok(Some((bound.instance.name(), &bound.share.native_name))),
         Err(PlanError::Unbound { .. }) | Ok(Some(Binding::Process(_)) | None) => Ok(None),
@@ -195,6 +177,6 @@ pub(crate) fn binding<'instance>(app: &'instance App, bindings: &Bindings<'insta
     }
 }
 
-pub(crate) fn recorded<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+fn recorded<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
     state.journal().latest_where(target, |id, _| id.action == OperationAction::Run)
 }

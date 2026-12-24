@@ -6,24 +6,30 @@ use std::path::Path;
 use std::process::Stdio;
 
 use futures::future::OptionFuture;
+use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 use zirbana::app::process::Ready;
+use zirbana::literal;
+use zirbana::reference::LOCAL;
 use zirbana::resource::Request;
+use zirbana_docker::Docker;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::server::{Exclusive, Policy, report_ready};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest, Process};
 use zirbana_postgres::docker::Fixture;
 
+use crate::application::task::settle_interrupted;
 use crate::development::fixtures::{connection, lease as lease_fixture, source_root};
 use crate::development::{cleanup, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
-use crate::host::{Engine, processors};
+use crate::host::{Engine, claimant, processors, released};
 use crate::ownership::{NAMESPACE, home_identity, session};
+use crate::state::ClaimStore;
 use crate::{DeploymentError, Exchange};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -75,7 +81,7 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
 }
 
 pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaper: bool, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
-    let home = EngineHome::User(home);
+    let (folder, home) = (home, EngineHome::User(home));
     let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
@@ -95,6 +101,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     };
     report_ready(report, Ok(())).map_err(failed)?;
     let clean = async |key: &LeaseKey| {
+        settled(folder, &docker, key.as_ref()).await.unwrap_or_else(|failure| tracing::warn!(%key, error = %Report::new(failure), "could not record what the session's tasks did"));
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await.map_err(DeploymentError::from).inspect(|()| tracing::info!(%key, "removed its objects"))
     };
     let transfer = Ready::within().into();
@@ -118,6 +125,15 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
         Err(source) => Err(failed(source)),
     };
     DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(outcome.failed_cleanups.into_values()).chain(ended.err()))
+}
+
+async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<(), DeploymentError> {
+    if !fs_err::tokio::try_exists(EngineHome::User(home).path(Location::Checkout { project: checkout })).await? {
+        return Ok(());
+    }
+    let claim = ClaimStore::checkout(home, checkout).open(&literal!(Name, LOCAL), &claimant("end a session", Timestamp::now())).await?;
+    let settling = settle_interrupted(docker, &claim, None, false).await;
+    released(claim, settling).await
 }
 
 fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {

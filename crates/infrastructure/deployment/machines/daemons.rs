@@ -11,11 +11,11 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
 use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, Segment};
+use zirbana::reference::Segment;
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::{self, Check};
-use zirbana_service_manager::{Folders, Manager, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
+use zirbana_service_manager::{Folders, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
@@ -183,18 +183,14 @@ pub fn resolve_programs(
 
 // --- [MACHINES]
 
-pub(crate) async fn deploy(
-    (connection, home): (&zirbana_ssh::Client, &Path),
+pub(crate) async fn supervise(
+    (machine, home): (Machine, &Path),
     root: &Path,
-    project: &Project,
-    environment: &Name,
-    machine: &Id<{ Kind::Machine }>,
-    daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
+    (project, environment): (&Project, Option<&Name>),
+    daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>],
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
-    let (host, prefix) = (Machine::from(connection.clone()), service_prefix(project));
-    let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect();
-    let wanted = located(&host, Manager::Systemd.default_path().as_ref(), wanted, Some(environment), bound).await?;
-    let services = wanted.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
-    manager(host, home).reconcile(&prefix, &services, bound).await.map_err(|failures| refused(failures, &prefix, Some(environment)))
+    let prefix = service_prefix(project);
+    let services = daemons.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
+    manager(machine, home).reconcile(&prefix, &services, bound).await.map_err(|failures| refused(failures, &prefix, environment))
 }

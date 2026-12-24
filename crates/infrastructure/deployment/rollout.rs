@@ -3,12 +3,13 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Address;
+use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
@@ -44,6 +45,18 @@ pub struct Outcome {
     pub withheld: BTreeMap<Address, BTreeSet<Address>>,
     #[serde_as(serialize_as = "Vec<ErrorReport>")]
     pub failures: Vec<DeploymentError>,
+}
+
+impl Outcome {
+    pub(crate) fn unfinished(failed: BTreeMap<Address, Failure<Address, DeploymentError>>, withheld: BTreeMap<Address, BTreeSet<Address>>, ended: Option<DeploymentError>) -> Self {
+        let (pending, failed): (Vec<_>, Vec<_>) = failed.into_iter().partition_map(|(address, failure)| match failure {
+            Failure::Change(ChangeError { fault: Fault::Unfinished(_), .. }) | Failure::Effect(DeploymentError::Change(ChangeError { fault: Fault::Unfinished(_), .. })) if ended.is_some() =>
+                Either::Left((address, BTreeSet::new())),
+            Failure::Change(error) => Either::Right(DeploymentError::from(error)),
+            Failure::Effect(error) => Either::Right(error.at(address)),
+        });
+        Self { withheld: withheld.into_iter().chain(pending).collect(), failures: failed.into_iter().chain(ended).collect(), ..Self::default() }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -119,9 +132,17 @@ impl fmt::Display for Applied {
         }
         released.iter().try_for_each(|app| writeln!(out, "app {app} released"))?;
         removed.iter().try_for_each(|app| writeln!(out, "app {app} removed"))?;
-        withheld.iter().filter(|(_, needs)| !needs.is_empty()).try_for_each(|(address, needs)| writeln!(out, "{address} waits for {}", needs.iter().format(", ")))?;
-        withheld.iter().filter(|(_, needs)| needs.is_empty()).try_for_each(|(address, _)| writeln!(out, "{address} is pending, as the run ended first"))
+        write!(out, "{}", waiting(withheld))
     }
+}
+
+pub(crate) fn waiting(withheld: &BTreeMap<Address, BTreeSet<Address>>) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        withheld.iter().try_for_each(|(address, needs)| match needs.first() {
+            Some(_) => writeln!(out, "{address} waits for {}", needs.iter().format(", ")),
+            None => writeln!(out, "{address} is pending, as the run ended first"),
+        })
+    })
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -130,11 +151,6 @@ pub async fn apply(run: &Run, document: &Document, environment: &Target, host: &
     if let Target::Named(name) = environment {
         return Box::pin(crate::plan::Proposal::prepare(run, document, name, host).await?.apply(run, None)).await;
     }
-    run.bounded(async || {
-        let local = LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?;
-        let (plan, started) = Box::pin(local.start()).await?;
-        let failures = started.err().into_iter().collect();
-        Ok(Applied { plan, outcome: Outcome { failures, ..Outcome::default() } })
-    })
-    .await
+    let local = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await).await?;
+    Box::pin(local.apply(run)).await
 }

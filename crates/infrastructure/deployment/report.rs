@@ -5,6 +5,7 @@ use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use oci_spec::image::Digest;
 use serde::Serialize;
+use serde_json::Value;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::app::App;
 use zirbana::app::process::{Ready, Restart, Start, Supervision};
@@ -18,7 +19,6 @@ use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_docker::projects::Observation;
-use zirbana_lima::Change;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
@@ -26,10 +26,11 @@ use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
+use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
-use self::local::{Effects, effects, observed};
+use self::local::{Effect, observed};
 use self::outcomes::ErrorReport;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
@@ -60,7 +61,9 @@ pub struct Plan {
 #[serde(tag = "scope", rename_all = "lowercase")]
 pub enum Scope {
     Local {
-        apply: Effects,
+        apply: Graph<Address, Value>,
+        #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
+        effects: BTreeMap<Address, Vec<Effect>>,
         exec: BTreeMap<Name, Vec<Name>>,
         observed: Option<BTreeMap<String, ObservedContainer>>,
     },
@@ -169,17 +172,6 @@ pub struct Service {
     pub roles: BTreeMap<String, BTreeMap<&'static str, Vec<String>>>,
 }
 
-#[derive(Debug, Default)]
-pub struct Local {
-    pub guest: Option<Change>,
-    pub restarted: Vec<String>,
-    pub install: Vec<crate::machines::bootstrap::Installation>,
-    pub containers: Option<zirbana_docker::projects::plan::Plan>,
-    pub services: Vec<Name>,
-    pub deferred_services: bool,
-    pub daemons: zirbana_service_manager::plan::Plan,
-}
-
 // --- [PROJECTION] ----------------------------------------------------------------------
 
 impl Plan {
@@ -197,7 +189,7 @@ impl Plan {
     #[must_use]
     pub fn partial(&self) -> bool {
         let withheld = match &self.scope {
-            Scope::Local { apply, .. } => apply.daemons.iter().chain(&apply.engine).any(|effect| effect.change == local::Action::Blocked),
+            Scope::Local { effects, .. } => effects.values().flatten().any(|effect| effect.change == local::Action::Blocked),
             Scope::Named { inventory, .. } => inventory.partial(),
         };
         let unconnected =
@@ -227,19 +219,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn observe_local(&mut self, project: &Observation) {
-        if let Scope::Local { observed: evidence, .. } = &mut self.scope {
-            *evidence = Some(observed(project));
-        }
-    }
-
-    pub(crate) fn execute_local(&mut self, operations: &crate::services::ports::Operations) {
-        if let Scope::Local { apply, .. } = &mut self.scope {
-            apply.executing(operations);
-        }
-    }
-
-    pub fn local(document: &Document, resources: &Resources, local: &Local, seen: Option<&Observation>) -> Result<Self, PlanError> {
+    pub fn local(document: &Document, resources: &Resources, (apply, effects): (Graph<Address, Value>, BTreeMap<Address, Vec<Effect>>), seen: Option<&Observation>) -> Result<Self, PlanError> {
         let runs = document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| Run::local(app, name, process)));
         let runs = runs.map(|run| run.map(|run| Run { on: BTreeMap::new(), ..run })).collect::<Result<Vec<_>, _>>()?;
         let dependencies = resources.dependencies(document);
@@ -248,7 +228,7 @@ impl Plan {
             resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
         };
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
-        let scope = Scope::Local { apply: effects(local), exec, observed: seen.map(observed) };
+        let scope = Scope::Local { apply, effects, exec, observed: seen.map(observed) };
         let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
         Ok(Self::new((document, None), resources, runs, |()| None, placed, scope))
     }

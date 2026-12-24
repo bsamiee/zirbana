@@ -15,9 +15,8 @@ use uuid::Uuid;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, LOCAL};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Recorded;
-use zirbana_docker::Project;
 use zirbana_provisioning::execution::{Ledger, Outputs};
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
@@ -194,7 +193,10 @@ impl ClaimStore {
 
     pub(crate) async fn unread(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> { Ok(Self::over(declared(document, host, held).await?, &document.backend, None)) }
 
-    pub(crate) fn checkout(host: &Host, project: &Project, backend: &Name) -> Self { Self::new(Files::new(host.records(project)), backend, None) }
+    pub(crate) fn checkout(home: &std::path::Path, project: &str) -> Self {
+        let store = Files::new(EngineHome::User(home).path(Location::Checkout { project }));
+        Self(Environment { store: Arc::new(store), root: Path::from(project.split_once('.').map_or(project, |(backend, _)| backend)), .. })
+    }
 
     pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(self.inspect(environment).await?.0.unwrap_or_default()) }
 
@@ -326,7 +328,5 @@ fn named(held: &Secrets, name: &str) -> Option<SecretString> {
     let stated = |value: &SecretString| !value.expose_secret().trim().is_empty();
     held.names.get(name).cloned().filter(stated).or_else(|| env::var(name).ok().map(SecretString::from).filter(stated))
 }
-
-pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await }
 
 fn joined(state: &zirbana_state::Snapshot<OperationTarget, Snapshot>) -> Snapshot { state.iter().fold(Snapshot::default(), |held, (_, part)| held.with(part.clone())) }

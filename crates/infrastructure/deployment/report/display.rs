@@ -14,8 +14,12 @@ use super::{Application, ObservedContainer, Plan, Process, Scope, Service};
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{} / {}", self.backend, self.environment)?;
-        if let Scope::Local { apply, exec, observed } = &self.scope {
-            write!(f, "Apply\n{apply}")?;
+        if let Scope::Local { apply, effects, exec, observed } = &self.scope {
+            writeln!(f, "Apply")?;
+            apply.iter().try_for_each(|change| {
+                writeln!(f, "{} {}", change.action, change.address)?;
+                effects.get(&change.address).into_iter().flatten().try_for_each(|effect| writeln!(f, "  {effect}"))
+            })?;
             writeln!(f, "Up selects [{}]", self.applications.keys().format(", "))?;
             exec.iter().try_for_each(|(app, instances)| writeln!(f, "Exec {app} starts instances [{}] for loopback access", instances.iter().format(", ")))?;
             match observed {
@@ -23,7 +27,7 @@ impl fmt::Display for Plan {
                     writeln!(f, "Observed Docker containers")?;
                     observed.iter().try_for_each(|(name, container)| write!(f, "  {name}{container}"))?;
                 }
-                None => writeln!(f, "Docker has not answered")?,
+                None => writeln!(f, "Docker has not answered. Volumes, networks and containers are planned once it does")?,
             }
         }
         writeln!(f, "Desired topology")?;

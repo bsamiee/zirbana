@@ -64,3 +64,25 @@ Repeating `apply` continues with what is missing. Release tasks interrupted unde
 - `released` and `removed` name apps
 - `withheld` names changes with what each waits for. An empty wait means that the run ended first
 - `failures` hold the address each error belongs to
+
+## [02]-[LOCAL_APPLY]
+
+`Session::start` and `rollout::apply` on `Target::Local` run the graph of named apply on this computer, `machine:local`. A session also starts the apps. Its containers, except those that a local apply made, end with its last holder.
+
+| [INDEX] | [ADDRESS]                          | [STARTS_AFTER]                                       | [LEFT_OUT]                      |
+| :-----: | :--------------------------------- | :--------------------------------------------------- | :------------------------------ |
+|  [01]   | `machine:local`                    | Nothing. Installs the engine that daemons need       | Same engine and timer           |
+|  [02]   | `machine:local/daemons`            | Engine                                               | Units as declared               |
+|  [03]   | `machine:local/runtime`            | Nothing. Starts the Mac guest or Docker              | Nothing here uses Docker        |
+|  [04]   | `machine:local/services`           | Runtime. Each service and container by itself        | Nothing here uses Docker        |
+|  [05]   | `instance`, databases and queues   | Own service, and services it exchanges messages with | Never, as it reads live state   |
+|  [06]   | `daemon:outbox-relay`              | Databases that exchange messages                     | Local apply, no messages        |
+|  [07]   | Image of an app                    | Runtime                                              | Local apply                     |
+|  [08]   | Tasks and processes of an app      | Image, own databases, called processes, tasks        | Local apply, tasks already done |
+|  [09]   | Release of an app, `machine:local` | Processes of that app, then every app                | Nothing obsolete                |
+
+`plan` shows these changes with their effects on native objects, including programs to install such as Lima. It needs no running Docker.
+
+Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
+
+`Session::outcome` holds `withheld` and `failures`. `Session::start` returns an error when nothing serves. `Session::hold` returns the failures once the session ends.

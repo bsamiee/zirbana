@@ -11,7 +11,7 @@ use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::DocumentError;
-use zirbana::reference::Segment;
+use zirbana::reference::{Address, Segment};
 use zirbana_deployment::accounts::credentials::{Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::unheld;
 use zirbana_deployment::host::SYSTEM;
@@ -20,8 +20,8 @@ use zirbana_deployment::inventory::Inventory;
 use zirbana_deployment::machines::bootstrap::{Installation, timer};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_deployment::report::local::Action;
-use zirbana_deployment::report::{Local, Plan, Scope};
+use zirbana_deployment::report::Plan;
+use zirbana_deployment::report::local::{Action, Effect, Resource as Kind, installed, supervised};
 use zirbana_deployment::{DeploymentError, Recovery};
 use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::Observation;
@@ -35,6 +35,7 @@ use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::scheduling::{Evidence, Limits};
 use zirbana_project_tests::decode;
+use zirbana_provisioning::graph::{Graph, Reason};
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
 use zirbana_service_manager::{ActiveState, FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
@@ -144,18 +145,8 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
     };
     assert_eq!(action, [wanted], "active {active:?} with unit edits {edited:?}");
 
-    let document = decode(r#"{"schema":"<version>","backend":"tools"}"#)?;
-    let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
-    let report = Plan::local(&document, &resources, &Local { install: vec![install], ..Local::default() }, None)?;
-    let apply = match report.scope {
-        Scope::Local { apply, .. } => Ok(apply),
-        Scope::Named { .. } => Err(Failure::Missing("local effects")),
-    }?;
-    assert_eq!(
-        apply.engine.iter().map(|effect| (effect.kind, effect.change)).collect::<Vec<_>>(),
-        [(zirbana_deployment::report::local::Resource::Engine, engine), (zirbana_deployment::report::local::Resource::Timer, expected)],
-        "the engine copy and timer have separate states"
-    );
+    let effects = installed(&install);
+    assert_eq!(effects.iter().map(|effect| (effect.kind, effect.change)).collect::<Vec<_>>(), [(Kind::Engine, engine), (Kind::Timer, expected)], "the engine copy and timer have separate states");
     Ok(())
 }
 
@@ -221,7 +212,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     };
     let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home, home)).collect::<Vec<_>>();
     let daemons = services.plan(prefix, &requested, &observed).map_err(Failure::Daemons)?;
-    let install = vec![
+    let install = [
         Installation {
             version: "1.4.2".to_owned(),
             scope: zirbana::daemon::Scope::User,
@@ -236,14 +227,31 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         },
     ];
     let guest = zirbana_lima::Change::Edit { running: true, settings: serde_json::Map::from_iter([("param".to_owned(), json!({"release": "29.10.1"}))]) };
-    let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
-    let local = Local { guest: Some(guest), restarted, install, containers: Some(containers), daemons, services: Vec::new(), deferred_services: false };
-    let plan = Plan::local(&document, &resources, &local, None)?;
+    let effect = |kind, name: &str, action| Effect { kind, name: name.to_owned(), change: action };
+    let prepared = vec![effect(Kind::Guest, "zirbana", (&guest).into()), effect(Kind::Container, "zirbana.tools.local.cache", Action::Restart), effect(Kind::Container, "builder", Action::Restart)];
+    let here = |part: Option<Segment>| part.into_iter().fold(Segment::Machine(literal!(Name, "local")).into(), |machine: Address, part| machine.child(part));
+    let [engine_here, runtime, containers_here, daemons_here] = [None, Some(Segment::Runtime), Some(Segment::Services), Some(Segment::Daemons)].map(here);
+    let effects = BTreeMap::from([
+        (engine_here.clone(), install.iter().flat_map(installed).collect()),
+        (runtime.clone(), prepared),
+        (containers_here.clone(), containers.steps.iter().map(|step| Effect::from(&step.change)).collect()),
+        (daemons_here.clone(), supervised(Kind::Daemon, &daemons)),
+    ]);
+    let updated = |address: &Address, needs: Option<&Address>| zirbana_provisioning::graph::Change {
+        address: address.clone(),
+        action: zirbana_provisioning::graph::Action::Update,
+        reason: Reason::Requested,
+        work: Value::Null,
+        dependencies: needs.into_iter().cloned().collect(),
+        ..
+    };
+    let ordered = [updated(&engine_here, None), updated(&daemons_here, Some(&engine_here)), updated(&runtime, Some(&daemons_here)), updated(&containers_here, Some(&runtime))];
+    let plan = Plan::local(&document, &resources, (Graph::new(ordered, [])?, effects), None)?;
     let (text, report) = (plan.to_string(), serde_json::to_value(&plan)?);
     let rows = report.to_string();
     let exposed = [&text, &rows].iter().any(|printed| printed.contains("registry-reader") || printed.contains("pull-only-fixture"));
     assert!(!exposed, "the pull reports its registry without exposing its credentials: {text}{rows}");
-    let restarted_actions = [("container", "zirbana.tools.local.cache", "restart"), ("container", "builder", "restart")];
+    let restarted_actions = [("guest", "zirbana", "restart"), ("container", "zirbana.tools.local.cache", "restart"), ("container", "builder", "restart")];
     let engine = [("engine", "1.4.2 user", "write"), ("timer", "zirbana.prune", "reload"), ("engine", "2.1.0 system", "unchanged"), ("timer", "zirbana.prune.system", "load")];
     let signed_app = format!("ghcr.io/bsamiee/app:1@{app} with the credential of ghcr.io");
     let docker = [
@@ -259,22 +267,23 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         ("container", "zirbana.tools.local.postgres-pgbouncer", "create"),
         ("network", "zirbana.tools.other", "remove"),
     ];
-    let supervised = [
+    let supervised_actions = [
         ("daemon", "zirbana.tools.local.backfill", "write"),
         ("daemon", "zirbana.tools.local.sync", "remove"),
         ("daemon", "zirbana.tools.local.sync", "load"),
         ("daemon", "zirbana.tools.local.relay", "reload"),
         ("daemon", "zirbana.tools.local.exporter", "unchanged"),
     ];
-    let stages = [restarted_actions.as_slice(), engine.as_slice(), docker.as_slice(), supervised.as_slice()];
-    let groups = ["restarted", "engine", "containers", "daemons"].into_iter().zip(stages).map(|(group, entries)| {
+    let stages = [("machine:local", engine.as_slice()), ("machine:local/daemons", &supervised_actions), ("machine:local/runtime", &restarted_actions), ("machine:local/services", &docker)];
+    let groups = stages.map(|(address, entries)| {
         let actions = entries.iter().map(|(kind, name, action)| json!({"kind":kind, "name":name, "change":action})).collect::<Value>();
-        (group, actions)
+        (address, actions)
     });
-    assert_eq!(report.get("apply"), Some(&groups.chain([("guest", json!("restart")), ("services", json!([]))]).collect::<Value>()), "structured local actions preserve each stage");
+    assert_eq!(report.get("effects"), Some(&groups.into_iter().collect::<Value>()), "structured local effects of each change");
     let apply = text.lines().skip_while(|line| *line != "Apply").skip(1).take_while(|line| !line.starts_with("Up selects"));
-    let expected = core::iter::once("guest: restart".to_owned()).chain(stages.into_iter().flatten().map(|(kind, name, action)| format!("{kind} {name}: {action}")));
-    assert_eq!(apply.collect::<Vec<_>>(), expected.collect::<Vec<_>>(), "apply order for the guest, engine, Docker and supervised jobs");
+    let expected =
+        stages.into_iter().flat_map(|(address, entries)| core::iter::once(format!("update {address}")).chain(entries.iter().map(|(kind, name, action)| format!("  {kind} {name}: {action}"))));
+    assert_eq!(apply.collect::<Vec<_>>(), expected.collect::<Vec<_>>(), "apply order for the engine, supervised jobs, guest and Docker");
     Ok(())
 }
 
@@ -289,22 +298,14 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     ]}"#,
     )?;
     let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
-    let services = vec![literal!(Name, "main-app-jobs-db"), literal!(Name, "main-app-web-db")];
-    let local = Local { services, deferred_services: true, ..Local::default() };
-    let plan = Plan::local(&document, &resources, &local, None)?;
+    let nothing = || Ok::<_, Failure>((Graph::new([], []).map_err(|_| Failure::Missing("an empty graph"))?, BTreeMap::new()));
+    let plan = Plan::local(&document, &resources, nothing()?, None)?;
     let rows = serde_json::to_value(&plan)?;
     assert_fields(
         &rows,
         &[
             ("/observed", Value::Null),
-            ("/apply/containers", Value::Null),
-            (
-                "/apply/services",
-                json!([
-                    {"kind":"service","name":"main-app-jobs-db","change":"deferred"},
-                    {"kind":"service","name":"main-app-web-db","change":"deferred"},
-                ]),
-            ),
+            ("/apply", json!([])),
             ("/exec/web", json!(["main-app-jobs-db", "main-app-web-db"])),
             ("/applications/web/resources/db/instance", json!("main-app-web-db")),
             ("/applications/web/resources/messages/role", json!("sender")),
@@ -325,7 +326,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
         &[("/shares/0/owner", json!("app:web/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","forwarded":"app:jobs"}])), ("/roles/web_db/mover", json!(["web_db_mover"]))],
     );
     let text = plan.to_string();
-    assert!(text.contains("Up selects [jobs, web]") && text.contains("once Docker answers") && text.contains("main-app-web-db:5432"));
+    assert!(text.contains("Up selects [jobs, web]") && text.contains("are planned once it does") && text.contains("main-app-web-db:5432"));
     assert!(!text.contains("value withheld") && !rows.to_string().contains("value withheld"));
 
     let observed = Observation {
@@ -342,30 +343,19 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
         ]))?,
         ..Observation::default()
     };
-    let available = Local { containers: Some(zirbana_docker::projects::plan::Plan::default()), deferred_services: false, ..local };
-    let answer = Plan::local(&document, &resources, &available, Some(&observed))?;
+    let answer = Plan::local(&document, &resources, nothing()?, Some(&observed))?;
     let answer_text = answer.to_string();
     let observed_lines = answer_text.lines().skip_while(|line| *line != "Observed Docker containers").skip(1).take_while(|line| *line != "Desired topology");
     assert_eq!(observed_lines.collect::<Vec<_>>(), ["  previous-task exited, exit 17", "  web.web running, health healthy", "    4000/tcp at 127.0.0.1:42001, [::1]:42002"]);
     assert_fields(
         &serde_json::to_value(answer)?,
-        &[
-            ("/apply/containers", json!([])),
-            (
-                "/apply/services",
-                json!([
-                    {"kind":"service","name":"main-app-jobs-db","change":"reconcile"},
-                    {"kind":"service","name":"main-app-web-db","change":"reconcile"},
-                ]),
-            ),
-            (
-                "/observed",
-                json!({
-                    "web.web":{"status":"running","health":"healthy","exitCode":null,"ports":{"4000/tcp":["127.0.0.1:42001","[::1]:42002"]}},
-                    "previous-task":{"status":"exited","health":null,"exitCode":17,"ports":{}}
-                }),
-            ),
-        ],
+        &[(
+            "/observed",
+            json!({
+                "web.web":{"status":"running","health":"healthy","exitCode":null,"ports":{"4000/tcp":["127.0.0.1:42001","[::1]:42002"]}},
+                "previous-task":{"status":"exited","health":null,"exitCode":17,"ports":{}}
+            }),
+        )],
     );
     Ok(())
 }

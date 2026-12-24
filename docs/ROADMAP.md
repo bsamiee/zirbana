@@ -6,7 +6,7 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 ## [01]-[EXECUTABLE_CHANGES]
 
-Run every operation through one graph. Named apply, with the previews and promotions that use it, runs on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move local apply, rollback, ingress moves between machines and removal onto it, and delete the order each of them keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
+Run every operation through one graph. Named and local apply, with the sessions, previews and promotions that use them, run on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move rollback, ingress moves between machines and removal onto it, and delete the order each of them keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
 
 Save every change in a plan. Extend `deployment/plan` from app images on existing hosts to new machines, networks, services beyond PostgreSQL, queues, streams and daemons. Include each host program's bytes, target platform, arguments and supervisor scope in the review.
 
