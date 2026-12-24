@@ -10096,18 +10096,17 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "fs-err",
- "futures",
  "hex-literal",
  "reqwest",
  "rstest",
  "serde",
  "serde-saphyr",
  "serde_json",
- "serde_path_to_error",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "zirbana-filesystem",
+ "zirbana-machine",
 ]
 
 [[package]]

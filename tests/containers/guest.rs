@@ -13,16 +13,17 @@ use zirbana_deployment::development::guest::configuration;
 use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana_lima::instances::Status;
 use zirbana_lima::{Change, Instance, Lima, LimaError};
+use zirbana_machine::MachineError;
 use zirbana_machine::docker::RELEASE;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn docker(cpus: Option<NonZero<u16>>, memory: Option<NonZero<u64>>) -> Docker { Docker { cpus, memory: memory.map(Size), start: None } }
 
-fn held(status: Status, stated: &Docker, edited: &[(&str, Value)]) -> Result<Instance, serde_json::Error> {
-    let mut template = serde_json::to_value(configuration(stated))?.as_object().cloned().unwrap_or_default();
+fn held(status: Status, stated: &Docker, edited: &[(&str, Value)]) -> Instance {
+    let mut template = configuration(stated).template();
     template.extend(edited.iter().map(|(key, value)| ((*key).to_owned(), value.clone())));
-    Ok(Instance { status, errors: Vec::new(), template })
+    Instance { status, errors: Vec::new(), template }
 }
 
 fn edited(running: bool, settings: &[(&str, Value)]) -> Change { Change::Edit { running, settings: settings.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect() } }
@@ -32,10 +33,9 @@ fn edited(running: bool, settings: &[(&str, Value)]) -> Change { Change::Edit { 
 #[rstest]
 #[case::decimal_units_fall_to_a_whole_mebibyte(docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() })), Some(4), "5999951872")]
 #[case::under_a_mebibyte_takes_one(docker(None, Some(const { NonZero::new(1_000).unwrap() })), None, "1048576")]
-fn guest_size_is_stated_in_whole_mebibytes(#[case] stated: Docker, #[case] cpus: Option<u64>, #[case] memory: &str) -> Result<(), serde_json::Error> {
-    let written = serde_json::to_value(configuration(&stated))?;
+fn guest_size_is_stated_in_whole_mebibytes(#[case] stated: Docker, #[case] cpus: Option<u64>, #[case] memory: &str) {
+    let written = configuration(&stated).template();
     assert_eq!((written.get("cpus").and_then(Value::as_u64), written.get("memory").and_then(Value::as_str)), (cpus, Some(memory)), "stated {stated:?}");
-    Ok(())
 }
 
 #[rstest]
@@ -53,28 +53,27 @@ fn guest_is_started_or_edited_for_each_setting_its_template_lacks(
     #[case] keeps_running: bool,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let stated = docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() }));
-    let planned = configuration(&stated).change(LIMA_INSTANCE, Some(&held(status, &stated, kept)?))?;
+    let planned = configuration(&stated).change(LIMA_INSTANCE, Some(&held(status, &stated, kept)))?;
     assert_eq!((planned.keeps_running(), planned), (keeps_running, want), "kept {kept:?}");
     Ok(())
 }
 
 #[test]
 fn a_size_left_unstated_keeps_the_one_the_guest_has() -> Result<(), Box<dyn core::error::Error>> {
-    let kept = held(Status::Running, &docker(Some(const { NonZero::new(6).unwrap() }), None), &[])?;
+    let kept = held(Status::Running, &docker(Some(const { NonZero::new(6).unwrap() }), None), &[]);
     assert_eq!(configuration(&Docker::default()).change(LIMA_INSTANCE, Some(&kept))?, Change::Unchanged);
     assert_eq!(configuration(&Docker::default()).change(LIMA_INSTANCE, None)?, Change::Create);
     Ok(())
 }
 
 #[test]
-fn a_guest_still_installing_or_broken_is_refused_with_its_reasons() -> Result<(), Box<dyn core::error::Error>> {
+fn a_guest_still_installing_or_broken_is_refused_with_its_reasons() {
     let change = |status, errors: &[&str]| {
-        let kept = Instance { errors: errors.iter().map(|&error| error.to_owned()).collect(), ..held(status, &Docker::default(), &[])? };
-        Ok::<_, serde_json::Error>(configuration(&Docker::default()).change(LIMA_INSTANCE, Some(&kept)))
+        let kept = Instance { errors: errors.iter().map(|&error| error.to_owned()).collect(), ..held(status, &Docker::default(), &[]) };
+        configuration(&Docker::default()).change(LIMA_INSTANCE, Some(&kept))
     };
-    assert_matches!(change(Status::Installing, &[])?, Err(LimaError::Installing { instance }) if instance == "zirbana");
-    assert_matches!(change(Status::Broken, &["disk is missing"])?, Err(LimaError::Broken { instance, errors }) if instance == "zirbana" && errors == ["disk is missing"]);
-    Ok(())
+    assert_matches!(change(Status::Installing, &[]), Err(LimaError::Installing { instance }) if instance == "zirbana");
+    assert_matches!(change(Status::Broken, &["disk is missing"]), Err(LimaError::Broken { instance, errors }) if instance == "zirbana" && errors == ["disk is missing"]);
 }
 
 #[test]
@@ -102,15 +101,15 @@ async fn an_unsuccessful_lima_edit_restarts_the_predecessor_and_retains_the_edit
     fs_err::write(&runner, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$LIMA_HOME/arguments\"\ncase \"$1\" in\n  edit) exit 23 ;;\n  start) exit {restart} ;;\nesac\n"))?;
     fs_err::set_permissions(&runner, std::fs::Permissions::from_mode(0o700))?;
     let declared = docker(Some(NonZero::<u16>::MIN), None);
-    let planned = configuration(&declared).change(LIMA_INSTANCE, Some(&held(Status::Running, &declared, &[("cpus", json!(2))])?))?;
+    let planned = configuration(&declared).change(LIMA_INSTANCE, Some(&held(Status::Running, &declared, &[("cpus", json!(2))])))?;
     let machine = Lima::new(runner, lima.clone(), OsStr::new("/usr/bin:/bin"))?;
     let outcome = tokio::time::timeout(Duration::from_secs(10), machine.apply(LIMA_INSTANCE, &configuration(&declared), &planned)).await?;
     match restart {
-        0 => assert_matches!(outcome, Err(LimaError::Ended { status, command, .. }) if status.code() == Some(23) && command.ends_with("limactl edit")),
+        0 => assert_matches!(outcome, Err(LimaError::Machine(MachineError::Exited { status: 23, command, .. })) if command.ends_with("limactl edit")),
         _ => assert_matches!(outcome, Err(LimaError::Restart { failure, restart: refused })
-            if matches!(failure.as_ref(), LimaError::Ended { status, command, .. } if status.code() == Some(23) && command.ends_with("limactl edit"))
-                && matches!(refused.as_ref(), LimaError::Ended { status, command, .. } if status.code() == Some(37) && command.ends_with("limactl start"))),
+            if matches!(failure.as_ref(), LimaError::Machine(MachineError::Exited { status, command, .. }) if *status == 23 && command.ends_with("limactl edit"))
+                && matches!(refused.as_ref(), LimaError::Machine(MachineError::Exited { status, command, .. }) if *status == 37 && command.ends_with("limactl start"))),
     }
-    assert_eq!(fs_err::read_to_string(lima.join("arguments"))?, "stop\nzirbana\nedit\n--tty=false\n--set\n.cpus = (\"MQ==\" | @base64d | from_json)\nzirbana\nstart\n--tty=false\nzirbana\n");
+    assert_eq!(fs_err::read_to_string(lima.join("arguments"))?, "stop\nzirbana\nedit\n--tty=false\n--set\n. += (\"eyJjcHVzIjoxfQ==\" | @base64d | from_json)\nzirbana\nstart\n--tty=false\nzirbana\n");
     Ok(())
 }
