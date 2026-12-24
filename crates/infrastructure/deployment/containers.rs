@@ -192,8 +192,8 @@ pub(crate) async fn resolve_images<'read>(
         .into_iter()
         .partition_map(core::convert::identity);
     let (resolved, failures): (Vec<_>, Vec<_>) =
-        registry.inspect_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
-            Ok(found) => Either::Left((reference, found.image)),
+        registry.resolve_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
+            Ok((image, _)) => Either::Left((reference, image)),
             Err(error) => Either::Right(error),
         });
     images.extend(resolved);

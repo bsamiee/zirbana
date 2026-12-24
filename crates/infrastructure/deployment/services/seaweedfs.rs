@@ -76,15 +76,18 @@ impl Service for Seaweedfs {
 async fn reconcile_buckets(target: ServiceTarget<'_>, wanted: &BTreeMap<&str, BucketSpec>) -> Result<Vec<DeploymentError>, DeploymentError> {
     let stored = target.stored;
     let administrator = AccessKey { id: stored.secret(Generated::AccessKeyId)?.expose_secret(), secret: stored.secret(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
-    let server = Server::connect(&format!("http://{}:{}", Ipv4Addr::LOCALHOST, stored.port(PORT)?), REGION, administrator, Ready::within().into());
-    let observed = server.observe(target.shares(wanted.keys().copied()), target.bound).await;
-    let planned = observed.into_iter().map(|(bucket, observed)| {
-        let key = wanted.get(bucket).map(|&spec| stored.credential(bucket, Generated::AccessKeyId).map(|key| (key.expose_secret(), spec))).transpose()?;
-        Ok(observed?.plan(bucket, key)?)
+    let reconciling = target.docker.with_loopback(stored.port(PORT)?, async |port| {
+        let server = Server::connect(&format!("http://{}:{port}", Ipv4Addr::LOCALHOST), REGION, administrator, Ready::within().into());
+        let observed = server.observe(target.shares(wanted.keys().copied()), target.bound).await;
+        let planned = observed.into_iter().map(|(bucket, observed)| {
+            let key = wanted.get(bucket).map(|&spec| stored.credential(bucket, Generated::AccessKeyId).map(|key| (key.expose_secret(), spec))).transpose()?;
+            Ok(observed?.plan(bucket, key)?)
+        });
+        let (changes, refused): (Vec<_>, Vec<DeploymentError>) = planned.partition_result();
+        let changes = changes.into_iter().flatten().collect::<Vec<_>>();
+        let keys = |user: &str| stored.credential(user, Generated::AccessKeyId).ok().zip(stored.credential(user, Generated::SecretAccessKey).ok());
+        let failed = server.apply(&changes, keys, target.bound).await.into_values().filter_map(|outcome| outcome.failed).map(|(_, error)| DeploymentError::from(error));
+        Ok(refused.into_iter().chain(failed).collect())
     });
-    let (changes, refused): (Vec<_>, Vec<DeploymentError>) = planned.partition_result();
-    let changes = changes.into_iter().flatten().collect::<Vec<_>>();
-    let keys = |user: &str| stored.credential(user, Generated::AccessKeyId).ok().zip(stored.credential(user, Generated::SecretAccessKey).ok());
-    let failed = server.apply(&changes, keys, target.bound).await.into_values().filter_map(|outcome| outcome.failed).map(|(_, error)| DeploymentError::from(error));
-    Ok(refused.into_iter().chain(failed).collect())
+    reconciling.await
 }

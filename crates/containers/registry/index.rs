@@ -50,6 +50,11 @@ impl Document {
         }
     }
 
+    pub(crate) fn platforms(&self) -> Option<Vec<Platform>> {
+        let Manifest::Index(index) = &self.manifest else { return None };
+        children(index).map(|child| child.platform().clone().filter(|_| matches!(child.media_type().as_ref(), OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE))).collect()
+    }
+
     pub(crate) fn descriptor(&self) -> Result<Descriptor, RegistryError> { Ok(Descriptor::new(self.media_type(), u64::try_from(self.bytes.len()).map_err(io::Error::other)?, self.digest.clone())) }
 }
 
@@ -111,16 +116,19 @@ pub(crate) fn variants(source: &impl Content, document: Document, described: Opt
             }
             Manifest::Image(_) => Ok(Vec::new()),
             Manifest::Index(index) => {
-                let children = index.manifests().iter().filter(|child| {
-                    let typed = matches!(child.media_type().as_ref(), OCI_IMAGE_INDEX_MEDIA_TYPE | IMAGE_MANIFEST_LIST_MEDIA_TYPE | OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE);
-                    typed && child.artifact_type().is_none() && child.platform().as_ref().is_none_or(platforms::is_runnable)
-                });
-                let found = children.map(async |child| variants(source, source.manifest(child).await?, child.platform().clone().or_else(|| described.clone())).await);
+                let found = children(&index).map(async |child| variants(source, source.manifest(child).await?, child.platform().clone().or_else(|| described.clone())).await);
                 Ok(all(found).await?.concat())
             }
         }
     }
     .boxed()
+}
+
+fn children(index: &ImageIndex) -> impl Iterator<Item = &Descriptor> {
+    index.manifests().iter().filter(|child| {
+        let typed = matches!(child.media_type().as_ref(), OCI_IMAGE_INDEX_MEDIA_TYPE | IMAGE_MANIFEST_LIST_MEDIA_TYPE | OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE);
+        typed && child.artifact_type().is_none() && child.platform().as_ref().is_none_or(platforms::is_runnable)
+    })
 }
 
 pub(crate) async fn all<T>(pending: impl IntoIterator<Item = impl Future<Output = Result<T, RegistryError>>>) -> Result<Vec<T>, RegistryError> { future::join_all(pending).await.into_iter().collect() }

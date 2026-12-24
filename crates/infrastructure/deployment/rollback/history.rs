@@ -34,7 +34,7 @@ pub(super) fn guard(state: &Snapshot, revision: Revision, applied_only: bool) ->
 }
 
 pub(super) fn ingress_dispatched(state: &Snapshot, revision: Revision) -> bool {
-    state.journal().for_revision(revision).any(|(id, entry)| matches!(id.target, OperationTarget::Ingress(_)) && (!entry.receipts().is_empty() || entry.outcome().is_some()))
+    state.journal().for_revision(revision).any(|(id, entry)| matches!(id.target, OperationTarget::Ingress { .. }) && (!entry.receipts().is_empty() || entry.outcome().is_some()))
 }
 
 pub(super) fn slot(id: &OperationId) -> Option<Slot> {

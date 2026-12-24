@@ -13,8 +13,8 @@ use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{deletes_boot_disk, is_ordered, provider, retention};
 use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::machines::servers::{power_off, provider_scope};
 use crate::provisioning::{Provisioning, Steps};
-use crate::remote::server::{power_off, provider_scope};
 use crate::state::{Claim, Snapshot};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -124,7 +124,7 @@ pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim
     let Some(request) = environment.retire_machines.iter().find(|request| &request.machine == machine) else { return Ok(false) };
     let (target, _) = owned(request, &claim.state())?;
     let account = accounts.compute(&request.capacity, None).await?;
-    let run = &Provisioning { claim, revision: id.revision, deadline: None };
+    let run = &Provisioning::observing(claim, id.revision);
     advance(request, account.machines(), &target, id, run).await
 }
 

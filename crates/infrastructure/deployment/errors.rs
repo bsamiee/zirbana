@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use core::{fmt, iter};
+use std::collections::BTreeSet;
 use std::error::Report;
 use std::io;
 
@@ -28,6 +29,7 @@ use zirbana_monitoring::storage::WebhookError;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::PostgresError;
+use zirbana_provisioning::execution::ChangeError;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
@@ -43,7 +45,7 @@ use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
 use crate::development::checkouts::CheckoutError;
-use crate::journal::OperationTarget;
+use crate::journal::{OperationAction, OperationTarget};
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
 use crate::{retirement, rollback};
@@ -130,6 +132,14 @@ pub enum DeploymentError {
     Unsupported { target: Name, reason: String },
     #[error("{target} {reason}")]
     Resource { target: Box<OperationTarget>, reason: String },
+    #[error("{target} has not finished its {action}, as {reason}. The next `apply` continues it")]
+    Unfinished { target: Box<OperationTarget>, action: OperationAction, reason: &'static str },
+    #[error("{0}")]
+    Reported(String),
+    #[error("app {app} was not released, as {} did not finish", needs.iter().format(", "))]
+    Unreleased { app: Name, needs: BTreeSet<Address> },
+    #[error(transparent)]
+    Change(#[from] ChangeError<Address>),
     #[error("some {0} remain unresolved")]
     Unresolved(&'static str),
     #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
@@ -279,6 +289,13 @@ impl DeploymentError {
     }
 
     pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
+
+    pub(crate) fn owned(failures: impl IntoIterator<Item = (Option<Address>, Self)>) -> Result<(), Self> {
+        Self::all(failures.into_iter().map(|(owner, error)| match owner {
+            Some(owner) => error.at(owner),
+            None => error,
+        }))
+    }
 
     pub(crate) fn each(segment: impl Fn(Name) -> Segment, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> {
         Self::all(failures.into_iter().map(|(name, error)| error.at(segment(name))))

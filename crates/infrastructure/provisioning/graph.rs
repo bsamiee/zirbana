@@ -121,6 +121,7 @@ pub struct Change<Address, Work = ()> {
     pub reason: Reason,
     pub work: Work,
     pub dependencies: BTreeSet<Address> = BTreeSet::new(),
+    pub after: BTreeSet<Address> = BTreeSet::new(),
     pub inputs: BTreeMap<String, Input<Address>> = BTreeMap::new(),
     pub outputs: BTreeMap<String, Output> = BTreeMap::new(),
     pub basis: Option<Uuid> = None,
@@ -187,7 +188,8 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         let nodes = known.into_iter().map(|(address, change)| (address, graph.add_node(change))).collect::<BTreeMap<_, _>>();
         let edges = nodes.iter().flat_map(|(address, &node)| {
             let needed = |needs: &Address| nodes.get(needs).copied().ok_or_else(|| Invalid::Missing { change: address.clone(), needs: needs.clone() });
-            graph[node].needs().into_iter().map(move |needs| needed(needs).map(|needed| (node, needed)))
+            let earlier = graph[node].after.iter().filter_map(|earlier| nodes.get(earlier)).map(move |&earlier| Ok((node, earlier)));
+            graph[node].needs().into_iter().map(move |needs| needed(needs).map(|needed| (node, needed))).chain(earlier)
         });
         let edges = edges.collect::<Result<Vec<_>, _>>()?;
         graph.node_weights().try_for_each(|Change { address, inputs, .. }| {

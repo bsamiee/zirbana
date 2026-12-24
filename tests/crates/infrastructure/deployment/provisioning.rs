@@ -189,7 +189,8 @@ impl Studio {
         }?;
         let recorded = self.recorded().await?;
         stop.cancel();
-        assert_matches!(applying.await, Err(DeploymentError::Ended { cancel: Cancel::Requested, .. }));
+        let ended = applying.await?.outcome.failures;
+        assert!(ended.iter().any(|failure| matches!(failure, DeploymentError::Ended { cancel: Cancel::Requested, .. })), "the run says that it was stopped: {ended:?}");
         Ok(recorded)
     }
 
@@ -239,18 +240,17 @@ impl Studio {
 
 #[track_caller]
 fn failure(result: Result<Applied, DeploymentError>, target: &OperationTarget) -> Result<DeploymentError, Box<dyn Error>> {
-    match result {
-        Err(DeploymentError::At { subject: Subject::Declared(address), source }) => {
-            let resource = match address.segments() {
-                [Segment::Disk(name)] => OperationTarget::Disk(name.clone()),
-                [Segment::Snapshot(name)] => OperationTarget::Snapshot(name.clone()),
-                _ => return Err(format!("{address} is neither a disk nor a snapshot").into()),
-            };
-            assert_eq!(&resource, target, "{source:?}");
-            Ok(*source)
-        }
-        other => Err(format!("expected a failure for {target}, got {other:?}").into()),
-    }
+    let address = match target {
+        OperationTarget::Disk(name) => Segment::Disk(name.clone()),
+        OperationTarget::Snapshot(name) => Segment::Snapshot(name.clone()),
+        _ => return Err(format!("{target} is neither a disk nor a snapshot").into()),
+    };
+    let expected = Subject::Declared(address.into());
+    let found = result?.outcome.failures.into_iter().find_map(|failure| match failure {
+        DeploymentError::At { subject, source } if subject == expected => Some(*source),
+        _ => None,
+    });
+    found.ok_or_else(|| format!("expected a failure for {target}").into())
 }
 
 #[track_caller]
@@ -335,7 +335,9 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     assert_eq!((recorded, recovered.request(), recovered.outcome()), (id, pending.request(), Some(&OperationOutcome::Applied)));
 
     studio.peer().volume = disk.visible(CREATED + SignedDuration::from_secs(1));
-    assert_matches!(studio.apply(&studio.project).await, Err(DeploymentError::PartialPlan(plan)) if plan.partial());
+    let changed = studio.apply(&studio.project).await?;
+    assert!(changed.plan.partial(), "the plan names the disk with another identity");
+    failure(Ok(changed), &studio.disk)?;
     assert_eq!(studio.peer().writes.len(), 1, "the replacement cannot supply the requested snapshot");
 
     studio.peer().volume = disk.visible(CREATED);

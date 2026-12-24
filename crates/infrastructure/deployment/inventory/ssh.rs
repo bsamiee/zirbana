@@ -8,7 +8,7 @@ use std::error::Report;
 use std::path::Path;
 use std::sync::Arc;
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest, PortSummaryTypeEnum};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest, PortSummaryTypeEnum, SystemInfo};
 use bytesize::ByteSize;
 use futures::future::OptionFuture;
 use serde::Serialize;
@@ -16,7 +16,7 @@ use serde_with::{serde_as, skip_serializing_none};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::devices::DeviceError;
-use zirbana_docker::{DockerError, Label, Project};
+use zirbana_docker::{Daemon, DockerError, Label, Project};
 use zirbana_machine::docker::{GROUP, Installation, RELEASE};
 use zirbana_machine::facts::network::Interface;
 use zirbana_machine::facts::storage::Filesystem;
@@ -227,54 +227,52 @@ pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'in
     })
 }
 
-pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<Observation, DeploymentError> {
-    let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection)).map_err(Arc::new);
-    let engine = || engine.as_ref().map_err(Arc::clone);
-    let containers = async {
-        let listed = engine()?.project_containers(project).await?;
-        let bridge = project.network().name;
-        Ok(current(project, &listed).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native, &bridge)?))).collect())
-    };
-    let (host, containers) = tokio::join!(collect(connection, engine(), project, workloads, bound), containers);
-    let host = host?;
-    let bootstrap = host.docker.is_err() && Installation::observe(&connection.clone().into(), GROUP).await.is_ok_and(|state| !state.changes(&RELEASE).is_empty());
-    Ok(Observation { containers: Some(containers), bootstrap, ..host })
-}
+pub(crate) type Engine = (zirbana_docker::Docker, Daemon, zirbana_docker::projects::Observation);
 
-pub(crate) async fn collect(
-    connection: &zirbana_ssh::Client,
-    engine: Result<&zirbana_docker::Docker, Arc<DockerError>>,
-    project: &Project,
-    workloads: &GpuWorkloads<'_>,
-    bound: NonZero<usize>,
-) -> Result<Observation, DeploymentError> {
+pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<(Observation, Option<Engine>), DeploymentError> {
     let host = zirbana_machine::Machine::from(connection.clone());
-    let docker = async {
-        let engine = engine?;
-        let info = engine.api().info().await.map_err(DockerError::from)?;
-        let root = info.docker_root_dir.as_deref().filter(|path| !path.is_empty()).map(Path::new);
+    let engine = async {
+        let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection))?;
+        let (daemon, held) = tokio::join!(engine.daemon(), engine.observe_project(project, bound));
+        let held = held.map_err(|failures| failures.into_iter().next().unwrap_or_else(|| DockerError::Missing { subject: project.to_string() }));
+        let (daemon, held) = (daemon?, held?);
+        let root = daemon.info.docker_root_dir.as_deref().filter(|path| !path.is_empty()).map(Path::new);
         let filesystem = OptionFuture::from(root.map(async |path| Fact::from(Filesystem::observe(&host, path).await)));
         let accelerators = OptionFuture::from((!workloads.0.is_empty()).then(async || {
-            let inventory = zirbana_docker::devices::Accelerators::observe(engine, &host, info.discovered_devices.as_deref(), bound, |container| workloads.predecessor(project, container)).await?;
+            let discovered = daemon.info.discovered_devices.as_deref();
+            let inventory = zirbana_docker::devices::Accelerators::observe(&engine, &host, discovered, bound, |container| workloads.predecessor(project, container)).await?;
             Ok(Accelerators { assignable: inventory.available(&workloads.requests()), inventory })
         }));
         let (filesystem, accelerators) = tokio::join!(filesystem, accelerators);
-        let docker = Docker {
-            id: info.id.filter(|id| !id.is_empty()),
-            name: info.name,
-            version: info.server_version,
-            distribution: info.operating_system,
+        Ok::<_, DockerError>((Docker::read(&daemon.info, filesystem), accelerators, (engine, daemon, held)))
+    };
+    let (machine, engine, interfaces) = tokio::join!(Host::observe(&host), Box::pin(engine), Interface::observe(&host));
+    let (docker, accelerators, engine) = match engine {
+        Ok((docker, accelerators, engine)) => (Ok(docker), accelerators, Some(engine)),
+        Err(error) => (Err(Arc::new(error)), None, None),
+    };
+    let bridge = project.network().name;
+    let owned = engine.iter().flat_map(|(_, _, held)| &held.listed).filter(|native| project.owns(native.labels.as_ref())).cloned().collect::<Vec<_>>();
+    let containers = current(project, &owned).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native, &bridge)?))).collect();
+    let containers = docker.as_ref().map(|_| containers).map_err(Arc::clone);
+    let bootstrap = docker.is_err() && Installation::observe(&host, GROUP).await.is_ok_and(|state| !state.changes(&RELEASE).is_empty());
+    Ok((Observation { machine: machine?, docker, connectivity: interfaces.into(), accelerators, containers: Some(containers), bootstrap }, engine))
+}
+
+impl Docker {
+    fn read(info: &SystemInfo, filesystem: Option<Fact<Filesystem>>) -> Self {
+        Self {
+            id: info.id.clone().filter(|id| !id.is_empty()),
+            name: info.name.clone(),
+            version: info.server_version.clone(),
+            distribution: info.operating_system.clone(),
             cpus: positive(info.ncpu),
             memory_bytes: positive(info.mem_total),
-            storage_driver: info.driver,
+            storage_driver: info.driver.clone(),
             running_containers: info.containers_running.and_then(|count| u64::try_from(count).ok()),
             filesystem,
-        };
-        Ok((docker, accelerators))
-    };
-    let (machine, docker, interfaces) = tokio::join!(Host::observe(&host), Box::pin(docker), Interface::observe(&host));
-    let (docker, accelerators) = docker.map_or_else(|error| (Err(error), None), |(docker, accelerators)| (Ok(docker), accelerators));
-    Ok(Observation { machine: machine?, docker, connectivity: interfaces.into(), accelerators, containers: None, bootstrap: false })
+        }
+    }
 }
 
 fn known<T, E: Error>(out: &mut fmt::Formatter<'_>, subject: &str, reading: &Result<T, E>, show: impl FnOnce(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {

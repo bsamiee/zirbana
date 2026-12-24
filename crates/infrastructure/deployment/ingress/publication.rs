@@ -4,24 +4,22 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
 use validated::Validated;
-use zirbana::app::process::Ready;
 use zirbana::errors::grouped;
 use zirbana::names::{Domain, Name};
-use zirbana::reference::{Id, Kind};
-use zirbana_docker::containers::is_running;
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::{Docker, Project};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::traefik::proxy::{Drain, Switch};
-use zirbana_state::StateFailure;
+use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_state::records::Revision;
 
-use super::gateway::{Gateway, ROUTES, proxy_name, retained_proxy, serving};
-use super::{observation_deadline, observe_until, refused};
+use super::gateway::{Gateway, proxy_name, retained_proxy, serving};
+use super::{LEAVES_WITHIN, LOADS_WITHIN, refused};
 use crate::DeploymentError;
 use crate::inventory::Inventory;
 use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
@@ -30,20 +28,19 @@ use crate::state::{Claim, Snapshot};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Publication {
     pub proxy: String,
     pub change: Switch,
-    #[serde(default)]
-    pub drain_for: Option<Duration>,
     pub release: Release,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Release {
     pub configuration: Routes,
     pub backends: BTreeMap<SocketAddr, BackendLocation>,
     pub names: BTreeSet<Domain>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub domains: BTreeSet<Domain>,
 }
 
@@ -53,6 +50,11 @@ pub(super) struct BackendLocation {
     pub container: String,
     pub port: NonZero<u16>,
     pub origin: Option<IpAddr>,
+}
+
+pub(super) enum Expected<'routes> {
+    Loaded(&'routes LoadedConfiguration),
+    Released(Option<&'routes Routes>),
 }
 
 impl Release {
@@ -69,37 +71,6 @@ impl Publication {
             Some(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the ingress journal has a different operation's receipt").into()),
         }
     }
-
-    pub(super) async fn active(&self, docker: &Docker) -> Result<Option<BTreeMap<String, String>>, DeploymentError> {
-        let proxy = serving(docker, &self.proxy);
-        match self.release.configuration.are_loaded(&proxy.loaded().await?) {
-            false => Ok(None),
-            true if self.release.names.is_empty() => Ok(Some(BTreeMap::new())),
-            true => Ok(proxy.certificates(&self.release.names.iter().map(ToString::to_string).collect(), Duration::ZERO).await?),
-        }
-    }
-
-    pub(super) fn drain_remaining(&self, started: Timestamp) -> Duration {
-        let within = self.drain_for.unwrap_or_else(|| Ready::within().into());
-        let elapsed = Duration::try_from(Timestamp::now().duration_since(started)).unwrap_or_default();
-        within.saturating_sub(elapsed)
-    }
-
-    pub(super) async fn published(&self, claim: &Claim, id: &OperationId, owner: &Id<{ Kind::Machine }>, certificates: impl Serialize) -> Result<(), DeploymentError> {
-        let at = Timestamp::now();
-        let receipt = NativeReceipt::Route { state: serde_json::to_value(certificates)? };
-        let drain = OperationId { action: OperationAction::Drain, ..id.clone() };
-        Ok(claim
-            .update(|state| {
-                let journal = state.journal_mut();
-                journal.complete(id, receipt, at)?;
-                if !self.change.retired.is_empty() {
-                    journal.intend(&drain, at, Some(owner.clone()))?;
-                }
-                Ok::<_, StateFailure>(())
-            })
-            .await?)
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -107,44 +78,40 @@ impl Publication {
 // --- [SWITCHING]
 
 impl Gateway<'_> {
-    pub(super) async fn resume_drain(&self, claim: &Claim, revision: Revision) -> Result<(), DeploymentError> {
-        let target = OperationTarget::Ingress(self.owner.clone());
-        let state = claim.state();
-        let Some((id, _)) = state.journal().unsettled_for(&target, OperationAction::Drain).filter(|(id, _)| id.revision != revision) else { return Ok(()) };
-        let published = OperationId { action: OperationAction::Publish, ..id.clone() };
-        let receipt = state.journal().require(&published)?;
-        let held = Publication::recorded(receipt)?.ok_or_else(|| refused(self.owner.name(), "the previous ingress drain has no publication receipt"))?;
-        if self.docker.container(&held.proxy).await?.is_some_and(|proxy| is_running(&proxy)) {
-            let is_current = held.release.configuration.are_loaded(&serving(self.docker, &held.proxy).loaded().await?);
-            is_current.ok_or_else(|| refused(self.owner.name(), "the ingress configuration changed before its previous drain finished"))?;
-        }
-        self.drain(&held, published, claim).await
+    pub(crate) fn publication(&self, owner: &Address, revision: Revision) -> OperationId {
+        OperationId { revision, target: OperationTarget::Ingress { machine: self.owner.clone(), owner: owner.clone() }, action: OperationAction::Publish }
     }
 
     pub(super) async fn switch(
         &self,
-        proxy: String,
-        release: Release,
-        expected: Option<&Routes>,
-        (claim, id): (&Claim, OperationId),
-        (deadline, within, bound): (Instant, Duration, NonZero<usize>),
-        publish: impl AsyncFn(&Claim, Instant) -> Result<(), DeploymentError>,
+        proxy: &str,
+        (owner, release): (&Address, Release),
+        expected: Expected<'_>,
+        (claim, revision): (&Claim, Revision),
+        (drain_for, bound): (Duration, NonZero<usize>),
     ) -> Result<(), DeploymentError> {
+        let (id, file, serving) = (self.publication(owner, revision), file(owner), serving(self.docker, proxy));
         claim.intend(&id, Timestamp::now(), Some(self.owner.clone())).await?;
         let state = claim.state();
         let operation = state.journal().require(&id)?;
         let settled = operation.outcome() == Some(&OperationOutcome::Applied);
         let recorded = Publication::recorded(operation)?;
-        let serving = serving(self.docker, &proxy);
-        let installed = serving.installed(ROUTES).await?.unwrap_or_default();
+        let installed = serving.installed(&file).await?.unwrap_or_default();
         let publication = match recorded {
-            Some(held) if held.proxy == proxy && held.release == release && (installed == release.configuration || !settled && installed == held.change.previous) => held,
-            Some(held) if settled || installed != held.change.previous => return Err(refused(self.owner.name(), "the native proxy changed after this publication was dispatched")),
+            Some(held) if held.proxy == proxy && held.release == release && installed == release.configuration => {
+                let is_loaded = matches!(expected, Expected::Loaded(loaded) if release.configuration.are_loaded(loaded));
+                if settled && is_loaded {
+                    return Ok(());
+                }
+                held
+            }
+            Some(held) if !settled && held.proxy == proxy && held.release == release && installed == held.change.previous => held,
+            Some(held) if settled || installed != held.change.previous => return Err(refused(self.owner.name(), format!("the routes of {owner} changed after they were published"))),
             unsent => {
-                let active = observe_until(deadline, async || Ok(Some(serving.loaded().await?))).await?;
-                expected.is_none_or(|before| before.are_loaded(&active)).ok_or_else(|| refused(self.owner.name(), "the live ingress configuration drifted from the recorded release"))?;
-                let change = serving.prepare(ROUTES, &release.configuration).await?;
-                let prepared = Publication { proxy, change, drain_for: Some(within), release };
+                if let Expected::Released(Some(before)) = expected {
+                    before.are_loaded(&serving.loaded().await?).ok_or_else(|| refused(self.owner.name(), "the live ingress configuration drifted from the recorded release"))?;
+                }
+                let prepared = Publication { proxy: proxy.to_owned(), change: serving.prepare(&file, &release.configuration).await?, release };
                 if unsent.is_some() {
                     claim.update(|draft| draft.journal_mut().replace(&id, &id, Timestamp::now(), Some(self.owner.clone()))).await?;
                 }
@@ -153,66 +120,64 @@ impl Gateway<'_> {
             }
         };
         let routes = &publication.release.configuration;
-        let mut served = false;
-        let converged = async {
-            if !settled {
-                self.probe(&publication.proxy, routes, deadline, bound).await?;
-            }
-            serving.switch(&publication.change, routes, deadline.saturating_duration_since(Instant::now())).await?;
-            served = true;
-            Box::pin(publish(claim, deadline)).await?;
-            observe_until(deadline, async || publication.active(self.docker).await).await
+        let switched = async {
+            self.probe(proxy, routes, bound).await?;
+            serving.switch(&publication.change, routes, LOADS_WITHIN).await
+        };
+        if let Err(error) = switched.await {
+            return DeploymentError::cleaned(Err(error), serving.restore(&publication.change, routes, LOADS_WITHIN).await);
         }
-        .await;
-        match converged {
-            Ok(certificates) if !settled => publication.published(claim, &id, self.owner, certificates).await?,
-            Ok(_) => (),
-            Err(error) if settled || served && !publication.release.domains.is_empty() || publication.release.dns(&claim.state(), id.revision).flatten().any(|entry| !entry.receipts().is_empty()) =>
-                return Err(error),
-            Err(error) => return DeploymentError::cleaned(Err(error), serving.restore(&publication.change, routes, within).await),
+        match serving.drain(&publication.change, drain_for).await {
+            Ok(Drain::Disconnected) => (),
+            unfinished => tracing::warn!(backends = ?publication.change.retired, error = ?unfinished.err(), "the drain deadline passed and retiring backends can close"),
         }
-        self.drain(&publication, id, claim).await
+        Ok(())
     }
 
-    async fn probe(&self, proxy: &str, routes: &Routes, deadline: Instant, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let reached = self.docker.reachable_from(proxy, &routes.upstreams().collect(), bound, deadline.saturating_duration_since(Instant::now())).await;
+    pub(crate) async fn commit(&self, owner: &Address, (claim, revision): (&Claim, Revision)) -> Result<(), DeploymentError> {
+        let id = self.publication(owner, revision);
+        let is_open = claim.state().journal().get(&id).is_some_and(|held| held.outcome().is_none());
+        if is_open { Ok(claim.complete(&id, NativeReceipt::Route { state: serde_json::Value::Null }, Timestamp::now()).await?) } else { Ok(()) }
+    }
+
+    pub(crate) async fn restore(&self, id: &OperationId, claim: &Claim, reason: String) -> Result<(), DeploymentError> {
+        let state = claim.state();
+        let Some(operation) = state.journal().get(id).filter(|held| held.outcome().is_none()) else { return Ok(()) };
+        if let Some(Publication { change, release, .. }) = Publication::recorded(operation)?
+            && let Some(proxy) = retained_proxy(self.docker, self.project).await?
+        {
+            serving(self.docker, &proxy).restore(&change, &release.configuration, LOADS_WITHIN).await?;
+        }
+        Ok(claim.finish(id, OperationOutcome::Rejected { reason }, Timestamp::now()).await?)
+    }
+
+    pub(crate) async fn restore_unfinished(&self, claim: &Claim, revision: Revision) -> Vec<(Address, DeploymentError)> {
+        let state = claim.state();
+        let unfinished = state.journal().unsettled().filter_map(|(id, _)| match (&id.target, id.action) {
+            (OperationTarget::Ingress { machine, owner }, OperationAction::Publish) if machine == self.owner && id.revision != revision => Some((id, owner)),
+            _ => None,
+        });
+        let restoring = unfinished.map(async |(id, owner)| Some((owner.child(Segment::Ingress), self.restore(id, claim, format!("release {revision} replaces it")).await.err()?)));
+        join_all(restoring).await.into_iter().flatten().collect()
+    }
+
+    async fn probe(&self, proxy: &str, routes: &Routes, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+        let reached = self.docker.reachable_from(proxy, &routes.upstreams().collect(), bound, LOADS_WITHIN).await;
         let failed = reached.into_iter().find_map(|(endpoint, result)| Some((endpoint, result.err()?)));
         failed.map_or(Ok(()), |(endpoint, source)| Err(refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
     }
-
-    async fn drain(&self, publication: &Publication, published: OperationId, claim: &Claim) -> Result<(), DeploymentError> {
-        let id = OperationId { action: OperationAction::Drain, ..published };
-        if publication.change.retired.is_empty() || claim.state().journal().get(&id).and_then(Operation::outcome) == Some(&OperationOutcome::Applied) {
-            return Ok(());
-        }
-        claim.intend(&id, Timestamp::now(), Some(self.owner.clone())).await?;
-        let within = publication.drain_remaining(claim.state().journal().require(&id)?.at());
-        let completion = match serving(self.docker, &publication.proxy).drain(&publication.change, within).await {
-            Ok(Drain::Disconnected) => Drain::Disconnected,
-            unfinished => {
-                tracing::warn!(backends = ?publication.change.retired, error = ?unfinished.err(), "the drain deadline passed and retiring backends can close");
-                Drain::Deadline
-            }
-        };
-        finish(claim, &id, completion).await
-    }
 }
 
-pub(super) async fn finish(claim: &Claim, id: &OperationId, evidence: Drain) -> Result<(), DeploymentError> {
-    Ok(claim.complete(id, NativeReceipt::Route { state: serde_json::to_value(evidence)? }, Timestamp::now()).await?)
-}
+pub(super) fn file(owner: &Address) -> String { owner.to_string().replace([':', '/'], "-") }
 
-pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind::Machine }>, claim: &Claim, revision: Revision, within: Duration) -> Result<(), DeploymentError> {
-    let gateway = Gateway::new(docker, project, owner);
-    gateway.resume_drain(claim, revision).await?;
+pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Kind::Machine }>, claim: &Claim, revision: Revision) -> Result<(), DeploymentError> {
+    let gateway = Gateway::new(docker, project, machine);
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
-    let release = Release { configuration: Routes::default(), backends: BTreeMap::new(), names: BTreeSet::new(), domains: BTreeSet::new() };
-    let target = OperationTarget::Ingress(owner.clone());
-    let state = claim.state();
-    let interrupted =
-        state.journal().unsettled_for(&target, OperationAction::Publish).filter(|(_, held)| Publication::recorded(held).is_ok_and(|held| held.is_none_or(|held| held.release == release)));
-    let id = interrupted.map_or(OperationId { revision, target, action: OperationAction::Publish }, |(id, _)| id.clone());
-    gateway.switch(proxy, release, None, (claim, id), (observation_deadline(within)?, within, crate::host::processors()), async |_, _| Ok(())).await
+    for owner in published(&claim.state(), machine)? {
+        gateway.switch(&proxy, (&owner, Release::default()), Expected::Released(None), (claim, revision), (LEAVES_WITHIN, crate::host::processors())).await?;
+        gateway.commit(&owner, (claim, revision)).await?;
+    }
+    Ok(())
 }
 
 // --- [HISTORY]
@@ -229,39 +194,23 @@ pub(super) fn backend_locations<'release>(machine: &Name, sources: impl Iterator
         .map_err(DeploymentError::from)
 }
 
-fn active_publications(state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Operation)> {
-    let journal = state.journal();
-    let pending = state.pending().map(|release| release.revision);
-    let sources = pending.into_iter().flat_map(|revision| crate::release::lineage(state, revision).skip(1)).collect::<BTreeSet<_>>();
-    let publications = journal
-        .iter()
-        .filter_map(|(id, operation)| match (&id.target, id.action) {
-            (OperationTarget::Ingress(owner), OperationAction::Publish) => Some((owner, id, operation)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let applied = publications.iter().copied().filter(|(_, _, operation)| operation.outcome() == Some(&OperationOutcome::Applied));
-    let latest = applied.clone().map(|(owner, _, operation)| (owner, operation.sequence())).into_grouping_map().reduce(|held, _, candidate| held.max(candidate));
-    let draining = journal
-        .unsettled()
-        .filter_map(|(id, _)| match (&id.target, id.action) {
-            (OperationTarget::Ingress(_), OperationAction::Drain) => {
-                let publish = journal.get(&OperationId { action: OperationAction::Publish, ..id.clone() })?;
-                applied.clone().filter(|(_, prior, operation)| prior.target == id.target && operation.sequence() < publish.sequence()).map(|(_, _, operation)| operation.sequence()).max()
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    publications.into_iter().filter_map(move |(owner, id, operation)| {
-        let latest = latest.get(owner) == Some(&operation.sequence());
-        let superseding = sources.contains(&id.revision)
-            && pending.is_some_and(|revision| {
-                let publish = OperationId { revision, ..id.clone() };
-                let drain = OperationId { action: OperationAction::Drain, ..publish.clone() };
-                journal.get(&publish).and_then(Operation::outcome) != Some(&OperationOutcome::Applied) || journal.get(&drain).is_some_and(|held| held.outcome().is_none())
-            });
-        (operation.outcome().is_none() || latest || draining.contains(&operation.sequence()) || superseding).then_some((owner, operation))
-    })
+fn active_publications(state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Address, &Operation)> {
+    let publications = state.journal().iter().filter_map(|(id, operation)| match (&id.target, id.action) {
+        (OperationTarget::Ingress { machine, owner }, OperationAction::Publish) => Some(((machine, owner), operation)),
+        _ => None,
+    });
+    let standing = publications.filter(|(_, operation)| !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. }))).collect::<Vec<_>>();
+    let latest = standing.iter().filter(|(_, operation)| operation.outcome().is_some()).map(|(target, operation)| (*target, operation.sequence())).into_grouping_map().max();
+    standing
+        .into_iter()
+        .filter(move |(target, operation)| operation.outcome().is_none() || latest.get(target) == Some(&operation.sequence()))
+        .map(|((machine, owner), operation)| (machine, owner, operation))
+}
+
+pub(crate) fn published(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> Result<BTreeSet<Address>, DeploymentError> {
+    let held = active_publications(state).filter(|(machine, ..)| *machine == on).filter_map(|(_, owner, operation)| Publication::recorded(operation).map(|held| Some((owner, held?))).transpose());
+    let held = held.filter_ok(|(_, held)| held.release != Release::default()).map_ok(|(owner, _)| owner.clone());
+    held.collect()
 }
 
 pub(crate) fn recreated(operation: &Operation, project: &Project, owner: &Name, inventory: &Inventory) -> Result<bool, DeploymentError> {
@@ -283,12 +232,12 @@ pub(crate) fn recreated(operation: &Operation, project: &Project, owner: &Name, 
 }
 
 pub(crate) fn retained_backends(state: &Snapshot) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
-    let receipts = active_publications(state).filter_map(|(_, operation)| Publication::recorded(operation).transpose()).collect::<Result<Vec<_>, _>>()?;
+    let receipts = active_publications(state).filter_map(|(.., operation)| Publication::recorded(operation).transpose()).collect::<Result<Vec<_>, _>>()?;
     Ok(grouped(receipts.into_iter().flat_map(|held| held.release.backends.into_values().map(|backend| (backend.machine, [backend.container])))))
 }
 
 pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
-    let held = active_publications(state).filter_map(|(owner, operation)| Publication::recorded(operation).transpose().map(|held| held.map(|held| (owner, held)))).collect::<Result<Vec<_>, _>>()?;
+    let held = active_publications(state).filter_map(|(owner, _, operation)| Publication::recorded(operation).transpose().map(|held| held.map(|held| (owner, held)))).collect::<Result<Vec<_>, _>>()?;
     Ok(held.into_iter().any(|(owner, held)| owner == machine && !held.release.backends.is_empty() || held.release.backends.values().any(|backend| &backend.machine == machine.name())))
 }
 

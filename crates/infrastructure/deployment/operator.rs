@@ -1,6 +1,7 @@
 use core::fmt::Display;
 
 use zirbana::environment::Environment;
+use zirbana::errors::Refusal;
 use zirbana::literal;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
@@ -13,13 +14,14 @@ use zirbana_registry::AuthConfig;
 use crate::DeploymentError;
 use crate::accounts::requirements::{Scope, required};
 use crate::accounts::{Accounts, Secrets};
+use crate::apply::environment_store;
 use crate::development::guest;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
 use crate::inventory::load_inputs;
 use crate::machines::connections::Connections;
+use crate::machines::servers;
 use crate::ownership::{checkout, project};
-use crate::remote::{environment_store, server};
 use crate::state::{Claim, ClaimStore, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,7 +32,7 @@ pub(crate) struct Operator<'project> {
     pub host: &'project Host,
     pub project: Project,
     pub held: Secrets,
-    pub missing: Vec<String>,
+    pub missing: Vec<Refusal>,
     pub accounts: Accounts,
 }
 
@@ -89,8 +91,8 @@ impl<'project> Operator<'project> {
 
 impl Connections<'_> {
     pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
-        machine.uses_ssh().ok_or_else(|| server::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
-        server::observe(self, machine, state).await?.connected(machine.id.name())
+        machine.uses_ssh().ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
+        servers::observe(self, machine, state).await?.connected(machine.id.name())
     }
 
     pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<Docker, DeploymentError> { Ok(Docker::connect(zirbana_docker::Host::from(&self.client(machine, state).await?))?) }

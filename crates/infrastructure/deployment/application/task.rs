@@ -16,7 +16,7 @@ use super::configuration::Configuration;
 use super::container::{Mode, ProcessContainer, ProcessSettings, gpu_request};
 use super::image::Runnable;
 use crate::DeploymentError;
-use crate::journal::{NativeReceipt, OperationId, OperationOutcome};
+use crate::journal::{NativeReceipt, Operation, OperationId, OperationOutcome};
 use crate::ownership::labelled;
 use crate::state::Claim;
 
@@ -90,6 +90,19 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
         status => return Err(failed(format!("{reference} has an unresolved native status {status:?}"))),
     };
     settle((docker, &reference, &unique, &id), exit, (claim, operation)).await
+}
+
+pub(crate) async fn finish_earlier(docker: &Docker, reference: &ProcessReference, (id, held): (&OperationId, &Operation), claim: &Claim) -> Result<(), DeploymentError> {
+    let dispatched = held.receipts().iter().rev().find_map(|receipt| if let NativeReceipt::Task { container, .. } = receipt { Some(container) } else { None });
+    let Some(container) = dispatched else { return Ok(()) };
+    let observed = docker.container(container).await?.ok_or_else(|| {
+        let reason = format!("{id} was dispatched, and its container is gone. Its effects are unknown, and `state repair` records that");
+        DeploymentError::Unsupported { target: reference.app.name().clone(), reason }
+    })?;
+    let exit = docker.wait_exit(container, None).await?;
+    let settled = settle((docker, reference, name_of(&observed).unwrap_or(container), container), exit, (claim, id)).await;
+    DeploymentError::contained(settled)?.unwrap_or_else(|error| tracing::warn!(%id, %error, "the replaced release's task failed"));
+    Ok(())
 }
 
 async fn settle(container @ (docker, reference, _, id): (&Docker, &ProcessReference, &str, &str), exit: Exit, (claim, operation): (&Claim, &OperationId)) -> Result<(), DeploymentError> {

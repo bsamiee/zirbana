@@ -150,8 +150,8 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn services(&self) -> Result<Services<'_>, DeploymentError> {
         let (inputs, failures) = SchemaInputs::capture(&self.host.root, &self.resources.instances, self.bound).await;
-        DeploymentError::all(failures)?;
-        Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, &inputs)
+        let (services, refused) = Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, &inputs)?;
+        DeploymentError::owned(failures.into_iter().chain(refused).map(|(owner, error)| (Some(owner), error))).map(|()| services)
     }
 
     async fn supervision(&self) -> Result<(Vec<Installation>, zirbana_service_manager::plan::Plan), DeploymentError> {
@@ -287,15 +287,15 @@ impl<'run> LocalEnvironment<'run> {
             }
             plan.observe_local(&observed);
             let (record, replaced, operations) = self.changes(services, (docker, daemon), observed, previous, refused).await?;
-            record_services(claim, &record).await?;
+            record_services(claim, &names, &record).await?;
             replaced.into_iter().for_each(|(port, was)| _ = moved.entry(port).or_insert(was));
             plan.execute_local(&operations);
             Ok((record, operations))
         })
         .await?;
-        record_services(claim, &record).await?;
-        DeploymentError::all(failed)?;
-        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), claim).await?;
-        DeploymentError::all(failures).map(|()| moved)
+        record_services(claim, &names, &record).await?;
+        DeploymentError::owned(failed)?;
+        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), true, claim).await?;
+        DeploymentError::owned(failures.into_iter().map(|(owner, error)| (Some(owner), error))).map(|()| moved)
     }
 }

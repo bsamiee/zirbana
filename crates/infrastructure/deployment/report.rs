@@ -208,7 +208,7 @@ impl Plan {
         if let Scope::Named { basis, source_tree, schemas, .. } = &mut self.scope {
             *basis = state;
             *source_tree = input.map(|source| source.identity().0);
-            *schemas = definitions.digests().map(|(instance, owner, digest)| Schema { instance: instance.clone(), owner: owner.clone(), digest }).collect();
+            *schemas = definitions.digests().collect();
         }
     }
 
@@ -218,8 +218,6 @@ impl Plan {
             Scope::Local { .. } => &[],
         }
     }
-
-    pub(crate) fn server(&self, name: &Name) -> Option<&zirbana_accounts::Observation<zirbana_compute::machines::Machine>> { self.inventory()?.machines.get(name)?.server.as_ref() }
 
     pub(crate) fn observe_local(&mut self, project: &Observation) {
         if let Scope::Local { observed: evidence, .. } = &mut self.scope {

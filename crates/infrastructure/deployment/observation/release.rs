@@ -119,6 +119,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
                     | NativeReceipt::Process { id: identity, .. }
                     | NativeReceipt::Task { container: identity, .. }
                     | NativeReceipt::Backup { key: identity } => identity.clone(),
+                    NativeReceipt::Workloads { containers } => containers.join(", "),
                     NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(crate::journal::ReleaseSource { commit, .. }) => commit.to_string(),
                     NativeReceipt::Rollback { to, .. } | NativeReceipt::ReleaseRepair { source: to } => to.id.to_string(),
                     NativeReceipt::Route { .. } | NativeReceipt::Removed => return None,

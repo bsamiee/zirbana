@@ -92,7 +92,7 @@ impl Routes {
     }
 
     #[must_use]
-    pub fn are_loaded(&self, loaded: &LoadedConfiguration) -> bool { loaded.has(self, |_, _| true) }
+    pub fn are_loaded(&self, loaded: &LoadedConfiguration) -> bool { loaded.has(self, |id, _| self.routers.contains_key(id)) }
 
     #[must_use]
     pub fn response_timeout(&self) -> Option<Duration> {

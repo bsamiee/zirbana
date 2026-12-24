@@ -87,7 +87,7 @@ impl Executable {
             || placement.resources.instances.iter().flat_map(|instance| &instance.shares).any(|share| share.kind.messages().next().is_some())
             || !placement.routes.is_empty()
             || placement.ingress.is_some()
-            || state.journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Route(_) | OperationTarget::Ingress(_) | OperationTarget::Tunnel { .. }))
+            || state.journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Route(_) | OperationTarget::Ingress { .. } | OperationTarget::Tunnel { .. }))
             || !crate::ingress::retained_backends(state)?.is_empty()
             || !plan.containers.is_empty()
             || !plan.daemons.is_empty()
@@ -116,7 +116,7 @@ impl Executable {
                     .collect::<Option<_>>()?;
                 let containers = observed.iter().filter(|(_, container)| container.process.is_some()).map(|(unit, container)| (unit.clone(), container.id.clone())).collect();
                 let services = machine.services.iter().map(|(id, service)| (id.clone(), Service { image: service.image.clone(), volume: service.volume.clone(), created: service.created })).collect();
-                let key = deployment.machines.get(name)?.host_key().to_openssh().ok()?;
+                let key = deployment.machines.get(name)?.connection.host_key().to_openssh().ok()?;
                 Some((name.clone(), Machine { host: key, engine, containers, services, units }))
             })
             .collect::<Option<BTreeMap<_, _>>>();
@@ -156,7 +156,7 @@ impl Executable {
         let named = environment(document, &self.environment)?;
         let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(run, document, named, host, Review::Execute(self))).await).await?;
         match deployment {
-            Some(deployment) => Box::pin(crate::remote::apply(run, plan, deployment, None)).await,
+            Some(deployment) => Box::pin(crate::apply::apply(run, plan, deployment, None)).await,
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),
         }
     }
@@ -250,6 +250,7 @@ impl Executable {
                     }
                     let unit = process_name(&project, app.name(), process, *replica);
                     let deployed = match entry.receipts().last() {
+                        _ if matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. })) => None,
                         Some(NativeReceipt::Process { id, .. }) => Some(id),
                         None => observed.get(&unit).filter(|held| held.release == Some(release.revision.id)).map(|held| &held.id),
                         _ => None,

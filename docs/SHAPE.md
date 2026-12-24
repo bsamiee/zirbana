@@ -48,7 +48,7 @@ Local development uses app requests by default. To group local databases, pass `
 - Pass strings for plain settings and `secret()` for runtime secrets. Build variables refer to plain settings by key
 - Build a [document](../crates/definition/project/project.rs) in Rust. Use [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/) from .NET
 
-`zirbana plan` names each choice whose provisioning is unavailable, and `apply` changes nothing while one remains.
+`zirbana plan` names each choice whose provisioning is unavailable, and `apply` withholds what depends on one.
 
 | [INDEX] | [CHOICE]                             | [DEPLOYMENT]                                                                   |
 | :-----: | :----------------------------------- | :----------------------------------------------------------------------------- |

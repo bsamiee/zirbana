@@ -11,7 +11,7 @@ use serde_with::skip_serializing_none;
 use zirbana::names::Name;
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{Docker, Host, Project};
+use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::installation;
@@ -20,7 +20,7 @@ use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::{Endpoints, Server, ServerSpec};
 
-use super::Inventory;
+use super::{Inventory, Reached};
 use crate::containers::pinned;
 use crate::services::ServiceTarget;
 use crate::services::postgres::{DatabaseRequest, InstalledServer, invalid, passwords, recorded_roles};
@@ -79,8 +79,8 @@ struct Machine<'host> {
     project: &'host Project,
     state: &'host Snapshot,
     settings: &'host BTreeMap<String, Setting>,
-    docker: Docker,
-    observed: Observation,
+    docker: &'host Docker,
+    observed: &'host Observation,
     memory: (Option<u64>, usize),
     bound: NonZero<usize>,
 }
@@ -139,7 +139,7 @@ impl Machine<'_> {
         let mut failures = Vec::new();
         let known = stored.filter(|_| answer(compatible, &mut failures) == Some(true));
         let server =
-            stored.filter(|_| running.is_some() && desired.is_some()).map(|stored| ServiceTarget { docker: &self.docker, project: self.project, stored, bound: self.bound }.postgres()).transpose()?;
+            stored.filter(|_| running.is_some() && desired.is_some()).map(|stored| ServiceTarget { docker: self.docker, project: self.project, stored, bound: self.bound }.postgres()).transpose()?;
         let (parameters, proposed) = tokio::join!(
             OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(&installed.configuration()).await)),
             OptionFuture::from(known.zip(server).map(async |(record, live)| {
@@ -168,7 +168,7 @@ impl Inventory {
         project: &Project,
         placement: &Placement,
         settings: &BTreeMap<String, Setting>,
-        machines: &BTreeMap<Name, zirbana_ssh::Client>,
+        machines: &BTreeMap<Name, Reached>,
         state: &Snapshot,
         bound: NonZero<usize>,
     ) {
@@ -182,9 +182,8 @@ impl Inventory {
         let results = stream::iter(grouped)
             .map(async |(machine, instances)| {
                 let available = async {
-                    let connection = machines.get(machine.name()).ok_or_else(|| DeploymentError::Unplaced { environment: machine.name().clone() })?;
-                    let docker = Docker::connect(Host::from(connection))?;
-                    let observed = docker.observe_project(project, bound).await?;
+                    let reached = machines.get(machine.name()).and_then(|reached| reached.engine.as_ref());
+                    let (docker, _, observed) = reached.ok_or_else(|| DeploymentError::Unplaced { environment: machine.name().clone() })?;
                     let memory = self.machines.get(machine.name()).and_then(|held| held.host.as_ref()?.docker.as_ref().ok()?.memory_bytes);
                     let servers = instances.iter().filter(|(_, engine)| *engine == ServiceEngine::Postgres).count();
                     let host = Machine { project, state, settings, docker, observed, memory: (memory, servers), bound };

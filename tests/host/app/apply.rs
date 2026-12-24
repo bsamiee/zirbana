@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::errors::Error::DockerResponseServerError;
 use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
 use serde_json::json;
-use zirbana_docker::projects::plan::{Change, Run};
+use zirbana_docker::projects::plan::Change;
 use zirbana_docker::{DockerError, NotReady};
 use zirbana_registry::PinnedImage;
 
@@ -56,7 +56,7 @@ async fn apply_changes_only_declared_containers_and_converges_to_an_empty_projec
         let changes = changes(&plan);
         assert_eq!(changes.len(), 2, "{plan:?}");
         assert!(
-            changes.iter().any(|change| matches!(change, Change::Keep { spec, id: target, run: Some(Run::Probe), .. } if spec.name == search_name && replacement.id.as_ref() == Some(target))),
+            changes.iter().any(|change| matches!(change, Change::Keep { spec, id: target, update: None, run: None } if spec.name == search_name && replacement.id.as_ref() == Some(target))),
             "{plan:?}"
         );
         assert!(changes.iter().any(|change| matches!(change, Change::Keep { spec, update: None, run: None, .. } if spec.name == cache_name)), "{plan:?}");

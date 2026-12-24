@@ -5,7 +5,7 @@ use zirbana_virtual_networks::resources::Resource as Native;
 use zirbana_virtual_networks::topology::{Action, Observed, Part, ResourceKey, Topology};
 
 use crate::DeploymentError;
-use crate::provisioning::{Resource, Steps, submission};
+use crate::provisioning::{Reached, Read, Resource, Status, Steps, Submit, submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -98,14 +98,7 @@ impl Group<'_> {
         answer
     }
 
-    pub(super) fn steps(
-        &self,
-    ) -> Steps<
-        impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<Held>, DeploymentError>,
-        impl Fn(Option<&Held>, Uuid) -> bool,
-        impl AsyncFn(Option<&Held>, Uuid) -> Result<Submission, DeploymentError>,
-        impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
-    > {
+    pub(super) fn steps(&self) -> Steps<impl Read<Held>, impl Reached<Held>, impl Submit<Held>, impl Status> {
         Steps::of(
             async |_: Option<Lookup<'_>>| self.read().await,
             |held, _| self.is_reached(held),

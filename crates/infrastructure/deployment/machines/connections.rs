@@ -26,7 +26,7 @@ use zirbana_ssh::{Client, ClientConfig};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::machine_variable;
-use crate::remote::server::{located, unsupported};
+use crate::machines::servers::{located, unsupported};
 use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------

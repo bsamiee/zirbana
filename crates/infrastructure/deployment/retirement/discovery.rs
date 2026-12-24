@@ -26,8 +26,8 @@ use crate::host::{Host, Run};
 use crate::ingress::dns;
 use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::machines::connections::Connections;
+use crate::machines::servers;
 use crate::operator::Operator;
-use crate::remote::server;
 use crate::state::Snapshot;
 
 pub(super) struct Inputs<'definition> {
@@ -82,7 +82,7 @@ impl Inputs<'_> {
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
                 let runtime = async {
-                    let access = server::observe(&connections, machine, state).await?;
+                    let access = servers::observe(&connections, machine, state).await?;
                     let docker = Docker::connect(zirbana_docker::Host::from(&access.connected(machine.id.name())?))?;
                     let live = async {
                         match selection {

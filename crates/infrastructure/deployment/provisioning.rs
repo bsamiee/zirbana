@@ -1,13 +1,17 @@
 use core::task::Poll;
+use core::time::Duration;
 use std::sync::Arc;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
+use futures::FutureExt;
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Identity, Lookup, Operation, Progress, ProviderError, Submission};
@@ -36,6 +40,14 @@ impl<T: Serialize> Resource for zirbana_accounts::Observation<T> {
 
     fn failure(&self) -> Option<&str> { self.failure.as_deref() }
 }
+
+pub(crate) trait Read<T> = AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>;
+
+pub(crate) trait Reached<T> = Fn(Option<&T>, Uuid) -> bool;
+
+pub(crate) trait Submit<T> = AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>;
+
+pub(crate) trait Status = AsyncFn(&Operation) -> Result<Progress, ProviderError>;
 
 pub(crate) struct Steps<Read, Reached, Send, Status> {
     pub machine: Option<Id<{ Kind::Machine }>>,
@@ -134,9 +146,26 @@ pub(crate) struct Provisioning<'claim> {
     pub claim: &'claim Claim,
     pub revision: Revision,
     pub deadline: Option<Instant>,
+    pub stop: CancellationToken,
 }
 
-impl Provisioning<'_> {
+impl<'claim> Provisioning<'claim> {
+    pub(crate) fn new(claim: &'claim Claim, revision: Revision, kind: Kind, stop: &CancellationToken) -> Self {
+        Self { claim, revision, deadline: expected(kind).and_then(|within| Instant::now().checked_add(within)), stop: stop.clone() }
+    }
+
+    pub(crate) fn observing(claim: &'claim Claim, revision: Revision) -> Self { Self { claim, revision, deadline: None, stop: CancellationToken::new() } }
+
+    async fn within<T>(&self, id: &OperationId, work: impl Future<Output = T>) -> Result<T, DeploymentError> {
+        let unfinished = |reason| Err(DeploymentError::Unfinished { target: Box::new(id.target.clone()), action: id.action, reason });
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => unfinished("the run stopped"),
+            () = OptionFuture::from(self.deadline.map(sleep_until)).map(drop), if self.deadline.is_some() => unfinished("its time passed"),
+            done = work => Ok(done),
+        }
+    }
+
     pub(crate) fn state(&self) -> Arc<Snapshot> { self.claim.state() }
 
     pub(crate) fn halfway(&self) -> Option<Instant> {
@@ -156,12 +185,7 @@ impl Provisioning<'_> {
     pub(crate) async fn ensure<T: Resource>(
         &self,
         (target, acquisition, replaces): (&OperationTarget, OperationAction, bool),
-        steps: Steps<
-            impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
-            impl Fn(Option<&T>, Uuid) -> bool,
-            impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
-            impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
-        >,
+        steps: Steps<impl Read<T>, impl Reached<T>, impl Submit<T>, impl Status>,
     ) -> Result<Option<T>, DeploymentError> {
         let state = self.state();
         let operations = active_operations(&state, target);
@@ -195,16 +219,7 @@ impl Provisioning<'_> {
         }
     }
 
-    pub(crate) async fn retire<T: Resource>(
-        &self,
-        target: &OperationTarget,
-        steps: Steps<
-            impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
-            impl Fn(Option<&T>, Uuid) -> bool,
-            impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
-            impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
-        >,
-    ) -> Result<OperationId, DeploymentError> {
+    pub(crate) async fn retire<T: Resource>(&self, target: &OperationTarget, steps: Steps<impl Read<T>, impl Reached<T>, impl Submit<T>, impl Status>) -> Result<OperationId, DeploymentError> {
         let id = self.operation(target, OperationAction::Retire);
         match self.converge(&id, steps).await? {
             Poll::Ready(_) => Ok(self.latest(&id)),
@@ -251,47 +266,23 @@ impl Provisioning<'_> {
             .await
     }
 
-    pub(crate) async fn converge<T: Resource>(
-        &self,
-        id: &OperationId,
-        steps: Steps<
-            impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
-            impl Fn(Option<&T>, Uuid) -> bool,
-            impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
-            impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
-        >,
-    ) -> Result<Poll<Option<T>>, DeploymentError> {
+    pub(crate) async fn converge<T: Resource>(&self, id: &OperationId, steps: Steps<impl Read<T>, impl Reached<T>, impl Submit<T>, impl Status>) -> Result<Poll<Option<T>>, DeploymentError> {
         self.converge_checked(id, steps, None::<fn(Option<&T>) -> Result<(), DeploymentError>>).await
     }
 
     pub(crate) async fn converge_checked<T: Resource>(
         &self,
         id: &OperationId,
-        steps: Steps<
-            impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
-            impl Fn(Option<&T>, Uuid) -> bool,
-            impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
-            impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
-        >,
+        steps: Steps<impl Read<T>, impl Reached<T>, impl Submit<T>, impl Status>,
         precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
-        let deadline = self.deadline;
-        let advanced = Box::pin(self.advance(id, steps, precondition));
-        match deadline {
-            Some(deadline) => timeout_at(deadline, advanced).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
-            None => advanced.await,
-        }
+        Box::pin(self.advance(id, steps, precondition)).await
     }
 
     async fn advance<T: Resource>(
         &self,
         id: &OperationId,
-        Steps { machine, intent, read, reached, send, status, repeats, mut insists }: Steps<
-            impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
-            impl Fn(Option<&T>, Uuid) -> bool,
-            impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
-            impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
-        >,
+        Steps { machine, intent, read, reached, send, status, repeats, mut insists }: Steps<impl Read<T>, impl Reached<T>, impl Submit<T>, impl Status>,
         precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
         let state = self.state();
@@ -310,12 +301,12 @@ impl Provisioning<'_> {
             pending = pending.filter(|_| !insisting);
             let (mut stated, mut has_advanced) = (None, false);
             if let Some(operation) = pending.filter(|_| !settled) {
-                match status(operation).await? {
+                match self.within(id, status(operation)).await?? {
                     Progress::Pending { after } => stated = after,
                     Progress::Finished | Progress::Expired => (pending, has_advanced) = (None, true),
                     Progress::Awaiting(step) => return Err(refused(&id.target, step)),
                     Progress::Failed { reason } => {
-                        if !creates || read(Some(identified.lookup())).await?.is_none() {
+                        if !creates || self.within(id, read(Some(identified.lookup()))).await??.is_none() {
                             self.claim.finish(id, OperationOutcome::Rejected { reason: reason.clone() }, Timestamp::now()).await?;
                         }
                         return Err(refused(&id.target, reason));
@@ -323,7 +314,7 @@ impl Provisioning<'_> {
                 }
             }
             if settled || pending.is_none() {
-                let found = read(Some(identified.lookup())).await?;
+                let found = self.within(id, read(Some(identified.lookup()))).await??;
                 if id.action != OperationAction::Replace || evidence.submission().is_none() {
                     identified.check(&id.target, found.as_ref())?;
                 }
@@ -384,7 +375,7 @@ impl Provisioning<'_> {
             if self.deadline.is_none() {
                 return Ok(Poll::Pending);
             }
-            sleep(stated.or_else(|| delays.next()).unwrap_or_default()).await;
+            self.within(id, sleep(stated.or_else(|| delays.next()).unwrap_or_default())).await?;
         }
     }
 
@@ -436,6 +427,17 @@ impl Provisioning<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) const fn expected(kind: Kind) -> Option<Duration> {
+    match kind {
+        Kind::Image | Kind::Snapshot => Some(Duration::from_hours(1)),
+        Kind::Instance => Some(Duration::from_mins(45)),
+        Kind::Machine | Kind::Runtime | Kind::Gateway | Kind::Route => Some(Duration::from_mins(15)),
+        Kind::Network | Kind::Subnet | Kind::Peering | Kind::Disk | Kind::Attachment => Some(Duration::from_mins(10)),
+        Kind::Address | Kind::RouteTable | Kind::Forwarding | Kind::Tunnel | Kind::Membership => Some(Duration::from_mins(5)),
+        _ => None,
+    }
+}
 
 pub(crate) fn intent<T: DeserializeOwned>(state: &Snapshot, id: &OperationId) -> Result<Option<T>, DeploymentError> { state.journal().get(id).map(requested).transpose().map(Option::flatten) }
 

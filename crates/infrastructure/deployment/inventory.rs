@@ -11,14 +11,14 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use secrecy::ExposeSecret;
 use serde::Serialize;
-use serde_with::serde_as;
+use serde_with::{DisplayFromStr, serde_as};
 use zirbana::environment::Environment;
-use zirbana::errors::{Site, Subject};
+use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::hosting::{HostedService, Replicas, ServiceKind};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Origin, Segment};
+use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines;
 use zirbana_managed_databases::offers;
@@ -33,7 +33,7 @@ use crate::accounts::requirements::{input_variables, unheld};
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering, Secrets};
 use crate::host::Host;
 use crate::journal::OperationTarget;
-use crate::remote::server::Access;
+use crate::machines::servers::Access;
 use crate::report::outcomes::ErrorReport;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -48,7 +48,8 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) managed: BTreeMap<Name, crate::hosted::Change>,
     pub buckets: Vec<BucketEvidence>,
-    pub missing: Vec<String>,
+    #[serde_as(as = "Vec<DisplayFromStr>")]
+    pub missing: Vec<Refusal>,
     #[serde(rename = "declaredNetworks")]
     pub networks: Vec<Vpc>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -70,6 +71,8 @@ pub struct Inventory {
 
 #[derive(Debug, Serialize)]
 pub struct BucketEvidence {
+    #[serde(skip)]
+    pub owner: Address,
     pub offering: HostedService,
     pub name: String,
     #[serde(flatten)]
@@ -95,6 +98,11 @@ pub struct Machine {
     pub host: Option<ssh::Observation>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<Name, rollout::Service>,
+}
+
+pub(crate) struct Reached {
+    pub connection: zirbana_ssh::Client,
+    pub engine: Option<ssh::Engine>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
@@ -150,7 +158,7 @@ impl fmt::Display for Inventory {
             }
         }
         self.databases.iter().try_for_each(|(name, offer)| writeln!(f, "database {name}: {offer}"))?;
-        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket, notes }| {
+        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket, notes, .. }| {
             writeln!(f, "bucket {name} in {offering}: {bucket}")?;
             notes.iter().try_for_each(|note| writeln!(f, "  unresolved: {note}"))
         })?;
@@ -181,7 +189,7 @@ impl fmt::Display for Inventory {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<String>, bool) {
+pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<Refusal>, bool) {
     let managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
     let (project, config) = (&document.backend, named.secret_configuration());
     let empty = || Secrets::default();
@@ -189,11 +197,11 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
     let mut held = match (managed, &host.doppler_token) {
         (true, _) if wanted.is_empty() => empty(),
         (true, Some(token)) => Secrets::read(token, project, config).await.unwrap_or_else(|error| {
-            missing.push(error.to_string());
+            missing.push(Site::from(Subject::Backend).refuse(error.to_string()));
             empty()
         }),
         (true, None) => {
-            missing.push(format!("{DOPPLER_TOKEN} for Doppler project {project}, config {config}"));
+            missing.push(Site::from(Subject::Backend).refuse(format!("needs {DOPPLER_TOKEN} for Doppler project {project}, config {config}")));
             empty()
         }
         (false, _) => {
@@ -206,11 +214,11 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
     };
     held.names.retain(|_, value| !value.expose_secret().is_empty());
     if !missing.is_empty() {
-        missing.extend(wanted.into_iter().map(|(name, subject)| format!("{name} required by {subject} could not be read")));
+        missing.extend(wanted.into_iter().map(|(name, subject)| Site::from(subject).refuse(format!("{name} could not be read"))));
         return (held, missing, false);
     }
     let present = |name: &str| held.names.contains_key(name);
-    missing.extend(unheld(wanted, present, !managed).err().iter().flatten().map(ToString::to_string));
+    missing.extend(unheld(wanted, present, !managed).err().into_iter().flatten());
     (held, missing, !managed)
 }
 
@@ -220,7 +228,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     placement: &Placement<Machines, Processes>,
     accounts: &Accounts,
     bound: NonZero<usize>,
-    missing: Vec<String>,
+    missing: Vec<Refusal>,
 ) -> Inventory {
     let skips_catalog = |machine: &zirbana::machine::Machine| matches!(machine.origin, Origin::Existing(_));
     let requests = named.machines.iter().filter(|machine| !skips_catalog(machine)).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
@@ -263,7 +271,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     inventory.databases = offers.collect();
     let observed = objects.into_iter().filter_map(|(share, offering, bucket)| {
         let (bucket, notes) = inventory.settle(share.owner.clone(), credentialed(bucket))???;
-        Some(BucketEvidence { offering: offering.clone(), name: share.native_name.clone(), bucket, notes })
+        Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.native_name.clone(), bucket, notes })
     });
     inventory.buckets = observed.collect();
     if let Some(Some(Some(mut peers))) = inventory.settle(Subject::Backend, credentialed(access.transpose())) {
@@ -271,8 +279,8 @@ pub(crate) async fn inventory<Machines, Processes>(
         let counts = peers.iter().filter_map(|peer| peer.name.as_deref()).counts();
         inventory.failures.extend(inventory.machines.keys().filter_map(|machine| match counts.get(machine.as_ref()).copied().unwrap_or_default() {
             1 => None,
-            0 => Some(Site::from(Address::from(Segment::Machine(machine.clone()))).refuse("no private-network peer has its name").into()),
-            count => Some(Site::from(Address::from(Segment::Machine(machine.clone()))).refuse(format!("{count} private-network peers have its name. A name alone cannot identify the machine")).into()),
+            0 => Some(unread(Segment::Machine(machine.clone()), "no private-network peer has its name")),
+            count => Some(unread(Segment::Machine(machine.clone()), format!("{count} private-network peers have its name. A name alone cannot identify the machine"))),
         }));
         inventory.peers = peers;
     }
@@ -290,6 +298,8 @@ async fn bucket(accounts: &Accounts, offering: &HostedService, name: &str, polic
     ];
     Ok(Some((found.observed, notes.into_iter().flatten().map(str::to_owned).collect())))
 }
+
+pub(crate) fn unread(subject: impl Into<Subject>, reason: impl Into<String>) -> DeploymentError { DeploymentError::Reported(reason.into()).at(subject) }
 
 fn credentialed<T>(answer: Result<T, impl Into<DeploymentError>>) -> Result<Option<T>, DeploymentError> {
     match answer.map_err(Into::into) {
@@ -309,7 +319,7 @@ impl Inventory {
         requested: &Placement<Candidates, Candidates>,
         project: &zirbana_docker::Project,
         bound: NonZero<usize>,
-    ) -> BTreeMap<Name, zirbana_ssh::Client> {
+    ) -> BTreeMap<Name, Reached> {
         let mut machines = BTreeMap::new();
         let seen = stream::iter(reached)
             .map(async |(name, access)| {
@@ -342,13 +352,13 @@ impl Inventory {
         while let Some((name, observed)) = seen.next().await {
             let at = Address::from(Segment::Machine(name.clone()));
             let Some((server, connection, provision, evidence)) = self.settle(at.clone(), observed) else { continue };
-            let host = self.settle(at.clone(), evidence.transpose()).flatten();
+            let (host, engine) = self.settle(at.clone(), evidence.transpose()).flatten().unzip();
             let connection = self.settle(at.clone(), connection).flatten();
             if let Some(machine) = self.machines.get_mut(&name) {
                 let unavailable = provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(|offering| offering.offer.is_unavailable());
-                self.failures.extend(unavailable.then(|| Site::from(at).refuse("the provider reports no available location for this allocation").into()));
+                self.failures.extend(unavailable.then(|| unread(at, "the provider reports no available location for this allocation")));
                 (machine.server, machine.provision, machine.host) = (server, provision, host);
-                machines.extend(connection.map(|connection| (name, connection)));
+                machines.extend(connection.map(|connection| (name, Reached { connection, engine: engine.flatten() })));
             }
         }
         machines
@@ -363,16 +373,29 @@ impl Inventory {
     }
 
     #[must_use]
-    pub fn partial(&self) -> bool {
-        self.unscheduled.is_some()
-            || !self.missing.is_empty()
-            || !self.failures.is_empty()
-            || self.databases.values().any(|offer| !offer.warnings.is_empty())
-            || self.buckets.iter().any(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty())
-            || self.machines.values().any(|machine| {
-                (machine.server.is_none() || machine.provision == Some(Provision::Resize))
-                    && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|offering| !offering.offer.warnings.is_empty()))
-            })
+    pub fn partial(&self) -> bool { self.unscheduled.is_some() || self.unresolved().next().is_some() }
+
+    #[must_use]
+    pub(crate) fn blocked(&self) -> bool { self.unscheduled.is_some() || self.unresolved().any(|(subject, _)| subject.is_none()) }
+
+    pub(crate) fn unresolved(&self) -> impl Iterator<Item = (Option<Address>, String)> {
+        let scoped = |subject: &Subject| if let Subject::Declared(address) = subject { Some(address.clone()).filter(|address| address.kind() != Kind::Environment) } else { None };
+        let failures = self.failures.iter().map(move |failure| match failure {
+            DeploymentError::At { subject, source } => (scoped(subject), Report::new(source.as_ref()).to_string()),
+            failure => (None, Report::new(failure).to_string()),
+        });
+        let missing = self.missing.iter().map(move |refusal| (scoped(&refusal.at.subject), refusal.reason.to_string()));
+        let ordered = |name: &Name| self.managed.get(name).is_none_or(crate::hosted::Change::is_order);
+        let databases = self.databases.iter().filter(move |(name, offer)| !offer.warnings.is_empty() && ordered(name));
+        let databases = databases.map(|(name, offer)| (Some(Segment::Instance(name.clone()).into()), format!("its offer is uncertain: {}", offer.warnings.iter().format(", "))));
+        let buckets = self.buckets.iter().filter(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty());
+        let buckets = buckets.map(|evidence| (Some(evidence.owner.clone()), "the settings of its bucket are unresolved".to_owned()));
+        let machines = self.machines.iter().filter(|(_, machine)| machine.server.is_none() || machine.provision == Some(Provision::Resize)).filter_map(|(name, machine)| {
+            let warnings = machine.observed.as_ref().map_or(&[][..], |offering| &offering.offer.warnings);
+            let reason = machine.catalog_error.as_ref().map(|error| Report::new(error.as_ref()).to_string()).or_else(|| (!warnings.is_empty()).then(|| warnings.iter().join(", ")))?;
+            Some((Some(Segment::Machine(name.clone()).into()), format!("its offer is uncertain: {reason}")))
+        });
+        failures.chain(missing).chain(databases).chain(buckets).chain(machines)
     }
 }
 
