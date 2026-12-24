@@ -1,4 +1,3 @@
-use core::future::pending;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -24,7 +23,7 @@ use crate::development::fixtures::{connection, lease as lease_fixture, source_ro
 use crate::development::{cleanup, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, processors};
-use crate::ownership::{NAMESPACE, home_identity, reaper, session};
+use crate::ownership::{NAMESPACE, home_identity, session};
 use crate::{DeploymentError, Exchange};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -75,7 +74,7 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
     DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)))
 }
 
-pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaps: bool, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
+pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaper: bool, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
     let home = EngineHome::User(home);
     let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
     let listening = async {
@@ -100,21 +99,17 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     };
     let transfer = Ready::within().into();
     let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, connection_timeout: Some(transfer), write_timeout: Some(transfer), .. };
-    let name = reaper(&identity, &engine.version);
-    let reaped = async {
-        match OptionFuture::from(reaps.then(|| docker.reaper(removable(&identity, engine, None), &name, due))).await {
-            Some(Ok(reaper)) => tracing::warn!(error = reaper.lost().await.map(|lost| Report::new(lost).to_string()), "the session reaper ended, so its sessions end with it"),
-            Some(Err(refused)) => {
-                tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`");
-                pending().await
-            }
-            None => pending().await,
-        }
+    let reaping = async {
+        let started = OptionFuture::from(reaper.then(|| docker.reaper(removable(&identity, engine, None), due))).await?;
+        let running = started
+            .inspect_err(|refused| tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`"))
+            .ok()?;
+        Some(running.lost().await)
     };
     let stopped = async {
         tokio::select! {
             () = shutdown => (),
-            () = reaped => (),
+            Some(lost) = reaping => tracing::warn!(error = %Report::new(lost), "the session reaper ended, so its sessions end with it"),
         }
     };
     let (outcome, guard) = listener.serve(policy, clean, stopped).await;

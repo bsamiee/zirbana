@@ -9,6 +9,7 @@ use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, HostConfig, HostConfigLogConfig, Mount, MountType, Network, Volume};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions, RemoveVolumeOptions};
 use futures::{StreamExt, future};
+use hmac_sha256::Hash;
 use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
 use tokio::time::interval;
@@ -63,39 +64,39 @@ impl fmt::Debug for Reaper {
 }
 
 impl Reaper {
-    async fn answered(name: &str, answers: &mut Lines<Pin<Box<dyn AsyncBufRead + Send>>>) -> Result<Option<()>, DockerError> {
-        let reached = |answer: String| match answer.parse() {
-            Ok(0) => Ok(()),
-            Ok(status) => Err(DockerError::NotReady { name: name.to_owned(), reason: NotReady::Failed { command: "curl".to_owned(), status, output: None } }),
-            Err(source) => Err(DockerError::malformed(format!("answer of container {name}"), source)),
-        };
-        answers.next_line().await?.map(reached).transpose()
+    async fn answered(&mut self) -> Result<(), DockerError> {
+        let unready = |reason| DockerError::NotReady { name: self.name.clone(), reason };
+        match self.answers.next_line().await?.map(|answer| answer.parse()) {
+            Some(Ok(0)) => Ok(()),
+            Some(Ok(status)) => Err(unready(NotReady::Failed { command: "curl".to_owned(), status, output: None })),
+            Some(Err(source)) => Err(DockerError::malformed(format!("answer of container {}", self.name), source)),
+            None => Err(unready(NotReady::Exited)),
+        }
     }
 
-    pub async fn lost(self) -> Option<DockerError> {
-        let Self { name, mut input, mut answers, silence } = self;
-        let mut beats = interval(silence / 5);
-        loop {
-            let alive = tokio::select! {
-                _ = beats.tick() => input.write_all(b"\n").await.map(Some).map_err(DockerError::from),
-                answered = Self::answered(&name, &mut answers) => answered,
-            };
-            match alive {
-                Ok(Some(())) => (),
-                Ok(None) => break None,
-                Err(lost) => break Some(lost),
+    pub async fn lost(mut self) -> DockerError {
+        let mut beats = interval(self.silence / 5);
+        let alive = async {
+            loop {
+                tokio::select! {
+                    _ = beats.tick() => self.input.write_all(b"\n").await?,
+                    answered = self.answered() => answered?,
+                }
             }
-        }
+        };
+        let Err::<!, DockerError>(lost) = alive.await;
+        lost
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub async fn reaper(&self, scope: Scope<'_>, name: &str, silence: Duration) -> Result<Reaper, DockerError> {
+    pub async fn reaper(&self, scope: Scope<'_>, silence: Duration) -> Result<Reaper, DockerError> {
         let silence = Duration::from_secs(silence.as_secs().max(1));
-        let session = (Label::Session, scope.session.unwrap_or(name));
-        let labels = scope.stated().filter(|(label, _)| *label != Label::Session).chain([session]).map(|(label, value)| (scope.namespace.key(label), value.to_owned()));
+        let filter = serde_json::to_string(&scope.filter())?;
+        let name = format!("{}.reaper.{}", scope.namespace, hex::encode(Hash::hash(filter.as_bytes())));
+        let labels = Scope { session: scope.session.or(Some(&name)), ..scope }.stated().map(|(label, value)| (scope.namespace.key(label), value.to_owned())).collect();
         let socket = Mount { typ: Some(MountType::BIND), source: Some(self.host().engine_socket().display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
         let host = HostConfig {
             auto_remove: Some(true),
@@ -109,7 +110,7 @@ impl Docker {
             user: Some("0".to_owned()),
             entrypoint: Some(["sh", "-c", include_str!("reaper.sh")].map(str::to_owned).into()),
             env: Some(vec![format!("SILENCE={}", silence.as_secs())]),
-            labels: Some(labels.collect()),
+            labels: Some(labels),
             attach_stdin: Some(true),
             open_stdin: Some(true),
             stdin_once: Some(true),
@@ -117,22 +118,23 @@ impl Docker {
             host_config: Some(host),
             ..ContainerCreateBody::default()
         };
-        let named = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
+        let named = CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() };
         let ContainerCreateResponse { id, warnings } = self.api().create_container(Some(named), body).await?;
         warn(&id, warnings);
         let started = async {
             let options = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
-            let AttachContainerResults { output, mut input } = self.api().attach_container(&id, Some(options)).await?;
+            let AttachContainerResults { output, input } = self.api().attach_container(&id, Some(options)).await?;
             self.launch(&id).await?;
             let frames = output.map(|frame| frame.map(LogOutput::into_bytes).map_err(io::Error::other));
-            let mut answers = (Box::pin(StreamReader::new(frames)) as Pin<Box<dyn AsyncBufRead + Send>>).lines();
-            input.write_all(format!("{}\n", serde_json::to_string(&scope.filter())?).as_bytes()).await?;
-            Reaper::answered(name, &mut answers).await?.ok_or_else(|| DockerError::NotReady { name: name.to_owned(), reason: NotReady::Exited })?;
-            Ok(Reaper { name: name.to_owned(), input, answers, silence })
+            let answers = (Box::pin(StreamReader::new(frames)) as Pin<Box<dyn AsyncBufRead + Send>>).lines();
+            let mut reaper = Reaper { name, input, answers, silence };
+            reaper.input.write_all(format!("{filter}\n").as_bytes()).await?;
+            reaper.answered().await?;
+            Ok(reaper)
         };
         match started.await {
-            Ok(reaper) => Ok(reaper),
             Err(failure) => DockerError::cleaned(Err(failure), self.remove(&id).await),
+            started => started,
         }
     }
 
