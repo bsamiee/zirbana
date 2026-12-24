@@ -122,10 +122,7 @@ impl<T> Observation<T> {
     }
 
     #[must_use]
-    pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Observation<U> {
-        let Self { identity, name, location, owner, revision, ready, failure, observed } = self;
-        Observation { identity, name, location, owner, revision, ready, failure, observed: describe(observed) }
-    }
+    pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Observation<U> { Observation { observed: describe(self.observed), ..self } }
 
     #[must_use]
     pub fn is(&self, provider: Provider, held: &Identity) -> bool { is_same(provider, &self.identity.id, &held.id) && is_same(provider, &self.identity.immutable, &held.immutable) }

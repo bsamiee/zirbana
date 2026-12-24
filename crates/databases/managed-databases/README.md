@@ -68,7 +68,9 @@ pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connectio
 - `Request::administrator` sets the login. Azure requires it for a new server, and DigitalOcean issues its own and refuses one
 - Without an administrator, RDS keeps a generated password in Secrets Manager, and Cloud SQL leaves `postgres` without a password
 - `Change::Resize` sets size, nodes and storage. `Change::Admit` replaces the allowed sources
+- `Supplier::survey` lists the servers of an account with their holders before you adopt one
+- `Engine::Other` names a server of another engine, which can be read and not created
 - `Access::backups` lists what `Restore::Backup` accepts
-- Removal on RDS and Cloud SQL takes a final backup first
+- Removal on RDS and Cloud SQL takes a final backup first. RDS takes none of a read replica
 - `Pool` takes the server, database and user it serves. Its change is its size
 - `offers::Catalog::offer` reads versions, zones, storage, extensions, parameters and prices of one size. `warnings` lists what the provider left out

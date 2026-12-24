@@ -53,6 +53,8 @@ impl Resource for Server {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
 
+    const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
+
     fn compare(found: &Observation<Self>, change: &Change<'_>, _: Provider) -> Standing {
         let is_reached = match change {
             Change::Resize(capacity) => found.observed.capacity.as_ref().is_some_and(|held| held.holds(capacity)),
@@ -180,10 +182,12 @@ pub enum Restore<'input> {
     Time { server: &'input str, at: Timestamp },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::IntoStaticStr, strum::VariantNames)]
 #[serde(rename_all = "camelCase")]
 pub enum Change<'input> {
+    #[strum(serialize = "capacity")]
     Resize(&'input Capacity),
+    #[strum(serialize = "sources")]
     Admit(&'input BTreeSet<Source>),
 }
 

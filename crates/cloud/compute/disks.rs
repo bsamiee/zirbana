@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
 use zirbana_accounts::ProviderError;
-use zirbana_accounts::{Identity, Observation, Provider, Refusal, Resource, Standing, is_same};
+use zirbana_accounts::{Fixed, Identity, Observation, Provider, Refusal, Resource, Standing, is_same};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 use zirbana_accounts::{Lookup, Supplier};
 
@@ -62,11 +62,14 @@ pub struct Request<'input> {
     pub snapshot: Option<&'input Identity>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::IntoStaticStr, strum::VariantNames)]
 #[serde(rename_all = "kebab-case")]
 pub enum Change<'input> {
+    #[strum(serialize = "bytes")]
     Grow(NonZero<u64>),
+    #[strum(serialize = "attached")]
     Attach(Placement<'input>),
+    #[strum(serialize = "attached")]
     Detach(Placement<'input>),
 }
 
@@ -79,6 +82,8 @@ pub struct Placement<'input> {
 impl Resource for Disk {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
+
+    const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
     fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
         let is_at = |held: &Attachment, place: &Placement<'_>| is_same(provider, &held.machine, &place.machine.identity.id);
@@ -121,9 +126,9 @@ pub struct Snapshot {
 
 impl Resource for Snapshot {
     type Request<'input> = &'input Observation<Disk>;
-    type Change<'input> = !;
+    type Change<'input> = Fixed;
 
-    fn compare(_: &Observation<Self>, _: &!, _: Provider) -> Standing { Standing::Settled }
+    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
