@@ -33,8 +33,8 @@ pub async fn release<H: Host>(proxy: &Proxy<H>, backend: SocketAddr) -> Result<(
 ```
 
 - Start Traefik with `traefik::startup::Startup::arguments`, which names its entry points, health endpoint and ACME resolver
-- A switch replaces one named file of routes at once. Give hostnames that change independently their own files
-- `prepare` records the previous routes of the file and the backends that lose traffic. Store the `Switch` before calling `switch`
+- `prepare` names one file of routes, which changes as a whole. Give hostnames that change independently their own files
+- `Switch` records the previous routes of the file and the backends that lose traffic. Store it before calling `switch`
 - `switch` returns once the proxy serves the new routes and none it replaced. Empty `Routes` remove the file
 - `drain` waits until no connection to a retired backend remains, or until the time ends
 - `Proxy::install` writes any other file of routers, middlewares and services from `traefik::configuration`
