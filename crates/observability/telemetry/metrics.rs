@@ -30,7 +30,7 @@ impl Series {
         NumberDataPoint {
             attributes: Attributes::from(attributes).0,
             time_unix_nano: unix_nanos(self.time),
-            start_time_unix_nano: self.start.filter(|start| *start < self.time).map_or_default(unix_nanos),
+            start_time_unix_nano: self.start.filter(|start| *start <= self.time).map_or_default(unix_nanos),
             value: Some(value),
             ..NumberDataPoint::default()
         }

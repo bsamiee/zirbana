@@ -41,15 +41,15 @@ use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::signals::{Batch, Encoding, Signal};
-use crate::storage::{Query, QueryKind, QueryResult, StoreError, TelemetryStore};
+use crate::storage::{Query, QueryKind, StoreError, TelemetryStore};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Limits {
-    pub body_bytes: NonZero<u32>,
-    pub requests: NonZero<u16>,
-    pub body_timeout: Duration,
+    pub body_bytes: NonZero<u32> = const { NonZero::new(4 * 1024 * 1024).unwrap() },
+    pub requests: NonZero<u16> = const { NonZero::new(8).unwrap() },
+    pub body_timeout: Duration = Duration::from_secs(10),
 }
 
 #[derive(Clone)]
@@ -146,9 +146,9 @@ async fn run_query(
     Path(kind): Path<QueryKind>,
     extract::Query(query): extract::Query<Query>,
     extract::Query(Baseline { baseline }): extract::Query<Baseline>,
-) -> Result<axum::Json<QueryResult>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let _slot = receiver.queries.try_acquire().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Query capacity is busy".to_owned()))?;
-    receiver.store.search(kind, &query, baseline, Timestamp::now()).await.map(axum::Json).map_err(|error| {
+    receiver.store.search(kind, &query, baseline, Timestamp::now()).await.map(|result| axum::Json(result).into_response()).map_err(|error| {
         let status = if matches!(error, StoreError::Query(_)) { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
         (status, Report::new(&error).to_string())
     })

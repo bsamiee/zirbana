@@ -47,7 +47,7 @@ checkout_duration_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scop
         .into_iter()
         .map(|(method, path, accept)| {
             let accept = accept.unwrap_or_default();
-            let openmetrics = accept.split(',').next().and_then(|entry| entry.split(';').next()) == Some("application/openmetrics-text");
+            let openmetrics = accept.split(',').any(|entry| entry.trim_start().starts_with("application/openmetrics-text;"));
             let prometheus = accept.split(',').any(|entry| entry.trim_start().starts_with("text/plain;"));
             (method, path, openmetrics, prometheus)
         })

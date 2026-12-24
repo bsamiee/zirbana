@@ -38,7 +38,7 @@ pub(super) fn telemetry(project: Project, Serve { history, bind, request_bytes, 
             Output::Json => print(format!("{}\n", serde_json::json!({ "http": address })).as_bytes())?,
             Output::Text => writeln!(io::stderr(), "Observation dashboard at http://{address}").map_err(listening)?,
         }
-        let limits = Limits { body_bytes: request_bytes, requests: in_flight, body_timeout: request_timeout.into() };
+        let limits = Limits { body_bytes: request_bytes, requests: in_flight, body_timeout: request_timeout.map_or_else(|| Limits::default().body_timeout, Into::into) };
         OtlpReceiver::new(store, limits).serve(listener, stopped.map(|_| ())).await.map_err(|source| CliError::Io { action: Action::Serve, source })
     })
 }

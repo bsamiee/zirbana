@@ -27,14 +27,17 @@ CREATE TABLE IF NOT EXISTS telemetry_resource (
     PRIMARY KEY (batch, position)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS telemetry_trace (
-    trace TEXT NOT NULL,
-    batch INTEGER NOT NULL REFERENCES telemetry_batch ON DELETE CASCADE,
-    PRIMARY KEY (trace, batch) ON CONFLICT IGNORE
-) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS telemetry_measurement (
+    batch INTEGER NOT NULL,
+    resource INTEGER NOT NULL,
+    first INTEGER NOT NULL,
+    last INTEGER NOT NULL,
+    trace TEXT,
+    FOREIGN KEY (batch, resource) REFERENCES telemetry_resource ON DELETE CASCADE
+) STRICT;
 
-CREATE INDEX IF NOT EXISTS telemetry_trace_batch
-    ON telemetry_trace (batch);
+CREATE INDEX IF NOT EXISTS telemetry_measurement_resource
+    ON telemetry_measurement (batch, resource, trace, first, last);
 
 CREATE TABLE IF NOT EXISTS telemetry_request (
     batch INTEGER NOT NULL,

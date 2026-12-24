@@ -50,7 +50,7 @@ impl History {
     fn path(&self, host: &Host) -> PathBuf { observation::history_path(host, self.file.clone()) }
 
     fn retention(&self) -> Retention {
-        let defaults = observation::retention();
+        let defaults = Retention::default();
         Retention { age: self.retain_for.map_or(defaults.age, Into::into), batches: self.retain_batches.unwrap_or(defaults.batches), bytes: self.retain_bytes.map_or(defaults.bytes, |size| size.0) }
     }
 
@@ -184,8 +184,8 @@ pub struct Query {
     #[arg(long, help = "Continue at the returned cursor for an earlier batch")]
     #[schemars(description = "Continue at the returned cursor for an earlier batch")]
     pub before: Option<i64>,
-    #[arg(long, help = "Maximum raw batches or errors. Defaults to 100")]
-    #[schemars(description = "Maximum raw batches or errors. Defaults to 100")]
+    #[arg(long, help = "Maximum records per report. Defaults to 100")]
+    #[schemars(description = "Maximum records per report. Defaults to 100")]
     pub limit: Option<NonZero<u32>>,
     #[arg(long, requires = "deployment", conflicts_with = "before", help = "Compare route timings with this deployment ID")]
     #[schemars(description = "Compare route timings of `deployment` with this deployment ID")]

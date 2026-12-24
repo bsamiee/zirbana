@@ -1,4 +1,4 @@
-#![cfg_attr(feature = "export", feature(default_field_values))]
+#![cfg_attr(any(feature = "export", feature = "receive", feature = "storage"), feature(default_field_values))]
 #![cfg_attr(feature = "receive", feature(error_reporter))]
 #![cfg_attr(feature = "storage", feature(try_blocks_heterogeneous))]
 

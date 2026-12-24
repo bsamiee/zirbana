@@ -59,7 +59,7 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
             .get(endpoint.clone())
             .header(
                 ACCEPT,
-                "application/openmetrics-text;version=1.0.0,application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.9,text/plain;version=0.0.4;q=0.8",
+                "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited,application/openmetrics-text;version=1.0.0;q=0.9,text/plain;version=0.0.4;q=0.8",
             )
             .send()
             .await
@@ -141,12 +141,9 @@ impl Points {
     fn add(&mut self, sample: owned::Metric, name: &str, received: u64) -> Result<(), &'static str> {
         let time = sample.timestamp.as_ref().map(nanos).transpose()?.unwrap_or(received);
         let labels = attributes(sample.label);
-        let point = |value, attributes| NumberDataPoint {
-            attributes,
-            time_unix_nano: time,
-            flags: recorded_flags(matches!(value, number_data_point::Value::AsDouble(value) if is_stale(value))),
-            value: Some(value),
-            ..NumberDataPoint::default()
+        let point = |value, attributes| {
+            let missing = matches!(value, number_data_point::Value::AsDouble(value) if is_stale(value));
+            NumberDataPoint { attributes, time_unix_nano: time, flags: recorded_flags(missing), value: (!missing).then_some(value), ..NumberDataPoint::default() }
         };
         match sample.value {
             MetricValue::Gauge(value) | MetricValue::Untyped(value) => self.gauge.push(point(signed(value), labels)),
@@ -166,9 +163,9 @@ impl Points {
             MetricValue::Histogram(histogram) => self.histogram.extend(histogram_point(histogram, time, labels)?),
             MetricValue::GaugeHistogram(_) => (),
             MetricValue::NativeHistogram(native) => self.exponential_histogram.extend(native_histogram_point(native, time, labels)?),
-            MetricValue::HybridHistogram { classic, native } => match histogram_point(classic, time, labels.clone())? {
-                Some(held) => self.histogram.push(held),
-                None => self.exponential_histogram.extend(native_histogram_point(native, time, labels)?),
+            MetricValue::HybridHistogram { classic, native } => match native_histogram_point(native, time, labels.clone())? {
+                Some(held) => self.exponential_histogram.push(held),
+                None => self.histogram.extend(histogram_point(classic, time, labels)?),
             },
             MetricValue::Summary(summary) => {
                 let mut quantile_values = summary.quantile.into_iter().map(|held| summary_data_point::ValueAtQuantile { quantile: held.quantile, value: held.value }).collect::<Vec<_>>();

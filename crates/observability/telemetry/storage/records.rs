@@ -11,33 +11,24 @@ use serde::Serialize;
 
 use super::exceptions::ErrorRecord;
 use super::latency::RequestRecord;
-use super::{Selection, ServiceIdentity};
-use crate::signals::{Batch, metric_points, record_time, text, timestamp};
+use super::{Selection, ServiceIdentity, nanoseconds};
+use crate::signals::{metric_points, record_time, text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) trait Record {
-    fn time_range(&self, received: Timestamp) -> Option<[Timestamp; 2]>;
-
-    fn traces(&self) -> Vec<TraceId>;
+    fn index(&self, resource: &mut ResourceRecord, position: u64, received: Timestamp);
 
     fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool;
-
-    fn request(&self) -> Option<RequestRecord> { None }
-
-    fn errors(&self, _position: u64, _received: Timestamp) -> Vec<ErrorRecord> { Vec::new() }
 }
 
 impl Record for Metric {
-    fn time_range(&self, received: Timestamp) -> Option<[Timestamp; 2]> {
-        let point = |nanos| [timestamp(nanos).unwrap_or(received); 2];
-        metric_points!(self.data.as_ref()?, series => series.data_points.iter().map(|held| point(held.time_unix_nano)).reduce(widen))
-    }
-
-    fn traces(&self) -> Vec<TraceId> {
-        self.data.as_ref().map_or_default(
-            |data| metric_points!(data, series => series.data_points.iter().flat_map(|point| &point.exemplars).filter_map(|sample| trace_id(&sample.trace_id)).collect(), _ => Vec::new()),
-        )
+    fn index(&self, resource: &mut ResourceRecord, _position: u64, received: Timestamp) {
+        let Some(data) = &self.data else { return };
+        let point = |nanos, trace: &[u8]| Measurement::new([timestamp(nanos).unwrap_or(received); 2], trace);
+        metric_points!(data, series => resource.measurements.extend(series.data_points.iter().flat_map(|held| {
+            core::iter::once(point(held.time_unix_nano, &[])).chain(held.exemplars.iter().map(move |sample| point(held.time_unix_nano, &sample.trace_id)))
+        })), series => resource.measurements.extend(series.data_points.iter().map(|held| point(held.time_unix_nano, &[]))));
     }
 
     fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool {
@@ -51,64 +42,70 @@ impl Record for Metric {
 }
 
 impl Record for LogRecord {
-    fn time_range(&self, received: Timestamp) -> Option<[Timestamp; 2]> { Some([record_time(self, received); 2]) }
-
-    fn traces(&self) -> Vec<TraceId> { trace_id(&self.trace_id).into_iter().collect() }
+    fn index(&self, resource: &mut ResourceRecord, position: u64, received: Timestamp) {
+        resource.measurements.insert(Measurement::new([record_time(self, received); 2], &self.trace_id));
+        resource.errors.extend(ErrorRecord::from_log(self, position, received));
+    }
 
     fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool { selection.overlaps([record_time(self, received); 2]) && selection.traces(&self.trace_id) }
-
-    fn errors(&self, position: u64, received: Timestamp) -> Vec<ErrorRecord> { ErrorRecord::from_log(self, position, received).into_iter().collect() }
 }
 
 impl Record for Span {
-    fn time_range(&self, received: Timestamp) -> Option<[Timestamp; 2]> {
-        let (start, end) = (timestamp(self.start_time_unix_nano), timestamp(self.end_time_unix_nano));
-        let (start, end) = (start.or(end).unwrap_or(received), end.or(start).unwrap_or(received));
-        Some([start.min(end), start.max(end)])
+    fn index(&self, resource: &mut ResourceRecord, position: u64, received: Timestamp) {
+        resource.measurements.insert(Measurement::new(span_range(self, received), &self.trace_id));
+        resource.requests.extend(RequestRecord::from_span(self));
+        resource.errors.extend(ErrorRecord::from_span(self, position, received));
     }
 
-    fn traces(&self) -> Vec<TraceId> { trace_id(&self.trace_id).into_iter().collect() }
-
-    fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool { self.time_range(received).is_some_and(|range| selection.overlaps(range)) && selection.traces(&self.trace_id) }
-
-    fn request(&self) -> Option<RequestRecord> { RequestRecord::from_span(self) }
-
-    fn errors(&self, position: u64, received: Timestamp) -> Vec<ErrorRecord> { ErrorRecord::from_span(self, position, received) }
+    fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool { selection.overlaps(span_range(self, received)) && selection.traces(&self.trace_id) }
 }
 
 #[derive(Serialize)]
-pub(super) struct ResourceRecord {
+pub(crate) struct ResourceRecord {
     #[serde(flatten)]
     identity: ServiceIdentity,
     host: Option<String>,
     deployment: Option<String>,
     version: Option<String>,
-    traces: BTreeSet<String>,
+    measurements: BTreeSet<Measurement>,
     requests: Vec<RequestRecord>,
     errors: Vec<ErrorRecord>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn time_range(batch: &Batch, received: Timestamp) -> Option<[Timestamp; 2]> {
-    batch.groups().into_iter().flat_map(|(_, records)| records).filter_map(|record| record.time_range(received)).reduce(widen)
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Measurement {
+    first: i64,
+    last: i64,
+    trace: Option<String>,
 }
 
-pub(super) fn resources(batch: &Batch, received: Timestamp) -> Vec<ResourceRecord> {
-    let mut positions = 0_u64..;
-    let resource = |(attributes, records): (&[KeyValue], Vec<&dyn Record>)| {
+impl Measurement {
+    fn new([first, last]: [Timestamp; 2], trace: &[u8]) -> Self { Self { first: nanoseconds(first), last: nanoseconds(last), trace: trace_id(trace).map(|id| id.to_string()) } }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn time_range(resources: &[ResourceRecord]) -> Option<[i64; 2]> {
+    resources.iter().flat_map(|resource| &resource.measurements).map(|point| [point.first, point.last]).reduce(|[first, last], [start, end]| [first.min(start), last.max(end)])
+}
+
+impl ResourceRecord {
+    pub(crate) fn new<'record, R: Record + 'record>(attributes: &[KeyValue], records: impl Iterator<Item = (&'record R, u64)>, received: Timestamp) -> Self {
         let read = |key| text(attributes, key).map(str::to_owned);
-        ResourceRecord {
+        let mut resource = Self {
             identity: ServiceIdentity { namespace: read(SERVICE_NAMESPACE), name: read(SERVICE_NAME), environment: read(DEPLOYMENT_ENVIRONMENT_NAME) },
             host: read(HOST_NAME),
             deployment: read(DEPLOYMENT_ID),
             version: read(SERVICE_VERSION),
-            traces: records.iter().flat_map(|record| record.traces()).map(|trace| trace.to_string()).collect(),
-            requests: records.iter().filter_map(|record| record.request()).collect(),
-            errors: records.iter().zip(positions.by_ref()).flat_map(|(record, position)| record.errors(position, received)).collect(),
+            measurements: BTreeSet::new(),
+            requests: Vec::new(),
+            errors: Vec::new(),
+        };
+        for (record, position) in records {
+            record.index(&mut resource, position, received);
         }
-    };
-    batch.groups().into_iter().map(resource).collect()
+        resource
+    }
 }
 
 pub(super) fn trace_id(bytes: &[u8]) -> Option<TraceId> { Some(TraceId::from_bytes(bytes.try_into().ok()?)).filter(|trace| *trace != TraceId::INVALID) }
@@ -118,4 +115,8 @@ pub(crate) fn retain<T>(items: &mut Vec<T>, keep: impl FnMut(&mut T) -> bool) ->
     !items.is_empty()
 }
 
-fn widen([first, last]: [Timestamp; 2], [start, end]: [Timestamp; 2]) -> [Timestamp; 2] { [first.min(start), last.max(end)] }
+fn span_range(span: &Span, received: Timestamp) -> [Timestamp; 2] {
+    let (start, end) = (timestamp(span.start_time_unix_nano), timestamp(span.end_time_unix_nano));
+    let (start, end) = (start.or(end).unwrap_or(received), end.or(start).unwrap_or(received));
+    [start.min(end), start.max(end)]
+}

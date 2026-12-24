@@ -117,8 +117,9 @@ impl TelemetryStore {
         let selection = query.window(now)?;
         let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
         let series = Self::distributions(readers, &selection, |route, deployment, version| (route, deployment, version)).await?;
+        let count = series.len();
         let records = series.into_iter().filter_map(|((route, deployment, version), held)| Some(RouteStatistics { route, deployment, version, latency: held.latency()? }));
-        Ok(selection.page(records.collect()))
+        Ok(selection.limited_page(count, records))
     }
 
     pub async fn compare(&self, query: &Query, baseline_deployment: String, now: Timestamp) -> Result<Page<RouteComparison>, StoreError> {
@@ -131,6 +132,7 @@ impl TelemetryStore {
         let before = Self::distributions(&mut *snapshot, &earlier, |route, _, _| route).await?;
         let latency = |routes: &BTreeMap<Route, Distribution>, route| routes.get(route).and_then(Distribution::latency);
         let named = current.keys().chain(before.keys()).collect::<BTreeSet<_>>();
+        let count = named.len();
         let records = named.into_iter().map(|route| {
             let (current, baseline) = (latency(&current, route), latency(&before, route));
             let change = current.zip(baseline).map(|(current, baseline)| {
@@ -144,7 +146,7 @@ impl TelemetryStore {
             });
             RouteComparison { route: route.clone(), current, baseline, change }
         });
-        Ok(selection.page(records.collect()))
+        Ok(selection.limited_page(count, records))
     }
 
     async fn distributions<'connection, Key: Ord>(
@@ -196,8 +198,9 @@ impl Distribution {
     fn latency(&self) -> Option<Latency> {
         let requests = self.buckets.values().sum::<u64>();
         let quantile = |percent: u64| {
-            let mut remaining = (requests * percent).div_ceil(100);
+            let mut remaining = (u128::from(requests) * u128::from(percent)).div_ceil(100);
             self.buckets.iter().find_map(|(&bucket, &count)| {
+                let count = u128::from(count);
                 let is_last = remaining <= count;
                 remaining = remaining.saturating_sub(count);
                 is_last.then(|| longest(bucket))

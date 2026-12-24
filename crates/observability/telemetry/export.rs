@@ -145,7 +145,8 @@ macro_rules! services {
         impl Route {
             async fn call(&self, channel: Channel, batch: &Batch) -> Result<Receipt, DeliveryError> {
                 match batch { $(Batch::$signal(request) => {
-                    let client = $module::v1::$service::$client::new(channel).max_decoding_message_size(self.response_bytes).accept_compressed(CompressionEncoding::Gzip);
+                    let client = $module::v1::$service::$client::new(channel)
+                        .max_encoding_message_size(self.request_bytes).max_decoding_message_size(self.response_bytes).accept_compressed(CompressionEncoding::Gzip);
                     let mut client = self.compression.into_iter().fold(client, $module::v1::$service::$client::send_compressed);
                     let request = Request::from_parts(MetadataMap::from_headers(self.headers.clone()), Extensions::default(), request.clone());
                     Ok(client.export(request).await?.into_inner().into())
@@ -347,6 +348,7 @@ impl Route {
                     Some(_) => GzEncoder::new(plain.as_slice(), flate2::Compression::default()).read_to_end(&mut body).map(drop)?,
                     None => body = plain,
                 }
+                sendable(body.len())?;
                 let answer = client.post(url.clone()).headers(self.headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
                 let (status, headers) = (answer.status(), answer.headers().clone());
                 let reply = Limited::new(Body::from(answer), self.response_bytes).collect().await.map(Collected::to_bytes);

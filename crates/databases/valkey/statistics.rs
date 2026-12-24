@@ -87,8 +87,7 @@ impl ServerSample {
                 let database = digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse().ok()).flatten()?;
                 let values = text.split(',').filter_map(|field| field.split_once('=')).collect::<BTreeMap<_, _>>();
                 let count = |name| read(&values, name);
-                let expires = count("expires");
-                Some((database, Keyspace { keys: count("keys"), expires, average_ttl_ms: count("avg_ttl").filter(|_| expires != Some(0)) }))
+                Some((database, Keyspace { keys: count("keys"), expires: count("expires"), average_ttl_ms: count("avg_ttl") }))
             })
             .collect();
         Self {

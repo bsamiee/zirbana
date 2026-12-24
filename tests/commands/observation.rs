@@ -4,8 +4,8 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana_deployment::observation::retention;
 use zirbana_telemetry::signals::{Encoding, unix_nanos};
+use zirbana_telemetry::storage::Retention;
 use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 
 use super::{Process, engine};
@@ -59,7 +59,7 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
     let identity = [attribute("service.namespace", "shop"), attribute("service.name", "health"), attribute("deployment.environment.name", "production")];
     let request = json!({"resourceLogs": [{"resource": {"attributes": identity}, "scopeLogs": [{"logRecords": logs}]}]});
     let batch = Batch::decode(Signal::Logs, Encoding::Json, &serde_json::to_vec(&request)?).map_err(std::io::Error::other)?;
-    TelemetryStore::open(&path, retention()).await?.record(&batch, Timestamp::now(), None).await?;
+    TelemetryStore::open(&path, Retention::default()).await?.record(&batch, Timestamp::now(), None).await?;
 
     let uncertain = objective(&["--target", "0.75", "--window", "4m"])?;
     assert_eq!(

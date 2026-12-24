@@ -1,3 +1,4 @@
+use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
@@ -10,7 +11,8 @@ use crate::statistics::{Keyspace, ServerSample};
 
 impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
-        let reading = |name, unit, instrument, value: Option<u64>| Series { time: self.time, start: None, name, unit }.reading(number(value?), instrument);
+        let started = self.uptime.and_then(|uptime| Timestamp::from_second(self.time.as_second().checked_sub(i64::try_from(uptime).ok()?)?).ok());
+        let reading = |name, unit, instrument, value: Option<u64>| Series { time: self.time, start: started.filter(|_| instrument == Counter), name, unit }.reading(number(value?), instrument);
         let gauge = |name, unit, value: Option<f64>| Series { time: self.time, start: None, name, unit }.reading(Value::AsDouble(value?), Gauge);
         let flag = |name, value: Option<bool>| reading(name, "1", Gauge, value.map(u64::from));
         let database = |name, unit, read: fn(&Keyspace) -> Option<u64>| {
@@ -21,7 +23,7 @@ impl ServerSample {
             reading("redis.uptime", "s", Counter, self.uptime),
             reading("redis.clients.connected", "{client}", UpDownCounter, self.clients),
             reading("redis.clients.blocked", "{client}", UpDownCounter, self.blocked_clients),
-            reading("redis.clients.limit", "{client}", UpDownCounter, self.max_clients),
+            reading("redis.clients.limit", "{client}", Gauge, self.max_clients),
             reading("redis.connections.rejected", "{connection}", Counter, self.rejected),
             reading("redis.memory.used", "By", Gauge, self.used_memory),
             reading("redis.memory.rss", "By", Gauge, self.resident_memory),

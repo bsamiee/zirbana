@@ -15,6 +15,7 @@ use zirbana_deployment::requests::{
     Request, Review, Revisions, Rollback, Unlock,
 };
 use zirbana_deployment::worker;
+use zirbana_telemetry::receive::Limits;
 
 use crate::output::Output;
 
@@ -162,12 +163,12 @@ pub(crate) struct Serve {
     pub(crate) history: History,
     #[arg(long, default_value = "127.0.0.1:4318")]
     pub(crate) bind: SocketAddr,
-    #[arg(long, default_value = "4MiB", value_parser = body_size, help = "Maximum encoded and decoded OTLP body size")]
+    #[arg(long, default_value_t = Limits::default().body_bytes, value_parser = body_size, help = "Maximum encoded and decoded OTLP body size")]
     pub(crate) request_bytes: NonZero<u32>,
-    #[arg(long, default_value = "8", help = "Maximum concurrent ingestion and query requests")]
+    #[arg(long, default_value_t = Limits::default().requests, help = "Maximum concurrent ingestion and query requests")]
     pub(crate) in_flight: NonZero<u16>,
-    #[arg(long, default_value = "10s", help = "Time for one exporter to send its request body")]
-    pub(crate) request_timeout: Duration,
+    #[arg(long, help = "Time for one exporter to send its request body")]
+    pub(crate) request_timeout: Option<Duration>,
     #[command(flatten)]
     pub(crate) format: Format,
 }

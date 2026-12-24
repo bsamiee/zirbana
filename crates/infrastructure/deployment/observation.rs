@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,9 +67,6 @@ pub async fn open(path: &Path, retention: Retention) -> Result<TelemetryStore, F
 }
 
 pub async fn open_read_only(path: &Path) -> Result<TelemetryStore, Failure> { Ok(TelemetryStore::open_read_only(path).await?) }
-
-#[must_use]
-pub const fn retention() -> Retention { const { Retention { age: Duration::from_hours(168), batches: NonZero::new(20_000).unwrap(), bytes: NonZero::new(512 * 1024 * 1024).unwrap() } } }
 
 #[must_use]
 pub fn history_path(host: &Host, stated: Option<PathBuf>) -> PathBuf {

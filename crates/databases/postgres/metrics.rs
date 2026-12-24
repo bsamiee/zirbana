@@ -44,7 +44,7 @@ impl ServerSample {
         let client = |sender: &WalSender| KeyValue::new("replication_client", sender.client.clone());
         let delay = series("postgresql.replication.data_delay", "By");
         let delays = self.senders.iter().filter_map(|sender| Some(delay.point(number(sender.replay_lag_bytes?), [client(sender)]))).collect();
-        let lag = series("postgresql.wal.lag", "s");
+        let lag = series("postgresql.wal.delay", "s");
         let lags = self.senders.iter().flat_map(|sender| {
             let operations = [("write", sender.write_lag), ("flush", sender.flush_lag), ("replay", sender.replay_lag)];
             operations.into_iter().filter_map(move |(operation, elapsed)| Some(lag.point(Value::AsDouble(elapsed?), [KeyValue::new("operation", operation), client(sender)])))

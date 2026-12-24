@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 pub use self::exceptions::{ErrorEvent, ExceptionGroup, ExceptionOrigin};
 pub use self::latency::{Latency, Route, RouteChange, RouteComparison, RouteStatistics};
-pub(crate) use self::records::{Record, retain};
+pub(crate) use self::records::{Record, ResourceRecord, retain};
 use crate::signals::{Batch, Encoding, Signal, text};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,11 +34,11 @@ pub struct TelemetryStore {
     writer: Option<(SqlitePool, Retention)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Retention {
-    pub age: Duration,
-    pub batches: NonZero<u32>,
-    pub bytes: NonZero<u64>,
+    pub age: Duration = Duration::from_hours(168),
+    pub batches: NonZero<u32> = const { NonZero::new(20_000).unwrap() },
+    pub bytes: NonZero<u64> = const { NonZero::new(512 * 1024 * 1024).unwrap() },
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -158,9 +158,10 @@ impl TelemetryStore {
 
     pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>) -> Result<WriteResult, StoreError> {
         let (writer, retention) = self.writer.as_ref().ok_or(StoreError::ReadOnly)?;
-        let Some([first, last]) = records::time_range(batch, received) else { return Ok(WriteResult::default()) };
         let (bytes, limit) = (batch.encoded_len(), retention.bytes.get());
         (bytes as u64 <= limit).ok_or(StoreError::TooLarge { bytes, limit })?;
+        let resources = batch.resources(received);
+        let Some([first, last]) = records::time_range(&resources) else { return Ok(WriteResult::default()) };
         let oldest = nanoseconds(received.checked_sub(retention.age).unwrap_or(Timestamp::MIN));
         let mut transaction = writer.begin().await?;
         let sequence = sqlx::query_scalar::<_, i64>(
@@ -174,8 +175,8 @@ impl TelemetryStore {
         .bind(Text(batch.signal()))
         .bind(identity.map(Text))
         .bind(nanoseconds(received))
-        .bind(nanoseconds(first))
-        .bind(nanoseconds(last))
+        .bind(first)
+        .bind(last)
         .bind(batch.encode(Encoding::Protobuf).map_err(|source| sqlx::Error::Encode(Box::new(source)))?)
         .bind(oldest)
         .fetch_optional(&mut *transaction)
@@ -185,7 +186,9 @@ impl TelemetryStore {
                 "
                 INSERT INTO telemetry_resource (batch, position, namespace, environment, service, host, deployment, version)
                 SELECT ?1, key, value->>'namespace', value->>'environment', value->>'service', value->>'host', value->>'deployment', value->>'version' FROM json_each(?2);
-                INSERT INTO telemetry_trace (trace, batch) SELECT trace.value, ?1 FROM json_each(?2) AS resource, json_each(resource.value, '$.traces') AS trace;
+                INSERT INTO telemetry_measurement (batch, resource, first, last, trace)
+                SELECT ?1, resource.key, measured.value->>'first', measured.value->>'last', measured.value->>'trace'
+                FROM json_each(?2) AS resource, json_each(resource.value, '$.measurements') AS measured;
                 INSERT INTO telemetry_request (batch, resource, trace, span, ended, kind, route, method, duration_bucket, failed)
                 SELECT ?1, resource.key, request.value->>'trace', request.value->>'span', request.value->>'ended', request.value->>'kind', request.value->>'route',
                        request.value->>'method', request.value->>'duration_bucket', request.value->>'failed'
@@ -197,7 +200,7 @@ impl TelemetryStore {
                 ",
             )
             .bind(sequence)
-            .bind(Json(records::resources(batch, received)))
+            .bind(Json(resources))
             .execute(&mut *transaction)
             .await?;
         }
@@ -272,11 +275,13 @@ impl Selection {
         if let Some(signal) = signal {
             select.push(" AND signal = ").push_bind(Text(signal));
         }
-        if let Some(trace) = self.trace {
-            select.push(" AND EXISTS (SELECT 1 FROM telemetry_trace WHERE batch = sequence AND trace = ").push_bind(trace.to_string()).push(")");
-        }
-        select.push(" AND EXISTS (SELECT 1 FROM telemetry_resource AS resource WHERE batch = sequence");
+        select.push(" AND EXISTS (SELECT 1 FROM telemetry_resource AS resource JOIN telemetry_measurement AS measured");
+        select.push(" ON (measured.batch, measured.resource) = (resource.batch, resource.position) WHERE resource.batch = sequence");
         self.push_resource(&mut select);
+        select.push(" AND measured.first <= ").push_bind(nanoseconds(*self.range.end())).push(" AND measured.last >= ").push_bind(nanoseconds(*self.range.start()));
+        if let Some(trace) = self.trace {
+            select.push(" AND measured.trace = ").push_bind(trace.to_string());
+        }
         select.push(") ORDER BY sequence DESC");
         select
     }
@@ -324,6 +329,11 @@ impl Query {
 impl Selection {
     const fn page<T>(&self, records: Vec<T>) -> Page<T> { Page { since: *self.range.start(), until: *self.range.end(), before: None, omitted: None, records } }
 
+    fn limited_page<T>(&self, total: usize, records: impl Iterator<Item = T>) -> Page<T> {
+        let records = records.take(self.limit.get() as usize).collect::<Vec<_>>();
+        Page { omitted: NonZero::new(total.saturating_sub(records.len()) as u64), ..self.page(records) }
+    }
+
     fn push_records(&self, select: &mut QueryBuilder<Sqlite>, time: &'static str) {
         select.push("JOIN telemetry_resource AS resource ON (resource.batch, resource.position) = (record.batch, record.resource) JOIN telemetry_batch AS batch ON batch.sequence = record.batch");
         select.push(" WHERE batch.received <= ").push_bind(nanoseconds(self.received)).push(" AND record.").push(time).push(" BETWEEN ").push_bind(nanoseconds(*self.range.start()));
@@ -342,7 +352,7 @@ impl Selection {
 
     fn narrow(&self, batch: &mut Batch, received: Timestamp) -> bool {
         let describes = |attributes: &[KeyValue]| self.resource.iter().all(|(attribute, _, value)| text(attributes, attribute) == Some(value));
-        batch.retain(describes, |record| record.narrow(self, received))
+        batch.retain(describes, self, received)
     }
 
     fn overlaps(&self, [start, end]: [Timestamp; 2]) -> bool { start <= *self.range.end() && end >= *self.range.start() }

@@ -54,18 +54,19 @@ macro_rules! signals {
             })+
 
             #[cfg(feature = "storage")]
-            pub(crate) fn groups(&self) -> Vec<(&[KeyValue], Vec<&dyn crate::storage::Record>)> {
+            pub(crate) fn resources(&self, received: Timestamp) -> Vec<crate::storage::ResourceRecord> {
+                let mut positions = 0_u64..;
                 match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
-                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records).map(|record| core::convert::identity::<&dyn crate::storage::Record>(record));
-                    (described(group.resource.as_ref()), records.collect())
+                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records).zip(positions.by_ref());
+                    crate::storage::ResourceRecord::new(described(group.resource.as_ref()), records, received)
                 }).collect()),+ }
             }
 
             #[cfg(feature = "storage")]
-            pub(crate) fn retain(&mut self, describes: impl Fn(&[KeyValue]) -> bool, keep: impl Fn(&mut dyn crate::storage::Record) -> bool) -> bool {
-                use crate::storage::retain;
+            pub(crate) fn retain(&mut self, describes: impl Fn(&[KeyValue]) -> bool, selection: &crate::storage::Selection, received: Timestamp) -> bool {
+                use crate::storage::{Record, retain};
                 match self { $(Self::$signal(request) => retain(&mut request.$groups, |group| {
-                    describes(described(group.resource.as_ref())) && retain(&mut group.$scopes, |scope| retain(&mut scope.$records, |record| keep(record)))
+                    describes(described(group.resource.as_ref())) && retain(&mut group.$scopes, |scope| retain(&mut scope.$records, |record| record.narrow(selection, received)))
                 })),+ }
             }
         }
