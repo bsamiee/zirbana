@@ -10,7 +10,8 @@ use uuid::Uuid;
 use crate::errors::ProviderError;
 use crate::http;
 use crate::provider::{Operation, Progress, Provider};
-use crate::resource::{Location, Scope};
+use crate::resource::Location;
+use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

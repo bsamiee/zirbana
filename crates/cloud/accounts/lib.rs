@@ -27,7 +27,9 @@ pub mod http;
 pub mod incus;
 mod provider;
 mod resource;
+mod supplier;
 
 pub use errors::{Call, ProviderError, Refusal};
-pub use provider::{Operation, Progress, Provider};
-pub use resource::{Adoption, Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, Replay, Resource, Scope, Standing, Submission, Supplier, Unrecorded, is_same};
+pub use provider::{Operation, Progress, Provider, Replay, Submission};
+pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
+pub use supplier::{Resource, Scope, Standing, Supplier};

@@ -1,0 +1,134 @@
+use core::fmt::Debug;
+use core::future::ready;
+
+use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::errors::{ProviderError, Refusal};
+use crate::provider::{Operation, Progress, Provider, Replay, Submission};
+use crate::resource::{Discovery, Location, Lookup, Observation, Owner, Recorded};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Standing {
+    Settled,
+    Underway,
+    Differs,
+    Refused(Refusal),
+}
+
+pub trait Resource: Debug + Send + Sync + Sized + 'static {
+    type Request<'input>: Send;
+    type Change<'input>: Debug + Send + Sync;
+
+    fn compare(found: &Observation<Self>, change: &Self::Change<'_>, provider: Provider) -> Standing;
+
+    #[must_use]
+    fn removal(_: &Observation<Self>) -> Standing { Standing::Differs }
+}
+
+#[async_trait]
+pub trait Scope: Debug + Send + Sync {
+    fn provider(&self) -> Provider;
+
+    fn location(&self) -> &Location;
+
+    async fn account(&self) -> Result<Option<String>, ProviderError>;
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError>;
+}
+
+#[async_trait]
+pub trait Supplier<T: Resource>: Scope {
+    fn list(&self) -> Discovery<'_, T>;
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError>;
+
+    fn replay(&self) -> Replay;
+
+    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError>;
+
+    fn marks(&self) -> bool { true }
+
+    async fn mark(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(self.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider records no owner on it")))
+    }
+
+    async fn apply(&self, found: &Observation<T>, _: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(self.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider has no change for it")))
+    }
+
+    async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+}
+
+impl<T: Resource> dyn Supplier<T> + '_ {
+    pub fn discover(&self) -> Discovery<'_, T> { self.list().try_filter(|found| ready(self.location().contains(self.provider(), &found.location))).boxed() }
+
+    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
+        match self.find(lookup).await? {
+            Some(found) if matches!(lookup, Lookup::Owner(owner) if !found.is_owned_by(owner)) => Err(self.provider().refuse(lookup, Refusal::Foreign)),
+            Some(found) if !self.location().contains(self.provider(), &found.location) => Err(self.provider().refuse(lookup, "it is outside the selected region or zone")),
+            found => Ok(found),
+        }
+    }
+
+    pub async fn require(&self, held: &Recorded) -> Result<Observation<T>, ProviderError> { self.recorded(held).await?.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Absent)) }
+
+    #[must_use]
+    pub fn owns(&self, found: &Observation<T>, owner: Option<Uuid>) -> bool {
+        match (&found.owner, owner) {
+            (Some(mark), Some(owner)) => *mark == Owner::Request(owner),
+            (None, owner) => owner.is_none() || !self.marks(),
+            (Some(_), None) => false,
+        }
+    }
+
+    pub async fn adopt(&self, held: &Recorded) -> Result<Submission, ProviderError> {
+        let owner = self.owner(held)?;
+        let found = self.read(Lookup::Id(&held.identity.id)).await?.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Absent))?;
+        let standing = match &found.owner {
+            _ if !found.is(self.provider(), &held.identity) => Standing::Refused(Refusal::Replaced),
+            Some(mark) if *mark != Owner::Request(owner) => Standing::Refused(Refusal::Foreign),
+            None if self.marks() => Standing::Differs,
+            Some(_) | None => Standing::Settled,
+        };
+        self.submit(held, standing, self.mark(&found, owner)).await
+    }
+
+    pub async fn change(&self, held: &Recorded, change: &T::Change<'_>, request: Uuid) -> Result<Submission, ProviderError> {
+        self.owner(held)?;
+        let found = self.require(held).await?;
+        self.submit(held, T::compare(&found, change, self.provider()), self.apply(&found, change, request)).await
+    }
+
+    pub async fn remove(&self, held: &Recorded, request: Uuid) -> Result<Submission, ProviderError> {
+        self.owner(held)?;
+        match self.recorded(held).await? {
+            Some(found) => self.submit(held, T::removal(&found), self.delete(&found, request)).await,
+            None => Ok(Submission::new(&held.identity.id, None)),
+        }
+    }
+
+    async fn submit(&self, held: &Recorded, standing: Standing, send: impl Future<Output = Result<Option<Operation>, ProviderError>> + Send) -> Result<Submission, ProviderError> {
+        let operation = match standing {
+            Standing::Settled | Standing::Underway => None,
+            Standing::Differs => send.await?,
+            Standing::Refused(refusal) => return Err(self.provider().refuse(&held.identity.id, refusal)),
+        };
+        Ok(Submission::new(&held.identity.id, operation))
+    }
+
+    async fn recorded(&self, held: &Recorded) -> Result<Option<Observation<T>>, ProviderError> {
+        match self.read(Lookup::Id(&held.identity.id)).await? {
+            Some(found) if !found.is(self.provider(), &held.identity) => Err(self.provider().refuse(&held.identity.id, Refusal::Replaced)),
+            Some(found) if !self.owns(&found, held.owner) => Err(self.provider().refuse(&held.identity.id, Refusal::Foreign)),
+            found => Ok(found),
+        }
+    }
+
+    fn owner(&self, held: &Recorded) -> Result<Uuid, ProviderError> { held.owner.ok_or_else(|| self.provider().refuse(&held.identity.id, "changing it needs its recorded owner")) }
+}

@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytesize::{GIB, MIB};
-use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use reqwest::Method;
 use rust_decimal::Decimal;
@@ -14,8 +13,9 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Submission, Supplier};
+use zirbana_accounts::digitalocean::{Answer, Collection, Team, marked, owner_tag};
+use zirbana_accounts::http::stated;
+use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source};
 
@@ -24,11 +24,6 @@ use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Logi
 pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Answer {
-    database: Cluster,
-}
 
 #[derive(Deserialize)]
 pub(crate) struct Cluster {
@@ -42,9 +37,7 @@ pub(crate) struct Cluster {
     region: String,
     status: Option<String>,
     private_network_uuid: Option<String>,
-    #[serde(default)]
     tags: Option<Vec<String>>,
-    #[serde(default)]
     rules: Option<Vec<Rule>>,
     connection: Option<Credentials>,
     private_connection: Option<Credentials>,
@@ -54,31 +47,6 @@ pub(crate) struct Cluster {
 
 impl Cluster {
     pub(crate) fn engine(&self) -> Option<Engine> { [Engine::Postgres, Engine::Valkey].into_iter().find(|engine| slug(*engine) == self.engine) }
-
-    fn observe(self) -> Option<Observation<Server>> {
-        let (id, engine) = (self.id.to_string(), self.engine()?);
-        let connections = [
-            (&self.connection, Role::Primary, false),
-            (&self.private_connection, Role::Primary, true),
-            (&self.standby_connection, Role::Replica, false),
-            (&self.standby_private_connection, Role::Replica, true),
-        ];
-        let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
-        let owner = Owner::among(self.tags.iter().flatten().filter_map(|tag| tag.split_once(':')));
-        let observed = Server {
-            engine,
-            version: self.version,
-            capacity: self.size.zip(self.num_nodes).map(|(size, nodes)| Capacity { size, nodes, storage_bytes: self.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new) }),
-            state: self.status.clone(),
-            role: Role::Primary,
-            network: self.private_network_uuid,
-            sources: self.rules.map(|rules| rules.into_iter().map(Source::from).collect()),
-            endpoints,
-            connection_name: None,
-        };
-        let location = Location { region: Some(self.region), zone: None };
-        Some(Observation { name: Some(self.name), location, ..Observation::new(id.clone(), id, owner, self.status.as_deref() == Some("online"), observed) })
-    }
 }
 
 #[derive(Deserialize)]
@@ -123,89 +91,91 @@ struct Taken {
     size_gigabytes: Option<Decimal>,
 }
 
+#[derive(Deserialize)]
+struct Certificate {
+    certificate: String,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Supplier<Server> for Team {
-    fn list(&self) -> Discovery<'_, Server> { self.client.rows::<Cluster>(["databases"], []).try_filter_map(|cluster| core::future::ready(Ok(cluster.observe()))).boxed() }
+impl Collection for Server {
+    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])] = &[("databases", &[])];
+    const TAGGED: Option<&'static str> = Some("database");
+    const REPLAY: Replay = Replay::Name;
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Server>>, ProviderError> {
-        match lookup {
-            Lookup::Owner(_) => lookup.select(PROVIDER, self.list()).await,
-            Lookup::Id(id) => match cluster(self, id).await? {
-                None => Ok(None),
-                Some(cluster) => cluster.observe().map(Some).ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("the cluster runs another engine"))),
-            },
-        }
+    fn observe(_: &Team, _: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+        let cluster = PROVIDER.decode::<Cluster>(native)?;
+        let connections = [
+            (&cluster.connection, Role::Primary, false),
+            (&cluster.private_connection, Role::Primary, true),
+            (&cluster.standby_connection, Role::Replica, false),
+            (&cluster.standby_private_connection, Role::Replica, true),
+        ];
+        let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
+        let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
+        Ok(cluster.engine().map(|engine| {
+            let observed = Self {
+                engine,
+                version: cluster.version,
+                capacity: cluster.size.zip(cluster.num_nodes).map(|(size, nodes)| Capacity { size, nodes, storage_bytes }),
+                state: cluster.status.clone(),
+                role: Role::Primary,
+                network: cluster.private_network_uuid,
+                sources: cluster.rules.map(|rules| rules.into_iter().map(Source::from).collect()),
+                endpoints,
+                connection_name: None,
+            };
+            let (owner, location) = (marked(cluster.tags.iter().flatten()), Location { region: Some(cluster.region), zone: None });
+            Observation { name: Some(cluster.name), location, ..Observation::new(cluster.id.to_string(), cluster.id.to_string(), owner, cluster.status.as_deref() == Some("online"), observed) }
+        }))
     }
 
-    fn replay(&self) -> Replay { Replay::Name }
-
-    async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let Capacity { size, nodes, storage_bytes } = request.capacity;
         request.administrator.is_none().ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("DigitalOcean issues the administrator")))?;
-        let restored = match request.restore {
-            None => None,
-            Some(Restore::Backup { server, backup }) => Some(json!({ "database_name": server, "backup_created_at": backup })),
-            Some(Restore::Time { server, at }) => Some(json!({ "database_name": server, "backup_created_at": at })),
-        };
-        let stated = [
-            ("version", request.version.map(|version| json!(version))),
-            ("private_network_uuid", request.network.map(|network| json!(network.id))),
-            ("storage_size_mib", storage_bytes.map(|bytes| json!(bytes.get().div_ceil(MIB)))),
-            ("backup_restore", restored),
-            ("rules", (!request.sources.is_empty()).then(|| rules(request.sources)).transpose()?),
-        ];
-        let mut body = json!({ "name": request.name, "engine": slug(request.engine), "size": size, "num_nodes": nodes, "region": self.region()?, "tags": [format!("{}:{owner}", Owner::KEY)] });
-        if let Some(fields) = body.as_object_mut() {
-            fields.extend(stated.into_iter().filter_map(|(field, value)| Some((field.to_owned(), value?))));
-        }
-        self.client.write::<Answer>(Method::POST, ["databases"], &body).await.map(|answer| Submission::new(answer.database.id.to_string(), None))
+        let body = json!({
+            "name": request.name,
+            "engine": slug(request.engine),
+            "version": request.version,
+            "size": size,
+            "num_nodes": nodes,
+            "storage_size_mib": storage_bytes.map(|bytes| bytes.get().div_ceil(MIB)),
+            "region": team.region()?,
+            "private_network_uuid": request.network.map(|network| &network.id),
+            "rules": (!request.sources.is_empty()).then(|| rules(request.sources)).transpose()?,
+            "tags": [owner_tag(owner)],
+            "backup_restore": request.restore.map(|restore| match restore {
+                Restore::Backup { server, backup } => json!({ "database_name": server, "backup_created_at": backup }),
+                Restore::Time { server, at } => json!({ "database_name": server, "backup_created_at": at }),
+            }),
+        });
+        team.post::<Self>(&["databases"], body).await
     }
 
-    async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.tag(&format!("{}:{owner}", Owner::KEY), "database", [found.identity.id.as_str()]).await.map(|()| None)
-    }
-
-    async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (id, kind, body) = match change {
+    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>) -> Result<Option<Operation>, ProviderError> {
+        let (setting, body) = match change {
             Change::Resize(capacity) => {
                 let held = found.observed.capacity.as_ref().and_then(|held| held.storage_bytes);
-                let mut body = json!({ "size": capacity.size, "num_nodes": capacity.nodes });
-                if let (Some(bytes), Some(fields)) = (capacity.storage_bytes.filter(|bytes| Some(*bytes) > held), body.as_object_mut()) {
-                    fields.insert("storage_size_mib".to_owned(), json!(bytes.get().div_ceil(MIB)));
-                }
-                (&found.identity.id, "resize", body)
+                let grown = capacity.storage_bytes.filter(|bytes| Some(*bytes) > held).map(|bytes| bytes.get().div_ceil(MIB));
+                ("resize", json!({ "size": capacity.size, "num_nodes": capacity.nodes, "storage_size_mib": grown }))
             }
-            Change::Admit(sources) => (&found.identity.id, "firewall", json!({ "rules": rules(sources)? })),
+            Change::Admit(sources) => ("firewall", json!({ "rules": rules(sources)? })),
         };
-        self.client.submit(Method::PUT, ["databases", id, kind], Some(&body)).await.map(|()| None)
+        team.client.submit(Method::PUT, ["databases", &found.identity.id, setting], Some(&stated(body))).await.map(|()| None)
     }
-
-    async fn delete(&self, found: &Observation<Server>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["databases", &found.identity.id]).await.map(|()| None) }
 }
 
 #[async_trait]
 impl Access for Team {
     async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
-        #[derive(Deserialize)]
-        struct Authority {
-            ca: Certificate,
-        }
-
-        #[derive(Deserialize)]
-        struct Certificate {
-            certificate: String,
-        }
-
         let id = &server.identity.id;
-        let (found, issuer) = futures::join!(cluster(self, id), self.client.get::<Authority>(["databases", id, "ca"], &[]));
-        let found = found?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-        let access = if private { found.private_connection } else { found.connection };
+        let (found, issuer) = futures::join!(self.client.find::<Answer<Cluster>>(["databases", id]), self.client.get::<Answer<Certificate>>(["databases", id, "ca"], &[]));
+        let cluster = found?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.item;
         let unavailable = || PROVIDER.refuse(id, Refusal::State("the selected connection is not available"));
-        let access = access.ok_or_else(unavailable)?;
+        let access = if private { cluster.private_connection } else { cluster.connection }.ok_or_else(unavailable)?;
         let endpoint = access.endpoint(Role::Primary, private).ok_or_else(unavailable)?;
-        let certificate = STANDARD.decode(issuer?.ca.certificate).map_err(ProviderError::sdk(PROVIDER, "decode the cluster's authority"))?;
+        let certificate = STANDARD.decode(issuer?.item.certificate).map_err(ProviderError::sdk(PROVIDER, "decode the cluster's authority"))?;
         let authority = String::from_utf8(certificate).map_err(ProviderError::sdk(PROVIDER, "decode the cluster's authority"))?;
         Ok(Connection { endpoint, login: access.user.zip(access.password).map(|(user, password)| Login { user, password }), database: access.database, authority: Some(authority) })
     }
@@ -221,8 +191,6 @@ impl Access for Team {
         Ok(taken.into_iter().map(describe).collect())
     }
 }
-
-async fn cluster(team: &Team, id: &str) -> Result<Option<Cluster>, ProviderError> { Ok(team.client.find::<Answer>(["databases", id]).await?.map(|answer| answer.database)) }
 
 fn rules(sources: &BTreeSet<Source>) -> Result<Value, ProviderError> {
     let rule = |source: &Source| match source {

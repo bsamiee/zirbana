@@ -16,9 +16,10 @@ use reqwest::StatusCode;
 
 use crate::errors::ProviderError;
 use crate::provider::{Operation, Progress, Provider};
+use crate::resource::Location;
 #[cfg(feature = "aws-regions")]
 use crate::resource::{Discovery, Observation};
-use crate::resource::{Location, Scope};
+use crate::supplier::Scope;
 
 // --- [MODULES] -------------------------------------------------------------------------
 

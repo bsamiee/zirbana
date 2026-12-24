@@ -21,7 +21,8 @@ use crate::compute_engine;
 use crate::errors::{Answer, ProviderError};
 use crate::http::parse;
 use crate::provider::{Operation, Progress, Provider};
-use crate::resource::{Location, Scope};
+use crate::resource::Location;
+use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
