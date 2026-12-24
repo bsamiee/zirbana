@@ -219,15 +219,12 @@ fn content_type(headers: &HeaderMap) -> Option<&str> { headers.get(CONTENT_TYPE)
 
 impl Shared {
     async fn ingest(&self, batch: Batch) -> Result<(), Refusal> {
-        let retained = self.store.record(&batch, Timestamp::now(), None, &[]).await.map_err(|error| match error {
-            StoreError::TooLarge { .. } => Refusal(StatusCode::PAYLOAD_TOO_LARGE, Code::ResourceExhausted, error.to_string()),
-            error => {
-                tracing::error!(error = %Report::new(error), "Could not store OTLP telemetry");
-                Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, "Could not store OTLP telemetry".to_owned())
-            }
+        let stored = self.store.record(&batch, Timestamp::now(), None, &[]).await.map_err(|error| {
+            tracing::error!(error = %Report::new(error), "Could not store OTLP telemetry");
+            Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, "Could not store OTLP telemetry".to_owned())
         })?;
         self.statistics.accepted.get_or_create(&SignalLabel { signal: batch.signal().into() }).inc_by(batch.record_count() as u64);
-        self.statistics.evicted.inc_by(retained.evicted);
+        self.statistics.evicted.inc_by(stored.evicted);
         Ok(())
     }
 }

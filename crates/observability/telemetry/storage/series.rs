@@ -1,35 +1,30 @@
-use core::fmt;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::BTreeMap;
 
-use futures::TryStreamExt;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use sqlx::QueryBuilder;
 
-use super::database::UnixNanos;
-use super::{Page, Query, StoreError, TelemetryStore, push_metric};
-use crate::metrics::Instrument;
+use super::records::labels;
+use super::{Page, Query, StoreError, TelemetryStore};
+use crate::metrics::{Instrument, points};
+use crate::signals::{Signal, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StoredSeries {
     pub name: String,
     pub unit: String,
     pub instrument: Instrument,
-    #[sqlx(json)]
     pub resource: BTreeMap<String, Value>,
-    #[sqlx(json)]
     pub attributes: BTreeMap<String, Value>,
-    #[sqlx(json)]
     pub samples: Vec<Sample>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Sample {
-    #[serde(deserialize_with = "jiff::fmt::serde::timestamp::nanosecond::required::deserialize")]
     pub at: Timestamp,
     pub value: Option<f64>,
     pub rate: Option<f64>,
@@ -47,44 +42,61 @@ impl fmt::Display for StoredSeries {
 impl TelemetryStore {
     pub async fn series(&self, query: &Query, now: Timestamp) -> Result<Page<StoredSeries>, StoreError> {
         const SAMPLES: i128 = 10_000;
-        #[derive(sqlx::FromRow)]
-        struct Counted {
-            #[sqlx(flatten)]
-            series: StoredSeries,
-            total: u64,
-        }
-        let selection = query.window(now)?;
-        let unread = [("trace", query.trace.is_some()), ("severity", query.severity.is_some()), ("text", query.contains.is_some())].into_iter().find_map(|(name, stated)| stated.then_some(name));
-        unread.map_or(Ok(()), |name| Err(StoreError::Query(format!("a metric series has no {name}"))))?;
-        let length = selection.range.end().duration_since(*selection.range.start()).as_nanos() + 1;
+        let unread = [("trace", query.trace.is_some()), ("severity", query.severity.is_some()), ("contains", query.contains.is_some()), ("before", query.before.is_some())];
+        unread.into_iter().find(|(_, stated)| *stated).map_or(Ok(()), |(name, _)| Err(StoreError::Query(format!("this report has no filter `{name}`"))))?;
+        let [since, until] = query.period(now)?;
+        let length = until.duration_since(since).as_nanos() + 1;
         let step = query.step.map_or(length, |step| step.as_nanos());
         (step > 0 && length / step <= SAMPLES).ok_or_else(|| StoreError::Query(format!("a step divides the period into 1 to {SAMPLES} samples")))?;
-        let Some(readers) = self.database.readers() else { return Ok(selection.page(Vec::new())) };
-        let mut select = QueryBuilder::new("WITH sampled AS (SELECT point.series, point.at, point.value, (point.at - ");
-        select.push_bind(UnixNanos::from(*selection.range.start())).push(") / ").push_bind(i64::try_from(step).unwrap_or(i64::MAX)).push(
-            " AS slot, point.at - lag(point.at) OVER held AS elapsed,
-              CASE series.instrument WHEN 'delta' THEN point.value WHEN 'counter' THEN point.value - iif(point.value < lag(point.value) OVER held, 0, lag(point.value) OVER held) END AS increase
-              FROM telemetry_series AS series JOIN telemetry_point AS point ON point.series = series.id
-              JOIN telemetry_batch AS batch ON batch.sequence = point.batch JOIN telemetry_resource AS resource ON resource.id = series.resource WHERE ",
-        );
-        selection.push_scope(&mut select, ["point.at"; 2]);
-        if let Some(metric) = &query.metric {
-            select.push(" AND ");
-            push_metric(&mut select, metric);
+        let page = self.batches(&Query { signal: Some(Signal::Metrics), step: None, limit: Some(NonZero::<u32>::MAX), ..query.clone() }, now).await?;
+        let mut held = BTreeMap::<_, StoredSeries>::new();
+        for stored in page.records.iter().rev() {
+            for (resource, metric) in stored.batch.metrics() {
+                let resource = labels(resource);
+                for point in points(metric) {
+                    let at = timestamp(point.time_unix_nano).unwrap_or(stored.received);
+                    for reading in point.readings.into_iter().filter(|reading| query.metric.as_ref().is_none_or(|stated| *stated == metric.name || *stated == reading.name)) {
+                        let attributes = labels(point.attributes).into_iter().chain(reading.quantile.map(|quantile| ("quantile".to_owned(), quantile.into()))).collect::<BTreeMap<_, _>>();
+                        let key = (reading.name.to_string(), Value::from_iter(resource.clone()).to_string(), Value::from_iter(attributes.clone()).to_string(), reading.unit, reading.instrument);
+                        let series = held.entry(key).or_insert_with(|| StoredSeries {
+                            name: reading.name.into_owned(),
+                            unit: reading.unit.to_owned(),
+                            instrument: reading.instrument,
+                            resource: resource.clone(),
+                            attributes,
+                            samples: Vec::new(),
+                        });
+                        series.samples.push(Sample { at, value: reading.value, rate: None });
+                    }
+                }
+            }
         }
-        select.push(
-            " WINDOW held AS (PARTITION BY point.series ORDER BY point.at, point.batch, point.position)
-            ), slots AS (
-                SELECT series, max(at) AS at, value, sum(increase) FILTER (WHERE elapsed > 0) * 1e9 / sum(elapsed) FILTER (WHERE elapsed > 0 AND increase IS NOT NULL) AS rate
-                FROM sampled GROUP BY series, slot
-            )
-            SELECT series.name, series.unit, series.instrument, resource.attributes AS resource, series.attributes,
-                   json_group_array(json_object('at', slots.at, 'value', slots.value, 'rate', slots.rate) ORDER BY slots.at) AS samples, count(*) OVER () AS total
-            FROM slots JOIN telemetry_series AS series ON series.id = slots.series JOIN telemetry_resource AS resource ON resource.id = series.resource
-            GROUP BY series.id ORDER BY series.name, resource.attributes, series.attributes LIMIT ",
-        );
-        let rows = select.push_bind(selection.limit.get()).build_query_as::<Counted>().fetch(readers).try_collect::<Vec<_>>().await?;
-        let omitted = rows.first().and_then(|row| NonZero::new(row.total - rows.len() as u64));
-        Ok(Page { omitted, ..selection.page(rows.into_iter().map(|row| row.series).collect()) })
+        let limit = query.limit.map_or(100, NonZero::get) as usize;
+        let omitted = NonZero::new(held.len().saturating_sub(limit) as u64);
+        let slot = |at: Timestamp| at.duration_since(since).as_nanos() / step;
+        let records = held.into_values().take(limit).map(|series| StoredSeries { samples: sampled(series.instrument, series.samples, slot), ..series });
+        Ok(Page { since, until, before: None, omitted, records: records.collect() })
     }
+}
+
+fn sampled(instrument: Instrument, mut samples: Vec<Sample>, slot: impl Fn(Timestamp) -> i128) -> Vec<Sample> {
+    samples.sort_by_key(|sample| sample.at);
+    let earlier = iter::once(None).chain(samples.iter().copied().map(Some));
+    let changes = samples.iter().zip(earlier).map(|(sample, earlier)| {
+        let earlier = earlier.filter(|earlier| earlier.at < sample.at)?;
+        let increase = match instrument {
+            Instrument::Delta => sample.value?,
+            Instrument::Counter => sample.value.zip(earlier.value).map(|(value, earlier)| if value < earlier { value } else { value - earlier })?,
+            Instrument::Gauge | Instrument::UpDownCounter => return None,
+        };
+        Some((increase, sample.at.duration_since(earlier.at).as_secs_f64()))
+    });
+    let changes = samples.iter().copied().zip(changes).collect::<Vec<_>>();
+    let slots = changes.chunk_by(|(left, _), (right, _)| slot(left.at) == slot(right.at));
+    slots
+        .filter_map(|held| {
+            let (increase, elapsed) = held.iter().filter_map(|(_, change)| *change).reduce(|(left, before), (right, after)| (left + right, before + after)).unzip();
+            Some(Sample { rate: increase.zip(elapsed).map(|(increase, elapsed): (f64, f64)| increase / elapsed), ..held.last()?.0 })
+        })
+        .collect()
 }

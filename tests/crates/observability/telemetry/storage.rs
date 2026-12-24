@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::io;
 
 use jiff::Timestamp;
@@ -12,13 +13,12 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::span::{Event, SpanKind};
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
-use prost::Message;
 use tempfile::TempDir;
 use uuid::Uuid;
-use zirbana_telemetry::storage::{ErrorEvent, Query, Retention, RouteComparison, RouteStatistics, StoreError};
+use zirbana_telemetry::storage::{ErrorGroup, Evidence, Query, RouteStatistics, StoreError};
 use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 
-use crate::fixtures::{RETENTION, attribute, gauge};
+use crate::fixtures::{attribute, gauge};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -55,9 +55,9 @@ async fn read_only_history_observes_commits_and_leaves_an_absent_database_absent
     let directory = TempDir::new()?;
     let path = directory.path().join("events.sqlite");
     let at = Timestamp::from_second(24)?;
-    let query = Query { since: Some(Timestamp::from_second(19)?), until: Some(at), ..Query::default() };
+    let query = Query { signal: Some(Signal::Metrics), since: Some(Timestamp::from_second(19)?), until: Some(at), ..Query::default() };
     let absent = TelemetryStore::open_read_only(&path).await?;
-    let empty_page = absent.batches(&query, Some(Signal::Metrics), at).await?;
+    let empty_page = absent.batches(&query, at).await?;
     assert_matches!((empty_page.before, empty_page.records.as_slice()), (None, []));
     assert_matches!(fs_err::read_dir(directory.path())?.next(), None, "reading an absent history created files");
 
@@ -69,7 +69,7 @@ async fn read_only_history_observes_commits_and_leaves_an_absent_database_absent
     let changed = gauge("cart", [(20_000_000_000, 21)]);
     assert_matches!(reader.record(&Batch::Metrics(changed), at, None, &[]).await, Err(StoreError::ReadOnly));
 
-    let committed_page = reader.batches(&query, Some(Signal::Metrics), at).await?;
+    let committed_page = reader.batches(&query, at).await?;
     assert_matches!(committed_page.records.as_slice(), [record] if Some(record.sequence) == retained.sequence && record.received == at && matches!(&record.batch, Batch::Metrics(batch) if *batch == request));
     Ok(())
 }
@@ -83,9 +83,8 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     let unrelated = gauge("mail", [(20_000_000_000, 21)]);
     let mut newer = gauge("ship", [(20_000_000_000, 34)]);
     newer.resource_metrics.first_mut().and_then(|metric| metric.resource.as_mut()).ok_or_else(|| io::Error::other("missing resource on fixture"))?.attributes.push(attribute("host.name", "cart"));
-    let keep = Retention { bytes: u64::try_from(changed.encoded_len() + newer.encoded_len())?.try_into()?, ..RETENTION };
     let history = TelemetryStore::open(&path).await?;
-    history.retain(Signal::Metrics, keep, Timestamp::from_second(30)?).await?;
+    history.retain(Signal::Metrics, Duration::from_secs(60), Timestamp::from_second(30)?).await?;
     let identity = Some(Uuid::from_u128(31));
     let at = Timestamp::from_second;
     let original = history.record(&Batch::Metrics(first.clone()), at(30)?, identity, &[]).await?;
@@ -98,36 +97,33 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     assert!(current.sequence > mail.sequence && mail.sequence > original.sequence);
     let arrival = at(34)?;
     let shipped = history.record(&Batch::Metrics(newer.clone()), arrival, None, &[]).await?;
-    assert_eq!(shipped.evicted, 1);
+    assert_eq!(shipped.evicted, 0);
+    assert_eq!(history.retain(Signal::Metrics, Duration::from_secs(1), arrival).await?, 1);
+    history.retain(Signal::Metrics, Duration::from_secs(60), arrival).await?;
     drop(history);
 
     let reopened = TelemetryStore::open(&path).await?;
     let time = at(20)?;
-    let filter = Query { since: Some(time), until: Some(time), limit: Some(NonZero::<u32>::MIN), ..Query::default() };
-    let first_page = reopened.batches(&filter, Some(Signal::Metrics), arrival).await?;
+    let filter = Query { signal: Some(Signal::Metrics), since: Some(time), until: Some(time), limit: Some(NonZero::<u32>::MIN), ..Query::default() };
+    let first_page = reopened.batches(&filter, arrival).await?;
     assert_eq!((first_page.since, first_page.until, first_page.before), (time, time, shipped.sequence));
     assert_matches!(first_page.records.as_slice(), [record] if record.received == arrival && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == newer));
     let filter = Query { before: first_page.before, ..filter };
-    let earlier = reopened.batches(&filter, Some(Signal::Metrics), arrival).await?;
+    let earlier = reopened.batches(&filter, arrival).await?;
     assert_matches!(reopened.latencies(&filter, arrival).await, Err(StoreError::Query(_)));
     let remaining = gauge("cart", [(20_000_000_000, 13)]);
     assert_eq!(earlier.before, None);
     assert_matches!(earlier.records.as_slice(), [record] if Some(record.sequence) == current.sequence && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == remaining));
 
     let selected = Query { before: None, service: Some("cart".to_owned()), ..filter.clone() };
-    let cart_page = reopened.batches(&selected, Some(Signal::Metrics), arrival).await?;
+    let cart_page = reopened.batches(&selected, arrival).await?;
     assert_matches!(cart_page.records.as_slice(), [record] if Some(record.sequence) == current.sequence);
 
     let later = at(95)?;
-    let oversized = gauge("cart", [(20_000_000_000, 55); 16]);
-    let bytes = oversized.encoded_len();
-    assert_matches!(reopened.record(&Batch::Metrics(oversized), later, identity, &[]).await, Err(StoreError::TooLarge { bytes: found, limit }) if found == bytes && limit == keep.bytes.get());
-    let survivors = reopened.batches(&Query { limit: None, before: None, ..filter }, Some(Signal::Metrics), arrival).await?;
-    assert_matches!(survivors.records.as_slice(), [ship, cart] if [Some(ship.sequence), Some(cart.sequence)] == [shipped.sequence, current.sequence]);
     let refreshed = reopened.record(&Batch::Metrics(changed), later, None, &[]).await?;
     assert_eq!(refreshed.evicted, 2);
     assert!(refreshed.sequence > shipped.sequence);
-    let refreshed_page = reopened.batches(&selected, Some(Signal::Metrics), later).await?;
+    let refreshed_page = reopened.batches(&selected, later).await?;
     assert_matches!(refreshed_page.records.as_slice(), [record] if Some(record.sequence) == refreshed.sequence && record.received == later);
     Ok(())
 }
@@ -162,9 +158,9 @@ async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measureme
     let selected_trace = spans(vec![span]);
 
     let query = Query { since: Some(at(20)?), until: Some(at(22)?), service: Some("cart".to_owned()), trace: Some(hex::encode(trace_id)), ..Query::default() };
-    let as_of_logs = history.batches(&query, None, at(23)?).await?;
+    let as_of_logs = history.batches(&query, at(23)?).await?;
     assert_matches!(as_of_logs.records.as_slice(), [record] if Some(record.sequence) == recorded_logs.sequence && matches!(&record.batch, Batch::Logs(matched_logs) if *matched_logs == selected_logs));
-    let later = history.batches(&query, None, at(24)?).await?;
+    let later = history.batches(&query, at(24)?).await?;
     assert_matches!(later.records.as_slice(), [trace_record, log_record]
         if (Some(trace_record.sequence), Some(log_record.sequence)) == (recorded_trace.sequence, recorded_logs.sequence)
         && matches!((&trace_record.batch, &log_record.batch), (Batch::Traces(matched_trace), Batch::Logs(matched_logs)) if (matched_trace, matched_logs) == (&selected_trace, &selected_logs)));
@@ -184,17 +180,22 @@ async fn latencies_count_each_request_once_and_compare_deployments_within_a_hund
 
     let latencies = async |deployment: &str| store.latencies(&Query { deployment: Some(deployment.to_owned()), since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, now).await;
     let before = latencies("before").await?;
-    let [RouteStatistics { route, latency, .. }] = before.records.as_slice() else { return Err(io::Error::other(format!("expected one route, found {:?}", before.records)).into()) };
-    assert_eq!((route.endpoint.as_deref(), route.method.as_deref(), latency.requests, latency.failed), (Some("/cart"), Some("GET"), 100, 10));
+    let [RouteStatistics { route, method, latency: Some(latency), .. }] = before.records.as_slice() else {
+        return Err(io::Error::other(format!("expected one route, found {:?}", before.records)).into());
+    };
+    assert_eq!((route.as_deref(), method.as_deref(), latency.requests, latency.failed), (Some("/cart"), Some("GET"), 100, 10));
     for (measured, millis) in [(latency.p50_ns, 50), (latency.p95_ns, 95), (latency.p99_ns, 99)] {
         let exact = millis * 1_000_000;
         assert!((exact..=exact + exact / 100).contains(&measured), "{measured} for {exact}");
     }
-    let after = Query { deployment: Some("after".to_owned()), since: Some(Timestamp::UNIX_EPOCH), ..Query::default() };
-    let comparison = store.compare(&after, "before", now).await?;
-    let [RouteComparison { current: Some(current), baseline: Some(baseline), .. }] = comparison.records.as_slice() else { return Err(io::Error::other("expected one compared route").into()) };
+    let after = Query { deployment: Some("after".to_owned()), baseline: Some("before".to_owned()), since: Some(Timestamp::UNIX_EPOCH), ..Query::default() };
+    let comparison = store.latencies(&after, now).await?;
+    let [RouteStatistics { latency: Some(current), baseline: Some(baseline), change: Some(change), .. }] = comparison.records.as_slice() else {
+        return Err(io::Error::other("expected one compared route").into());
+    };
     assert_eq!((*baseline, current.requests, current.failed), (*latency, 100, 0));
-    assert!((94_000_000..=97_000_000).contains(&(current.p95_ns - baseline.p95_ns)), "{current:?}");
+    assert!((94_000_000..=97_000_000).contains(&change.p95_ns), "{current:?}");
+    assert!((change.error_rate + 0.1).abs() < 1.0e-9, "{change:?}");
     Ok(())
 }
 
@@ -215,17 +216,22 @@ async fn errors_group_exceptions_and_return_the_newest_failures_with_their_recor
 
     let query = Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() };
     let page = store.errors(&query, now).await?;
-    let [ErrorEvent::Exception(group), ErrorEvent::ErrorLog { log, .. }, ErrorEvent::FailedSpan { span, resource: described, .. }] = page.records.as_slice() else {
+    let [
+        group @ ErrorGroup { evidence: Evidence::Exception, .. },
+        ErrorGroup { evidence: Evidence::ErrorLog { log }, .. },
+        ErrorGroup { evidence: Evidence::FailedSpan { span }, resource: described, .. },
+    ] = page.records.as_slice()
+    else {
         return Err(io::Error::other(format!("unexpected failures {:?}", page.records)).into());
     };
-    assert_eq!((group.origin.kind.as_deref(), group.origin.function.as_deref(), group.span_events, group.log_records), (Some("Declined"), Some("charge"), 1, 1));
+    assert_eq!((group.exception.kind.as_deref(), group.exception.function.as_deref(), group.span_events, group.log_records), (Some("Declined"), Some("charge"), 1, 1));
     assert_eq!((group.first, group.last), (Timestamp::from_second(21)?, Timestamp::from_second(30)?));
-    assert_eq!((group.message.as_deref(), group.first_deployment.as_deref()), (Some("no funds"), Some("first")));
-    assert_eq!((&**log, &**span, described.as_slice()), (&refused, &timeout, resource("first").as_slice()));
+    assert_eq!((group.exception.message.as_deref(), group.first_deployment.as_deref()), (Some("no funds"), Some("first")));
+    assert_eq!((&**log, &**span, described.get("deployment.id")), (&refused, &timeout, Some(&"first".into())));
 
     let newest = store.errors(&Query { limit: Some(NonZero::<u32>::MIN), ..query.clone() }, now).await?;
-    assert_matches!((newest.records.as_slice(), newest.omitted.map(NonZero::get)), ([ErrorEvent::Exception(_)], Some(2)));
+    assert_matches!((newest.records.as_slice(), newest.omitted.map(NonZero::get)), ([ErrorGroup { evidence: Evidence::Exception, .. }], Some(2)));
     let traced = store.errors(&Query { trace: Some(hex::encode(&declined.trace_id)), ..query }, now).await?;
-    assert_matches!(traced.records.as_slice(), [ErrorEvent::Exception(raised)] if raised.log_records == 0);
+    assert_matches!(traced.records.as_slice(), [ErrorGroup { evidence: Evidence::Exception, log_records: 0, .. }]);
     Ok(())
 }

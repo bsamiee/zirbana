@@ -3,31 +3,25 @@ use core::time::Duration;
 use jiff::Timestamp;
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use zirbana_telemetry::storage::UnixNanos;
 
-use super::{MonitoringStore, StoreError};
+use super::{MonitoringStore, Queued, StoreError};
 use crate::alerts::{Alert, AlertIdentity};
 use crate::errors::InvalidSetting;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notification {
-    #[serde(skip)]
-    pub sequence: i64,
-    #[serde(skip)]
-    pub destination: String,
     pub delivery: String,
-    #[sqlx(json)]
     pub alert: AlertIdentity,
     pub firing: bool,
-    #[sqlx(try_from = "UnixNanos")]
+    #[serde(deserialize_with = "jiff::fmt::serde::timestamp::nanosecond::required::deserialize")]
     pub since: Timestamp,
-    #[sqlx(try_from = "UnixNanos")]
+    #[serde(deserialize_with = "jiff::fmt::serde::timestamp::nanosecond::required::deserialize")]
     pub through: Timestamp,
-    #[sqlx(json)]
     pub evidence: serde_json::Value,
 }
 
@@ -70,18 +64,20 @@ impl MonitoringStore {
 
             UPDATE monitoring_alert SET firing = FALSE, since = ?2 WHERE firing AND through < ?2 - ?4;
 
-            INSERT INTO monitoring_notification (alert, destination, firing, since, through, evidence)
-            SELECT alert.identity, receiver.destination, alert.firing, alert.since, alert.through, alert.evidence
+            INSERT INTO delivery (topic, destination, item)
+            SELECT 'alerts', receiver.destination, json_object(
+                'delivery', lower(hex(randomblob(16))), 'alert', json(identity), 'firing', json(iif(firing, 'true', 'false')), 'since', since, 'through', through, 'evidence', json(evidence)
+            )
             FROM (
                 SELECT entry.value -> 'identity' AS alert, destination.value AS destination FROM json_each(?1) AS entry CROSS JOIN json_each(?3) AS destination
                 UNION
-                SELECT alert, destination FROM monitoring_notification
-            ) AS receiver JOIN monitoring_alert AS alert ON alert.identity = receiver.alert
-            WHERE alert.firing <> ifnull((
-                SELECT told.firing FROM monitoring_notification AS told WHERE (told.alert, told.destination) = (receiver.alert, receiver.destination) ORDER BY told.sequence DESC LIMIT 1
+                SELECT item -> 'alert', destination FROM delivery WHERE topic = 'alerts'
+            ) AS receiver JOIN monitoring_alert ON identity = receiver.alert
+            WHERE firing <> ifnull((
+                SELECT item ->> 'firing' FROM delivery WHERE (topic, destination, item -> 'alert') = ('alerts', receiver.destination, identity) ORDER BY sequence DESC LIMIT 1
             ), FALSE);
 
-            DELETE FROM monitoring_alert WHERE NOT firing AND through < ?2 - ?4 AND identity NOT IN (SELECT alert FROM monitoring_notification);
+            DELETE FROM monitoring_alert WHERE NOT firing AND through < ?2 - ?4 AND identity NOT IN (SELECT item -> 'alert' FROM delivery WHERE topic = 'alerts');
             ",
         )
         .bind(Json(alerts.into_iter().collect::<Vec<_>>()))
@@ -93,49 +89,27 @@ impl MonitoringStore {
         Ok(transaction.commit().await?)
     }
 
-    pub async fn pending(&self, destination: Option<&str>) -> Result<Vec<Notification>, StoreError> {
-        let Some(readers) = self.database.readers() else { return Ok(Vec::new()) };
-        let pending = sqlx::query_as(
-            "
-            SELECT sequence, destination, delivery, alert, firing, since, through, evidence
-            FROM monitoring_notification WHERE NOT acknowledged AND destination = ifnull(?, destination) ORDER BY sequence
-            ",
-        );
-        Ok(pending.bind(destination).fetch_all(readers).await?)
-    }
+    pub async fn pending(&self, destination: Option<&str>) -> Result<Vec<Queued<Notification>>, StoreError> { self.database.pending("alerts", destination).await }
 
-    pub async fn acknowledge(&self, notification: &Notification) -> Result<(), StoreError> {
-        let mut transaction = self.database.writer()?.begin().await?;
-        sqlx::query(
-            "
-            UPDATE monitoring_notification SET acknowledged = TRUE WHERE sequence = ?1;
-            DELETE FROM monitoring_notification AS told WHERE told.acknowledged AND EXISTS (
-                SELECT 1 FROM monitoring_notification AS later
-                WHERE (later.alert, later.destination) = (told.alert, told.destination) AND later.sequence >= told.sequence AND later.acknowledged AND NOT later.firing
-            );
-            ",
-        )
-        .bind(notification.sequence)
-        .execute(&mut *transaction)
-        .await?;
-        Ok(transaction.commit().await?)
-    }
+    pub async fn acknowledge(&self, notification: &Queued<Notification>) -> Result<(), StoreError> { self.database.settle(notification.sequence).await }
 
     pub async fn deliver(&self, destination: &str, webhook: &Webhook) -> Result<Deliveries, StoreError> {
         let mut deliveries = Deliveries::default();
         for notification in self.pending(Some(destination)).await? {
-            if deliveries.failures.iter().any(|(alert, _)| *alert == notification.alert) {
+            if deliveries.failures.iter().any(|(alert, _)| *alert == notification.item.alert) {
                 continue;
             }
-            match webhook.send(&notification).await {
+            match webhook.send(&notification.item).await {
                 Ok(()) => {
                     self.acknowledge(&notification).await?;
                     deliveries.accepted += 1;
                 }
-                Err(error @ WebhookError::Status(_)) => deliveries.failures.push((notification.alert, error)),
-                Err(error @ WebhookError::Transport(_)) => {
-                    deliveries.failures.push((notification.alert, error));
-                    break;
+                Err(error) => {
+                    let is_unreachable = matches!(error, WebhookError::Transport(_));
+                    deliveries.failures.push((notification.item.alert, error));
+                    if is_unreachable {
+                        break;
+                    }
                 }
             }
         }

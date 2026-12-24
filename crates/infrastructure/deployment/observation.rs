@@ -39,8 +39,6 @@ pub enum Failure {
     Export(#[from] DeliveryError),
     #[error("the collector refused {} records of {}: {}", _0.records, _0.signal, _0.reason)]
     Refused(RefusedBatch),
-    #[error("{0} batches expired before the collector accepted them")]
-    Lost(u64),
     #[error("the collector has yet to accept every batch")]
     PartialExport,
 }
@@ -75,8 +73,8 @@ pub async fn publish(run: &mut Run, report: &Collection, document: &Document, ta
         let destination = report.subject();
         store.record(&report.batch(), Timestamp::now(), None, otlp.then_some(destination.as_str()).as_slice()).await?;
         if otlp {
-            let Export { failures, refused, lost, .. } = deliver(&store, document, target, &destination).await?;
-            let failures = failures.into_iter().map(|ExportFailure { error, .. }| error.into()).chain(refused.into_iter().map(Failure::Refused)).chain((lost > 0).then_some(Failure::Lost(lost)));
+            let Export { failures, refused, .. } = deliver(&store, document, target, &destination).await?;
+            let failures = failures.into_iter().map(|ExportFailure { error, .. }| error.into()).chain(refused.into_iter().map(Failure::Refused));
             DeploymentError::all(failures.map(DeploymentError::from))?;
         }
         Ok(())

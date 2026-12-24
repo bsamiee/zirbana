@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
 
@@ -20,10 +21,10 @@ use tokio::time::timeout;
 use tonic_types::Status;
 use zirbana_telemetry::prometheus::{Scrape, scrape};
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::storage::{Query, Retention};
+use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpReceiver, Signal, TelemetryStore};
 
-use crate::fixtures::{DEADLINE, OPENMETRICS, PROTOBUF, RETENTION, attribute, gauge};
+use crate::fixtures::{DEADLINE, OPENMETRICS, PROTOBUF, attribute, gauge};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -36,7 +37,7 @@ const PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
 async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evictions() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
     let history = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
-    history.retain(Signal::Metrics, Retention { batches: NonZero::<u32>::MIN, ..RETENTION }, Timestamp::now()).await?;
+    history.retain(Signal::Metrics, Duration::ZERO, Timestamp::now()).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let base = format!("http://{}", listener.local_addr()?);
     let (shutdown, closed) = oneshot::channel::<()>();
@@ -127,7 +128,7 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
                     && point.bucket_counts.iter().sum::<u64>() == 3
                     && point.sum.is_some_and(|sum| sum.is_finite() && sum >= 0.0)));
 
-        let report = history.batches(&Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, Some(Signal::Metrics), Timestamp::now()).await?;
+        let report = history.batches(&Query { signal: Some(Signal::Metrics), since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, Timestamp::now()).await?;
         assert_matches!(report.records.as_slice(), [record] if matches!(&record.batch, Batch::Metrics(stored) if *stored == latest));
         Ok::<_, Box<dyn Error>>(())
     };

@@ -66,8 +66,8 @@ impl fmt::Display for Import<'_> {
                 }
             })
         })?;
-        self.exported.iter().try_for_each(|Export { accepted, pending, lost, refused, failures, .. }| {
-            writeln!(out, "Collector accepted {accepted} batches and refused {}, with {pending} pending and {lost} lost", refused.len())?;
+        self.exported.iter().try_for_each(|Export { accepted, pending, refused, failures, .. }| {
+            writeln!(out, "Collector accepted {accepted} batches and refused {}, with {pending} pending", refused.len())?;
             refused.iter().try_for_each(|batch| writeln!(out, "  {} batch {} refused · {}", batch.signal, batch.sequence, batch.reason))?;
             failures.iter().try_for_each(|failure| writeln!(out, "  {} waiting · {}", failure.signal, Report::new(&failure.error)))
         })

@@ -1,23 +1,24 @@
 use core::num::NonZero;
-use core::ops::RangeInclusive;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use futures::TryStreamExt;
+use flate2::Compression;
+use flate2::bufread::{ZlibDecoder, ZlibEncoder};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry::trace::TraceId;
 use serde::{Deserialize, Serialize};
+use sqlx::sqlite::SqliteRow;
 use sqlx::types::{Json, Text};
-use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
-use strum::VariantArray;
+use sqlx::{AssertSqlSafe, FromRow, Row, SqliteConnection};
 use uuid::Uuid;
 
-pub use self::database::{Database, UnixNanos};
-pub use self::exceptions::{ErrorEvent, ExceptionGroup, ExceptionOrigin};
+pub use self::database::{Database, Queued, UnixNanos};
+pub use self::errors::{ErrorGroup, Evidence, Exception};
 #[cfg(feature = "export")]
 pub use self::exports::{Export, ExportFailure, RefusedBatch};
-pub use self::latency::{Latency, Route, RouteChange, RouteComparison, RouteStatistics};
+pub use self::latency::{Latency, LatencyChange, RouteStatistics};
 pub(crate) use self::records::{Record, Rows};
 pub use self::series::{Sample, StoredSeries};
 use crate::signals::{Batch, Encoding, Signal};
@@ -25,12 +26,20 @@ use crate::signals::{Batch, Encoding, Signal};
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod database;
-mod exceptions;
+mod errors;
 #[cfg(feature = "export")]
 mod exports;
 mod latency;
 mod records;
 mod series;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const RECORD: [(&str, &str); 3] = [
+    ("trace", "trace = ?1 ->> 'trace'"),
+    ("severity", "severity >= ?3"),
+    ("contains", r#"record.id IN (SELECT rowid FROM telemetry_text WHERE telemetry_text MATCH ('"' || replace(?1 ->> 'contains', '"', '""') || '"*'))"#),
+];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,31 +48,18 @@ pub struct TelemetryStore {
     database: Database,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Retention {
-    pub age: Duration,
-    pub batches: NonZero<u32>,
-    pub bytes: NonZero<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct SignalRetention {
-    pub signal: Signal,
-    #[serde(flatten)]
-    pub limits: Retention,
-    pub held_batches: u64,
-    pub held_bytes: u64,
-}
-
 #[derive(Debug, Default, Serialize)]
 pub struct WriteResult {
     pub sequence: Option<i64>,
     pub evicted: u64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Query {
+    pub signal: Option<Signal>,
+    #[serde(serialize_with = "jiff::fmt::serde::timestamp::nanosecond::optional::serialize")]
     pub since: Option<Timestamp>,
+    #[serde(serialize_with = "jiff::fmt::serde::timestamp::nanosecond::optional::serialize")]
     pub until: Option<Timestamp>,
     pub namespace: Option<String>,
     pub environment: Option<String>,
@@ -80,7 +76,7 @@ pub struct Query {
     pub limit: Option<NonZero<u32>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, strum::Display, strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Severity {
@@ -97,10 +93,7 @@ pub enum Severity {
 #[strum(serialize_all = "lowercase")]
 pub enum QueryKind {
     #[default]
-    All,
-    Logs,
-    Metrics,
-    Traces,
+    Batches,
     Errors,
     Series,
     Services,
@@ -110,10 +103,9 @@ pub enum QueryKind {
 #[serde(untagged)]
 pub enum QueryResult {
     Batches(Page<StoredBatch>),
-    Errors(Page<ErrorEvent>),
+    Errors(Page<ErrorGroup>),
     Series(Page<StoredSeries>),
     Services(Page<RouteStatistics>),
-    Comparison(Page<RouteComparison>),
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +126,16 @@ pub struct StoredBatch {
     pub traces: BTreeSet<String>,
 }
 
+impl FromRow<'_, SqliteRow> for StoredBatch {
+    fn from_row(row: &SqliteRow) -> sqlx::Result<Self> {
+        let Json(records) = row.try_get::<Json<Vec<(u64, Option<String>)>>, _>("records")?;
+        let (positions, traces) = records.into_iter().unzip::<_, _, BTreeSet<_>, Vec<_>>();
+        let (mut batch, mut position) = (stored_batch(row)?, 0..);
+        batch.retain(|| position.next().is_some_and(|position| positions.contains(&position)));
+        Ok(Self { sequence: row.try_get("sequence")?, received: row.try_get::<UnixNanos, _>("received")?.into(), batch, traces: traces.into_iter().flatten().collect() })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, sqlx::FromRow)]
 pub struct ServiceIdentity {
     pub namespace: Option<String>,
@@ -141,14 +143,6 @@ pub struct ServiceIdentity {
     #[sqlx(rename = "service")]
     pub name: Option<String>,
     pub environment: Option<String>,
-}
-
-struct Selection<'query> {
-    query: &'query Query,
-    range: RangeInclusive<Timestamp>,
-    received: Timestamp,
-    trace: Option<TraceId>,
-    limit: NonZero<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -161,18 +155,12 @@ pub enum StoreError {
     Query(String),
     #[error("query the observation store")]
     Database(#[from] sqlx::Error),
-    #[error("telemetry batch is {bytes} bytes, exceeding the retained payload limit of {limit}")]
-    TooLarge { bytes: usize, limit: u64 },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl TelemetryStore {
-    pub async fn open(path: &Path) -> Result<Self, StoreError> {
-        let database = Database::open(path, include_str!("storage.sql")).await?;
-        sqlx::query("INSERT OR IGNORE INTO telemetry_retention (signal) SELECT value FROM json_each(?)").bind(Json(Signal::VARIANTS)).execute(database.writer()?).await?;
-        Ok(Self { database })
-    }
+    pub async fn open(path: &Path) -> Result<Self, StoreError> { Ok(Self { database: Database::open(path, include_str!("storage.sql")).await? }) }
 
     pub async fn open_read_only(path: &Path) -> Result<Self, StoreError> { Ok(Self { database: Database::open_read_only(path, include_str!("storage.sql")).await? }) }
 }
@@ -180,52 +168,31 @@ impl TelemetryStore {
 // --- [RETENTION]
 
 impl TelemetryStore {
-    pub async fn retention(&self) -> Result<Vec<SignalRetention>, StoreError> {
-        let Some(readers) = self.database.readers() else { return Ok(Vec::new()) };
-        let rows = sqlx::query_as::<_, (Text<Signal>, u64, u32, u64, u64, u64)>("SELECT signal, age, batches, bytes, held_batches, held_bytes FROM telemetry_retention ORDER BY signal").fetch(readers);
-        let rows = rows.map_ok(|(Text(signal), age, batches, bytes, held_batches, held_bytes)| SignalRetention {
-            signal,
-            limits: Retention { age: Duration::from_nanos(age), batches: NonZero::new(batches).unwrap_or(NonZero::<u32>::MIN), bytes: NonZero::new(bytes).unwrap_or(NonZero::<u64>::MIN) },
-            held_batches,
-            held_bytes,
-        });
-        Ok(rows.try_collect().await?)
-    }
+    pub async fn retention(&self) -> Result<BTreeMap<String, Duration>, StoreError> { self.database.retention().await }
 
-    pub async fn retain(&self, signal: Signal, Retention { age, batches, bytes }: Retention, now: Timestamp) -> Result<u64, StoreError> {
-        let mut transaction = self.database.writer()?.begin().await?;
-        sqlx::query("UPDATE telemetry_retention SET age = ?, batches = ?, bytes = ? WHERE signal = ?")
-            .bind(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX))
-            .bind(batches.get())
-            .bind(i64::try_from(bytes.get()).unwrap_or(i64::MAX))
-            .bind(Text(signal))
-            .execute(&mut *transaction)
-            .await?;
-        let evicted = evict(&mut transaction, now).await?;
-        transaction.commit().await?;
-        Ok(evicted)
+    pub async fn retain(&self, signal: Signal, age: Duration, now: Timestamp) -> Result<u64, StoreError> {
+        self.database.retain(signal.into(), age).await?;
+        evict(&mut *self.database.writer()?.acquire().await?, now).await
     }
 }
 
 async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<u64, StoreError> {
-    let mut evicted = 0;
-    loop {
-        let removed = sqlx::query(
-            "
-            DELETE FROM telemetry_batch WHERE sequence IN (
-                SELECT (SELECT min(batch.sequence) FROM telemetry_batch AS batch WHERE batch.signal = retention.signal)
-                FROM telemetry_retention AS retention WHERE held_batches > batches OR held_bytes > bytes
-                UNION ALL
-                SELECT batch.sequence
-                FROM telemetry_retention AS retention CROSS JOIN telemetry_batch AS batch ON batch.signal = retention.signal AND batch.received < ? - retention.age
-            )
-            ",
-        );
-        match removed.bind(UnixNanos::from(now)).execute(&mut *connection).await?.rows_affected() {
-            0 => break Ok(evicted),
-            removed => evicted += removed,
-        }
-    }
+    let expired = sqlx::query(
+        "
+        DELETE FROM telemetry_batch WHERE sequence IN (
+            SELECT sequence FROM retention CROSS JOIN telemetry_batch AS batch ON signal = subject AND received < ?1 - age
+            WHERE NOT EXISTS (SELECT 1 FROM delivery WHERE topic = 'telemetry' AND item = json_array(signal, batch.sequence) AND NOT settled)
+                AND NOT EXISTS (
+                    SELECT 1 FROM telemetry_record AS record JOIN telemetry_error AS error ON error.record = record.id
+                    WHERE record.batch = batch.sequence AND at = (SELECT min(at) FROM telemetry_error WHERE identity = error.identity)
+                        AND ?1 - age <= (SELECT max(at) FROM telemetry_error WHERE identity = error.identity)
+                )
+        )
+        ",
+    );
+    let evicted = expired.bind(UnixNanos::from(now)).execute(&mut *connection).await?.rows_affected();
+    sqlx::query("INSERT INTO telemetry_text (telemetry_text, rank) SELECT 'merge', 64 * ?1 WHERE ?1 > 0").bind(i64::try_from(evicted).unwrap_or(i64::MAX)).execute(connection).await?;
+    Ok(evicted)
 }
 
 // --- [WRITES]
@@ -233,53 +200,47 @@ async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<u64,
 impl TelemetryStore {
     pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>, destinations: &[&str]) -> Result<WriteResult, StoreError> {
         let writer = self.database.writer()?;
-        let rows = Rows::new(batch, received);
-        let Some([first, last]) = rows.range() else { return Ok(WriteResult::default()) };
-        let (signal, identity, at) = (batch.signal(), identity.map(Text), UnixNanos::from(received));
-        let payload = batch.encode(Encoding::Protobuf).map_err(|source| sqlx::Error::Encode(source.into()))?;
+        if batch.is_empty() {
+            return Ok(WriteResult::default());
+        }
+        let encoded = |source: serde_json::Error| sqlx::Error::Encode(source.into());
+        let (plain, rows) = (batch.encode(Encoding::Protobuf).map_err(encoded)?, serde_json::to_string(&Rows::new(batch, received)).map_err(encoded)?);
+        let mut payload = Vec::new();
+        ZlibEncoder::new(plain.as_slice(), Compression::default()).read_to_end(&mut payload).map_err(sqlx::Error::Io)?;
+        let (signal, identity) = (Text(batch.signal()), identity.map(Text));
         let mut transaction = writer.begin().await?;
-        sqlx::query(
+        let evicted = evict(&mut transaction, received).await?;
+        sqlx::query("DELETE FROM telemetry_batch WHERE (signal, identity) = (?, ?) AND payload <> ?").bind(signal).bind(identity).bind(&payload).execute(&mut *transaction).await?;
+        let sequence = sqlx::query_scalar::<_, i64>(
             "
-            DELETE FROM telemetry_batch
-            WHERE (signal, identity) = (?1, ?2) AND (payload <> ?3 OR received < ?4 - (SELECT age FROM telemetry_retention WHERE signal = ?1))
+            INSERT INTO telemetry_batch (signal, identity, payload, received, first, last)
+            SELECT ?1, ?2, ?3, ?4, min(value ->> 'first'), max(value ->> 'last') FROM json_each(?5, '$.records') WHERE TRUE
+            ON CONFLICT DO NOTHING RETURNING sequence
             ",
         )
-        .bind(Text(signal))
+        .bind(signal)
         .bind(identity)
-        .bind(&payload)
-        .bind(at)
-        .execute(&mut *transaction)
+        .bind(payload)
+        .bind(UnixNanos::from(received))
+        .bind(&rows)
+        .fetch_optional(&mut *transaction)
         .await?;
-        let limit = sqlx::query_scalar::<_, u64>("SELECT bytes FROM telemetry_retention WHERE signal = ?").bind(Text(signal)).fetch_one(&mut *transaction).await?;
-        (payload.len() as u64 <= limit).ok_or(StoreError::TooLarge { bytes: payload.len(), limit })?;
-        let sequence =
-            sqlx::query_scalar::<_, i64>("INSERT INTO telemetry_batch (signal, identity, received, first, last, payload) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING sequence")
-                .bind(Text(signal))
-                .bind(identity)
-                .bind(at)
-                .bind(first)
-                .bind(last)
-                .bind(payload)
-                .fetch_optional(&mut *transaction)
-                .await?;
         if let Some(sequence) = sequence {
-            sqlx::query(records::INSERT).bind(sequence).bind(Json(rows)).execute(&mut *transaction).await?;
+            sqlx::query(records::INSERT).bind(sequence).bind(rows).execute(&mut *transaction).await?;
         }
         sqlx::query(
             "
-            INSERT OR IGNORE INTO telemetry_export (batch, destination, signal)
-            SELECT batch.sequence, destination.value, batch.signal
-            FROM telemetry_batch AS batch CROSS JOIN json_each(?1) AS destination
-            WHERE batch.sequence = ifnull(?2, (SELECT sequence FROM telemetry_batch WHERE (signal, identity) = (?3, ?4)))
+            INSERT OR IGNORE INTO delivery (topic, destination, item)
+            SELECT 'telemetry', value, json_array(signal, sequence)
+            FROM telemetry_batch CROSS JOIN json_each(?) WHERE sequence = ? OR (signal, identity) = (?, ?)
             ",
         )
         .bind(Json(destinations))
         .bind(sequence)
-        .bind(Text(signal))
+        .bind(signal)
         .bind(identity)
         .execute(&mut *transaction)
         .await?;
-        let evicted = evict(&mut transaction, received).await?;
         transaction.commit().await?;
         Ok(WriteResult { sequence, evicted })
     }
@@ -289,110 +250,92 @@ impl TelemetryStore {
 
 impl TelemetryStore {
     pub async fn search(&self, kind: QueryKind, query: &Query, now: Timestamp) -> Result<QueryResult, StoreError> {
-        let batches = async |signal| self.batches(query, signal, now).await.map(QueryResult::Batches);
-        match (kind, &query.baseline) {
-            (QueryKind::Services, Some(baseline)) => self.compare(query, baseline, now).await.map(QueryResult::Comparison),
-            (_, Some(_)) => Err(StoreError::Query("a baseline deployment compares services alone".to_owned())),
-            (QueryKind::Services, None) => self.latencies(query, now).await.map(QueryResult::Services),
-            (QueryKind::Errors, None) => self.errors(query, now).await.map(QueryResult::Errors),
-            (QueryKind::Series, None) => self.series(query, now).await.map(QueryResult::Series),
-            (QueryKind::All, None) => batches(None).await,
-            (QueryKind::Logs, None) => batches(Some(Signal::Logs)).await,
-            (QueryKind::Metrics, None) => batches(Some(Signal::Metrics)).await,
-            (QueryKind::Traces, None) => batches(Some(Signal::Traces)).await,
-        }
+        Ok(match kind {
+            QueryKind::Batches => QueryResult::Batches(self.batches(query, now).await?),
+            QueryKind::Errors => QueryResult::Errors(self.errors(query, now).await?),
+            QueryKind::Series => QueryResult::Series(self.series(query, now).await?),
+            QueryKind::Services => QueryResult::Services(self.latencies(query, now).await?),
+        })
     }
 
-    pub async fn batches(&self, query: &Query, signal: Option<Signal>, now: Timestamp) -> Result<Page<StoredBatch>, StoreError> {
-        let selection = query.selection(now)?;
-        let Some(readers) = self.database.readers() else { return Ok(selection.page(Vec::new())) };
-        let size = selection.limit.get() as usize;
-        let mut select = QueryBuilder::new("WITH matched AS NOT MATERIALIZED (SELECT record.batch, record.position, record.trace FROM telemetry_record AS record ");
-        selection.push(&mut select, ["record.first", "record.last"]);
-        select.push(" AND batch.first <= ").push_bind(UnixNanos::from(*selection.range.end())).push(" AND batch.last >= ").push_bind(UnixNanos::from(*selection.range.start()));
-        select.push(" AND record.batch < ").push_bind(query.before.unwrap_or(i64::MAX));
-        if let Some(signal) = signal {
-            select.push(" AND batch.signal = ").push_bind(Text(signal));
-        }
-        select.push("), page AS MATERIALIZED (SELECT DISTINCT batch FROM matched ORDER BY batch DESC LIMIT ").push_bind(i64::from(selection.limit.get()) + 1);
-        select.push(
-            ") SELECT batch.sequence, batch.received, batch.signal, batch.payload,
-                      (SELECT json_group_array(json_array(matched.position, matched.trace)) FROM matched WHERE matched.batch = page.batch) AS records
-               FROM page JOIN telemetry_batch AS batch ON batch.sequence = page.batch ORDER BY batch.sequence DESC",
+    pub async fn batches(&self, query: &Query, now: Timestamp) -> Result<Page<StoredBatch>, StoreError> {
+        let page = self.page::<StoredBatch>(
+            query,
+            now,
+            "SELECT record.batch, position, trace FROM telemetry_record AS record",
+            "record.first <= ?1 ->> 'until' AND record.last >= ?1 ->> 'since' AND telemetry_batch.first <= ?1 ->> 'until' AND telemetry_batch.last >= ?1 ->> 'since'",
+            &[&RECORD, &[("signal", "signal = ?1 ->> 'signal'"), ("before", "record.batch < ?1 ->> 'before'"), ("metric", "?1 ->> 'metric' IN (metric, metric || '_count', metric || '_sum')")]],
+            "newest AS MATERIALIZED (SELECT DISTINCT batch FROM selected ORDER BY batch DESC LIMIT 1 + ?1 ->> 'limit')
+             SELECT sequence, received, signal, payload, count(*) OVER () AS total,
+                    (SELECT json_group_array(json_array(position, trace)) FROM selected WHERE selected.batch = newest.batch) AS records
+             FROM newest JOIN telemetry_batch ON sequence = newest.batch ORDER BY sequence DESC",
         );
-        let mut records = select
-            .build_query_as::<(i64, UnixNanos, Text<Signal>, Vec<u8>, Json<Vec<(u64, Option<String>)>>)>()
-            .fetch(readers)
-            .and_then(async |(sequence, received, Text(kind), payload, Json(held))| {
-                let mut batch = Batch::decode(kind, Encoding::Protobuf, &payload).map_err(sqlx::Error::Decode)?;
-                let (positions, traces) = held.into_iter().unzip::<_, _, BTreeSet<_>, Vec<_>>();
-                let mut position = 0..;
-                batch.retain(|| position.next().is_some_and(|position| positions.contains(&position)));
-                Ok(StoredBatch { sequence, received: received.into(), batch, traces: traces.into_iter().flatten().collect() })
-            })
-            .try_collect::<Vec<_>>()
-            .await?;
-        let has_more = records.len() > size;
-        records.truncate(size);
-        Ok(Page { before: records.last().filter(|_| has_more).map(|record| record.sequence), ..selection.page(records) })
+        let page = page.await?;
+        Ok(Page { before: page.omitted.and(page.records.last()).map(|record| record.sequence), omitted: None, ..page })
     }
+
+    async fn payloads(&self, sequences: impl IntoIterator<Item = i64>) -> Result<BTreeMap<i64, Batch>, StoreError> {
+        let held = sqlx::query("SELECT sequence, signal, payload FROM telemetry_batch WHERE sequence IN (SELECT value FROM json_each(?))").bind(Json(sequences.into_iter().collect::<Vec<_>>()));
+        Ok(held.fetch_all(&self.database.readers).await?.iter().map(|row| Ok((row.try_get("sequence")?, stored_batch(row)?))).collect::<sqlx::Result<_>>()?)
+    }
+
+    async fn page<Answer: for<'row> FromRow<'row, SqliteRow>>(
+        &self,
+        query: &Query,
+        now: Timestamp,
+        source: &str,
+        period: &str,
+        filters: &[&[(&str, &str)]],
+        answer: &str,
+    ) -> Result<Page<Answer>, StoreError> {
+        const COMMON: [(&str, &str); 8] = [
+            ("since", "TRUE"),
+            ("until", "TRUE"),
+            ("limit", "TRUE"),
+            ("namespace", "namespace = ?1 ->> 'namespace'"),
+            ("environment", "environment = ?1 ->> 'environment'"),
+            ("service", "service = ?1 ->> 'service'"),
+            ("host", "host = ?1 ->> 'host'"),
+            ("deployment", "deployment IN (?1 ->> 'deployment', ?1 ->> 'baseline')"),
+        ];
+        let [since, until] = query.period(now)?;
+        let trace = query.trace.as_deref().map(|text| {
+            let trace = TraceId::from_hex(text).ok().filter(|trace| text.len() == 32 && *trace != TraceId::INVALID);
+            trace.map(|trace| trace.to_string()).ok_or_else(|| StoreError::Query(format!("`{text}` is no OpenTelemetry trace ID of 32 hexadecimal characters")))
+        });
+        let query = Query { since: Some(since), until: Some(until), trace: trace.transpose()?, limit: query.limit.or(NonZero::new(100)), ..query.clone() };
+        let filters = filters.iter().copied().chain([COMMON.as_slice()]).flatten().copied().collect::<BTreeMap<_, _>>();
+        let stated = serde_json::to_value(&query).map_err(|error| sqlx::Error::Encode(error.into()))?;
+        let stated = stated.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null()).map(|(name, _)| {
+            let filter = filters.get(name.as_str()).ok_or_else(|| StoreError::Query(format!("this report has no filter `{name}`")))?;
+            Ok(format!(" AND {filter}"))
+        });
+        let stated = stated.collect::<Result<String, StoreError>>()?;
+        let sql = format!(
+            "WITH selected AS NOT MATERIALIZED (
+                 {source} JOIN telemetry_batch ON telemetry_batch.sequence = record.batch JOIN telemetry_resource ON telemetry_resource.id = resource
+                 WHERE received <= ?2 AND {period}{stated}
+             ), {answer} LIMIT ?1 ->> 'limit'"
+        );
+        let severity = query.severity.map(|severity| severity as i32);
+        let rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(query)).bind(UnixNanos::from(now)).bind(severity).fetch_all(&self.database.readers).await?;
+        let total = rows.first().map_or(Ok(0), |row| row.try_get::<u64, _>("total"))?;
+        let records = rows.iter().map(Answer::from_row).collect::<Result<Vec<_>, _>>()?;
+        Ok(Page { since, until, before: None, omitted: NonZero::new(total - records.len() as u64), records })
+    }
+}
+
+fn stored_batch(row: &SqliteRow) -> sqlx::Result<Batch> {
+    let Text(signal) = row.try_get("signal")?;
+    let mut payload = Vec::new();
+    ZlibDecoder::new(row.try_get::<&[u8], _>("payload")?).read_to_end(&mut payload)?;
+    Batch::decode(signal, Encoding::Protobuf, &payload).map_err(sqlx::Error::Decode)
 }
 
 impl Query {
-    fn window(&self, now: Timestamp) -> Result<Selection<'_>, StoreError> {
-        self.before.map_or_else(|| self.selection(now), |cursor| Err(StoreError::Query(format!("batch cursor {cursor} applies only to raw batches"))))
-    }
-
-    fn selection(&self, now: Timestamp) -> Result<Selection<'_>, StoreError> {
+    fn period(&self, now: Timestamp) -> Result<[Timestamp; 2], StoreError> {
         let until = self.until.unwrap_or(now);
         let since = self.since.unwrap_or_else(|| until.saturating_sub(SignedDuration::from_hours(1)).unwrap_or(Timestamp::MIN));
-        (since <= until).ok_or_else(|| StoreError::Query(format!("start {since} is later than end {until}")))?;
-        let trace = self.trace.as_deref().map(|text| {
-            let trace = TraceId::from_hex(text).ok().filter(|trace| text.len() == 32 && *trace != TraceId::INVALID);
-            trace.ok_or_else(|| StoreError::Query(format!("`{text}` is no OpenTelemetry trace ID of 32 hexadecimal characters")))
-        });
-        Ok(Selection { query: self, range: since..=until, received: now, trace: trace.transpose()?, limit: self.limit.unwrap_or(const { NonZero::new(100).unwrap() }) })
+        (since <= until).then(|| [since, until].map(|at| UnixNanos::from(at).into())).ok_or_else(|| StoreError::Query(format!("start {since} is later than end {until}")))
     }
 }
-
-impl Selection<'_> {
-    const fn page<T>(&self, records: Vec<T>) -> Page<T> { Page { since: *self.range.start(), until: *self.range.end(), before: None, omitted: None, records } }
-
-    fn limited_page<T>(&self, total: usize, records: impl Iterator<Item = T>) -> Page<T> {
-        let records = records.take(self.limit.get() as usize).collect::<Vec<_>>();
-        Page { omitted: NonZero::new(total.saturating_sub(records.len()) as u64), ..self.page(records) }
-    }
-
-    fn push(&self, select: &mut QueryBuilder<Sqlite>, time: [&'static str; 2]) {
-        select.push("JOIN telemetry_batch AS batch ON batch.sequence = record.batch JOIN telemetry_resource AS resource ON resource.id = record.resource WHERE ");
-        self.push_scope(select, time);
-        if let Some(trace) = self.trace {
-            select.push(" AND record.trace = ").push_bind(trace.to_string());
-        }
-        if let Some(severity) = self.query.severity {
-            select.push(" AND record.severity >= ").push_bind(severity as i32);
-        }
-        if let Some(text) = &self.query.contains {
-            select.push(" AND record.id IN (SELECT rowid FROM telemetry_text WHERE telemetry_text MATCH ").push_bind(format!("\"{}\"*", text.replace('"', "\"\""))).push(")");
-        }
-        if let Some(metric) = &self.query.metric {
-            select.push(" AND (record.batch, record.position) IN (SELECT point.batch, point.position FROM telemetry_point AS point JOIN telemetry_series AS series ON series.id = point.series WHERE ");
-            push_metric(select, metric);
-            select.push(")");
-        }
-    }
-
-    fn push_scope(&self, select: &mut QueryBuilder<Sqlite>, [first, last]: [&'static str; 2]) {
-        let Query { namespace, environment, service, host, deployment, .. } = self.query;
-        select.push("batch.received <= ").push_bind(UnixNanos::from(self.received));
-        select.push(" AND ").push(first).push(" <= ").push_bind(UnixNanos::from(*self.range.end()));
-        select.push(" AND ").push(last).push(" >= ").push_bind(UnixNanos::from(*self.range.start()));
-        [("namespace", namespace), ("environment", environment), ("service", service), ("host", host), ("deployment", deployment)].into_iter().for_each(|(column, stated)| {
-            stated.iter().for_each(|value| {
-                select.push(" AND resource.").push(column).push(" = ").push_bind(value.clone());
-            });
-        });
-    }
-}
-
-fn push_metric(select: &mut QueryBuilder<Sqlite>, metric: &str) { select.push("series.name IN (SELECT ").push_bind(metric.to_owned()).push(r#" || value FROM json_each('["", "_count", "_sum"]'))"#); }

@@ -25,7 +25,7 @@ async fn an_alert_change_queues_one_notification_until_it_is_acknowledged() -> R
     writer.record_alerts(alert(true, "still firing"), &["oncall"], Timestamp::from_second(25)?).await?;
     let pending = reader.pending(Some("oncall")).await?;
     let [notification] = pending.as_slice() else { return Err(format!("expected one committed notification, found {pending:?}").into()) };
-    assert_eq!((&notification.alert, notification.firing, &notification.evidence), (&identity, true, &"first".into()));
+    assert_eq!((&notification.item.alert, notification.item.firing, &notification.item.evidence), (&identity, true, &"first".into()));
     assert_matches!(reader.record_alerts(alert(false, "resolved"), &["oncall"], Timestamp::from_second(26)?).await, Err(StoreError::ReadOnly));
     assert_matches!(reader.acknowledge(notification).await, Err(StoreError::ReadOnly));
     assert_eq!(reader.pending(None).await?, pending);

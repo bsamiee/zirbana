@@ -56,7 +56,7 @@ receive = [
     "tokio/time",
     "tonic/router",
 ]
-storage = ["dep:fs-err", "dep:futures", "dep:hex", "dep:sqlx", "dep:uuid", "fs-err/tokio"]
+storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:uuid", "fs-err/tokio"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
@@ -66,7 +66,6 @@ axum = { workspace = true, features = ["http1", "http2", "json", "query", "tokio
 backon = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
-futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
 hex = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }

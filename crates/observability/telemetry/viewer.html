@@ -65,18 +65,18 @@
 
   function row(record) {
     const detail = document.createElement('details');
-    const { service, batch, sequence, received, evidence, at, last, latest_trace } = record;
+    const { service, batch, sequence, received, latency, last, latest_trace } = record;
     const subject = [record.namespace, service, record.method, record.route].filter(Boolean).join(' ');
     const traces = record.traces ?? (latest_trace ? [latest_trace] : []);
     const ms = nanos => (nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 });
-    const comparison = 'baseline' in record;
+    const evidence = record.span ? 'failed span' : record.log ? 'error log' : 'exception';
     const sample = record.samples?.at(-1);
     const p95 = side => side ? `p95 ${ms(side.p95_ns)} ms` : 'no requests';
     const title = batch ? `#${sequence} · ${batch.signal} · ${received}`
-      : evidence ? [record.kind ?? record.span?.name ?? record.log?.eventName, at ?? last, evidence].filter(Boolean).join(' · ')
+      : last ? [record.kind ?? record.span?.name ?? record.log?.eventName, last, evidence].filter(Boolean).join(' · ')
       : sample ? [record.name, ...Object.entries(record.attributes).map(([name, value]) => `${name}=${value}`), `${sample.value ?? 'no value'} ${record.unit}`, sample.at].join(' · ')
-      : comparison ? `${subject || 'Unknown service'} · ${p95(record.current)} · baseline ${p95(record.baseline)}`
-      : `${subject || 'Unknown service'} · ${record.requests} requests · ${record.failed} failed · p95 ${ms(record.p95_ns)} ms`;
+      : record.baseline || !latency ? `${subject || 'Unknown service'} · ${p95(latency)} · baseline ${p95(record.baseline)}`
+      : `${subject || 'Unknown service'} · ${latency.requests} requests · ${latency.failed} failed · ${p95(latency)}`;
     detail.append(element('summary', title), element('pre', JSON.stringify(batch?.data ?? record, null, 2)));
     for (const trace of traces) {
       const open = element('button', `Open trace ${trace.slice(0, 8)}`);
@@ -108,7 +108,9 @@
       return;
     }
     if (view !== 'compare') values.delete('baseline');
-    if (view === 'series') for (const name of ['trace', 'severity', 'contains']) values.delete(name);
+    const report = { compare: 'services', services: 'services', errors: 'errors', series: 'series' }[view] ?? 'batches';
+    for (const name of { batches: ['step'], series: ['trace', 'severity', 'contains'] }[report] ?? ['metric', 'step']) values.delete(name);
+    if (report === 'batches' && view !== 'all') values.set('signal', view);
     const query = new URLSearchParams();
     for (const [name, value] of values) {
       if (value.trim()) query.set(name, ['since', 'until'].includes(name) ? new Date(value).toISOString() : value.trim());
@@ -117,7 +119,7 @@
       for (const field of ['since', 'until', 'before']) query.set(field, page[field]);
     }
     try {
-      const response = await fetch(`query/${view === 'compare' ? 'services' : view}?${query}`, { signal: pending.signal });
+      const response = await fetch(`query/${report}?${query}`, { signal: pending.signal });
       if (!response.ok) throw new Error(await response.text());
       const loaded = await response.json();
       if (pending.signal.aborted) return;

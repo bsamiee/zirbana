@@ -10525,7 +10525,6 @@ dependencies = [
  "backon",
  "flate2",
  "fs-err",
- "futures",
  "hex",
  "http-body-util",
  "httpdate",

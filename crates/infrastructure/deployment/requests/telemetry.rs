@@ -3,9 +3,9 @@ use core::fmt;
 use core::num::NonZero;
 use core::pin::pin;
 use core::str::FromStr;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use bytesize::ByteSize;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};
 use futures::StreamExt;
 use futures::future::OptionFuture;
@@ -19,13 +19,13 @@ use serde_with::{DisplayFromStr, serde_as};
 use strum::VariantArray;
 use url::Url;
 use zirbana::names::Name;
-use zirbana::quantities::{Duration, Size};
+use zirbana::quantities::Duration;
 use zirbana::reference::LOCAL;
 use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::probes::{Check, HttpRequest, Target};
 use zirbana_monitoring::storage::Webhook;
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
-use zirbana_telemetry::storage::{self, QueryKind, Severity, SignalRetention};
+use zirbana_telemetry::storage::{self, QueryKind, Severity};
 use zirbana_telemetry::{Signal, TelemetryStore};
 
 use super::{HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
@@ -142,6 +142,10 @@ pub struct Query {
     #[schemars(schema_with = "word_schema::<QueryKind>")]
     #[serde(default)]
     pub kind: QueryKind,
+    #[arg(long, value_parser = words::<Signal>(), help = "Signal of the batches")]
+    #[serde(default)]
+    #[schemars(schema_with = "word_schema::<Signal>", description = "Signal of the batches")]
+    pub signal: Option<Signal>,
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
     #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
@@ -198,8 +202,9 @@ impl Request for Query {
     const ABOUT: &'static str = "Read retained OpenTelemetry evidence or project a service or error report";
 
     async fn answer(self, run: &mut Run, client: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
-        let Self { kind, history, since, until, namespace, environment, service, host, deployment, trace, severity, contains, metric, step, before, limit, baseline } = self;
+        let Self { kind, signal, history, since, until, namespace, environment, service, host, deployment, trace, severity, contains, metric, step, before, limit, baseline } = self;
         let filter = storage::Query {
+            signal,
             since: since.map(|moment| moment.0),
             until: until.map(|moment| moment.0),
             namespace,
@@ -373,34 +378,20 @@ pub struct Retention {
     #[serde(default)]
     #[schemars(schema_with = "word_schema::<Signal>", description = "Signal whose limits change")]
     pub signal: Option<Signal>,
-    #[arg(long, requires = "signal", help = "Keep batches of the signal received within this period")]
+    #[arg(long, requires = "signal", help = "Keep batches of the signal received within this period, and longer while a delivery or a recurring exception needs them")]
     #[schemars(description = "Keep batches of the signal received within this period")]
     pub age: Option<Duration>,
-    #[arg(long, requires = "signal", help = "Largest number of batches kept of the signal")]
-    #[schemars(description = "Largest number of batches kept of the signal")]
-    pub batches: Option<NonZero<u32>>,
-    #[arg(long, requires = "signal", help = "Most OTLP payload bytes kept of the signal")]
-    #[schemars(description = "Most OTLP payload bytes kept of the signal")]
-    pub bytes: Option<Size>,
     #[arg(long, help = "Keep probe checks started within this period, which bounds the window of an objective")]
     #[schemars(description = "Keep probe checks started within this period, which bounds the window of an objective")]
     pub checks: Option<Duration>,
 }
 
 #[derive(Debug, Serialize)]
-struct RetentionReport {
-    signals: Vec<SignalRetention>,
-    checks: Option<core::time::Duration>,
-}
+#[serde(transparent)]
+struct RetentionReport(BTreeMap<String, core::time::Duration>);
 
 impl fmt::Display for RetentionReport {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let duration = |value| SpanPrinter::new().unsigned_duration_to_string(&value);
-        self.signals.iter().try_for_each(|SignalRetention { signal, limits, held_batches, held_bytes }| {
-            writeln!(out, "{signal} · {} · {held_batches} of {} batches · {} of {}", duration(limits.age), limits.batches, ByteSize(*held_bytes), ByteSize(limits.bytes.get()))
-        })?;
-        self.checks.iter().try_for_each(|age| writeln!(out, "checks · {}", duration(*age)))
-    }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(subject, age)| writeln!(out, "{subject} · {}", SpanPrinter::new().unsigned_duration_to_string(age))) }
 }
 
 impl Request for Retention {
@@ -408,21 +399,18 @@ impl Request for Retention {
     const ABOUT: &'static str = "Show or change how long the observation history keeps each signal and probe checks";
 
     async fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
-        let Self { history, signal, age, batches, bytes, checks } = self;
-        (signal.is_some() || (age.is_none() && batches.is_none() && bytes.is_none())).ok_or_else(|| InvalidSetting { setting: "signal", reason: "names the signal whose limits change".to_owned() })?;
+        let Self { history, signal, age, checks } = self;
+        (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
         let path = observation::history_path(host, history);
         run.bounded(async || {
-            let (telemetry, monitoring) = (TelemetryStore::open(&path).await?, MonitoringStore::open(&path).await?);
-            let held = telemetry.retention().await?;
-            if let Some(SignalRetention { signal, limits, .. }) = held.into_iter().find(|held| Some(held.signal) == signal) {
-                let limits = storage::Retention { age: age.map_or(limits.age, Into::into), batches: batches.unwrap_or(limits.batches), bytes: bytes.map_or(limits.bytes, |size| size.0) };
-                telemetry.retain(signal, limits, Timestamp::now()).await?;
+            let telemetry = TelemetryStore::open(&path).await?;
+            if let (Some(signal), Some(age)) = (signal, age) {
+                telemetry.retain(signal, age.into(), Timestamp::now()).await?;
             }
             if let Some(period) = checks {
-                monitoring.retain(period.into()).await?;
+                MonitoringStore::open(&path).await?.retain(period.into()).await?;
             }
-            let report = RetentionReport { signals: telemetry.retention().await?, checks: monitoring.retention().await? };
-            reply.send(&report)
+            reply.send(&RetentionReport(telemetry.retention().await?))
         })
         .await
     }
