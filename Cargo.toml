@@ -507,8 +507,9 @@ lto = "thin"
 
 [profile.dist]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 strip = "symbols"
+lto = "fat"
 codegen-units = 1
 overflow-checks = true
 panic = "abort"
