@@ -42,18 +42,8 @@ impl PrivatePath {
 
     #[must_use]
     pub fn address(&self, addresses: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
-        let mut accepted = addresses.into_iter().filter(|&address| self.accepts_address(self.destination, address));
-        let first = accepted.next()?;
-        match self.observed {
-            Some(prior) if prior == first => Some(first),
-            preferred => match accepted.try_fold(Some(first), |unique, address| match preferred {
-                Some(prior) if address == prior => core::ops::ControlFlow::Break(prior),
-                _ => core::ops::ControlFlow::Continue(unique.filter(|&candidate| candidate == address)),
-            }) {
-                core::ops::ControlFlow::Break(address) => Some(address),
-                core::ops::ControlFlow::Continue(unique) => unique,
-            },
-        }
+        let accepted = addresses.into_iter().filter(|&address| self.accepts_address(self.destination, address)).collect::<BTreeSet<_>>();
+        self.observed.filter(|observed| accepted.contains(observed)).or_else(|| accepted.into_iter().exactly_one().ok())
     }
 
     fn accepts_address(&self, subnet: IpNet, address: IpAddr) -> bool {

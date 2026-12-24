@@ -54,7 +54,7 @@ pub(super) struct Program<'model> {
 }
 
 impl<'model> Program<'model> {
-    pub(super) fn new(model: Model<'model>, members: &[&Eligible<'model>]) -> Self {
+    pub(super) fn new(model: Model<'model>, members: &[Eligible<'model>]) -> Self {
         let mut problem = Problem::new(OptimizationDirection::Minimize);
         let slots = members.iter().flat_map(|eligible| {
             let demand = eligible.demand;
@@ -74,7 +74,7 @@ impl<'model> Program<'model> {
         let objectives = [self.retention(), self.separation(), self.slots.iter().map(|slot| (slot.present, -1.0)).collect()];
         let (solution, termination) = optimize(self.problem, objectives, expense, options).map_err(|error| match error {
             PlanError::Solver(microlp::Error::Infeasible) => {
-                let workloads = self.slots.iter().map(|slot| slot.demand.workload.clone()).dedup().try_into_nonempty_iter();
+                let workloads = self.slots.iter().filter(|slot| slot.least < slot.demand.copies).map(|slot| slot.demand.workload.clone()).dedup().try_into_nonempty_iter();
                 workloads.map_or(error, |workloads| PlanError::Conflicts(NEVec::new(PlacementConflict::Joint(workloads.collect()))))
             }
             error => error,
@@ -94,7 +94,7 @@ impl<'model> Program<'model> {
     fn connect(&mut self) {
         let Self { model, problem, slots } = self;
         let placed = grouped::<_, _, Vec<_>>(slots.iter().map(|slot| (&slot.demand.workload, [slot])));
-        for (edge, targets) in model.workloads.constraints().filter_map(|edge| Some((edge, placed.get(&edge.target)?))) {
+        for (edge, targets) in model.workloads.prerequisites.iter().filter_map(|edge| Some((edge, placed.get(&edge.target)?))) {
             let reached = |source| targets.iter().filter(|slot| model.reachable(source, slot.machine, edge.private)).map(|slot| slot.present).collect_vec();
             placed.get(&edge.workload).into_iter().flatten().for_each(|slot| implies(problem, slot.present, reached(slot.machine)));
             model.workloads.held.get(&edge.workload).into_iter().flat_map(Demand::hosts).for_each(|(source, _)| {

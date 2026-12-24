@@ -122,18 +122,7 @@ pub fn major(engine: ServiceEngine) -> NonZero<u16> {
 #[must_use]
 #[expect(clippy::expect_used, reason = "`main` and each category's kebab-case word are lowercase words joined by one `-`, all `Name` admits")]
 pub fn instance(category: ServiceKind) -> Name {
-    let word = match category {
-        ServiceKind::RelationalDatabase => "main".to_owned(),
-        ServiceKind::ObjectStorage
-        | ServiceKind::Cache
-        | ServiceKind::KeyValue
-        | ServiceKind::Queue
-        | ServiceKind::Stream
-        | ServiceKind::Identity
-        | ServiceKind::ReverseProxy
-        | ServiceKind::Process
-        | ServiceKind::SecretStore => category.to_string(),
-    };
+    let word = if category == ServiceKind::RelationalDatabase { "main".to_owned() } else { category.to_string() };
     Name::try_new(word).expect("a category's word")
 }
 

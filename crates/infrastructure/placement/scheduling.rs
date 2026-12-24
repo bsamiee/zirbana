@@ -64,7 +64,7 @@ pub struct Schedule {
 impl Schedule {
     pub fn eligibility(&self, workload: &Address) -> Result<BTreeMap<Id<{ Kind::Machine }>, Result<RangeInclusive<usize>, PlacementConflict>>, PlanError> {
         let attempt = self.attempt(self.change.clone())?;
-        let choice = self.model(&attempt.workloads).choices().remove(workload);
+        let choice = attempt.workloads.requested.get(workload).map(|demand| self.model(&attempt.workloads).choice(demand));
         let hosts = choice.into_iter().flat_map(|choice| {
             let omitted = choice.omitted.into_iter().filter_map(|(_, conflict)| Some((Id::try_from(conflict.machine()?.clone()).ok()?, Err(conflict))));
             omitted.chain(choice.active.into_iter().map(|(machine, copies)| (machine.clone(), Ok(copies)))).collect_vec()
