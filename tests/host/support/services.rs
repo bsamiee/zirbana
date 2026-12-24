@@ -62,7 +62,7 @@ impl LocalServices {
         let document = Definition::from_json(document.to_string().as_bytes()).map_err(|error| io::Error::other(format!("{error:?}")))?.into_document();
         let host = Host { started: Timestamp::now(), ..self.host.clone() };
         let applied = Box::pin(rollout::apply(&Run::new("apply", host.started).with_parallel(NonZero::new(2)), &document, &Target::Local, &host)).await?;
-        applied.failures.into_iter().map(|(_, failure)| failure).next().map_or(Ok(()), |failure: DeploymentError| Err(failure.into()))
+        applied.outcome.failures.into_iter().next().map_or(Ok(()), |failure: DeploymentError| Err(failure.into()))
     }
 
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {

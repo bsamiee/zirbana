@@ -16,7 +16,7 @@ use zirbana_postgres::databases::{ChangeTarget, DatabaseRefusal, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::{DatabaseSpec, Endpoints, Server};
+use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError, Server};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
@@ -150,7 +150,7 @@ pub(super) async fn reconcile(
     desired: &[DatabaseRequest<'_>],
     draining: &BTreeSet<String>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
+) -> Result<(BTreeSet<String>, Vec<(Option<String>, DeploymentError)>), DeploymentError> {
     let ServiceTarget { stored, .. } = target;
     let server = target.postgres()?;
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
@@ -158,14 +158,14 @@ pub(super) async fn reconcile(
     let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded };
     let observed = match server.observe(&spec, &passwords(stored.instance)).await {
         Ok(observed) => observed,
-        Err(failures) => return Ok((BTreeSet::new(), vec![failures.into()])),
+        Err(failures) => return Ok((BTreeSet::new(), vec![(None, failures.into())])),
     };
     let (work, unread) = queues::review(&server, (desired, &recorded), stored.instance, &observed, draining).await;
     let logins = logins.iter().cloned().chain(queues::retained_logins(&work, &observed)).collect::<Vec<_>>();
     let spec = ServerSpec { logins: &logins, ..spec };
     let (plan, failed) = match server.plan(&spec, &observed).await {
         Ok(planned) => planned,
-        Err(refusals) => return Ok((BTreeSet::new(), vec![refused(&refusals, stored.name, desired).into()])),
+        Err(refusals) => return Ok((BTreeSet::new(), vec![(None, refused(&refusals, stored.name, desired).into())])),
     };
     let plan = plan.without(&spec, |database| unread.contains_key(database));
     before(&plan.created()).await?;
@@ -175,5 +175,14 @@ pub(super) async fn reconcile(
         applying.filter_map(async |outcome| outcome.err()).collect::<Vec<_>>().await
     };
     let (created, unapplied) = server.apply(&plan, &|role| stored.instance.share_secret(role, Generated::Password), queues).await;
-    Ok((created, failed.into_values().map(DeploymentError::from).chain(unread.into_values()).chain(unapplied).collect()))
+    let failed = failed.into_iter().map(|(database, error)| (Some(database), error.into()));
+    let unread = unread.into_iter().map(|(database, error)| (Some(database.to_owned()), error));
+    Ok((created, failed.chain(unread).chain(unapplied.into_iter().map(|error| (concerned(&error), error))).collect()))
+}
+
+fn concerned(error: &DeploymentError) -> Option<String> {
+    match error {
+        DeploymentError::Queues { database, .. } | DeploymentError::Postgres(PostgresError::SchemaApply { database, .. }) => Some(database.clone()),
+        _ => None,
+    }
 }

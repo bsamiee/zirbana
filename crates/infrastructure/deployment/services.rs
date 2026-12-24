@@ -6,7 +6,7 @@ use std::sync::Arc;
 use enum_dispatch::enum_dispatch;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
@@ -17,6 +17,7 @@ use zirbana::container::Container;
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, Project};
@@ -138,6 +139,13 @@ struct ServicePlan<'definition> {
     requests: Vec<ShareRequest<'definition>>,
 }
 
+impl ServicePlan<'_> {
+    fn concerned(&self, database: Option<&str>) -> Address {
+        let share = self.source.shares.iter().find(|share| Some(share.native_name.as_str()) == database);
+        share.map_or_else(|| self.source.address(), |share| share.owner.clone())
+    }
+}
+
 pub(crate) struct Services<'definition> {
     pub(crate) project: &'definition Project,
     bound: NonZero<usize>,
@@ -153,7 +161,7 @@ impl<'definition> Services<'definition> {
         postgres: &'definition BTreeMap<String, Setting>,
         bound: NonZero<usize>,
         inputs: &SchemaInputs,
-    ) -> Result<Self, DeploymentError> {
+    ) -> Result<(Self, Vec<(Address, DeploymentError)>), DeploymentError> {
         let bindings = Bindings::new(instances);
         let transfers = bindings.transfer_counts();
         let mut failures = Vec::new();
@@ -163,20 +171,23 @@ impl<'definition> Services<'definition> {
                 let (category, engine, instance) = (source.category, source.placed, source.name());
                 let provider = provider(engine);
                 let requirements = requirements(category, engine).filter(|_| provider.is_some() || engine == ServiceEngine::Postgres).ok_or_else(|| unsupported(category, engine))?;
-                let (requests, errors): (Vec<_>, Vec<_>) =
-                    source.shares.iter().map(|share| request(source, share, inputs, &bindings, transfers.get(&share.owner).copied().unwrap_or_default())).partition_result();
+                let (requests, errors): (Vec<_>, Vec<_>) = source.shares.iter().partition_map(|share| {
+                    let requested = request(source, share, inputs, &bindings, transfers.get(&share.owner).copied().unwrap_or_default());
+                    requested.map_or_else(|error| Either::Right((share.owner.clone(), error)), Either::Left)
+                });
                 failures.extend(errors);
                 let installation = source.postgres_installation().map_err(postgres::invalid(instance))?;
                 let volume = requirements.volume.map(|_| project.container_name(instance));
                 Ok::<_, DeploymentError>(ServicePlan { provider, requirements, source, volume, installation, requests })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        DeploymentError::all(failures)?;
         let overwritable = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).flat_map(|instance| {
             instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Bucket(policy) if !policy.lock)).map(|share| (instance.name().clone(), share.native_name.clone()))
         });
-        Ok(Self { project, bound, entries, overwritable: overwritable.collect(), postgres })
+        Ok((Self { project, bound, entries, overwritable: overwritable.collect(), postgres }, failures))
     }
+
+    pub(crate) fn without(self, excluded: &BTreeSet<Address>) -> Self { Self { entries: self.entries.into_iter().filter(|plan| !excluded.contains(&plan.source.address())).collect(), ..self } }
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &Name> { self.entries.iter().map(|plan| plan.source.name()) }
 
@@ -251,34 +262,48 @@ impl<'definition> Services<'definition> {
         private.inspect(|private| private.publish(&mut parts, self.entries.iter().map(|plan| (plan.source.name(), plan.source.category)), record, &observed));
         let live = &observed;
         let pending = stream::iter(parts.iter().filter_map(|group| Some((group.first(), postgres.get(&group.first().name)?))))
-            .map(async |(spec, (_, server, installed))| server.needs_restart(spec, &installed.configuration(), live).await)
+            .map(async |(spec, (name, server, installed))| {
+                let restarts = server.needs_restart(spec, &installed.configuration(), live).await;
+                restarts.map_err(|error| (Segment::Instance((*name).clone()).into(), DeploymentError::from(error)))
+            })
             .buffered(self.bound.get())
             .collect::<Vec<_>>()
             .await;
         let (restarts, unread): (Vec<_>, Vec<_>) = pending.into_iter().partition_result();
-        NEVec::try_from_vec(unread).map_or(Ok(()), Err)?;
         observed.pending_restart.extend(restarts.into_iter().flatten());
         observed.serving.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
         let plan = planned(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
-        Ok(Operations { plan, servers: postgres.into_values().map(|(name, _, installed)| (name.clone(), installed)).collect(), volumes })
+        let services = iter::zip(&self.entries, &parts).flat_map(|(entry, set)| {
+            let front = self.project.container_name(entry.source.name());
+            set.iter().flat_map(|spec| [spec.name.clone(), spec.image.reference.clone()]).chain([front]).map(|unit| (unit, entry.source.address()))
+        });
+        let containers = declared.iter().map(|container| (self.project.container_name(container.id.name()), Address::from(&container.id)));
+        let installed = postgres.into_values().map(|(name, _, installed)| (name.clone(), installed));
+        Ok(Operations { plan, servers: installed.collect(), volumes, units: services.chain(containers).collect(), unread })
     }
 
     pub(crate) async fn reconcile(
         &self,
         docker: &Docker,
         record: &Record,
+        retires: bool,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<(Name, String)>, Vec<DeploymentError>), DeploymentError> {
+    ) -> Result<(BTreeSet<(Name, String)>, Vec<(Address, DeploymentError)>), DeploymentError> {
+        let kept = self.entries.iter().filter(|_| !retires).fold(record.clone(), |mut kept, plan| {
+            let wanted = plan.requests.iter().flat_map(ShareRequest::logins).map(|(login, _)| login).collect::<BTreeSet<_>>();
+            kept.instances.entry(plan.source.name().clone()).and_modify(|held| held.shares.retain(|login, _| wanted.contains(login)));
+            kept
+        });
         let draining = &draining_receivers((docker, self.project), self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
         let empty = &BTreeSet::new();
         let before = &before;
         let mut failures = Vec::new();
         let mut proxies = Vec::new();
         for plan in self.entries.iter().filter(|plan| matches!(plan.provider, Some(Provider::Traefik(_)))) {
-            let target = ServiceTarget { docker, project: self.project, stored: record.stored(plan.source.name())?, bound: self.bound };
+            let target = ServiceTarget { docker, project: self.project, stored: kept.stored(plan.source.name())?, bound: self.bound };
             match traefik::tighten_buckets(target, &self.overwritable).await {
                 Ok(retained) => proxies.push((plan, target, retained)),
-                Err(error) => failures.push(error),
+                Err(error) => failures.push((plan.source.address(), error)),
             }
         }
         let fenced = failures.is_empty();
@@ -290,34 +315,38 @@ impl<'definition> Services<'definition> {
         let results = stream::iter(independent)
             .map(async |plan| {
                 let name = plan.source.name();
-                let target = ServiceTarget { docker, project: self.project, stored: record.stored(name)?, bound: self.bound };
+                let target = ServiceTarget { docker, project: self.project, stored: kept.stored(name)?, bound: self.bound };
                 let (created, errors) = match &plan.provider {
-                    Some(provider) => (BTreeSet::new(), provider.reconcile(target, ServiceShares { requests: &plan.requests, overwritable: &[] }).await),
+                    Some(provider) => {
+                        let errors = provider.reconcile(target, ServiceShares { requests: &plan.requests, overwritable: &[] }).await;
+                        (BTreeSet::new(), errors.into_iter().map(|error| (None, error)).collect())
+                    }
                     None => {
                         let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
-                        postgres::reconcile(target, &databases, draining.get(name).unwrap_or(empty), async |created| before(name, created).await).await?
+                        let reconciled = postgres::reconcile(target, &databases, draining.get(name).unwrap_or(empty), async |created| before(name, created).await).await;
+                        DeploymentError::contained(reconciled)?.unwrap_or_else(|error| (BTreeSet::new(), vec![(None, error)]))
                     }
                 };
-                Ok::<_, DeploymentError>((name, created, errors))
+                Ok::<_, DeploymentError>((plan, created, errors))
             })
             .buffered(self.bound.get())
             .collect::<Vec<_>>()
             .await;
         let (mut ready, mut created) = (BTreeSet::new(), BTreeSet::new());
         for result in results {
-            let (name, databases, errors) = result?;
+            let (plan, databases, errors) = result?;
+            let name = plan.source.name();
             ready.extend(errors.is_empty().then_some(name));
             created.extend(databases.into_iter().map(|database| (name.clone(), database)));
-            failures.extend(errors);
+            failures.extend(errors.into_iter().map(|(database, error)| (plan.concerned(database.as_deref()), error)));
         }
         for (plan, target, retained) in proxies {
             let enabled = self.overwritable.iter().filter(|entry| ready.contains(&entry.0) || retained.contains(entry)).cloned().collect::<Vec<_>>();
             if enabled.len() == retained.len() {
                 continue;
             }
-            failures.extend(
-                OptionFuture::from(plan.provider.as_ref().map(|provider| provider.reconcile(target, ServiceShares { requests: &plan.requests, overwritable: &enabled }))).await.into_iter().flatten(),
-            );
+            let reconciling = plan.provider.as_ref().map(|provider| provider.reconcile(target, ServiceShares { requests: &plan.requests, overwritable: &enabled }));
+            failures.extend(OptionFuture::from(reconciling).await.into_iter().flatten().map(|error| (plan.source.address(), error)));
         }
         Ok((created, failures))
     }
@@ -353,10 +382,11 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
     }
 }
 
-pub(crate) async fn record_services(claim: &Claim, record: &Record) -> Result<(), DeploymentError> {
+pub(crate) async fn record_services(claim: &Claim, services: &[Name], record: &Record) -> Result<(), DeploymentError> {
     claim
         .update(|state| {
-            state.contents.record.clone_from(record);
+            let changed = services.iter().filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone())));
+            state.contents.record.instances.extend(changed);
             Ok(())
         })
         .await

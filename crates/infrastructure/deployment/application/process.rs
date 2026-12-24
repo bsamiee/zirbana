@@ -1,6 +1,7 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
 use core::slice;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -75,8 +76,8 @@ impl core::fmt::Display for Launch {
 pub(super) struct Launcher<'launch> {
     pub(super) docker: &'launch Docker,
     pub(super) home: &'launch Path,
-    pub(super) observed: Observation,
-    pub(super) desired: BTreeSet<String>,
+    pub(super) observed: &'launch Observation,
+    pub(super) desired: &'launch BTreeSet<String>,
 }
 
 impl Launcher<'_> {
@@ -89,17 +90,18 @@ impl Launcher<'_> {
         }
         process.spec.replaces = self.port_holder(&process.spec, process.reference.app.name());
         let (project, name) = (&process.spec.project, process.spec.name.as_str());
-        let plan = Plan::new(project, slice::from_ref(&*process.spec), &[], &self.observed)?;
+        let plan = Plan::new(project, slice::from_ref(&*process.spec), &[], self.observed)?;
         let installs = plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
         let settled = async {
             let applied = docker.apply_plan(project, plan, BOUND).await?;
             let id = applied.get(&Resource::Container(name.to_owned())).cloned().ok_or_else(|| missing(name))?;
-            let outcome = if process.once { self.complete(&process, &id, receipt).await? } else { self.serve(&process, &id).await? };
+            let outcome = if process.once { self.complete(&process, &id, receipt).await? } else { self.serve(&process, &id, installs).await? };
             Ok((outcome, id))
         };
         match Box::pin(settled).await {
             Ok((outcome, id)) => {
-                let predecessor = docker.predecessors(project, name).await?.into_iter().next();
+                let predecessors = OptionFuture::from((installs || !self.observed.replacing(project).is_empty()).then(|| docker.predecessors(project, name))).await;
+                let predecessor = predecessors.transpose()?.and_then(|held| held.into_iter().next());
                 Ok(launch(process, Some(id), predecessor, outcome))
             }
             Err(failure) => {
@@ -124,8 +126,12 @@ impl Launcher<'_> {
         Ok(Outcome::Completed)
     }
 
-    async fn serve(&self, ProcessContainer { spec, port, .. }: &ProcessContainer, id: &str) -> Result<Outcome, DeploymentError> {
-        let actual = self.docker.container(id).await?.ok_or_else(|| missing(&spec.name))?;
+    async fn serve(&self, ProcessContainer { spec, port, .. }: &ProcessContainer, id: &str, installed: bool) -> Result<Outcome, DeploymentError> {
+        let standing = self.observed.containers.iter().find(|held| !installed && held.id.as_deref() == Some(id) && is_running(held));
+        let actual = match standing {
+            Some(held) => Cow::Borrowed(held),
+            None => Cow::Owned(self.docker.container(id).await?.ok_or_else(|| missing(&spec.name))?),
+        };
         let endpoint = port.map(|target| {
             let ports = actual.network_settings.as_ref().and_then(|network| network.ports.as_ref());
             let key = format!("{target}/tcp");

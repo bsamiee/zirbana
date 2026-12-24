@@ -20,6 +20,7 @@ use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::Hosting;
+use zirbana_registry::platforms::linux_architectures;
 use zirbana_registry::{Client, PinnedImage};
 use zirbana_state::records::Fingerprint;
 
@@ -28,7 +29,7 @@ use crate::accounts::requirements::Scope;
 use crate::application::image::BuildInput;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, SYSTEM};
-use crate::inventory::inventory;
+use crate::inventory::{Reached, inventory, unread};
 use crate::network::Topology;
 use crate::operator::Operator;
 use crate::report::Plan;
@@ -100,14 +101,14 @@ impl<'project> Proposal<'project> {
     pub async fn apply(self, run: &Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
         let (Self { plan, deployment, .. }, promotion) = match self.opening {
             Some(opening) => {
-                let promotion = crate::remote::admit_operators(run, &self.plan, &opening, promotion).await?;
+                let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
                 let Opening { operator: Operator { document, host, .. }, named, .. } = opening;
                 (run.bounded(async || Box::pin(observe(run, document, named, host, Review::Direct)).await).await?, promotion)
             }
             None => (self, promotion),
         };
         match deployment {
-            Some(deployment) => Box::pin(crate::remote::apply(run, plan, deployment, promotion)).await,
+            Some(deployment) => Box::pin(crate::apply::apply(run, plan, deployment, promotion)).await,
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),
         }
     }
@@ -128,7 +129,7 @@ pub(crate) struct Deployment<'project> {
     pub basis: Fingerprint,
     pub images: HashMap<Reference, PinnedImage>,
     pub placement: Placement,
-    pub machines: BTreeMap<Name, zirbana_ssh::Client>,
+    pub machines: BTreeMap<Name, Reached>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -222,12 +223,12 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     let registry = Client::new(operator.registries())?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, accounts, bound, missing),
-        registry.inspect_all(references),
-        crate::remote::access(&operator, named, bound),
+        registry.resolve_all(references),
+        crate::apply::access(&operator, named, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
-    for error in schema_failures {
-        inventory.settle::<()>(&named.id, Err(error));
+    for (owner, error) in schema_failures {
+        inventory.settle::<()>(owner, Err(error));
     }
     let unstated = named.machines.iter().filter(|machine| !machine.uses_ssh());
     let refusals = unstated
@@ -238,9 +239,17 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     inventory.failures.extend(refusals.map(DeploymentError::from));
     let mut images = HashMap::with_capacity(discovered.len());
     for (reference, answer) in discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()) {
-        if let Some(observed) = inventory.settle(&named.id, answer) {
-            inventory.platforms.insert(reference.whole(), observed.linux_architectures());
-            images.insert(reference.clone(), observed.image);
+        match answer {
+            Ok((image, platforms)) => {
+                inventory.platforms.insert(reference.whole(), linux_architectures(&platforms));
+                images.insert(reference.clone(), image);
+            }
+            Err(error) => {
+                let reason = std::error::Report::new(error).to_string();
+                let runs = apps.iter().filter(|(_, image)| **image == reference).map(|(app, _)| Address::from(Segment::App((*app).clone())));
+                let containers = placement.resources.containers.iter().filter(|container| container.image == *reference).map(|container| Address::from(&container.id));
+                inventory.failures.extend(runs.chain(containers).map(|user| unread(user, reason.as_str())));
+            }
         }
     }
     let (reached, state) = inventory.settle(&named.id, reached).unzip();
@@ -270,7 +279,9 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     if let Some(accepted) = &assigned {
         inventory.settle(&named.id, crate::ingress::preflight(named, accepted));
         if let Some(state) = &state {
-            inventory.rollout(project, accepted, &named.postgres, &machines, state, bound).await;
+            if !matches!(review, Review::Direct) {
+                inventory.rollout(project, accepted, &named.postgres, &machines, state, bound).await;
+            }
             let managed = accepted.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
                 Hosting::Provider(zirbana::hosting::HostedService::DigitaloceanPostgres(provider)) => Some((instance, provider)),
                 _ => None,
@@ -288,11 +299,17 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     }
     if let Some(state) = &state {
         let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
-        inventory.undeclared = inventory.settle(&named.id, crate::retirement::resources::undeclared(state, named, &hosted, accounts, project).await).unwrap_or_default();
+        inventory.undeclared =
+            inventory.settle(Address::from(&named.id).child(Segment::Release), crate::retirement::resources::undeclared(state, named, &hosted, accounts, project).await).unwrap_or_default();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let input = match &assigned {
-        Some(accepted) if !inventory.partial() => inventory.settle(&named.id, crate::release::capture(document, host, &accepted.processes, bound).await).flatten(),
+        Some(accepted) if !inventory.blocked() => crate::release::capture(document, host, &accepted.processes, bound).await.unwrap_or_else(|error| {
+            let reason = std::error::Report::new(error).to_string();
+            let built = document.apps.iter().filter(|app| running.contains(&app.id) && !matches!(app.source, Source::Image(_)));
+            inventory.failures.extend(built.map(|app| unread(&app.id, reason.as_str())));
+            None
+        }),
         _ => None,
     };
     let observed = images.values();
@@ -303,9 +320,10 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     plan.record_inputs(basis, input.as_ref(), &schemas);
     let excluded = !plan.backup_unavailable() && plan.inventory().is_some_and(crate::inventory::Inventory::excludes_operators);
     let (deployment, opening) = match (assigned, state.as_ref().zip(basis)) {
-        (Some(chosen), Some((state, basis))) if !plan.partial() => {
+        (_, Some((_, basis))) if excluded => (None, Some(Opening { operator, named, basis })),
+        (Some(chosen), Some((state, basis))) if plan.inventory().is_some_and(|reviewed| !reviewed.blocked()) => {
             let mut deployment = Deployment { operator, named, execution: None, input, schemas, basis, images, placement: chosen, machines };
-            if !matches!(review, Review::Direct) {
+            if !matches!(review, Review::Direct) && !plan.partial() {
                 plan.executable = Executable::capture(&deployment, &plan, state).await?.map(Box::new);
                 if let Review::Execute(saved) = review {
                     deployment.execution = Some(saved.compare(&plan, state)?);
@@ -313,7 +331,6 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
             }
             (Some(deployment), None)
         }
-        (_, Some((_, basis))) if excluded => (None, Some(Opening { operator, named, basis })),
         _ => (None, None),
     };
     Ok(Proposal { plan, deployment, opening })

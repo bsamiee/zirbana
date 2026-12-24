@@ -23,7 +23,7 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/plan](../crates/infrastructure/deployment/plan.rs) combines placement with native observations and stored ownership. The report distinguishes proposed effects from missing evidence. An offer can exist without an implementation that can provision it.
 
-[deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [remote](../crates/infrastructure/deployment/remote.rs) handles named machines. [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
+[deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [apply](../crates/infrastructure/deployment/apply.rs) runs a named environment as one [graph of changes](../crates/infrastructure/deployment/apply/graph.rs). [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
 
 [deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns, and [journal](../crates/infrastructure/deployment/journal.rs) the operations it requested. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
@@ -35,7 +35,7 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 [Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
-Deployment orders its own work and records its requests [itself](../crates/infrastructure/deployment/provisioning.rs). It does not run on the graph yet.
+Named apply runs on that graph. Deployment records its requests in its own [journal](../crates/infrastructure/deployment/provisioning.rs), which removal, rollback and `state repair` read. Local apply, rollback and removal keep their own order.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
@@ -69,8 +69,8 @@ Application-facing libraries consume plain inputs. The packages that interpret t
 
 ## [05]-[PLANNED_EXECUTION]
 
-Deployment moves its operations onto the provisioning graph. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
+Local apply, rollback and removal move onto the provisioning graph, and its records replace the journal. Each saved change states its address, action, dependencies, typed inputs, live prerequisites, data effect, cost and artifact. An input made by an earlier change names its producer and output. Values needed during execution alone are resolved then. A stale prerequisite stops the affected change and its dependents.
 
-Claims narrow from the environment to the addresses a change writes and reads, including a shared database server. Apps proceed independently where their claims and dependencies permit it.
+Claims narrow from the environment to the addresses a change writes and reads, including a shared database server. Separate runs then deploy unrelated apps at the same time, as one run does now.
 
 Controller responsibilities include schedules, drift, renewal and event delivery. A machine agent observes local workloads and applies host operations. A client can drive a one-off change without either role. A plan that requires continuing work must identify where the work runs after the client exits. [Roadmap](ROADMAP.md) specifies the remaining implementation and [releases](design/releases.md) defines the recovery contract.

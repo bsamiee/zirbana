@@ -5,7 +5,7 @@ use std::error::Report;
 
 use jiff::Timestamp;
 use serde::Serialize;
-use zirbana::app::process::Ready;
+use tokio_util::sync::CancellationToken;
 use zirbana::environment::Environment;
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
@@ -21,10 +21,15 @@ use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::machines::connections::{Connections, enrolled};
+use crate::machines::servers;
 use crate::operator::Operator;
-use crate::remote::server;
+use crate::provisioning::Provisioning;
 use crate::state::{Claim, DeploymentIdentity};
 use crate::{DeploymentError, application, ingress, network, provisioning, retirement, storage};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const OBSERVES_WITHIN: Duration = Duration::from_mins(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,7 +92,6 @@ struct Recovery<'context> {
     named: &'context Environment,
     accounts: &'context Accounts,
     project: &'context Project,
-    within: Duration,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -102,8 +106,6 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
         None => named.machines.iter().filter(|machine| machine.uses_ssh()).collect(),
     };
     let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
-    let within = document.timeout.map_or_else(|| Duration::from(Ready::within()), Duration::from);
-    let deadline = run.readiness_deadline(document.timeout);
     operator
         .claimed(run, format_args!("state repair {environment}"), async |claim| {
             let (accounts, project, connections) = (&operator.accounts, &operator.project, &operator.connections(named));
@@ -118,7 +120,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
             let mut pending = Vec::new();
             let mut deferred = Vec::new();
             let mut operations = Vec::with_capacity(queued.len());
-            let context = Recovery { backend: &document.backend, named, accounts, project, within };
+            let context = Recovery { backend: &document.backend, named, accounts, project };
             for (id, entry) in queued {
                 let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
                     Some(outcome) => Ok(outcome),
@@ -153,7 +155,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
                 let connected = async {
                     let known = claim.state().contents.hosts.contains_key(name) || claim.state().contents.servers.contains_key(name);
                     let Some(()) = known.then_some(()) else { return Ok(false) };
-                    let observed = server::repair(connections, target, claim, deadline).await?;
+                    let observed = Box::pin(servers::repair(connections, target, &Provisioning::new(claim, Revision::new(host.started), Kind::Machine, &CancellationToken::new()))).await?;
                     let connection = match observed.connection {
                         Ok(Some(connection)) => connection,
                         _ if observed.instance.as_ref().is_some_and(|instance| instance.observed.power == PowerState::Stopped) => return Ok(true),
@@ -195,7 +197,7 @@ async fn commit(claim: &Claim, machines: &BTreeMap<Name, Result<bool, String>>) 
     let state = claim.state();
     let Some(pending) = state.pending() else { return Ok(None) };
     let blocked = machines.values().any(Result::is_err)
-        || claim.state().journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }));
+        || claim.state().journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Ingress { .. } | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }));
     if blocked {
         return Ok(None);
     }
@@ -245,14 +247,14 @@ impl Recovery<'_> {
                 Some(docker) => application::seeds::repair(docker, self.project, claim, id).await,
                 None => return Ok(Err("the database machine is unavailable".to_owned())),
             },
-            (OperationTarget::Route(_), _) => ingress::dns::repair((self.named, self.project), self.accounts, claim, id, self.within).await,
+            (OperationTarget::Route(_), _) => ingress::dns::repair((self.named, self.project), self.accounts, claim, id, OBSERVES_WITHIN).await,
             (OperationTarget::Tunnel { .. }, _) => Box::pin(ingress::edge::repair(self.named, self.accounts, claim, id)).await,
             (OperationTarget::Machine(_), OperationAction::Retire) | (OperationTarget::Retirement(_), _) =>
-                tokio::time::timeout(self.within, retirement::provider::repair(self.named, self.accounts, claim, id))
+                tokio::time::timeout(OBSERVES_WITHIN, retirement::provider::repair(self.named, self.accounts, claim, id))
                     .await
                     .map_err(|_| DeploymentError::from(retirement::RemovalError::ProviderPending))
                     .and_then(core::convert::identity),
-            (OperationTarget::Ingress(_), _) => match docker {
+            (OperationTarget::Ingress { .. }, _) => match docker {
                 Some(docker) => ingress::repair(self.project, docker, claim, id).await,
                 None => return Ok(Err("the recorded ingress Docker daemon is unavailable".to_owned())),
             },
@@ -284,7 +286,7 @@ const fn independent(id: &OperationId) -> bool {
             | OperationTarget::Container { .. }
             | OperationTarget::Network { .. }
             | OperationTarget::GuestForwarding(_)
-            | OperationTarget::Ingress(_),
+            | OperationTarget::Ingress { .. },
             _,
         ) => false,
         _ => true,
@@ -299,7 +301,6 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
     let named = crate::plan::environment(document, environment)?;
     let machine = declared_machine(named, machine)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
-    let deadline = run.readiness_deadline(document.timeout);
     operator
         .claimed(run, format_args!("state adopt {environment} {}", machine.id.name()), async |claim| {
             let connections = &operator.connections(named);
@@ -311,7 +312,7 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
                     let recorded = state.contents.hosts.contains_key(name)
                         && state.contents.servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| state.journal().get(id)).and_then(Operation::outcome)
                             == Some(&OperationOutcome::Applied);
-                    let host_key = server::adopt(connections, machine, Revision::new(Timestamp::now()), claim, deadline).await?;
+                    let host_key = servers::adopt(connections, machine, &Provisioning::new(claim, Revision::new(Timestamp::now()), Kind::Machine, &CancellationToken::new())).await?;
                     (host_key, !recorded)
                 }
                 (Origin::Create, _) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a machine declared with `adopt`".to_owned() }),

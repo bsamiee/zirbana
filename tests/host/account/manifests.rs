@@ -8,7 +8,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Os};
 use rstest::rstest;
 use tokio::time::timeout;
-use zirbana_registry::platforms::display;
+use zirbana_registry::platforms::{display, linux_architectures};
 use zirbana_registry::{AuthConfig, Client, Host, PinnedImage, RegistryError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -59,12 +59,14 @@ async fn a_tag_and_its_digest_read_the_published_platforms(
     let reference = written.parse::<Reference>()?;
     let pinned = reference.clone_with_digest(digest.to_owned());
     let requests = [&reference, &pinned];
-    let mut observations = timeout(DEADLINE, registry.inspect_all(requests)).await?;
+    let mut observations = timeout(DEADLINE, registry.resolve_all(requests)).await?;
     assert_eq!(observations.keys().copied().collect::<HashSet<_>>(), HashSet::from(requests), "tag and digest observations for {written}");
     for request in requests {
-        let found = observations.remove(request).ok_or_else(|| io::Error::other(format!("missing observation of {request}")))??;
-        assert_eq!((found.image.digest.as_ref(), &found.image.credential), (digest, &None), "{request}");
-        assert_eq!(found.linux_architectures().iter().map(Arch::to_string).collect::<Vec<_>>(), architectures, "{request}");
+        let (image, platforms) = observations.remove(request).ok_or_else(|| io::Error::other(format!("missing observation of {request}")))??;
+        assert_eq!((image.digest.as_ref(), &image.credential), (digest, &None), "{request}");
+        assert_eq!(linux_architectures(&platforms).iter().map(Arch::to_string).collect::<Vec<_>>(), architectures, "{request}");
+        let found = timeout(DEADLINE, registry.inspect(request)).await??;
+        assert_eq!(found.image, image, "{request}");
         let mut variants = found
             .variants
             .iter()
@@ -87,10 +89,10 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
     let (public, github, hub, absent) = (public?, github?, hub?, absent?);
     let references = [&github, &public, &hub, &absent];
     let registry = Client::new(AuthConfig { document: written.map(Into::into), ..AuthConfig::default() })?;
-    let mut found = timeout(DEADLINE, registry.inspect_all(references)).await?;
+    let mut found = timeout(DEADLINE, registry.resolve_all(references)).await?;
     assert_eq!(found.keys().copied().collect::<HashSet<_>>(), HashSet::from(references), "the manifest batch retained every request");
 
-    let image = found.remove(&public).ok_or_else(|| io::Error::other(format!("missing observation of {public}")))??.image;
+    let image = found.remove(&public).ok_or_else(|| io::Error::other(format!("missing observation of {public}")))??.0;
     assert_eq!(image, PinnedImage::parse(&format!("{GHCR_PUBLIC}@{GHCR_DIGEST}"))?, "{public}");
 
     for reference in [&github, &hub, &absent] {
@@ -110,7 +112,7 @@ async fn an_absent_tag_and_an_unreachable_registry_keep_distinct_causes() -> Res
     let unreachable = "zirbana-trial.invalid/busybox:1.37.0".parse::<Reference>()?;
     let registry = Client::new(AuthConfig::default())?;
     let requests = [&manifest, &unreachable];
-    let found = timeout(DEADLINE, registry.inspect_all(requests)).await?;
+    let found = timeout(DEADLINE, registry.resolve_all(requests)).await?;
     assert_eq!(found.keys().copied().collect::<HashSet<_>>(), HashSet::from(requests), "missing tag and unreachable registry observations");
     assert_matches!(found.get(&manifest), Some(Err(RegistryError::Request { reference, source }))
         if reference == "docker.io/library/alpine:zirbana-trial-absent"

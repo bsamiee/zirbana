@@ -103,7 +103,7 @@ impl ProcessContainer {
             Mode::Session | Mode::Task(_) => None,
         };
         let mounts = image.volumes.iter().filter(|_| release.is_some()).map(|target| storage(&name, target)).collect::<Result<Vec<_>, _>>()?;
-        let routed = release.is_some_and(|(runtime, ..)| runtime.routed.contains(&reference));
+        let routed = release.is_some_and(|(runtime, ..)| runtime.is_routed);
         let origin = release.and_then(|(runtime, ..)| runtime.origin.filter(|_| routed));
         let published = published.filter(|_| !routed && replica.is_none_or(|replica| replica == FIRST));
         let bridge = project.network().name;

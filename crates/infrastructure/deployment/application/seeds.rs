@@ -6,7 +6,7 @@ use zirbana::app::process::{Process, Trigger};
 use zirbana::errors::grouped;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, ProcessReference, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
@@ -29,9 +29,10 @@ pub(crate) async fn reconcile(
     (docker, record): (&Docker, &Record),
     definition @ (_, instances): (&Document, &[Instance]),
     scope @ (_, assigned): (Revision, Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>),
+    retires: bool,
     claim: &Claim,
-) -> Result<Vec<DeploymentError>, DeploymentError> {
-    let (created, mut failures) = services.reconcile(docker, record, async |instance, created| intend(definition, (instance, created), scope, claim).await).await?;
+) -> Result<Vec<(Address, DeploymentError)>, DeploymentError> {
+    let (created, mut failures) = services.reconcile(docker, record, retires, async |instance, created| intend(definition, (instance, created), scope, claim).await).await?;
     let state = claim.state();
     let pending = state.journal().unsettled().filter_map(|(id, operation)| match (&id.target, id.action) {
         (OperationTarget::DatabaseSeed { instance, database }, OperationAction::Create)
@@ -48,7 +49,7 @@ pub(crate) async fn reconcile(
     for (id, app) in pending {
         match repair(docker, services.project, claim, &id).await {
             Err(error @ DeploymentError::Store(_)) => return Err(error),
-            repaired => failures.extend(repaired.err().map(|error| error.at(Segment::App(app)))),
+            repaired => failures.extend(repaired.err().map(|error| (Segment::App(app).into(), error))),
         }
     }
     Ok(failures)

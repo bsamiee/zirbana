@@ -64,7 +64,7 @@ segments! {
         Network(Name), Subnet(IpNet), StaticRoute(IpNet), Peering(Name),
         Instance(Name), Volume(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
     }
-    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel }
+    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Release }
 }
 
 impl fmt::Display for Segment {

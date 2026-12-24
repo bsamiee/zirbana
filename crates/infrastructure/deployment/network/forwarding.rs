@@ -6,7 +6,6 @@ use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Identity, Progress};
-use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::Machine;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_virtual_networks::topology;
@@ -34,25 +33,7 @@ impl Resource for Kernel {
 
 // --- [GUESTS]
 
-pub(super) async fn reconcile_guests(
-    topology: &Topology<'_>,
-    connections: &BTreeMap<Name, zirbana_ssh::Client>,
-    attachments: &BTreeMap<Name, NetworkAttachment>,
-    run: &Provisioning<'_>,
-) -> Result<(), DeploymentError> {
-    for network in topology.environment.networks.iter().filter(|network| network.provider.is_some()) {
-        for (id, keys) in forwarded(network) {
-            let name = id.name();
-            if attachments.get(name).is_some_and(|attachment| attachment.ip_forwarding) {
-                let connection = connections.get(name).ok_or_else(|| refuse(name, "the gateway cannot be reached to configure its guest kernel"))?;
-                forward_guest(topology, (network, &id, keys), connection, run).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn repair_guest(topology: &Topology<'_>, ssh: &zirbana_ssh::Client, run: &Provisioning<'_>, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
+pub(super) async fn reconcile_guest(topology: &Topology<'_>, ssh: &zirbana_ssh::Client, run: &Provisioning<'_>, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
     let mut networks = topology.environment.networks.iter().filter(|network| network.provider.is_some());
     let Some((network, keys)) = networks.find_map(|network| Some((network, forwarded(network).remove(machine)?))) else { return Ok(false) };
     forward_guest(topology, (network, machine, keys), ssh, run).await

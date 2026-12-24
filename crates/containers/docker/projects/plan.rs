@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, Network, NetworkCreateRequest, VolumeCreateRequest};
+use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HealthStatusEnum, HostConfig, Network, NetworkCreateRequest, VolumeCreateRequest};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::Itertools;
@@ -32,6 +32,14 @@ pub enum Resource {
     Replacement(String),
     #[display("volume `{_0}`")]
     Volume(String),
+}
+
+impl Resource {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        let (Self::Container(name) | Self::Image(name) | Self::Network(name) | Self::Replacement(name) | Self::Volume(name)) = self;
+        name
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,22 +139,33 @@ impl Plan {
         Ok(Self { steps: planned })
     }
 
-    pub async fn execute<E>(self, bound: NonZero<usize>, apply: impl AsyncFn(Change) -> Result<Vec<(Resource, String)>, NEVec<E>>) -> Result<BTreeMap<Resource, String>, NEVec<E>> {
-        let (mut waiting, mut running, mut completed, mut failures) = (self.steps, FuturesUnordered::new(), BTreeMap::new(), Vec::new());
+    pub async fn execute<E>(self, bound: NonZero<usize>, apply: impl AsyncFn(Change) -> Result<Vec<(Resource, String)>, NEVec<E>>) -> Progress<E> {
+        let (mut waiting, mut running, mut completed, mut failed) = (self.steps, FuturesUnordered::new(), BTreeMap::new(), Vec::new());
         loop {
             let free = bound.get().saturating_sub(running.len());
             let ready = waiting.extract_if(.., |step| step.needs.iter().all(|need| completed.contains_key(need))).take(free);
-            running.extend(ready.map(|step| apply(step.change)));
+            running.extend(ready.map(async |step| {
+                let resource = step.change.resources().first().clone();
+                apply(step.change).await.map_err(|faults| faults.into_iter().map(|fault| (resource.clone(), fault)).collect::<Vec<_>>())
+            }));
             match running.next().await {
                 Some(Ok(outputs)) => completed.extend(outputs),
-                Some(Err(faults)) => failures.extend(faults),
+                Some(Err(faults)) => failed.extend(faults),
                 None => {
-                    waiting.iter().flat_map(|step| step.change.resources()).for_each(|resource| tracing::warn!(%resource, "left as it was, as a change it needs failed"));
-                    break NEVec::try_from_vec(failures).map_or(Ok(completed), Err);
+                    let withheld = waiting.iter().flat_map(|step| step.change.resources()).collect::<Vec<_>>();
+                    withheld.iter().for_each(|resource| tracing::warn!(%resource, "left as it was, as a change it needs failed"));
+                    break Progress { completed, failed, withheld };
                 }
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub struct Progress<E> {
+    pub completed: BTreeMap<Resource, String>,
+    pub failed: Vec<(Resource, E)>,
+    pub withheld: Vec<Resource>,
 }
 
 struct Standing<'plan> {
@@ -263,12 +282,13 @@ impl<'plan> Index<'plan> {
         let tested = request.healthcheck.as_ref().and_then(|health| health.test.as_deref()).or_else(|| held.config.as_ref()?.healthcheck.as_ref()?.test.as_deref());
         let probed = spec.probe.check.is_some() || tested.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
         let update = update.filter(|body| body != &ContainerUpdateBody::default()).map(Box::new);
+        let is_healthy = held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
         let run = match held.state.as_ref().and_then(|state| state.status) {
             _ if !spec.started => None,
             Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED) if !restores => Some(Run::Start),
             status => {
                 let runs = *restores || matches!(status, Some(ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED));
-                (runs && probed && update.is_none()).then_some(Run::Probe)
+                (runs && probed && !is_healthy && update.is_none()).then_some(Run::Probe)
             }
         };
         Ok(Change::Keep { id, spec: Box::new(spec.clone()), update, run })
@@ -367,14 +387,23 @@ fn ordered(steps: Vec<Step>) -> Vec<Step> {
 impl Docker {
     pub async fn converge(&self, spec: &ContainerSpec) -> Result<String, NEVec<DockerError>> {
         const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
-        let project = &spec.project;
-        let observed = Observation { retain_others: true, ..Box::pin(self.observe_project(project, BOUND)).await? };
-        let plan = Plan::new(project, core::slice::from_ref(spec), &[], &observed)?;
-        let mut applied = Box::pin(self.apply_plan(project, plan, BOUND)).await?;
+        let observed = Observation { retain_others: true, ..Box::pin(self.observe_project(&spec.project, BOUND)).await? };
+        self.converge_from(spec, &observed).await
+    }
+
+    pub async fn converge_from(&self, spec: &ContainerSpec, observed: &Observation) -> Result<String, NEVec<DockerError>> {
+        const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
+        let plan = Plan::new(&spec.project, core::slice::from_ref(spec), &[], observed)?;
+        let mut applied = Box::pin(self.apply_plan(&spec.project, plan, BOUND)).await?;
         Ok(applied.remove(&Resource::Container(spec.name.clone())).ok_or_else(|| DockerError::missing(&spec.name))?)
     }
 
     pub async fn apply_plan(&self, project: &Project, plan: Plan, bound: NonZero<usize>) -> Result<BTreeMap<Resource, String>, NEVec<DockerError>> {
+        let Progress { completed, failed, .. } = self.advance_plan(project, plan, bound).await;
+        NEVec::try_from_vec(failed.into_iter().map(|(_, failure)| failure).collect()).map_or(Ok(completed), Err)
+    }
+
+    pub async fn advance_plan(&self, project: &Project, plan: Plan, bound: NonZero<usize>) -> Progress<DockerError> {
         plan.execute(bound, async |change| Box::pin(self.apply(project, change)).await).await
     }
 

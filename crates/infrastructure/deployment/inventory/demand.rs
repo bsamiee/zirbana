@@ -5,7 +5,7 @@ use microlp::SolveOptions;
 use oci_spec::image::Arch;
 use tokio::time::Instant;
 use zirbana::environment::Environment;
-use zirbana::errors::{Site, grouped};
+use zirbana::errors::grouped;
 use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -18,7 +18,7 @@ use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::{Change, Role};
 
-use super::{Demand, Inventory, Machine, Provision, ssh};
+use super::{Demand, Inventory, Machine, Provision, ssh, unread};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
 
@@ -143,8 +143,7 @@ impl Inventory {
         let (quotas, diagnostics) = self.quotas(&allocating);
         self.quota_diagnostics = diagnostics;
         let (observed, shared) = evidence(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))), &self.peers);
-        let refused = |name: &Name, reason: &String| Site::from(Address::from(Segment::Machine(name.clone()))).refuse(reason.as_str());
-        self.failures.extend(shared.iter().flat_map(|(name, reasons)| reasons.iter().map(move |reason| refused(name, reason).into())));
+        self.failures.extend(shared.iter().flat_map(|(name, reasons)| reasons.iter().map(move |reason| unread(Segment::Machine(name.clone()), reason.as_str()))));
         let images = requested
             .resources
             .containers
@@ -198,7 +197,7 @@ impl Inventory {
         .await;
         let accepted = match plan {
             Ok(placement) => {
-                self.failures.extend(placement.refused.iter().map(|(address, conflicts)| Site::from(address.clone()).refuse(format!("withheld by {}", conflicts.iter().format(", "))).into()));
+                self.failures.extend(placement.refused.iter().map(|(address, conflicts)| unread(address.clone(), format!("withheld by {}", conflicts.iter().format(", ")))));
                 Some(placement)
             }
             Err(error) => {

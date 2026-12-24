@@ -17,10 +17,10 @@ use zirbana_state::{Holder, StateFailure};
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
+use crate::apply::environment_store;
 use crate::host::{Host, Run, store};
 use crate::journal::{Journal, OperationOutcome};
 use crate::record::{Allocation, Deployed, Ownership};
-use crate::remote::environment_store;
 use crate::state::{ClaimStore, DeploymentIdentity, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------

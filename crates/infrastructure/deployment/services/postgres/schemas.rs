@@ -13,6 +13,7 @@ use zirbana_postgres::schema::changes::HazardKind;
 use zirbana_postgres::schema::{Declaration, read};
 
 use crate::DeploymentError;
+use crate::report::Schema;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,7 +45,11 @@ impl SchemaInput {
 pub(crate) struct SchemaInputs(BTreeMap<Name, BTreeMap<Address, Arc<SchemaInput>>>);
 
 impl SchemaInputs {
-    pub(crate) async fn capture<'placement, P: 'placement>(root: &Path, instances: impl IntoIterator<Item = &'placement Instance<P>>, bound: NonZero<usize>) -> (Self, Vec<DeploymentError>) {
+    pub(crate) async fn capture<'placement, P: 'placement>(
+        root: &Path,
+        instances: impl IntoIterator<Item = &'placement Instance<P>>,
+        bound: NonZero<usize>,
+    ) -> (Self, Vec<(Address, DeploymentError)>) {
         let requested = instances
             .into_iter()
             .flat_map(|instance| {
@@ -56,21 +61,28 @@ impl SchemaInputs {
             .collect::<Vec<_>>();
         let folders = requested.iter().map(|&(_, _, sql)| sql.folder.as_path()).collect::<BTreeSet<_>>();
         let (files, failed): (BTreeMap<_, _>, Vec<_>) = stream::iter(folders)
-            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(DeploymentError::from))
+            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(|error| (folder, DeploymentError::from(error))))
             .buffered(bound.get())
             .collect::<Vec<_>>()
             .await
             .into_iter()
             .partition_result();
+        let users = requested.clone();
         let inputs = requested.into_iter().filter_map(|(instance, owner, sql)| {
             let files = Arc::clone(files.get(sql.folder.as_path())?);
             Some((instance.clone(), [(owner.clone(), Arc::new(SchemaInput::new(files, sql)))]))
         });
-        (Self(zirbana::errors::grouped(inputs)), failed)
+        let failed = failed.into_iter().filter_map(|(folder, error)| {
+            let mut owners = users.iter().filter(|(_, _, sql)| sql.folder.as_path() == folder).map(|(_, owner, _)| (*owner).clone());
+            let first = owners.next()?;
+            let others = owners.map(|owner| (owner, DeploymentError::Reported(std::error::Report::new(&error).to_string()))).collect::<Vec<_>>();
+            Some(core::iter::once((first, error)).chain(others))
+        });
+        (Self(zirbana::errors::grouped(inputs)), failed.flatten().collect())
     }
 
-    pub(crate) fn digests(&self) -> impl Iterator<Item = (&Name, &Address, String)> {
-        self.0.iter().flat_map(|(instance, shares)| shares.iter().map(move |(owner, input)| (instance, owner, input.declared().approval_digest())))
+    pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> {
+        self.0.iter().flat_map(|(instance, shares)| shares.iter().map(move |(owner, input)| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.declared().approval_digest() }))
     }
 
     pub(crate) fn get(&self, instance: &Name, owner: &Address, structure: &Structure) -> Option<Arc<SchemaInput>> {

@@ -25,3 +25,35 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
 
 After an interruption, inspect `DeploymentError::recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.
+
+## [01]-[NAMED_APPLY]
+
+`apply` on a named environment runs one [graph](../provisioning/README.md) of changes. Each change starts once the changes it needs are done, and independent machines, databases and apps proceed at the same time. At most `--parallel` changes run on one machine.
+
+| [INDEX] | [ADDRESS]                              | [STARTS_AFTER]                                                   | [TIME]     |
+| :-----: | :------------------------------------- | :--------------------------------------------------------------- | :--------- |
+|  [01]   | `network`, `subnet`, `peering`         | Networks they belong to                                          | 10 minutes |
+|  [02]   | `disk`, `attachment`                   | Source snapshot, then their machine                              | 10 minutes |
+|  [03]   | `address`, `route-table`, `tunnel`     | Attachment target, forwarding gateway, proxy                     | 5 minutes  |
+|  [04]   | `image`, `snapshot`                    | Source machine or disk                                           | 1 hour     |
+|  [05]   | `machine`, `runtime`, NAT gateway      | Subnets, then its firewall rules, jump host and routes           | 15 minutes |
+|  [06]   | Managed `instance`                     | Nothing                                                          | 45 minutes |
+|  [07]   | `services`, databases and queues       | Runtime of their machine                                         | Own checks |
+|  [08]   | Tasks and processes of an app          | Image, services, shared data, called processes and earlier tasks | Own checks |
+|  [09]   | Routes of an app at the proxy          | Processes of that app, then drain for `keep.stop.within`         | Own checks |
+|  [10]   | Public host name and certificate       | Loaded routes, tunnel and moved address                          | 15 minutes |
+|  [11]   | Release of an app                      | Every part and route of that app                                 | None       |
+|  [12]   | Unused pools, roles, containers, ports | Releases and routes that used them                               | None       |
+
+Time counts from the start of the change. `timeout` and `--timeout` alone limit the whole run. When a run is stopped, supplier requests under way get ten seconds to record their reply. The result lists what is pending.
+
+Failed changes withhold their dependents. Unreadable zones, prices, images and machines count as failures of what needs them.
+
+Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
+
+Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
+
+`Outcome` holds the result of a run:
+- `released` and `removed` name apps
+- `withheld` names changes with what each waits for. An empty wait means that the run ended first
+- `failures` hold the address each error belongs to
