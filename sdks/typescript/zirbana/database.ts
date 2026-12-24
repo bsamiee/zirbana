@@ -2,14 +2,14 @@
 
 type Values = Readonly<Record<string, string | undefined>>;
 
-type Form = "text" | "port" | "integer" | "flag" | Rows;
+type Form = "text" | "port" | "integer" | "flag" | Fields;
 
-interface Rows {
+interface Fields {
     readonly [property: string]: string | readonly [variable: string, form: Form, hidden?: true];
 }
 
 interface Reader {
-    readonly forms: Readonly<Record<Exclude<Form, Rows>, readonly [expected: string, parse: (value: string) => unknown]>>;
+    readonly forms: Readonly<Record<Exclude<Form, Fields>, readonly [expected: string, parse: (value: string) => unknown]>>;
     readonly decode: (values: Values, refused: string[], name: string, form: Form) => any;
     readonly read: <Found>(app: string, values: Values, name: string, form: Form) => Found;
 }
@@ -57,7 +57,7 @@ export type RelationalDatabase = {
     readonly tls: boolean;
 };
 
-const relationalDatabaseRows: Rows = {
+const relationalDatabaseFields: Fields = {
     host: ["HOST", "text"],
     port: ["PORT", "port"],
     user: ["USER", "text"],
@@ -73,12 +73,12 @@ export type Resources = {
     readonly database: RelationalDatabase;
 };
 
-export const getDatabase = (values: Values = process.env): RelationalDatabase => reader.read("fixture", values, "ZIRBANA_DATABASE_", relationalDatabaseRows);
+export const getDatabase = (values: Values = process.env): RelationalDatabase => reader.read("fixture", values, "ZIRBANA_DATABASE_", relationalDatabaseFields);
 
 export const resources = (values: Values = process.env): Resources => reader.read("fixture", values, "ZIRBANA_", {
-    database: ["DATABASE_", relationalDatabaseRows],
+    database: ["DATABASE_", relationalDatabaseFields],
 });
 
 export const fixtures = {
-    database: { request: {"postgres":{}}, read: (values: Values): RelationalDatabase => reader.read("fixture", values, "", relationalDatabaseRows) },
+    database: { request: {"postgres":{}}, read: (values: Values): RelationalDatabase => reader.read("fixture", values, "", relationalDatabaseFields) },
 } as const;
