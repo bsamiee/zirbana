@@ -5,6 +5,7 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::environment::Environment;
+use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
@@ -41,18 +42,8 @@ impl PrivatePath {
 
     #[must_use]
     pub fn address(&self, addresses: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
-        let mut accepted = addresses.into_iter().filter(|&address| self.accepts_address(self.destination, address));
-        let first = accepted.next()?;
-        match self.observed {
-            Some(prior) if prior == first => Some(first),
-            preferred => match accepted.try_fold(Some(first), |unique, address| match preferred {
-                Some(prior) if address == prior => core::ops::ControlFlow::Break(prior),
-                _ => core::ops::ControlFlow::Continue(unique.filter(|&candidate| candidate == address)),
-            }) {
-                core::ops::ControlFlow::Break(address) => Some(address),
-                core::ops::ControlFlow::Continue(unique) => unique,
-            },
-        }
+        let accepted = addresses.into_iter().filter(|&address| self.accepts_address(self.destination, address)).collect::<BTreeSet<_>>();
+        self.observed.filter(|observed| accepted.contains(observed)).or_else(|| accepted.into_iter().exactly_one().ok())
     }
 
     fn accepts_address(&self, subnet: IpNet, address: IpAddr) -> bool {
@@ -122,7 +113,7 @@ impl Routes {
     }
 
     pub(super) fn new(document: &Document, environment: &Environment, evidence: &Evidence) -> Self {
-        let networks = environment.networks.iter().map(|network| (&network.name, network)).collect::<BTreeMap<_, _>>();
+        let networks = environment.networks.iter().map(|network| (&network.id, network)).collect::<BTreeMap<_, _>>();
         let overlays =
             document.network.iter().flat_map(|_| {
                 let peers = environment
@@ -140,8 +131,8 @@ impl Routes {
                 attached(left).cartesian_product(attached(right)).filter_map(move |((source, origin), (target, subnet))| {
                     let observed = evidence.addresses.get(target.name()).and_then(|addresses| addresses.iter().copied().filter(|&ip| PrivatePath::accepts(subnet.cidr, ip)).exactly_one().ok());
                     let destination = observed.map_or(subnet.cidr, IpNet::from);
-                    let kind = match (left.name == right.name, origin.cidr.contains(&destination)) {
-                        (false, _) => Some(PathKind::Peering { destination_network: right.name.clone() }),
+                    let kind = match (left.id == right.id, origin.cidr.contains(&destination)) {
+                        (false, _) => Some(PathKind::Peering { destination_network: right.id.name().clone() }),
                         (true, true) => None,
                         (true, false) => origin
                             .routes
@@ -150,22 +141,21 @@ impl Routes {
                             .max_by_key(|route| route.to.prefix_len())
                             .map(|route| PathKind::Gateway { machine: route.via.clone() }),
                     };
-                    let path = PrivatePath { network: Some(left.name.clone()), source: origin.cidr, destination: subnet.cidr, kind, observed };
+                    let path = PrivatePath { network: Some(left.id.name().clone()), source: origin.cidr, destination: subnet.cidr, kind, observed };
                     (source != target && origin.cidr.addr().is_ipv4() == subnet.cidr.addr().is_ipv4()).then_some((source, target, path))
                 })
             })
         });
-        let mut alternatives = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-        for (source, destination, path) in paths.chain(overlays).filter(|(source, destination, path)| path.available(source.name(), destination.name(), evidence, true)) {
-            alternatives.entry(source.clone()).or_default().entry(destination.clone()).or_default().push(path);
-        }
-        for candidates in alternatives.values_mut().flat_map(BTreeMap::values_mut) {
-            candidates.sort_unstable_by(|left, right| {
-                (left.observed.is_none(), &left.kind, &left.network, left.destination, left.source).cmp(&(right.observed.is_none(), &right.kind, &right.network, right.destination, right.source))
-            });
-            candidates.dedup();
-        }
-        Self(alternatives)
+        let paths = paths.chain(overlays).filter(|(source, destination, path)| path.available(source.name(), destination.name(), evidence, true));
+        let preferred = paths.sorted_unstable_by(|(_, _, left), (_, _, right)| {
+            (left.observed.is_none(), &left.kind, &left.network, left.destination, left.source).cmp(&(right.observed.is_none(), &right.kind, &right.network, right.destination, right.source))
+        });
+        let destinations = grouped::<_, _, Vec<_>>(preferred.map(|(source, destination, path)| (source, [(destination, [path])])));
+        let alternatives = destinations.into_iter().map(|(source, reached)| {
+            let reached = grouped::<_, _, Vec<_>>(reached).into_iter().map(|(destination, candidates)| (destination.clone(), candidates.into_iter().dedup().collect()));
+            (source.clone(), reached.collect())
+        });
+        Self(alternatives.collect())
     }
 
     #[must_use]

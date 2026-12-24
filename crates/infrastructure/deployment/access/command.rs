@@ -85,16 +85,18 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .find(|held| held.id.name() == app)
         .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
     let settings = crate::application::configuration::settings(app)?;
-    let Resources { containers, instances, .. } = local_resources(document)?;
+    let resources = local_resources(document)?;
+    let (dependencies, Resources { containers, instances, .. }) = (resources.dependencies(document), &resources);
+    let needed = dependencies.needed(&app.id);
     let bound = processors()?;
     crate::configuration::write_bounded(&document.backend, [app], host, bound).await?;
-    let bindings = Bindings::new(&instances);
-    let parts = bindings.needed(app).into_iter().cloned().collect::<Vec<_>>();
+    let bindings = Bindings::new(instances);
+    let parts = instances.iter().filter(|instance| needed.contains(&instance.address())).cloned().collect::<Vec<_>>();
     let holding = if parts.is_empty() {
         collect_if_due(&host.home, bound).await;
         Ok(None)
     } else {
-        Box::pin(started(document, host, &containers, &parts, None, bound)).await.map(Some)
+        Box::pin(started(document, host, containers, &parts, None, bound)).await.map(Some)
     }?;
     let serving = holding.as_ref().map_or_else(Default::default, |held| crate::services::serving(&held.record));
     let shares = match bindings.connect(document, app, &serving, Access::Loopback, &BTreeMap::new()) {

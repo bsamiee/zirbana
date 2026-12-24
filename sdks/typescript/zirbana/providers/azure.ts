@@ -1,45 +1,112 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {named, written} from "#/values";
+import {written} from "#/values";
 
-/** An Azure virtual machine size in a subscription and location. */
-function virtualMachine(options: import("#/definition").AzureVirtualMachine): {
-    readonly "azure.virtualMachine": import("#/definition").AzureVirtualMachine;
+/** Existing Azure Blob Storage container for remote state. */
+export type AzureBlob = {
+    /** Storage account name. */
+    readonly account: string;
+    readonly container: string;
+    /** Credential variable prefix for Azure. */
+    readonly credential?: string;
+};
+
+export type AzureDnsZone = {
+    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
+    readonly adopt?: string;
+    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
+    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly credential?: string;
+    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
+    readonly existing?: string;
+    /** Zone domain, serialized as `zone:<domain>`. */
+    readonly id: `zone:${string}`;
+    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
+    readonly protect?: boolean;
+    readonly resourceGroup: string;
+    readonly subscription: string;
+};
+
+/** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
+export type AzureFlexibleServer = {
+    readonly credential?: string;
+    /** The Azure location name. */
+    readonly region: string;
+    /** The Flexible Server SKU name. */
+    readonly size: string;
+    /** The Azure subscription ID. */
+    readonly subscription: string;
+    /** The Flexible Server SKU tier. */
+    readonly tier: string;
+};
+
+/** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
+export type AzureVirtualMachine = {
+    /** Credential variable prefix for Azure. */
+    readonly credential?: string;
+    readonly image?: AzureVmImage;
+    /** The ARM resource ID of an existing network interface. Omit it to create one in the machine's network. */
+    readonly networkInterface?: string;
+    /** The Azure location name. */
+    readonly region: string;
+    /** Resource group for the machine and the objects created with it. Required with `image`. */
+    readonly resourceGroup?: string;
+    /** The virtual machine SKU name. */
+    readonly size: string;
+    /** The Azure subscription ID. */
+    readonly subscription: string;
+    /** A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings. */
+    readonly zone?: string;
+};
+
+/** An Azure image resource ID or a version of a platform image. */
+export type AzureVmImage = {
+    readonly id: string;
+} | {
+    readonly marketplace: {
+        readonly offer: string;
+        readonly publisher: string;
+        readonly sku: string;
+        readonly version: string;
+    };
+};
+
+/** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
+function virtualMachine(options: AzureVirtualMachine): {
+    readonly "azure.virtualMachine": AzureVirtualMachine;
 } {
-    return written({ "azure.virtualMachine": { ...options } });
+    return written("Capacity", { "azure.virtualMachine": { ...options } });
 }
 
 /** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
-function flexibleServer(options: import("#/definition").AzureFlexibleServer): {
-    readonly "azure.flexibleServer": import("#/definition").AzureFlexibleServer;
+function flexibleServer(options: AzureFlexibleServer): {
+    readonly "azure.flexibleServer": AzureFlexibleServer;
 } {
-    return written({ "azure.flexibleServer": { ...options } });
+    return written("HostedService", { "azure.flexibleServer": { ...options } });
 }
 
 function virtualNetwork(subscription: string, resourceGroup: string, region: string, options: {
-    readonly credential?: string | null;
-    readonly existing?: string | null;
+    readonly credential?: string;
 } = {}): {
     readonly "azure.virtualNetwork": {
-        readonly credential?: string | null;
-        readonly existing?: string | null;
+        readonly credential?: string;
         readonly region: string;
         readonly resourceGroup: string;
         readonly subscription: string;
     };
 } {
-    return written({ "azure.virtualNetwork": { ...options, subscription: subscription, resourceGroup: resourceGroup, region: region } });
+    return written("NetworkProvider", { "azure.virtualNetwork": { ...options, subscription, resourceGroup, region } });
 }
 
 /**
- * Provision a virtual machine with a caller-selected image.
+ * Existing Azure Blob Storage container for remote state. State and backups on it are unavailable.
  *
- * @param user Administrator username required by Azure for the VM.
+ * @param account Storage account name.
  */
-function vm(resourceGroup: string, image: import("#/definition").AzureVmImage, user: import("#/definition").UserName, options: Omit<import("#/definition").AzureLaunch, "resourceGroup" | "image" | "user"> = {}): {
-    readonly "azure.vm": import("#/definition").AzureLaunch;
+function blob(account: string, container: string, options: Omit<AzureBlob, "account" | "container"> = {}): {
+    readonly "azure.blob": AzureBlob;
 } {
-    return written({ "azure.vm": { ...options, resourceGroup: resourceGroup, image: image, user: user } });
+    return written("Store", { "azure.blob": { ...options, account, container } });
 }
 
 /**
@@ -47,10 +114,11 @@ function vm(resourceGroup: string, image: import("#/definition").AzureVmImage, u
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<import("#/definition").AzureDnsZone, "id">): {
-    readonly "azure.dns": import("#/definition").AzureDnsZone;
+function dns(domain: string, options: Omit<AzureDnsZone, "id">): {
+    readonly "azure.dns": AzureDnsZone;
 } {
-    return written({ "azure.dns": { ...options, id: named("zone", domain, "azure.dns", "domain") } });
+    const id = `zone:${domain}` as const;
+    return written("Zone", { "azure.dns": { ...options, id } });
 }
 
-export const azure: { readonly virtualMachine: typeof virtualMachine; readonly flexibleServer: typeof flexibleServer; readonly virtualNetwork: typeof virtualNetwork; readonly vm: typeof vm; readonly dns: typeof dns } = { virtualMachine, flexibleServer, virtualNetwork, vm, dns };
+export const azure: { readonly virtualMachine: typeof virtualMachine; readonly flexibleServer: typeof flexibleServer; readonly virtualNetwork: typeof virtualNetwork; readonly blob: typeof blob; readonly dns: typeof dns } = { virtualMachine, flexibleServer, virtualNetwork, blob, dns };

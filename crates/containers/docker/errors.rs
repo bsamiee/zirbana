@@ -63,6 +63,8 @@ pub enum DockerError {
     Engine(Error),
     #[error("Docker does not support Engine API {}", bollard::API_DEFAULT_VERSION)]
     Outdated { source: Error },
+    #[error("Docker keeps its images in the graph driver `{driver}`. Set `\"features\": {{\"containerd-snapshotter\": true}}` in the engine's `daemon.json` and restart it")]
+    ImageStore { driver: String },
     #[error("Docker endpoint `{host}` is no local Unix socket")]
     UnsupportedHost { host: String },
     #[error("could not reach `{}`", socket.display())]

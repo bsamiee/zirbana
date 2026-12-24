@@ -15,7 +15,6 @@ use tokio::time::{sleep, timeout};
 pub use self::hosts::Host;
 use self::transport::Dialer;
 use crate::errors::DockerError;
-use crate::images::ImageStore;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,7 +31,6 @@ pub enum Gateway {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Daemon {
     pub platform: Platform,
-    pub store: ImageStore,
     pub gateway: Gateway,
     pub info: SystemInfo,
 }
@@ -78,7 +76,9 @@ impl Docker {
         let (platform, info, bridge) = future::join3(self.platform(), self.api.info(), bridge).await;
         let (platform, info) = (platform?, info?);
         let gateway = if matches!(info.operating_system.as_deref(), Some("Docker Desktop" | "OrbStack")) { Gateway::Native } else { bridge? };
-        Ok(Daemon { platform, store: ImageStore::from(&info), gateway, info })
+        let containerd = info.driver_status.iter().flatten().any(|pair| *pair == ["driver-type", "io.containerd.snapshotter.v1"]);
+        containerd.ok_or_else(|| DockerError::ImageStore { driver: info.driver.clone().unwrap_or_default() })?;
+        Ok(Daemon { platform, gateway, info })
     }
 
     pub(crate) async fn platform(&self) -> Result<Platform, DockerError> {

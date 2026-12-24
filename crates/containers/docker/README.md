@@ -49,9 +49,13 @@ Set `healthcheck` in the request to change the interval, timeout or retries, or 
 
 Requests wait for the engine to answer. A deadline of the caller ends them, or `Docker::with_request_timeout` where each request has its own.
 
+Images live in the containerd store. `Docker::daemon` refuses an engine that still uses a graph driver and names the setting that moves it.
+
+`export_image` returns an image as an OCI layout and `import_image` gives it to another engine under its digest and name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes images with a label once no container uses them, except digests its caller keeps and images tagged since a given time.
+
 - `usage` streams a container's measurements. `statistics` takes one sample, in milliseconds when given the previous one
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
-- Bounded commands, exec streams, files, logs, image transfer between engines and expiring containers have operations of their own
+- Bounded commands, exec streams, files, logs and expiring containers have operations of their own
 - `Docker::api` returns the Bollard client for any other Engine operation
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |

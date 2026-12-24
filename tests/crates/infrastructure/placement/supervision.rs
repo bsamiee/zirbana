@@ -44,7 +44,7 @@ fn sync(fields: &str) -> Result<Document, DocumentError> {
 
 fn machine(fields: &str) -> Result<Document, DocumentError> {
     decode(&format!(
-        r#"{{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","doppler.project"],"environments":[{{"id":"environment:production",
+        r#"{{"schema":"<version>","backend":"studio","hosted":[{{"cloudflare.objectStorage":{{}}}},{{"doppler.project":{{}}}}],"environments":[{{"id":"environment:production",
         "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}}]{fields}}}]}}"#
     ))
 }

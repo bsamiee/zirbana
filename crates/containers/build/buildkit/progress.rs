@@ -2,23 +2,27 @@ use core::pin::Pin;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
-use bollard_buildkit_proto::moby::buildkit::v1::StatusResponse;
+use bollard_buildkit_proto::moby::buildkit::v1::{StatusResponse, Vertex};
 use futures::{Stream, StreamExt};
 use tokio::time::timeout;
 use tonic::Status;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub type Observer = Arc<dyn Fn(&str, &StatusResponse) + Send + Sync>;
+
 pub(super) struct Progress<'build> {
     name: &'build str,
+    observer: Option<&'build Observer>,
     logs: HashMap<String, Vec<u8>>,
     latest: String,
-    failures: Vec<String>,
+    failures: Vec<Vertex>,
 }
 
 impl<'build> Progress<'build> {
-    pub(super) fn new(name: &'build str) -> Self { Self { name, logs: HashMap::new(), latest: String::new(), failures: Vec::new() } }
+    pub(super) fn new(name: &'build str, observer: Option<&'build Observer>) -> Self { Self { name, observer, logs: HashMap::new(), latest: String::new(), failures: Vec::new() } }
 
     pub(super) async fn drain(&mut self, reports: &mut Pin<&mut impl Stream<Item = Result<StatusResponse, Status>>>) {
         const LIMIT: Duration = Duration::from_secs(2);
@@ -27,23 +31,28 @@ impl<'build> Progress<'build> {
 
     pub(super) fn record(&mut self, report: Option<Result<StatusResponse, Status>>) -> bool {
         match report {
-            Some(Ok(report)) => self.update(report),
+            Some(Ok(report)) => {
+                self.observer.iter().for_each(|observer| observer(self.name, &report));
+                self.update(report);
+            }
             Some(Err(error)) => tracing::warn!(build = self.name, %error, "BuildKit stopped sending progress"),
             None => return false,
         }
         true
     }
 
-    pub(super) fn failure(&self) -> String {
-        let output = self.failures.iter().find_map(|vertex| self.logs.get(vertex)).or_else(|| self.logs.get(&self.latest));
-        String::from_utf8_lossy(output.map_or(&[], Vec::as_slice)).trim_end().to_owned()
+    pub(super) fn failure(mut self) -> (Option<String>, Box<str>) {
+        let written = self.failures.iter().position(|vertex| self.logs.contains_key(&vertex.digest));
+        let step = written.or_else(|| self.failures.len().checked_sub(1)).map(|index| self.failures.swap_remove(index));
+        let output = step.as_ref().and_then(|vertex| self.logs.get(&vertex.digest)).or_else(|| self.logs.get(&self.latest));
+        (step.as_ref().map(|vertex| vertex.name.clone()), String::from_utf8_lossy(output.map_or(&[], Vec::as_slice)).trim_end().into())
     }
 
     fn update(&mut self, StatusResponse { vertexes, logs, warnings, .. }: StatusResponse) {
         const TAIL: usize = 64 * 1024;
         for vertex in vertexes.into_iter().filter(|vertex| !matches!(vertex.error.as_str(), "" | "canceled" | "context canceled")) {
-            if !self.failures.contains(&vertex.digest) {
-                self.failures.push(vertex.digest);
+            if !self.failures.iter().any(|failed| failed.digest == vertex.digest) {
+                self.failures.push(vertex);
             }
         }
         for warning in &warnings {

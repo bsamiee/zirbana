@@ -1,14 +1,15 @@
-use core::fmt;
 use core::num::NonZero;
 
+use bytesize::ByteSize;
 use itertools::Itertools;
 use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
-use zirbana::reference::{Kind, Owner};
+use zirbana::reference::{Address, Segment};
 
-use crate::scheduling::{Resource, Workload};
+use crate::dependencies::Link;
+use crate::scheduling::Resource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,7 +18,7 @@ pub enum PlanError {
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
     #[error("no service instance satisfies `{owner}`")]
-    Unbound { owner: Owner },
+    Unbound { owner: Address },
     #[error("{subject} {reason}")]
     Unconnected { subject: Box<Subject>, reason: String },
     #[error("{}", .0.iter().format("\n"))]
@@ -44,27 +45,33 @@ impl PlanError {
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum PlacementConflict {
+    #[display("{_0} is not declared here")]
+    Unknown(Address),
+    #[display("{_0}, which the change removes")]
+    Stranded(Link),
+    #[display("{_0}")]
+    Invalid(Refusal),
     #[display("{workload} requires {copies} copies, assigned {assigned}")]
-    Count { workload: Workload, copies: usize, assigned: usize },
+    Count { workload: Address, copies: usize, assigned: usize },
     #[display("{workload} cannot use {machine}: {reason}")]
-    Unsuitable { workload: Workload, machine: Name, reason: String },
+    Unsuitable { workload: Address, machine: Name, reason: String },
     #[display("{workload} cannot reach {destination} from {machine}")]
-    Unreachable { workload: Workload, machine: Name, destination: String },
-    #[display("{machine} needs {}", capacity(*resource, *required, *observed))]
-    Capacity { machine: Name, resource: Resource, required: u128, observed: Option<u64> },
+    Unreachable { workload: Address, machine: Name, destination: String },
+    #[display("{machine} needs {}", resource.shortage(*required, *held, *observed))]
+    Capacity { machine: Name, resource: Resource, required: u128, held: u128, observed: Option<u64> },
     #[display("{machine} cannot publish TCP port {port} for {}", workloads.iter().format(", "))]
-    Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Workload> },
+    Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Address> },
     #[display("quota {name} in {scope} requires {required}, with {remaining} remaining")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
     #[display("no joint assignment for {}", _0.iter().format(", "))]
-    Joint(NEVec<Workload>),
+    Joint(NEVec<Address>),
 }
 
 impl PlacementConflict {
     #[must_use]
     pub const fn machine(&self) -> Option<&Name> {
         match self {
-            Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) => None,
+            Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) => None,
             Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } => Some(machine),
         }
     }
@@ -72,35 +79,21 @@ impl PlacementConflict {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn service(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, name: instance.clone() } }
+pub(crate) fn none<T>(faults: impl IntoIterator<Item = T>) -> Result<(), NEVec<T>> { NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), Err) }
 
-pub(crate) fn conflicts(faults: impl IntoIterator<Item = PlacementConflict>) -> Result<(), PlanError> {
-    NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), |faults| Err(PlanError::Conflicts(faults)))
-}
+pub(crate) fn service(instance: &Name) -> Subject { Subject::from(Segment::Instance(instance.clone())) }
 
-pub(crate) fn refused(refusals: Vec<Refusal>) -> Result<(), PlanError> { NEVec::try_from_vec(refusals).map_or(Ok(()), |refusals| Err(PlanError::Refused(refusals))) }
-
-fn capacity(resource: Resource, required: u128, observed: Option<u64>) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        let unit = match resource {
-            Resource::Memory | Resource::Disk => {
-                let display = |amount| bytesize::ByteSize::b(amount).display().iec().to_string();
-                if let Ok(needed) = u64::try_from(required) {
-                    let need = display(needed);
-                    match observed.map(display) {
-                        None => return write!(out, "{need} of {resource}, observed unknown"),
-                        Some(have) if need != have || observed == Some(needed) => return write!(out, "{need} of {resource}, observed {have} of {resource}"),
-                        Some(_) => {}
-                    }
-                }
-                " bytes of"
-            }
-            Resource::Cpu | Resource::Gpu => "",
+impl Resource {
+    fn shortage(self, required: u128, held: u128, observed: Option<u64>) -> String {
+        let amount = move |amount: u128| match (self, u64::try_from(amount)) {
+            (Self::Memory | Self::Disk, Ok(bytes)) => format!("{} ({bytes} bytes) of {self}", ByteSize::b(bytes).display().iec()),
+            (Self::Memory | Self::Disk, Err(_)) => format!("{amount} bytes of {self}"),
+            (Self::Cpu | Self::Gpu, _) => format!("{amount} {self}"),
         };
-        write!(out, "{required}{unit} {resource}, observed ")?;
-        match observed {
-            Some(value) => write!(out, "{value}{unit} {resource}"),
-            None => out.write_str("unknown"),
-        }
-    })
+        let beside = match held {
+            0 => String::new(),
+            _ => format!(" beside the {} its other workloads hold", amount(held)),
+        };
+        format!("{}{beside}, observed {}", amount(required), observed.map_or_else(|| "unknown".to_owned(), |capacity| amount(capacity.into())))
+    }
 }

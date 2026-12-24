@@ -129,11 +129,11 @@ impl Paths<'_> {
         let source_attachment = self.attachments.get(source.name());
         let destination_attachment = self.attachments.get(destination.name());
         let belongs = |other: Option<&NetworkAttachment>| source_attachment.zip(other).is_some_and(|(local, other)| local.provider == other.provider && local.network == other.network);
-        let declared = self.environment.networks.iter().find(|network| Some(&network.name) == path.network.as_ref());
+        let declared = self.environment.networks.iter().find(|network| Some(network.id.name()) == path.network.as_ref());
         let routed = match &path.kind {
             None => declared.is_some_and(|network| network.provider.is_none() || belongs(destination_attachment)),
             Some(PathKind::Peering { destination_network }) => declared.is_some_and(|source_network| {
-                let source_network = &source_network.name;
+                let source_network = source_network.id.name();
                 let pair = (source_network.min(destination_network).clone(), source_network.max(destination_network).clone());
                 self.peerings.contains(&pair) && source_attachment.zip(destination_attachment).is_some_and(|(left, right)| left.provider == right.provider && left.network != right.network)
             }),

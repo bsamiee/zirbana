@@ -17,12 +17,11 @@ bench   = false
 [dependencies]
 bytesize.workspace = true
 validated.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["display", "from"] }
 ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_alloc"] }
 microlp.workspace = true
 nonempty-collections.workspace = true
-petgraph = { workspace = true, features = ["graphmap", "std"] }
 rust_decimal.workspace = true
 secrecy.workspace = true
 serde.workspace = true

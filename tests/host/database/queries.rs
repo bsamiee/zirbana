@@ -73,7 +73,7 @@ fn write(host: &Host, app: &str, files: &[(&str, &str)]) -> io::Result<()> {
 
 async fn generated(host: &Host, backend: &Name, extensions: &[&str]) -> Result<Result<Vec<PathBuf>, DeploymentError>, Box<dyn Error>> {
     let database = json!({"queries": "queries", "structure": {"folder": "sql"}, "extensions": extensions});
-    let app = json!({"id": "app:shop", "source": {"node": {"folder": "./shop"}}, "resources": {"db": {"postgres": database}}});
+    let app = json!({"id": "app:shop", "source": {"node": {"path": "./shop"}}, "resources": {"db": {"postgres": database}}});
     let document = Project::from_json(json!({"schema": env!("CARGO_PKG_VERSION"), "backend": backend, "apps": [app]}).to_string().as_bytes())?.into_document();
     Ok(Box::pin(configuration::write(&document.backend, &document.apps, host)).await)
 }

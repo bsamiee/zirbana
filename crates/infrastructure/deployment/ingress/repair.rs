@@ -2,23 +2,23 @@ use jiff::Timestamp;
 use zirbana_docker::containers::is_running;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, Project};
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::gateway::{Gateway, observed, retained_proxy};
 use super::publication::{Drain, Publication, finish};
 use crate::DeploymentError;
-use crate::record::Deployed;
+use crate::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::state::Claim;
 
 // --- [RECOVERY] ------------------------------------------------------------------------
 
-pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim<'_, Deployed>, operation: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &Claim, operation: &OperationId) -> Result<bool, DeploymentError> {
     let OperationTarget::Ingress(owner) = &operation.target else { return Ok(false) };
     if claim.state().journal().get(operation).is_none_or(|held| held.outcome().is_some()) {
         return Ok(false);
     }
     let publish = OperationId { action: OperationAction::Publish, ..operation.clone() };
-    let Some(stored) = claim.state().journal().get(&publish) else { return Ok(false) };
+    let state = claim.state();
+    let Some(stored) = state.journal().get(&publish) else { return Ok(false) };
     let gateway = Gateway::new(docker, project, owner);
     let Some(held) = Publication::recorded(stored)? else {
         if operation != &publish {
@@ -60,7 +60,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
         return Ok(false);
     }
     let installed = gateway.installed(&held.proxy).await?;
-    let dns = || held.release.dns(claim.state(), operation.revision);
+    let dns = || held.release.dns(&state, operation.revision);
     if installed != held.release.configuration && installed == held.previous && dns().flatten().all(|entry| entry.receipts().is_empty()) {
         let reason = "the proxy serves the routes from before this release".to_owned();
         claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;

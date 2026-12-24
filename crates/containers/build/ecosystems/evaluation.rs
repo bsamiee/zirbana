@@ -1,5 +1,5 @@
-use core::iter;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::PathBuf;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
@@ -13,16 +13,16 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, Namespace, Project};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{PinnedImage, platforms};
+use zirbana_registry::{AuthConfig, PinnedImage, platforms};
 
-use crate::ecosystems::{EcosystemError, REPOSITORY};
+use crate::ecosystems::{EcosystemError, in_repository};
 use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Evaluation<'held> {
-    pub image: &'static str,
+    pub image: &'held str,
     pub files: BTreeMap<&'held str, &'held [u8]>,
     pub folder: String,
     pub command: Vec<String>,
@@ -42,11 +42,12 @@ impl Evaluation<'_> {
 pub struct Evaluator {
     cache: Cache,
     namespace: Namespace,
+    credentials: AuthConfig,
 }
 
 impl Evaluator {
     #[must_use]
-    pub const fn new(folder: PathBuf, namespace: Namespace) -> Self { Self { cache: Cache::new(folder), namespace } }
+    pub const fn new(folder: PathBuf, namespace: Namespace, credentials: AuthConfig) -> Self { Self { cache: Cache::new(folder), namespace, credentials } }
 
     pub async fn prune(&self, oldest: Timestamp) -> Result<usize, BuildError> { Ok(self.cache.prune(oldest).await?) }
 
@@ -57,7 +58,7 @@ impl Evaluator {
 
     async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command }: Evaluation<'_>) -> Result<Vec<u8>, NEVec<BuildError>> {
         let invocation = shlex::try_join(command.iter().map(String::as_str)).map_err(EcosystemError::from)?;
-        let image = PinnedImage::parse(image).map_err(BuildError::from)?;
+        let image = PinnedImage::parse(image).map_err(BuildError::from)?.with_credentials(&self.credentials).await.map_err(BuildError::from)?;
         let id = docker.acquire(&image, Some(platform)).await.map_err(BuildError::from)?.id;
         let body = ContainerCreateBody {
             image: Some(id.to_string()),
@@ -69,7 +70,7 @@ impl Evaluator {
         };
         let container = Temporary::create(docker, body, Some(platforms::display(platform).to_string())).await.map_err(BuildError::from)?;
         let evaluated = async {
-            let uploads = files.into_iter().map(|(path, content)| Upload { path: format!("{REPOSITORY}/{path}"), bytes: content.to_vec().into(), mode: 0o644, .. });
+            let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
             container.run(Limits { .. }).await?.success(container.id(), invocation)
         }
@@ -81,21 +82,6 @@ impl Evaluator {
 
 struct Failures(NEVec<BuildError>);
 
-impl From<std::io::Error> for Failures {
-    fn from(source: std::io::Error) -> Self { Self(BuildError::from(source).into()) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn paired<'held>(image: &'static str, files: BTreeMap<&'held str, &'held [u8]>, folder: String, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'held> {
-    const PRELUDE: &str = r#"tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-emit() { printf '\0'; cat "$1"; }"#;
-    let command = iter::chain(["sh".to_owned(), "-ec".to_owned(), format!("{PRELUDE}\n{script}"), "sh".to_owned()], arguments).collect();
-    Evaluation { image, files, folder, command }
-}
-
-pub(super) fn decode_pair(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let mut outputs = bytes.splitn(2, |&byte| byte == 0);
-    (outputs.next().unwrap_or_default(), outputs.next())
+impl From<io::Error> for Failures {
+    fn from(source: io::Error) -> Self { Self(BuildError::from(source).into()) }
 }

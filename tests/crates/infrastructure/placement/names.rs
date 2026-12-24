@@ -2,7 +2,7 @@ use itertools::Itertools;
 use rstest::rstest;
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::provider::aws;
-use zirbana::reference::Owner;
+use zirbana::reference::Address;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, resolved};
@@ -27,13 +27,13 @@ fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(),
     assert_eq!(
         shares,
         [
-            ("ingest2.THUMBS", "object-storage-app-ingest2-thumbs", "ingest2-thumbs"),
-            ("ingest2.db", "main-app-ingest2-db", "ingest2_db"),
-            ("photo-desk.Files", "object-storage-app-photo-desk-files", "photo-desk-files"),
-            ("photo-desk.loginState", "key-value-app-photo-desk-loginstate", "photo-desk_loginstate"),
-            ("photo-desk.mainDb", "main-app-photo-desk-maindb", "photo-desk_maindb"),
-            ("photo-desk.orderEvents", "main-app-photo-desk-orderevents", "photo-desk_orderevents"),
-            ("photo-desk.sessionCache", "cache-app-photo-desk-sessioncache", "photo-desk_sessioncache"),
+            ("app:ingest2/bucket:THUMBS", "object-storage-app-ingest2-thumbs", "ingest2-thumbs"),
+            ("app:ingest2/database:db", "main-app-ingest2-db", "ingest2_db"),
+            ("app:photo-desk/bucket:Files", "object-storage-app-photo-desk-files", "photo-desk-files"),
+            ("app:photo-desk/cache:sessionCache", "cache-app-photo-desk-sessioncache", "photo-desk_sessioncache"),
+            ("app:photo-desk/database:mainDb", "main-app-photo-desk-maindb", "photo-desk_maindb"),
+            ("app:photo-desk/kv:loginState", "key-value-app-photo-desk-loginstate", "photo-desk_loginstate"),
+            ("app:photo-desk/stream:orderEvents", "main-app-photo-desk-orderevents", "photo-desk_orderevents"),
         ]
         .map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name))
     );
@@ -42,9 +42,9 @@ fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(),
 
 #[rstest]
 #[case::machine_pooler_reserves_its_service_name("", true)]
-#[case::hosted_postgres_leaves_the_name_available(r#","place":[{"workload":"instance:ledger","on":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}}]"#, false)]
+#[case::hosted_postgres_leaves_the_name_available(r#","hosted":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}"#, false)]
 fn only_a_machine_database_claims_its_pooler_name(#[case] offering: &str, #[case] reserves_pooler: bool) -> Result<(), Failure> {
-    let text = document(&[], &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger"}},{{"service":"cache","id":"instance:ledger-pgbouncer"}}]{offering}"#));
+    let text = document(&[], &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger"{offering}}},{{"service":"cache","id":"instance:ledger-pgbouncer"}}]"#));
     if reserves_pooler {
         assert_refused(planned(&text)?, &["`instance:ledger-pgbouncer` <- `instance:ledger`"], offering);
     } else {
@@ -69,7 +69,7 @@ fn only_a_machine_database_claims_its_pooler_name(#[case] offering: &str, #[case
 fn amazon_s3_reserves_bucket_names_after_case_folding(#[case] application: &str, #[case] key: &str, #[case] native_name: Option<&str>) -> Result<(), Failure> {
     let source = app(application, &format!(r#","resources":{{"{key}":{{"bucket":{{}}}}}}"#));
     let text = document(&[source], &format!(r#"{ONE},"hosted":[{{"aws.objectStorage":{{"region":"eu-west-1"}}}}]"#));
-    let owner = Owner::App { app: format!("app:{application}").parse()?, key: key.parse()? };
+    let owner = format!("app:{application}/bucket:{key}").parse::<Address>()?;
     match native_name {
         None => {
             assert_refused(planned(&text)?, &[&format!("`{owner}`")], key);

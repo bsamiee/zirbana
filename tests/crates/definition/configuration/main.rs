@@ -57,10 +57,10 @@ const QUEUE_HOMES: &str = include_str!("../../../fixtures/definitions/queue-home
 const STOREFRONT: &str = r#"{
     "schema": "<version>", "backend": "studio",
     "apps": [
-        { "id": "app:catalog", "source": { "node": { "folder": "./apps/catalog" } }, "processes": { "http": { "port": 8188 }, "health": { "port": 8299 } } },
-        { "id": "app:storefront", "source": { "node": { "folder": "./apps/storefront" } }, "resources": {
-            "catalog": { "app": "app:catalog", "process": "http" },
-            "status": { "app": "app:catalog", "process": "health" }
+        { "id": "app:catalog", "source": { "node": { "path": "./apps/catalog" } }, "processes": { "http": { "port": 8188 }, "health": { "port": 8299 } } },
+        { "id": "app:storefront", "source": { "node": { "path": "./apps/storefront" } }, "resources": {
+            "catalog": { "process": "app:catalog/process:http" },
+            "status": { "process": "app:catalog/process:health" }
         } }
     ]
 }"#;

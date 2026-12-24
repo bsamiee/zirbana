@@ -6,19 +6,18 @@ use std::ffi::OsString;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use semver::Version;
 use serde_json::{Value, json};
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host};
-use zirbana_deployment::record::Deployed;
+use zirbana_deployment::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_deployment::retirement::report::{self, Outcome};
 use zirbana_deployment::retirement::{Retirement, Selection, plan};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder};
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_deployment::state::{ClaimStore, DeploymentIdentity};
+use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::{Files, Holder, StateFailure};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -38,8 +37,8 @@ enum Request {
 
 fn definition(networks: &[&str], peerings: &[[&str; 2]]) -> Result<Document, DocumentError> {
     let networks = networks.iter().enumerate().map(|(index, name)| {
-        let peers = peerings.iter().filter_map(|[from, to]| (from == name).then_some(to)).collect_vec();
-        json!({"name": name, "blocks": [format!("10.{index}.0.0/16")], "peers": peers, "provider": {"aws.vpc": {"region": "eu-west-1", "credential": "UNSET"}}})
+        let peers = peerings.iter().filter(|[from, _]| from == name).map(|[_, to]| format!("network:{to}")).collect_vec();
+        json!({"id": format!("network:{name}"), "blocks": [format!("10.{index}.0.0/16")], "peers": peers, "provider": {"aws.vpc": {"region": "eu-west-1", "credential": "UNSET"}}})
     });
     let document = json!({"schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "environments": [{"id": "environment:production", "networks": networks.collect_vec()}]});
     Project::from_json(document.to_string().as_bytes()).map(Project::into_document)
@@ -48,18 +47,18 @@ fn definition(networks: &[&str], peerings: &[[&str; 2]]) -> Result<Document, Doc
 async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Result<Retirement, Box<dyn Error>> {
     let (home, environment, started) = (tempfile::tempdir()?, Name::try_new("production")?, Timestamp::now());
     let host = Host { root: home.path().to_owned(), home: home.path().to_owned(), path: OsString::new(), engine: Engine::read(env::current_exe()?)?, auth_config: None, doppler_token: None, started };
-    let store = ClaimStore::File { store: EngineHome::User(&host.home).path(Location::Directory(Directory::Store)), backend: document.backend.clone() };
-    let holder = Holder { user: "ann".into(), host: "laptop".into(), engine: Version::new(0, 1, 0), command: "apply production".into(), started };
+    let store = ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), &document.backend, None);
+    let holder = Holder { user: "ann".into(), host: "laptop".into(), program: "zirbana 0.1.0".into(), command: "apply production".into(), started };
     let recorded = definition(&NETWORKS, &peerings.iter().map(|(pair, _)| *pair).collect_vec())?;
     let networks = NETWORKS.iter().map(|name| Ok((OperationTarget::VirtualNetwork(Name::try_new(*name)?), Request::Confirmed)));
     let connections = peerings.iter().map(|([network, peer], request)| Ok((OperationTarget::Peering { network: Name::try_new(*network)?, peer: Name::try_new(*peer)? }, *request)));
     let requests = networks.chain(connections).collect::<Result<Vec<_>, InvalidValue>>()?;
-    let mut claim = store.open::<Deployed>(&environment, &holder).await?;
+    let claim = store.open(&environment, &holder).await?;
     claim
         .update(|draft| {
             let revision = Revision::new(started);
             draft.contents.declared = recorded.environment(&environment).cloned().map(Box::new);
-            draft.begin_release(DeploymentIdentity { revision, fingerprint: "checkout-a".into() }, OperationAction::Apply, None, started)?;
+            draft.begin_release(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&"checkout-a")? }, OperationAction::Apply, None, started)?;
             let journal = draft.journal_mut();
             requests.into_iter().try_for_each(|(target, request)| {
                 let id = OperationId { revision, target, action: if request == Request::Removed { OperationAction::Retire } else { OperationAction::Create } };

@@ -2,13 +2,14 @@ use core::iter;
 use core::net::{AddrParseError, IpAddr};
 use std::path::{Component, Path, PathBuf};
 
-use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
+use heck::{AsShoutySnakeCase, AsUpperCamelCase};
 use nutype::nutype;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::VariantArray;
 
 use crate::errors::InvalidValue;
 use crate::hosting::ServiceKind;
+use crate::reference::Kind;
 use crate::resource::connection::Property;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -122,50 +123,77 @@ fn validate_user(name: &str) -> Result<(), InvalidValue> {
 
 #[nutype(
     validate(with = validate_key, error = InvalidValue),
-    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Display, FromStr),
     derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
 pub struct Key(String);
 
 fn validate_key(key: &str) -> Result<(), InvalidValue> {
-    const KEY: &str = "a key: an ASCII letter, then ASCII letters, digits and single interior underscores, and no name an app file of any language reserves: `toJSON`, a keyword of Python or \
-        Rust, `str`, `field`, or a member or record of C#'s `Resources`";
-    const SNAKE: &[&str] = &[
-        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate", "do", "dyn", "else", "enum", "extern", "false", "field", "final", "fn", "for", "gen", "if", "impl",
-        "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "self", "static", "str", "struct", "super", "trait", "true", "try", "type", "typeof",
-        "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
-    ];
-    const MEMBERS: &[&str] = &[
-        "Clone",
-        "Deconstruct",
-        "EqualityContract",
-        "Equals",
-        "Finalize",
-        "Fixtures",
-        "GetHashCode",
-        "GetType",
-        "Load",
-        "MemberwiseClone",
-        "PrintMembers",
-        "ReferenceEquals",
-        "ResourceValues",
-        "Resources",
-        "ToString",
-    ];
-    let is_available = || {
-        let (snake, camel) = (AsSnakeCase(key).to_string(), AsUpperCamelCase(key).to_string());
-        let is_keyword = [PYTHON_KEYWORDS, SNAKE].iter().any(|words| words.binary_search(&snake.as_str()).is_ok());
-        let is_record = camel.strip_suffix("Connection").is_some_and(|stem| ServiceKind::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
-        key != "toJSON" && !is_keyword && !is_record && MEMBERS.binary_search(&camel.as_str()).is_err()
-    };
     let words = key.split('_').all(|word| !word.is_empty() && word.bytes().all(|part| part.is_ascii_alphanumeric()));
-    (key.starts_with(|letter: char| letter.is_ascii_alphabetic()) && words && is_available()).then_some(()).ok_or_else(|| InvalidValue::new(KEY, key))
+    (words && key.starts_with(|letter: char| letter.is_ascii_alphabetic())).ok_or_else(|| InvalidValue::new("a key: an ASCII letter, then ASCII letters, digits and single interior underscores", key))
+}
+
+impl Key {
+    #[must_use]
+    pub fn is_dotnet_member(&self) -> bool {
+        const MEMBERS: &[&str] = &[
+            "Clone",
+            "Deconstruct",
+            "EqualityContract",
+            "Equals",
+            "Finalize",
+            "Fixtures",
+            "GetHashCode",
+            "GetType",
+            "Load",
+            "MemberwiseClone",
+            "PrintMembers",
+            "ReferenceEquals",
+            "ResourceValues",
+            "Resources",
+            "ToString",
+        ];
+        let name = AsUpperCamelCase(self.as_ref()).to_string();
+        let is_record = name.strip_suffix("Connection").is_some_and(|stem| ServiceKind::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
+        is_record || MEMBERS.binary_search(&name.as_str()).is_ok()
+    }
+}
+
+#[nutype(
+    validate(with = validate_label, error = InvalidValue),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Display, FromStr)
+)]
+pub struct Label(String);
+
+fn validate_label(label: &str) -> Result<(), InvalidValue> { validate_name(label).or_else(|_| validate_key(label)) }
+
+impl From<&Name> for Label {
+    #[expect(clippy::expect_used, reason = "A label holds every name")]
+    fn from(value: &Name) -> Self { Self::try_new(value.to_string()).expect("a label of a name") }
+}
+
+impl From<&Key> for Label {
+    #[expect(clippy::expect_used, reason = "A label holds every key")]
+    fn from(value: &Key) -> Self { Self::try_new(value.to_string()).expect("a label of a key") }
+}
+
+#[nutype(
+    validate(with = validate_platform, error = InvalidValue),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
+)]
+pub struct Platform(String);
+
+fn validate_platform(platform: &str) -> Result<(), InvalidValue> {
+    let parts = platform.split('/').collect::<Vec<_>>();
+    let spelled = parts.iter().all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()) && part.parse::<Kind>().is_err());
+    (spelled && matches!(parts.as_slice(), [_, _] | [_, _, _]))
+        .ok_or_else(|| InvalidValue::new("a platform: an operating system, an architecture and an optional variant, such as `linux/arm64/v8`", platform))
 }
 
 #[nutype(
     validate(with = validate_folder, error = InvalidValue),
-    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom),
-    derive_unchecked(serde::Serialize)
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom, Serialize, Deserialize)
 )]
 pub struct Folder(PathBuf);
 

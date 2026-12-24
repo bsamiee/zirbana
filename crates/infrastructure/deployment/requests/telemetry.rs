@@ -2,6 +2,7 @@ use core::num::NonZero;
 use core::pin::pin;
 use std::path::PathBuf;
 
+use async_trait::async_trait;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};
 use futures::StreamExt;
 use http::{Method, StatusCode};
@@ -76,11 +77,12 @@ pub struct Metrics {
     pub history: History,
 }
 
+#[async_trait(?Send)]
 impl Request for Metrics {
     const NAME: &'static str = "metrics";
     const ABOUT: &'static str = "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { environment, otlp, retain, history } = self;
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
@@ -113,11 +115,12 @@ pub struct BillingPeriod {
     pub until: Date,
 }
 
+#[async_trait(?Send)]
 impl Request for Cost {
     const NAME: &'static str = "cost";
     const ABOUT: &'static str = "Report provider catalog tariffs and optional account billing evidence";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let (target, dates) = (Target::Named(self.environment), self.billed.map(|BillingPeriod { from, until }| from..until));
         defined(lifetime, host, async |run, definition| {
             let costs = run.bounded(async || observation::cost::read(definition.document(), &target, host, processors()?, dates).await).await?;
@@ -141,11 +144,12 @@ pub struct ReleaseImport {
     pub otlp: bool,
 }
 
+#[async_trait(?Send)]
 impl Request for ReleaseImport {
     const NAME: &'static str = "telemetry releases";
     const ABOUT: &'static str = "Import recorded release operations from a named environment into observation history";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let store = self.history.open(host).await?;
             let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
@@ -196,11 +200,12 @@ fn kinds() -> ValueParser { ValueParser::new(PossibleValuesParser::new(QueryKind
 
 fn kind_schema(_: &mut SchemaGenerator) -> Schema { json_schema!({ "type": "string", "enum": QueryKind::VARIANTS.iter().copied().map(<&str>::from).collect::<Vec<_>>() }) }
 
+#[async_trait(?Send)]
 impl Request for Query {
     const NAME: &'static str = "telemetry query";
     const ABOUT: &'static str = "Read retained OpenTelemetry evidence or project a service or error report";
 
-    async fn answer(self, run: &mut Run, client: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &mut Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { kind, history, since, until, namespace, environment, service, host, deployment, trace, before, limit, baseline } = self;
         let filter = storage::Query { since: since.map(|moment| moment.0), until: until.map(|moment| moment.0), namespace, environment, service, host, deployment, trace, before, limit };
         let file = observation::history_path(client, history);
@@ -241,11 +246,12 @@ pub struct Probe {
     pub watch: bool,
 }
 
+#[async_trait(?Send)]
 impl Request for Probe {
     const NAME: &'static str = "telemetry probe";
     const ABOUT: &'static str = "Probe an HTTP endpoint from this machine and retain the result";
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = &self;
         let declared = zirbana_monitoring::Probe::new(identity.identity(), endpoint.clone(), identity.every.into());
         let expected = expect_from.unwrap_or(*declared.expected.start())..=expect_to.unwrap_or(*declared.expected.end());
@@ -310,11 +316,12 @@ impl Objective {
     const fn webhook_limit() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
 }
 
+#[async_trait(?Send)]
 impl Request for Objective {
     const NAME: &'static str = "telemetry slo";
     const ABOUT: &'static str = "Evaluate a service level objective against stored independent probes";
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, target, window, until, alerts, webhook, webhook_timeout } = self;
         let rules = alerts.into_iter().map(|AlertArgument(rule)| rule).collect::<Vec<AlertRule>>();
         let path = history.path(host);
