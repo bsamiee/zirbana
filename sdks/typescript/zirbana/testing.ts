@@ -40,11 +40,9 @@ interface Refusal {
 
 type Reply = { readonly id: number | null } & ({ readonly result: unknown } | { readonly error: Refusal });
 
-type Ask = (method: 'fixture' | 'release', params: object) => Promise<unknown>;
-
 interface Session {
     users: number;
-    readonly ask: Ask;
+    readonly ask: (method: 'fixture' | 'release', params: object) => Promise<unknown>;
     readonly close: () => void;
 }
 
@@ -76,6 +74,18 @@ const parse = (line: string): Reply | undefined => {
     }
 };
 
+const settle = (line: string, waiting: Map<number | null, PromiseWithResolvers<unknown>>): Error | undefined => {
+    const reply = parse(line);
+    const answered = reply && waiting.get(reply.id);
+    if (reply === undefined || answered === undefined) {
+        return reply !== undefined && 'error' in reply ? new FixtureError(reply.error) : new Error(`The engine wrote ${inspect(line)}`);
+    }
+    waiting.delete(reply.id);
+    if ('error' in reply) answered.reject(new FixtureError(reply.error));
+    else answered.resolve(reply.result);
+    return undefined;
+};
+
 const attach = (engine: Engine): Session => {
     const child = engine.start(['internal', 'hold'], { stdio: ['pipe', 'pipe', 'inherit'] });
     const waiting = new Map<number | null, PromiseWithResolvers<unknown>>();
@@ -104,21 +114,14 @@ const attach = (engine: Engine): Session => {
     child.on('error', end);
     child.on('close', (status, signal) => { end(new Error(`The engine ended with ${signal ?? `status ${status}`}`)); });
     createInterface({ input: child.stdout }).on('line', (line) => {
-        const reply = parse(line);
-        const answered = reply && waiting.get(reply.id);
-        if (reply === undefined || answered === undefined) {
-            end(reply !== undefined && 'error' in reply ? new FixtureError(reply.error) : new Error(`The engine wrote ${inspect(line)}`));
-            return;
-        }
-        waiting.delete(reply.id);
-        if ('error' in reply) answered.reject(new FixtureError(reply.error));
-        else answered.resolve(reply.result);
-        keepAlive();
+        const failure = settle(line, waiting);
+        if (failure === undefined) keepAlive();
+        else end(failure);
     });
     const attached = answer();
     const session: Session = {
         users: 0,
-        close: () => end(new Error('The fixture session is closed')),
+        close: () => { end(new Error('The fixture session is closed')); },
         ask: async (method, params) => {
             await attached;
             if (ended !== undefined) throw ended;
@@ -177,8 +180,7 @@ export function fixture<Resource extends object>(source: Fixture<Resource>, opti
 export function fixture(source: DatabaseRequest, options?: FixtureOptions): Promise<RelationalDatabase & AsyncDisposable>;
 export async function fixture(source: DatabaseRequest | Fixture<object>, { engine = local, instance }: FixtureOptions = {}): Promise<object> {
     const { request, read } = 'read' in source ? source : { request: source, read: relationalDatabase };
-    const session = sessions.get(engine) ?? attach(engine);
-    sessions.set(engine, session);
+    const session = sessions.getOrInsertComputed(engine, attach);
     session.users++;
     const leave = (): void => {
         if (--session.users === 0) session.close();

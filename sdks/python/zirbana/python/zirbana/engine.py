@@ -13,12 +13,12 @@ from typing import IO
 # --- [TYPES] ----------------------------------------------------------------------------
 
 
-def _executable() -> Path:
+def _executable() -> str | Path:
     name = __name__.partition(".")[0]
     try:
         recorded = files(name) or ()
     except PackageNotFoundError:
-        recorded = ()
+        return name
     return next((Path(str(file.locate())) for file in recorded if file.name == name), Path(get_path("scripts"), name))
 
 

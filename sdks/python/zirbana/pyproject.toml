@@ -16,7 +16,7 @@ dynamic = ["version"]
 Repository = "https://github.com/bsamiee/zirbana"
 
 [dependency-groups]
-dev = ["pyright>=1.1.414", "pytest>=9.2.0"]
+dev = ["pytest>=9.2.0"]
 
 [tool.uv]
 cache-keys = [
@@ -27,8 +27,8 @@ cache-keys = [
     { file = "../../../Cargo.lock" },
     { file = "../../../rust-toolchain.toml" },
     { file = "../../../.cargo/config.toml" },
-    { file = "../../../crates/**/*" },
-    { file = "../../../cli/**/*" },
+    { file = "../../../crates/**/*.{rs,toml,sql,mts,html}" },
+    { file = "../../../cli/**/*.{rs,toml}" },
 ]
 
 [tool.maturin]
