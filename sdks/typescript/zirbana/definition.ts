@@ -26,7 +26,7 @@ export type AddressFamily = "ipv4" | "ipv6";
 export type App = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
-    /** Unique app name within the backend. The serialized ID starts with `app:`. */
+    /** Unique app name within the backend other than `pg`. The document writes it as `app:<name>`. */
     readonly id: `app:${string}`;
     /** Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process. */
     readonly processes?: { readonly [key: string]: ProcessHandle };
@@ -148,7 +148,7 @@ export type Container = {
     readonly env?: { readonly [key: string]: string };
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique container name within its environment. The serialized ID starts with `container:`. */
+    /** Unique container name within its environment. The document writes it as `container:<name>`. */
     readonly id: `container:${string}`;
     /** Container image reference. */
     readonly image: string;
@@ -196,7 +196,7 @@ export type Daemon = {
     readonly env?: { readonly [key: string]: string };
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique daemon name within its environment. The serialized ID starts with `daemon:`. */
+    /** Unique daemon name within its environment. The document writes it as `daemon:<name>`. */
     readonly id: `daemon:${string}`;
     /** Startup, restart, readiness, and shutdown settings. */
     readonly keep?: Supervision;
@@ -234,7 +234,7 @@ export type Disk = {
     readonly detached?: boolean;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique disk name within its environment. The serialized ID starts with `disk:`. */
+    /** Unique disk name within its environment. The document writes it as `disk:<name>`. */
     readonly id: `disk:${string}`;
     /** Machine to attach the disk to. It also selects the provider account and location. */
     readonly on: Machine;
@@ -272,7 +272,7 @@ export type DiskSnapshot = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique snapshot name within its environment. The serialized ID starts with `snapshot:`. */
+    /** Unique snapshot name within its environment. The document writes it as `snapshot:<name>`. */
     readonly id: `snapshot:${string}`;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -315,7 +315,7 @@ export type Environment = {
     readonly disks?: ReadonlyArray<Disk>;
     /** Hosted service overrides by resource category. Categories omitted here inherit the backend defaults. */
     readonly hosted?: ReadonlyArray<HostedService>;
-    /** Environment name. The serialized ID starts with `environment:`. `local` is reserved for development. */
+    /** Unique environment name within the backend other than `local`. The document writes it as `environment:<name>`. */
     readonly id: `environment:${string}`;
     /** Images captured from machines. */
     readonly images?: ReadonlyArray<MachineImage>;
@@ -439,7 +439,7 @@ export type Instance = {
     readonly existing?: string;
     /** Hosted service that runs this instance. Omit to use the environment's hosted service for the category, or its machines. */
     readonly hosted?: HostedService;
-    /** Unique instance name within its environment. The serialized ID starts with `instance:`. */
+    /** Unique instance name within its environment. The document writes it as `instance:<name>`. */
     readonly id: `instance:${string}`;
     /** Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider. */
     readonly major?: number;
@@ -540,7 +540,7 @@ export type Machine = {
     readonly connection?: MachineConnection;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique machine name within the backend. The serialized ID starts with `machine:`. */
+    /** Unique machine name within the backend. The document writes it as `machine:<name>`. */
     readonly id: `machine:${string}`;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -580,7 +580,7 @@ export type MachineImage = {
     readonly aliases?: ReadonlyArray<Address>;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique image name within its environment. The serialized ID starts with `image:`. */
+    /** Unique image name within its environment. The document writes it as `image:<name>`. */
     readonly id: `image:${string}`;
     /** Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location. */
     readonly machine: Machine;
@@ -691,7 +691,7 @@ export type Package = {
 /** Placement rule for a workload or service instance, including its eligible machines and replica count. */
 export type Place = {
     /** Eligible machines. Omit to use every machine in the environment. */
-    readonly on?: Machine | readonly [Machine, ...ReadonlyArray<Machine>];
+    readonly on?: Machine | ReadonlyArray<Machine>;
     /** Copies of a continuous process. Defaults to 1. Other workloads support one copy. Hosted services manage their own replicas. */
     readonly replicas?: Replicas;
     /** Process, container, daemon, named instance, or resource category to place. */
@@ -834,7 +834,7 @@ export type ReservedAddress = {
     readonly existing?: string;
     /** Address family of a new address. Defaults to IPv4. */
     readonly family?: AddressFamily;
-    /** Unique address name within its environment. The serialized ID starts with `address:`. */
+    /** Unique address name within its environment. The document writes it as `address:<name>`. */
     readonly id: `address:${string}`;
     /** Provider network interface ID. Specify it when the machine has no unique primary interface. */
     readonly interface?: string;
@@ -1090,7 +1090,7 @@ export type Volume = {
     readonly aliases?: ReadonlyArray<Address>;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique volume name within its environment. The serialized ID starts with `volume:`. */
+    /** Unique volume name within its environment. The document writes it as `volume:<name>`. */
     readonly id: `volume:${string}`;
     /** Machine holding the volume. Omit to use the machine of the workload that mounts it. */
     readonly on?: Machine;
@@ -1108,7 +1108,7 @@ export type Vpc = {
     readonly blocks: readonly [IpNet, ...ReadonlyArray<IpNet>];
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Unique network name within its environment. The serialized ID starts with `network:`. */
+    /** Unique network name within its environment. The document writes it as `network:<name>`. */
     readonly id: `network:${string}`;
     /** Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH. */
     readonly operators?: ReadonlyArray<IpNet>;
@@ -1133,7 +1133,7 @@ export type Zone = {
     readonly "azure.dns": import("#/providers/azure").Zone;
 } | {
     readonly externalZone: {
-        /** Zone domain, serialized as `zone:<domain>`. */
+        /** Domain of the zone. The document writes it as `zone:<domain>`. */
         readonly id: `zone:${string}`;
     };
 };
@@ -1149,7 +1149,7 @@ export function acme(...stated: unknown[]): unknown {
 /**
  * Deployable application with a source, processes, resource requests, and settings.
  *
- * @param name Unique app name within the backend. The serialized ID starts with `app:`.
+ * @param name Unique app name within the backend other than `pg`. The document writes it as `app:<name>`.
  * @param source Application build input, static files, or prebuilt image.
  */
 export function app<const Processes extends { readonly [key: string]: Process } = Record<never, never>>(name: string, source: Source, options?: Omit<App, "id" | "source" | "processes"> & { readonly processes?: Processes; }): Omit<App, "processes"> & { readonly processes: { readonly [Key in keyof Processes]: ProcessHandle }; };
@@ -1246,7 +1246,7 @@ export function ssh(...stated: unknown[]): unknown {
 /**
  * Standalone Docker container with its own lifetime and restart policy.
  *
- * @param name Unique container name within its environment. The serialized ID starts with `container:`.
+ * @param name Unique container name within its environment. The document writes it as `container:<name>`.
  */
 export function container(name: string, options: Omit<Container, "id">): Container;
 export function container(...stated: unknown[]): unknown {
@@ -1256,7 +1256,7 @@ export function container(...stated: unknown[]): unknown {
 /**
  * Native service managed by launchd on macOS or systemd on Linux.
  *
- * @param name Unique daemon name within its environment. The serialized ID starts with `daemon:`.
+ * @param name Unique daemon name within its environment. The document writes it as `daemon:<name>`.
  */
 export function daemon(name: string, options: Omit<Daemon, "id">): Daemon;
 export function daemon(...stated: unknown[]): unknown {
@@ -1266,7 +1266,7 @@ export function daemon(...stated: unknown[]): unknown {
 /**
  * Block storage that outlives its machine.
  *
- * @param name Unique disk name within its environment. The serialized ID starts with `disk:`.
+ * @param name Unique disk name within its environment. The document writes it as `disk:<name>`.
  */
 export function disk(name: string, options: Omit<Disk, "id">): Disk;
 export function disk(...stated: unknown[]): unknown {
@@ -1276,7 +1276,7 @@ export function disk(...stated: unknown[]): unknown {
 /**
  * Point-in-time copy of a disk.
  *
- * @param name Unique snapshot name within its environment. The serialized ID starts with `snapshot:`.
+ * @param name Unique snapshot name within its environment. The document writes it as `snapshot:<name>`.
  */
 export function diskSnapshot(name: string, source: SnapshotSource, options?: Omit<DiskSnapshot, "id" | "source">): DiskSnapshot;
 export function diskSnapshot(...stated: unknown[]): unknown {
@@ -1288,7 +1288,7 @@ export type EnvironmentOptions = Omit<Environment, "id" | "addresses" | "backup"
 /**
  * Deployment environment with its own machines, services, application settings, and routes.
  *
- * @param name Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.
+ * @param name Unique environment name within the backend other than `local`. The document writes it as `environment:<name>`.
  */
 export function environment(name: string, ...declarations: (ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry | Volume)[] | [...(ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry | Volume)[], options: EnvironmentOptions]): Environment;
 export function environment(...stated: unknown[]): unknown {
@@ -1307,7 +1307,7 @@ export function ingress(...stated: unknown[]): unknown {
  * Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.
  *
  * @param service Resource category this instance serves, such as `postgres` or `bucket`.
- * @param name Unique instance name within its environment. The serialized ID starts with `instance:`.
+ * @param name Unique instance name within its environment. The document writes it as `instance:<name>`.
  */
 export function instance(service: ResourceKind, name: string, options?: Omit<Instance, "service" | "id">): Instance;
 export function instance(...stated: unknown[]): unknown {
@@ -1345,7 +1345,7 @@ export function local(...stated: unknown[]): unknown {
 /**
  * Machine available for deployment in an environment.
  *
- * @param name Unique machine name within the backend. The serialized ID starts with `machine:`.
+ * @param name Unique machine name within the backend. The document writes it as `machine:<name>`.
  * @param capacity Server at a provider, or an existing machine reached over SSH.
  */
 export function machine(name: string, capacity: Capacity, options?: Omit<Machine, "id" | "capacity">): Machine;
@@ -1356,7 +1356,7 @@ export function machine(...stated: unknown[]): unknown {
 /**
  * Machine image captured from a boot disk.
  *
- * @param name Unique image name within its environment. The serialized ID starts with `image:`.
+ * @param name Unique image name within its environment. The document writes it as `image:<name>`.
  * @param machine Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.
  */
 export function machineImage(name: string, machine: Machine, options?: Omit<MachineImage, "id" | "machine">): MachineImage;
@@ -1484,7 +1484,7 @@ export function identity(...stated: unknown[]): unknown {
 /**
  * Public address that outlives its machine.
  *
- * @param name Unique address name within its environment. The serialized ID starts with `address:`.
+ * @param name Unique address name within its environment. The document writes it as `address:<name>`.
  */
 export function reservedAddress(name: string, options: Omit<ReservedAddress, "id">): ReservedAddress;
 export function reservedAddress(...stated: unknown[]): unknown {
@@ -1625,7 +1625,7 @@ export function telemetry(...stated: unknown[]): unknown {
 /**
  * Docker volume that outlives the containers using it. Declared volumes are unavailable.
  *
- * @param name Unique volume name within its environment. The serialized ID starts with `volume:`.
+ * @param name Unique volume name within its environment. The document writes it as `volume:<name>`.
  */
 export function volume(name: string, options?: Omit<Volume, "id">): Volume;
 export function volume(...stated: unknown[]): unknown {
@@ -1637,7 +1637,7 @@ export type VpcOptions = Omit<Vpc, "id" | "blocks" | "subnets">;
 /**
  * Private address space with its subnets and routes.
  *
- * @param name Unique network name within its environment. The serialized ID starts with `network:`.
+ * @param name Unique network name within its environment. The document writes it as `network:<name>`.
  * @param blocks Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.
  */
 export function vpc(name: string, blocks: readonly [IpNet, ...ReadonlyArray<IpNet>], ...declarations: (Subnet)[] | [...(Subnet)[], options: VpcOptions]): Vpc;
@@ -1648,11 +1648,11 @@ export function vpc(...stated: unknown[]): unknown {
 /**
  * Domain managed outside the engine. DNS records are observed through DNS queries.
  *
- * @param domain Zone domain, serialized as `zone:<domain>`.
+ * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
 export function externalZone(domain: string): {
     readonly externalZone: {
-        /** Zone domain, serialized as `zone:<domain>`. */
+        /** Domain of the zone. The document writes it as `zone:<domain>`. */
         readonly id: `zone:${string}`;
     };
 };

@@ -63,7 +63,7 @@ export type Zone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Zone domain, serialized as `zone:<domain>`. */
+    /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -116,7 +116,7 @@ function blob(...stated: unknown[]): unknown {
 /**
  * A public Azure DNS zone in its subscription and resource group.
  *
- * @param domain Zone domain, serialized as `zone:<domain>`.
+ * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
 function dns(domain: string, options: Omit<Zone, "id">): {
     readonly "azure.dns": Zone;

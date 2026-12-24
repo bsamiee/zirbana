@@ -8,9 +8,9 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
-use crate::decoding::{Distinct, OneOrDistinct};
+use crate::decoding::{Either, OneOrMore};
 use crate::environment::Environment;
-use crate::errors::{Refusal, Site, Subject, repeated};
+use crate::errors::{Refusal, Site, Subject, listed, repeated};
 use crate::names::VariableName;
 use crate::provider::{ObjectStorage, aws, azure, digitalocean, google};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
@@ -154,14 +154,12 @@ impl HostedService {
 pub struct Instance {
     #[schemars(description = "Resource category this instance serves, such as `postgres` or `bucket`.")]
     pub service: ResourceKind,
-    #[schemars(description = "Unique instance name within its environment. The serialized ID starts with `instance:`.")]
     pub id: Id<{ Kind::Instance }>,
     #[schemars(description = "Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.")]
     pub major: Option<NonZero<u16>> = None,
     #[schemars(description = "Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues \
-        with their own database can be assigned to PostgreSQL.")]
+        with their own database can be assigned to PostgreSQL.", with = "Option<Vec<Address>>", length(min = 1))]
     #[schemars(transform = Annotation::Reference(vec!["app", "queue"]))]
-    #[serde_as(as = "Option<Distinct>")]
     pub serves: Option<NEVec<Address>> = None,
     #[schemars(description = "Hosted service that runs this instance. Omit to use the environment's hosted service for the category, or its machines.")]
     pub hosted: Option<HostedService> = None,
@@ -180,8 +178,8 @@ pub struct Instance {
 pub struct Place {
     #[schemars(description = "Process, container, daemon, named instance, or resource category to place.")]
     pub workload: Workload,
-    #[schemars(description = "Eligible machines. Omit to use every machine in the environment.")]
-    #[serde_as(as = "Option<OneOrDistinct>")]
+    #[schemars(description = "Eligible machines. Omit to use every machine in the environment.", with = "Option<Either<Id<{ Kind::Machine }>, Vec<Id<{ Kind::Machine }>>>>")]
+    #[serde_as(deserialize_as = "Option<OneOrMore>")]
     pub on: Option<NEVec<Id<{ Kind::Machine }>>> = None,
     #[schemars(description = "Copies of a continuous process. Defaults to 1. Other workloads support one copy. Hosted services manage their own replicas.")]
     pub replicas: Replicas = Replicas::Count(NonZero::<u16>::MIN),
@@ -239,7 +237,8 @@ fn unrequested<'app>(apps: impl IntoIterator<Item = &'app App>, serve: &Address)
 
 fn served(root: &Site, instances: &[Instance], refusal: impl Fn(&Address) -> Option<String>) -> impl Iterator<Item = Refusal> {
     let rows = root.rows("instances", instances).flat_map(|(at, instance)| at.rows("serves", instance.serves.iter().flatten()));
-    rows.filter_map(move |(at, serve)| Some(at.refuse(refusal(serve)?)))
+    let twice = root.rows("instances", instances).flat_map(|(at, instance)| listed(&at.key("serves"), instance.serves.iter().flatten())).collect_vec();
+    rows.filter_map(move |(at, serve)| Some(at.refuse(refusal(serve)?))).chain(twice)
 }
 
 pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
@@ -264,7 +263,7 @@ pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declar
             },
         };
         let misplaced = on.iter().flatten().filter_map(|id| Some(at.key("on").refuse(environment.absent(id)?)));
-        missing.map(|reason| at.key("workload").refuse(reason)).into_iter().chain(misplaced).collect_vec()
+        missing.map(|reason| at.key("workload").refuse(reason)).into_iter().chain(misplaced).chain(listed(&at.key("on"), on.iter().flatten())).collect_vec()
     });
     let twice = repeated(places.map(|(at, place)| (&place.workload, at)), |workload| format!("{workload} is placed more than once"));
     serving.chain(instances).chain(placing).chain(twice).collect()

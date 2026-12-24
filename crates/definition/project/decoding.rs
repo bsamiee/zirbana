@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nonempty_collections::NEVec;
-use schemars::json_schema;
+use schemars::JsonSchema;
 use serde::de::{DeserializeOwned, Error, IntoDeserializer};
 use serde::{Deserialize, Deserializer};
 use serde_path_to_error::Track;
@@ -32,57 +32,25 @@ impl<'de> Deserialize<'de> for Lexical {
 }
 
 #[derive(Debug)]
-pub(crate) struct Distinct;
+pub(crate) struct OneOrMore;
 
-impl<'de, T> DeserializeAs<'de, NEVec<T>> for Distinct
-where T: Deserialize<'de> + Ord
-{
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NEVec<T>, D::Error> {
-        let ordered = NEVec::<T>::deserialize(deserializer)?;
-        let unique = ordered.iter().collect::<BTreeSet<_>>();
-        (unique.len() == ordered.len().get()).then_some(ordered).ok_or_else(|| D::Error::custom("invalid entry: found duplicate value"))
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct OneOrDistinct;
-
-impl<'de, T> DeserializeAs<'de, NEVec<T>> for OneOrDistinct
-where T: DeserializeOwned + Ord
-{
+impl<'de, T: DeserializeOwned> DeserializeAs<'de, NEVec<T>> for OneOrMore {
+    #[expect(clippy::redundant_closure_for_method_calls, reason = "The method's own lifetimes bind too early for the visitor")]
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NEVec<T>, D::Error> {
         UntaggedEnumVisitor::new()
             .expecting("one value, or a list of at least one")
             .string(|word| T::deserialize(word.into_deserializer()).map(NEVec::new))
-            .seq(|items| items.deserialize::<DeserializeAsWrap<NEVec<T>, Distinct>>().map(DeserializeAsWrap::into_inner))
+            .seq(|items| items.deserialize())
             .deserialize(deserializer)
     }
 }
 
-macro_rules! schema_as {
-    ($($reader:ident as $value:ty $(where $item:ident)? => |$generator:ident| $schema:expr),+ $(,)?) => {$(
-        impl$(<$item: schemars::JsonSchema>)? serde_with::schemars_1::JsonSchemaAs<$value> for $reader {
-            fn inline_schema() -> bool { true }
-
-            fn schema_name() -> std::borrow::Cow<'static, str> { concat!(stringify!($reader), stringify!($value)).into() }
-
-            fn json_schema($generator: &mut schemars::SchemaGenerator) -> schemars::Schema { $schema }
-        }
-
-        impl$(<$item: serde::Serialize + Clone>)? serde_with::SerializeAs<$value> for $reader {
-            fn serialize_as<S: serde::Serializer>(source: &$value, serializer: S) -> Result<S::Ok, S::Error> { serde::Serialize::serialize(source, serializer) }
-        }
-    )+};
-}
-
-pub(crate) use schema_as;
-
-schema_as! {
-    Distinct as NEVec<T> where T => |generator| json_schema!({ "type": "array", "items": generator.subschema_for::<T>(), "minItems": 1 }),
-    OneOrDistinct as NEVec<T> where T => |generator| {
-        let one = generator.subschema_for::<T>();
-        json_schema!({ "anyOf": [one, { "type": "array", "items": one, "minItems": 1 }] })
-    },
+#[derive(JsonSchema)]
+#[schemars(untagged, inline)]
+#[expect(dead_code, reason = "The schema reads both forms and no code builds one")]
+pub(crate) enum Either<A, B> {
+    Short(A),
+    Full(B),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

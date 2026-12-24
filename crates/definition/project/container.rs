@@ -22,7 +22,6 @@ use crate::schema::{builder, record, words};
 #[serde(bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, O: Serialize, I: fmt::Display"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Container<K = Supervision, O = (), I = Reference> {
-    #[schemars(description = "Unique container name within its environment. The serialized ID starts with `container:`.")]
     pub id: Id<{ Kind::Container }>,
     #[schemars(description = "Container image reference.", with = "String")]
     #[serde_as(deserialize_as = "Pulled", serialize_as = "serde_with::DisplayFromStr")]
@@ -56,7 +55,6 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
 #[record]
 #[schemars(description = "Docker volume that outlives the containers using it. Declared volumes are unavailable.", transform = builder(&["id"]))]
 pub struct Volume {
-    #[schemars(description = "Unique volume name within its environment. The serialized ID starts with `volume:`.")]
     pub id: Id<{ Kind::Volume }>,
     #[schemars(description = "Machine holding the volume. Omit to use the machine of the workload that mounts it.")]
     pub on: Option<Id<{ Kind::Machine }>> = None,

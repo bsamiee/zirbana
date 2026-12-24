@@ -39,7 +39,7 @@ export type Zone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Zone domain, serialized as `zone:<domain>`. */
+    /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     readonly project: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -89,7 +89,7 @@ function storage(...stated: unknown[]): unknown {
 /**
  * Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
  *
- * @param domain Zone domain, serialized as `zone:<domain>`.
+ * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
 function dns(domain: string, options: Omit<Zone, "id">): {
     readonly "google.dns": Zone;

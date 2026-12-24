@@ -42,7 +42,7 @@ class Zone(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Zone domain, serialized as `zone:<domain>`."""
+    """Domain of the zone. The document writes it as `zone:<domain>`."""
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
@@ -84,7 +84,7 @@ def zone(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[z
     """DigitalOcean DNS zone in the account selected by the credentials.
 
     Args:
-        domain: Zone domain, serialized as `zone:<domain>`.
+        domain: Domain of the zone. The document writes it as `zone:<domain>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.

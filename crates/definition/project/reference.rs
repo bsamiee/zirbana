@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::errors::InvalidValue;
+use crate::errors::{InvalidValue, led};
 use crate::names::{Domain, Key, Label, NAME, Name, Platform, domain};
 use crate::schema::{Annotation, record};
 
@@ -122,6 +122,10 @@ impl FromStr for Address {
 
 // --- [IDENTITIES]
 
+impl Kind {
+    pub(crate) const fn spans_environments(self) -> bool { matches!(self, Self::App | Self::Environment | Self::Machine) }
+}
+
 macro_rules! field {
     ($type:ty, $field:ident) => {{
         _ = core::mem::offset_of!($type, $field);
@@ -130,7 +134,7 @@ macro_rules! field {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "Typed resource identifier serialized as `<kind>:<name>`.")]
+#[schemars(description = format!("Unique {KIND} name within {}{}. The document writes it as `{KIND}:<name>`.", if KIND.spans_environments() { "the backend" } else { "its environment" }, led(" other than ", reserved(KIND).map(|word| format!("`{word}`")))))]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Annotation::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
 #[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), NAME), "maxLength" = KIND.to_string().len() + 64))]
 #[display("{KIND}:{name}")]
@@ -197,7 +201,7 @@ macro_rules! identified {
 identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, Instance, Volume, Container, Daemon);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "DNS zone identifier serialized as `zone:<domain>`.")]
+#[schemars(description = "Domain of the zone. The document writes it as `zone:<domain>`.")]
 #[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
 #[display("zone:{domain}")]
 pub struct ZoneId {
@@ -332,6 +336,4 @@ pub const fn reserved(kind: Kind) -> Option<&'static str> {
     }
 }
 
-fn unidentified(kind: Kind, found: impl Into<String>) -> InvalidValue {
-    InvalidValue::new(format!("an identity written `{kind}:` and a name{}", reserved(kind).into_iter().format_with("", |word, write| write(&format_args!(" other than `{word}`")))), found)
-}
+fn unidentified(kind: Kind, found: impl Into<String>) -> InvalidValue { InvalidValue::new(format!("an identity written `{kind}:` and a name{}", led(" other than ", reserved(kind))), found) }

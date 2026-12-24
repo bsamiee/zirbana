@@ -4,12 +4,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use schemars::json_schema;
 use serde::{Deserialize, Deserializer, de};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 
-use crate::decoding::schema_as;
+use crate::decoding::Either;
 use crate::names::Folder;
 use crate::quantities::Duration;
 use crate::reference::ResourceOptions;
@@ -30,8 +29,8 @@ pub struct Postgres {
     #[schemars(description = "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Setting> = BTreeMap::new(),
-    #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.")]
-    #[serde_as(as = "Option<FolderOrStructure>")]
+    #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.", with = "Option<Either<Folder, Structure>>")]
+    #[serde_as(deserialize_as = "Option<FolderOrStructure>")]
     pub structure: Option<Structure> = None,
     #[schemars(description = "Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.")]
     pub queries: Option<Folder> = None,
@@ -118,13 +117,6 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
             .map(|options| options.deserialize())
             .deserialize(deserializer)
     }
-}
-
-schema_as! {
-    FolderOrStructure as Structure => |generator| {
-        let (folder, structure) = (generator.subschema_for::<Folder>(), generator.subschema_for::<Structure>());
-        json_schema!({ "anyOf": [folder, structure] })
-    },
 }
 
 #[words]

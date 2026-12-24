@@ -163,7 +163,7 @@ pub struct Files {
 
 // --- [IMAGES]
 
-#[record]
+#[record(derive_more::FromStr)]
 #[schemars(description = "Prebuilt container image.")]
 pub struct Image {
     #[schemars(description = "Container image reference pinned by digest.", with = "String")]
@@ -174,21 +174,6 @@ pub struct Image {
 impl Image {
     #[must_use]
     pub const fn reference(&self) -> &Reference { &self.pin.reference }
-}
-
-impl core::str::FromStr for Image {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> { text.parse().map(|pin| Self { pin }) }
-}
-
-impl TryFrom<Reference> for Image {
-    type Error = InvalidValue;
-
-    fn try_from(reference: Reference) -> Result<Self, Self::Error> {
-        let found = reference.whole();
-        found.parse().map_err(|_| InvalidValue::new(IMAGE_DIGEST, found))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]

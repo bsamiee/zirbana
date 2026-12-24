@@ -121,6 +121,13 @@ impl<'description> Builder<'description> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Identity<'description> {
+    kind: &'description str,
+    part: &'description str,
+    doc: Option<&'description str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Child<'description> {
     pub(crate) kind: &'description str,
@@ -166,7 +173,7 @@ struct Call<'description> {
 pub struct Bindings<'description> {
     shapes: BTreeMap<&'description str, SchemaNode<'description>>,
     builders: Vec<Builder<'description>>,
-    kinds: BTreeMap<&'description str, (&'description str, &'description str)>,
+    kinds: BTreeMap<&'description str, Identity<'description>>,
 }
 
 impl<'description> Bindings<'description> {
@@ -178,7 +185,7 @@ impl<'description> Bindings<'description> {
         let absent = shapes.values().flat_map(SchemaNode::nested).filter_map(|node| node.shape.named()).filter(|name| !shapes.contains_key(name)).unique();
         NEVec::try_from_vec(absent.map(|name| refused(name, "is named by no definition")).collect()).map_or(Ok(()), Err)?;
         let kinds = shapes.extract_if(.., |_, node| matches!(node.role, Some(Annotation::Kind { .. })));
-        let kinds = kinds.filter_map(|(name, node)| if let Some(Annotation::Kind { word, part }) = node.role { Some((name, (word, part))) } else { None }).collect();
+        let kinds = kinds.filter_map(|(name, node)| if let Some(Annotation::Kind { word, part }) = node.role { Some((name, Identity { kind: word, part, doc: node.doc })) } else { None }).collect();
         let variants = shapes.iter().flat_map(|(&shape, node)| iter::once((shape, node, false)).chain(node.members().iter().map(move |member| (shape, member, true))));
         let built = variants.filter_map(|(shape, node, variant)| {
             let positional = node.positional()?;
@@ -230,7 +237,7 @@ impl<'description> Bindings<'description> {
             }
             (Some(Annotation::Key(tag)), _) => SchemaNode::union(iter::once(SchemaNode::bare(SchemaType::String)).chain(self.tagged(tag).map(|built| self.returned(built)))),
             (Some(Annotation::Children { .. }), SchemaType::Map(item)) if let Some(row) = item.shape.named() => SchemaNode::bare(SchemaType::Map(SchemaNode::bare(SchemaType::Handle(row)).into())),
-            (_, SchemaType::Named(shape)) if let Some((kind, _)) = self.kinds.get(shape) => SchemaNode::union(self.targets(kind)),
+            (_, SchemaType::Named(shape)) if let Some(identity) = self.kinds.get(shape) => SchemaNode::union(self.targets(identity.kind)),
             (_, SchemaType::List { item, non_empty }) => SchemaNode::bare(SchemaType::List { item: held(item, "Item").into(), non_empty: *non_empty }),
             (_, SchemaType::Map(item)) => {
                 let linked = if let Some(Conversion::Linked { child, .. }) = self.conversion(node, &[]) { self.targets(child.kind) } else { Vec::new() };
@@ -241,10 +248,10 @@ impl<'description> Bindings<'description> {
                 let fields = fields.iter().map(|(&key, field)| {
                     let inner = if payload { format!("{name}Fields") } else { suffixed(name, [key]) };
                     let typed = match field.node.shape.named().filter(|_| key == IDENTITY).and_then(|shape| self.kinds.get(shape)) {
-                        Some((kind, _)) => SchemaNode::bare(SchemaType::Identifier(kind)),
-                        None => self.typed(&field.node, home, &inner),
+                        Some(&Identity { kind, doc, .. }) => SchemaNode { doc, ..SchemaNode::bare(SchemaType::Identifier(kind)) },
+                        None => SchemaNode { doc: field.node.doc, ..self.typed(&field.node, home, &inner) },
                     };
-                    (key, Field { required: field.required, node: SchemaNode { doc: field.node.doc, ..typed } })
+                    (key, Field { required: field.required, node: typed })
                 });
                 SchemaNode { doc: node.doc, name: Some((home, name.to_owned())), ..SchemaNode::bare(SchemaType::Record(fields.collect())) }
             }
@@ -316,7 +323,7 @@ impl<'description> Bindings<'description> {
 
 fn build<'description>(
     shapes: &BTreeMap<&'description str, SchemaNode<'description>>,
-    kinds: &BTreeMap<&'description str, (&'description str, &'description str)>,
+    kinds: &BTreeMap<&'description str, Identity<'description>>,
     shape: &'description str,
     node: &SchemaNode<'description>,
     variant: bool,
@@ -337,14 +344,15 @@ fn build<'description>(
     let stated = positional.iter().filter_map(|field| record.get_key_value(field)).map(|entry| (true, entry));
     let rest = record.iter().filter(|(field, _)| !positional.contains(field)).map(|entry| (false, entry));
     let parameters = stated.chain(rest).map(|(positioned, (&key, Field { required, node: field }))| {
-        let kind = match (field.shape.named().and_then(|name| kinds.get(name)), declared(field)) {
-            (Some(&(kind, part)), _) if key == IDENTITY => ParameterKind::Name { kind, part },
+        let identity = field.shape.named().filter(|_| key == IDENTITY).and_then(|name| kinds.get(name));
+        let kind = match (identity, declared(field)) {
+            (Some(&Identity { kind, part, .. }), _) => ParameterKind::Name { kind, part },
             _ if positioned => ParameterKind::Argument,
             (_, Some((target, single))) if alone(target) => ParameterKind::Declarations { shape: target, single },
             _ if field.role == Some(Annotation::Version) => ParameterKind::Version,
             _ => ParameterKind::Option,
         };
-        Parameter { key, required: *required, node: field.clone(), kind }
+        Parameter { key, required: *required, node: SchemaNode { doc: field.doc.or_else(|| identity?.doc), ..field.clone() }, kind }
     });
     let source = tag.unwrap_or(shape);
     Some(Builder { module: homed(source).0, name: named(source), doc: node.doc.or(payload.doc), shape, tag, owner, member: variant.then(|| node.clone()), parameters: parameters.collect() })

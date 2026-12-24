@@ -13,7 +13,6 @@ use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
 use crate::container::{Container, Lifetime, Volume};
 use crate::daemon::{Binary, Daemon, OUTBOX_RELAY};
-use crate::decoding::Distinct;
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService};
 use crate::machine::{Asset, Capacity, Disk, DiskSnapshot, Docker, Image, Machine, ReservedAddress, Retirement, check_assets, check_jumps};
@@ -34,7 +33,6 @@ use crate::{hosting, literal, network, route};
 #[record]
 #[schemars(description = "Deployment environment with its own machines, services, application settings, and routes.", transform = builder(&["id"]))]
 pub struct Environment {
-    #[schemars(description = "Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.")]
     pub id: Id<{ Kind::Environment }>,
     #[schemars(description = "Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.")]
     pub postgres: BTreeMap<String, postgres::Setting> = BTreeMap::new(),
@@ -72,8 +70,7 @@ pub struct Environment {
     pub instances: Vec<Instance> = Vec::new(),
     #[schemars(description = "Docker volumes that outlive the containers using them.")]
     pub volumes: Vec<Volume> = Vec::new(),
-    #[schemars(description = "Nonempty list of apps to run in this environment. Omit to run every app in the backend.")]
-    #[serde_as(as = "Option<Distinct>")]
+    #[schemars(description = "Nonempty list of apps to run in this environment. Omit to run every app in the backend.", with = "Option<Vec<Id<{ Kind::App }>>>", length(min = 1))]
     pub apps: Option<NEVec<Id<{ Kind::App }>>> = None,
     #[schemars(description = "Explicit workload and service placement rules. Omit a rule to let the engine choose placement.")]
     pub place: Vec<Place> = Vec::new(),
@@ -343,6 +340,7 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
     check_workloads(root, &environment.containers, &environment.daemons)
         .chain(reserved)
         .chain(apps)
+        .chain(listed(&root.key("apps"), environment.apps.iter().flatten()))
         .chain(scraped("service", |scrape| scrape.service.to_string()))
         .chain(scraped("endpoint", |scrape| scrape.endpoint.to_string()))
         .chain(directory)

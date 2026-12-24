@@ -178,16 +178,12 @@ pub enum DnsZone {
     Azure(Zone<azure::Zone>),
     #[serde(rename = "externalZone")]
     #[schemars(description = "Domain managed outside the engine. DNS records are observed through DNS queries.", transform = builder(&["id"]))]
-    External {
-        #[schemars(description = "Zone domain, serialized as `zone:<domain>`.")]
-        id: ZoneId,
-    },
+    External { id: ZoneId },
 }
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "{At}")]
 pub struct Zone<At> {
-    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.")]
     pub id: ZoneId,
     #[serde(flatten)]
     pub at: At,

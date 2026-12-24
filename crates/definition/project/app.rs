@@ -34,7 +34,6 @@ pub mod source;
 #[record]
 #[schemars(description = "Deployable application with a source, processes, resource requests, and settings.", transform = builder(&["id", "source"]))]
 pub struct App {
-    #[schemars(description = "Unique app name within the backend. The serialized ID starts with `app:`.")]
     pub id: Id<{ Kind::App }>,
     #[schemars(description = "Application build input, static files, or prebuilt image.")]
     pub source: Source,

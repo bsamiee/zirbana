@@ -26,7 +26,6 @@ pub const OUTBOX_RELAY: &str = "outbox-relay";
 #[serde(bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
-    #[schemars(description = "Unique daemon name within its environment. The serialized ID starts with `daemon:`.")]
     pub id: Id<{ Kind::Daemon }>,
     #[schemars(description = "Executable and command arguments.", with = "Vec<String>", length(min = 1))]
     pub command: CommandLine,

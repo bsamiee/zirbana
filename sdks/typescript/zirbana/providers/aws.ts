@@ -47,7 +47,7 @@ export type Zone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Zone domain, serialized as `zone:<domain>`. */
+    /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -102,7 +102,7 @@ function s3(...stated: unknown[]): unknown {
 /**
  * Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
  *
- * @param domain Zone domain, serialized as `zone:<domain>`.
+ * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
 function route53(domain: string, options?: Omit<Zone, "id">): {
     readonly "aws.route53": Zone;

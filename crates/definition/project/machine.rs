@@ -18,7 +18,6 @@ use crate::schema::{builder, record, words};
 #[record]
 #[schemars(description = "Machine available for deployment in an environment.", transform = builder(&["id", "capacity"]))]
 pub struct Machine {
-    #[schemars(description = "Unique machine name within the backend. The serialized ID starts with `machine:`.")]
     pub id: Id<{ Kind::Machine }>,
     #[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
     pub capacity: Capacity,
@@ -446,7 +445,6 @@ impl<'environment> Asset<'environment> {
 #[record]
 #[schemars(description = "Block storage that outlives its machine.", transform = builder(&["id"]))]
 pub struct Disk {
-    #[schemars(description = "Unique disk name within its environment. The serialized ID starts with `disk:`.")]
     pub id: Id<{ Kind::Disk }>,
     #[schemars(description = "Machine to attach the disk to. It also selects the provider account and location.")]
     pub on: Id<{ Kind::Machine }>,
@@ -483,7 +481,6 @@ pub enum DiskPlacement {
 #[record]
 #[schemars(description = "Point-in-time copy of a disk.", transform = builder(&["id", "source"]))]
 pub struct DiskSnapshot {
-    #[schemars(description = "Unique snapshot name within its environment. The serialized ID starts with `snapshot:`.")]
     pub id: Id<{ Kind::Snapshot }>,
     pub source: SnapshotSource,
     #[schemars(description = "Credential variable prefix for the snapshot. Omit to use the account selected by `source`.")]
@@ -507,7 +504,6 @@ pub enum SnapshotSource {
 #[record]
 #[schemars(description = "Public address that outlives its machine.", transform = builder(&["id"]))]
 pub struct ReservedAddress {
-    #[schemars(description = "Unique address name within its environment. The serialized ID starts with `address:`.")]
     pub id: Id<{ Kind::Address }>,
     #[schemars(description = "Machine to assign the address to. It also selects the provider account and location.")]
     pub on: Id<{ Kind::Machine }>,
@@ -539,7 +535,6 @@ pub enum AddressFamily {
 #[record]
 #[schemars(rename = "MachineImage", description = "Machine image captured from a boot disk.", transform = builder(&["id", "machine"]))]
 pub struct Image {
-    #[schemars(description = "Unique image name within its environment. The serialized ID starts with `image:`.")]
     pub id: Id<{ Kind::Image }>,
     #[schemars(description = "Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.")]
     pub machine: Id<{ Kind::Machine }>,

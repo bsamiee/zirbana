@@ -132,7 +132,7 @@ impl Document {
         let unique = |address: &Address| address.parent().is_none() && !matches!(address.kind(), Kind::Bucket | Kind::Queue | Kind::Route | Kind::Zone);
         let stated = scopes.iter().flat_map(|(scope, declarations)| {
             let stated = declarations.iter().filter(|declaration| unique(&declaration.address));
-            stated.map(|Declaration { address, at, .. }| ((scope.filter(|_| !matches!(address.kind(), Kind::App | Kind::Environment | Kind::Machine)).map(|scope| &scope.id), address), at.clone()))
+            stated.map(|Declaration { address, at, .. }| ((scope.filter(|_| !address.kind().spans_environments()).map(|scope| &scope.id), address), at.clone()))
         });
         let stated = repeated(stated.sorted_unstable().dedup(), |(_, address)| format!("`{address}` is stated more than once"));
         let renamed = scopes.iter().flat_map(|(_, declarations)| check_aliases(declarations)).collect::<BTreeSet<_>>();

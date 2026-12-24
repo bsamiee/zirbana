@@ -32,21 +32,13 @@ pub const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECI
 #[schemars(with = "Url")]
 pub struct Endpoint(Url);
 
-impl TryFrom<Url> for Endpoint {
-    type Error = InvalidValue;
-
-    fn try_from(url: Url) -> Result<Self, InvalidValue> {
-        match url.scheme() {
-            "http" | "https" if url.has_host() => Ok(Self(url)),
-            _ => Err(InvalidValue::new("an HTTP or HTTPS endpoint with a host", url)),
-        }
-    }
-}
-
 impl FromStr for Endpoint {
     type Err = InvalidValue;
 
-    fn from_str(text: &str) -> Result<Self, InvalidValue> { Url::parse(text).map_err(|reason| InvalidValue::new(format!("an absolute URI ({reason})"), text)).and_then(Self::try_from) }
+    fn from_str(text: &str) -> Result<Self, InvalidValue> {
+        let url = Url::parse(text).map_err(|reason| InvalidValue::new(format!("an absolute URI ({reason})"), text))?;
+        (matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(Self(url)).ok_or_else(|| InvalidValue::new("an HTTP or HTTPS endpoint with a host", text))
+    }
 }
 
 // --- [CLOUD_NETWORKS]
@@ -54,7 +46,6 @@ impl FromStr for Endpoint {
 #[record]
 #[schemars(description = "Private address space with its subnets and routes.", transform = builder(&["id", "blocks"]))]
 pub struct Vpc {
-    #[schemars(description = "Unique network name within its environment. The serialized ID starts with `network:`.")]
     pub id: Id<{ Kind::Network }>,
     #[schemars(with = "Vec<IpNet>", length(min = 1), description = "Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.")]
     pub blocks: NEVec<IpNet>,

@@ -34,7 +34,7 @@ class App(TypedDict):
     aliases: NotRequired[MutableSequence[Address] | tuple[Address, ...]]
     """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
     id: str
-    """Unique app name within the backend. The serialized ID starts with `app:`."""
+    """Unique app name within the backend other than `pg`. The document writes it as `app:<name>`."""
     processes: NotRequired[Mapping[str, ProcessHandle]]
     """Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process."""
     protect: NotRequired[bool]
@@ -180,7 +180,7 @@ class Container(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique container name within its environment. The serialized ID starts with `container:`."""
+    """Unique container name within its environment. The document writes it as `container:<name>`."""
     image: str
     """Container image reference."""
     keep: NotRequired[Supervision]
@@ -228,7 +228,7 @@ class Daemon(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique daemon name within its environment. The serialized ID starts with `daemon:`."""
+    """Unique daemon name within its environment. The document writes it as `daemon:<name>`."""
     keep: NotRequired[Supervision]
     """Startup, restart, readiness, and shutdown settings."""
     limits: NotRequired[Limits]
@@ -267,7 +267,7 @@ class Disk(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique disk name within its environment. The serialized ID starts with `disk:`."""
+    """Unique disk name within its environment. The document writes it as `disk:<name>`."""
     on: Machine
     """Machine to attach the disk to. It also selects the provider account and location."""
     placement: NotRequired[DiskPlacement]
@@ -309,7 +309,7 @@ class DiskSnapshot(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique snapshot name within its environment. The serialized ID starts with `snapshot:`."""
+    """Unique snapshot name within its environment. The document writes it as `snapshot:<name>`."""
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
     source: SnapshotSource
@@ -353,7 +353,7 @@ class Environment(TypedDict):
     hosted: NotRequired[Sequence[HostedService]]
     """Hosted service overrides by resource category. Categories omitted here inherit the backend defaults."""
     id: str
-    """Environment name. The serialized ID starts with `environment:`. `local` is reserved for development."""
+    """Unique environment name within the backend other than `local`. The document writes it as `environment:<name>`."""
     images: NotRequired[Sequence[MachineImage]]
     """Images captured from machines."""
     ingress: NotRequired[Ingress]
@@ -498,7 +498,7 @@ class Instance(TypedDict):
     hosted: NotRequired[HostedService]
     """Hosted service that runs this instance. Omit to use the environment's hosted service for the category, or its machines."""
     id: str
-    """Unique instance name within its environment. The serialized ID starts with `instance:`."""
+    """Unique instance name within its environment. The document writes it as `instance:<name>`."""
     major: NotRequired[int]
     """Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider."""
     protect: NotRequired[bool]
@@ -599,7 +599,7 @@ class Machine(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique machine name within the backend. The serialized ID starts with `machine:`."""
+    """Unique machine name within the backend. The document writes it as `machine:<name>`."""
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
@@ -639,7 +639,7 @@ class MachineImage(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique image name within its environment. The serialized ID starts with `image:`."""
+    """Unique image name within its environment. The document writes it as `image:<name>`."""
     machine: Machine
     """Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location."""
     protect: NotRequired[bool]
@@ -932,7 +932,7 @@ class ReservedAddress(TypedDict):
     family: NotRequired[AddressFamily]
     """Address family of a new address. Defaults to IPv4."""
     id: str
-    """Unique address name within its environment. The serialized ID starts with `address:`."""
+    """Unique address name within its environment. The document writes it as `address:<name>`."""
     interface: NotRequired[str]
     """Provider network interface ID. Specify it when the machine has no unique primary interface."""
     on: Machine
@@ -1217,7 +1217,7 @@ class Volume(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique volume name within its environment. The serialized ID starts with `volume:`."""
+    """Unique volume name within its environment. The document writes it as `volume:<name>`."""
     on: NotRequired[Machine]
     """Machine holding the volume. Omit to use the machine of the workload that mounts it."""
     protect: NotRequired[bool]
@@ -1235,7 +1235,7 @@ class Vpc(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Unique network name within its environment. The serialized ID starts with `network:`."""
+    """Unique network name within its environment. The document writes it as `network:<name>`."""
     operators: NotRequired[MutableSequence[IpNet] | tuple[IpNet, ...]]
     """Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH."""
     peers: NotRequired[Sequence[Vpc]]
@@ -1275,7 +1275,7 @@ class ZoneExternalZone(TypedDict):
 
 class ZoneExternalZoneFields(TypedDict):
     id: str
-    """Zone domain, serialized as `zone:<domain>`."""
+    """Domain of the zone. The document writes it as `zone:<domain>`."""
 
 class ProcessHandle(zirbana._values.Written):
     """Process app() returned under a name, for builders that reference one."""
@@ -1287,7 +1287,7 @@ def app(name: str, source: Source, /, *, aliases: MutableSequence[Address] | tup
     """Deployable application with a source, processes, resource requests, and settings.
 
     Args:
-        name: Unique app name within the backend. The serialized ID starts with `app:`.
+        name: Unique app name within the backend other than `pg`. The document writes it as `app:<name>`.
         source: Application build input, static files, or prebuilt image.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         processes: Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.
@@ -1383,7 +1383,7 @@ def container(name: str, /, *, adopt: str | None = None, aliases: MutableSequenc
     """Standalone Docker container with its own lifetime and restart policy.
 
     Args:
-        name: Unique container name within its environment. The serialized ID starts with `container:`.
+        name: Unique container name within its environment. The document writes it as `container:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         command: Command arguments replacing the image's default command. The image entry point still runs.
@@ -1402,7 +1402,7 @@ def daemon(name: str, /, *, adopt: str | None = None, after: Sequence[Daemon] | 
     """Native service managed by launchd on macOS or systemd on Linux.
 
     Args:
-        name: Unique daemon name within its environment. The serialized ID starts with `daemon:`.
+        name: Unique daemon name within its environment. The document writes it as `daemon:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         after: Daemons that must start before this one.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
@@ -1424,7 +1424,7 @@ def disk(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Add
     """Block storage that outlives its machine.
 
     Args:
-        name: Unique disk name within its environment. The serialized ID starts with `disk:`.
+        name: Unique disk name within its environment. The document writes it as `disk:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         credential: Credential variable prefix for the disk. Omit to use the account selected by `on`.
@@ -1441,7 +1441,7 @@ def disk_snapshot(name: str, source: SnapshotSource, /, *, adopt: str | None = N
     """Point-in-time copy of a disk.
 
     Args:
-        name: Unique snapshot name within its environment. The serialized ID starts with `snapshot:`.
+        name: Unique snapshot name within its environment. The document writes it as `snapshot:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         credential: Credential variable prefix for the snapshot. Omit to use the account selected by `source`.
@@ -1454,7 +1454,7 @@ def environment(name: str, /, *declarations: ReservedAddress | Backups | Contain
     """Deployment environment with its own machines, services, application settings, and routes.
 
     Args:
-        name: Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.
+        name: Unique environment name within the backend other than `local`. The document writes it as `environment:<name>`.
         apps: Nonempty list of apps to run in this environment. Omit to run every app in the backend.
         hosted: Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.
         label: Label added to route subdomains so environments can share a DNS zone.
@@ -1475,7 +1475,7 @@ def instance(service: ResourceKind, name: str, /, *, adopt: str | None = None, a
 
     Args:
         service: Resource category this instance serves, such as `postgres` or `bucket`.
-        name: Unique instance name within its environment. The serialized ID starts with `instance:`.
+        name: Unique instance name within its environment. The document writes it as `instance:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
@@ -1510,7 +1510,7 @@ def machine(name: str, capacity: Capacity, /, *, adopt: str | None = None, alias
     """Machine available for deployment in an environment.
 
     Args:
-        name: Unique machine name within the backend. The serialized ID starts with `machine:`.
+        name: Unique machine name within the backend. The document writes it as `machine:<name>`.
         capacity: Server at a provider, or an existing machine reached over SSH.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
@@ -1524,7 +1524,7 @@ def machine_image(name: str, machine: Machine, /, *, adopt: str | None = None, a
     """Machine image captured from a boot disk.
 
     Args:
-        name: Unique image name within its environment. The serialized ID starts with `image:`.
+        name: Unique image name within its environment. The document writes it as `image:<name>`.
         machine: Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
@@ -1651,7 +1651,7 @@ def reserved_address(name: str, /, *, adopt: str | None = None, aliases: Mutable
     """Public address that outlives its machine.
 
     Args:
-        name: Unique address name within its environment. The serialized ID starts with `address:`.
+        name: Unique address name within its environment. The document writes it as `address:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         credential: Credential variable prefix for the address. Omit to use the account selected by `on`.
@@ -1760,7 +1760,7 @@ def volume(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[A
     """Docker volume that outlives the containers using it. Declared volumes are unavailable.
 
     Args:
-        name: Unique volume name within its environment. The serialized ID starts with `volume:`.
+        name: Unique volume name within its environment. The document writes it as `volume:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
@@ -1773,7 +1773,7 @@ def vpc(name: str, blocks: MutableSequence[IpNet] | tuple[IpNet, ...], /, *decla
     """Private address space with its subnets and routes.
 
     Args:
-        name: Unique network name within its environment. The serialized ID starts with `network:`.
+        name: Unique network name within its environment. The document writes it as `network:<name>`.
         blocks: Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
@@ -1788,6 +1788,6 @@ def external_zone(domain: str, /) -> ZoneExternalZone:
     """Domain managed outside the engine. DNS records are observed through DNS queries.
 
     Args:
-        domain: Zone domain, serialized as `zone:<domain>`.
+        domain: Domain of the zone. The document writes it as `zone:<domain>`.
     """
     return cast(ZoneExternalZone, zirbana._values.build({"builder":"externalZone","kind":"Zone","tag":"externalZone","arguments":["id"],"identity":["id","zone"]}, {"id": domain}))
