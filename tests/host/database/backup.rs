@@ -74,20 +74,12 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
         output.status.success().ok_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
         Ok(printed.split_whitespace().nth(1).ok_or("the archive has no identity")?.to_owned())
     };
-    let outcome = async {
-        let [_, second, third] = [archived().await?, archived().await?, archived().await?];
-        let mut kept = storage
-            .list_objects("archives", &format!("{}/{environment}/backups/", case.backend))
-            .await?
-            .iter()
-            .filter_map(|object| Some(object.key()?.rsplit_once('/')?.1.to_owned()))
-            .collect::<Vec<_>>();
-        let mut newest = vec![second, third];
-        kept.sort_unstable();
-        newest.sort_unstable();
-        assert_eq!(kept, newest, "each run adds one copy and the oldest leaves");
-        Ok::<_, Box<dyn Error>>(())
-    }
-    .await;
-    outcome
+    let [_, second, third] = [archived().await?, archived().await?, archived().await?];
+    let mut kept =
+        storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).await?.iter().filter_map(|object| Some(object.key()?.rsplit_once('/')?.1.to_owned())).collect::<Vec<_>>();
+    let mut newest = vec![second, third];
+    kept.sort_unstable();
+    newest.sort_unstable();
+    assert_eq!(kept, newest, "each run adds one copy and the oldest leaves");
+    Ok(())
 }

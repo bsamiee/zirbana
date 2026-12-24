@@ -295,7 +295,7 @@ await lines.next();
 ";
     let home = home()?;
     let docker = local_docker().await?;
-    let scope = own_home(&docker, home.path())?;
+    own_home(&docker, home.path())?;
     let project = tempfile::tempdir()?;
     let mut command = match target {
         Target::Python => {
