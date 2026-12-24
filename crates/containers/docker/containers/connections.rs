@@ -36,7 +36,7 @@ pub fn probe_image() -> Result<PinnedImage, RegistryError> { PinnedImage::parse(
 
 pub(super) fn dial(address: IpAddr, port: u16, limit: Duration) -> Vec<String> { ["nc", "-z", "-w", &seconds(limit), &address.to_string(), &port.to_string()].map(str::to_owned).into() }
 
-pub(crate) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
+pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
 
 impl Docker {
     pub(crate) async fn network_helper(&self, namespace: &Namespace, network: String, left: Duration) -> Result<Temporary, DockerError> {

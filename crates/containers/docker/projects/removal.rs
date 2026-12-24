@@ -17,7 +17,7 @@ use validated::Validated;
 
 use crate::client::Docker;
 use crate::client::hosts::SYSTEM_SOCKET;
-use crate::containers::connections::{probe_image, seconds};
+use crate::containers::connections::probe_image;
 use crate::containers::health::NotReady;
 use crate::containers::{labels, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, all, found};
@@ -93,6 +93,7 @@ impl Reaper {
 
 impl Docker {
     pub async fn reaper(&self, scope: Scope<'_>, name: &str, silence: Duration) -> Result<Reaper, DockerError> {
+        let silence = Duration::from_secs(silence.as_secs().max(1));
         let session = (Label::Session, scope.session.unwrap_or(name));
         let labels = scope.stated().filter(|(label, _)| *label != Label::Session).chain([session]).map(|(label, value)| (scope.namespace.key(label), value.to_owned()));
         let socket = Mount { typ: Some(MountType::BIND), source: Some(self.host().engine_socket().display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
@@ -107,7 +108,7 @@ impl Docker {
             image: Some(self.acquire(&probe_image()?, None).await?.id.to_string()),
             user: Some("0".to_owned()),
             entrypoint: Some(["sh", "-c", include_str!("reaper.sh")].map(str::to_owned).into()),
-            env: Some(vec![format!("SILENCE={}", seconds(silence))]),
+            env: Some(vec![format!("SILENCE={}", silence.as_secs())]),
             labels: Some(labels.collect()),
             attach_stdin: Some(true),
             open_stdin: Some(true),
