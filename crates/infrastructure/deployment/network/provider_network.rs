@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use ipnet::IpNet;
-use zirbana::network::{Provider, Subnet, Vpc};
+use zirbana::network::{Subnet, Vpc};
 use zirbana_accounts::{Operation, ProviderError};
 use zirbana_state::journal::{OperationAction, OperationTarget};
 use zirbana_virtual_networks::networks::{self, Lookup, NetworkSpec, Networks, SubnetSpec, prefix_name};
@@ -26,17 +26,15 @@ impl<'definition> ProviderNetwork<'definition> {
         let Some(provider) = &declared.provider else { return Ok(None) };
         let spec = NetworkSpec { prefixes: declared.blocks.iter().copied().collect(), subnets: declared.subnets.iter().map(|subnet| subnet.cidr).collect() };
         let networks = accounts.networks(provider, &owner).await?;
-        if provider.existing().is_none() {
+        if declared.origin.id().is_none() {
             networks.check(&spec)?;
         }
         Ok(Some(Self { networks, declared, owner, spec }))
     }
 
-    pub(super) fn target(&self) -> OperationTarget { OperationTarget::VirtualNetwork(self.declared.name.clone()) }
+    pub(super) fn target(&self) -> OperationTarget { OperationTarget::VirtualNetwork(self.declared.id.name().clone()) }
 
-    pub(super) fn existing(&self) -> Option<&'definition str> { self.declared.provider.as_ref().and_then(Provider::existing) }
-
-    pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> { self.networks.read(self.existing().map_or(Lookup::Owner(&self.owner), Lookup::Id)).await }
+    pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> { self.networks.read(self.declared.origin.id().map_or(Lookup::Owner(&self.owner), Lookup::Id)).await }
 
     pub(super) fn matches(&self, network: &networks::Network) -> bool { self.networks.matches(&self.spec, network) }
 
@@ -53,7 +51,7 @@ impl<'definition> ProviderNetwork<'definition> {
             },
             async |operation| self.status(operation).await,
         );
-        let acquisition = if self.existing().is_some() { OperationAction::Adopt } else { OperationAction::Create };
+        let acquisition = if self.declared.origin.id().is_some() { OperationAction::Adopt } else { OperationAction::Create };
         run.ensure((&target, acquisition, false), steps).await
     }
 
@@ -61,7 +59,7 @@ impl<'definition> ProviderNetwork<'definition> {
         ProviderSubnet {
             network: self,
             spec: SubnetSpec { parent, prefix: declared.cidr, location: declared.location.as_deref() },
-            existing: declared.existing.as_deref(),
+            native: declared.origin.id(),
             owner: prefix_name(&self.owner, declared.cidr),
         }
     }
@@ -73,18 +71,18 @@ impl<'definition> ProviderNetwork<'definition> {
 pub(super) struct ProviderSubnet<'network> {
     network: &'network ProviderNetwork<'network>,
     spec: SubnetSpec<'network>,
-    existing: Option<&'network str>,
+    native: Option<&'network str>,
     owner: String,
 }
 
 impl ProviderSubnet<'_> {
     pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> {
-        self.network.networks.read_subnet(&self.spec, self.existing.map_or(Lookup::Owner(&self.owner), Lookup::Id)).await
+        self.network.networks.read_subnet(&self.spec, self.native.map_or(Lookup::Owner(&self.owner), Lookup::Id)).await
     }
 
     pub(super) async fn ensure(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<networks::Network>, DeploymentError> {
         let networks = &self.network.networks;
-        let target = OperationTarget::Subnet { network: self.network.declared.name.clone(), subnet: self.spec.prefix };
+        let target = OperationTarget::Subnet { network: self.network.declared.id.name().clone(), subnet: self.spec.prefix };
         let steps = Steps::of(
             async |_| Ok(self.read().await?),
             |found, _| found.is_some_and(|found| found.ready && found.prefixes == BTreeSet::from([self.spec.prefix])),
@@ -94,7 +92,7 @@ impl ProviderSubnet<'_> {
             },
             async |operation| self.network.status(operation).await,
         );
-        let acquisition = if self.existing.is_some() || networks.is_default_subnet(&self.spec) { OperationAction::Adopt } else { OperationAction::Create };
+        let acquisition = if self.native.is_some() || networks.is_default_subnet(&self.spec) { OperationAction::Adopt } else { OperationAction::Create };
         run.ensure((&target, acquisition, false), steps).await
     }
 

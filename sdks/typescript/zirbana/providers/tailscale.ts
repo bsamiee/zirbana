@@ -3,14 +3,14 @@
 import {written} from "#/values";
 
 function tailnet(tailnet: string, options: {
-    readonly credential?: string | null;
+    readonly credential?: string;
 } = {}): {
     readonly "tailscale.tailnet": {
-        readonly credential?: string | null;
+        readonly credential?: string;
         readonly tailnet: string;
     };
 } {
-    return written({ "tailscale.tailnet": { ...options, tailnet: tailnet } });
+    return written("Mesh", { "tailscale.tailnet": { ...options, tailnet } });
 }
 
 export const tailscale: { readonly tailnet: typeof tailnet } = { tailnet };

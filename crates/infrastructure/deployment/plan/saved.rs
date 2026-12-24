@@ -80,7 +80,7 @@ impl Executable {
         if input.is_some()
             || document.network.is_some()
             || !named.networks.is_empty()
-            || !named.machine_assets.0.is_empty()
+            || named.assets().next().is_some()
             || !named.retire_machines.is_empty()
             || named.machines.iter().any(|machine| !matches!(machine.capacity, Capacity::Ssh(_)))
             || placement.resources.instances.iter().flat_map(|instance| &instance.shares).any(|share| share.kind.messages().next().is_some())
@@ -91,7 +91,7 @@ impl Executable {
             || !plan.containers.is_empty()
             || !plan.daemons.is_empty()
             || named.backup.is_some()
-            || plan.instances.iter().any(|service| service.r#move.is_some() || service.engine.is_some_and(|engine| engine != ServiceEngine::Postgres))
+            || plan.instances.iter().any(|service| service.engine.is_some_and(|engine| engine != ServiceEngine::Postgres))
         {
             return Ok(None);
         }

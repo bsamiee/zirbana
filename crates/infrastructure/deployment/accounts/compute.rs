@@ -1,6 +1,6 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use zirbana::machine::{Capacity, DiskPlacement, Server, StorageDisposition};
+use zirbana::machine::{Capacity, DiskPlacement, ServerConnection, StorageDisposition};
 use zirbana::provider::azure::Image;
 use zirbana_accounts::Provider;
 use zirbana_compute::addresses::{Address, Addresses};
@@ -34,71 +34,66 @@ impl AssetDetails {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub(crate) async fn machines(&self, capacity: &Capacity, server: Option<&Server>) -> Result<Machines, AccountError> {
+    pub(crate) async fn machines(&self, capacity: &Capacity, login: Option<ServerConnection>) -> Result<Machines, AccountError> {
         let account = self.scope(capacity.credential_scope());
-        Ok(match (capacity, server) {
-            (Capacity::Ssh(_), _) => return Err(AccountError::Unavailable { target: capacity.to_string(), missing: "a provider account" }),
-            (Capacity::Aws(spec), server) => {
-                let launch = server.and_then(|server| if let Server::Ec2(settings) = server { Some(settings) } else { None }).map(|settings| aws::Launch {
-                    image: settings.ami.clone(),
-                    subnet: settings.subnet.clone(),
-                    security_groups: settings.security_groups.clone(),
-                    ssh_key: settings.ssh_key.clone(),
-                    public_ip: settings.public_ip,
-                    user: settings.user.to_string(),
+        Ok(match capacity {
+            Capacity::Ssh(_) => return Err(AccountError::Unavailable { target: capacity.to_string(), missing: "a provider account" }),
+            Capacity::Aws(spec) => {
+                let launch = spec.ami.clone().zip(login).map(|(image, login)| aws::Launch {
+                    image,
+                    subnet: spec.subnet.clone(),
+                    security_groups: spec.security_groups.clone(),
+                    ssh_key: spec.ssh_key.clone(),
+                    public_ip: spec.public_ip,
+                    user: login.user.to_string(),
                 });
                 aws::Machines { region: account.aws_region(capacity, spec).await?, instance_type: spec.instance_type.clone(), launch }.into()
             }
-            (Capacity::Azure(spec), server) => {
-                let settings = server.and_then(|server| if let Server::VirtualMachine(settings) = server { Some(settings) } else { None });
-                let launch = settings.map(|settings| azure::Launch {
-                    image: match &settings.image {
+            Capacity::Azure(spec) => {
+                let launch = spec.image.as_ref().zip(login).map(|(image, login)| azure::Launch {
+                    image: match image {
                         Image::Id(id) => azure::Image::Id(id.clone()),
                         Image::Marketplace { publisher, offer, sku, version } =>
                             azure::Image::Marketplace { publisher: publisher.clone(), offer: offer.clone(), sku: sku.clone(), version: version.clone() },
                     },
-                    network_interface: settings.network_interface.clone(),
-                    private: settings.private,
-                    user: settings.user.to_string(),
+                    network_interface: spec.network_interface.clone(),
+                    private: login.private,
+                    user: login.user.to_string(),
                 });
-                azure::Machines { group: account.azure_group(capacity, spec, settings.map(|settings| settings.resource_group.clone()))?, size: spec.size.clone(), launch }.into()
+                azure::Machines { group: account.azure_group(capacity, spec, spec.resource_group.clone())?, size: spec.size.clone(), launch }.into()
             }
-            (Capacity::Digitalocean(spec), server) => {
-                let launch = server.and_then(|server| match server {
-                    Server::Droplet { image, vpc, subnet, ipv6 } => Some(digitalocean::Launch { image: image.clone(), vpc: vpc.clone(), subnet: subnet.clone(), ipv6: *ipv6 }),
-                    _ => None,
-                });
+            Capacity::Digitalocean(spec) => {
+                let launch = spec.image.clone().map(|image| digitalocean::Launch { image, vpc: spec.vpc.clone(), subnet: spec.subnet.clone(), ipv6: spec.ipv6 });
                 digitalocean::Machines { region: digitalocean::Region { client: account.digitalocean(capacity)?, slug: spec.region.clone() }, size: spec.size.clone(), launch }.into()
             }
-            (Capacity::Google(spec), server) => {
-                let launch = server.and_then(|server| if let Server::Compute(settings) = server { Some(settings) } else { None }).map(|settings| google::Launch {
-                    image: settings.image.clone(),
-                    network: settings.network.clone(),
-                    subnetwork: settings.subnetwork.clone(),
-                    external_ip: settings.external_ip,
-                    user: settings.user.to_string(),
+            Capacity::Google(spec) => {
+                let launch = spec.image.clone().zip(login).map(|(image, login)| google::Launch {
+                    image,
+                    network: spec.network.clone(),
+                    subnetwork: spec.subnetwork.clone(),
+                    external_ip: spec.external_ip,
+                    user: login.user.to_string(),
                 });
                 google::Machines { zone: account.google_zone(capacity, spec)?, machine_type: spec.machine_type.clone(), launch }.into()
             }
-            (Capacity::Hostinger(spec), server) => {
-                let launch = server.and_then(|server| if let Server::Vps(settings) = server { Some(settings) } else { None }).map(|settings| hostinger::Launch {
-                    price: settings.price.clone(),
-                    template: settings.template,
-                    payment_method: settings.payment_method,
-                    post_install_script: settings.post_install_script,
+            Capacity::Hostinger(spec) => {
+                let launch = spec.order.as_ref().map(|order| hostinger::Launch {
+                    price: order.price.clone(),
+                    template: order.template,
+                    payment_method: order.payment_method,
+                    post_install_script: order.post_install_script,
                 });
                 hostinger::Machines::new(account.hostinger(capacity)?, spec.plan.clone(), spec.data_center, launch).into()
             }
-            (Capacity::Incus(spec), server) => {
-                let settings = server.and_then(|server| if let Server::Incus(settings) = server { Some(settings) } else { None });
-                let launch = settings.map(|settings| incus::Launch {
-                    image: settings.image.clone(),
-                    remote: settings.remote.as_ref().map(|address| address.as_ref().clone()),
-                    network: settings.network.clone(),
-                    profiles: (!settings.profiles.is_empty()).then(|| settings.profiles.clone()),
-                    user: settings.user.to_string(),
+            Capacity::Incus(spec) => {
+                let launch = spec.image.clone().zip(login).map(|(image, login)| incus::Launch {
+                    image,
+                    remote: spec.remote.as_ref().map(|address| address.as_ref().clone()),
+                    network: spec.network.clone(),
+                    profiles: (!spec.profiles.is_empty()).then(|| spec.profiles.clone()),
+                    user: login.user.to_string(),
                 });
-                let project = incus::Project { client: account.incus(spec)?, pool: settings.and_then(|settings| settings.pool.clone()) };
+                let project = incus::Project { client: account.incus(spec)?, pool: spec.pool.clone() };
                 incus::Machines { project, limits: incus::Limits { cpus: spec.cpus, memory_bytes: spec.memory_bytes }, launch }.into()
             }
         })

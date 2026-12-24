@@ -1,15 +1,17 @@
 use core::fmt;
 use core::marker::ConstParamTy;
+use core::num::NonZero;
 use core::str::FromStr;
 
+use ipnet::IpNet;
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
-use serde::de::{Error, MapAccess};
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::errors::InvalidValue;
-use crate::names::{Domain, Key, Name, domain_pattern, name_pattern};
+use crate::names::{Domain, Key, Label, Name, Platform, domain_pattern, name_pattern};
 use crate::schema::Annotation;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -18,23 +20,113 @@ pub const LOCAL: &str = "local";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [ADDRESSES]
+
+macro_rules! segments {
+    (named { $($named:ident($value:ty)),+ $(,)? } single { $($single:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumDiscriminants)]
+        #[strum_discriminants(name(Kind), derive(PartialOrd, Ord, Hash, ConstParamTy, derive_more::Display, strum::EnumString))]
+        #[strum_discriminants(display(rename_all = "kebab-case"), strum(serialize_all = "kebab-case"))]
+        pub enum Segment { $($named($value),)+ $($single),+ }
+
+        impl Segment {
+            #[must_use]
+            pub fn name(&self) -> Option<&dyn fmt::Display> {
+                match self {
+                    $(Self::$named(value) => Some(value),)+
+                    $(Self::$single)|+ => None,
+                }
+            }
+        }
+
+        impl FromStr for Segment {
+            type Err = InvalidValue;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                let (kind, value) = s.split_once(':').map_or((s, None), |(kind, value)| (kind, Some(value)));
+                match (kind.parse::<Kind>(), value) {
+                    $((Ok(Kind::$named), Some(value)) => value.parse().map(Self::$named).map_err(|reason| InvalidValue::new(format!("the address of a {kind} ({reason})"), s)),)+
+                    $((Ok(Kind::$single), None) => Ok(Self::$single),)+
+                    _ => Err(InvalidValue::new(ADDRESS, s)),
+                }
+            }
+        }
+    };
+}
+
+const ADDRESS: &str = "an address: `<kind>:<name>` parts joined by `/`, such as `app:shop/database:db`";
+
+segments! {
+    named {
+        App(Name), Process(Name), Replica(NonZero<u32>), Artifact(Platform),
+        Database(Key), Cache(Key), Kv(Key), Stream(Key), Identity(Key), Setting(Key), Bucket(Label), Queue(Label),
+        Environment(Name), Machine(Name), Disk(Name), Snapshot(Name), Address(Name), Image(Name),
+        Network(Name), Subnet(IpNet), StaticRoute(IpNet), Peering(Name),
+        Instance(Name), Volume(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
+    }
+    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel }
+}
+
+impl fmt::Display for Segment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", Kind::from(self))?;
+        self.name().map_or(Ok(()), |name| write!(f, ":{name}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[schemars(with = "String", description = "Logical address of a declaration or of what an environment records for it, such as `app:shop/database:db` or `network:main/subnet:10.0.1.0/24`.")]
+#[display("{}", self.segments().iter().format("/"))]
+pub struct Address(NEVec<Segment>);
+
+impl Address {
+    #[must_use]
+    pub fn segments(&self) -> &[Segment] { self.0.as_ref() }
+
+    #[must_use]
+    pub fn kind(&self) -> Kind { self.0.last().into() }
+
+    #[must_use]
+    pub fn child(&self, segment: Segment) -> Self {
+        let mut segments = self.0.clone();
+        segments.push(segment);
+        Self(segments)
+    }
+
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> { self.segments().split_last().and_then(|(_, above)| NEVec::try_from_slice(above)).map(Self) }
+
+    #[must_use]
+    pub fn contains(&self, other: &Self) -> bool { other.segments().starts_with(self.segments()) }
+
+    #[must_use]
+    pub fn moved(&self, from: &Self, to: &Self) -> Option<Self> {
+        self.segments().strip_prefix(from.segments()).map(|rest| rest.iter().cloned().fold(to.clone(), |address, segment| address.child(segment)))
+    }
+}
+
+impl From<Segment> for Address {
+    fn from(value: Segment) -> Self { Self(NEVec::new(value)) }
+}
+
+impl FromStr for Address {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parts = s.split('/').collect_vec();
+        let continues = |_: &&str, next: &&str| next.split(':').next().is_none_or(|word| word.parse::<Kind>().is_err());
+        let segments = parts.chunk_by(continues).map(|part| part.join("/").parse()).collect::<Result<_, _>>()?;
+        NEVec::try_from_vec(segments).map(Self).ok_or_else(|| InvalidValue::new(ADDRESS, s))
+    }
+}
+
+// --- [IDENTITIES]
+
 macro_rules! field {
     ($type:ty, $field:ident) => {{
         _ = core::mem::offset_of!($type, $field);
         stringify!($field)
     }};
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ConstParamTy, derive_more::Display, derive_more::FromStr)]
-#[display(rename_all = "lowercase")]
-#[from_str(rename_all = "lowercase")]
-pub enum Kind {
-    App,
-    Container,
-    Daemon,
-    Machine,
-    Environment,
-    Instance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
@@ -83,6 +175,27 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
     }
 }
 
+macro_rules! identified {
+    ($($kind:ident),+ $(,)?) => {$(
+        impl From<&Id<{ Kind::$kind }>> for Address {
+            fn from(value: &Id<{ Kind::$kind }>) -> Self { Segment::$kind(value.name().clone()).into() }
+        }
+
+        impl TryFrom<&Address> for Id<{ Kind::$kind }> {
+            type Error = InvalidValue;
+
+            fn try_from(value: &Address) -> Result<Self, Self::Error> {
+                match value.segments() {
+                    [Segment::$kind(name)] => name.clone().try_into(),
+                    _ => Err(unidentified(Kind::$kind, value.to_string())),
+                }
+            }
+        }
+    )+};
+}
+
+identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, Instance, Volume, Container, Daemon);
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "DNS zone identifier serialized as `zone:<domain>`.")]
 #[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain_pattern())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
@@ -99,15 +212,16 @@ impl FromStr for ZoneId {
     }
 }
 
+impl From<&ZoneId> for Address {
+    fn from(value: &ZoneId) -> Self { Segment::Zone(value.domain.clone()).into() }
+}
+
 #[expect(clippy::module_name_repetitions, reason = "`Process` is the process itself")]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "Reference to a process by app and process name. Use it in route and placement definitions.")]
-#[serde(deny_unknown_fields)]
-#[display("process `{process}` of `{app}`")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[schemars(with = "String", description = "Address of an app's process, such as `app:shop/process:web`.", transform = Annotation::Reference(vec!["process"]))]
+#[display("{app}/process:{process}")]
 pub struct ProcessReference {
-    #[schemars(description = "App that declares the process.")]
     pub app: Id<{ Kind::App }>,
-    #[schemars(description = "Process name as declared in the app's `processes` map.")]
     pub process: Name,
 }
 
@@ -119,51 +233,93 @@ impl ProcessReference {
         let (app, process) = hostname.split_once('.').ok_or_else(|| InvalidValue::new("a process hostname: its app's name, a dot, and its process name", hostname))?;
         Ok(Self { app: Id::parse_name(app)?, process: Name::try_new(process)? })
     }
+}
 
-    pub(crate) fn remaining<'de, A: MapAccess<'de>>(first: &ProcessField, mut map: A) -> Result<Self, A::Error> {
-        let duplicate = |field: &ProcessField| match field {
-            ProcessField::App => A::Error::duplicate_field(field!(Self, app)),
-            ProcessField::Process => A::Error::duplicate_field(field!(Self, process)),
-        };
-        let (app, process) = match first {
-            ProcessField::App => {
-                let app = map.next_value()?;
-                match map.next_key::<ProcessField>()? {
-                    Some(ProcessField::Process) => Ok((app, map.next_value()?)),
-                    Some(other) => Err(duplicate(&other)),
-                    None => Err(A::Error::missing_field(field!(Self, process))),
-                }
-            }
-            ProcessField::Process => {
-                let process = map.next_value()?;
-                match map.next_key::<ProcessField>()? {
-                    Some(ProcessField::App) => Ok((map.next_value()?, process)),
-                    Some(other) => Err(duplicate(&other)),
-                    None => Err(A::Error::missing_field(field!(Self, app))),
-                }
-            }
-        }?;
-        match map.next_key::<ProcessField>()? {
-            Some(other) => Err(duplicate(&other)),
-            None => Ok(Self { app, process }),
+impl FromStr for ProcessReference {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> { Self::try_from(&s.parse::<Address>()?) }
+}
+
+impl TryFrom<&Address> for ProcessReference {
+    type Error = InvalidValue;
+
+    fn try_from(value: &Address) -> Result<Self, Self::Error> {
+        match value.segments() {
+            [Segment::App(app), Segment::Process(process)] => Ok(Self { app: Id::try_from(app.clone())?, process: process.clone() }),
+            _ => Err(InvalidValue::new("an app's process, such as `app:shop/process:web`", value.to_string())),
         }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase", field_identifier)]
-pub(crate) enum ProcessField {
-    App,
-    Process,
+impl From<&ProcessReference> for Address {
+    fn from(value: &ProcessReference) -> Self { Self::from(&value.app).child(Segment::Process(value.process.clone())) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Owner {
-    #[display("{}.{key}", app.name)]
-    App { app: Id<{ Kind::App }>, key: Key },
-    #[display("{name}")]
-    Backend { name: Name },
+// --- [RECORDED_OBJECTS]
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(default)]
+pub struct ResourceOptions {
+    #[schemars(description = "Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<Address> = Vec::new(),
+    #[schemars(description = "Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.")]
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub protect: bool = false,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(try_from = "NativeIdentity", into = "NativeIdentity")]
+pub enum Origin {
+    #[default]
+    Create,
+    Existing(String),
+    Adopt(String),
+}
+
+impl Origin {
+    #[must_use]
+    pub const fn id(&self) -> Option<&str> {
+        match self {
+            Self::Create => None,
+            Self::Existing(id) | Self::Adopt(id) => Some(id.as_str()),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct NativeIdentity {
+    #[schemars(description = "Native ID of an object to read. The engine uses it and never changes or removes it.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing: Option<String>,
+    #[schemars(description = "Native ID of an existing object to take over. The engine then manages it as one it created.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adopt: Option<String>,
+}
+
+impl TryFrom<NativeIdentity> for Origin {
+    type Error = InvalidValue;
+
+    fn try_from(NativeIdentity { existing, adopt }: NativeIdentity) -> Result<Self, Self::Error> {
+        match (existing, adopt) {
+            (None, None) => Ok(Self::Create),
+            (Some(id), None) if !id.is_empty() => Ok(Self::Existing(id)),
+            (None, Some(id)) if !id.is_empty() => Ok(Self::Adopt(id)),
+            (Some(id), Some(_)) => Err(InvalidValue::new("one choice: `existing` reads an object, `adopt` takes it over", id)),
+            (Some(id), None) | (None, Some(id)) => Err(InvalidValue::new("the native ID of an existing object", id)),
+        }
+    }
+}
+
+impl From<Origin> for NativeIdentity {
+    fn from(value: Origin) -> Self {
+        match value {
+            Origin::Create => Self { existing: None, adopt: None },
+            Origin::Existing(id) => Self { existing: Some(id), adopt: None },
+            Origin::Adopt(id) => Self { existing: None, adopt: Some(id) },
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -173,7 +329,7 @@ pub const fn reserved(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Environment => Some(LOCAL),
         Kind::App => Some("pg"),
-        Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => None,
+        _ => None,
     }
 }
 

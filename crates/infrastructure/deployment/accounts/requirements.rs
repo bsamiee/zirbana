@@ -6,13 +6,13 @@ use nonempty_collections::NEVec;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
-use zirbana::hosting::{HostedService, PlacementTarget, ServiceKind};
+use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::machine::Identity;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::DnsZone;
-use zirbana::reference::{Kind, Owner};
+use zirbana::reference::{Address, Segment};
 use zirbana::route::{Edge, Visibility};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, hosted_service};
@@ -53,47 +53,38 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         iter::chain(Secret::of_capacity(&machine.capacity, None), login).map(move |secret| (secret, Subject::from(&machine.id)))
     });
     let retired = environment.retire_machines.iter().filter_map(|retired| Some((Secret::of_capacity(&retired.capacity, None)?, Subject::from(&retired.machine))));
-    let declarations = environment.machine_assets.0.iter().map(|asset| (asset.key(), asset)).collect::<BTreeMap<_, _>>();
+    let declarations = environment.assets().map(|asset| (asset.address(), asset)).collect::<BTreeMap<_, _>>();
     let machines_by_id = environment.machines.iter().map(|machine| (&machine.id, &machine.capacity)).collect::<BTreeMap<_, _>>();
-    let assets = declarations.iter().filter_map(|(key, &asset)| {
-        let mut visited = BTreeSet::new();
-        let scoped = iter::successors(Some(asset), |asset| {
-            let dependency = asset.dependency()?;
-            (asset.scope().is_none() && visited.insert(dependency.clone())).then(|| declarations.get(&dependency).copied()).flatten()
-        })
-        .find(|asset| asset.scope().is_some())?;
-        let machine = *machines_by_id.get(scoped.scope()?)?;
-        Some((Secret::of_capacity(machine, scoped.credential_scope())?, Subject::MachineAsset(key.clone())))
+    let assets = declarations.iter().filter_map(|(address, asset)| {
+        let located = if asset.machine().is_some() { asset } else { declarations.get(&asset.dependency()?)? };
+        Some((Secret::of_capacity(machines_by_id.get(located.machine()?)?, located.credential_scope())?, Subject::Declared(address.clone())))
     });
-    let state = document.state.iter().flat_map(|bucket| [(Secret::Named(literal!(VariableName, ROOT_KEY)), Subject::Backend), (Secret::from(bucket), Subject::Backend)]);
+    let state = document.state.iter().flat_map(|store| [(Secret::Named(literal!(VariableName, ROOT_KEY)), Subject::Backend), (Secret::from(store), Subject::Backend)]);
     let zones = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
-    let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::Zone(zone.id().clone()))));
+    let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
     let edges = environment.routes.iter().filter_map(|route| match (route.visibility, route.edge.as_ref(), route.zone.as_ref().or(environment.zone.as_ref())) {
-        (Visibility::Public, Some(Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::Zone(zone.id.clone()))),
+        (Visibility::Public, Some(Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(&zone.id))),
         _ => None,
     });
     let backup = matches!(scope, Scope::Backup | Scope::Deploy(_));
-    let storage = environment.backup.iter().filter(|_| backup).map(|bucket| (Secret::from(bucket), Subject::from(&environment.id)));
+    let storage = environment.backup.iter().filter(|_| backup).map(|backups| (Secret::from(&backups.store), Subject::from(&environment.id)));
     let mut wanted = machines.chain(retired).chain(assets).chain(state).chain(zones).chain(edges).chain(storage).collect::<BTreeSet<_>>();
     match scope {
         Scope::Access | Scope::Backup => return wanted,
         Scope::Repair => {
             let relational = ServiceKind::RelationalDatabase;
-            let overrides = environment.place.iter().filter_map(|place| match &place.on {
-                Some(PlacementTarget::Hosted(provider)) if provider.serves() == relational => Some(provider),
-                _ => None,
-            });
+            let overrides = environment.instances.iter().filter_map(|instance| instance.hosted.as_ref()).filter(|provider| provider.serves() == relational);
             wanted.extend(hosted_service(document, environment, relational).into_iter().chain(overrides).map(|provider| (Secret::from(provider), Subject::from(&environment.id))));
         }
         Scope::Deploy(offerings) => {
             wanted.extend(document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|apps| apps.contains(&app.id))).flat_map(app_secrets));
-            wanted.extend(offerings.into_iter().map(|(name, provider)| (Secret::from(provider), Subject::Named { kind: Kind::Instance, name: name.clone() })));
+            wanted.extend(offerings.into_iter().map(|(name, provider)| (Secret::from(provider), Subject::from(Segment::Instance(name.clone())))));
         }
     }
     let overlay = document.network.iter().map(|network| (Secret::from(network), Subject::Backend));
     let networks = environment.networks.iter().filter_map(|network| {
         let provider = network.provider.as_ref()?;
-        Some((Secret::from(provider), Subject::Network(network.name.clone())))
+        Some((Secret::from(provider), Subject::from(&network.id)))
     });
     wanted.extend(overlay.chain(networks));
     wanted
@@ -102,7 +93,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
 fn app_secrets(app: &App) -> impl Iterator<Item = (Secret, Subject)> {
     app.exposed_settings()
         .filter(|(_, setting)| matches!(setting, Setting::Secret {}))
-        .map(|(key, _)| (Secret::Named(app_variable(&app.id, key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
+        .map(|(key, _)| (Secret::Named(app_variable(&app.id, key)), Subject::from(Address::from(&app.id).child(Segment::Setting(key.clone())))))
 }
 
 #[must_use]
