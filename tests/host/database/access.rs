@@ -148,7 +148,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
     async fn connect<const N: usize>(&self, request: &str, statements: [String; N]) -> Result<[Result<String, String>; N], Box<dyn Error>> {
         let input = statements.iter().format_with("", |statement, out| out(&format_args!("{statement};\n\\echo = :SQLSTATE\n")));
         let (app, key) = request.split_once('.').ok_or("a request names its app and key")?;
-        let kind = if self.resources.get(request).is_some_and(|resource| resource.queue.is_some()) { Kind::Queue } else { Kind::Database };
+        let kind = if self.resources.get(request).is_none_or(|resource| resource.queue.is_some()) { Kind::Queue } else { Kind::Database };
         let connect = Connect {
             name: format!("app:{app}/{kind}:{key}").parse()?,
             environment: Target::Local,

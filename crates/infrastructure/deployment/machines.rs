@@ -35,17 +35,17 @@ use zirbana_placement::resources::Run;
 use zirbana_placement::services::Instance;
 use zirbana_registry::PinnedImage;
 use zirbana_ssh::forwarding::Forward;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::Revision;
+use zirbana_state::records::Revision;
 
 use crate::accounts::{AccountError, Accounts};
 use crate::host::Host;
 use crate::host::paths::{EngineHome, Location};
 use crate::inventory::{demand, ssh};
-use crate::record::{Deployed, Record};
+use crate::record::Record;
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::apply_with_ports;
+use crate::state::Claim;
 use crate::{DeploymentError, DriverError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -186,7 +186,7 @@ impl Target {
         rollout: &Rollout<'_>,
         Allocation { ingress, private, retain_others, devices, revision, hosted }: Allocation<'_>,
         initial: Observation,
-        claim: &mut Claim<'_, Deployed>,
+        claim: &Claim,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
         let Rollout { project, host, bound, images, .. } = *rollout;
@@ -205,7 +205,8 @@ impl Target {
                 let mut record = services.credentials(previous, &observed)?;
                 let mut unavailable = published(&observed.containers);
                 unavailable.extend(refused.iter().copied());
-                let local = claim.state().contents.volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
+                let stored = claim.state();
+                let local = stored.contents.volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
                 unavailable.extend(local.filter_map(|instance| record.instances.get(instance)).flat_map(|held| held.ports.values().copied()));
                 let mut assigned = BTreeSet::new();
                 for (name, port) in services.ports() {
@@ -258,16 +259,15 @@ impl Target {
                 }
                 managed.instances.insert(name.clone(), stored);
             }
-            let state = &claim.state().contents;
-            let omitted_receivers = crate::worker::unobserved_receivers(&state.record, |instance, _| state.volumes.get(instance) == Some(id.name()) && !managed.instances.contains_key(instance));
-            let held = tokio::sync::Mutex::new(&mut *claim);
+            let state = claim.state();
+            let omitted_receivers =
+                crate::worker::unobserved_receivers(&state.contents.record, |instance, _| state.contents.volumes.get(instance) == Some(id.name()) && !managed.instances.contains_key(instance));
             let (created, failures) = services
                 .reconcile(&docker, &managed, &omitted_receivers, async |instance, created| {
-                    crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), *held.lock().await).await
+                    crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), claim).await
                 })
                 .await?;
-            let acknowledged =
-                crate::application::seeds::acknowledge((&docker, project), rollout.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
+            let acknowledged = crate::application::seeds::acknowledge((&docker, project), rollout.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), claim).await;
             Ok::<_, DeploymentError>((failures, acknowledged))
         }
         .await;

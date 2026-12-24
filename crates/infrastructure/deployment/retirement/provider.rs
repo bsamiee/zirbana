@@ -6,21 +6,20 @@ use jiff::Timestamp;
 use zirbana::environment::Environment;
 use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana_compute::machines::{Change, Machine, MachineIdentity, Machines};
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::RemovalError;
 use super::report::ProviderImpact;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{deletes_boot_disk, is_ordered, provider, retention};
+use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::provisioning::{Provisioning, Steps};
-use crate::record::Deployed;
 use crate::remote::server::{located, provider_scope};
+use crate::state::{Claim, Snapshot};
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot<Deployed>) -> Result<ProviderImpact, DeploymentError> {
+pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot) -> Result<ProviderImpact, DeploymentError> {
     let (target, origin) = owned(request, state)?;
     let provider = provider(&request.capacity).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
     let storage = request.storage;
@@ -47,7 +46,7 @@ pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &S
     Ok(ProviderImpact { provider, id: target.id.to_owned(), immutable_id: target.immutable.to_owned(), storage, volumes, power })
 }
 
-fn serving(request: &Retirement, state: &Snapshot<Deployed>, origin: Timestamp) -> bool {
+fn serving(request: &Retirement, state: &Snapshot, origin: Timestamp) -> bool {
     let mut active = BTreeSet::new();
     let mut removed = BTreeSet::new();
     for (id, operation) in state.journal().iter().filter(|(_, operation)| operation.at() >= origin) {
@@ -68,8 +67,9 @@ fn serving(request: &Retirement, state: &Snapshot<Deployed>, origin: Timestamp) 
 
 // --- [REMOVAL] -------------------------------------------------------------------------
 
-pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
-    let (owned, _) = owned(request, run.state())?;
+pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
+    let state = run.state();
+    let (owned, _) = owned(request, &state)?;
     let same = (owned.id, owned.immutable) == (planned.id.as_str(), planned.immutable_id.as_str()) && request.storage == planned.storage;
     same.ok_or(RemovalError::Drift)?;
     let owned = MachineIdentity { id: &planned.id, immutable: &planned.immutable_id, owner: owned.owner };
@@ -85,7 +85,7 @@ pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &
     Ok(id)
 }
 
-async fn advance(request: &Retirement, machines: &Machines, owned: MachineIdentity<'_>, id: &OperationId, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+async fn advance(request: &Retirement, machines: &Machines, owned: MachineIdentity<'_>, id: &OperationId, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
     let kept = Cell::new(false);
     let steps = Steps::of(
         async |_| {
@@ -120,26 +120,27 @@ async fn advance(request: &Retirement, machines: &Machines, owned: MachineIdenti
     Ok(run.converge(id, steps).await?.is_ready())
 }
 
-pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let (OperationTarget::Machine(machine) | OperationTarget::Retirement(machine)) = &id.target else { return Ok(false) };
     let Some(request) = environment.retire_machines.iter().find(|request| &request.machine == machine) else { return Ok(false) };
     let (reference, immutable, owner) = {
-        let (target, _) = owned(request, claim.state())?;
+        let state = claim.state();
+        let (target, _) = owned(request, &state)?;
         (target.id.to_owned(), target.immutable.to_owned(), target.owner)
     };
     let machines = accounts.machines(&request.capacity, None).await?;
-    let run = &mut Provisioning { claim, revision: id.revision, deadline: None };
+    let run = &Provisioning { claim, revision: id.revision, deadline: None };
     advance(request, &machines, MachineIdentity { id: &reference, immutable: &immutable, owner }, id, run).await
 }
 
-pub(super) fn is_retired(request: &Retirement, state: &Snapshot<Deployed>) -> bool {
+pub(super) fn is_retired(request: &Retirement, state: &Snapshot) -> bool {
     let target = OperationTarget::Machine(request.machine.clone());
     let lifetime =
         |id: &OperationId, held: &Operation| matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Retire) && held.outcome() == Some(&OperationOutcome::Applied);
     state.journal().latest_where(&target, lifetime).is_some_and(|(id, _)| id.action == OperationAction::Retire) && !state.contents.servers.contains_key(request.machine.name())
 }
 
-fn owned<'state>(request: &Retirement, state: &'state Snapshot<Deployed>) -> Result<(MachineIdentity<'state>, Timestamp), DeploymentError> {
+fn owned<'state>(request: &Retirement, state: &'state Snapshot) -> Result<(MachineIdentity<'state>, Timestamp), DeploymentError> {
     let Retirement { machine, capacity, provider_id, .. } = request;
     let record = state.contents.servers.get(machine.name()).ok_or_else(|| RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location"))?;
     let (id, immutable_id) = record

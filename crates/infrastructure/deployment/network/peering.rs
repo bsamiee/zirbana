@@ -8,8 +8,6 @@ use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::reference::Id;
 use zirbana_accounts::Identity;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::networks;
 use zirbana_virtual_networks::peerings::{Peering, PeeringState, Peerings};
 use zirbana_virtual_networks::routes::NextHop;
@@ -17,8 +15,9 @@ use zirbana_virtual_networks::routes::NextHop;
 use super::provider_network::ProviderNetwork;
 use super::{Topology, allocated, keep, refuse, settled};
 use crate::DeploymentError;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, Resource, Steps, allocation, recorded, refused, sent, submission};
-use crate::record::Deployed;
+use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,7 +41,7 @@ pub(super) async fn observe(
     topology: &Topology<'_>,
     local: &ProviderNetwork<'_>,
     actual: Option<&networks::Network>,
-    state: Option<&Snapshot<Deployed>>,
+    state: Option<&Snapshot>,
 ) -> Result<BTreeMap<Name, Option<Peering>>, DeploymentError> {
     let mut observed = BTreeMap::new();
     for name in local.declared.peers.iter().map(Id::name) {
@@ -80,7 +79,7 @@ pub(super) fn ranges<'environment>(environment: &'environment Environment, local
     peers.flat_map(|remote| remote.subnets.iter().filter(|subnet| !subnet.machines.is_empty()).map(move |subnet| (remote, subnet.cidr)))
 }
 
-pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot<Deployed>) -> Result<BTreeMap<IpNet, NextHop>, DeploymentError> {
+pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot) -> Result<BTreeMap<IpNet, NextHop>, DeploymentError> {
     let mut routes = BTreeMap::new();
     for (remote, range) in ranges(environment, local) {
         let target = target(local, remote);
@@ -93,7 +92,7 @@ pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot<De
 
 // --- [CONVERGENCE]
 
-pub(super) async fn reconcile(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
+pub(super) async fn reconcile(topology: &Topology<'_>, run: &Provisioning<'_>) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
     let (mut failures, mut active) = (Vec::new(), BTreeSet::new());
     for local in &topology.environment.networks {
         for remote in &local.peers {
@@ -107,8 +106,8 @@ pub(super) async fn reconcile(topology: &Topology<'_>, run: &mut Provisioning<'_
     settled(failures).map(|()| active)
 }
 
-pub(super) async fn connect(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>, target: &OperationTarget) -> Result<bool, DeploymentError> {
-    let (peering, _) = opened(topology, run.state(), target).await?;
+pub(super) async fn connect(topology: &Topology<'_>, run: &Provisioning<'_>, target: &OperationTarget) -> Result<bool, DeploymentError> {
+    let (peering, _) = opened(topology, &run.state(), target).await?;
     let steps = Steps::of(
         async |_| Ok(peering.read().await?),
         |found, _| found.is_some_and(|found| found.state == PeeringState::Active),
@@ -121,14 +120,14 @@ pub(super) async fn connect(topology: &Topology<'_>, run: &mut Provisioning<'_, 
     Ok(run.ensure((target, OperationAction::Create, false), Steps { repeats: true, ..steps }).await?.is_some())
 }
 
-pub(super) async fn find(topology: &Topology<'_>, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
+pub(super) async fn find(topology: &Topology<'_>, state: &Snapshot, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
     let (peering, held) = opened(topology, state, target).await?;
     Ok(current(&peering, held.as_ref(), target).await?.and_then(|found| found.identities.into_iter().next()))
 }
 
-pub(super) async fn disconnect(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>, target: &OperationTarget) -> Result<OperationId, DeploymentError> {
-    let (peering, held) = opened(topology, run.state(), target).await?;
-    let identity = allocation(run.state(), target)?.and_then(|allocation| allocation.identity);
+pub(super) async fn disconnect(topology: &Topology<'_>, run: &Provisioning<'_>, target: &OperationTarget) -> Result<OperationId, DeploymentError> {
+    let (peering, held) = opened(topology, &run.state(), target).await?;
+    let identity = allocation(&run.state(), target)?.and_then(|allocation| allocation.identity);
     let steps = Steps::of(
         async |_| Ok(current(&peering, held.as_ref(), target).await?.map(|found| PeeringRemoval { identity: identity.clone().unwrap_or_else(|| found.identity()), peering: found })),
         |found, _| found.is_none(),
@@ -147,7 +146,7 @@ async fn current(peering: &Peerings, held: Option<&Peering>, target: &OperationT
     unchanged.then_some(found).ok_or_else(|| refused(target, "has a different native peering identity"))
 }
 
-async fn opened(topology: &Topology<'_>, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<(Peerings, Option<Peering>), DeploymentError> {
+async fn opened(topology: &Topology<'_>, state: &Snapshot, target: &OperationTarget) -> Result<(Peerings, Option<Peering>), DeploymentError> {
     let OperationTarget::Peering { network, peer } = target else { return Err(refused(target, "is not a peering")) };
     let scopes = topology.open(topology.declared(network)?).await?.zip(topology.open(topology.declared(peer)?).await?);
     let (left, right) = scopes.ok_or_else(|| refuse(network, "native peering requires two provider networks"))?;
@@ -156,9 +155,10 @@ async fn opened(topology: &Topology<'_>, state: &Snapshot<Deployed>, target: &Op
     Ok((between([(&left, &first), (&right, &second)], held.as_ref())?, held))
 }
 
-pub(super) async fn retire_obsolete(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+pub(super) async fn retire_obsolete(topology: &Topology<'_>, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
     let declared = |name: &Name| topology.environment.networks.iter().find(|candidate| candidate.id.name() == name);
-    let journal = run.state().journal();
+    let state = run.state();
+    let journal = state.journal();
     let recorded = journal.iter().filter_map(|(id, _)| match &id.target {
         OperationTarget::Peering { network, peer } => {
             let (left, right) = declared(network).zip(declared(peer))?;

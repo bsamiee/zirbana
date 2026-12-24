@@ -103,6 +103,7 @@ itertools = { version = "0.16.0", default-features = false }
 nonempty-collections = { version = "1.5.0", default-features = false }
 microlp = { version = "0.9.0", default-features = false }
 petgraph = { version = "0.8.3", default-features = false }
+rpds = { version = "1.2.1", default-features = false, features = ["std"] }
 validated = { version = "1.0.0", default-features = false }
 
 # --- [TIME_AND_SIZE]
@@ -196,6 +197,7 @@ rust_decimal = { version = "1.43.0", default-features = false, features = ["serd
 # --- [AWS]
 
 aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
+aws-credential-types = { version = "1.4.0", default-features = false }
 aws-sdk-costexplorer = { version = "1.147.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1.292.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-iam = { version = "1.145.1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
@@ -208,6 +210,10 @@ aws-sdk-servicequotas = { version = "1.128.0", default-features = false, feature
 aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-smithy-http-client = { version = "1.6.2", default-features = false }
 aws-types = { version = "1.8.0", default-features = false }
+
+# --- [OBJECT_STORES]
+
+object_store = { version = "0.14.3", default-features = false, features = ["cloud-base"] }
 
 # --- [ARCHIVES]
 
@@ -227,7 +233,8 @@ rand = { version = "0.10.5", default-features = false, features = ["alloc"] }
 
 # --- [ENCRYPTION]
 
-age = { version = "0.13.0", default-features = false, features = ["legacy"] }
+age = { version = "0.13.0", default-features = false }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 
 # --- [MANIFESTS]
 

@@ -1,3 +1,4 @@
+
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -20,8 +21,6 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_ssh::SshError;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
@@ -29,10 +28,12 @@ use zirbana_terminal::process::{ExitStatus, Output};
 use crate::application::container::process_name;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
+use crate::journal::{NativeReceipt, OperationAction, OperationTarget};
 use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
-use crate::record::{Deployed, Record};
+use crate::record::Record;
 use crate::requests::{Connect, Logs, Moment, defined};
+use crate::state::{Snapshot, local_services};
 use crate::{Cancel, DeploymentError, DriverError, RecordError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -79,8 +80,7 @@ struct Login {
 impl Container {
     async fn execution(&self, document: &Document, target: &Target, host: &Host, snapshot: Record) -> Result<ExecConfig, DeploymentError> {
         let record = match (&self.client, target) {
-            (Client::Postgres(Some(_)) | Client::Redis { account: Some(_), .. }, Target::Local) =>
-                zirbana_state::file::read(&host.records(&checkout(&document.backend, &host.root)), &document.backend).await?,
+            (Client::Postgres(Some(_)) | Client::Redis { account: Some(_), .. }, Target::Local) => local_services(host, &checkout(&document.backend, &host.root), &document.backend).await?,
             _ => snapshot,
         };
         let environment = |variable: &str, Login { instance, user }: &Login| {
@@ -244,7 +244,7 @@ fn workload(app: &Id<{ Kind::App }>, process: &Name, replica: Option<NonZero<usi
     replica.and_then(|index| index.try_into().ok()).map_or_else(|| process.clone(), |index| process.child(Segment::Replica(index)))
 }
 
-fn task_log<'state>(subject: &[Segment], state: &'state Snapshot<Deployed>, machine: &Name) -> Option<(&'state str, Option<NonZero<usize>>)> {
+fn task_log<'state>(subject: &[Segment], state: &'state Snapshot, machine: &Name) -> Option<(&'state str, Option<NonZero<usize>>)> {
     let [Segment::App(_), Segment::Process(_), ..] = subject else { return None };
     state
         .journal()
