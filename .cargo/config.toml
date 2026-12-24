@@ -5,12 +5,25 @@ xtask = "run --locked --package xtask --"
 fingerprint = "content"
 
 [env]
-CLIPPY_CONF_DIR                      = { value = ".config", relative = true }
+CLIPPY_CONF_DIR = { value = ".config", relative = true }
+INSTA_UPDATE = "no"
 PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
 
-[unstable]
-checksum-freshness         = true
-profile-hint-mostly-unused = true
+[profile.dev.package.aws-sdk-costexplorer]
+hint-mostly-unused = true
 
 [profile.dev.package.aws-sdk-iam]
 hint-mostly-unused = true
+
+[profile.dev.package.aws-sdk-pricing]
+hint-mostly-unused = true
+
+[profile.dev.package.aws-sdk-route53]
+hint-mostly-unused = true
+
+[profile.dev.package.aws-sdk-sso]
+hint-mostly-unused = true
+
+[unstable]
+checksum-freshness = true
+profile-hint-mostly-unused = true

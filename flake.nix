@@ -25,32 +25,29 @@
         }:
         let
           inherit (pkgs.stdenv.hostPlatform) isLinux;
-          tools = {
-            python = { };
-            rust.targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
+          sdk = {
+            node = { };
+            dotnet = { };
+            packages = [ pkgs.jq ];
           };
+          rust.targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
         in
         {
-
           packages = lib.optionalAttrs isLinux (import ./images/postgres/image.nix { inherit lib pkgs; });
 
           # --- [ENVIRONMENTS]
 
           devEnvs = {
-            pack = {
-              node = { };
-              dotnet = { };
-              packages = [
-                pkgs.jq
-                pkgs.unzip
-              ];
+            pack = sdk // {
+              packages = sdk.packages ++ [ pkgs.unzip ];
             };
-            publish = {
-              requires = [ "pack" ];
-              packages = [ pkgs.local.uv ];
+            publish = sdk // {
+              node.packageManager = null;
+              packages = sdk.packages ++ [ pkgs.local.uv ];
             };
-            engine = tools // {
-              rust = tools.rust // {
+            engine = {
+              python.sync = false;
+              rust = rust // {
                 components = [ ];
               };
               packages = lib.optional isLinux pkgs.zig;
@@ -60,12 +57,14 @@
               pkgs.jactionlint
             ];
             regctl.packages = [ pkgs.regclient.regctl ];
-            default = tools // {
-              requires = [ "pack" ];
-              packages = [
+            default = sdk // {
+              inherit rust;
+              python = { };
+              packages = sdk.packages ++ [
                 pkgs.local.cargo-nextest
                 pkgs.local.ruff
                 pkgs.local.ty
+                pkgs.shellcheck
               ];
               variables = {
                 DOPPLER_CONFIG = "dev";

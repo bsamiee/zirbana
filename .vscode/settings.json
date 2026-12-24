@@ -84,6 +84,7 @@
 
     "rust-analyzer.cargo.targetDir": "target/rust-analyzer",
     "rust-analyzer.check.workspace": false,
+    "rust-analyzer.server.path": "${workspaceFolder}/.cache/editor-tools/bin/rust-analyzer",
 
     // --- [SEARCH] ----------------------------------------------------------------------
 
