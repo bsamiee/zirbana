@@ -29,10 +29,8 @@ let
             pg_ivm
             pg_net
             pg_partman
-            pg_repack
             pg_roaringbitmap
             pg_safeupdate
-            pg_squeeze
             pg_textsearch
             pg_tle
             pg_topn
