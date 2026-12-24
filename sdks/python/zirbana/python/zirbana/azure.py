@@ -5,7 +5,7 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["AzureBlob", "AzureDnsZone", "AzureFlexibleServer", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceMarketplace", "blob", "dns", "flexible_server", "virtual_machine", "virtual_network"]
+__all__ = ["AzureBlob", "AzureFlexibleServer", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceMarketplace", "AzureZone", "blob", "dns", "flexible_server", "virtual_machine", "virtual_network"]
 
 class AzureBlob(TypedDict):
     """Existing Azure Blob Storage container for remote state."""
@@ -15,21 +15,6 @@ class AzureBlob(TypedDict):
     container: str
     credential: NotRequired[str]
     """Credential variable prefix for Azure."""
-
-class AzureDnsZone(TypedDict):
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    credential: NotRequired[str]
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    id: str
-    """Zone domain, serialized as `zone:<domain>`."""
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-    resourceGroup: str
-    subscription: str
 
 class AzureFlexibleServer(TypedDict):
     """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable."""
@@ -77,6 +62,21 @@ class AzureVmImageMarketplaceMarketplace(TypedDict):
     publisher: str
     sku: str
     version: str
+
+class AzureZone(TypedDict):
+    adopt: NotRequired[str]
+    """Native ID of an existing object to take over. The engine then manages it as one it created."""
+    aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
+    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
+    credential: NotRequired[str]
+    existing: NotRequired[str]
+    """Native ID of an object to read. The engine uses it and never changes or removes it."""
+    id: str
+    """Zone domain, serialized as `zone:<domain>`."""
+    protect: NotRequired[bool]
+    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
+    resourceGroup: str
+    subscription: str
 
 def virtual_machine(*, credential: str | None = None, image: AzureVmImage | None = None, network_interface: str | None = None, region: str, resource_group: str | None = None, size: str, subscription: str, zone: str | None = None) -> zirbana.CapacityAzureVirtualMachine:
     """An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing.

@@ -11,22 +11,6 @@ export type AzureBlob = {
     readonly credential?: string;
 };
 
-export type AzureDnsZone = {
-    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
-    readonly adopt?: string;
-    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
-    readonly credential?: string;
-    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
-    readonly existing?: string;
-    /** Zone domain, serialized as `zone:<domain>`. */
-    readonly id: `zone:${string}`;
-    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
-    readonly protect?: boolean;
-    readonly resourceGroup: string;
-    readonly subscription: string;
-};
-
 /** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
 export type AzureFlexibleServer = {
     readonly credential?: string;
@@ -69,6 +53,22 @@ export type AzureVmImage = {
         readonly sku: string;
         readonly version: string;
     };
+};
+
+export type AzureZone = {
+    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
+    readonly adopt?: string;
+    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
+    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly credential?: string;
+    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
+    readonly existing?: string;
+    /** Zone domain, serialized as `zone:<domain>`. */
+    readonly id: `zone:${string}`;
+    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
+    readonly protect?: boolean;
+    readonly resourceGroup: string;
+    readonly subscription: string;
 };
 
 /** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
@@ -118,8 +118,8 @@ function blob(...stated: unknown[]): unknown {
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<AzureDnsZone, "id">): {
-    readonly "azure.dns": AzureDnsZone;
+function dns(domain: string, options: Omit<AzureZone, "id">): {
+    readonly "azure.dns": AzureZone;
 };
 function dns(...stated: unknown[]): unknown {
     return build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, stated);

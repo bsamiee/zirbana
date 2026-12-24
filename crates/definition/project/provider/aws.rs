@@ -2,8 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
-use crate::reference::{Origin, ResourceOptions, ZoneId};
-use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,18 +52,10 @@ pub struct S3 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(description = "Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.")]
-pub struct Route53Zone {
-    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
-    pub id: ZoneId,
+#[schemars(rename = "Aws")]
+pub struct Zone {
     #[schemars(description = "The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.")]
     pub region: Option<String>,
-    pub credential: Option<VariableName>,
-    #[serde(flatten)]
-    pub origin: Origin,
-    #[serde(flatten)]
-    pub options: ResourceOptions,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

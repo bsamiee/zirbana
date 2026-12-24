@@ -31,8 +31,7 @@ export type GoogleCompute = {
     readonly zone: string;
 };
 
-/** Cloud DNS managed zone. State the managed zone name or ID in the project as `existing` or `adopt`. */
-export type GoogleDnsZone = {
+export type GoogleZone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -45,14 +44,6 @@ export type GoogleDnsZone = {
     readonly project: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-};
-
-/** Existing Google Cloud Storage bucket for remote state. */
-export type GoogleStorage = {
-    /** Globally unique bucket name. */
-    readonly bucket: string;
-    /** Credential variable prefix for Google Cloud. */
-    readonly credential?: string;
 };
 
 /** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
@@ -86,22 +77,22 @@ function vpc(...stated: unknown[]): unknown {
 /**
  * Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.
  *
- * @param bucket Globally unique bucket name.
+ * @param bucket Provider-assigned bucket name.
  */
-function storage(bucket: string, options?: Omit<GoogleStorage, "bucket">): {
-    readonly "google.storage": GoogleStorage;
+function storage(bucket: string, options?: Omit<import("#/definition").AccountBucket, "bucket">): {
+    readonly "google.storage": import("#/definition").AccountBucket;
 };
 function storage(...stated: unknown[]): unknown {
     return build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, stated);
 }
 
 /**
- * A Cloud DNS managed zone in its Google Cloud project.
+ * Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<GoogleDnsZone, "id">): {
-    readonly "google.dns": GoogleDnsZone;
+function dns(domain: string, options: Omit<GoogleZone, "id">): {
+    readonly "google.dns": GoogleZone;
 };
 function dns(...stated: unknown[]): unknown {
     return build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, stated);

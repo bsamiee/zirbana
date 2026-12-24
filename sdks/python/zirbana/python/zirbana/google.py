@@ -5,7 +5,7 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleStorage", "cloud_sql", "compute", "dns", "storage", "vpc"]
+__all__ = ["GoogleCloudSql", "GoogleCompute", "GoogleZone", "cloud_sql", "compute", "dns", "storage", "vpc"]
 
 class GoogleCloudSql(TypedDict):
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable."""
@@ -36,9 +36,7 @@ class GoogleCompute(TypedDict):
     zone: str
     """The Compute Engine zone."""
 
-class GoogleDnsZone(TypedDict):
-    """Cloud DNS managed zone. State the managed zone name or ID in the project as `existing` or `adopt`."""
-
+class GoogleZone(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
@@ -51,14 +49,6 @@ class GoogleDnsZone(TypedDict):
     project: str
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-
-class GoogleStorage(TypedDict):
-    """Existing Google Cloud Storage bucket for remote state."""
-
-    bucket: str
-    """Globally unique bucket name."""
-    credential: NotRequired[str]
-    """Credential variable prefix for Google Cloud."""
 
 def compute(*, credential: str | None = None, external_ip: bool | None = None, image: str | None = None, machine_type: str, network: str | None = None, project: str, subnetwork: str | None = None, zone: str) -> zirbana.CapacityGoogleCompute:
     """A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing.
@@ -90,13 +80,13 @@ def storage(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreGo
     """Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.
 
     Args:
-        bucket: Globally unique bucket name.
-        credential: Credential variable prefix for Google Cloud.
+        bucket: Provider-assigned bucket name.
+        credential: Credential variable prefix for the bucket's account.
     """
     return cast(zirbana.StoreGoogleStorage, zirbana._values.build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, {"bucket": bucket, "credential": credential}))
 
 def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, project: str, protect: bool | None = None) -> zirbana.ZoneGoogleDns:
-    """A Cloud DNS managed zone in its Google Cloud project.
+    """Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
 
     Args:
         domain: Zone domain, serialized as `zone:<domain>`.

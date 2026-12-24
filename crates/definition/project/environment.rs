@@ -207,6 +207,13 @@ impl Environment {
         })
     }
 
+    pub(crate) fn absent(&self, id: impl Into<Address>) -> Option<String> {
+        let address = id.into();
+        self.declarations().iter().all(|held| held.address != address).then(|| format!("`{}` holds no `{address}`", self.id))
+    }
+
+    pub(crate) fn machine(&self, id: &Id<{ Kind::Machine }>) -> Option<&Machine> { self.machines.iter().find(|machine| machine.id == *id) }
+
     pub(crate) fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
 
     pub(crate) fn app<'document>(&self, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&'document App>>, app: &Id<{ Kind::App }>) -> Result<Option<&'document App>, String> {
@@ -377,18 +384,15 @@ pub(crate) fn check(document: &Document, declared: &BTreeMap<&Id<{ Kind::App }>,
 }
 
 fn check_environment(document: &Document, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, root: &Site) -> Vec<Refusal> {
-    let has_machine = |id: &Id<{ Kind::Machine }>| environment.machines.iter().any(|machine| machine.id == *id);
     let apps = environment.apps.iter().flatten().enumerate().filter_map(|(index, app)| environment.app(declared, app).err().map(|reason| root.key("apps").index(index).refuse(reason)));
     let prometheus = root.key("prometheus");
     let endpoints = |field: &'static str, read: fn(&crate::telemetry::Scrape) -> String| {
         let rows = environment.prometheus.iter().enumerate().map(|(index, scrape)| (read(scrape), prometheus.index(index).key(field)));
         repeated(rows, |value| format!("`{value}` is stated more than once"))
     };
-    let ingress = environment
-        .ingress
-        .as_ref()
-        .filter(|ingress| !has_machine(&ingress.machine))
-        .map(|ingress| root.keys(&["ingress", "machine"]).refuse(format!("`{}` holds no `{}`", environment.id, ingress.machine)));
+    let ingress = environment.ingress.iter().map(|ingress| (root.keys(&["ingress", "machine"]), &ingress.machine));
+    let volumes = environment.volumes.iter().enumerate().filter_map(|(index, volume)| Some((root.key("volumes").index(index).key("on"), volume.on.as_ref()?)));
+    let unlocated = ingress.chain(volumes).filter_map(|(at, machine)| Some(at.refuse(environment.absent(machine)?)));
     let directories = environment.ingress.iter().filter_map(|stated| stated.certificates.as_ref()?.directory.as_ref());
     let directory = directories
         .filter(|directory| directory.as_ref().scheme() != "https")
@@ -396,7 +400,7 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
     let retiring = root.key("retireMachines");
     let retirements = environment.retire_machines.iter().enumerate().filter_map(|(index, retired)| {
         let at = retiring.index(index);
-        match (has_machine(&retired.machine), &retired.capacity) {
+        match (environment.machine(&retired.machine).is_some(), &retired.capacity) {
             (true, _) => Some(Refusal { related: Box::new([Site::from(&retired.machine)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
             (false, Capacity::Ssh(_)) => Some(at.key("capacity").refuse("a machine reached over SSH alone has no provider to retire it")),
             (false, _) => None,
@@ -405,10 +409,6 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
     let overrides = root.key("overrides");
     let machines = root.key("machines");
     let machine_faults = environment.machines.iter().enumerate().flat_map(|(index, machine)| machine.check(&machines.index(index), environment));
-    let unlocated = environment.volumes.iter().enumerate().filter_map(|(index, volume)| {
-        let machine = volume.on.as_ref().filter(|machine| !has_machine(machine))?;
-        Some(root.key("volumes").index(index).key("on").refuse(format!("`{}` holds no `{machine}`", environment.id)))
-    });
     let zone = environment.zone.as_ref().and_then(|zone| zone.check(&root.key("zone")));
     let reserved = environment
         .daemons
@@ -422,7 +422,6 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .chain(apps)
         .chain(endpoints("service", |scrape| scrape.service.to_string()))
         .chain(endpoints("endpoint", |scrape| scrape.endpoint.to_string()))
-        .chain(ingress)
         .chain(directory)
         .chain(listed(&retiring, environment.retire_machines.iter().map(|retired| &retired.machine)))
         .chain(retirements)

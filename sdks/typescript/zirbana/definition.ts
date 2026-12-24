@@ -1028,7 +1028,7 @@ export type Store = {
 } | {
     readonly "backblaze.b2": AccountBucket;
 } | {
-    readonly "google.storage": import("#/providers/google").GoogleStorage;
+    readonly "google.storage": AccountBucket;
 } | {
     readonly "azure.blob": import("#/providers/azure").AzureBlob;
 } | {
@@ -1163,11 +1163,11 @@ export type Zone = {
 } | {
     readonly "digitalocean.zone": import("#/providers/digitalocean").DigitaloceanZone;
 } | {
-    readonly "aws.route53": import("#/providers/aws").Route53Zone;
+    readonly "aws.route53": import("#/providers/aws").AwsZone;
 } | {
-    readonly "google.dns": import("#/providers/google").GoogleDnsZone;
+    readonly "google.dns": import("#/providers/google").GoogleZone;
 } | {
-    readonly "azure.dns": import("#/providers/azure").AzureDnsZone;
+    readonly "azure.dns": import("#/providers/azure").AzureZone;
 } | {
     readonly externalZone: {
         /** Zone domain, serialized as `zone:<domain>`. */

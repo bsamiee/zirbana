@@ -5,7 +5,7 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["AwsEc2", "AwsRds", "AwsS3", "Route53Zone", "ec2", "object_storage", "rds", "route53", "s3", "vpc"]
+__all__ = ["AwsEc2", "AwsRds", "AwsS3", "AwsZone", "ec2", "object_storage", "rds", "route53", "s3", "vpc"]
 
 class AwsEc2(TypedDict):
     """An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing."""
@@ -40,9 +40,7 @@ class AwsS3(TypedDict):
     region: NotRequired[str]
     """AWS region. When omitted the AWS SDK resolves the region."""
 
-class Route53Zone(TypedDict):
-    """Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain."""
-
+class AwsZone(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
@@ -102,7 +100,7 @@ def s3(bucket: str, /, *, credential: str | None = None, region: str | None = No
     return cast(zirbana.StoreAwsS3, zirbana._values.build({"builder":"aws.s3","kind":"Store","tag":"aws.s3","arguments":["bucket"]}, {"bucket": bucket, "credential": credential, "region": region}))
 
 def route53(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None, region: str | None = None) -> zirbana.ZoneAwsRoute53:
-    """Amazon Route 53 hosted zone.
+    """Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
 
     Args:
         domain: Zone domain, serialized as `zone:<domain>`.

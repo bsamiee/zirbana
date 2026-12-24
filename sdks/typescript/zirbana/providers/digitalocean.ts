@@ -36,6 +36,7 @@ export type DigitaloceanZone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
+    /** Zone domain, serialized as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -77,7 +78,11 @@ function vpc(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc","arguments":["region"]}, stated);
 }
 
-/** DigitalOcean DNS zone in the account selected by the credentials. */
+/**
+ * DigitalOcean DNS zone in the account selected by the credentials.
+ *
+ * @param domain Zone domain, serialized as `zone:<domain>`.
+ */
 function zone(domain: string, options?: Omit<DigitaloceanZone, "id">): {
     readonly "digitalocean.zone": DigitaloceanZone;
 };

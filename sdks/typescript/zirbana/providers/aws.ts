@@ -39,8 +39,7 @@ export type AwsS3 = {
     readonly region?: string;
 };
 
-/** Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain. */
-export type Route53Zone = {
+export type AwsZone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -101,12 +100,12 @@ function s3(...stated: unknown[]): unknown {
 }
 
 /**
- * Amazon Route 53 hosted zone.
+ * Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function route53(domain: string, options?: Omit<Route53Zone, "id">): {
-    readonly "aws.route53": Route53Zone;
+function route53(domain: string, options?: Omit<AwsZone, "id">): {
+    readonly "aws.route53": AwsZone;
 };
 function route53(...stated: unknown[]): unknown {
     return build({"builder":"aws.route53","kind":"Zone","tag":"aws.route53","arguments":["id"],"identity":["id","zone"]}, stated);

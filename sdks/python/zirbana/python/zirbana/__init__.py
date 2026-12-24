@@ -1143,7 +1143,7 @@ type _StoreBackblazeB2BackblazeB2 = AccountBucket
 StoreBackblazeB2 = TypedDict("StoreBackblazeB2", {"backblaze.b2": _StoreBackblazeB2BackblazeB2})
 """Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials."""
 
-type _StoreGoogleStorageGoogleStorage = google.GoogleStorage
+type _StoreGoogleStorageGoogleStorage = AccountBucket
 StoreGoogleStorage = TypedDict("StoreGoogleStorage", {"google.storage": _StoreGoogleStorageGoogleStorage})
 """Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable."""
 
@@ -1281,15 +1281,15 @@ type _ZoneDigitaloceanZoneDigitaloceanZone = digitalocean.DigitaloceanZone
 ZoneDigitaloceanZone = TypedDict("ZoneDigitaloceanZone", {"digitalocean.zone": _ZoneDigitaloceanZoneDigitaloceanZone})
 """DigitalOcean DNS zone in the account selected by the credentials."""
 
-type _ZoneAwsRoute53AwsRoute53 = aws.Route53Zone
+type _ZoneAwsRoute53AwsRoute53 = aws.AwsZone
 ZoneAwsRoute53 = TypedDict("ZoneAwsRoute53", {"aws.route53": _ZoneAwsRoute53AwsRoute53})
-"""Amazon Route 53 hosted zone."""
+"""Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain."""
 
-type _ZoneGoogleDnsGoogleDns = google.GoogleDnsZone
+type _ZoneGoogleDnsGoogleDns = google.GoogleZone
 ZoneGoogleDns = TypedDict("ZoneGoogleDns", {"google.dns": _ZoneGoogleDnsGoogleDns})
-"""A Cloud DNS managed zone in its Google Cloud project."""
+"""Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`."""
 
-type _ZoneAzureDnsAzureDns = azure.AzureDnsZone
+type _ZoneAzureDnsAzureDns = azure.AzureZone
 ZoneAzureDns = TypedDict("ZoneAzureDns", {"azure.dns": _ZoneAzureDnsAzureDns})
 """A public Azure DNS zone in its subscription and resource group."""
 
