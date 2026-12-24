@@ -1,4 +1,6 @@
 use core::error::Error;
+#[cfg(any(feature = "export", feature = "storage"))]
+use std::io;
 
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
@@ -67,11 +69,11 @@ macro_rules! signals {
             })+
 
             #[cfg(feature = "storage")]
-            pub(crate) fn index<'batch>(&'batch self, rows: &mut crate::storage::Rows<'batch>) {
-                match self { $(Self::$signal(request) => request.$groups.iter().for_each(|group| {
-                    group.$scopes.iter().flat_map(|scope| &scope.$records).for_each(|record| crate::storage::Record::index(record, rows));
-                    rows.describe(described(group.resource.as_ref()));
-                })),+ }
+            pub(crate) fn rows(&self, received: Timestamp) -> Vec<(&[KeyValue], Vec<Vec<crate::storage::RecordRow<'_>>>)> {
+                match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
+                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records);
+                    (described(group.resource.as_ref()), records.flat_map(|record| crate::storage::Record::rows(record, received)).collect())
+                }).collect()),+ }
             }
 
             #[cfg(feature = "storage")]
@@ -184,6 +186,13 @@ fn described(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], 
 pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_slice(text);
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
+}
+
+#[cfg(any(feature = "export", feature = "storage"))]
+pub(crate) fn read(mut source: impl io::Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {

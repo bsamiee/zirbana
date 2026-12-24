@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::records::labels;
-use super::{Page, Query, StoreError, TelemetryStore};
-use crate::metrics::{Instrument, points};
+use super::{BATCH, Page, Query, StoreError, TelemetryStore};
+use crate::metrics::{Instrument, Reading, points};
 use crate::signals::{Signal, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,36 +42,36 @@ impl fmt::Display for StoredSeries {
 impl TelemetryStore {
     pub async fn series(&self, query: &Query, now: Timestamp) -> Result<Page<StoredSeries>, StoreError> {
         const SAMPLES: i128 = 10_000;
-        let unread = [("trace", query.trace.is_some()), ("severity", query.severity.is_some()), ("contains", query.contains.is_some()), ("before", query.before.is_some())];
-        unread.into_iter().find(|(_, stated)| *stated).map_or(Ok(()), |(name, _)| Err(StoreError::Query(format!("this report has no filter `{name}`"))))?;
         let [since, until] = query.period(now)?;
         let length = until.duration_since(since).as_nanos() + 1;
         let step = query.step.map_or(length, |step| step.as_nanos());
         (step > 0 && length / step <= SAMPLES).ok_or_else(|| StoreError::Query(format!("a step divides the period into 1 to {SAMPLES} samples")))?;
-        let page = self.batches(&Query { signal: Some(Signal::Metrics), step: None, limit: Some(NonZero::<u32>::MAX), ..query.clone() }, now).await?;
-        let mut held = BTreeMap::<_, StoredSeries>::new();
-        for stored in page.records.iter().rev() {
-            for (resource, metric) in stored.batch.metrics() {
-                let resource = labels(resource);
-                for point in points(metric) {
-                    let at = timestamp(point.time_unix_nano).unwrap_or(stored.received);
-                    for reading in point.readings.into_iter().filter(|reading| query.metric.as_ref().is_none_or(|stated| *stated == metric.name || *stated == reading.name)) {
-                        let attributes = labels(point.attributes).into_iter().chain(reading.quantile.map(|quantile| ("quantile".to_owned(), quantile.into()))).collect::<BTreeMap<_, _>>();
-                        let key = (reading.name.to_string(), Value::from_iter(resource.clone()).to_string(), Value::from_iter(attributes.clone()).to_string(), reading.unit, reading.instrument);
-                        let series = held.entry(key).or_insert_with(|| StoredSeries {
-                            name: reading.name.into_owned(),
-                            unit: reading.unit.to_owned(),
-                            instrument: reading.instrument,
-                            resource: resource.clone(),
-                            attributes,
-                            samples: Vec::new(),
-                        });
-                        series.samples.push(Sample { at, value: reading.value, rate: None });
+        let metrics = Query { signal: Some(Signal::Metrics), limit: Some(NonZero::<u32>::MAX), ..query.clone() };
+        let page = self.stored(&metrics, now, &[&BATCH, &[("step", "TRUE")]]).await?;
+        let mut held = BTreeMap::<String, StoredSeries>::new();
+        for (received, (resource, metric)) in page.records.iter().rev().flat_map(|stored| iter::repeat(stored.received).zip(stored.batch.metrics())) {
+            let resource = labels(resource);
+            for point in points(metric) {
+                let (at, attributes) = (timestamp(point.time_unix_nano).unwrap_or(received), labels(point.attributes));
+                for Reading { name, unit, instrument, quantile, value } in point.readings {
+                    if query.metric.as_ref().is_some_and(|stated| *stated != metric.name && *stated != name) {
+                        continue;
                     }
+                    let quantile = quantile.map(|quantile| ("quantile".to_owned(), quantile.into()));
+                    let attributes = iter::chain(attributes.clone(), quantile).collect::<BTreeMap<_, _>>();
+                    let series = held.entry(json!([name, resource, attributes, unit, instrument]).to_string()).or_insert_with(|| StoredSeries {
+                        name: name.into_owned(),
+                        unit: unit.to_owned(),
+                        instrument,
+                        resource: resource.clone(),
+                        attributes,
+                        samples: Vec::new(),
+                    });
+                    series.samples.push(Sample { at, value, rate: None });
                 }
             }
         }
-        let limit = query.limit.map_or(100, NonZero::get) as usize;
+        let limit = query.limit().get() as usize;
         let omitted = NonZero::new(held.len().saturating_sub(limit) as u64);
         let slot = |at: Timestamp| at.duration_since(since).as_nanos() / step;
         let records = held.into_values().take(limit).map(|series| StoredSeries { samples: sampled(series.instrument, series.samples, slot), ..series });

@@ -4,7 +4,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io;
 use std::sync::{Arc, OnceLock};
 
 use backon::{ExponentialBuilder, Retryable};
@@ -28,7 +28,7 @@ use tonic_prost::ProstCodec;
 use tonic_types::StatusExt;
 
 use crate::http::read_body;
-use crate::signals::{Batch, Protocol, Signal, decode_json};
+use crate::signals::{Batch, Protocol, Signal, decode_json, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -131,15 +131,11 @@ pub enum DeliveryError {
     #[error("OTLP response exceeded {limit} bytes")]
     ResponseSize { limit: usize },
     #[error("OTLP receiver returned gRPC status")]
-    Grpc(#[source] Box<tonic::Status>),
+    Grpc(#[from] tonic::Status),
     #[error("OTLP export exceeded its deadline")]
     Deadline(#[from] tokio::time::error::Elapsed),
     #[error("OTLP receiver answered outside the protocol")]
     Response(#[source] Box<dyn Error + Send + Sync>),
-}
-
-impl From<tonic::Status> for DeliveryError {
-    fn from(status: tonic::Status) -> Self { Self::Grpc(Box::new(status)) }
 }
 
 impl DeliveryError {
@@ -324,11 +320,10 @@ impl Route {
             Transport::Http { client, url, protocol } => {
                 let plain = batch.encode(protocol.encoding()).map_err(io::Error::from)?;
                 sendable(plain.len())?;
-                let mut body = Vec::new();
-                match self.compression {
-                    Some(_) => GzEncoder::new(plain.as_slice(), flate2::Compression::default()).read_to_end(&mut body).map(drop)?,
-                    None => body = plain,
-                }
+                let body = match self.compression {
+                    Some(_) => read(GzEncoder::new(plain.as_slice(), flate2::Compression::default()))?,
+                    None => plain,
+                };
                 sendable(body.len())?;
                 self.post(client.post(url.clone()).body(body), *protocol).await?
             }

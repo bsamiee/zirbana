@@ -29,9 +29,9 @@ use strum::VariantArray;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
-use tonic::Code;
 use tonic::codec::CompressionEncoding;
 use tonic::server::UnaryService;
+use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
 use tower_http::decompression::RequestDecompressionLayer;
 
@@ -69,8 +69,6 @@ struct Shared {
 struct SignalLabel {
     signal: &'static str,
 }
-
-struct Refusal(StatusCode, Code, String);
 
 struct Ingestion(Arc<Shared>);
 
@@ -134,9 +132,8 @@ async fn run_query(State(receiver): State<Arc<Shared>>, Path(kind): Path<QueryKi
 async fn receive(State(receiver): State<Arc<Shared>>, signal: Signal, request: Request) -> Response {
     let (labels, started) = (SignalLabel { signal: signal.into() }, Instant::now());
     let is_grpc = request.uri().path() == signal.grpc_path();
-    let media = request.headers().get(CONTENT_TYPE).and_then(|media| Protocol::from_content_type(media.to_str().ok()?));
-    let protocol = if is_grpc { Some(Protocol::Grpc) } else { media };
-    let unavailable = |reason: &str| Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, reason.to_owned()));
+    let protocol =
+        if is_grpc { Some(Protocol::Grpc) } else { request.headers().get(CONTENT_TYPE).and_then(|media| Protocol::from_content_type(media.to_str().ok()?)).filter(|stated| *stated != Protocol::Grpc) };
     let response = match receiver.exports.try_acquire() {
         Ok(_slot) => {
             let work = async {
@@ -147,11 +144,11 @@ async fn receive(State(receiver): State<Arc<Shared>>, signal: Signal, request: R
                     Signal::Traces => unary::<ExportTraceServiceRequest>(&receiver, request).await,
                 }
             };
-            timeout(receiver.limits.timeout, work).await.unwrap_or_else(|_| answer(protocol, unavailable("Timed out receiving OTLP telemetry")))
+            timeout(receiver.limits.timeout, work).await.unwrap_or_else(|_| answer(protocol, Err(Status::unavailable("Timed out receiving OTLP telemetry"))))
         }
-        Err(_) => answer(protocol, unavailable("Telemetry receiver is busy")),
+        Err(_) => answer(protocol, Err(Status::unavailable("Telemetry receiver is busy"))),
     };
-    if response.status().is_success() && tonic::Status::from_header_map(response.headers()).is_none_or(|status| status.code() == Code::Ok) {
+    if response.status().is_success() && Status::from_header_map(response.headers()).is_none_or(|status| status.code() == Code::Ok) {
         receiver.duration.get_or_create(&labels).observe(started.elapsed().as_secs_f64());
     } else {
         receiver.refused.get_or_create(&labels).inc();
@@ -172,43 +169,51 @@ impl<Export: Send + 'static> UnaryService<Export> for Ingestion
 where Batch: From<Export>
 {
     type Response = ();
-    type Future = BoxFuture<'static, Result<tonic::Response<()>, tonic::Status>>;
+    type Future = BoxFuture<'static, Result<tonic::Response<()>, Status>>;
 
     fn call(&mut self, request: tonic::Request<Export>) -> Self::Future {
         let Self(receiver) = self;
         let receiver = Arc::clone(receiver);
-        async move { receiver.ingest(request.into_inner().into()).await.map(tonic::Response::new).map_err(|Refusal(_, code, message)| tonic::Status::new(code, message)) }.boxed()
+        async move { receiver.ingest(request.into_inner().into()).await.map(tonic::Response::new) }.boxed()
     }
 }
 
-fn answer(protocol: Option<Protocol>, outcome: Result<(), Refusal>) -> Response {
-    let media = [(CONTENT_TYPE, protocol.unwrap_or_default().content_type())];
+fn answer(protocol: Option<Protocol>, outcome: Result<(), Status>) -> Response {
+    let protocol = protocol.unwrap_or_default();
+    let media = [(CONTENT_TYPE, protocol.content_type())];
+    let status = |refusal: &Status| match refusal.code() {
+        Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        Code::ResourceExhausted => StatusCode::PAYLOAD_TOO_LARGE,
+        Code::Unimplemented => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
     match (protocol, outcome) {
-        (Some(Protocol::HttpJson), Ok(())) => (media, "{}").into_response(),
-        (_, Ok(())) => (media, "").into_response(),
-        (Some(Protocol::Grpc), Err(Refusal(_, code, message))) => tonic::Status::new(code, message).into_http(),
-        (Some(Protocol::HttpJson), Err(Refusal(status, code, message))) => (status, axum::Json(serde_json::json!({ "code": i32::from(code), "message": message }))).into_response(),
-        (Some(Protocol::HttpProtobuf) | None, Err(Refusal(status, code, message))) =>
-            (status, media, tonic_types::Status { code: code.into(), message, ..tonic_types::Status::default() }.encode_to_vec()).into_response(),
+        (Protocol::HttpJson, Ok(())) => (media, "{}").into_response(),
+        (Protocol::Grpc | Protocol::HttpProtobuf, Ok(())) => (media, "").into_response(),
+        (Protocol::Grpc, Err(refusal)) => refusal.into_http(),
+        (Protocol::HttpJson, Err(refusal)) => (status(&refusal), axum::Json(serde_json::json!({ "code": i32::from(refusal.code()), "message": refusal.message() }))).into_response(),
+        (Protocol::HttpProtobuf, Err(refusal)) => {
+            let body = tonic_types::Status { code: refusal.code().into(), message: refusal.message().to_owned(), ..tonic_types::Status::default() };
+            (status(&refusal), media, body.encode_to_vec()).into_response()
+        }
     }
 }
 
 impl Shared {
-    async fn post(&self, signal: Signal, protocol: Option<Protocol>, request: Request) -> Result<(), Refusal> {
-        let unsupported = |expected: &str| Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, Code::Unimplemented, format!("Expected {expected}"));
-        let protocol = protocol.filter(|stated| *stated != Protocol::Grpc).ok_or_else(|| unsupported("application/x-protobuf or application/json"))?;
-        request.headers().get(CONTENT_ENCODING).is_none_or(|coding| coding == "identity").ok_or_else(|| unsupported("gzip or identity encoding"))?;
+    async fn post(&self, signal: Signal, protocol: Option<Protocol>, request: Request) -> Result<(), Status> {
+        let protocol = protocol.ok_or_else(|| Status::unimplemented("Expected application/x-protobuf or application/json"))?;
+        request.headers().get(CONTENT_ENCODING).is_none_or(|coding| coding == "identity").ok_or_else(|| Status::unimplemented("Expected gzip or identity encoding"))?;
         let payload = Bytes::from_request(request, &()).await.map_err(|error| match error.status() {
-            status @ StatusCode::PAYLOAD_TOO_LARGE => Refusal(status, Code::ResourceExhausted, error.body_text()),
-            status => Refusal(status, Code::InvalidArgument, error.body_text()),
+            StatusCode::PAYLOAD_TOO_LARGE => Status::resource_exhausted(error.body_text()),
+            _ => Status::invalid_argument(error.body_text()),
         })?;
-        self.ingest(Batch::decode(signal, protocol.encoding(), &payload).map_err(|error| Refusal(StatusCode::BAD_REQUEST, Code::InvalidArgument, error.to_string()))?).await
+        self.ingest(Batch::decode(signal, protocol.encoding(), &payload).map_err(|error| Status::invalid_argument(error.to_string()))?).await
     }
 
-    async fn ingest(&self, batch: Batch) -> Result<(), Refusal> {
+    async fn ingest(&self, batch: Batch) -> Result<(), Status> {
         self.store.record(&batch, Timestamp::now(), None, &[]).await.map_err(|error| {
             tracing::error!(error = %Report::new(error), "Could not store OTLP telemetry");
-            Refusal(StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, "Could not store OTLP telemetry".to_owned())
+            Status::unavailable("Could not store OTLP telemetry")
         })?;
         self.accepted.get_or_create(&SignalLabel { signal: batch.signal().into() }).inc_by(batch.record_count() as u64);
         Ok(())
