@@ -12,6 +12,7 @@ use azure_identity::{
     ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
     WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
+use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, TryStreamExt, stream};
 use reqwest::RequestBuilder;
 use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
@@ -104,7 +105,7 @@ impl Client {
 
     // --- [QUERIES]
 
-    async fn read(&self, url: Url) -> Result<Response, ProviderError> { self.0.api.send(self.request(reqwest::Method::GET, url).await?).await?.accepted() }
+    fn read(&self, url: Url) -> BoxFuture<'_, Result<Response, ProviderError>> { async { self.0.api.send(self.request(reqwest::Method::GET, url).await?).await?.accepted() }.boxed() }
 
     pub async fn get<T: DeserializeOwned>(&self, url: Url) -> Result<T, ProviderError> { self.read(url).await?.decode() }
 

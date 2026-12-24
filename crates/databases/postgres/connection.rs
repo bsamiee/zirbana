@@ -2,6 +2,8 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
 
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
 use sqlx::query::QueryScalar;
@@ -81,9 +83,9 @@ impl Endpoints<'_> {
         run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>,
     ) -> Result<T, PostgresError> {
         let session = async |reached: NonZero<u16>| {
-            let mut connection = PgConnection::connect_with(&options.port(reached.get())).await?;
+            let mut connection = connect(options.port(reached.get())).await?;
             let outcome = run(&mut connection).await;
-            let closed = connection.close().await.map_err(PostgresError::from);
+            let closed = close(connection).await.map_err(PostgresError::from);
             Validated::from(outcome).map2(Validated::from(closed), |value, ()| value).ok().map_err(PostgresError::independent)
         };
         #[cfg(feature = "docker")]
@@ -98,6 +100,10 @@ impl Endpoints<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn connect(options: PgConnectOptions) -> BoxFuture<'static, Result<PgConnection, sqlx::Error>> { async move { PgConnection::connect_with(&options).await }.boxed() }
+
+fn close(connection: PgConnection) -> BoxFuture<'static, Result<(), sqlx::Error>> { connection.close().boxed() }
 
 pub(crate) async fn execute_formatted(connection: &mut PgConnection, statement: QueryScalar<'_, Postgres, String, PgArguments>) -> Result<(), sqlx::Error> {
     match statement.fetch_optional(&mut *connection).await? {
