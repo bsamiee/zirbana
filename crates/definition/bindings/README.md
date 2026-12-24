@@ -16,5 +16,6 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
 - `Bindings::compile` reads the schema and returns each name it does not define and each builder its shape cannot make
 - `Bindings::render` takes the package's name and version and returns files with paths relative to it
-- A field holding what one other function returns is passed beside the arguments, as `environment` takes `machine(...)`
-- Generated functions hold their signature and a description of the call. `build` in `values.ts` or `_values.py` turns both into the record, marks it with the line that made it and resolves references
+- Fields holding what one other function returns are passed beside the arguments, as `environment` takes `machine(...)`
+- Generated functions hold their signature and a description of the call
+- `build` in `values.ts` or `_values.py` turns both into the record, marks it with the line that made it and resolves references

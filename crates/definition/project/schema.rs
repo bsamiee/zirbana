@@ -64,8 +64,6 @@ impl Transform for OmitNull {
     }
 }
 
-// --- [DECLARATIONS]
-
 macro_rules! record {
     attr(Default $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis struct $($shape:tt)* } => {
         $crate::schema::record! { @derive (Default $(, $derive)*) $(#[$attr])* #[serde(default)] $vis struct $($shape)* }

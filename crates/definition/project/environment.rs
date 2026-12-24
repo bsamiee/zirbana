@@ -13,7 +13,7 @@ use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
 use crate::container::{Container, Lifetime, Volume};
 use crate::daemon::{Binary, Daemon, OUTBOX_RELAY};
-use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, listed, repeated};
+use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, led, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService};
 use crate::machine::{Asset, Capacity, Disk, DiskSnapshot, Docker, Image, Machine, ReservedAddress, Retirement, check_assets, check_jumps};
 use crate::names::{Domain, Key, Name};
@@ -203,8 +203,7 @@ impl Environment {
 
     #[must_use]
     pub fn addressed_routes(&self, apps: &[App]) -> (Vec<(Site, AddressedRoute)>, Vec<Refusal>) {
-        let list = Site::from(&self.id).key("routes");
-        let stated = self.routes.iter().enumerate().map(|(index, route)| (list.index(index), route.clone()));
+        let stated = Site::from(&self.id).rows("routes", self.routes.iter().cloned());
         let derived = apps.iter().filter(|app| self.runs(&app.id)).filter_map(|app| {
             let (process, _) = app.processes().filter(|(_, process)| app.serving_port(process).is_some()).exactly_one().ok()?;
             let reference = Address::from(&app.id).child(Segment::Process(process.clone()));
@@ -238,11 +237,8 @@ pub struct AddressedRoute {
 impl fmt::Display for AddressedRoute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { address, route: Route { target, path, timeout, visibility, edge, .. } } = self;
-        write!(f, "{visibility} route {}", address.fqdn)?;
-        path.iter().try_for_each(|path| write!(f, "{path}"))?;
-        write!(f, " to {target}")?;
-        edge.iter().try_for_each(|edge| write!(f, " via {edge}"))?;
-        timeout.iter().try_for_each(|limit| write!(f, " with a timeout of {limit}"))
+        let (path, edge, timeout) = (led("", path.as_ref()), led(" via ", edge.as_ref()), led(" with a timeout of ", *timeout));
+        write!(f, "{visibility} route {}{path} to {target}{edge}{timeout}", address.fqdn)
     }
 }
 

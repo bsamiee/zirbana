@@ -29,7 +29,7 @@ impl Layout {
     fn of(backend: Option<&str>) -> Option<Self> {
         Some(match backend {
             None => UV,
-            Some("uv_build") => Self { search: &["src"], ..UV },
+            Some("uv_build") => Self { search: &["src", "", "src"], ..UV },
             Some("hatchling.build") => Self { packages: &["tool.hatch.build.targets.wheel.packages", "tool.hatch.build.packages"], search: &["", "src"], .. },
             Some("maturin") => Self { module: "tool.maturin.module-name", roots: "tool.maturin.python-source", search: &[""], .. },
             Some("poetry.core.masonry.api") => Self { packages: &["tool.poetry.packages"], .. },
@@ -139,15 +139,16 @@ pub(super) async fn locate(folder: &Path) -> Result<Option<GeneratedFile>, Proje
 }
 
 fn candidates(project: &Pyproject, imports: &Imports) -> Result<(Vec<PathBuf>, PathBuf), ProjectError> {
-    let backend = project.read::<String>("build-system.build-backend")?;
+    let configured = project.read::<Table>("tool.uv.build-backend")?.map(|_| "uv_build".to_owned());
+    let backend = project.read::<String>("build-system.build-backend")?.or(configured);
     let setuptools = backend.as_deref().is_some_and(|backend| backend.starts_with("setuptools."));
     let unknown = || refused(&project.file, format_args!("selects Python build backend `{}`, for which package placement is unavailable", backend.as_deref().unwrap_or_default()));
     let layout = Layout::of(backend.as_deref()).or_else(|| (imports.names.len() == 1).then_some(UV)).ok_or_else(unknown)?;
 
     let spellings = spelled(imports);
     let packages = layout.packages.iter().map(|path| project.list::<Package>(path)).find(|found| found.as_ref().is_ok_and(|found| !found.is_empty()) || found.is_err()).transpose()?;
-    let packages = packages.into_iter().flatten().filter_map(Package::folder).collect::<Vec<_>>();
-    let (same, other): (Vec<_>, Vec<_>) = packages.into_iter().partition(|package| imports.names.len() < 2 && spellings.iter().any(|name| package.ends_with(path(name))));
+    let packages = packages.into_iter().flatten().filter_map(Package::folder);
+    let (same, other): (Vec<_>, Vec<_>) = packages.partition(|package| imports.names.len() < 2 && spellings.iter().any(|name| package.ends_with(path(name))));
     if let Some(package) = project.only(if same.is_empty() { other } else { same })? {
         return Ok((Vec::new(), package));
     }

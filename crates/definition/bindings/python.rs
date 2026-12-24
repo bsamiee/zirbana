@@ -26,7 +26,7 @@ fn file(site: Site<'_, '_>) -> (PathBuf, String) {
     let handles = site.children().map(|child| {
         let name = handle(homed(child.row).1);
         let declared = quote! {
-            class $(&name)($(value("Written"))):
+            class $(&name)($(value(site, "Written"))):
                 $(docstring([format!("{} {}() returned under a name, for builders that reference one.", child.row, child.builder)]))
         };
         (name, declared)
@@ -69,7 +69,7 @@ fn named(site: Site<'_, '_>, name: &str) -> python::Tokens {
     }
 }
 
-fn value(item: &str) -> python::Import { python::import("zirbana._values", item).qualified() }
+fn value(site: Site<'_, '_>, item: &str) -> python::Import { python::import(format!("{}._values", site.package), item).qualified() }
 
 // --- [ANNOTATIONS]
 
@@ -193,6 +193,6 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
     quote! {
         def $(spelled(&built.name))($(for parameter in parameters join (, ) => $parameter)) -> $result:
             $(docstring(documented(built, &every)))
-            return $(python::import("typing", "cast"))($result, $(value("build"))($(Bindings::call(site, built)), $given$declarations))
+            return $(python::import("typing", "cast"))($result, $(value(site, "build"))($(Bindings::call(site, built)), $given$declarations))
     }
 }

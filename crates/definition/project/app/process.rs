@@ -18,7 +18,7 @@ use serde_untagged::UntaggedEnumVisitor;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::decoding::read;
-use crate::errors::InvalidValue;
+use crate::errors::{InvalidValue, led};
 use crate::literal;
 use crate::names::{Key, Name, pattern};
 use crate::quantities::{Duration, Size};
@@ -264,11 +264,7 @@ where P: Port
 impl<P> fmt::Display for Http<P>
 where P: Port
 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { port, path } = self;
-        Into::<Option<NonZero<u16>>>::into(*port).iter().try_for_each(|port| write!(f, ":{port}"))?;
-        write!(f, "{path}")
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", led(":", self.port.into()), self.path) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, derive_more::AsRef, derive_more::Display)]
@@ -317,16 +313,9 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
 impl<P: Port> fmt::Display for Supervision<Start, Restart, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
-        write!(f, "start {start}, restart {restart}")?;
-        if let Attempts::Count(count) = attempts {
-            write!(f, " at most {count} times")?;
-        }
-        match ready {
-            Some(ready) => write!(f, ", {ready}"),
-            None => f.write_str(", ready when started"),
-        }?;
-        signal.iter().try_for_each(|signal| write!(f, ", stop with {signal}"))?;
-        write!(f, ", stop within {within}")
+        let limited = if let Attempts::Count(count) = attempts { format!(" at most {count} times") } else { String::new() };
+        let ready = ready.as_ref().map_or_else(|| "ready when started".to_owned(), ToString::to_string);
+        write!(f, "start {start}, restart {restart}{limited}, {ready}{}, stop within {within}", led(", stop with ", *signal))
     }
 }
 

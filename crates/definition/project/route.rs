@@ -99,8 +99,7 @@ impl Ingress {
 impl fmt::Display for Ingress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { machine, addresses, ttl, certificates } = self;
-        write!(f, "{machine}{}", led(" at ", (!addresses.is_empty()).then(|| addresses.iter().format(", "))))?;
-        ttl.iter().try_for_each(|ttl| write!(f, " with DNS TTL {ttl}s"))?;
+        write!(f, "{machine}{}{}", led(" at ", (!addresses.is_empty()).then(|| addresses.iter().format(", "))), led(" with DNS TTL ", ttl.map(|ttl| format!("{ttl}s"))))?;
         certificates.iter().try_for_each(|Acme { email, directory }| write!(f, " with ACME for {email}{}", led(" via ", directory.as_ref())))
     }
 }
