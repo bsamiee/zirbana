@@ -70,6 +70,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version
 - Implement `Kind` for a type to supply it from every account of a provider. It states the calls and fields that differ. Listing, lookup, marks and submission are shared
 - `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects. `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
+- `Subscription` accepts a name in place of an ID within its resource group, and `Project` accepts the path of a Compute Engine resource
 - Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
 
 ## [04]-[OUTCOMES]
@@ -78,4 +79,5 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
 - `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
 - `Scope::status` reports an operation as pending with the provider's delay, awaiting a person, failed with its reason, finished or expired
+- `Scope::location` and `Scope::status` need no implementation for a provider without regions or named operations
 - Store an operation as JSON and follow it from any process

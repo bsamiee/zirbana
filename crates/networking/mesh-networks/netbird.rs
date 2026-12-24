@@ -1,15 +1,14 @@
-use core::iter;
 use core::net::IpAddr;
-use std::collections::BTreeSet;
 
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::json;
 use serde_with::{DefaultOnNull, NoneAsEmptyString, serde_as};
-use zirbana_accounts::{Provider, ProviderError, http};
+use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Scope, http};
 
-use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, MeshProvider, Peer, Scope};
+use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -20,36 +19,46 @@ const PROVIDER: Provider = Provider::Netbird;
 #[derive(Debug, Clone)]
 pub struct Client {
     api: http::Client,
-    scope: Scope,
+    network: String,
 }
 
 impl Client {
     pub fn connect(endpoint: Url, token: &str) -> Result<Self, ProviderError> {
-        let scope = Scope { provider: PROVIDER, network: endpoint.as_str().trim_end_matches('/').to_owned() };
-        let api = http::Client::new(PROVIDER, http::client()?, endpoint)?.authorized("Token", token)?;
-        Ok(Self { api, scope })
+        let network = endpoint.as_str().trim_end_matches('/').to_owned();
+        Ok(Self { api: http::Client::new(PROVIDER, http::client()?, endpoint)?.authorized("Token", token)?, network })
+    }
+
+    fn observe(&self, Native { id, name, ip, ipv6, connected }: Native) -> Observation<Peer> {
+        let peer = Peer { network: self.network.clone(), addresses: ipv6.into_iter().chain([ip]).collect(), connected: Some(connected) };
+        Observation { name: Some(name), ..Observation::new(&id, &id, None, connected, peer) }
     }
 }
 
 #[async_trait]
-impl MeshProvider for Client {
-    async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
-        let listed = self.api.get::<Vec<Native>>(["peers"], &[]).await?;
-        Ok(listed
-            .into_iter()
-            .map(|peer| Peer { name: peer.name, id: peer.id, addresses: iter::once(peer.ip).chain(peer.ipv6).collect(), connected: Some(peer.connected), scope: self.scope.clone() })
-            .collect())
+impl Scope for Client {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.network.clone())) }
+}
+
+#[async_trait]
+impl Peers for Client {
+    fn discover(&self) -> Discovery<'_, Peer> {
+        let listed = stream::once(self.api.get::<Vec<Native>>(["peers"], &[]));
+        listed.map_ok(|peers| stream::iter(peers.into_iter().map(|peer| Ok(self.observe(peer))))).try_flatten().boxed()
     }
 
-    async fn delete(&self, peer: &Peer) -> Result<(), ProviderError> { self.api.delete(["peers", self.scope.resource(&peer.scope, &peer.id)?]).await }
+    async fn read(&self, id: &str) -> Result<Option<Observation<Peer>>, ProviderError> { Ok(self.api.find(["peers", id]).await?.map(|peer| self.observe(peer))) }
+
+    async fn delete(&self, peer: &Observation<Peer>) -> Result<(), ProviderError> { self.api.delete(["peers", member(PROVIDER, &self.network, &peer.observed.network, &peer.identity.id)?]).await }
 
     async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
         let EnrollmentKeySpec { description, groups, ephemeral, .. } = spec;
         let body = json!({ "name": description, "type": "one-off", "expires_in": spec.seconds(PROVIDER)?, "auto_groups": groups, "usage_limit": 1, "ephemeral": ephemeral });
-        self.api.write::<IssuedKey>(Method::POST, ["setup-keys"], &body).await.map(|key| key.issued(&self.scope))
+        self.api.write::<IssuedKey>(Method::POST, ["setup-keys"], &body).await.map(|key| key.issued(&self.network))
     }
 
-    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> { self.api.delete(["setup-keys", self.scope.resource(&key.scope, &key.id)?]).await }
+    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> { self.api.delete(["setup-keys", member(PROVIDER, &self.network, &key.network, &key.id)?]).await }
 }
 
 #[serde_as]

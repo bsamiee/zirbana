@@ -5,85 +5,60 @@ use std::collections::BTreeSet;
 use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana::names::Name;
-use zirbana::network::INTERNET;
+use zirbana::environment::Environment;
+use zirbana::network::{INTERNET, Vpc};
 use zirbana::route::Ingress;
 use zirbana_accounts::Observation;
-use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
-use zirbana_virtual_networks::{internet_access, networks};
-
-use super::provider_network::ProviderNetwork;
-use super::{Topology, allocated};
-use crate::DeploymentError;
-use crate::journal::{OperationAction, OperationId, OperationTarget};
-use crate::provisioning::{Provisioning, Steps, intent, submission};
-use crate::state::Claim;
+use zirbana_virtual_networks::resources::{Firewall, IngressRule, Protocol, Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InternetAccess {
-    pub operators: BTreeSet<IpNet>,
+    pub operators: BTreeSet<IngressRule>,
     pub desired: BTreeSet<IngressRule>,
-    pub observed: internet_access::InternetAccess,
+    pub ready: bool,
+    pub observed: Firewall,
 }
 
 impl InternetAccess {
-    pub(crate) fn admits_operators(&self) -> bool { self.desired.iter().filter(|rule| self.operators.contains(&rule.source)).all(|rule| self.observed.ready && self.admits(rule)) }
+    pub(super) fn of(environment: &Environment, network: &Vpc, ingress: Option<&Ingress>, found: &Observation<Resource>) -> Option<Self> {
+        let observed = found.observed.try_as_firewall_ref()?.clone();
+        Some(Self { operators: operators(environment, network), desired: rules(environment, network, ingress), ready: found.ready, observed })
+    }
 
-    fn admits(&self, rule: &IngressRule) -> bool { self.observed.ingress.contains(rule) || self.observed.unmanaged.contains(rule) }
+    pub(crate) fn admits_operators(&self) -> bool { self.operators.iter().all(|rule| self.ready && self.observed.admits(rule)) }
+
+    fn strangers(&self) -> BTreeSet<IpNet> {
+        let ports = self.operators.iter().map(|rule| rule.ports).unique().collect::<Vec<_>>();
+        let reaches = |rule: &&IngressRule| ports.iter().any(|ports| rule.covers(&IngressRule { protocol: Protocol::Tcp, ports: *ports, source: rule.source }));
+        let sources = self.observed.unmanaged.iter().filter(reaches).map(|rule| rule.source).collect::<BTreeSet<_>>();
+        sources.into_iter().filter(|source| self.operators.iter().all(|rule| !rule.source.contains(source))).collect()
+    }
 }
 
 impl fmt::Display for InternetAccess {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { operators, desired, observed } = self;
-        let answered = if operators.is_empty() { "private addresses alone".to_owned() } else { operators.iter().join(", ") };
-        writeln!(out, "SSH answers {answered}")?;
-        desired.iter().try_for_each(|rule| writeln!(out, "  {} {rule}", if self.admits(rule) { "keep" } else { "open" }))?;
+        let Self { operators, desired, observed, .. } = self;
+        let sources = operators.iter().map(|rule| rule.source).chain(self.strangers()).unique().join(", ");
+        writeln!(out, "SSH answers {}", if sources.is_empty() { "private addresses alone" } else { &sources })?;
+        self.strangers().iter().try_for_each(|source| writeln!(out, "  another owner opened SSH to {source}"))?;
+        desired.iter().try_for_each(|rule| writeln!(out, "  {} {rule}", if self.ready && observed.admits(rule) { "keep" } else { "open" }))?;
         observed.ingress.difference(desired).try_for_each(|rule| writeln!(out, "  close {rule}"))?;
-        observed.unmanaged.difference(desired).try_for_each(|rule| writeln!(out, "  keep {rule}, opened by another owner"))
+        observed.unmanaged.difference(desired).try_for_each(|rule| writeln!(out, "  keep {rule}, opened by another owner"))?;
+        observed.undecoded.iter().try_for_each(|rule| writeln!(out, "  keep `{rule}`, opened by another owner. It may reach SSH"))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, instance: Option<&networks::Network>, ingress: Option<&Ingress>) -> Result<Option<InternetAccess>, DeploymentError> {
-    if vpc.declared.origin.id().is_some() {
-        return Ok(None);
-    }
-    let observed = vpc.networks.internet_access(instance.filter(|instance| instance.ready), &vpc.spec, &vpc.owner).await?;
-    let ssh = topology.environment.public_ssh_ports(vpc.declared).map(NonZero::get).collect::<BTreeSet<_>>();
-    let operators = if ssh.is_empty() { BTreeSet::new() } else { vpc.declared.operators.iter().map(IpNet::trunc).collect() };
-    let public = vpc.declared.ingress_ports(ingress).cartesian_product(INTERNET);
-    let desired = ssh.iter().copied().cartesian_product(operators.iter().copied()).chain(public).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, port, source });
-    let desired = desired.collect();
-    Ok(Some(InternetAccess { operators, desired, observed }))
+fn operators(environment: &Environment, network: &Vpc) -> BTreeSet<IngressRule> {
+    let ports = environment.public_ssh_ports(network).map(NonZero::get).collect::<BTreeSet<_>>();
+    ports.into_iter().cartesian_product(network.operators.iter().map(IpNet::trunc)).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, ports: port.into(), source }).collect()
 }
 
-pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
-    let target = OperationTarget::InternetAccess(vpc.declared.id.name().clone());
-    let read = async || {
-        let access = vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?;
-        Ok::<_, DeploymentError>(Some(Observation::new(&instance.id, &instance.identity, None, access.ready, access)))
-    };
-    let is_open = |found: Option<&Observation<internet_access::InternetAccess>>| found.is_some_and(|found| found.observed.matches(desired));
-    if run.state().journal().unsettled_for(&target, OperationAction::Apply).is_none() && is_open(read().await?.as_ref()) {
-        return Ok(true);
-    }
-    let steps = Steps::of(
-        async |_| read().await,
-        |found, _| is_open(found),
-        async |_, request| Ok(submission(None, vpc.networks.enable_internet_access(instance, &vpc.spec, desired, &vpc.owner, request).await?)),
-        async |operation| vpc.status(operation).await,
-    );
-    let steps = Steps { intent: serde_json::to_value(desired)?, repeats: true, ..steps };
-    Ok(run.converge(&run.operation(&target, OperationAction::Apply), steps).await?.is_ready())
-}
-
-pub(super) async fn repair(topology: &Topology<'_>, claim: &Claim, id: &OperationId, network: &Name) -> Result<bool, DeploymentError> {
-    let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
-    let Some(desired) = intent::<BTreeSet<IngressRule>>(&claim.state(), id)? else { return Ok(false) };
-    let instance = allocated(&claim.state(), network, &vpc.target())?;
-    reconcile(&vpc, &instance, &desired, &Provisioning { claim, revision: id.revision, deadline: None }).await
+pub(super) fn rules(environment: &Environment, network: &Vpc, ingress: Option<&Ingress>) -> BTreeSet<IngressRule> {
+    let public = network.ingress_ports(ingress).cartesian_product(INTERNET).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, ports: port.into(), source });
+    operators(environment, network).into_iter().chain(public).collect()
 }

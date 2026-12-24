@@ -1,11 +1,12 @@
 use core::iter;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use hickory_resolver::proto::rr::rdata::{CNAME, TXT};
+use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, TXT};
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecoder, Restrict};
+use itertools::Itertools;
 
-use super::{RecordKey, RecordSet, Ttl, absolute, absolute_data, is_supported};
+use super::{RecordKey, absolute, absolute_data, is_supported};
 use crate::errors::DnsError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -17,6 +18,16 @@ pub(crate) fn parse_value(key: &RecordKey, value: &str, bare_txt: bool) -> Resul
         RecordType::A => value.parse::<Ipv4Addr>().map(RData::from).map_err(DnsError::protocol("decode an A record")),
         RecordType::AAAA => value.parse::<Ipv6Addr>().map(RData::from).map_err(DnsError::protocol("decode an AAAA record")),
         RecordType::CNAME => absolute(value).map(|target| RData::CNAME(CNAME(target))),
+        RecordType::NS => absolute(value).map(|target| RData::NS(NS(target))),
+        RecordType::PTR => absolute(value).map(|target| RData::PTR(PTR(target))),
+        RecordType::MX => {
+            let [preference, exchange] = fields(value)?;
+            Ok(RData::MX(MX::new(number(preference)?, absolute(exchange)?)))
+        }
+        RecordType::SRV => {
+            let [priority, weight, port, target] = fields(value)?;
+            Ok(RData::SRV(SRV::new(number(priority)?, number(weight)?, number(port)?, absolute(target)?)))
+        }
         RecordType::TXT if bare_txt && !value.starts_with('"') => TXT::try_from(value.to_owned()).map(RData::TXT).map_err(DnsError::protocol("decode a TXT record")),
         RecordType::TXT => txt(value).map(RData::TXT),
         RecordType::CAA => parse_caa(value),
@@ -24,6 +35,12 @@ pub(crate) fn parse_value(key: &RecordKey, value: &str, bare_txt: bool) -> Resul
         _ => Err(DnsError::unsupported(key)),
     }
 }
+
+fn fields<const COUNT: usize>(value: &str) -> Result<[&str; COUNT], DnsError> {
+    value.split_ascii_whitespace().collect_array().ok_or_else(|| DnsError::protocol("decode DNS record data")(format!("{value:?} does not hold {COUNT} fields")))
+}
+
+fn number(field: &str) -> Result<u16, DnsError> { field.parse().map_err(DnsError::protocol("decode a number of the DNS record")) }
 
 fn txt(value: &str) -> Result<TXT, DnsError> {
     let mut bytes = value.bytes().peekable();
@@ -79,14 +96,8 @@ pub(crate) fn caa(flags: u8, tag: &str, value: &[u8]) -> Result<RData, DnsError>
     RData::read(&mut BinDecoder::new(&data), RecordType::CAA, Restrict::new(length)).map_err(DnsError::protocol("decode the CAA record"))
 }
 
-pub(crate) fn parse_set<'text>(key: &RecordKey, ttl: Ttl, values: impl IntoIterator<Item = &'text str>) -> Result<RecordSet, DnsError> {
-    let values = values.into_iter().map(|value| parse_value(key, value, false)).collect::<Result<Vec<_>, _>>()?;
-    RecordSet::new(key.name.clone(), ttl, values)
-}
-
 // --- [ENCODING]
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 pub(crate) fn presentation(value: &RData) -> String {
     let quoted = |bytes: &[u8]| {
         let text = bytes
@@ -102,6 +113,13 @@ pub(crate) fn presentation(value: &RData) -> String {
     match value {
         RData::TXT(txt) => txt.txt_data.iter().map(|part| quoted(part)).collect::<Vec<_>>().join(" "),
         RData::CAA(value) => format!("{} {} {}", value.flags(), value.tag, quoted(&value.value)),
+        RData::CNAME(CNAME(target)) | RData::NS(NS(target)) | RData::PTR(PTR(target)) => target.to_ascii(),
+        RData::MX(mail) => format!("{} {}", mail.preference, mail.exchange.to_ascii()),
+        RData::SRV(service) => format!("{} {} {} {}", service.priority, service.weight, service.port, service.target.to_ascii()),
+        RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) => {
+            let parameters = binding.svc_params.iter().format_with("", |(key, parameter), line| line(&format_args!(" {key}={parameter}")));
+            format!("{} {}{parameters}", binding.svc_priority, binding.target_name.to_ascii())
+        }
         _ => value.to_string(),
     }
 }

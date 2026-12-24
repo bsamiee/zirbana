@@ -1,21 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use futures::future::join_all;
-use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::proto::rr::{Name, RecordType};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::Client;
-use zirbana_accounts::{Operation, Provider, ProviderError};
+use zirbana_accounts::digitalocean::{Endpoint, Team};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Discovery, Observation, Operation, Provider, ProviderError, Submission};
 
 use super::{Zone, ZoneProvider, named};
-use crate::changes::{Capabilities, ObservedRecord, RecordChange, observations, row_changes, sequence};
+use crate::changes::{Capabilities, Record, RecordChange, at_names, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
-use crate::records::{RecordKey, RecordSet, Ttl, absolute, is_supported, relative};
+use crate::records::{RecordKey, RecordSet, Ttl, relative};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -25,66 +25,78 @@ const UNSUPPORTED: [RecordType; 3] = [RecordType::HTTPS, RecordType::PTR, Record
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Zones {
-    pub client: Client,
+#[derive(Deserialize)]
+struct Domain {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct NativeRecord {
+    id: u64,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    fields: Fields,
+    ttl: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct Post {
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    fields: Fields,
+    ttl: u32,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[async_trait]
+impl Kind<Team> for Zone {
+    const ENDPOINT: Endpoint = Endpoint { names: |_| &["domains"], listings: &[("domains", &[])], tagged_as: None };
+    const MARKS: bool = false;
+
+    async fn observe(team: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+        let Domain { name } = PROVIDER.decode(native)?;
+        let served = rows(team, &name, Some(&name), Some("NS")).await?.into_iter().filter(|row| row.name == "@" || row.name.trim_end_matches('.').eq_ignore_ascii_case(&name));
+        let zone = Self::new(&name, Some(PROVIDER), served.filter_map(|row| row.fields.data));
+        Ok(Some(Observation::new(&name, &name, None, true, zone)))
+    }
+
+    async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
+        team.client.submit(Method::POST, ["domains"], Some(&json!({ "name": domain }))).await.map(|()| Submission::new(domain, None))
+    }
 }
 
 #[async_trait]
-impl ZoneProvider for Zones {
+impl ZoneProvider for Team {
     fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
-    async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
-        match self.client.find::<Answer>(["domains", domain]).await? {
-            None => Ok(None),
-            Some(found) => {
-                named(domain, PROVIDER, &found.domain.name)?;
-                Ok(Some((self.zone(domain).await?, None)))
-            }
-        }
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { named(self, domain) }
+
+    async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
+        let (domain, apex) = (&zone.observed.domain, zone.observed.apex()?);
+        let rows = at_names(keys, async |name| rows(self, domain, name.map(Name::to_ascii).as_deref().map(|name| name.trim_end_matches('.')), None).await);
+        let observe = |row: NativeRecord| {
+            let key = RecordKey::within(&apex, &row.name, &row.kind)?;
+            let value = row.ttl.ok_or_else(|| ProviderError::incomplete(PROVIDER, &key).into());
+            let value = value.and_then(|ttl| RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), [row.fields.decode(PROVIDER, &key)?]));
+            Ok(Record::observe(key, Some(row.id.to_string()), Some(value), Value::Null))
+        };
+        rows.await?.into_iter().map(observe).collect()
     }
 
-    async fn create(&self, domain: &str, _: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
-        let made = self.client.write::<Answer>(Method::POST, ["domains"], &json!({ "name": domain })).await?;
-        named(domain, PROVIDER, &made.domain.name).map_err(ProviderError::unconfirmed)?;
-        self.zone(domain).await.map(|zone| (zone, None)).map_err(|source| ProviderError::unconfirmed(source).into())
-    }
-
-    async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
-        let apex = zone.apex()?;
-        let names = keys.iter().map(|key| key.name.to_ascii()).collect::<BTreeSet<_>>();
-        let rows = join_all(names.iter().map(|name| self.rows(&zone.domain, name.trim_end_matches('.'), None))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        observations(
-            rows.into_iter().flatten(),
-            keys,
-            |row| {
-                let name = match row.name.as_str() {
-                    "@" => Ok(apex.clone()),
-                    name if name.ends_with('.') => absolute(name),
-                    name => absolute(&format!("{name}.{apex}")),
-                }?;
-                Ok(RecordKey { name, kind: row.kind.parse().unwrap_or(RecordType::Unknown(0)) })
-            },
-            |row, key| {
-                let decode = || {
-                    let ttl = row.ttl.ok_or_else(|| ProviderError::incomplete(PROVIDER, key))?;
-                    RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), [row.fields.decode(PROVIDER, key)?])
-                };
-                let value = (is_supported(key.kind) && !UNSUPPORTED.contains(&key.kind)).then(decode).transpose()?;
-                Ok((value, None, row.id.into()))
-            },
-        )
-    }
-
-    async fn change(&self, zone: &Zone, changes: &[RecordChange], held: &[ObservedRecord], _: &str) -> Result<Vec<Operation>, DnsError> {
-        let apex = zone.apex()?;
+    async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
+        let (client, apex) = (&self.client, zone.observed.apex()?);
         let (removed, added) = row_changes(changes, held);
-        let retired = removed.into_iter().map(|row| (&row.key, row.native.to_string())).into_group_map();
+        let retired = removed.into_iter().map(|row| (&row.observed.key, &row.identity.id)).into_group_map();
         let wanted = added
             .into_iter()
             .map(|(set, value)| {
                 let key = set.key();
-                Ok((key, Record { name: relative(&key.name, &apex)?, kind: key.kind.into(), fields: Fields::encode(value)?, ttl: set.ttl().seconds(key)? }))
+                Ok((key, Post { name: relative(&key.name, &apex)?, kind: key.kind.into(), fields: Fields::encode(value)?, ttl: set.ttl().seconds(key)? }))
             })
             .collect::<Result<Vec<_>, DnsError>>()?
             .into_iter()
@@ -104,11 +116,11 @@ impl ZoneProvider for Zones {
         sequence(
             requests
                 .map(async |(_, pair)| {
-                    let records = ["domains", zone.domain.as_str(), "records"];
+                    let records = ["domains", zone.observed.domain.as_str(), "records"];
                     let written = match pair {
-                        EitherOrBoth::Left(id) => return self.client.delete(records.into_iter().chain([id.as_str()])).await.map(|()| None).map_err(DnsError::from),
-                        EitherOrBoth::Right(record) => self.client.submit(Method::POST, records, Some(record)).await,
-                        EitherOrBoth::Both(id, record) => self.client.submit(Method::PUT, records.into_iter().chain([id.as_str()]), Some(record)).await,
+                        EitherOrBoth::Left(id) => return client.delete(records.into_iter().chain([id.as_str()])).await.map(|()| None).map_err(DnsError::from),
+                        EitherOrBoth::Right(record) => client.submit(Method::POST, records, Some(record)).await,
+                        EitherOrBoth::Both(id, record) => client.submit(Method::PUT, records.into_iter().chain([id.as_str()]), Some(record)).await,
                     };
                     written.map(|()| None).map_err(DnsError::from)
                 })
@@ -118,45 +130,7 @@ impl ZoneProvider for Zones {
     }
 }
 
-impl Zones {
-    async fn zone(&self, domain: &str) -> Result<Zone, ProviderError> {
-        let served = self.rows(domain, domain, Some("NS")).await?.into_iter().filter(|row| row.name == "@" || row.name.trim_end_matches('.').eq_ignore_ascii_case(domain));
-        Ok(Zone::new(domain, Some(PROVIDER), domain.to_owned(), served.filter_map(|row| row.fields.data)))
-    }
-
-    async fn rows(&self, domain: &str, name: &str, kind: Option<&str>) -> Result<Vec<Row>, ProviderError> {
-        let query = BTreeMap::from([("name", Some(name)), ("type", kind)]);
-        self.client.list(["domains", domain, "records"], query.into_iter().filter_map(|(field, value)| Some((field, value?)))).await
-    }
-}
-
-#[derive(Deserialize)]
-struct Answer {
-    domain: Domain,
-}
-
-#[derive(Deserialize)]
-struct Domain {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Row {
-    id: u64,
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(flatten)]
-    fields: Fields,
-    ttl: Option<u32>,
-}
-
-#[derive(Serialize)]
-struct Record {
-    name: String,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    fields: Fields,
-    ttl: u32,
+async fn rows(team: &Team, domain: &str, name: Option<&str>, kind: Option<&str>) -> Result<Vec<NativeRecord>, ProviderError> {
+    let query = [("name", name), ("type", kind)].into_iter().filter_map(|(field, value)| Some((field, value?)));
+    team.client.list(["domains", domain, "records"], query).await
 }

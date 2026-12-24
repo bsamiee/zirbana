@@ -205,7 +205,7 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snaps
             archive(service, storage, database, async || match pending {
                 Some((_, id)) => {
                     claim.require_current().await?;
-                    storage.discard_unfinished(&subject, |upload| upload == id).await?;
+                    storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
                     Ok(id)
                 }
                 None => Ok(claim.intend(&operation, Timestamp::now(), owner).await?),
@@ -220,7 +220,7 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snaps
 async fn archive(service: ServiceTarget<'_>, storage: &Repository<Snapshot>, database: &Database, request: impl AsyncFnOnce() -> Result<Uuid, DeploymentError>) -> Result<Archive, DeploymentError> {
     let (captured, file) = Box::pin(postgres::capture(service, &database.name)).await?;
     postgres::portable(&captured)?;
-    Ok(storage.save(&database.subject(), request().await?, &captured, file.path()).await?)
+    Ok(storage.save(&database.subject(), request().await?, &captured, file.path(), None).await?)
 }
 
 pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {

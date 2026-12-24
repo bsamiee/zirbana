@@ -23,7 +23,7 @@ use zirbana_accounts::Observation;
 use zirbana_compute::machines;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_object_storage::buckets::BucketState;
+use zirbana_object_storage::buckets::Bucket;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_service};
 
@@ -54,9 +54,9 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
-    pub zones: Vec<zirbana_dns::zones::Zone>,
+    pub zones: Vec<Observation<zirbana_dns::zones::Zone>>,
     pub overlay: Option<String>,
-    pub peers: Vec<Peer>,
+    pub peers: Vec<Observation<Peer>>,
     #[serde_as(as = "Option<ErrorReport>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unscheduled: Option<DeploymentError>,
@@ -73,7 +73,9 @@ pub struct BucketEvidence {
     pub offering: HostedService,
     pub name: String,
     #[serde(flatten)]
-    pub bucket: BucketState,
+    pub bucket: Bucket,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[serde_as]
@@ -148,7 +150,10 @@ impl fmt::Display for Inventory {
             }
         }
         self.databases.iter().try_for_each(|(name, offer)| writeln!(f, "database {name}: {offer}"))?;
-        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket }| writeln!(f, "bucket {name} in {offering}: {bucket}"))?;
+        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket, notes }| {
+            writeln!(f, "bucket {name} in {offering}: {bucket}")?;
+            notes.iter().try_for_each(|note| writeln!(f, "  unresolved: {note}"))
+        })?;
         self.platforms.iter().try_for_each(|(image, arches)| writeln!(f, "{image} runs on Linux {}", arches.iter().format(", ")))?;
         self.networks.iter().try_for_each(|network| {
             writeln!(f, "declared network {}: {}", network.id.name(), network.blocks.iter().format(", "))?;
@@ -156,13 +161,15 @@ impl fmt::Display for Inventory {
                 writeln!(f, "  {}: {}", subnet.cidr, subnet.machines.iter().format(", "))?;
                 subnet.routes.iter().try_for_each(|route| writeln!(f, "    {} via {}", route.to, route.via))
             })?;
-            self.connectivity.get(network.id.name()).and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
+            let observed = self.connectivity.get(network.id.name());
+            observed.into_iter().flat_map(|observed| &observed.changes).try_for_each(|(key, action)| writeln!(f, "  {action} {key}"))?;
+            observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
-        self.zones.iter().try_for_each(|zone| writeln!(f, "zone {zone}"))?;
+        self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
         self.peers.iter().try_for_each(|peer| {
-            let connected = peer.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
-            writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name, peer.id, peer.addresses.iter().format(", "))
+            let connected = peer.observed.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
+            writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name.as_deref().unwrap_or_default(), peer.identity.id, peer.observed.addresses.iter().format(", "))
         })?;
         self.undeclared.iter().try_for_each(|target| writeln!(f, "undeclared: {target} left the definition and stays"))?;
         self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
@@ -255,34 +262,33 @@ pub(crate) async fn inventory<Machines, Processes>(
     let offers = catalogs.into_iter().filter_map(|(instance, offer)| Some((instance.name().clone(), inventory.settle(instance.address(), credentialed(offer))???)));
     inventory.databases = offers.collect();
     let observed = objects.into_iter().filter_map(|(share, offering, bucket)| {
-        let bucket = inventory.settle(share.owner.clone(), credentialed(bucket))???;
-        Some(BucketEvidence { offering: offering.clone(), name: share.native_name.clone(), bucket })
+        let (bucket, notes) = inventory.settle(share.owner.clone(), credentialed(bucket))???;
+        Some(BucketEvidence { offering: offering.clone(), name: share.native_name.clone(), bucket, notes })
     });
     inventory.buckets = observed.collect();
     if let Some(Some(Some(mut peers))) = inventory.settle(Subject::Backend, credentialed(access.transpose())) {
-        peers.retain(|peer| inventory.machines.contains_key(peer.name.as_str()));
-        let counts = peers.iter().map(|peer| peer.name.as_str()).counts();
+        peers.retain(|peer| peer.name.as_deref().is_some_and(|name| inventory.machines.contains_key(name)));
+        let counts = peers.iter().filter_map(|peer| peer.name.as_deref()).counts();
         inventory.failures.extend(inventory.machines.keys().filter_map(|machine| match counts.get(machine.as_ref()).copied().unwrap_or_default() {
             1 => None,
             0 => Some(Site::from(Address::from(Segment::Machine(machine.clone()))).refuse("no private-network peer has its name").into()),
             count => Some(Site::from(Address::from(Segment::Machine(machine.clone()))).refuse(format!("{count} private-network peers have its name. A name alone cannot identify the machine")).into()),
         }));
-        inventory.peers = peers.into_iter().collect();
+        inventory.peers = peers;
     }
     inventory
 }
 
-async fn bucket(accounts: &Accounts, offering: &HostedService, name: &str, policy: &BucketPolicy) -> Result<Option<BucketState>, DeploymentError> {
+async fn bucket(accounts: &Accounts, offering: &HostedService, name: &str, policy: &BucketPolicy) -> Result<Option<(Bucket, Vec<String>)>, DeploymentError> {
     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(None) };
-    let mut observed = Box::pin(storage.observe_bucket(name)).await?;
-    let expires = observed.expiration_days.iter().copied().map(u64::from).eq(policy.expire.map(|days| days.0.get()));
-    let unresolved = [
+    let found = Box::pin(storage.bucket(name)).await?.ok_or_else(|| zirbana_accounts::Scope::provider(&storage).refuse(name, zirbana_accounts::Refusal::Absent))?;
+    let expires = found.observed.expiration_days().0.into_iter().map(u64::from).eq(policy.expire.map(|days| days.0.get()));
+    let notes = [
         policy.lock.then_some("Version retention alone cannot prevent a new upload or delete marker from hiding an object"),
         policy.public.then_some("Bucket policy status alone cannot establish anonymous object reads"),
         (!expires).then_some("Current bucket expiration differs from the request"),
     ];
-    observed.unresolved.extend(unresolved.into_iter().flatten().map(str::to_owned));
-    Ok(Some(observed))
+    Ok(Some((found.observed, notes.into_iter().flatten().map(str::to_owned).collect())))
 }
 
 fn credentialed<T>(answer: Result<T, impl Into<DeploymentError>>) -> Result<Option<T>, DeploymentError> {
@@ -362,7 +368,7 @@ impl Inventory {
             || !self.missing.is_empty()
             || !self.failures.is_empty()
             || self.databases.values().any(|offer| !offer.warnings.is_empty())
-            || self.buckets.iter().any(|evidence| !evidence.bucket.unresolved.is_empty())
+            || self.buckets.iter().any(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty())
             || self.machines.values().any(|machine| {
                 (machine.server.is_none() || machine.provision == Some(Provision::Resize))
                     && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|offering| !offering.offer.warnings.is_empty()))

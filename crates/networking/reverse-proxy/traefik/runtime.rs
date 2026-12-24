@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use super::configuration::{Http, LoadBalancer, Router};
+use super::configuration::{LoadBalancer, Router, Routes};
 use super::{FILE_PROVIDER, router_prefix};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -53,14 +53,9 @@ impl LoadedConfiguration {
         self.routers.iter().any(|(id, active)| id.ends_with(FILE_PROVIDER) && id.starts_with(&prefix) && active.status == Status::Enabled)
     }
 
-    pub fn has_routers(&self, expected: &BTreeMap<String, Router>, owns: impl Fn(&str) -> bool) -> bool {
-        self.routers.keys().filter(|id| id.strip_suffix(FILE_PROVIDER).is_some_and(&owns)).count() == expected.len()
-            && expected.iter().all(|(id, router)| self.routers.get(&format!("{id}{FILE_PROVIDER}")).is_some_and(|active| active.serves(router)))
-    }
-
-    pub(super) fn has(&self, Http { routers, services, .. }: &Http) -> bool {
-        self.has_routers(routers, |_| true)
-            && self.services.keys().filter(|id| id.ends_with(FILE_PROVIDER)).count() == services.len()
+    pub fn has(&self, Routes { routers, services, .. }: &Routes, owns: impl Fn(&str, &Router) -> bool) -> bool {
+        self.owned(owns).count() == routers.len()
+            && routers.iter().all(|(id, router)| self.routers.get(&format!("{id}{FILE_PROVIDER}")).is_some_and(|active| active.serves(router)))
             && services.iter().all(|(id, service)| {
                 self.services.get(&format!("{id}{FILE_PROVIDER}")).is_some_and(|active| {
                     active.status == Status::Enabled
@@ -69,6 +64,15 @@ impl LoadedConfiguration {
                         })
                 })
             })
+    }
+
+    pub(super) fn upstreams_of(&self, owns: impl Fn(&str, &Router) -> bool) -> impl Iterator<Item = SocketAddr> {
+        let pools = self.owned(owns).filter_map(|(_, router)| self.services.get(&format!("{}{FILE_PROVIDER}", local_name(&router.service)))?.load_balancer.as_ref());
+        pools.flat_map(LoadBalancer::upstreams)
+    }
+
+    fn owned(&self, owns: impl Fn(&str, &Router) -> bool) -> impl Iterator<Item = (&str, &Router)> {
+        self.routers.iter().filter_map(move |(id, active)| Some((id.strip_suffix(FILE_PROVIDER)?, &active.router)).filter(|(id, router)| owns(id, router)))
     }
 
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ {

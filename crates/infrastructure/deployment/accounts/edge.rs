@@ -1,5 +1,6 @@
+use uuid::Uuid;
 use zirbana::provider::{DnsZone, cloudflare};
-use zirbana_accounts::Provider;
+use zirbana_accounts::{Observation, Provider};
 use zirbana_dns::zones::Zone;
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 
@@ -19,13 +20,13 @@ impl Accounts {
         };
         let bound = self.zone_client(zone).await?;
         let rules = self.cache_rules(zone, bound.zone())?.ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a Cloudflare zone alone"))?;
-        (bound.zone().account.as_deref().and_then(|account| account.parse().ok()) == Some(tunnels.account()))
+        (bound.zone().observed.account.as_deref().and_then(|account| account.parse::<Uuid>().ok()) == Some(tunnels.id()))
             .ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a zone of the tunnel's own account alone"))?;
         Ok((tunnels, rules))
     }
 
-    pub(crate) fn cache_rules(&self, zone: &DnsZone, authority: &Zone) -> Result<Option<CacheRules>, AccountError> {
-        let client = (authority.provider == Some(Provider::Cloudflare)).then(|| self.scope(zone.credential_scope()).cloudflare(zone.id())).transpose()?;
-        Ok(client.map(|client| CacheRules::new(client, authority.id.clone())))
+    pub(crate) fn cache_rules(&self, zone: &DnsZone, authority: &Observation<Zone>) -> Result<Option<CacheRules>, AccountError> {
+        let client = (authority.observed.provider == Some(Provider::Cloudflare)).then(|| self.scope(zone.credential_scope()).cloudflare(zone.id())).transpose()?;
+        Ok(client.map(|client| CacheRules::new(client, authority.identity.id.clone())))
     }
 }

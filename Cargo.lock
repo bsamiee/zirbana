@@ -9784,6 +9784,8 @@ dependencies = [
  "aws-sdk-pricing",
  "aws-sdk-sts",
  "aws-smithy-async",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "aws-smithy-types-convert",
  "aws-types",
  "azure_core",
@@ -9814,6 +9816,7 @@ dependencies = [
 name = "zirbana-backup"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "aws-sdk-s3",
  "derive_more",
  "fs-err",
@@ -9833,6 +9836,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "zirbana-accounts",
  "zirbana-object-storage",
 ]
 
@@ -10187,13 +10191,11 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-route53",
- "aws-types",
  "azure_core",
  "backon",
  "derive_more",
  "futures",
  "google-cloud-dns-v1",
- "google-cloud-gax",
  "hickory-resolver",
  "itertools 0.16.0",
  "reqwest",
@@ -10274,6 +10276,9 @@ dependencies = [
 name = "zirbana-edge"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "backon",
+ "futures",
  "itertools 0.16.0",
  "reqwest",
  "secrecy",
@@ -10502,8 +10507,7 @@ name = "zirbana-mesh-networks"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64 0.23.1",
- "derive_more",
+ "futures",
  "ipnet",
  "jiff 1.1.1",
  "reqwest",
@@ -10543,12 +10547,12 @@ dependencies = [
 name = "zirbana-object-storage"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-s3-transfer",
  "aws-sdk-iam",
  "aws-sdk-s3",
  "aws-smithy-http-client",
  "aws-types",
- "derive_more",
  "futures",
  "http",
  "itertools 0.16.0",
@@ -10560,7 +10564,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "thiserror 2.0.21",
  "tiny_http",
  "tokio",
  "url",
@@ -10724,6 +10727,8 @@ version = "0.0.0"
 name = "zirbana-reverse-proxy"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "backon",
  "hex",
  "hmac-sha256",
  "itertools 0.16.0",
@@ -10737,6 +10742,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "thiserror 2.0.21",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
  "url",
  "zirbana-docker-tests",
@@ -10948,18 +10954,18 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-ec2",
- "aws-types",
  "azure_core",
+ "backon",
  "derive_more",
  "futures",
  "google-cloud-compute-v1",
- "google-cloud-gax",
  "ipnet",
  "itertools 0.16.0",
  "reqwest",
  "serde",
  "serde_json",
  "serde_with",
+ "strum 0.28.0",
  "tokio",
  "uuid",
  "zirbana-accounts",

@@ -1,8 +1,9 @@
 use serde::Deserialize;
+use zirbana_accounts::{Observation, Provider, ProviderError};
 
-use super::presentation::{parse_set, presentation};
-use super::{RecordKey, RecordSet, Ttl, is_supported};
-use crate::changes::{ObservedRecord, RecordChange};
+use super::presentation::{parse_value, presentation};
+use super::{RecordKey, RecordSet, Ttl};
+use crate::changes::{Record, RecordChange};
 use crate::errors::DnsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -15,12 +16,13 @@ pub(crate) struct NativeSet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn parse_native<'text>(key: &RecordKey, ttl: u32, values: impl IntoIterator<Item = &'text str>) -> Result<Option<RecordSet>, DnsError> {
-    is_supported(key.kind).then(|| parse_set(key, Ttl::Seconds(ttl), values)).transpose()
+pub(crate) fn parse_native<'text>(provider: Provider, key: &RecordKey, ttl: Option<impl TryInto<u32>>, values: impl IntoIterator<Item = &'text str>) -> Result<RecordSet, DnsError> {
+    let ttl = ttl.and_then(|ttl| ttl.try_into().ok()).ok_or_else(|| ProviderError::incomplete(provider, key))?;
+    RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), values.into_iter().map(|value| parse_value(key, value, false)).collect::<Result<Vec<_>, _>>()?)
 }
 
-pub(crate) fn native_sets(changes: &[RecordChange], held: &[ObservedRecord]) -> Result<(Vec<NativeSet>, Vec<NativeSet>), DnsError> {
-    let replaced = held.iter().filter(|row| changes.iter().any(|change| *change.key() == row.key)).filter_map(|row| Some((row, row.value.as_ref()?)));
+pub(crate) fn native_sets(changes: &[RecordChange], held: &[Observation<Record>]) -> Result<(Vec<NativeSet>, Vec<NativeSet>), DnsError> {
+    let replaced = held.iter().map(|row| &row.observed).filter(|row| changes.iter().any(|change| *change.key() == row.key)).filter_map(|row| Some((row, row.value.as_ref()?)));
     let deleted = replaced.map(|(row, set)| {
         let data = Vec::<String>::deserialize(&row.native).map_err(DnsError::protocol("read the held record data"))?;
         Ok(NativeSet { key: row.key.clone(), ttl: set.ttl().seconds(&row.key)?, data })

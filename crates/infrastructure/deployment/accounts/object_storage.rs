@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::HostedService;
 use zirbana::provider::Store;
+use zirbana_accounts::Location;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_state::StateFailure;
 
@@ -51,7 +52,7 @@ impl Accounts {
     pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<ObjectStorage>, DeploymentError> {
         let accounts = self.scope(offering.credential_scope());
         let storage = match offering {
-            HostedService::AwsObjectStorage(spec) => ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?),
+            HostedService::AwsObjectStorage(spec) => ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.clone()), zone: None }),
             HostedService::DigitaloceanSpaces(spec) => {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
                 ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })
@@ -67,7 +68,7 @@ impl Accounts {
         let accounts = self.scope(bucket.credential_scope());
         let name = bucket.name();
         match bucket {
-            Store::Aws(spec) => Ok(ObjectStorage::aws(&accounts.aws_in(spec.region.as_deref(), name).await?)),
+            Store::Aws(spec) => Ok(ObjectStorage::aws(&accounts.aws_in(spec.region.as_deref(), name).await?, Location { region: spec.region.clone(), zone: None })),
             Store::Cloudflare(_) => accounts.r2(name),
             Store::Compatible(spec) => {
                 let [id, secret] = accounts.keys(S3, name)?;

@@ -16,12 +16,11 @@ bench = false
 
 [features]
 netbird = ["dep:serde_with"]
-tailscale = ["dep:base64", "dep:ipnet", "dep:serde_with", "dep:tokio"]
+tailscale = ["dep:ipnet", "dep:serde_with", "dep:tokio"]
 
 [dependencies]
 async-trait.workspace = true
-base64 = { workspace = true, optional = true }
-derive_more = { workspace = true, features = ["deref"] }
+futures = { workspace = true, features = ["std"] }
 ipnet = { workspace = true, features = ["serde"], optional = true }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, features = ["form", "json", "query"] }

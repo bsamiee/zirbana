@@ -1,3 +1,6 @@
+use core::iter;
+use core::time::Duration;
+
 use super::Administration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -6,6 +9,17 @@ use super::Administration;
 pub struct EntryPoint<'name> {
     pub name: &'name str,
     pub port: u16,
+    pub sanitizes_path: bool = true,
+    pub read_timeout: Option<Duration> = None,
+}
+
+impl EntryPoint<'_> {
+    pub fn arguments(self) -> impl Iterator<Item = String> {
+        let entry = format!("--entryPoints.{}", self.name);
+        let path = (!self.sanitizes_path).then(|| format!("{entry}.http.sanitizePath=false"));
+        let timeout = self.read_timeout.map(|timeout| format!("{entry}.transport.respondingTimeouts.readTimeout={}ns", timeout.as_nanos()));
+        iter::once(format!("{entry}.address=:{}", self.port)).chain(path).chain(timeout)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +36,7 @@ pub struct Startup<'names> {
     pub administration: Administration,
     pub routes: &'names str,
     pub entry_points: &'names [EntryPoint<'names>],
+    pub ping: Option<EntryPoint<'names>>,
     pub resolver: Option<Resolver<'names>>,
 }
 
@@ -42,12 +57,13 @@ impl Startup<'_> {
             .into_iter()
             .chain(server)
         });
-        ["--global.checkNewVersion=false".to_owned(), format!("--providers.file.directory={routes}")]
+        let entry_points = self.entry_points.iter().copied().chain(self.ping).filter(|entry| !entry.name.eq_ignore_ascii_case(Administration::ENTRY_POINT));
+        let ping = self.ping.into_iter().flat_map(|entry| ["--ping=true".to_owned(), format!("--ping.entryPoint={}", entry.name)]);
+        ["--global.checkNewVersion=false".to_owned(), format!("--providers.file.directory={routes}"), "--providers.providersThrottleDuration=0s".to_owned()]
             .into_iter()
             .chain(self.administration.arguments())
-            .chain(
-                self.entry_points.iter().filter(|entry| !entry.name.eq_ignore_ascii_case(Administration::ENTRY_POINT)).map(|EntryPoint { name, port }| format!("--entryPoints.{name}.address=:{port}")),
-            )
+            .chain(entry_points.flat_map(EntryPoint::arguments))
+            .chain(ping)
             .chain(resolver)
     }
 }

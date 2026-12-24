@@ -224,12 +224,11 @@ async fn deploy(
         None =>
             Box::pin(async {
                 Box::pin(crate::storage::prepare(named, accounts, plan.assets(), revision, claim, (bound, rollout.deadline))).await?;
-                let networks = &inventory.connectivity;
                 let topology = Topology { backend: &document.backend, environment: named, accounts };
-                let (attachments, peerings) = topology.prepare(networks, named.public_ingress(&placement.routes), &Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
+                let (attachments, peerings) = topology.prepare(named.public_ingress(&placement.routes), &Provisioning { claim, revision, deadline: Some(rollout.deadline) }).await?;
                 failures.extend(Box::pin(server::provision(rollout, plan, &attachments, &mut machines, claim)).await?);
                 let provisioning = &Provisioning { claim, revision, deadline: Some(rollout.deadline) };
-                if let Err(error) = Box::pin(topology.reconcile_routes(networks, &attachments, &machines, provisioning)).await {
+                if let Err(error) = Box::pin(topology.reconcile_routes(&attachments, &machines, provisioning)).await {
                     failed(target, error, &mut failures)?;
                 }
                 initialize_engines(named, &release, &mut machines, claim, (rollout.deadline, bound), &mut engines, &mut failures).await?;
@@ -551,7 +550,13 @@ async fn deploy(
                     )
                 })
                 .collect();
-            Box::pin(crate::ingress::reconcile((document, project), (&paths, &origins), &engines, &backends, (claim, revision), accounts, bound)).await
+            match Box::pin(crate::ingress::reconcile((document, project), (&paths, &origins), &engines, &backends, (claim, revision), accounts, bound)).await {
+                Ok(()) => {
+                    let topology = Topology { backend: &document.backend, environment: named, accounts };
+                    Box::pin(topology.close(named.public_ingress(&placement.routes), &Provisioning { claim, revision, deadline: Some(rollout.deadline) })).await
+                }
+                Err(error) => Err(error),
+            }
         };
         match published {
             Ok(()) => {

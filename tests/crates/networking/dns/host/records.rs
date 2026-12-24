@@ -1,23 +1,22 @@
 use core::error::Error;
 
-use aws_types::SdkConfig;
 use uuid::Uuid;
-use zirbana_accounts::Progress;
-use zirbana_accounts::aws::{Credential, connect};
+use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::{Location, Progress, Scope, Supplier};
 use zirbana_dns::DnsError;
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::{Zones, route53};
+use zirbana_dns::zones::Zones;
 use zirbana_docker_tests::cloud;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const DOMAIN: &str = "example.com";
-const OWNER: &str = "shop";
+const OWNER: Uuid = Uuid::from_u128(4);
 const TTL: Ttl = Ttl::Seconds(300);
 
-async fn started() -> Result<SdkConfig, Box<dyn Error>> {
+async fn started() -> Result<Zones, Box<dyn Error>> {
     let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
-    Ok(config.into_builder().endpoint_url(cloud()?).build())
+    Ok(Account::new(&config.into_builder().endpoint_url(cloud()?).build(), Location { region: Some("us-east-1".to_owned()), zone: None }).into())
 }
 
 fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
@@ -28,22 +27,21 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
 
 #[tokio::test]
 async fn a_zone_is_made_once_for_its_request() -> Result<(), Box<dyn Error>> {
-    let config = started().await?;
-    let (zones, request) = (Zones::from(route53::Zones::new(&config, None)), Uuid::new_v4());
-    assert!(zones.open(DOMAIN).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
-    let (zone, _) = zones.create(DOMAIN, request).await?;
-    let (repeated, change) = zones.create(DOMAIN, request).await?;
-    assert_eq!((repeated.is_same(&zone), change), (true, None), "a repeated request finds the zone it made");
+    let zones = started().await?;
+    let request = Uuid::new_v4();
+    assert!(zones.open(DOMAIN, None).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
+    let created = zones.create(DOMAIN, request).await?;
+    let repeated = zones.create(DOMAIN, request).await?;
+    assert_eq!((repeated.id, repeated.operation), (created.id, None), "a repeated request finds the zone it made");
     assert!(zones.create(DOMAIN, Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "another request makes no second zone");
     Ok(())
 }
 
 #[tokio::test]
 async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() -> Result<(), Box<dyn Error>> {
-    let config = started().await?;
-    let zones = Zones::from(route53::Zones::new(&config, None));
+    let zones = started().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
-    let zone = zones.open(DOMAIN).await?;
+    let zone = zones.open(DOMAIN, None).await?;
     let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));
     let first = sets(&[
         ("www", "A", &["203.0.113.7", "203.0.113.8"]),
@@ -56,10 +54,10 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
     ])?;
     let changes = zone.apply(&zone.plan(OWNER, &[], &first, false).await?).await?;
     for change in &changes {
-        assert_ne!(zone.status(change).await?, Progress::Expired);
+        assert_ne!(zones.status(change).await?, Progress::Expired);
     }
     assert!(zone.plan(OWNER, &first, &first, false).await?.changes().is_empty(), "what was written reads back as itself");
-    assert!(zone.plan("another", &[], &first, false).await.is_err_and(|error| error.rejected()), "records nobody recorded belong to someone else");
+    assert!(zone.plan(Uuid::new_v4(), &[], &first, false).await.is_err_and(|error| error.rejected()), "records nobody recorded belong to someone else");
 
     let second = sets(&[("www", "A", &["203.0.113.9"]), ("shop", "A", &["203.0.113.9"])])?;
     let (moved, late) = (zone.plan(OWNER, &first, &second, false).await?, zone.plan(OWNER, &first, &[], false).await?);
@@ -73,10 +71,9 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
 
 #[tokio::test]
 async fn a_challenge_keeps_the_proofs_of_other_orders_at_its_name() -> Result<(), Box<dyn Error>> {
-    let config = started().await?;
-    let zones = Zones::from(route53::Zones::new(&config, None));
+    let zones = started().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
-    let zone = zones.open(DOMAIN).await?;
+    let zone = zones.open(DOMAIN, None).await?;
     let [first, second, both] =
         [&["\"first\""][..], &["\"second\""], &["\"first\"", "\"second\""]].map(|values| RecordSet::parse(&format!("_acme-challenge.{DOMAIN}"), "TXT", TTL, values.iter().copied()));
     let (first, second, both) = (first?, second?, both?);

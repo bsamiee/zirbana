@@ -10,13 +10,13 @@ use crate::routes::RouteError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
-struct Document<Http> {
+struct Document {
     #[serde(skip_serializing_if = "Option::is_none")]
-    http: Option<Http>,
+    http: Option<Routes>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Http {
+pub struct Routes {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub routers: BTreeMap<String, Router>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -100,10 +100,10 @@ pub struct Timeouts {
 
 // --- [ENCODING]
 
-impl Http {
-    pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(toml::from_slice::<Document<Self>>(file)?.http.unwrap_or_default()) }
+impl Routes {
+    pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(toml::from_slice::<Document>(file)?.http.unwrap_or_default()) }
 
-    pub fn render(&self) -> Result<Vec<u8>, RouteError> { Ok(toml::to_string(&Document { http: (*self != Self::default()).then_some(self) })?.into_bytes()) }
+    pub fn render(&self) -> Result<Vec<u8>, RouteError> { Ok(toml::to_string(&Document { http: (*self != Self::default()).then(|| self.clone()) })?.into_bytes()) }
 }
 
 pub(super) fn literal(value: &str) -> String { Value::from(value).to_string().replace('{', r"\u007b").replace('}', r"\u007d") }

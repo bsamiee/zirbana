@@ -25,7 +25,6 @@ use zirbana_lima::LimaError;
 use zirbana_machine::docker::GROUP;
 use zirbana_monitoring::alerts::AlertIdentity;
 use zirbana_monitoring::storage::WebhookError;
-use zirbana_object_storage::StorageError;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::PostgresError;
@@ -215,8 +214,6 @@ pub enum DeploymentError {
     Postgres(#[from] PostgresError),
     #[error(transparent)]
     Valkey(#[from] ValkeyError),
-    #[error(transparent)]
-    ObjectStorage(#[from] StorageError),
     #[error(transparent)]
     ReverseProxy(#[from] RouteError),
     #[error(transparent)]

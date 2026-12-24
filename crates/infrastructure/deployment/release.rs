@@ -78,7 +78,7 @@ impl<'definition> Release<'definition> {
             Some((held, OperationAction::Apply)) => {
                 let project = crate::ownership::project(&document.backend, environment.id.name());
                 let changed = recreated(state, inventory, &project, held.revision)?;
-                let rejected = journal.for_revision(held.revision).any(|(_, entry)| matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. })));
+                let rejected = journal.for_revision(held.revision).any(|(id, _)| matches!(journal.get(id).and_then(Operation::outcome), Some(OperationOutcome::Rejected { .. })));
                 (!changed && !rejected).then_some(held.revision)
             }
             _ => None,

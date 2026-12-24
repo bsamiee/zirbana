@@ -88,7 +88,7 @@ pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &
     }
     let id = run.operation(&OperationTarget::Machine(request.machine.clone()), OperationAction::Retire);
     advance(request, account.machines(), &owned, &id, run).await?;
-    Ok(id)
+    Ok(run.latest(&id))
 }
 
 async fn advance(request: &Retirement, machines: &dyn Supplier<Machine>, owned: &Recorded, id: &OperationId, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {

@@ -7,7 +7,8 @@ use nonempty_collections::{NEVec, NonEmptyArrayExt};
 use secrecy::ExposeSecret;
 use zirbana::app::process::{Http, HttpPath, Probe, Ready, Stop};
 use zirbana_object_storage::AccessKey;
-use zirbana_object_storage::seaweedfs::{BucketSpec, RuleNames, Server};
+use zirbana_object_storage::buckets::BucketSpec;
+use zirbana_object_storage::seaweedfs::Server;
 use zirbana_placement::catalog::{Generated, REGION};
 use zirbana_placement::services::{BucketPolicy, ShareKind};
 
@@ -64,7 +65,7 @@ impl Service for Seaweedfs {
         let wanted = shares.requests.iter().filter_map(|request| {
             let ShareKind::Bucket(BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
             let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
-            Some((request.share.native_name.as_str(), BucketSpec { public, expiration_days, append_only: lock }))
+            Some((request.share.native_name.as_str(), BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() }))
         });
         reconcile_buckets(target, &wanted.collect()).await.unwrap_or_else(|failure| vec![failure])
     }
@@ -73,14 +74,13 @@ impl Service for Seaweedfs {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn reconcile_buckets(target: ServiceTarget<'_>, wanted: &BTreeMap<&str, BucketSpec>) -> Result<Vec<DeploymentError>, DeploymentError> {
-    const RULES: RuleNames<'static> = RuleNames { public_statement: "ZirbanaPublicRead", expiration_rule: "zirbana-expire" };
     let stored = target.stored;
     let administrator = AccessKey { id: stored.secret(Generated::AccessKeyId)?.expose_secret(), secret: stored.secret(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
     let server = Server::connect(&format!("http://{}:{}", Ipv4Addr::LOCALHOST, stored.port(PORT)?), REGION, administrator, Ready::within().into());
     let observed = server.observe(target.shares(wanted.keys().copied()), target.bound).await;
     let planned = observed.into_iter().map(|(bucket, observed)| {
         let key = wanted.get(bucket).map(|&spec| stored.credential(bucket, Generated::AccessKeyId).map(|key| (key.expose_secret(), spec))).transpose()?;
-        Ok(observed?.plan(bucket, key, RULES)?)
+        Ok(observed?.plan(bucket, key)?)
     });
     let (changes, refused): (Vec<_>, Vec<DeploymentError>) = planned.partition_result();
     let changes = changes.into_iter().flatten().collect::<Vec<_>>();
