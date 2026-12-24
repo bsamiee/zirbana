@@ -39,6 +39,10 @@ impl Provider {
         ProviderError::Refused { provider: self, resource: resource.to_string(), refusal: refusal.into() }
     }
 
+    pub(crate) fn unchangeable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider has no change for it")) }
+
+    pub(crate) fn unmarkable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider records no owner on it")) }
+
     pub fn decode<'wire, T>(self, value: impl Deserializer<'wire, Error = serde_json::Error>) -> Result<T, ProviderError>
     where T: Deserialize<'wire> {
         serde_path_to_error::deserialize(value).map_err(ProviderError::sdk(self, "decode the resource"))

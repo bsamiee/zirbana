@@ -27,9 +27,7 @@ pub trait Rest: Scope {
 
     async fn fetch(&self, endpoint: Self::Endpoint, id: &str) -> Result<Option<Self::Native>, ProviderError>;
 
-    async fn tag(&self, _: Self::Endpoint, id: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(self.provider().refuse(id, Refusal::Unsupported("the provider records no owner on it")))
-    }
+    async fn tag(&self, _: Self::Endpoint, id: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unmarkable(id)) }
 
     async fn erase(&self, endpoint: Self::Endpoint, id: &str, revision: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 }
@@ -50,9 +48,7 @@ pub trait Kind<Account: Rest>: Resource {
 
     async fn mark(account: &Account, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { account.tag(Self::ENDPOINT, &found.identity.id, owner).await }
 
-    async fn apply(account: &Account, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(account.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider has no change for it")))
-    }
+    async fn apply(account: &Account, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(account.provider().unchangeable(&found.identity.id)) }
 
     async fn release(_: &Account, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
 }

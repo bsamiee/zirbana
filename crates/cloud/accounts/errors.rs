@@ -51,7 +51,7 @@ pub enum ProviderError {
     #[error("{call} answered unreadable JSON: {source}")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{provider} failed to {operation}: {}", causes(source.as_ref()))]
-    Sdk { provider: Provider, operation: &'static str, status: Option<StatusCode>, after: Option<Duration>, code: Option<String>, source: Box<dyn error::Error + Send + Sync> },
+    Sdk { provider: Provider, operation: &'static str, status: Option<StatusCode>, after: Option<Duration>, source: Box<dyn error::Error + Send + Sync> },
 }
 
 impl ProviderError {
@@ -59,8 +59,8 @@ impl ProviderError {
     where E: Into<Box<dyn error::Error + Send + Sync>> {
         move |source| {
             let source = source.into();
-            let Answer { status, after, code, .. } = answer(source.as_ref());
-            Self::Sdk { provider, operation, status, after, code, source }
+            let Answer { status, after, .. } = answer(source.as_ref());
+            Self::Sdk { provider, operation, status, after, source }
         }
     }
 
@@ -114,7 +114,6 @@ impl ProviderError {
 pub(crate) struct Answer {
     pub status: Option<StatusCode>,
     pub after: Option<Duration>,
-    pub code: Option<String>,
     pub unsent: bool,
 }
 

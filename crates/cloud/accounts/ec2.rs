@@ -8,7 +8,7 @@ use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use uuid::Uuid;
 
 use crate::aws::{Account, home_region, read_error, write_error};
-use crate::errors::{ProviderError, Refusal};
+use crate::errors::ProviderError;
 use crate::provider::{Operation, Provider, Replay, Submission};
 use crate::resource::{Discovery, Location, Lookup, Observation, Owner};
 use crate::supplier::{Resource, Scope, Supplier};
@@ -52,9 +52,7 @@ pub trait Kind: Resource {
 
     async fn create(account: &Account, request: Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError>;
 
-    async fn apply(_: &Account, _: &Client, found: &Observation<Self>, _: &Self::Change<'_>) -> Result<(), ProviderError> {
-        Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("the provider has no change for it")))
-    }
+    async fn apply(_: &Account, _: &Client, found: &Observation<Self>, _: &Self::Change<'_>) -> Result<(), ProviderError> { Err(PROVIDER.unchangeable(&found.identity.id)) }
 
     async fn delete(account: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError>;
 }

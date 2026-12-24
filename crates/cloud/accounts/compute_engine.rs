@@ -72,9 +72,7 @@ pub trait Kind: Resource {
 
     async fn body(project: &Project, place: &str, request: Self::Request<'_>, owner: Uuid) -> Result<Self::Native, ProviderError>;
 
-    async fn apply(_: &Project, _: Path<'_>, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("the provider has no change for it")))
-    }
+    async fn apply(_: &Project, _: Path<'_>, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> { Err(PROVIDER.unchangeable(&found.identity.id)) }
 
     async fn release(_: &Project, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
 }

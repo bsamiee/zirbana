@@ -166,7 +166,7 @@ impl Accounts {
 pub(crate) fn placement(capacity: &Capacity, id: Option<&str>) -> Option<DiskPlacement> {
     match capacity {
         Capacity::Azure(spec) => {
-            let holding = |id: &str| id.split('/').tuple_windows().find_map(|(part, group)| part.eq_ignore_ascii_case("resourceGroups").then(|| group.to_owned()));
+            let holding = |path: &str| path.split('/').tuple_windows().find_map(|(part, group)| part.eq_ignore_ascii_case("resourceGroups").then(|| group.to_owned()));
             spec.resource_group.clone().or_else(|| holding(id?)).map(DiskPlacement::ResourceGroup)
         }
         Capacity::Incus(spec) => spec.pool.clone().map(DiskPlacement::StoragePool),

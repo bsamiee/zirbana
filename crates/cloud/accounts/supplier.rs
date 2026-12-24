@@ -54,13 +54,9 @@ pub trait Supplier<T: Resource>: Scope {
 
     fn marks(&self) -> bool { true }
 
-    async fn mark(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(self.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider records no owner on it")))
-    }
+    async fn mark(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unmarkable(&found.identity.id)) }
 
-    async fn apply(&self, found: &Observation<T>, _: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(self.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider has no change for it")))
-    }
+    async fn apply(&self, found: &Observation<T>, _: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unchangeable(&found.identity.id)) }
 
     async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 }

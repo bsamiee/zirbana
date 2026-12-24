@@ -141,12 +141,7 @@ pub(crate) fn submitted(project: &str, service: &Service, name: Option<String>) 
 
 pub(crate) fn answer(source: &(dyn error::Error + 'static)) -> Option<Answer> {
     let failure = source.downcast_ref::<google_cloud_gax::error::Error>()?;
-    Some(Answer {
-        status: status(failure),
-        code: failure.status().map(|report| report.code.name().to_owned()),
-        unsent: failure.is_binding() || failure.is_serialization() || failure.is_connect() || failure.is_authentication(),
-        ..Answer::default()
-    })
+    Some(Answer { status: status(failure), unsent: failure.is_binding() || failure.is_serialization() || failure.is_connect() || failure.is_authentication(), ..Answer::default() })
 }
 
 fn status(failure: &google_cloud_gax::error::Error) -> Option<StatusCode> {

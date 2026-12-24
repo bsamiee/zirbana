@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal};
+use crate::errors::ProviderError;
 use crate::http::{self, path_of, stated};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Owner};
@@ -193,7 +193,7 @@ impl Rest for Team {
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.of(id)?).await?.map(|answer| answer.item)) }
 
     async fn tag(&self, endpoint: Endpoint, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("DigitalOcean records no owner on it")))?;
+        let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
         self.client.tag(&owner_tag(owner), kind, [id]).await.map(|()| None)
     }
 

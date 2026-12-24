@@ -142,7 +142,7 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
             Some("UnauthorizedOperation" | "AccessDenied" | "AccessDeniedException") => Some(StatusCode::FORBIDDEN),
             _ => source.raw_response().and_then(|response| StatusCode::from_u16(response.status().as_u16()).ok()),
         };
-        ProviderError::Sdk { provider: Provider::Aws, operation, status, after: None, code: code.map(str::to_owned), source: Box::new(source) }
+        ProviderError::Sdk { provider: Provider::Aws, operation, status, after: None, source: Box::new(source) }
     }
 }
 
