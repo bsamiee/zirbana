@@ -5,7 +5,7 @@ use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, ObjectVersion, Tag, Tagging};
 use futures::TryStreamExt;
 use zirbana_accounts::http::pages;
-use zirbana_accounts::{ProviderError, Refusal};
+use zirbana_accounts::{Provider, ProviderError, Refusal};
 
 use crate::client::{ObjectStorage, has_code};
 
@@ -14,6 +14,11 @@ use crate::client::{ObjectStorage, has_code};
 pub(super) const RETAINED_DAYS: &str = "object-lock-retained-days";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn retained_days<'mark>(provider: Provider, marks: impl IntoIterator<Item = (&'mark str, &'mark str)>) -> Result<Option<u32>, ProviderError> {
+    let marked = marks.into_iter().find(|(key, _)| *key == RETAINED_DAYS).map(|(_, days)| days.parse());
+    marked.transpose().map_err(ProviderError::sdk(provider, "read the retention recorded with the bucket"))
+}
 
 pub(super) fn is_enabled(lock: Option<&ObjectLockConfiguration>) -> bool { lock.and_then(ObjectLockConfiguration::object_lock_enabled) == Some(&ObjectLockEnabled::Enabled) }
 

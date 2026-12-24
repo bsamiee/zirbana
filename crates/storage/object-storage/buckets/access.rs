@@ -2,6 +2,7 @@ use aws_sdk_s3::types::PublicAccessBlockConfiguration;
 use serde_json::{Value, json};
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 
+use super::BucketChange;
 use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -14,12 +15,6 @@ const STATEMENT: &str = "PublicRead";
 pub enum Access {
     Policy(Option<Value>),
     Switch(bool),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyChange {
-    Put(Value),
-    Delete,
 }
 
 impl Access {
@@ -45,10 +40,10 @@ impl ObjectStorage {
         answer.and_then(|answer| answer.policy).map(|text| decode(&text)).transpose().map_err(ProviderError::sdk(self.provider, READ))
     }
 
-    pub(super) async fn change_policy(&self, bucket: &str, change: &PolicyChange) -> Result<(), ProviderError> {
-        match change {
-            PolicyChange::Put(document) => self.s3.put_bucket_policy().bucket(bucket).policy(document.to_string()).send().await.map(drop).map_err(self.write_error("write the bucket policy")),
-            PolicyChange::Delete => self.s3.delete_bucket_policy().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket policy")),
+    pub(super) async fn put_policy(&self, bucket: &str, policy: Option<&Value>) -> Result<(), ProviderError> {
+        match policy {
+            Some(document) => self.s3.put_bucket_policy().bucket(bucket).policy(document.to_string()).send().await.map(drop).map_err(self.write_error("write the bucket policy")),
+            None => self.s3.delete_bucket_policy().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket policy")),
         }
     }
 
@@ -58,7 +53,7 @@ impl ObjectStorage {
     }
 }
 
-pub(super) fn public_read_change(current: Option<&Value>, bucket: &str, public: Option<bool>, provider: Provider) -> Result<Option<PolicyChange>, ProviderError> {
+pub(super) fn public_read_change(current: Option<&Value>, bucket: &str, public: Option<bool>, provider: Provider) -> Result<Option<BucketChange>, ProviderError> {
     let mut document = current.cloned().unwrap_or_else(|| json!({ "Version": "2012-10-17", "Statement": [] }));
     let unreported = || provider.refuse(bucket, Refusal::State("its policy holds no statements"));
     let field = document.get_mut("Statement").ok_or_else(unreported)?;
@@ -75,12 +70,9 @@ pub(super) fn public_read_change(current: Option<&Value>, bucket: &str, public: 
         return Ok(None);
     }
     let updated = statements.into_iter().filter(|statement| !is_owned(statement)).chain(wanted).collect::<Vec<_>>();
-    Ok(Some(if updated.is_empty() {
-        PolicyChange::Delete
-    } else {
-        *field = Value::Array(updated);
-        PolicyChange::Put(document)
-    }))
+    let is_empty = updated.is_empty();
+    *field = Value::Array(updated);
+    Ok(Some(BucketChange::PutPolicy((!is_empty).then_some(document))))
 }
 
 pub(super) fn opened(block: Option<&PublicAccessBlockConfiguration>) -> Option<PublicAccessBlockConfiguration> {

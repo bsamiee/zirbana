@@ -6,7 +6,8 @@ use aws_types::SdkConfig;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use uuid::Uuid;
 
-use crate::aws::{Account, ThrottledAlone, home_region, read_error, write_error};
+use crate::aws::{Account, home_region, read_error, write_error};
+use crate::aws_sdk::ThrottledAlone;
 use crate::errors::ProviderError;
 use crate::provider::{Operation, Provider, Replay, Submission};
 use crate::resource::{Discovery, Location, Lookup, Observation, Owner};

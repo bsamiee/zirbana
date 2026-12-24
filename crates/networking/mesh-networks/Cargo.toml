@@ -16,12 +16,12 @@ bench = false
 
 [features]
 netbird = ["dep:serde_with"]
-tailscale = ["dep:ipnet", "dep:serde_with", "dep:tokio"]
+tailscale = ["dep:tokio"]
 
 [dependencies]
 async-trait.workspace = true
 futures = { workspace = true, features = ["std"] }
-ipnet = { workspace = true, features = ["serde"], optional = true }
+ipnet = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, features = ["form", "json", "query"] }
 secrecy = { workspace = true, features = ["serde"] }
@@ -29,6 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
+uuid.workspace = true
 zirbana-accounts.workspace = true
 
 [lints]
