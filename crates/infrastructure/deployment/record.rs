@@ -24,7 +24,7 @@ use zirbana::route::Route;
 use zirbana_compute::machines::Receipt;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
-use zirbana_placement::postgres::Installation;
+use zirbana_postgres::installation::Installation;
 use zirbana_state::environment::Exposed;
 use zirbana_state::journal::{Journal, OperationId, OperationTarget};
 

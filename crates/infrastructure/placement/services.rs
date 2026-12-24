@@ -13,13 +13,13 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::aws;
 use zirbana::reference::{Id, Kind, Owner};
-use zirbana::resource::postgres::InvalidSettings;
+use zirbana_postgres::installation::{Installation, InvalidSettings};
 
 use self::shares::{RequestedShare, requested};
 use crate::address::Address;
 use crate::catalog::{ServiceEngine, engines, instance, interface, major, requirements};
 use crate::placement::{Candidates, candidates};
-use crate::postgres::{Installation, POOLER};
+use crate::postgres::{POOLER, installation};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -132,7 +132,7 @@ impl<P: ServicePlacement> Instance<P> {
     pub fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
         (self.placed.engine() == Some(ServiceEngine::Postgres))
             .then(|| {
-                Installation::requested(self.shares.iter().filter_map(|share| match &share.kind {
+                installation(self.shares.iter().filter_map(|share| match &share.kind {
                     ShareKind::Database { extensions, .. } => Some((share.native_name.as_str(), extensions)),
                     _ => None,
                 }))

@@ -10281,6 +10281,7 @@ dependencies = [
  "url",
  "validated",
  "zirbana",
+ "zirbana-postgres",
 ]
 
 [[package]]
@@ -10316,7 +10317,6 @@ dependencies = [
  "hmac-sha256",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "jiff-sqlx",
  "nonempty-collections",
  "opentelemetry",
  "opentelemetry-proto",

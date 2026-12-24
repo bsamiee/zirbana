@@ -22,9 +22,10 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::catalog::{Generated, Requirements, Routing, ServiceEngine, interface, ports, requirements};
 use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Serving};
-use zirbana_placement::postgres::{EngineRole, Installation, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_postgres::docker;
+use zirbana_postgres::installation::Installation;
 use zirbana_registry::PinnedImage;
 
 use self::containers::{Definition, ServiceContainer, ServiceInstance, ServiceLifetime, specs};

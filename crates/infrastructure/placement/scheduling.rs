@@ -13,6 +13,7 @@ use zirbana::errors::{Subject, grouped};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::resource::postgres::Setting;
+use zirbana_postgres::installation::Installation;
 
 use self::model::{Demand, Model, Prerequisite, Workloads};
 use crate::PlanError;
@@ -22,7 +23,7 @@ use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
 use crate::placement::{Candidates, Placement, Replicas, target};
-use crate::postgres::Installation;
+use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
 use crate::services::{Hosting, Instance, InstancePlacement, ServicePlacement, collisions, reverse_proxy};
@@ -126,7 +127,7 @@ impl Schedule {
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
-        let installation = instance.postgres_installation().and_then(|installation| installation.map(|installation| installation.parameters(&self.settings)).transpose());
+        let installation = instance.postgres_installation().and_then(|installation| installation.map(|installation| parameters(&installation, &self.settings)).transpose());
         let invalid = installation.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| PlacementConflict::Invalid(instance.site(&self.within).refuse(invalid.to_string())));
         let stored = instance.placed.provider().zip(self.evidence.retained.get(instance.name())).map(|(offering, machine)| PlacementConflict::Unsuitable {
             workload: instance.address(),

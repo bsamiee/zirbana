@@ -203,7 +203,7 @@ async fn deploy(
                     let requested = instance.postgres_installation().map_err(crate::services::postgres::invalid(name))?;
                     let image = inventory.machines.get(on.name()).and_then(|machine| machine.services.get(name)).map_or_else(
                         || {
-                            let reference = requested.map_or_else(|| engine.image().clone(), |installation| installation.image());
+                            let reference = requested.map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
                             crate::containers::pinned(&reference).reference
                         },
                         |service| service.image.clone(),

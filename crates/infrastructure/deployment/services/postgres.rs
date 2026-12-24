@@ -8,12 +8,13 @@ use strum::VariantArray;
 use zirbana::errors::{Site, Subject};
 use zirbana::names::Name;
 use zirbana::reference::{Kind, Owner};
-use zirbana::resource::postgres::{Extension, InvalidSettings, Limits, Setting};
+use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::postgres::{EngineRole, Installation, POOLER_PORT, PORT, engine_role};
+use zirbana_placement::postgres::{EngineRole, POOLER_PORT, PORT, engine_role, image, parameters};
 use zirbana_postgres::databases::{ChangeTarget, DatabaseRefusal, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
+use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::{DatabaseSpec, Endpoints, Server};
 use zirbana_registry::PinnedImage;
@@ -83,7 +84,7 @@ pub(crate) struct InstalledServer {
 impl InstalledServer {
     pub(crate) fn new(installation: &Installation, settings: &BTreeMap<String, Setting>, (memory, servers): (Option<u64>, usize)) -> Result<Self, InvalidSettings> {
         let memory = memory.and_then(|bytes| NonZero::new(bytes / servers.max(1) as u64));
-        Ok(Self { image: pinned(&installation.image()), settings: installation.parameters(settings)?, memory })
+        Ok(Self { image: pinned(&image(installation)), settings: parameters(installation, settings)?, memory })
     }
 
     pub(crate) const fn configuration(&self) -> Configuration<'_> { Configuration { image: &self.image, settings: &self.settings, memory: self.memory } }

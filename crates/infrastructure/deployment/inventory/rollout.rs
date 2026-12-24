@@ -14,7 +14,7 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Host, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::postgres::Installation;
+use zirbana_placement::postgres::installation;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
@@ -126,12 +126,12 @@ impl Machine<'_> {
         let unsupported = invalid(target);
         let (image, desired) = match engine {
             ServiceEngine::Postgres => {
-                let installation = Installation::requested(databases.iter().map(|database| database.native_name).zip(requested)).map_err(&unsupported)?;
-                let installation = match &volume {
-                    Some(_) => installation.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
-                    None => installation,
+                let requested = installation(databases.iter().map(|database| database.native_name).zip(requested)).map_err(&unsupported)?;
+                let installed = match &volume {
+                    Some(_) => requested.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
+                    None => requested,
                 };
-                let installed = InstalledServer::new(&installation, self.settings, self.memory).map_err(&unsupported)?;
+                let installed = InstalledServer::new(&installed, self.settings, self.memory).map_err(&unsupported)?;
                 (installed.image.clone(), Some(installed))
             }
             _ => (pinned(engine.image()), None),

@@ -22,8 +22,9 @@ use zirbana_managed_databases::servers::digitalocean::{PoolSpec, Servers, matche
 use zirbana_managed_databases::servers::{Endpoint, Engine, Server, ServerSpec};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
-use zirbana_placement::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
+use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
 use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};

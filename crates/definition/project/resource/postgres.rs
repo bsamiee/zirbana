@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::MapAccess;
 use serde::de::value::MapAccessDeserializer;
@@ -163,10 +162,6 @@ pub struct InvalidSetting {
     pub name: String,
     pub reason: Cow<'static, str>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{}", _0.iter().format(", "))]
-pub struct InvalidSettings(pub NEVec<InvalidSetting>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

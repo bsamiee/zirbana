@@ -12,7 +12,7 @@ use zirbana_docker::{Docker, projects};
 use zirbana_leases::{Isolation, LeaseRequest};
 use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Connection, outputs};
-use zirbana_placement::postgres::{Installation, POOLER_PORT, PORT};
+use zirbana_placement::postgres::{POOLER_PORT, PORT, installation};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
 use zirbana_postgres::schema::read;
 
@@ -37,12 +37,12 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
     let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| SchemaInput::new(Arc::new(files), structure))))
         .await
         .transpose()?;
-    let installation = Installation::requested([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
-    let installed = InstalledServer::new(&installation, &BTreeMap::new(), (None, 1)).map_err(invalid)?;
+    let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
+    let installed = InstalledServer::new(&requested, &BTreeMap::new(), (None, 1)).map_err(invalid)?;
     let project = ownership::fixture(owner.clone());
     let lock = home.path(Location::FixtureLock { instance: &project.name });
     let isolation = match asked.instance {
-        Isolation::Shared if !installation.dedicated() => docker::Isolation::Shared { lock: &lock },
+        Isolation::Shared if !requested.dedicated() => docker::Isolation::Shared { lock: &lock },
         _ => docker::Isolation::Exclusive,
     };
     let (extensions, settings) = (requested_extensions(&postgres.extensions), written(&postgres.settings));

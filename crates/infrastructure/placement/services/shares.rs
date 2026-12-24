@@ -13,12 +13,13 @@ use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::identity::Identity;
-use zirbana::resource::postgres::{Extension, InvalidSettings, Limits, Postgres, Setting, Structure};
+use zirbana::resource::postgres::{Extension, Limits, Postgres, Setting, Structure};
+use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana::resource::queue::{Named, Queue, Receive};
 use zirbana::resource::{Request, shared};
 
 use crate::catalog::interface;
-use crate::postgres::{Installation, MAX_IDENTIFIER_LENGTH};
+use crate::postgres::{MAX_IDENTIFIER_LENGTH, installation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,7 +34,7 @@ pub struct Share {
 impl Share {
     pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> {
         match &self.kind {
-            ShareKind::Database { extensions, .. } => Installation::requested([(self.native_name.as_str(), extensions)]),
+            ShareKind::Database { extensions, .. } => installation([(self.native_name.as_str(), extensions)]),
             _ => Ok(Installation::default()),
         }
     }

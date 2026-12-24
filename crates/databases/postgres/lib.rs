@@ -9,6 +9,7 @@ pub mod databases;
 pub mod docker;
 pub mod errors;
 pub mod extensions;
+pub mod installation;
 pub mod maintenance;
 #[cfg(feature = "opentelemetry")]
 mod metrics;

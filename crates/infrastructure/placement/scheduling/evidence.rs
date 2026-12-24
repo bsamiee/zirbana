@@ -7,10 +7,10 @@ use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind};
+use zirbana_postgres::installation::Installation;
 
 use crate::address::Address;
 use crate::errors::PlacementConflict;
-use crate::postgres::Installation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
