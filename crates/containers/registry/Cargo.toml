@@ -40,12 +40,13 @@ oci-client.workspace = true
 oci-spec.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
+serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"], optional = true }
 
 [dev-dependencies]

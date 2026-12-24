@@ -130,10 +130,12 @@ impl Blobs {
 
     async fn root(&self) -> Result<(Document, Vec<String>), RegistryError> {
         const NAME: &str = "io.containerd.image.name";
+        const SUBJECT: &str = "io.containerd.manifest.subject";
         let listed = self.read(Path::new(INDEX), None).await?;
         let index = decode::<ImageIndex>(INDEX, &listed)?;
         let named = index.manifests().iter().filter_map(|entry| entry.annotations().as_ref()?.get(NAME).filter(|name| !name.contains('@')).cloned()).collect();
-        let root = match index.manifests().iter().unique_by(|entry| entry.digest().as_ref()).exactly_one() {
+        let refers = |entry: &&Descriptor| entry.annotations().as_ref().is_some_and(|stated| stated.contains_key(SUBJECT));
+        let root = match index.manifests().iter().filter(|entry| !refers(entry)).unique_by(|entry| entry.digest().as_ref()).exactly_one() {
             Ok(only) => self.manifest(only).await?,
             Err(_) => Document { digest: sha256(Hash::hash(&listed)), bytes: listed.into(), manifest: Manifest::Index(Box::new(index)) },
         };
@@ -235,7 +237,7 @@ fn package(archive: &mut Builder<NamedTempFile>, kind: Kind, write: impl FnOnce(
     Ok(manifest)
 }
 
-fn json(value: &impl Serialize) -> io::Result<Vec<u8>> { Ok(serde_json::to_vec(value)?) }
+fn json(value: &impl Serialize) -> io::Result<Vec<u8>> { Ok(serde_jcs::to_vec(value)?) }
 
 fn store(archive: &mut Builder<NamedTempFile>, media_type: MediaType, bytes: &[u8]) -> io::Result<Descriptor> {
     let descriptor = Descriptor::new(media_type, u64::try_from(bytes.len()).map_err(io::Error::other)?, sha256(Hash::hash(bytes)));

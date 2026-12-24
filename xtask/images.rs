@@ -52,7 +52,7 @@ pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box
     if references.is_empty() {
         return Ok(());
     }
-    let client = Client::new(AuthConfig { document: env::var(AuthConfig::VARIABLE).ok().map(Into::into), ..AuthConfig::default() })?;
+    let client = Client::new(AuthConfig { document: env::var(AuthConfig::VARIABLE).ok().map(Into::into), ..AuthConfig::default() });
     let changed = stream::iter(references)
         .map(async |(reference, rows)| {
             let digest = client.digest(&reference).await?;

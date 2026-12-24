@@ -1,3 +1,4 @@
+use core::net::IpAddr;
 use core::num::NonZero;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -22,6 +23,11 @@ pub struct Host(Cow<'static, str>);
 impl Host {
     pub const DOCKER_HUB: Self = Self(Cow::Borrowed("docker.io"));
     pub(crate) const GOOGLE_MIRROR: Self = Self(Cow::Borrowed("mirror.gcr.io"));
+
+    pub(crate) fn is_loopback(&self) -> bool {
+        let name = self.0.rsplit_once(':').filter(|(_, port)| !port.ends_with(']')).map_or(&*self.0, |(name, _)| name);
+        name == "localhost" || name.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
+    }
 }
 
 impl From<&Reference> for Host {

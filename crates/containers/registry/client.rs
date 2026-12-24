@@ -1,15 +1,18 @@
 use core::fmt;
 use core::time::Duration;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
-use oci_client::client::ClientConfig;
+use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest, ImageIndexBuilder, MediaType, Platform, SCHEMA_VERSION};
 use serde_json::Value;
 use tokio::sync::Semaphore;
+use tokio::time::sleep;
 #[cfg(feature = "layout")]
 use {
     crate::layout::{self, Layout},
@@ -80,10 +83,16 @@ impl InspectedImage {
     pub fn variant(&self, platform: &Platform) -> Result<&Variant, RegistryError> { select(&self.variants, platform) }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Access {
+    Anonymous,
+    Signed,
+    Writing,
+}
+
 pub struct Client {
-    anonymous: oci_client::Client,
-    signed: oci_client::Client,
-    writing: oci_client::Client,
+    options: Box<dyn Fn() -> ClientConfig + Send + Sync>,
+    transports: Mutex<HashMap<(Access, bool), oci_client::Client>>,
     credentials: AuthConfig,
     mirrors: BTreeMap<Host, Host>,
     requests: Semaphore,
@@ -95,22 +104,15 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    pub fn new(credentials: AuthConfig) -> Result<Self, RegistryError> {
+    #[must_use]
+    pub fn new(credentials: AuthConfig) -> Self {
         let options = || ClientConfig { connect_timeout: Some(Duration::from_secs(30)), read_timeout: Some(Duration::from_mins(2)), ..ClientConfig::default() };
         Self::with_config(options, credentials, BTreeMap::from([(Host::DOCKER_HUB, Host::GOOGLE_MIRROR)]))
     }
 
-    pub fn with_config(options: impl Fn() -> ClientConfig, credentials: AuthConfig, mirrors: BTreeMap<Host, Host>) -> Result<Self, RegistryError> {
-        let client = |config| oci_client::Client::try_from(ClientConfig { platform_resolver: None, ..config }).map_err(|source| RegistryError::Client { source: Box::new(source) });
-        Ok(Self {
-            anonymous: client(options())?,
-            signed: client(options())?,
-            writing: client(ClientConfig { use_monolithic_push: true, read_timeout: None, ..options() })?,
-            credentials,
-            mirrors,
-            requests: Semaphore::new(16),
-            uploads: Semaphore::new(4),
-        })
+    #[must_use]
+    pub fn with_config(options: impl Fn() -> ClientConfig + Send + Sync + 'static, credentials: AuthConfig, mirrors: BTreeMap<Host, Host>) -> Self {
+        Self { options: Box::new(options), transports: Mutex::default(), credentials, mirrors, requests: Semaphore::new(16), uploads: Semaphore::new(4) }
     }
 
     #[must_use]
@@ -145,6 +147,13 @@ impl Client {
         .await
     }
 
+    pub async fn find(&self, reference: &Reference) -> Result<Option<InspectedImage>, RegistryError> {
+        match self.inspect(reference).await {
+            Err(absent) if absent.is_missing() => Ok(None),
+            found => found.map(Some),
+        }
+    }
+
     pub async fn digest(&self, reference: &Reference) -> Result<Digest, RegistryError> { self.read(reference, None, async |repository| Ok(repository.read(&repository.reference).await?.digest)).await }
 
     pub async fn tags(&self, reference: &Reference) -> Result<Vec<String>, RegistryError> { self.read(reference, None, async |repository| repository.tags().await).await }
@@ -177,7 +186,7 @@ impl Client {
         let configuration = source.json::<C>(manifest.config()).await?;
         let layers = stream::iter(manifest.layers()).then(async |layer| {
             let (held, descriptor) = (tempfile::tempfile()?, LayerDescriptor { digest: layer.digest().as_ref(), urls: layer.urls() });
-            source.client.pull_blob(&source.reference, &descriptor, tokio::fs::File::from_std(held.try_clone()?)).await.map_err(|refused| source.failed(refused))?;
+            source.client.pull_blob(&source.reference, &descriptor, tokio::fs::File::from_std(held.try_clone()?)).await.map_err(|refused| source.failed(&source.reference, refused))?;
             Ok::<_, RegistryError>((layer.media_type().clone(), held))
         });
         let layers = layers.try_collect::<Vec<_>>().await?;
@@ -199,8 +208,9 @@ impl Client {
         held: Option<&HostCredential>,
         operation: impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>,
     ) -> Result<T, RegistryError> {
-        let (host, anonymous) = (Host::from(reference), async |target: Reference| operation(Repository::new(&self.anonymous, target, None, &self.requests).await).await);
-        let signed = async |credential: HostCredential| operation(Repository::new(&self.signed, reference.clone(), Some(credential), &self.requests).await).await;
+        let host = Host::from(reference);
+        let anonymous = async |target: Reference| operation(self.repository(Access::Anonymous, target, None).await?).await;
+        let signed = async |credential: HostCredential| operation(self.repository(Access::Signed, reference.clone(), Some(credential)).await?).await;
         if let Some(credential) = held {
             return signed(credential.clone()).await;
         }
@@ -211,8 +221,7 @@ impl Client {
         let limited = refused.is_rate_limited();
         let answered = match self.credentials.find(&host).await {
             Ok(Some(credential)) => signed(credential).await,
-            Ok(None) if limited => Err(refused),
-            Ok(None) => Err(RegistryError::Unauthorized { reference: reference.whole(), host: host.clone() }),
+            Ok(None) => Err(refused),
             Err(unread) => Err(unread),
         };
         match (answered, reference.digest().zip(self.mirrors.get(&host)).filter(|_| limited)) {
@@ -237,6 +246,16 @@ impl Client {
         all(referrers.iter().map(|artifact| transfer.manifest(artifact))).await?;
         target.refer(&document.digest, &referrers).await?;
         transfer.publish(&document).await
+    }
+
+    pub async fn claim(&self, image: &PinnedImage, tag: &Reference) -> Result<PinnedImage, RegistryError> {
+        const OTHER_WRITERS: Duration = Duration::from_secs(2);
+        if let Some(held) = self.find(tag).await? {
+            return Ok(held.image);
+        }
+        let written = self.copy(image, tag).await;
+        sleep(OTHER_WRITERS).await;
+        self.find(tag).await?.map_or(written, |held| Ok(held.image))
     }
 
     pub async fn join(&self, repository: &Reference, images: &[Digest]) -> Result<PinnedImage, RegistryError> {
@@ -277,7 +296,29 @@ impl Client {
 
     async fn target(&self, reference: Reference) -> Result<Repository<'_>, RegistryError> {
         let credential = self.credentials.find(&Host::from(&reference)).await?;
-        Ok(Repository::new(&self.writing, reference, credential, &self.requests).await)
+        self.repository(Access::Writing, reference, credential).await
+    }
+
+    async fn repository(&self, access: Access, reference: Reference, credential: Option<HostCredential>) -> Result<Repository<'_>, RegistryError> {
+        let transport = self.transport(access, Host::from(&reference).is_loopback())?;
+        Ok(Repository::new(transport, reference, credential, &self.requests).await)
+    }
+
+    fn transport(&self, access: Access, is_loopback: bool) -> Result<oci_client::Client, RegistryError> {
+        match self.transports.lock().entry((access, is_loopback)) {
+            Entry::Occupied(held) => Ok(held.get().clone()),
+            Entry::Vacant(vacant) => {
+                let mut config = ClientConfig { platform_resolver: None, ..(self.options)() };
+                if is_loopback {
+                    config.protocol = ClientProtocol::Http;
+                }
+                if access == Access::Writing {
+                    (config.use_monolithic_push, config.read_timeout) = (true, None);
+                }
+                let created = oci_client::Client::try_from(config).map_err(|source| RegistryError::Client { source: Box::new(source) })?;
+                Ok(vacant.insert(created).clone())
+            }
+        }
     }
 }
 

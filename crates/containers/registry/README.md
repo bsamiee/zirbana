@@ -9,7 +9,7 @@ use oci_spec::distribution::Reference;
 use zirbana_registry::{AuthConfig, Client, RegistryError};
 
 async fn promote(home: &Path, image: &Reference, release: &Reference) -> Result<String, RegistryError> {
-    let client = Client::new(AuthConfig::user(home))?;
+    let client = Client::new(AuthConfig::user(home));
     let inspected = client.inspect(image).await?;
     Ok(client.copy(&inspected.image, release).await?.to_string())
 }
@@ -17,18 +17,19 @@ async fn promote(home: &Path, image: &Reference, release: &Reference) -> Result<
 
 ## [01]-[READ]
 
-`inspect` returns the root digest and the manifest and configuration digests of each runnable platform. `resolve` reads the root alone where its index names the platforms, and returns the pinned image with them. `resolve_all` keeps each image's own result. `attestations` returns the in-toto statements of a platform, its build provenance included.
+`inspect` returns the root digest and the manifest and configuration digests of each runnable platform. `find` does the same and returns nothing for an absent tag. `resolve` reads the root alone where its index names the platforms, and returns the pinned image with them. `resolve_all` keeps each image's own result. `attestations` returns the in-toto statements of a platform, its build provenance included.
 
-Each read tries the public image first and signs in when the registry asks or limits requests. A `PinnedImage` that holds a credential uses it directly. `AuthConfig` answers for a host from its `hosts`, then its `document` in Docker's format, then its `file`. `AuthConfig::user` names the file `docker login` writes, credential helpers included. An identity token signs in as Azure Container Registry's token user. Where Docker Hub limits requests, `Client::new` reads a pinned digest from Google's mirror of it. `Client::with_config` takes the mirrors and transport settings, plain HTTP hosts included.
+Each read tries the public image first and signs in when the registry asks or limits requests. A `PinnedImage` that holds a credential uses it directly. `AuthConfig` answers for a host from its `hosts`, then its `document` in Docker's format, then its `file`. `AuthConfig::user` names the file `docker login` writes, credential helpers included. An identity token signs in as Azure Container Registry's token user. Where Docker Hub limits requests, `Client::new` reads a pinned digest from Google's mirror of it. `Client::with_config` takes the mirrors and transport settings, plain HTTP hosts included. A registry on a loopback address is reached over HTTP. Where a registry refuses a request without a credential, `RegistryError::Unauthorized` names the registry and the sign-in.
 
 ## [02]-[WRITE]
 
 - `publish` writes a layout
 - `copy` writes an image and its referrers to another repository or tag and keeps its digest
 - `join` writes one index over images the repository holds, one per platform, and returns it by digest. `copy` names it
+- `claim` names an image unless the tag names one already, and returns the image the tag names
 - `attach` writes an artifact that refers to an image
 
-Each write sends the content the destination lacks and moves its tag last. Repeating an interrupted write continues from the blobs the registry holds. Repositories of one registry share blobs without a transfer. Each blob is one upload, as Google Artifact Registry refuses chunks. Where a registry has no referrers API, writes keep the referrers tag of the OCI specification.
+Each write sends the content the destination lacks and moves its tag last. Repeating an interrupted write continues from the blobs the registry holds. Registries have no conditional write, so `claim` waits 2 s for writers that found the tag free before it reads the result. Repositories of one registry share blobs without a transfer. Each blob is one upload, as Google Artifact Registry refuses chunks. Where a registry has no referrers API, writes keep the referrers tag of the OCI specification.
 
 ## [03]-[LAYOUTS]
 
