@@ -128,6 +128,7 @@ pub(crate) fn carried(error: &(dyn core::error::Error + 'static)) -> Option<Dock
     })
 }
 
+#[cfg_attr(not(feature = "ssh"), expect(clippy::missing_const_for_fn, reason = "The `ssh` feature reads a connection failure here"))]
 fn ended(source: io::Error) -> io::Error {
     cfg_select! {
         feature = "ssh" => source.downcast::<SshError>().map_or_else(core::convert::identity, |source| io::Error::other(DialError::from(DockerError::from(source)))),
