@@ -15,7 +15,7 @@ use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 
-use super::task::{Attempt, DatabaseIdentity, Purpose};
+use super::task::{Attempt, DatabaseIdentity, Purpose, Task};
 use crate::DeploymentError;
 use crate::record::Record;
 use crate::services::Services;
@@ -66,21 +66,18 @@ async fn intend(
         .await
 }
 
-pub(crate) async fn attempt(
-    (docker, project): (&Docker, &Project),
-    app: &App,
-    (process, key): (&Name, &Key),
-    (instances, record): (&[Instance], &Record),
-    step: &Step<'_, Address, DeploymentError>,
-) -> Result<Either<Outputs, Attempt>, DeploymentError> {
+pub(super) async fn attempt(task: &Task<'_>, key: &Key, step: &Step<'_, Address, DeploymentError>) -> Result<Either<Outputs, Attempt>, DeploymentError> {
     let Some(sent) = step.receipt::<Attempt>()? else { return Ok(Either::Left(step.standing().cloned().unwrap_or_default())) };
-    let unbound = || DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("{process} has no bound database request {key}") };
-    let (instance, name) = binding(app, &Bindings::new(instances), key)?.ok_or_else(unbound)?;
+    let unbound = || DeploymentError::Unsupported { target: task.app.id.name().clone(), reason: format!("{} has no bound database request {key}", task.name) };
+    let (instance, name) = binding(task.app, &Bindings::new(task.instances), key)?.ok_or_else(unbound)?;
     let identity = match &sent.purpose {
         Purpose::Database { identity: Some(identity), .. } => *identity,
-        _ => database_identity(docker, project, instance, name).await?,
+        _ => database_identity(task.host.docker, task.host.project, instance, name).await?,
     };
-    check_cluster(record, instance, name, identity)?;
+    let recorded = task.record.instances.get(instance).and_then(|held| held.system_identifier).filter(|&expected| expected != identity.cluster);
+    recorded.map_or(Ok(()), |expected| {
+        Err(DeploymentError::Unsupported { target: instance.clone(), reason: format!("database `{name}` reports cluster {}, expected recorded cluster {expected}", identity.cluster) })
+    })?;
     Ok(Either::Right(Attempt { purpose: Purpose::Database { instance: instance.clone(), name: name.to_owned(), identity: Some(identity) }, ..sent }))
 }
 
@@ -88,14 +85,6 @@ pub(crate) async fn database_identity(docker: &Docker, project: &Project, instan
     let unit = crate::ownership::unit(project, instance, None)?;
     let Identity { system: cluster, oid } = identity(docker, &unit, database).await?;
     Ok(DatabaseIdentity { cluster, oid })
-}
-
-fn check_cluster(record: &Record, instance: &Name, native_name: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {
-    match record.instances.get(instance).and_then(|held| held.system_identifier) {
-        Some(expected) if database.cluster != expected =>
-            Err(DeploymentError::Unsupported { target: instance.clone(), reason: format!("database `{native_name}` reports cluster {}, expected recorded cluster {expected}", database.cluster) }),
-        _ => Ok(()),
-    }
 }
 
 fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Key)> {

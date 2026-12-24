@@ -191,7 +191,7 @@ impl Plan {
     #[must_use]
     pub fn partial(&self) -> bool {
         let withheld = match &self.scope {
-            Scope::Local { .. } => self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::Action::Blocked.to_string()).is_some()),
+            Scope::Local { .. } => self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
             Scope::Named { inventory, .. } => inventory.partial(),
         };
         let unconnected =

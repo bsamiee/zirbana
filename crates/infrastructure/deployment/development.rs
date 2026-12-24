@@ -258,7 +258,8 @@ impl<'run> LocalEnvironment<'run> {
     async fn operations(
         &self,
         services: &Services<'_>,
-        (docker, daemon): (&Docker, &Daemon),
+        docker: &Docker,
+        daemon: &Daemon,
         observed: Observation,
         previous: Record,
         refused: &BTreeSet<NonZero<u16>>,
@@ -282,7 +283,8 @@ impl<'run> LocalEnvironment<'run> {
             Some(Err(error)) => Err(DeploymentError::Reported(Report::new(error).to_string())),
             None => Err(DockerError::Missing { subject: ToString::to_string(reference) }.into()),
         };
-        let operations = services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
+        let operations =
+            services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
         let operations = if operations.unread.is_empty() { operations } else { operations.without_removals() };
         Ok((record, replaced, operations))
     }

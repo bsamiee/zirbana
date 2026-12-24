@@ -35,7 +35,7 @@ const SOCKET: &str = "sock/docker.sock";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-pub(crate) struct Needed {
+pub struct Needed {
     pub needs_tools: bool,
     pub change: Option<Change>,
 }
