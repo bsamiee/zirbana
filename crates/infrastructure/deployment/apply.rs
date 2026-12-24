@@ -76,6 +76,7 @@ struct Deploying<'run> {
     bound: NonZero<usize>,
     routed_containers: BTreeSet<Id<{ Kind::Container }>>,
     desired: BTreeSet<String>,
+    units: BTreeSet<String>,
     hosts: &'run BTreeMap<&'run Name, hosts::Host<'run>>,
     apps: BTreeMap<&'run Name, AppRelease<'run>>,
     databases: BTreeMap<&'run Name, OnceCell<HostedEndpoint>>,
@@ -136,7 +137,7 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
             claim.require_basis(expected).await?;
         }
-        claim.require_parts(&deployment.basis).await?;
+        claim.require_parts(&deployment.scope, &deployment.basis).await?;
         let state = claim.state();
         if is_reviewed && state.pending().is_none() && graph.changes().next().is_none() {
             return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
@@ -201,6 +202,7 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, graph): (&Plan, Gr
         bound: run.parallel,
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
         desired: BTreeSet::new(),
+        units: BTreeSet::new(),
         hosts: &hosts,
         apps: releases,
         databases: placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| (instance.name(), OnceCell::new())).collect(),
@@ -209,6 +211,7 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, graph): (&Plan, Gr
     };
     deploying.desired = deploying.wanted().map(|(.., name)| name).collect();
     let workloads = graph.iter().filter(|change| !deploying.planning.units(&change.address).is_empty()).map(|change| change.address.clone()).collect::<Vec<_>>();
+    deploying.units = workloads.iter().flat_map(|address| deploying.planning.units(address)).collect();
     let limits = BTreeMap::from([(None, NonZero::<usize>::MAX)]);
     let executing = Execute { limit: run.parallel, limits, stop: deploying.stop.clone(), records: claim.into(), events: Some(&|address, event| reported(address, &event)), .. };
     let mut applying = Box::pin(graph.execute(&executing, async |step, _| {
@@ -274,6 +277,8 @@ impl Deploying<'_> {
         performed.map(|()| Outputs::default())
     }
 
+    fn owns(&self, unit: &str) -> bool { self.planning.is_whole || self.units.contains(unit) }
+
     async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let gateway = if let [Segment::Machine(name), Segment::Forwarding] = step.change.address.segments() { Some(self.host(name)?) } else { None };
         let login = OptionFuture::from(gateway.filter(|host| self.topology.gateways().any(|name| name == host.machine.id.name())).map(|host| self.login(host))).await.transpose()?;
@@ -291,7 +296,7 @@ impl Deploying<'_> {
     async fn recover(&self, execution: &mut Execution<Address, DeploymentError>) {
         let within = Duration::from(Ready::within());
         let recovering = self.hosts.iter().filter_map(|(name, host)| Some((name, host.runtime.get()?))).map(async |(machine, runtime)| {
-            if let Err(errors) = runtime.docker.clone().with_request_timeout(within).recover_replacements(&self.operator.project).await {
+            if let Err(errors) = runtime.docker.clone().with_request_timeout(within).recover_replacements(&self.operator.project, |unit| self.owns(unit)).await {
                 errors.iter().for_each(|error| tracing::error!(%machine, %error, "container recovery failed"));
             }
         });

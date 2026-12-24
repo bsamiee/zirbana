@@ -29,7 +29,7 @@ pub struct Executable {
     apps: Apps,
     engine: String,
     definition: Fingerprint,
-    basis: BTreeMap<String, Fingerprint>,
+    basis: BTreeMap<Address, Fingerprint>,
     #[serde_as(serialize_as = "Exposed")]
     pub(super) key: SecretString,
     graph: Graph<Address, Value>,
@@ -42,7 +42,7 @@ impl Executable {
         (document, named, host): (&Document, &Environment, &Host),
         apps: &Apps,
         graph: &Graph<Address, Value>,
-        (basis, key): (&BTreeMap<String, Fingerprint>, &SecretString),
+        (basis, key): (&BTreeMap<Address, Fingerprint>, &SecretString),
     ) -> Result<Self, DeploymentError> {
         Ok(Self {
             backend: document.backend.clone(),
@@ -74,7 +74,7 @@ impl Executable {
 
     fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::Stale { environment: self.environment.clone(), reason: reason.to_string() } }
 
-    pub(super) fn compare(&self, live: &Graph<Address, Value>, state: &Snapshot) -> Result<(), DeploymentError> {
+    pub(super) fn compare(&self, live: &Graph<Address, Value>, current: &BTreeMap<Address, Fingerprint>, state: &Snapshot) -> Result<(), DeploymentError> {
         let changed = |address: &dyn core::fmt::Display| Err(self.stale(format_args!("{address} changed after the review")));
         let known = live.iter().map(|change| (&change.address, change)).collect::<BTreeMap<_, _>>();
         let is_carried = |saved: &Change<Address, Value>| state.record(&saved.address).is_none_or(|record| self.graph.carries(&saved.address, record));
@@ -93,7 +93,6 @@ impl Executable {
         if let Some(added) = live.changes().find(|change| !is_reviewed(&change.address)) {
             return changed(&added.address);
         }
-        let current = state.parts()?;
         match current.keys().chain(self.basis.keys()).find(|part| !has_begun && current.get(*part) != self.basis.get(*part)) {
             Some(part) => changed(part),
             None => Ok(()),

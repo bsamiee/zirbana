@@ -34,7 +34,7 @@ Any ordered type that prints and serializes can be an address, and any serializa
 
 - `claim` refuses an address that another holder writes, or reads while this claim would write it, and names that holder
 - `Scope::write(addresses).reading(others)` and `Scope::everything()` state what a claim covers. `state` shows those addresses alone
-- `set` returns once the write is stored and the claim still stands. An equal value is not written again
+- `set` returns once the write is stored and the claim still stands. An equal value is not written again, so it needs no more than a claim to read
 - `update` stores the changes of its closure together, or none of them
 - `require_current` refuses once the claim ended. Call it before a change that cannot be repeated
 - `take_over` ends the claims on the given addresses at once. Later writes by their holders are refused

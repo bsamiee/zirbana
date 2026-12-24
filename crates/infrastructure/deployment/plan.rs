@@ -138,7 +138,8 @@ pub(crate) struct Deployment<'project> {
     pub apps: Apps,
     pub builds: Builds<'project>,
     pub schemas: SchemaInputs,
-    pub basis: BTreeMap<String, Fingerprint>,
+    pub scope: zirbana_state::Scope,
+    pub basis: BTreeMap<Address, Fingerprint>,
     pub works: Works,
     pub refusals: BTreeMap<Address, String>,
     pub images: HashMap<Reference, PinnedImage>,
@@ -373,16 +374,16 @@ async fn observe<'project>(
                 gateway: crate::ingress::owner(named, &accepted, state)?,
                 is_whole: chosen.is_empty(),
             };
-            let Proposed { graph, refusals: refused } = planning.proposed()?;
-            let parts = state.parts()?;
+            let Proposed { graph, scope, refusals: refused } = planning.proposed()?;
+            let parts = state.parts(&scope)?;
             if let Review::Execute(saved) = review {
-                saved.compare(&graph, state)?;
+                saved.compare(&graph, &parts, state)?;
             }
             if !matches!(review, Review::Direct) && !plan.partial() {
                 plan.executable = Some(Box::new(Executable::capture((document, named, host), chosen, &graph, (&parts, &works.key)).await?));
             }
             plan.propose(accepted.selection.clone(), graph);
-            (Some(Deployment { operator, named, apps: chosen.clone(), builds, schemas, basis: parts, works, refusals: refused, images, placement: accepted, machines }), None)
+            (Some(Deployment { operator, named, apps: chosen.clone(), builds, schemas, scope, basis: parts, works, refusals: refused, images, placement: accepted, machines }), None)
         }
         _ => (None, None),
     };

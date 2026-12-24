@@ -34,7 +34,7 @@ zirbana apply --plan release.json
 
 Every change of a named environment can be saved, including machines, networks, disks, services, queues, routes and daemons that do not exist yet. The file holds the changes with the digest of each image, captured source, schema and host program, and the state they were decided on. An app for a machine that does not exist yet is bound to the source files of the checkout. A plan with unresolved parts cannot be saved.
 
-`apply --plan` also runs the plans `rollback --out` and `destroy --out` save. Run the same command to resume a deployment. If an input, recorded state or a live resource changed independently, the command names the address that changed and does nothing. Repeating a completed plan verifies that its containers keep their IDs and remain running, then returns its release.
+`apply --plan` also runs the plans `rollback --out` and `destroy --out` save. Run the same command to resume a deployment. If an input, recorded state or a live resource changed independently, the command names the address that changed and does nothing. A plan for chosen apps compares what those apps use, so a release of another app leaves it valid. Repeating a completed plan verifies that its containers keep their IDs and remain running, then returns its release.
 
 - Reports print as text, or as JSON with `--json`
 - `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation. An open `connect` or `exec` session outlives it

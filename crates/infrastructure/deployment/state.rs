@@ -15,7 +15,7 @@ use uuid::Uuid;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, LOCAL};
+use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_docker::Project;
 use zirbana_provisioning::execution::{Ledger, Outputs};
@@ -94,9 +94,23 @@ impl Snapshot {
 
     pub fn basis(&self) -> Result<Fingerprint, StateFailure> { Ok(Fingerprint::of(self)?) }
 
-    pub(crate) fn parts(&self) -> Result<BTreeMap<String, Fingerprint>, StateFailure> {
-        let parts = self.clone().split().into_iter().filter(|(target, _)| *target != OperationTarget::Release);
-        Ok(parts.map(|(target, part)| Ok((target.to_string(), Fingerprint::of(&part)?))).collect::<Result<_, serde_json::Error>>()?)
+    pub(crate) fn parts(&self, scope: &Scope) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
+        let Self { contents, records, .. } = self.clone();
+        let parts = Self { contents, records, ..Self::default() }.split().into_iter().filter_map(|(target, part)| {
+            let address = match target {
+                OperationTarget::Resource(address) => address,
+                OperationTarget::Machine(machine) => (&machine).into(),
+                OperationTarget::Service(instance) => Segment::Instance(instance).into(),
+                _ => return None,
+            };
+            scope.covers(&address).then_some((address, part))
+        });
+        let joined = parts.fold(BTreeMap::<_, Self>::new(), |mut held, (address, part)| {
+            let joined = held.remove(&address).unwrap_or_default().with(part);
+            held.insert(address, joined);
+            held
+        });
+        Ok(joined.into_iter().map(|(address, part)| Ok((address, Fingerprint::of(&part)?))).collect::<Result<_, serde_json::Error>>()?)
     }
 
     pub(crate) fn key(&self) -> Option<SecretString> { self.release_key.clone() }
@@ -285,11 +299,11 @@ impl Claim {
         unchanged.ok_or_else(|| StateFailure::Changed { environment: self.environment.to_string(), address: OperationTarget::Release.to_string() })
     }
 
-    pub(crate) async fn require_parts(&self, expected: &BTreeMap<String, Fingerprint>) -> Result<(), StateFailure> {
+    pub(crate) async fn require_parts(&self, scope: &Scope, expected: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
         self.held.require_current().await?;
-        let current = self.state().parts()?;
+        let current = self.state().parts(scope)?;
         let changed = current.keys().chain(expected.keys()).find(|part| current.get(*part) != expected.get(*part));
-        changed.map_or(Ok(()), |part| Err(StateFailure::Changed { environment: self.environment.to_string(), address: part.clone() }))
+        changed.map_or(Ok(()), |part| Err(StateFailure::Changed { environment: self.environment.to_string(), address: part.to_string() }))
     }
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.held.require_current().await }

@@ -115,7 +115,7 @@ impl<'server> Server<'server> {
 
     pub async fn run(&self, configuration: &Configuration<'_>) -> Result<(), PostgresError> {
         let Container { docker, project, .. } = self.container()?;
-        docker.recover_replacements(project).await?;
+        docker.recover_replacements(project, |_| true).await?;
         let mut observed = docker.observe_project(project, self.concurrency).await?;
         observed.retain_others = true;
         let containers = self.containers(configuration)?;

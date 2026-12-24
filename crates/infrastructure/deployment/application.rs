@@ -68,7 +68,7 @@ pub(crate) async fn launched(
 ) -> Result<Vec<Launch>, DeploymentError> {
     let (instances, dependencies) = (resources.instances.as_slice(), resources.dependencies(document));
     let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &host.engine.version, &project.name)?);
-    docker.recover_replacements(project).await?;
+    docker.recover_replacements(project, |_| true).await?;
     let mut requested = document
         .apps
         .iter()

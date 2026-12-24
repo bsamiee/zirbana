@@ -125,7 +125,7 @@ impl<'run> Deploying<'run> {
         let observed = if observed.replacing(project).is_empty() {
             observed
         } else {
-            docker.recover_replacements(project).await?;
+            docker.recover_replacements(project, |unit| self.owns(unit)).await?;
             docker.observe_project(project, self.bound).await?
         };
         let accelerators = facts.as_ref().or(host.facts).and_then(|facts| facts.accelerators.as_ref()?.as_ref().ok());

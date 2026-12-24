@@ -167,7 +167,9 @@ impl Docker {
         self.settle_each(project, handover, |transaction| transaction.concerns(name)).await
     }
 
-    pub async fn recover_replacements(&self, project: &Project) -> Result<(), NEVec<DockerError>> { self.settle_each(project, Handover::Resume, |_| true).await }
+    pub async fn recover_replacements(&self, project: &Project, is_selected: impl Fn(&str) -> bool) -> Result<(), NEVec<DockerError>> {
+        self.settle_each(project, Handover::Resume, |transaction| is_selected(transaction.name())).await
+    }
 
     async fn settle_each(&self, project: &Project, handover: Handover, selects: impl Fn(&Transaction) -> bool) -> Result<(), NEVec<DockerError>> {
         let mut failures = Vec::new();

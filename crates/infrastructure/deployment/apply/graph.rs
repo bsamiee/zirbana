@@ -25,6 +25,7 @@ use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Invalid, Reason};
 use zirbana_provisioning::record::Record;
+use zirbana_state::Scope;
 
 use crate::application::application;
 use crate::application::container::process_name;
@@ -46,6 +47,7 @@ pub(crate) const CONTAINERS: &str = "containers";
 #[derive(Debug)]
 pub(crate) struct Proposed {
     pub graph: Graph<Address, Value>,
+    pub scope: Scope,
     pub refusals: BTreeMap<Address, String>,
 }
 
@@ -106,7 +108,7 @@ impl Changes<'_> {
         self.ordered.insert(address, Change { dependencies: needs.into_iter().collect(), ..removal });
     }
 
-    fn graph(self, is_chosen: impl Fn(&Address) -> bool, effects: impl Fn(&Change<Address, Value>) -> (Interruption, DataEffect, Option<Vec<Charge>>)) -> Result<Proposed, Invalid<Address>> {
+    fn graph(self, is_chosen: impl Fn(&Address) -> bool, effects: impl Fn(&Change<Address, Value>) -> (Interruption, DataEffect, Option<Vec<Charge>>)) -> Result<(Graph<Address, Value>, BTreeMap<Address, String>), Invalid<Address>> {
         let Self { ordered, refusals, state, .. } = self;
         let is_moved = |change: &Change<Address, Value>| {
             let held = state.record(&change.address).and_then(|record| record.standing.as_ref()).map(|request| &request.dependencies);
@@ -121,7 +123,7 @@ impl Changes<'_> {
         let records = state.records.iter().filter(|(address, _)| changes.iter().any(|change| change.address == **address)).collect::<Vec<_>>();
         let (graph, _) = Graph::new(changes, records)?.select(|change| is_chosen(&change.address));
         let refusals = refusals.into_iter().filter(|(address, _)| graph.iter().any(|change| change.address == *address)).collect();
-        Ok(Proposed { graph, refusals })
+        Ok((graph, refusals))
     }
 
     fn all(&self, is_chosen: impl Fn(&[Segment]) -> bool) -> BTreeSet<Address> { self.ordered.keys().filter(|address| is_chosen(address.segments())).cloned().collect() }
@@ -181,7 +183,23 @@ impl<'plan> Planning<'plan> {
             [Segment::Machine(_), ..] => false,
             _ => iter::successors(Some(address.clone()), Address::parent).any(|above| self.includes(&above)),
         };
-        changes.graph(is_chosen, |change| self.effects(change)).map_err(|invalid| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: invalid.to_string() })
+        let refused = |invalid: Invalid<Address>| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: invalid.to_string() };
+        let (graph, refusals) = changes.graph(is_chosen, |change| self.effects(change)).map_err(refused)?;
+        let scope = self.scope(&graph);
+        Ok(Proposed { graph, scope, refusals })
+    }
+
+    fn scope(&self, graph: &Graph<Address, Value>) -> Scope {
+        if self.is_whole {
+            return Scope::everything();
+        }
+        let is_shared = |address: &Address| matches!(address.segments().first(), Some(Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_)));
+        let root = |address: &Address| Address::from(address.segments().first().cloned().unwrap_or(Segment::Release));
+        let gains = |change: &Change<Address, Value>| change.action == Action::Create && change.part_of.as_ref().is_some_and(|whole| whole.kind() == Kind::Instance);
+        let changed = graph.changes().map(|change| if is_shared(&change.address) { change.address.clone() } else { root(&change.address) });
+        let extended = graph.changes().filter(|change| gains(change)).filter_map(|change| change.part_of.clone());
+        let chosen = graph.iter().map(|change| root(&change.address)).filter(|address| address.kind() != Kind::Instance && !is_shared(address) && self.includes(address));
+        Scope::write(changed.chain(extended).chain(chosen)).reading(graph.iter().map(|change| &change.address))
     }
 
     fn settle_unselected(&self, changes: &mut Changes<'_>) {
