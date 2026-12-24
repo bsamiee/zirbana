@@ -33,8 +33,7 @@ pub(crate) async fn reconcile(
     settled: impl Fn(&Address, Result<(), DeploymentError>),
 ) -> Result<Vec<(Address, DeploymentError)>, DeploymentError> {
     let intended = async |instance: &Name, created: &BTreeSet<String>| intend(definition, (instance, created), assigned, claim).await;
-    let finished = async |_: (&Name, &str), owner: &Address, result: Result<(), DeploymentError>| settled(owner, result);
-    services.reconcile(docker, record, retires, intended, finished).await
+    services.reconcile(docker, record, retires, intended, settled).await
 }
 
 async fn intend(

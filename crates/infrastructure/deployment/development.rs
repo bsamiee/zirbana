@@ -30,7 +30,7 @@ use zirbana_service_manager::plan::Plan as Supervision;
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
-use crate::containers::resolve_images;
+use crate::containers::{ContainerHost, resolve_images};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
 use crate::machines::bootstrap::{Installation, installations};
@@ -282,7 +282,7 @@ impl<'run> LocalEnvironment<'run> {
             Some(Err(error)) => Err(DeploymentError::Reported(Report::new(error).to_string())),
             None => Err(DockerError::Missing { subject: ToString::to_string(reference) }.into()),
         };
-        let operations = services.changes((&record, unusable), (host, docker, daemon), (&resources.containers, None, None), observed, lifetime, image).await?;
+        let operations = services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
         let operations = if operations.unread.is_empty() { operations } else { operations.without_removals() };
         Ok((record, replaced, operations))
     }

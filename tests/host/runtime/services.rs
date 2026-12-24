@@ -199,7 +199,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
         Some(DeploymentError::At { subject: Subject::Declared(instance), source })
             if instance.kind() == Kind::Instance
                 && matches!(source.as_ref(), DeploymentError::Foreign(failed)
-                    if matches!(failed.downcast_ref(), Some(ValkeyError::Command { user: login, command: "ACL SAVE", source }) if login == "default" && source.code() == Some("ERR"))),
+                    if matches!(failed.downcast_ref(), Some(ValkeyError::Command { user: login, command: "ACL SAVE", source: refused }) if login == "default" && refused.code() == Some("ERR"))),
         "deployment attributes only the failed native ACL SAVE after the retirement",
     );
     assert!(!logged(port, peer, peer_password).await?, "the in-memory retirement already took effect");

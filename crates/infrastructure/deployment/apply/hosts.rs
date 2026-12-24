@@ -25,6 +25,7 @@ use zirbana_ssh::forwarding::Forward;
 
 use super::Deploying;
 use crate::application::image::is_built_for;
+use crate::containers::ContainerHost;
 use crate::application::{application, launching, seeds};
 use crate::ingress::{ContainerScope, Gateway};
 use crate::inventory::ssh::GpuWorkloads;
@@ -201,7 +202,7 @@ impl<'run> Deploying<'run> {
             let (record, operations) = self.drawn(host, &services, &connectivity, (taken, owners)).await?;
             Ok((record, operations.without_removals().of(|owner| self.planning.includes(owner))))
         };
-        start((&runtime.docker, &self.operator.project), self.bound, services.reserved_ports(), prepare, self.claim, step).await
+        start(&runtime.docker, &self.operator.project, self.bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
 
     fn resolved(&self, host: &'run Host<'run>) -> (Services<'run>, Vec<(Address, DeploymentError)>) {
@@ -262,9 +263,10 @@ impl<'run> Deploying<'run> {
                     Ok::<_, DeploymentError>(())
                 })
                 .await?;
-            let declared = (host.target.containers.as_slice(), Some(scope), connectivity.publications(id));
+            let declared = host.target.containers.as_slice();
+            let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(scope), private: connectivity.publications(id), lifetime: ServiceLifetime::Durable };
             let operations = services
-                .changes((&record, refused), (self.host, docker, daemon), declared, observed, ServiceLifetime::Durable, |image| {
+                .changes(&machine, &record, refused, observed, |image| {
                     self.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into())
                 })
                 .await?;

@@ -1,16 +1,4 @@
-#![feature(
-    adt_const_params,
-    array_try_map,
-    default_field_values,
-    deref_patterns,
-    error_reporter,
-    exit_status_error,
-    nonpoison_mutex,
-    once_cell_try,
-    sync_nonpoison,
-    try_blocks,
-    type_changing_struct_update
-)]
+#![feature(adt_const_params, array_try_map, default_field_values, deref_patterns, error_reporter, exit_status_error, nonpoison_mutex, once_cell_try, sync_nonpoison, type_changing_struct_update)]
 
 mod access;
 pub mod accounts;

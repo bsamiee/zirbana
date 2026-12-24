@@ -227,7 +227,7 @@ impl<'run> Starting<'run> {
             replaced.into_iter().for_each(|(port, was)| _ = moved.entry(port).or_insert(was));
             Ok((record, operations))
         };
-        start((docker, project), *bound, services.reserved_ports(), prepare, self.claim, step).await
+        start(docker, project, *bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
 
     async fn contents(&self, address: &Address, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
