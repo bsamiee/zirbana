@@ -10578,6 +10578,7 @@ dependencies = [
  "bytes",
  "derive_more",
  "fs-err",
+ "nix",
  "russh",
  "rustix",
  "secrecy",

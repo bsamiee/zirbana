@@ -66,37 +66,17 @@ impl Client {
 fn dimensions(Winsize { ws_row, ws_col, ws_xpixel, ws_ypixel }: Winsize) -> [u32; 4] { [ws_col, ws_row, ws_xpixel, ws_ypixel].map(u32::from) }
 
 fn modes(terminal: &Terminal) -> Vec<(Pty, u32)> {
-    let special = [
-        (Pty::VINTR, SpecialCodeIndex::VINTR),
-        (Pty::VQUIT, SpecialCodeIndex::VQUIT),
-        (Pty::VERASE, SpecialCodeIndex::VERASE),
-        (Pty::VKILL, SpecialCodeIndex::VKILL),
-        (Pty::VEOF, SpecialCodeIndex::VEOF),
-        (Pty::VEOL, SpecialCodeIndex::VEOL),
-        (Pty::VEOL2, SpecialCodeIndex::VEOL2),
-        (Pty::VSTART, SpecialCodeIndex::VSTART),
-        (Pty::VSTOP, SpecialCodeIndex::VSTOP),
-        (Pty::VSUSP, SpecialCodeIndex::VSUSP),
-        (Pty::VWERASE, SpecialCodeIndex::VWERASE),
-        (Pty::VLNEXT, SpecialCodeIndex::VLNEXT),
-    ]
-    .map(|(code, index)| (code, u32::from(terminal.special_code(index).unwrap_or(u8::MAX))));
+    macro_rules! modes {
+        ($value:expr, $modes:ident: $($name:ident)+) => {
+            [$((Pty::$name, $value($modes::$name))),+]
+        };
+    }
     let settings = terminal.settings();
-    let input = [(Pty::ICRNL, InputModes::ICRNL), (Pty::IGNCR, InputModes::IGNCR), (Pty::IXON, InputModes::IXON), (Pty::IXOFF, InputModes::IXOFF), (Pty::IUTF8, InputModes::IUTF8)]
-        .map(|(code, flag)| (code, u32::from(settings.input_modes.contains(flag))));
-    let local = [
-        (Pty::ISIG, LocalModes::ISIG),
-        (Pty::ICANON, LocalModes::ICANON),
-        (Pty::ECHO, LocalModes::ECHO),
-        (Pty::ECHOE, LocalModes::ECHOE),
-        (Pty::ECHOK, LocalModes::ECHOK),
-        (Pty::ECHONL, LocalModes::ECHONL),
-        (Pty::ECHOCTL, LocalModes::ECHOCTL),
-        (Pty::ECHOKE, LocalModes::ECHOKE),
-        (Pty::IEXTEN, LocalModes::IEXTEN),
-    ]
-    .map(|(code, flag)| (code, u32::from(settings.local_modes.contains(flag))));
-    let output = [(Pty::OPOST, OutputModes::OPOST), (Pty::ONLCR, OutputModes::ONLCR)].map(|(code, flag)| (code, u32::from(settings.output_modes.contains(flag))));
+    let special = |index| u32::from(terminal.special_code(index).unwrap_or(u8::MAX));
+    let special = modes!(special, SpecialCodeIndex: VINTR VQUIT VERASE VKILL VEOF VEOL VEOL2 VSTART VSTOP VSUSP VWERASE VLNEXT);
+    let input = modes!(|mode| u32::from(settings.input_modes.contains(mode)), InputModes: ICRNL IGNCR IXON IXOFF IUTF8);
+    let local = modes!(|mode| u32::from(settings.local_modes.contains(mode)), LocalModes: ISIG ICANON ECHO ECHOE ECHOK ECHONL ECHOCTL ECHOKE IEXTEN);
+    let output = modes!(|mode| u32::from(settings.output_modes.contains(mode)), OutputModes: OPOST ONLCR);
     let speed = [(Pty::TTY_OP_ISPEED, settings.input_speed()), (Pty::TTY_OP_OSPEED, settings.output_speed())];
     iter::chain(special, input).chain(local).chain(output).chain(speed).collect()
 }

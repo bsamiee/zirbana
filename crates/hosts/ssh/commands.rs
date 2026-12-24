@@ -1,11 +1,12 @@
+use core::str::FromStr;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use nix::sys::signal::Signal;
 use russh::client::{Config, Msg};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
-use rustix::process::Signal;
 use tokio::io::{AsyncRead, AsyncWriteExt, duplex};
 use tokio::sync::OwnedSemaphorePermit;
 use zirbana_terminal::capture::Capture;
@@ -30,7 +31,6 @@ pub(crate) struct Session {
     permit: Option<OwnedSemaphorePermit>,
     requests: VecDeque<NoExitStatus>,
     completion: Result<ExitStatus, NoExitStatus>,
-    interrupt: bool,
     closed: bool,
     runtime: tokio::runtime::Handle,
 }
@@ -38,11 +38,9 @@ pub(crate) struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.closed && !self.connection.is_closed() {
-            let (write, interrupt, permit) = (self.write.clone(), self.interrupt, self.permit.take());
+            let (write, permit) = (self.write.clone(), self.permit.take());
             self.runtime.spawn(async move {
-                if interrupt {
-                    drop(write.signal(Sig::TERM).await);
-                }
+                drop(write.signal(Sig::TERM).await);
                 let result = write.close().await;
                 drop(permit);
                 result.unwrap_or_else(|error| tracing::debug!(%error, "could not close an abandoned SSH session"));
@@ -53,7 +51,6 @@ impl Drop for Session {
 
 impl Session {
     pub(crate) async fn request(&mut self, operation: &'static str, refusal: NoExitStatus, sending: impl Future<Output = Result<(), russh::Error>>) -> Result<(), SshError> {
-        self.interrupt = refusal == NoExitStatus::Refused;
         self.requests.push_back(refusal);
         sending.await.map_err(|source| self.connection.failure(operation, source))
     }
@@ -68,10 +65,7 @@ impl Session {
                     self.requests.pop_front();
                     continue;
                 }
-                Some(ChannelMsg::Failure) => {
-                    self.interrupt = false;
-                    return Event::Closed(Err(self.requests.pop_front().unwrap_or(NoExitStatus::Refused)));
-                }
+                Some(ChannelMsg::Failure) => return Event::Closed(Err(self.requests.pop_front().unwrap_or(NoExitStatus::Refused))),
                 Some(ChannelMsg::ExitStatus { exit_status }) => (Ok(ExitStatus::Exited(exit_status)), String::new()),
                 Some(ChannelMsg::ExitSignal { signal_name, error_message, .. }) => (signalled(signal_name), error_message),
                 Some(ChannelMsg::Close) | None => {
@@ -91,7 +85,7 @@ impl Session {
     }
 
     fn process(mut self, command: String) -> Process<SshError> {
-        let input = CancellableStream::new(self.write.make_writer(), self.connection.ended().clone());
+        let input = CancellableStream::new(self.write.make_writer(), self.connection.0.state.ended.clone());
         let (output, mut sink) = duplex(Config::default().maximum_packet_size as usize);
         let (host, name) = (self.connection.host().to_owned(), command.clone());
         let ending = async move {
@@ -137,14 +131,14 @@ impl Client {
 
     pub(crate) async fn session(&self) -> Result<Session, SshError> {
         let failed = |source| self.failure("open a session", source);
-        let permit = match self.sessions() {
+        let permit = match &self.0.sessions {
             Some(limit) => tokio::select! {
-                () = self.ended().cancelled() => Err(failed(russh::Error::Disconnect)),
+                () = self.0.state.ended.cancelled() => Err(failed(russh::Error::Disconnect)),
                 permit = limit.clone().acquire_owned() => permit.map(Some).map_err(|_| failed(russh::Error::Disconnect)),
             }?,
             None => None,
         };
-        let (channel, permit) = self.channel(permit, async |connection| connection.handle().channel_open_session().await).await.map_err(failed)?;
+        let (channel, permit) = self.channel(permit, async |connection| connection.0.handle.channel_open_session().await).await.map_err(failed)?;
         let (read, write) = channel.split();
         Ok(Session {
             read,
@@ -153,14 +147,13 @@ impl Client {
             permit,
             requests: VecDeque::new(),
             completion: Err(NoExitStatus::Missing),
-            interrupt: false,
             closed: false,
             runtime: tokio::runtime::Handle::current(),
         })
     }
 
     pub(crate) fn unended(&self, command: String, reason: NoExitStatus, stderr: String) -> SshError {
-        let source = self.disconnect_cause().filter(|_| reason == NoExitStatus::Missing);
+        let source = self.0.state.failure.get().filter(|_| reason == NoExitStatus::Missing).cloned();
         SshError::NoExitStatus { host: self.host().to_owned(), command, reason, stderr, source }
     }
 }
@@ -175,31 +168,10 @@ pub(crate) fn quoted(arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result
 pub(crate) fn describe(command: &[u8]) -> String { String::from_utf8_lossy(command).into_owned() }
 
 fn signalled(signal: Sig) -> Result<ExitStatus, NoExitStatus> {
-    let native = match signal {
-        Sig::ABRT => Signal::ABORT,
-        Sig::ALRM => Signal::ALARM,
-        Sig::FPE => Signal::FPE,
-        Sig::HUP => Signal::HUP,
-        Sig::ILL => Signal::ILL,
-        Sig::INT => Signal::INT,
-        Sig::KILL => Signal::KILL,
-        Sig::PIPE => Signal::PIPE,
-        Sig::QUIT => Signal::QUIT,
-        Sig::SEGV => Signal::SEGV,
-        Sig::TERM => Signal::TERM,
-        Sig::USR1 => Signal::USR1,
-        Sig::Custom(name) => match name.as_str() {
-            "BUS" => Signal::BUS,
-            "IOT" => Signal::ABORT,
-            "PROF" => Signal::PROF,
-            "SYS" => Signal::SYS,
-            "TRAP" => Signal::TRAP,
-            "USR2" => Signal::USR2,
-            "VTALRM" => Signal::VTALARM,
-            "XCPU" => Signal::XCPU,
-            "XFSZ" => Signal::XFSZ,
-            _ => return Err(NoExitStatus::Signal(name)),
-        },
+    let name = match signal {
+        Sig::Custom(name) if name == "IOT" => "ABRT".to_owned(),
+        Sig::Custom(name) => name,
+        named => format!("{named:?}"),
     };
-    Ok(ExitStatus::Signalled(native.as_raw()))
+    Signal::from_str(&format!("SIG{name}")).map(|native| ExitStatus::Signalled(native as i32)).map_err(|_| NoExitStatus::Signal(name))
 }

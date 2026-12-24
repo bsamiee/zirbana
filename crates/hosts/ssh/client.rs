@@ -15,12 +15,12 @@ use rustix::net::sockopt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::authentication::Auth;
 use crate::errors::{SshError, transport_loss};
-use crate::forwarding::Target;
-use crate::forwarding::remote::Routes;
+use crate::forwarding::{Routes, Target};
 use crate::host_keys::HostKeyPolicy;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,20 +42,10 @@ pub struct ClientConfig {
 impl ClientConfig {
     #[must_use]
     pub const fn new(host: Arc<str>, port: NonZero<u16>, user: Arc<str>, auth: Auth, host_keys: HostKeyPolicy) -> Self { Self { host, port, user, auth, host_keys, .. } }
-
-    async fn opening(self, operation: impl AsyncFnOnce(Self) -> Result<Client, SshError>) -> Result<Client, SshError> {
-        match self.timeout {
-            Some(timeout) => {
-                let (host, port) = (self.host.clone(), self.port);
-                tokio::time::timeout(timeout, operation(self)).await.map_err(|source| SshError::Unreached { host: host.to_string(), port, source: source.into() })?
-            }
-            None => operation(self).await,
-        }
-    }
 }
 
 #[derive(Clone)]
-pub struct Client(Arc<Inner>);
+pub struct Client(pub(crate) Arc<Inner>);
 
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -65,42 +55,43 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    pub async fn open(options: ClientConfig) -> Result<Self, SshError> { options.opening(Self::connect_network).await }
+    pub async fn open(options: ClientConfig) -> Result<Self, SshError> { Self::establish(options, None::<TcpStream>).await }
 
-    async fn connect_network(options: ClientConfig) -> Result<Self, SshError> {
-        match &options.jump {
-            Some(jump) => {
-                let stream = jump.direct(Target::Tcp { host: options.host.clone(), port: options.port.get() }).await?;
-                Self::connect(options, stream, false).await
-            }
-            None => {
-                let opened = async {
-                    let stream = TcpStream::connect((options.host.as_ref(), options.port.get())).await?;
-                    stream.set_nodelay(true)?;
-                    sockopt::set_socket_keepalive(&stream, true)?;
-                    Ok::<_, io::Error>(stream)
-                };
-                let stream = opened.await.map_err(|source| SshError::Unreached { host: options.host.to_string(), port: options.port, source })?;
-                Self::connect(options, stream, false).await
-            }
-        }
-    }
-
-    pub async fn open_stream(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static) -> Result<Self, SshError> {
-        options.jump = None;
-        options.opening(async move |prepared| Self::connect(prepared, stream, true).await).await
+    pub async fn open_stream(options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static) -> Result<Self, SshError> {
+        Self::establish(ClientConfig { jump: None, ..options }, Some(stream)).await
     }
 
     pub async fn reconnect(&self) -> Result<Self, SshError> {
         (!self.0.caller_stream).then_some(()).ok_or_else(|| SshError::CallerStream { host: self.host().to_owned() })?;
-        let reconnect = async |mut options: ClientConfig| {
-            options.jump = match options.jump.take() {
-                Some(jump) if jump.is_closed() => Some(Box::pin(jump.reconnect()).await?),
-                jump => jump,
-            };
-            Self::connect_network(options).await
+        Self::open(self.0.options.clone()).await
+    }
+
+    async fn establish(mut options: ClientConfig, caller: Option<impl AsyncRead + AsyncWrite + Send + 'static>) -> Result<Self, SshError> {
+        let (host, port, limit) = (options.host.clone(), options.port, options.timeout.unwrap_or(Duration::MAX));
+        let unreached = |source| SshError::Unreached { host: host.to_string(), port, source };
+        let connecting = async {
+            if let Some(jump) = options.jump.take_if(|jump| jump.is_closed()) {
+                options.jump = Some(Box::pin(jump.reconnect()).await?);
+            }
+            match (caller, &options.jump) {
+                (Some(stream), _) => Self::connect(options, stream, true).await,
+                (None, Some(jump)) => {
+                    let stream = jump.direct(Target::Tcp { host: options.host.clone(), port: port.get() }).await?;
+                    Self::connect(options, stream, false).await
+                }
+                (None, None) => {
+                    let opened = async {
+                        let stream = TcpStream::connect((options.host.as_ref(), port.get())).await?;
+                        stream.set_nodelay(true)?;
+                        sockopt::set_socket_keepalive(&stream, true)?;
+                        Ok::<_, io::Error>(stream)
+                    };
+                    let stream = opened.await.map_err(unreached)?;
+                    Self::connect(options, stream, false).await
+                }
+            }
         };
-        Box::pin(self.0.options.clone().opening(reconnect)).await
+        timeout(limit, connecting).await.map_err(|elapsed| unreached(elapsed.into()))?
     }
 
     #[must_use]
@@ -116,30 +107,20 @@ impl Client {
     pub fn host_key(&self) -> &PublicKey { &self.0.key }
 
     #[must_use]
-    pub fn is_closed(&self) -> bool { self.ended().is_cancelled() || self.handle().is_closed() }
+    pub fn is_closed(&self) -> bool { self.0.state.ended.is_cancelled() || self.0.handle.is_closed() }
 
     pub async fn ping(&self) -> Result<(), SshError> {
-        match self.handle().send_global_request("keepalive@openssh.com", &[], true).await {
+        match self.0.handle.send_global_request("keepalive@openssh.com", &[], true).await {
             Ok(_) | Err(russh::Error::RequestDenied) => Ok(()),
             Err(source) => Err(self.failure("probe the connection", source)),
         }
     }
 
     pub async fn disconnect(&self) -> Result<(), SshError> {
-        self.handle().disconnect(Disconnect::ByApplication, "", "").await.map_err(|source| self.failure("disconnect", source))?;
-        self.ended().cancelled().await;
+        self.0.handle.disconnect(Disconnect::ByApplication, "", "").await.map_err(|source| self.failure("disconnect", source))?;
+        self.0.state.ended.cancelled().await;
         Ok(())
     }
-
-    pub(crate) fn ended(&self) -> &CancellationToken { &self.0.state.ended }
-
-    pub(crate) fn routes(&self) -> &Routes { &self.0.state.routes }
-
-    pub(crate) fn handle(&self) -> &Handle<Handler> { &self.0.handle }
-
-    pub(crate) fn sessions(&self) -> Option<&Arc<Semaphore>> { self.0.sessions.as_ref() }
-
-    pub(crate) fn disconnect_cause(&self) -> Option<Arc<SshError>> { self.0.state.failure.get().cloned() }
 
     pub(crate) fn failure(&self, operation: &'static str, source: russh::Error) -> SshError { self.0.state.context(self.host(), operation, source) }
 
@@ -178,15 +159,9 @@ impl Client {
         match options.auth.login(&mut handle, &options.user, &options.host, &state).await? {
             AuthResult::Success => (),
             AuthResult::Failure { remaining_methods, partial_success } => {
-                if remaining_methods.is_empty() && !partial_success {
-                    let cause = match state.failure.get() {
-                        Some(source) => Some(source.clone()),
-                        None if handle.is_closed() => {
-                            let ended = handle.await;
-                            state.failure.get().cloned().or_else(|| ended.err().map(Arc::new))
-                        }
-                        None => None,
-                    };
+                if remaining_methods.is_empty() && !partial_success && handle.is_closed() {
+                    let ended = handle.await;
+                    let cause = state.failure.get().cloned().or_else(|| ended.err().map(Arc::new));
                     if let Some(source) = cause.filter(|error| error.is_transport_loss()) {
                         return Err(SshError::Disconnected { host: options.host.to_string(), operation: "authenticate", source });
                     }
@@ -194,9 +169,8 @@ impl Client {
                 return Err(SshError::Login { host: options.host.to_string(), user: options.user.to_string(), remaining: remaining_methods, partial: partial_success });
             }
         }
-        match options.host_keys {
-            HostKeyPolicy::AcceptNew => options.host_keys = HostKeyPolicy::Known(vec![key.clone()]),
-            HostKeyPolicy::CertificateAuthority(_) | HostKeyPolicy::Known(_) => (),
+        if matches!(options.host_keys, HostKeyPolicy::AcceptNew) {
+            options.host_keys = HostKeyPolicy::Known(vec![key.clone()]);
         }
         let sessions = options.max_sessions.map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
         drop(initializing.disarm());
@@ -204,21 +178,21 @@ impl Client {
     }
 }
 
-struct Inner {
+pub(crate) struct Inner {
     options: ClientConfig,
     key: PublicKey,
-    handle: Handle<Handler>,
-    state: Arc<SessionState>,
-    sessions: Option<Arc<Semaphore>>,
+    pub(crate) handle: Handle<Handler>,
+    pub(crate) state: Arc<SessionState>,
+    pub(crate) sessions: Option<Arc<Semaphore>>,
     caller_stream: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct SessionState {
-    routes: Routes,
-    ended: CancellationToken,
+    pub(crate) routes: Routes,
+    pub(crate) ended: CancellationToken,
+    pub(crate) failure: OnceLock<Arc<SshError>>,
     host_key: OnceLock<PublicKey>,
-    failure: OnceLock<Arc<SshError>>,
 }
 
 impl SessionState {
