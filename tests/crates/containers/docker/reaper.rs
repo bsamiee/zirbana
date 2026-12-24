@@ -25,25 +25,26 @@ impl fmt::Display for Object<'_> {
     }
 }
 
-struct Keeper {
+struct Reaper {
     client: Child,
     input: ChildStdin,
     answers: BufReader<ChildStdout>,
 }
 
-impl Keeper {
+impl Reaper {
     fn start(engine: Option<&str>) -> io::Result<Self> {
         const SOCKET: &str = "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock";
         let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../crates/containers/docker/images.toml")).map_err(io::Error::other)?;
         let image = images.remove("curl").ok_or_else(|| io::Error::other("the catalog names no curl image"))?;
         let mut client = Command::new("docker")
-            .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--mount", SOCKET, "--entrypoint=sh", &image, "-c", include_str!("keeper.sh")])
+            .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--env=STOP=0", "--mount", SOCKET, "--entrypoint=sh", &image, "-c"])
+            .arg(include_str!("../../../../crates/containers/docker/projects/reaper.sh"))
             .envs(engine.map(|engine| ("DOCKER_HOST", engine)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let (input, output) = client.stdin.take().zip(client.stdout.take()).ok_or_else(|| io::Error::other("the keeper opened no streams"))?;
+        let (input, output) = client.stdin.take().zip(client.stdout.take()).ok_or_else(|| io::Error::other("the reaper opened no streams"))?;
         Ok(Self { client, input, answers: BufReader::new(output) })
     }
 
@@ -51,12 +52,12 @@ impl Keeper {
         let mut answer = String::new();
         let asked = writeln!(self.input, "{object}").and_then(|()| self.answers.read_line(&mut answer));
         match (asked, answer.trim_end()) {
-            (Ok(_), "OK") => Ok(()),
+            (Ok(_), "0") => Ok(()),
             (asked, answer) => {
                 self.client.kill()?;
                 let mut reason = String::new();
                 self.client.stderr.take().map(|mut errors| errors.read_to_string(&mut reason)).transpose()?;
-                Err(io::Error::other(format!("nothing keeps {object}: {asked:?} {answer} {reason}")))
+                Err(io::Error::other(format!("nothing reaps {object}: {asked:?} {answer} {reason}")))
             }
         }
     }
@@ -65,15 +66,15 @@ impl Keeper {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn own(engine: Option<&str>, objects: &[Object<'_>]) -> io::Result<()> {
-    static KEEPERS: Mutex<BTreeMap<Option<String>, Keeper>> = Mutex::new(BTreeMap::new());
+    static REAPERS: Mutex<BTreeMap<Option<String>, Reaper>> = Mutex::new(BTreeMap::new());
     let engine = engine.map(str::to_owned);
-    let mut keepers = KEEPERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut keeper = match keepers.remove(&engine) {
-        Some(keeper) => keeper,
-        None => Keeper::start(engine.as_deref())?,
+    let mut reapers = REAPERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut reaper = match reapers.remove(&engine) {
+        Some(reaper) => reaper,
+        None => Reaper::start(engine.as_deref())?,
     };
-    objects.iter().try_for_each(|&object| keeper.hold(object))?;
-    keepers.insert(engine, keeper);
+    objects.iter().try_for_each(|&object| reaper.hold(object))?;
+    reapers.insert(engine, reaper);
     Ok(())
 }
 

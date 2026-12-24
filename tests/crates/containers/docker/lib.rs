@@ -1,5 +1,5 @@
 mod cloud;
-mod keeper;
+mod reaper;
 
 pub use cloud::cloud;
-pub use keeper::{Object, docker, named, own};
+pub use reaper::{Object, docker, named, own};
