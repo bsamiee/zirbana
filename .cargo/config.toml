@@ -2,6 +2,7 @@
 xtask = "run --locked --package xtask --"
 
 [build]
+build-dir = "{workspace-root}/.cache/.build/cargo"
 fingerprint = "content"
 
 [target.'cfg(target_vendor = "apple")']
