@@ -38,10 +38,8 @@ pub enum ProviderError {
     Unconfirmed(Box<Self>),
     #[error("{provider} cannot use {resource}: {refusal}")]
     Refused { provider: Provider, resource: String, refusal: Refusal },
-    #[error("{provider} returned more than one resource for {resource}")]
-    Ambiguous { provider: Provider, resource: String },
-    #[error("{provider} returned incomplete identity or address data for {resource}")]
-    Incomplete { provider: Provider, resource: String },
+    #[error("{provider} returned {defect} for {resource}")]
+    Unusable { provider: Provider, defect: &'static str, resource: String },
     #[error("{location} was not read: {source}")]
     Unread { location: String, source: Box<Self> },
     #[error("no HTTPS client starts on this host")]
@@ -66,9 +64,9 @@ impl ProviderError {
         }
     }
 
-    pub fn ambiguous(provider: Provider, resource: impl fmt::Display) -> Self { Self::Ambiguous { provider, resource: resource.to_string() } }
+    pub fn ambiguous(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "more than one resource", resource: resource.to_string() } }
 
-    pub fn incomplete(provider: Provider, resource: impl fmt::Display) -> Self { Self::Incomplete { provider, resource: resource.to_string() } }
+    pub fn incomplete(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "incomplete identity or address data", resource: resource.to_string() } }
 
     pub fn unread(location: impl fmt::Display) -> impl Fn(Self) -> Self { move |source| Self::Unread { location: location.to_string(), source: Box::new(source) } }
 
