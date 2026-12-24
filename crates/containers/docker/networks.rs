@@ -9,9 +9,9 @@ use serde::Serialize;
 
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
-use crate::containers::{ContainerSpec, summary_id};
+use crate::containers::{ContainerSpec, is_running, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
-use crate::projects::{Label, Namespace, Project, each, ensured, filters, warn};
+use crate::projects::{Namespace, Project, each, ensured, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,25 +55,19 @@ pub(crate) fn conflict(
 }
 
 pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectResponse, network_id: impl Fn(&str) -> Option<&'id str>) -> bool {
-    let running = held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true));
     let aliases = |endpoint: &EndpointSettings| endpoint.aliases.iter().flatten().cloned().collect::<BTreeSet<_>>();
     let wanted = spec.networks().collect::<Vec<_>>();
-    match held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()) {
-        _ if spec.body.networking_config.is_none() => true,
-        None => wanted.is_empty() || !running,
-        Some(attached) =>
-            wanted.len() == attached.len()
-                && wanted.into_iter().all(|(name, endpoint)| {
-                    attached.get(name).is_some_and(|current| {
-                        let stated = endpoint.network_id.as_deref().filter(|id| !id.is_empty());
-                        let observed = network_id(name);
-                        let joined = current.network_id.as_deref().filter(|id| !id.is_empty());
-                        stated.zip(observed).is_none_or(|(stated, observed)| stated == observed)
-                            && observed.or(stated).is_some_and(|id| joined.map_or(!running, |joined| joined == id))
-                            && aliases(endpoint) == aliases(current)
-                    })
-                }),
-    }
+    let joins = |(name, endpoint): (&String, &EndpointSettings), current: &EndpointSettings| {
+        let [stated, joined] = [endpoint, current].map(|endpoint| endpoint.network_id.as_deref().filter(|id| !id.is_empty()));
+        let expected = network_id(name).or(stated);
+        expected.is_some() && [expected, stated, joined].into_iter().flatten().all_equal() && (joined.is_some() || !is_running(held)) && aliases(endpoint) == aliases(current)
+    };
+    let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
+    spec.body.networking_config.is_none()
+        || attached.map_or_else(
+            || wanted.is_empty() || !is_running(held),
+            |attached| wanted.len() == attached.len() && wanted.iter().all(|&(name, endpoint)| attached.get(name).is_some_and(|current| joins((name, endpoint), current))),
+        )
 }
 
 // --- [LIFECYCLE]
@@ -98,15 +92,6 @@ impl Docker {
             _ => conflict(namespace, &request, (Some(&id), observed.labels.as_ref()), &observed)?,
         };
         owner.map_or(Ok(id), |owner| Err(Conflict { name: name.clone(), owner }.into()))
-    }
-
-    pub async fn remove_owned_network(&self, project: &Project, id: &str) -> Result<(), DockerError> {
-        match self.network(id).await? {
-            None => Ok(()),
-            Some(held) if held.id.as_deref() == Some(id) && project.owns(held.labels.as_ref()) && project.label(held.labels.as_ref(), Label::Session).is_none() =>
-                self.remove_network(held.name.as_deref().unwrap_or(id), id).await,
-            Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Network(held.id) }.into()),
-        }
     }
 
     pub(crate) async fn remove_network(&self, name: &str, id: &str) -> Result<(), DockerError> {

@@ -8,9 +8,9 @@ use nonempty_collections::NEVec;
 use validated::Validated;
 
 use crate::client::Docker;
-use crate::containers::summary_id;
-use crate::errors::{DockerError, all, found};
-use crate::projects::{Label, Namespace, each, filters};
+use crate::containers::{labels, summary_id};
+use crate::errors::{Conflict, ConflictOwner, DockerError, all, found};
+use crate::projects::{Label, Namespace, Project, each, filters};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -55,6 +55,19 @@ impl Docker {
                 labels.filter_map(|labels| namespace.value(labels.as_ref(), Label::Engine).map(str::to_owned)).collect()
             })
             .ok()
+    }
+
+    pub async fn remove_owned(&self, project: &Project, id: &str) -> Result<(), DockerError> {
+        let durable = |held: Option<&String>, labels| held.is_some_and(|held| held == id) && project.owns(labels) && project.label(labels, Label::Session).is_none();
+        let (container, network) = future::join(self.container(id), self.network(id)).await;
+        let owner = match (container?, network?) {
+            (None, None) => return Ok(()),
+            (Some(held), _) if durable(held.id.as_ref(), labels(&held)) => return self.stop_and_remove(id).await,
+            (None, Some(held)) if durable(held.id.as_ref(), held.labels.as_ref()) => return self.remove_network(held.name.as_deref().unwrap_or(id), id).await,
+            (Some(held), _) => ConflictOwner::Container(held.id),
+            (None, Some(held)) => ConflictOwner::Network(held.id),
+        };
+        Err(Conflict { name: id.to_owned(), owner }.into())
     }
 
     pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {

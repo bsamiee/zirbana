@@ -206,14 +206,6 @@ impl Docker {
             removal => found(removal).map(drop),
         }
     }
-
-    pub async fn remove_owned_container(&self, project: &Project, id: &str) -> Result<(), DockerError> {
-        match self.container(id).await? {
-            None => Ok(()),
-            Some(held) if held.id.as_deref() == Some(id) && project.owns(labels(&held)) && project.label(labels(&held), Label::Session).is_none() => self.stop_and_remove(id).await,
-            Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(held.id) }.into()),
-        }
-    }
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String, DockerError> { Ok(hex::encode(Hash::hash(&serde_jcs::to_vec(value)?))) }

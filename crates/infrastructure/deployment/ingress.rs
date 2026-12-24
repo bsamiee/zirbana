@@ -85,7 +85,7 @@ impl ContainerScope<'_> {
             if desired.contains(&owned) {
                 names.insert(owned);
             } else {
-                docker.remove_owned_container(project, id).await?;
+                docker.remove_owned(project, id).await?;
             }
         }
         for id in names {
