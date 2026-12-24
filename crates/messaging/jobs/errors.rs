@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use tokio::task::JoinError;
 
+use crate::job::Lease;
 use crate::workflow::Operation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,6 +28,8 @@ pub enum JobsError {
     NonDeterministic { id: String, recorded: Operation, met: Operation },
     #[error("the worker task ended before answering")]
     WorkerStopped { source: Option<Arc<JoinError>> },
+    #[error("the worker stopped before the store confirmed all operations ({} outstanding deliveries)", leases.len())]
+    IncompleteShutdown { leases: Vec<Lease> },
     #[error("the store returned an unexpected reply")]
     UnexpectedReply,
     #[error("this worker's store cannot {operation}")]

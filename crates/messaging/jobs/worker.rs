@@ -7,7 +7,6 @@ use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -15,7 +14,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, oneshot, watch};
-use tokio::task::JoinError;
 use tokio::time;
 use tracing::Instrument;
 
@@ -35,7 +33,7 @@ pub struct Worker {
     slots: watch::Sender<Option<u16>>,
     events: Mutex<Receiver<Result<WorkerEvent, JobsError>>>,
     pub(crate) shutdown: watch::Sender<Option<Shutdown>>,
-    stopped: Shared<BoxFuture<'static, Result<(), Arc<JoinError>>>>,
+    stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
     #[cfg(feature = "postgres")]
     pub(crate) postgres: Option<crate::postgres::Postgres>,
 }
@@ -78,7 +76,7 @@ pub struct Shutdown {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Worker {
-    async fn joined<T>(&self, result: Result<T, JobsError>) -> Result<T, JobsError> { self.stopped.clone().await.map_err(|source| JobsError::WorkerStopped { source: Some(source) }).and(result) }
+    async fn joined<T>(&self, result: Result<T, JobsError>) -> Result<T, JobsError> { self.stopped.clone().await.and(result) }
 
     pub async fn poll(&self, Poll { slots }: Poll) -> Result<WorkerEvent, JobsError> {
         let mut events = self.events.lock().await;

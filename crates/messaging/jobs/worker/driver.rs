@@ -61,7 +61,7 @@ impl Worker {
                             effects.push(Box::pin(async move { Input::StoreResponded { request: kind, result: effect.await } }));
                         }
                         Command::Wait { until } => wake = until,
-                        Command::Exit => return,
+                        Command::Exit(result) => return result,
                     }
                 }
                 input = tokio::select! {
@@ -70,7 +70,7 @@ impl Worker {
                     Some(answered) = effects.next() => answered,
                     message = received.recv() => match message {
                         Some(sent) => sent,
-                        None => return,
+                        None => return Ok(()),
                     },
                     Ok(()) = polls.changed() => Input::Polled(*polls.borrow_and_update()),
                     Ok(_permit) = delivered.reserve(), if !can_deliver => Input::Tick,
@@ -84,7 +84,7 @@ impl Worker {
             slots,
             events: Mutex::new(events),
             shutdown,
-            stopped: AbortOnDropHandle::new(task).map(|joined| joined.map_err(Arc::new)).boxed().shared(),
+            stopped: AbortOnDropHandle::new(task).map(|joined| joined.map_err(|source| JobsError::WorkerStopped { source: Some(Arc::new(source)) }).flatten()).boxed().shared(),
             #[cfg(feature = "postgres")]
             postgres,
         }

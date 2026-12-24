@@ -136,7 +136,7 @@ pub(crate) enum Command {
     Complete { reply: oneshot::Sender<Result<(), JobsError>>, result: Result<(), JobsError> },
     Respond { reply: oneshot::Sender<Result<HandlerResponse, JobsError>>, result: Result<HandlerResponse, JobsError> },
     Wait { until: Option<Instant> },
-    Exit,
+    Exit(Result<(), JobsError>),
 }
 
 // --- [STATE]
@@ -248,8 +248,14 @@ impl WorkerState {
         commands.extend(can_deliver.then(|| self.next_event()).flatten().map(Command::Deliver));
         commands.extend(iter::from_fn(|| self.next_request()).map(Command::Request));
         let cutoff = self.stopping.map(|until| until + self.lease);
-        let is_finished = self.stopping.is_some() && self.events.is_empty() && self.is_idle();
-        commands.push(if is_finished || cutoff.is_some_and(|until| until <= now) { Command::Exit } else { Command::Wait { until: self.next_wake(cutoff) } });
+        commands.push(match cutoff {
+            Some(_) if self.events.is_empty() && self.is_idle() => Command::Exit(Ok(())),
+            Some(until) if until <= now => {
+                let leases = self.held.values().map(|held| held.lease.clone()).collect();
+                Command::Exit(Err(JobsError::IncompleteShutdown { leases }))
+            }
+            _ => Command::Wait { until: self.next_wake(cutoff) },
+        });
         commands
     }
 
