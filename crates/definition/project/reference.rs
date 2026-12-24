@@ -10,9 +10,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::errors::InvalidValue;
-use crate::names::{Domain, Key, Label, Name, Platform, domain_pattern, name_pattern};
-use crate::schema::Annotation;
+use crate::errors::{InvalidValue, led};
+use crate::names::{Domain, Key, Label, NAME, Name, Platform, domain};
+use crate::schema::{Annotation, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -64,14 +64,11 @@ segments! {
         Network(Name), Subnet(IpNet), StaticRoute(IpNet), Peering(Name),
         Instance(Name), Volume(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
     }
-    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel }
+    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Release }
 }
 
 impl fmt::Display for Segment {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", Kind::from(self))?;
-        self.name().map_or(Ok(()), |name| write!(f, ":{name}"))
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", Kind::from(self), led(":", self.name())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
@@ -122,6 +119,10 @@ impl FromStr for Address {
 
 // --- [IDENTITIES]
 
+impl Kind {
+    pub(crate) const fn spans_environments(self) -> bool { matches!(self, Self::App | Self::Environment | Self::Machine) }
+}
+
 macro_rules! field {
     ($type:ty, $field:ident) => {{
         _ = core::mem::offset_of!($type, $field);
@@ -130,9 +131,9 @@ macro_rules! field {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "Typed resource identifier serialized as `<kind>:<name>`.")]
+#[schemars(description = format!("Unique {KIND} name within {}{}. The document writes it as `{KIND}:<name>`.", if KIND.spans_environments() { "the backend" } else { "its environment" }, led(" other than ", reserved(KIND).map(|word| format!("`{word}`")))))]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Annotation::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
-#[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), name_pattern())))]
+#[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), NAME), "maxLength" = KIND.to_string().len() + 64))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
     name: Name,
@@ -197,8 +198,8 @@ macro_rules! identified {
 identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, Instance, Volume, Container, Daemon);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = "DNS zone identifier serialized as `zone:<domain>`.")]
-#[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain_pattern())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
+#[schemars(description = "Domain of the zone. The document writes it as `zone:<domain>`.")]
+#[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
 #[display("zone:{domain}")]
 pub struct ZoneId {
     pub domain: Domain,
@@ -258,8 +259,7 @@ impl From<&ProcessReference> for Address {
 
 // --- [RECORDED_OBJECTS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(default)]
+#[record(Default, PartialOrd, Ord)]
 pub struct ResourceOptions {
     #[schemars(description = "Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -269,7 +269,7 @@ pub struct ResourceOptions {
     pub protect: bool = false,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[record(Default, PartialOrd, Ord)]
 #[serde(try_from = "NativeIdentity", into = "NativeIdentity")]
 pub enum Origin {
     #[default]
@@ -333,6 +333,4 @@ pub const fn reserved(kind: Kind) -> Option<&'static str> {
     }
 }
 
-fn unidentified(kind: Kind, found: impl Into<String>) -> InvalidValue {
-    InvalidValue::new(format!("an identity written `{kind}:` and a name{}", reserved(kind).into_iter().format_with("", |word, write| write(&format_args!(" other than `{word}`")))), found)
-}
+fn unidentified(kind: Kind, found: impl Into<String>) -> InvalidValue { InvalidValue::new(format!("an identity written `{kind}:` and a name{}", led(" other than ", reserved(kind))), found) }

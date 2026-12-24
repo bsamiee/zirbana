@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, OnceCell};
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
-use zirbana::app::process::{Ready, Signal};
+use zirbana::app::process::Signal;
 use zirbana::project::Version;
 use zirbana::quantities::Duration;
 use zirbana_docker::Project;
@@ -149,13 +149,6 @@ impl Run {
     pub fn within(&self, timeout: Option<Duration>) -> Self { Self { timeout: self.timeout.into_iter().chain(timeout).min(), ..self.clone() } }
 
     pub(crate) fn deadline(&self) -> Option<Instant> { self.budget().map(|(_, end)| end) }
-
-    pub(crate) fn readiness_deadline(&self, declared: Option<Duration>) -> Instant {
-        let now = Instant::now();
-        let within = declared.or(self.timeout).unwrap_or_else(Ready::within);
-        let readiness = now.checked_add(within.into()).unwrap_or_else(|| now + core::time::Duration::from(Ready::within()));
-        self.deadline().map_or(readiness, |end| end.min(readiness))
-    }
 
     pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {

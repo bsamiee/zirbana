@@ -25,7 +25,7 @@
             "source": { "node": { "path": "./apps/shop", "env": { "MODE": "standard" } } },
             "resources": {
                 "db": { "postgres": {} },
-                "invoices": { "queue": { "name": "invoices", "from": "db" } },
+                "invoices": { "queue": { "name": "invoices", "database": "db" } },
                 "billing": { "process": "app:billing/process:work" }
             },
             "settings": { "region": "eu", "retries": 3, "beta": false },

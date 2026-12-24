@@ -64,7 +64,7 @@ Local `up` runs the relay for the session. Local `apply` alone leaves cross-data
 
 ## [01]-[OWNERSHIP]
 
-Unnamed queues belong to one app. Named queues have one receiver and any number of senders. The receiver inherits the name and retention. With a choice of databases, pass a resource key or declaration to `database` on `receive` or `from` on the sending queue (`from_` in Python). A receiver without a database gets dedicated storage. A stream owns its history and can specify a publishing database.
+Unnamed queues belong to one app. Named queues have one receiver and any number of senders. The receiver inherits the name and retention. With a choice of databases, pass a resource key or declaration as `database` to `queue`, `receive` or `stream`. A receiver without a database gets dedicated storage. A stream owns its history.
 
 For a queue in the same database, PostgreSQL reuses the waiting job's ID for the same key. Across databases, the relay retries with the same source and delivery identity. The receiver retains receipts through the source's recovery window. A retry with different content requires reconciliation.
 
@@ -72,7 +72,7 @@ For a queue in the same database, PostgreSQL reuses the waiting job's ID for the
 
 Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
 
-[Rust apps](../../crates/messaging/jobs/README.md#011-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
+[Rust apps](../../crates/messaging/jobs/README.md#012-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
 
 Future [delivery work](../ROADMAP.md) extends the PostgreSQL worker.
 

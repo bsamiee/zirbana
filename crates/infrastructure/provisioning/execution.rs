@@ -5,7 +5,7 @@ use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::StreamExt;
-use futures::future::{BoxFuture, join_all};
+use futures::future::{BoxFuture, join, join_all};
 use futures::stream::FuturesUnordered;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -191,16 +191,26 @@ impl<Address: Clone + Ord> Step<'_, Address> {
 
     fn missing(&self, name: &str) -> ChangeError<Address> { self.refused(Fault::Unusable { name: name.to_owned(), source: None }) }
 
+    #[must_use]
+    pub fn incomplete(&self) -> BTreeSet<&Address> {
+        let has_outputs = |earlier: &&Address| self.scheduler.finished.get(earlier).and_then(SetOnce::get).is_none_or(Option::is_some);
+        self.change.after.iter().filter(|earlier| !has_outputs(earlier)).collect()
+    }
+
     pub async fn idle<T>(&mut self, waiting: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
         self.permit = None;
-        let waiting = self.scheduler.stop.run_until_cancelled(waiting);
+        let waited = self.bounded(waiting).await?;
+        self.permit = self.scheduler.place(self.change).await;
+        Ok(waited)
+    }
+
+    pub async fn bounded<T>(&self, work: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
+        let waiting = self.scheduler.stop.run_until_cancelled(work);
         let waited = match self.deadline {
             Some(deadline) => timeout_at(deadline, waiting).await.map_err(|_| "its time limit passed"),
             None => Ok(waiting.await),
         };
-        let waited = waited.and_then(|waited| waited.ok_or("the run stopped")).map_err(|reason| self.refused(Fault::Unfinished(reason.to_owned())))?;
-        self.permit = self.scheduler.place(self.change).await;
-        Ok(waited)
+        waited.and_then(|waited| waited.ok_or("the run stopped")).map_err(|reason| self.refused(Fault::Unfinished(reason.to_owned())))
     }
 
     #[cfg(feature = "suppliers")]
@@ -248,7 +258,9 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
         };
         let perform = async |change: &Change<Address>, work: Work| {
             let waiting = change.needs().into_iter().map(async |needed| scheduler.finished.get(needed)?.wait().await.is_none().then(|| needed.clone()));
-            let needs = join_all(waiting).await.into_iter().flatten().collect::<BTreeSet<_>>();
+            let earlier = change.after.iter().filter_map(|earlier| scheduler.finished.get(earlier)).map(SetOnce::wait);
+            let (needs, _) = join(join_all(waiting), join_all(earlier)).await;
+            let needs = needs.into_iter().flatten().collect::<BTreeSet<_>>();
             needs.is_empty().ok_or(Either::Right(needs))?;
             let (mut step, resumed) = match scheduler.prepare(change, &work).await.map_err(|error| Either::Left(error.into()))? {
                 ControlFlow::Continue(prepared) => prepared,

@@ -5,9 +5,9 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["CloudflareTunnel", "CloudflareZone", "object_storage", "r2", "tunnel", "zone"]
+__all__ = ["Tunnel", "Zone", "object_storage", "r2", "tunnel", "zone"]
 
-class CloudflareTunnel(TypedDict):
+class Tunnel(TypedDict):
     """Publish the route through a Cloudflare tunnel."""
 
     adopt: NotRequired[str]
@@ -23,7 +23,7 @@ class CloudflareTunnel(TypedDict):
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
-class CloudflareZone(TypedDict):
+class Zone(TypedDict):
     account: NotRequired[str]
     """The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain."""
     adopt: NotRequired[str]
@@ -34,7 +34,7 @@ class CloudflareZone(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Zone domain, serialized as `zone:<domain>`."""
+    """Domain of the zone. The document writes it as `zone:<domain>`."""
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
@@ -68,7 +68,7 @@ def zone(domain: str, /, *, account: str | None = None, adopt: str | None = None
     """Cloudflare zone located by exact domain and optional account.
 
     Args:
-        domain: Zone domain, serialized as `zone:<domain>`.
+        domain: Domain of the zone. The document writes it as `zone:<domain>`.
         account: The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.

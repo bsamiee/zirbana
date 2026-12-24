@@ -95,7 +95,7 @@ impl Rollback {
                     let undone = undo_restaged(&rollback_undo, prepared.bound).await;
                     return DeploymentError::cleaned(Err(failed), undone);
                 }
-                if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &claim, prepared.within).await {
+                if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &claim).await {
                     let undone = if ingress_dispatched(&claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };
                     return DeploymentError::cleaned(Err(error), undone);
                 }

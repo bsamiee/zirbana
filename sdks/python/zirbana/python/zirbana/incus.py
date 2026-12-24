@@ -5,22 +5,22 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusMachine", "machine"]
+__all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Machine", "machine"]
 
-type IncusEndpoint = IncusEndpointUnix | IncusEndpointHttps
+type Endpoint = EndpointUnix | EndpointHttps
 
-class IncusEndpointUnix(TypedDict):
+class EndpointUnix(TypedDict):
     unix: str
 
-class IncusEndpointHttps(TypedDict):
+class EndpointHttps(TypedDict):
     https: str
 
-class IncusMachine(TypedDict):
+class Machine(TypedDict):
     """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing."""
 
     cpus: NotRequired[int]
     credential: NotRequired[str]
-    endpoint: IncusEndpoint
+    endpoint: Endpoint
     image: NotRequired[str]
     """The image fingerprint or alias."""
     memoryBytes: NotRequired[int]
@@ -31,7 +31,7 @@ class IncusMachine(TypedDict):
     project: str
     remote: NotRequired[str]
 
-def machine(*, cpus: int | None = None, credential: str | None = None, endpoint: IncusEndpoint, image: str | None = None, memory_bytes: int | None = None, network: str | None = None, pool: str | None = None, profiles: MutableSequence[str] | tuple[str, ...] | None = None, project: str, remote: str | None = None) -> zirbana.CapacityIncusMachine:
+def machine(*, cpus: int | None = None, credential: str | None = None, endpoint: Endpoint, image: str | None = None, memory_bytes: int | None = None, network: str | None = None, pool: str | None = None, profiles: MutableSequence[str] | tuple[str, ...] | None = None, project: str, remote: str | None = None) -> zirbana.CapacityIncusMachine:
     """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing.
 
     Args:

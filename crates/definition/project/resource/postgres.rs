@@ -4,16 +4,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use schemars::{JsonSchema, json_schema};
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, de};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
+use serde_with::DeserializeAs;
 
-use crate::decoding::schema_as;
-use crate::errors::InvalidValue;
+use crate::decoding::Either;
 use crate::names::Folder;
 use crate::quantities::Duration;
 use crate::reference::ResourceOptions;
+use crate::schema::{record, words};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -21,49 +20,41 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(NonZero::new(3).unwrap());
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default)]
 #[schemars(description = "PostgreSQL database with its own connection settings, schema, and limits.")]
-#[serde(deny_unknown_fields)]
 pub struct Postgres {
     #[schemars(description = "PostgreSQL extensions to install. List each extension once.")]
-    #[serde(default, deserialize_with = "extensions", skip_serializing_if = "BTreeSet::is_empty")]
-    pub extensions: BTreeSet<Extension>,
+    #[serde(deserialize_with = "extensions", skip_serializing_if = "BTreeSet::is_empty")]
+    pub extensions: BTreeSet<Extension> = BTreeSet::new(),
     #[schemars(description = "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.")]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Setting> = BTreeMap::new(),
-    #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.")]
-    #[serde_as(as = "Option<FolderOrStructure>")]
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub structure: Option<Structure>,
+    #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.", with = "Option<Either<Folder, Structure>>")]
+    #[serde_as(deserialize_as = "Option<FolderOrStructure>")]
+    pub structure: Option<Structure> = None,
     #[schemars(description = "Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub queries: Option<Folder> = None,
     #[schemars(description = "Limits for this database's use of its PostgreSQL server.")]
-    #[serde(default, skip_serializing_if = "super::is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub limits: Limits = Limits { .. },
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[record(Default, Copy, PartialOrd, Ord)]
 #[schemars(rename = "PostgresLimits", description = "Connection and temporary disk space limits for one PostgreSQL database.")]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
     #[schemars(description = "Extra direct connections reserved beyond one per app replica. Defaults to one.")]
     pub reserved_connections: u32 = 1,
     #[schemars(description = "Percentage of free disk space available for temporary query files, divided among sessions. By default, all databases share half of the \
-        free space.")]
-    #[schemars(range(max = 100))]
-    #[serde(deserialize_with = "percent", skip_serializing_if = "Option::is_none")]
+        free space.", range(max = 100))]
+    #[serde(deserialize_with = "percent")]
     pub temp_file_percent: Option<NonZero<u8>> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[record(PartialOrd, Ord)]
 #[schemars(description = "An extension name from the server catalog, optionally pinned to a PostgreSQL extension version.")]
-#[serde(untagged, deny_unknown_fields)]
+#[serde(untagged)]
 pub enum Extension {
     Name(String),
     Version { name: String, version: String },
@@ -94,55 +85,25 @@ impl fmt::Display for Extension {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.name()) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[record(PartialOrd, Ord, derive_more::Display)]
 #[schemars(rename = "SettingValue", description = "Text, a whole number or a boolean.")]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected text, a whole number or a boolean")]
 pub enum Setting {
     Text(String),
     Integer(i64),
     Boolean(bool),
 }
 
-impl Setting {
-    pub(crate) fn text(value: &str) -> Result<Self, InvalidValue> {
-        (!value.contains('\0')).then(|| Self::Text(value.to_owned())).ok_or_else(|| InvalidValue::new("text with no NUL character", value))
-    }
-}
-
-impl<'de> Deserialize<'de> for Setting {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        UntaggedEnumVisitor::new()
-            .expecting("text, a whole number or a boolean")
-            .string(|text| Self::text(text).map_err(de::Error::custom))
-            .i64(|number| Ok(Self::Integer(number)))
-            .bool(|flag| Ok(Self::Boolean(flag)))
-            .deserialize(deserializer)
-    }
-}
-
-impl fmt::Display for Setting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Text(value) => f.write_str(value),
-            Self::Integer(value) => write!(f, "{value}"),
-            Self::Boolean(value) => write!(f, "{value}"),
-        }
-    }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[record(PartialOrd, Ord)]
 #[schemars(description = "SQL schema directory and reconciliation options.")]
-#[serde(deny_unknown_fields)]
 pub struct Structure {
     #[schemars(description = "SQL directory relative to the application source.")]
     pub folder: Folder,
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
-    #[serde(default)]
-    pub allow: BTreeSet<SchemaRisk>,
+    pub allow: BTreeSet<SchemaRisk> = BTreeSet::new(),
     #[schemars(description = "Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds.")]
-    #[serde(rename = "lockTimeout", default = "lock_timeout", skip_serializing_if = "is_default_lock_timeout")]
-    pub lock_timeout: Duration = LOCK_TIMEOUT,
+    #[serde(default = "lock_timeout", skip_serializing_if = "is_default_timeout")]
+    pub lock_timeout: Duration,
 }
 
 struct FolderOrStructure;
@@ -152,22 +113,13 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Structure, D::Error> {
         UntaggedEnumVisitor::new()
             .expecting("a folder of SQL, or `{ folder, allow, lockTimeout }`")
-            .string(|word| Folder::try_new(word.into()).map(|folder| Structure { folder, allow: BTreeSet::new(), .. }).map_err(de::Error::custom))
+            .string(|word| Folder::try_new(word.into()).map(|folder| Structure { folder, allow: BTreeSet::new(), lock_timeout: LOCK_TIMEOUT }).map_err(de::Error::custom))
             .map(|options| options.deserialize())
             .deserialize(deserializer)
     }
 }
 
-schema_as! {
-    FolderOrStructure as Structure => |generator| {
-        let (folder, structure) = (generator.subschema_for::<Folder>(), generator.subschema_for::<Structure>());
-        json_schema!({ "anyOf": [folder, structure] })
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, strum::AsRefStr, strum::Display)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
+#[words]
 pub enum SchemaRisk {
     DropSchema,
     DropTable,
@@ -208,16 +160,10 @@ pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Ite
 
 fn extensions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<Extension>, D::Error> {
     let extensions = Vec::<Extension>::deserialize(deserializer)?;
-    let mut names = BTreeSet::new();
-    extensions.iter().try_for_each(|extension| {
-        let reason = match (extension.name(), extension.version()) {
-            (name, _) if name.is_empty() || name.contains('\0') => Some("extension name cannot be empty or contain NUL".to_owned()),
-            (name, Some(version)) if version.is_empty() || version.contains('\0') => Some(format!("extension `{name}` version cannot be empty or contain NUL")),
-            (name, _) if !names.insert(name) => Some(format!("extension {name} is named more than once")),
-            _ => None,
-        };
-        reason.map_or(Ok(()), |message| Err(<D::Error as de::Error>::custom(message)))
-    })?;
+    let unnamed =
+        extensions.iter().any(|extension| extension.name().is_empty() || extension.version().is_some_and(str::is_empty)).then(|| "an extension's name and version cannot be empty".to_owned());
+    let twice = extensions.iter().map(Extension::name).duplicates().next().map(|name| format!("extension {name} is named more than once"));
+    unnamed.or(twice).map_or(Ok(()), |reason| Err(de::Error::custom(reason)))?;
     Ok(extensions.into_iter().collect())
 }
 
@@ -228,6 +174,8 @@ fn percent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<NonZero<
     }
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
+
 const fn lock_timeout() -> Duration { LOCK_TIMEOUT }
 
-fn is_default_lock_timeout(timeout: &Duration) -> bool { *timeout == LOCK_TIMEOUT }
+fn is_default_timeout(timeout: &Duration) -> bool { *timeout == LOCK_TIMEOUT }

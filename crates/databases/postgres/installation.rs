@@ -34,9 +34,9 @@ impl Requirement {
         match extension {
             "pg_cron" => Some(Self::Worker("cron.database_name")),
             "pg_net" => Some(Self::Worker("pg_net.database_name")),
-            "pg_hint_plan" | "pg_ivm" | "pg_squeeze" | "pg_stat_statements" | "pg_textsearch" | "pg_tle" | "pgactive" | "pgaudit" | "vchord" => Some(Self::Preload),
+            "pg_hint_plan" | "pg_ivm" | "pg_stat_statements" | "pg_textsearch" | "pg_tle" | "pgactive" | "pgaudit" | "vchord" => Some(Self::Preload),
             "h3" | "h3_postgis" | "pgrouting" | "pointcloud" | "pointcloud_postgis" | "postgis" | "postgis_raster" | "postgis_sfcgal" | "postgis_topology" => Some(Self::Spatial),
-            "timescaledb" => Some(Self::Unavailable),
+            "pg_repack" | "pg_squeeze" | "timescaledb" => Some(Self::Unavailable),
             _ => None,
         }
     }
@@ -94,7 +94,7 @@ impl Installation {
 
     pub fn parameters(&self, settings: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, InvalidSettings> {
         let setting = |name: &str| settings.get(name).map(|value| value.trim_ascii());
-        let (active, squeeze) = (self.libraries.contains("pgactive"), self.libraries.contains("pg_squeeze"));
+        let active = self.libraries.contains("pgactive");
         let owned = self.databases.iter().filter_map(|(key, database)| {
             let configured = settings.get(key).filter(|configured| *configured != database)?;
             Some(InvalidSetting { name: key.clone(), reason: format!("names {configured}, but the extension belongs to {database}") })
@@ -102,9 +102,8 @@ impl Installation {
         let replication = [
             (active && setting("wal_level").is_some_and(|wal| !wal.eq_ignore_ascii_case("logical"))).then_some(("wal_level", "must be `logical` for pgactive")),
             (active && setting("track_commit_timestamp").is_some_and(|enabled| !is_on(enabled))).then_some(("track_commit_timestamp", "must be `on` for pgactive")),
-            (squeeze && !active && setting("wal_level").is_some_and(|wal| wal.eq_ignore_ascii_case("minimal"))).then_some(("wal_level", "must be `replica` or `logical` for pg_squeeze")),
         ];
-        let decoders = [(active, "pgactive"), (squeeze, "pg_squeeze")].into_iter().filter_map(|(loaded, library)| loaded.then_some(library)).collect_vec();
+        let decoders = active.then_some("pgactive").into_iter().collect_vec();
         let loaded = [("output_plugin_libraries", "pgoutput,test_decoding", decoders), ("shared_preload_libraries", "", self.libraries.iter().map(String::as_str).collect())];
         let loaded = loaded.into_iter().filter(|(.., added)| !added.is_empty()).map(|(name, supplied, added)| (name, setting(name).unwrap_or(supplied), added)).collect_vec();
         let quoted = loaded.iter().filter(|(_, listed, _)| listed.contains('"')).map(|(name, ..)| (*name, "must list library names without quotes when an extension adds its own"));

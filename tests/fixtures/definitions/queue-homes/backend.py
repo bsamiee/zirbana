@@ -3,7 +3,7 @@
 from zirbana import app, aws, azure, backend, cloudflare, environment, instance, local, machine, node, place, postgres, queue, receive, route
 
 orders = postgres()
-invoices = queue("invoices", from_=orders)
+invoices = queue("invoices", database=orders)
 ledger = postgres(structure="./sql/ledger", extensions=["btree_gin", {"name": "vector", "version": "0.8.7"}], settings={"jit": False, "statement_timeout": "2s", "work_mem": 4096})
 warehouse = postgres(structure="./sql/warehouse")
 billing = app(

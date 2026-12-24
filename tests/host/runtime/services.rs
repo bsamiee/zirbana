@@ -25,7 +25,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use zirbana::app::process::Ready;
+use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
+use zirbana::reference::Kind;
 use zirbana_deployment::DeploymentError;
 use zirbana_docker::DockerError;
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
@@ -194,8 +196,9 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
     command(&case, ServiceKind::Cache, &["chmod", str::from_utf8(&mode)?.trim(), directory], None).await?;
     assert_matches!(
         unsaved,
-        Some(DeploymentError::Valkey(ValkeyError::Command { user: login, command: "ACL SAVE", source }))
-            if login == "default" && source.code() == Some("ERR"),
+        Some(DeploymentError::At { subject: Subject::Declared(instance), source })
+            if instance.kind() == Kind::Instance
+                && matches!(source.as_ref(), DeploymentError::Valkey(ValkeyError::Command { user: login, command: "ACL SAVE", source }) if login == "default" && source.code() == Some("ERR")),
         "deployment attributes only the failed native ACL SAVE after the retirement",
     );
     assert!(!logged(port, peer, peer_password).await?, "the in-memory retirement already took effect");

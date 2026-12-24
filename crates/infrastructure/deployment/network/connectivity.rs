@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bollard::models::PortBinding;
 use ipnet::IpNet;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use zirbana::app::process::Ready;
@@ -47,7 +47,7 @@ pub(crate) struct Paths<'deployment> {
     pub environment: &'deployment Environment,
     pub placement: &'deployment Placement,
     pub routes: &'deployment Routes,
-    pub interfaces: &'deployment BTreeMap<Name, Result<Vec<Interface>, Arc<MachineError>>>,
+    pub interfaces: BTreeMap<&'deployment Name, &'deployment Result<Vec<Interface>, Arc<MachineError>>>,
     pub attachments: &'deployment BTreeMap<Name, NetworkAttachment>,
     pub peerings: &'deployment BTreeSet<(Name, Name)>,
 }
@@ -59,11 +59,6 @@ pub(crate) struct Publications {
 }
 
 type Candidates = BTreeMap<Name, Vec<(IpAddr, Vec<SocketAddr>)>>;
-
-pub(crate) struct Bindings {
-    pub values: BTreeMap<Id<{ Kind::App }>, Vec<(VariableName, SecretString)>>,
-    pub refused: Vec<(Id<{ Kind::App }>, DeploymentError)>,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathError {
@@ -222,52 +217,38 @@ impl Connectivity {
     pub(crate) async fn values(
         &self,
         (machine, docker, project): (&Id<{ Kind::Machine }>, &Docker, &Project),
-        (document, placement): (&Document, &Placement),
-        (record, hosted): (&Record, &BTreeMap<Name, HostedEndpoint>),
-        ready: &BTreeSet<Name>,
+        (document, placement, app): (&Document, &Placement, &App),
+        (record, hosted): (&Record, &BTreeMap<&Name, &HostedEndpoint>),
         secrets: &BTreeMap<String, SecretString>,
         bound: NonZero<usize>,
-    ) -> Bindings {
-        let assigned = placement.processes.iter().filter(|run| run.on.iter().any(|(host, _)| host == machine)).map(|run| &run.process.app).collect::<BTreeSet<_>>();
+    ) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> {
         let proxy = placement.resources.instances.iter().find_map(|instance| match &instance.placed.hosting {
             Hosting::Machine { on, .. } if on == machine && instance.category == ServiceKind::ReverseProxy => Some(instance.name()),
             _ => None,
         });
         let mut stored = serving(record);
         for (name, endpoint) in hosted {
-            if let Some(service) = stored.get_mut(name) {
+            if let Some(service) = stored.get_mut(*name) {
                 service.endpoint = ServiceEndpoint::Hosted(endpoint);
             }
         }
         let resolver = zirbana_placement::connection::Bindings::new(&self.instances);
-        let requested = document.apps.iter().filter(|app| assigned.contains(&app.id)).map(|app| (app, self.candidates(machine, (&resolver, app), &stored, ready))).collect::<Vec<_>>();
-        let endpoints = requested.iter().filter_map(|(_, request)| request.as_ref().ok()).flat_map(BTreeMap::values).flatten().flat_map(|(_, endpoints)| endpoints).copied().collect::<BTreeSet<_>>();
-        let measured = async {
-            if endpoints.is_empty() {
-                return Ok(BTreeMap::new());
-            }
-            crate::application::ready_bridge(docker, project).await?;
-            let window = core::time::Duration::from(Ready::within());
-            Ok::<_, DeploymentError>(docker.reachable(project, &endpoints, bound, window).await?.into_iter().filter_map(|(endpoint, outcome)| Some((endpoint, Arc::new(outcome.err()?)))).collect())
-        }
-        .await
-        .map_err(|source| Arc::new(PathError::Probe { machine: machine.clone(), source: Box::new(source) }));
+        let candidates = self.candidates(machine, (&resolver, app), &stored)?;
+        let endpoints = candidates.values().flatten().flat_map(|(_, endpoints)| endpoints).copied().collect::<BTreeSet<_>>();
+        let failed = if endpoints.is_empty() {
+            BTreeMap::new()
+        } else {
+            let reached = docker.reachable(project, &endpoints, bound, Ready::within().into()).await;
+            let reached = reached.map_err(|source| Arc::new(PathError::Probe { machine: machine.clone(), source: Box::new(source.into()) }))?;
+            reached.into_iter().filter_map(|(endpoint, outcome)| Some((endpoint, Arc::new(outcome.err()?)))).collect()
+        };
+        let hosts = candidates.into_iter().map(|(service, candidates)| self.reached(machine, service, candidates, &failed)).collect::<Result<_, _>>()?;
         let single = placement.runs_on(machine).filter(|(_, copies)| *copies == NonZero::<usize>::MIN);
         let names = hostnames(project, single.map(|(run, copies)| (&run.process, Some(copies))));
-        let (values, refused) = requested.into_iter().partition_map(|(app, requested)| {
-            let determined = requested.and_then(|candidates| {
-                let hosts = candidates.into_iter().map(|(service, candidates)| self.reached(machine, service, candidates, measured.as_ref().map_err(Arc::clone)?)).collect::<Result<_, _>>()?;
-                let bindings = resolver.connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)?;
-                let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
-                let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
-                Ok(bindings.into_iter().chain(settings).collect())
-            });
-            match determined {
-                Ok(values) => Either::Left((app.id.clone(), values)),
-                Err(error) => Either::Right((app.id.clone(), error)),
-            }
-        });
-        Bindings { values, refused }
+        let bindings = resolver.connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)?;
+        let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
+        let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
+        Ok(bindings.into_iter().chain(settings).collect())
     }
 
     fn candidates(
@@ -275,7 +256,6 @@ impl Connectivity {
         machine: &Id<{ Kind::Machine }>,
         (resolver, app): (&zirbana_placement::connection::Bindings<'_, InstancePlacement>, &App),
         stored: &BTreeMap<Name, Serving<'_>>,
-        ready: &BTreeSet<Name>,
     ) -> Result<Candidates, DeploymentError> {
         let mut hosts = BTreeMap::new();
         for (_, _, binding) in resolver.resolve(app) {
@@ -294,7 +274,6 @@ impl Connectivity {
             }
             let missing = || Arc::new(PathError::Missing { source_machine: machine.clone(), destination: target.clone() });
             let link = self.links.get(&(machine.clone(), target.clone())).ok_or_else(missing)?.as_ref().map_err(Arc::clone)?;
-            ready.contains(target.name()).ok_or_else(|| Arc::new(PathError::Unavailable { machine: target.clone() }))?;
             let Some(ServiceEndpoint::Machine(published)) = endpoint else { return Err(unrecorded().into()) };
             let published = ports(engine).iter().map(|&port| published.get(&port).copied().ok_or_else(|| PlanError::unpublished(service, &[port])));
             let published = published.collect::<Result<Vec<_>, _>>()?;

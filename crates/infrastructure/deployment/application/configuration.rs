@@ -26,7 +26,7 @@ use crate::services::serving;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Configuration {
     pub(crate) variables: BTreeMap<VariableName, String>,
     pub(crate) site: Option<Vec<u8>>,

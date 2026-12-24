@@ -232,7 +232,7 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
         "{verb} machine observations and scheduled demand",
     );
 
-    let mut machines = plan.missing.iter().flat_map(|reason| reason.split_ascii_whitespace().map(|word| word.trim_matches('`')).filter(|word| word.starts_with("machine:"))).collect::<Vec<_>>();
+    let mut machines = plan.missing.iter().filter_map(|reason| reason.strip_prefix('`')?.split_once("`: ")).map(|(owner, _)| owner).filter(|owner| owner.starts_with("machine:")).collect::<Vec<_>>();
     machines.sort_unstable();
     assert_eq!(machines, ["machine:aws", "machine:azure", "machine:edge", "machine:google", "machine:vps", "machine:web"], "{verb} identifies every machine affected by unavailable credentials");
     assert!(plan.missing.iter().any(|reason| reason.contains("DOPPLER_TOKEN") && reason.contains("production")), "{verb} identifies the environment's secret store credential");
@@ -295,10 +295,10 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
     assert_eq!(
         missing,
         [
-            "DOPPLER_TOKEN for Doppler project tools, config production",
-            "credential `RECOVERY_R2_ACCESS_KEY_ID` with `RECOVERY_R2_SECRET_ACCESS_KEY` with `RECOVERY_R2_ENDPOINT` required by `environment:production` could not be read",
-            "credential `STATE_R2_ACCESS_KEY_ID` with `STATE_R2_SECRET_ACCESS_KEY` with `STATE_R2_ENDPOINT` required by the backend could not be read",
-            "secret `ZIRBANA_ROOT_KEY` required by the backend could not be read",
+            "`environment:production`: credential `RECOVERY_R2_ACCESS_KEY_ID` with `RECOVERY_R2_SECRET_ACCESS_KEY` with `RECOVERY_R2_ENDPOINT` could not be read",
+            "the backend: credential `STATE_R2_ACCESS_KEY_ID` with `STATE_R2_SECRET_ACCESS_KEY` with `STATE_R2_ENDPOINT` could not be read",
+            "the backend: needs DOPPLER_TOKEN for Doppler project tools, config production",
+            "the backend: secret `ZIRBANA_ROOT_KEY` could not be read",
         ],
         "deployment state and recovery storage retain separate owners and input names",
     );

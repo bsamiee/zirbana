@@ -1,29 +1,25 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
 use crate::names::VariableName;
 use crate::reference::{Origin, ResourceOptions};
+use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "CloudflareTunnel", description = "Publish the route through a Cloudflare tunnel.")]
+#[record(Default)]
+#[schemars(rename = "cloudflare.Tunnel", description = "Publish the route through a Cloudflare tunnel.")]
 pub struct Tunnel {
     #[schemars(description = "Enable Cloudflare caching where the origin's response permits it.")]
-    #[serde(default)]
-    pub cache: bool,
+    pub cache: bool = false,
     #[schemars(description = "Credential prefix for the account managing this tunnel.")]
-    pub credential: Option<VariableName>,
+    pub credential: Option<VariableName> = None,
     #[serde(flatten)]
     pub origin: Origin,
     #[serde(flatten)]
     pub options: ResourceOptions,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "Cloudflare")]
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "cloudflare.Zone")]
 pub struct Zone {
     #[schemars(description = "The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.")]
-    pub account: Option<String>,
+    pub account: Option<String> = None,
 }

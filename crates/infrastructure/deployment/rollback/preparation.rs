@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::ContainerInspectResponse;
@@ -7,7 +6,6 @@ use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana::app::process::Ready;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Segment;
@@ -35,7 +33,6 @@ pub(super) struct Preparation {
     pub(super) identity: DeploymentIdentity,
     pub(super) project: Project,
     pub(super) engines: BTreeMap<Name, Docker>,
-    pub(super) within: Duration,
     pub(super) bound: NonZero<usize>,
 }
 
@@ -106,12 +103,12 @@ pub(super) async fn prepare(
         return Err(RestoreError::UnresolvedEffects(Box::new(id.clone())).into());
     }
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| match (&id.target, id.action, entry.outcome()) {
-        (OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }, _, None) => id.revision != revision,
-        (OperationTarget::Ingress(_), OperationAction::Publish | OperationAction::Drain, Some(OperationOutcome::Rejected { .. })) => id.revision == revision,
+        (OperationTarget::Ingress { .. } | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }, _, None) => id.revision != revision,
+        (OperationTarget::Ingress { .. }, OperationAction::Publish, Some(OperationOutcome::Rejected { .. })) => id.revision == revision,
         _ => false,
     }) {
         let machine = match &id.target {
-            OperationTarget::Ingress(owner) => owner.name(),
+            OperationTarget::Ingress { machine, .. } => machine.name(),
             _ => environment,
         };
         let reason = if id.revision == revision { format!("{} was rejected and cannot complete rollback", id.target) } else { format!("{} requires repair before rollback", id.target) };
@@ -150,7 +147,7 @@ pub(super) async fn prepare(
     })
     .await?;
     let changes = changes.into_iter().filter(|change| change.current.is_some() || change.retained.is_some()).collect();
-    let prepared = Preparation { storage, identity, project: operator.project, engines, within: document.timeout.unwrap_or_else(Ready::within).into(), bound };
+    let prepared = Preparation { storage, identity, project: operator.project, engines, bound };
     Ok((Rollback { backend, environment: environment.clone(), current, active, ingress, target, revision, basis, changes, completed: false }, Some(prepared)))
 }
 

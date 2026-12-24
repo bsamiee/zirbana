@@ -1,61 +1,69 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
+use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
+use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AwsEc2", description = "An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing.")]
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "aws.Ec2", description = "An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing.")]
 pub struct Ec2 {
     #[schemars(description = "The EC2 instance type, such as `c8g.large`.")]
     pub instance_type: String,
     #[schemars(description = "The AWS region.")]
     pub region: String,
     #[schemars(description = "An Availability Zone in that region. Omit it to discover all zone offerings.")]
-    pub zone: Option<String>,
+    pub zone: Option<String> = None,
     #[schemars(description = "The Amazon Machine Image to launch.")]
-    pub ami: Option<String>,
+    pub ami: Option<String> = None,
     #[schemars(description = "An existing subnet ID. Omit when a declared subnet assigns this machine.")]
-    pub subnet: Option<String>,
-    #[serde(default)]
-    pub security_groups: Vec<String>,
-    pub ssh_key: Option<String>,
+    pub subnet: Option<String> = None,
+    pub security_groups: Vec<String> = Vec::new(),
+    pub ssh_key: Option<String> = None,
     #[schemars(description = "Assign a public IPv4 address. Omit to inherit the subnet setting.")]
-    pub public_ip: Option<bool>,
+    pub public_ip: Option<bool> = None,
     #[schemars(description = "Credential variable prefix for the AWS account.")]
-    pub credential: Option<VariableName>,
+    pub credential: Option<VariableName> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "AwsRds", description = "Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable.")]
+impl Ec2 {
+    pub(crate) fn offering(&self) -> Offering<'_> {
+        Offering {
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() } },
+            launches: self.ami.is_some(),
+            login: Login::Stated,
+            unattached: self.subnet.is_none(),
+            private: self.public_ip == Some(false),
+            options: &[AssetOption::Device, AssetOption::Interface],
+            ..
+        }
+    }
+}
+
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "aws.Rds", description = "Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable.")]
 pub struct Rds {
     #[schemars(description = "The AWS region.")]
     pub region: String,
     #[schemars(description = "The RDS database instance class.")]
     pub class: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub credential: Option<VariableName>,
+    pub credential: Option<VariableName> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "AwsS3")]
+#[record]
+#[schemars(rename = "aws.S3")]
 pub struct S3 {
     pub bucket: String,
     #[schemars(description = "AWS region. When omitted the AWS SDK resolves the region.")]
-    pub region: Option<String>,
+    pub region: Option<String> = None,
     #[schemars(description = "Prefix for this bucket's AWS credentials.")]
     pub credential: Option<VariableName> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "Aws")]
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "aws.Zone")]
 pub struct Zone {
     #[schemars(description = "The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.")]
-    pub region: Option<String>,
+    pub region: Option<String> = None,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

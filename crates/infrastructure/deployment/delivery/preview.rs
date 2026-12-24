@@ -138,7 +138,7 @@ pub(crate) async fn apply_preview(
         let id = resumed.filter(|id| state.journal().get(id).is_some_and(|prior| prior.receipts().contains(&receipt))).unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
         let applied = Box::pin(Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
-        if applied.failures.is_empty() {
+        if applied.outcome.failures.is_empty() {
             claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?;
         }
         Ok(applied)

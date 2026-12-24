@@ -1,14 +1,10 @@
 use core::num::NonZero;
 use core::task::Poll;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use petgraph::algo::toposort;
-use petgraph::graph::DiGraph;
 use serde_json::Value;
-use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::{AddressFamily, Asset, Capacity, DiskPlacement, DiskSlot, DiskSnapshot, Machine, ProviderScope, SnapshotSource};
@@ -19,14 +15,13 @@ use zirbana_compute::addresses::{self, Address};
 use zirbana_compute::disks::{self, Disk, Placement, Snapshot};
 use zirbana_compute::images::Image;
 use zirbana_compute::machines::{self, PowerState};
-use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::compute::{ComputeAccount, placement};
 use crate::accounts::{Accounts, AssetDetails};
 use crate::journal::{self, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::machines::servers::located;
 use crate::provisioning::{Provisioning, Steps, allocation, refused, submission};
-use crate::remote::server::located;
 use crate::state::{self, Claim};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -347,6 +342,14 @@ impl<'definition> AssetWork<'definition> {
         (observed.observed.power == PowerState::Stopped).then_some(observed).ok_or_else(|| self.refuse(reason))
     }
 
+    fn stands(&self, found: &Observation<AssetDetails>, state: &state::Snapshot) -> bool {
+        let is_open = state.journal().unsettled().any(|(id, _)| id.target == self.target());
+        let is_free = self.asset.attachment().is_some() || found.observed.attachments().is_empty() || self.writer(state).is_none();
+        let is_held = allocation(state, &self.target()).ok().flatten().is_some_and(|held| self.marks().is_ok_and(|marks| found.is_owned_by(held.owner) || !marks && found.owner.is_none()));
+        let is_placed = self.holder.as_ref().is_none_or(|holder| matches!(self.asset, Asset::Address(_)) || found.observed.attachments().is_empty() || self.is_attached(found, &holder.identity.id));
+        !is_open && is_free && is_held && is_placed && self.is_grown(found)
+    }
+
     async fn look(&self, state: &state::Snapshot) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let held = allocation(state, &self.target())?;
         let found = self.read(held.as_ref().map(crate::provisioning::Allocation::lookup)).await?;
@@ -379,85 +382,39 @@ pub(crate) async fn observe(
     assets.map(async |asset| (asset.address(), async { AssetWork::open(asset, environment, accounts, state).await?.look(state).await }.await)).buffered(bound.get()).collect().await
 }
 
-pub(crate) async fn prepare(
-    environment: &Environment,
-    accounts: &Accounts,
-    planned: &[(reference::Address, Option<Observation<AssetDetails>>)],
-    revision: Revision,
-    claim: &Claim,
-    (bound, deadline): (NonZero<usize>, Instant),
-) -> Result<(), DeploymentError> {
-    let mut observed = observe(environment, accounts, &claim.state(), bound).await.into_iter().collect::<BTreeMap<_, _>>();
-    let planned = planned.iter().map(|(key, observation)| (key, observation)).collect::<BTreeMap<_, _>>();
-    let run = Provisioning { claim, revision, deadline: Some(deadline) };
-    let (mut prepared, mut failures) = (BTreeSet::new(), Vec::new());
-    for asset in ordered(environment)? {
-        let key = asset.address();
-        if asset.dependency().is_some_and(|source| !prepared.contains(&source)) {
-            continue;
-        }
-        let preparing = async {
-            let seen = observed.remove(&key).transpose()?;
-            (seen.as_ref() == planned.get(&key).copied()).ok_or_else(|| refused(&asset.into(), "changed after planning"))?;
-            let work = AssetWork::open(asset, environment, accounts, &run.state()).await?;
-            let Some(ready) = work.ensure(&run).await? else { return Ok(()) };
-            let Some(found) = work.move_from(ready, &run).await? else { return Ok(()) };
-            if work.size().is_some() && matches!(found.observed, AssetDetails::Disk(Disk { bytes: None, .. })) {
-                return Err(work.refuse("the provider did not report the recorded disk's capacity"));
-            }
-            if !work.is_grown(&found) || run.state().journal().unsettled_for(&work.target(), OperationAction::Grow).is_some() {
-                work.grow(&run).await?;
-            }
-            Ok(())
-        };
-        match preparing.await {
-            Ok(()) => _ = prepared.insert(key),
-            Err(error @ DeploymentError::Store(_)) => return Err(error),
-            Err(error) => failures.push(error.at(asset.address())),
-        }
+pub(crate) async fn acquire(asset: Asset<'_>, environment: &Environment, accounts: &Accounts, planned: Option<&Observation<AssetDetails>>, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
+    let work = AssetWork::open(asset, environment, accounts, &run.state()).await?;
+    if planned.is_some_and(|found| work.stands(found, &run.state())) {
+        return Ok(());
     }
-    DeploymentError::all(failures)
+    let ready = work.ensure(run).await?.ok_or_else(|| work.refuse("is not ready"))?;
+    let moves_later = matches!(asset, Asset::Address(_)) && asset.attachment().is_some();
+    let found = if moves_later { ready } else { work.move_from(ready, run).await?.ok_or_else(|| work.refuse("is still attached to its former machine"))? };
+    if work.size().is_some() && matches!(found.observed, AssetDetails::Disk(Disk { bytes: None, .. })) {
+        return Err(work.refuse("the provider did not report the recorded disk's capacity"));
+    }
+    if !work.is_grown(&found) || run.state().journal().unsettled_for(&work.target(), OperationAction::Grow).is_some() {
+        work.grow(run).await?;
+    }
+    Ok(())
 }
 
-fn ordered(environment: &Environment) -> Result<Vec<Asset<'_>>, DeploymentError> {
-    let mut graph = DiGraph::new();
-    let nodes = environment.assets().map(|asset| (asset.address(), graph.add_node(asset))).collect::<BTreeMap<_, _>>();
-    for &node in nodes.values() {
-        if let Some(source) = graph[node].dependency() {
-            let source = nodes.get(&source).ok_or_else(|| refused(&graph[node].into(), format!("requires missing {source}")))?;
-            graph.add_edge(*source, node, ());
-        }
+pub(crate) async fn attach(asset: Asset<'_>, environment: &Environment, accounts: &Accounts, planned: Option<&Observation<AssetDetails>>, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
+    let work = AssetWork::open(asset, environment, accounts, &run.state()).await?;
+    let (machine, action) = (work.target_machine(), work.attaches()?);
+    accepts(work.location(), &machine.capacity, asset, None).ok_or_else(|| work.refuse("the asset and its attachment target have incompatible provider locations"))?;
+    let holder = work.holder.as_ref().ok_or_else(|| work.refuse("the attachment target has no verified provider allocation"))?;
+    let state = run.state();
+    let journal = state.journal();
+    let is_recorded = |id: &OperationId, entry: &journal::Operation| id.action == action && entry.outcome() == Some(&OperationOutcome::Applied) && entry.machine() == Some(&machine.id);
+    let is_settled = journal.latest_where(&work.target(), is_recorded).is_some() && journal.unsettled().all(|(id, _)| id.target != work.target());
+    if is_settled && planned.is_some_and(|found| work.is_attached(found, &holder.identity.id)) {
+        return Ok(false);
     }
-    let order = toposort(&graph, None).map_err(|cycle| refused(&graph[cycle.node_id()].into(), "is part of a provider asset dependency cycle"))?;
-    Ok(order.into_iter().map(|node| graph[node]).collect())
-}
-
-pub(crate) async fn reconcile_machine(
-    environment: &Environment,
-    machine: &Machine,
-    instance: &Observation<machines::Machine>,
-    accounts: &Accounts,
-    claim: &Claim,
-    (revision, deadline): (Revision, Instant),
-) -> Result<bool, DeploymentError> {
-    let run = Provisioning { claim, revision, deadline: Some(deadline) };
-    let mut assigned = false;
-    for asset in environment.assets().filter(|asset| asset.attachment() == Some(&machine.id)) {
-        let work = AssetWork::open(asset, environment, accounts, &run.state()).await?;
-        accepts(work.location(), &machine.capacity, asset, None).ok_or_else(|| work.refuse("the asset and its attachment target have incompatible provider locations"))?;
-        let found = work.look(&run.state()).await?.ok_or_else(|| work.refuse("the requested attachment has no observed asset"))?;
-        let holder = work.holder.as_ref().filter(|holder| work.is_same(&holder.identity.immutable, &instance.identity.immutable));
-        let holder = holder.ok_or_else(|| work.refuse("the attachment target has no verified provider allocation"))?;
-        let (target, action, needed) = (work.target(), work.attaches()?, !work.is_attached(&found, &holder.identity.id));
-        let state = run.state();
-        let journal = state.journal();
-        let attached = journal.latest_where(&target, |id, entry| id.action == action && entry.outcome() == Some(&OperationOutcome::Applied) && entry.machine() == Some(&machine.id)).is_some();
-        if needed || !attached || journal.unsettled_for(&target, action).is_some() {
-            work.attach(&run).await?;
-            assigned |= needed && action == OperationAction::Assign;
-        }
-    }
-    Ok(assigned)
+    let found = work.look(&state).await?.ok_or_else(|| work.refuse("the requested attachment has no observed asset"))?;
+    let found = work.move_from(found, run).await?.ok_or_else(|| work.refuse("is still attached to its former machine"))?;
+    let is_needed = !work.is_attached(&found, &holder.identity.id);
+    work.attach(run).await.map(|_| is_needed && action == OperationAction::Assign)
 }
 
 pub(crate) async fn find(environment: &Environment, accounts: &Accounts, state: &state::Snapshot, target: &OperationTarget) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
@@ -478,7 +435,7 @@ pub(crate) async fn remove(environment: &Environment, accounts: &Accounts, targe
 pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let Ok(asset) = declared(environment, &id.target) else { return Ok(false) };
     let work = AssetWork::open(asset, environment, accounts, &claim.state()).await?;
-    let run = Provisioning { claim, revision: id.revision, deadline: None };
+    let run = Provisioning::observing(claim, id.revision);
     match id.action {
         OperationAction::Grow => work.grow(&run).await,
         OperationAction::Attach | OperationAction::Assign => work.attach(&run).await,

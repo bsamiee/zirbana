@@ -60,12 +60,15 @@ pub(crate) const fn engine(placed: ServiceEngine) -> Option<Engine> {
 }
 
 async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> Result<Vec<DeploymentError>, DeploymentError> {
-    let server = Server::connect(target.stored.port(PORT)?, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;
     let users = target.shares(wanted.iter().copied()).into_iter().map(|user| {
         let password = wanted.contains(user).then(|| target.stored.credential(user, Generated::Password)).transpose()?;
         Ok::<_, RecordError>((user, password.into_iter().collect::<Vec<_>>()))
     });
     let (users, unrecorded): (BTreeMap<_, _>, Vec<_>) = users.partition_result();
-    let refused = server.reconcile(&users).await.err();
+    let refused = target.docker.with_loopback(target.stored.port(PORT)?, async |port| {
+        let server = Server::connect(port, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;
+        Ok::<_, DeploymentError>(server.reconcile(&users).await.err())
+    });
+    let refused = refused.await?;
     Ok(unrecorded.into_iter().map(DeploymentError::from).chain(refused.into_iter().flatten().map(DeploymentError::from)).collect())
 }

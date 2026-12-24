@@ -46,7 +46,6 @@ aws-credential-types.workspace = true
 object_store = { workspace = true, features = ["aws"] }
 oci-spec.workspace = true
 percent-encoding.workspace = true
-petgraph = { workspace = true, features = ["std"] }
 opentelemetry.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
@@ -87,6 +86,7 @@ zirbana-monitoring = { workspace = true, features = ["opentelemetry", "storage"]
 zirbana-telemetry = { workspace = true, features = ["export", "prometheus", "storage"] }
 zirbana-lima.workspace = true
 zirbana-placement.workspace = true
+zirbana-provisioning.workspace = true
 zirbana-registry.workspace = true
 zirbana-jobs = { workspace = true, features = ["postgres"] }
 zirbana-leases.workspace = true

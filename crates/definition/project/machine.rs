@@ -1,33 +1,27 @@
-use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use itertools::Itertools;
+use serde::Serialize;
 
 use crate::environment::Environment;
-use crate::errors::{Refusal, Site};
+use crate::errors::{Refusal, Site, led};
 use crate::names::{Host, UserName, VariableName};
 use crate::project::cycles;
 use crate::provider::{aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
-use crate::schema::{Annotation, builder};
+use crate::schema::{builder, record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Machine available for deployment in an environment.")]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "machine", module: "zirbana", positional: vec!["id", "capacity"] })]
+#[record]
+#[schemars(description = "Machine available for deployment in an environment.", transform = builder(&["id", "capacity"]))]
 pub struct Machine {
-    #[schemars(description = "Unique machine name within the backend. The serialized ID starts with `machine:`.")]
-    #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Machine }>,
     #[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
     pub capacity: Capacity,
     #[schemars(description = "SSH login, authentication, host verification, routing, and connection settings.")]
-    #[serde(default)]
     pub connection: Connection = Connection { .. },
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
@@ -40,50 +34,40 @@ impl Machine {
     pub const fn new(id: Id<{ Kind::Machine }>, capacity: Capacity) -> Self { Self { id, capacity, .. } }
 
     #[must_use]
-    pub const fn uses_ssh(&self) -> bool { matches!(self.capacity, Capacity::Ssh(_)) || self.origin.id().is_some() || self.capacity.launches() }
+    pub fn uses_ssh(&self) -> bool { self.origin.id().is_some() || self.capacity.offering().is_none_or(|offering| offering.launches) }
 
     #[must_use]
     pub fn server_connection(&self) -> Option<ServerConnection> {
         let Connection { user, port, private, .. } = &self.connection;
-        let unpublished = match &self.capacity {
-            Capacity::Aws(spec) => spec.public_ip == Some(false),
-            Capacity::Google(spec) => !spec.external_ip,
-            Capacity::Incus(_) => true,
-            Capacity::Ssh(_) | Capacity::Digitalocean(_) | Capacity::Azure(_) | Capacity::Hostinger(_) => false,
-        };
-        let server = !matches!(self.capacity, Capacity::Ssh(_)) && self.uses_ssh();
-        server.then(|| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: private.unwrap_or(unpublished && self.origin == Origin::Create) })
+        let offering = self.capacity.offering().filter(|_| self.uses_ssh())?;
+        let private = private.unwrap_or(offering.private && self.origin == Origin::Create);
+        Some(ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private })
     }
 
     pub(crate) fn check(&self, at: &Site, environment: &Environment) -> impl Iterator<Item = Refusal> + use<> {
-        let connection = Site::from(&self.id).key("connection");
+        let (capacity, connection) = (at.key("capacity"), Site::from(&self.id).key("connection"));
         let Connection { user, port, private, .. } = &self.connection;
-        let refuse = |field: &str, reason: &str| Some(at.key(field).refuse(reason));
-        let creates = self.origin == Origin::Create && self.capacity.launches();
         let attached = || environment.subnets_for(&self.id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(&self.capacity)));
-        let unbound = |native: bool| (creates && !native && !attached()).then(|| at.key("capacity").refuse("needs a native subnet or a network this environment attaches it to"));
-        let login = |allowed: fn(&UserName) -> bool| (creates && !user.as_ref().is_some_and(allowed)).then(|| connection.key("user").refuse("needs the login its image or launch supplies"));
-        let named = |given: &UserName| *given != UserName::default();
-        let faults = match &self.capacity {
-            Capacity::Ssh(_) => [
-                (self.origin != Origin::Create).then(|| at.key("capacity").refuse("is reached over SSH, where no provider issues a native ID")),
-                (user.is_some() || port.is_some() || private.is_some()).then(|| connection.clone().refuse("`ssh` states the login and port of a machine no provider supplies")),
+        let faults = match (self.capacity.offering(), &self.origin) {
+            (None, origin) => [
+                (*origin != Origin::Create).then(|| capacity.refuse("is reached over SSH, where no provider issues a native ID")),
+                (user.is_some() || port.is_some() || private.is_some()).then(|| connection.refuse("`ssh` states the login and port of a machine no provider supplies")),
+                None,
             ],
-            Capacity::Digitalocean(spec) if creates && spec.region.is_none() => [refuse("capacity", "needs a DigitalOcean region"), None],
-            Capacity::Hostinger(spec) if creates && spec.data_center.is_none() => [refuse("capacity", "needs a Hostinger data center"), None],
-            Capacity::Aws(spec) => [login(|_| true), unbound(spec.subnet.is_some())],
-            Capacity::Google(spec) => [login(named), unbound(spec.network.is_some() || spec.subnetwork.is_some())],
-            Capacity::Azure(spec) => [login(named), if creates && spec.resource_group.is_none() { refuse("capacity", "needs an Azure resource group") } else { None }],
-            Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_) => [None, None],
+            (Some(Offering { launches: true, .. }), Origin::Existing(_) | Origin::Adopt(_)) => [Some(capacity.refuse("states launch options for a server that already exists")), None, None],
+            (Some(offering @ Offering { launches: true, .. }), Origin::Create) => [
+                offering.lacks.map(|lacks| capacity.clone().refuse(format!("needs {lacks}"))),
+                (!offering.login.accepts(user.as_ref())).then(|| connection.key("user").refuse("needs the login its image or launch supplies")),
+                (offering.unattached && !attached()).then(|| capacity.refuse("needs a native subnet or a network this environment attaches it to")),
+            ],
+            (Some(_), _) => [const { None }; 3],
         };
-        let unlocated = (self.origin.id().is_some() && self.capacity.launches()).then(|| at.key("capacity").refuse("states launch options for a server that already exists"));
-        faults.into_iter().flatten().chain(unlocated)
+        faults.into_iter().flatten()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[record(PartialOrd, Ord)]
 #[schemars(description = "Existing machine reached over SSH. The login user must have passwordless sudo. By default, use the private key stored under the machine name.")]
-#[serde(deny_unknown_fields)]
 pub struct Ssh {
     #[schemars(description = "Hostname or IP address of the SSH server.")]
     pub host: Host,
@@ -92,7 +76,7 @@ pub struct Ssh {
     pub user: UserName,
     #[schemars(description = "SSH port. Defaults to 22.")]
     #[serde(default = "Ssh::default_port")]
-    pub port: NonZero<u16> = Self::default_port(),
+    pub port: NonZero<u16>,
 }
 
 impl Ssh {
@@ -109,9 +93,8 @@ pub struct ServerConnection {
 
 // --- [CONNECTION]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default)]
 #[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connection {
     #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies.")]
     pub user: Option<UserName> = None,
@@ -137,13 +120,11 @@ pub struct Connection {
     pub algorithms: Algorithms = Algorithms { .. },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record]
 #[schemars(rename = "SshIdentity", description = "Alternative SSH credentials for signing in to the machine.")]
-#[serde(deny_unknown_fields)]
 pub enum Identity {
     #[serde(rename = "sshAgent")]
-    #[schemars(description = "Authenticate through a local SSH agent.")]
-    #[schemars(transform = builder(&[]))]
+    #[schemars(description = "Authenticate through a local SSH agent.", transform = builder(&[]))]
     Agent {
         #[schemars(description = "OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent.")]
         key: Option<String>,
@@ -151,17 +132,15 @@ pub enum Identity {
         socket: Option<String>,
     },
     #[serde(rename = "sshCertificate")]
-    #[schemars(description = "OpenSSH user certificate for the private key stored under the machine name.")]
-    #[schemars(transform = builder(&["certificate"]))]
+    #[schemars(description = "OpenSSH user certificate for the private key stored under the machine name.", transform = builder(&["certificate"]))]
     Certificate {
         #[schemars(description = "Contents of the OpenSSH user certificate file, usually named `-cert.pub`.")]
         certificate: String,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record]
 #[schemars(description = "OpenSSH host verification by pinned key or certificate authority.")]
-#[serde(deny_unknown_fields)]
 pub enum HostIdentity {
     #[schemars(description = "Expected OpenSSH host public key.")]
     #[serde(rename = "hostKey")]
@@ -171,9 +150,8 @@ pub enum HostIdentity {
     Authority(String),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default)]
 #[schemars(rename = "SshAlgorithms", description = "SSH algorithm preferences by category. Empty lists use the engine defaults.")]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Algorithms {
     pub key_exchange: Vec<String> = Vec::new(),
     pub host_key: Vec<String> = Vec::new(),
@@ -184,86 +162,98 @@ pub struct Algorithms {
 
 // --- [CAPACITY]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[record(PartialOrd, Ord, derive_more::Display)]
 #[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
 pub enum Capacity {
-    #[serde(rename = "ssh")]
-    #[schemars(description = "Existing machine reached over SSH.")]
-    #[schemars(transform = builder(&[]))]
+    #[schemars(description = "Existing machine reached over SSH.", transform = builder(&[]))]
+    #[display("SSH {}@{}", _0.user, _0.host)]
     Ssh(Ssh),
     #[serde(rename = "digitalocean.droplet")]
     #[schemars(transform = builder(&[]))]
+    #[display("DigitalOcean {}{}", _0.size, led(" in ", _0.region.as_ref()))]
     Digitalocean(digitalocean::Droplet),
     #[serde(rename = "aws.ec2")]
     #[schemars(transform = builder(&[]))]
+    #[display("AWS EC2 {} in {}", _0.instance_type, _0.zone.as_deref().unwrap_or(&_0.region))]
     Aws(aws::Ec2),
     #[serde(rename = "azure.virtualMachine")]
     #[schemars(transform = builder(&[]))]
+    #[display("Azure VM {} in {}{}", _0.size, _0.region, led(" zone ", _0.zone.as_ref()))]
     Azure(azure::VirtualMachine),
     #[serde(rename = "google.compute")]
     #[schemars(transform = builder(&[]))]
+    #[display("Google Cloud Compute Engine {} in {}/{}", _0.machine_type, _0.project, _0.zone)]
     Google(google::Compute),
     #[serde(rename = "hostinger.vps")]
     #[schemars(transform = builder(&[]))]
+    #[display("Hostinger VPS {}{}", _0.plan, led(" in data center ", _0.data_center))]
     Hostinger(hostinger::Vps),
     #[serde(rename = "incus.machine")]
     #[schemars(transform = builder(&[]))]
+    #[display("Incus project {}", _0.project)]
     Incus(incus::Machine),
 }
 
 impl Capacity {
-    #[must_use]
-    pub const fn launches(&self) -> bool {
+    fn offering(&self) -> Option<Offering<'_>> {
         match self {
-            Self::Ssh(_) => false,
-            Self::Digitalocean(spec) => spec.image.is_some(),
-            Self::Aws(spec) => spec.ami.is_some(),
-            Self::Azure(spec) => spec.image.is_some(),
-            Self::Google(spec) => spec.image.is_some(),
-            Self::Hostinger(spec) => spec.order.is_some(),
-            Self::Incus(spec) => spec.image.is_some(),
+            Self::Ssh(_) => None,
+            Self::Digitalocean(spec) => Some(spec.offering()),
+            Self::Aws(spec) => Some(spec.offering()),
+            Self::Azure(spec) => Some(spec.offering()),
+            Self::Google(spec) => Some(spec.offering()),
+            Self::Hostinger(spec) => Some(spec.offering()),
+            Self::Incus(spec) => Some(spec.offering()),
         }
     }
+
+    #[must_use]
+    pub fn launches(&self) -> bool { self.offering().is_some_and(|offering| offering.launches) }
 
     #[must_use]
     pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
 
     #[must_use]
-    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
-        let (credential, location) = match self {
-            Self::Ssh(_) => return None,
-            Self::Digitalocean(spec) => (&spec.credential, ProviderLocation::Digitalocean { region: spec.region.as_deref() }),
-            Self::Aws(spec) => (&spec.credential, ProviderLocation::Aws { region: &spec.region, zone: spec.zone.as_deref() }),
-            Self::Azure(spec) => (&spec.credential, ProviderLocation::Azure { subscription: &spec.subscription, region: &spec.region, zone: spec.zone.as_deref() }),
-            Self::Google(spec) => (&spec.credential, ProviderLocation::Google { project: &spec.project, zone: &spec.zone }),
-            Self::Hostinger(spec) => (&spec.credential, ProviderLocation::Hostinger { data_center: spec.data_center }),
-            Self::Incus(spec) => (&spec.credential, ProviderLocation::Incus { endpoint: &spec.endpoint, project: &spec.project }),
-        };
-        Some(ProviderScope { credential: credential.as_ref(), location })
+    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Offering<'machine> {
+    pub(crate) scope: ProviderScope<'machine>,
+    pub(crate) launches: bool,
+    pub(crate) lacks: Option<&'static str> = None,
+    pub(crate) login: Login = Login::Any,
+    pub(crate) unattached: bool = false,
+    pub(crate) private: bool = false,
+    pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
+    pub(crate) options: &'static [AssetOption] = &[],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Login {
+    Any,
+    Stated,
+    Unprivileged,
+}
+
+impl Login {
+    fn accepts(self, user: Option<&UserName>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Stated => user.is_some(),
+            Self::Unprivileged => user.is_some_and(|user| *user != UserName::default()),
+        }
     }
 }
 
-impl fmt::Display for Capacity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ssh(ssh) => write!(f, "SSH {}@{}", ssh.user.as_ref(), ssh.host.as_ref()),
-            Self::Digitalocean(server) => {
-                write!(f, "DigitalOcean {}", server.size)?;
-                server.region.as_ref().map_or(Ok(()), |region| write!(f, " in {region}"))
-            }
-            Self::Aws(instance) => write!(f, "AWS EC2 {} in {}", instance.instance_type, instance.zone.as_deref().unwrap_or(&instance.region)),
-            Self::Azure(vm) => {
-                write!(f, "Azure VM {} in {}", vm.size, vm.region)?;
-                vm.zone.as_ref().map_or(Ok(()), |zone| write!(f, " zone {zone}"))
-            }
-            Self::Google(vm) => write!(f, "Google Cloud Compute Engine {} in {}/{}", vm.machine_type, vm.project, vm.zone),
-            Self::Hostinger(vps) => {
-                write!(f, "Hostinger VPS {}", vps.plan)?;
-                vps.data_center.map_or(Ok(()), |center| write!(f, " in data center {center}"))
-            }
-            Self::Incus(machine) => write!(f, "Incus project {}", machine.project),
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssetOption {
+    ResourceGroup,
+    StoragePool,
+    Device,
+    Lun,
+    Interface,
+    Ipv6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -296,21 +286,18 @@ impl<'machine> ProviderLocation<'machine> {
 
 // --- [RETIREMENT]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "RetireMachine", transform = Annotation::Builder { name: "retireMachine", module: "zirbana", positional: vec!["machine", "capacity", "providerId"] })]
+#[record]
+#[schemars(rename = "RetireMachine", transform = builder(&["machine", "capacity", "providerId"]))]
 pub struct Retirement {
     pub machine: Id<{ Kind::Machine }>,
     #[schemars(description = "Account and location of the server to retire.")]
     pub capacity: Capacity,
     #[schemars(description = "Provider-assigned ID of the server to retire. The environment must already manage it.")]
     pub provider_id: String,
-    #[serde(default)]
-    pub storage: StorageDisposition,
+    pub storage: StorageDisposition = StorageDisposition::Retain,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[words(Default)]
 pub enum StorageDisposition {
     #[default]
     Retain,
@@ -319,9 +306,8 @@ pub enum StorageDisposition {
 
 // --- [THIS_COMPUTER]
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Copy, Default)]
 #[schemars(description = "Configuration for Docker on the development computer.")]
-#[serde(deny_unknown_fields)]
 pub struct Docker {
     #[schemars(description = "Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default.")]
     pub cpus: Option<NonZero<u16>> = None,
@@ -331,9 +317,8 @@ pub struct Docker {
     pub start: Option<DockerStart> = None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[words]
 #[schemars(description = "Automatic Docker startup policy for the development computer.")]
-#[serde(rename_all = "lowercase")]
 pub enum DockerStart {
     #[schemars(description = "Start when the user signs in.")]
     Login,
@@ -350,24 +335,21 @@ pub enum Asset<'environment> {
 }
 
 impl<'environment> Asset<'environment> {
-    const fn supported_by(self, capacity: &Capacity) -> bool { !matches!(capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) && !matches!((self, capacity), (Self::Address(_), Capacity::Incus(_))) }
-
-    fn unsupported(self, capacity: &Capacity) -> impl Iterator<Item = &'static str> {
-        let placement = match (self, capacity) {
-            (Self::Disk(Disk { placement: Some(DiskPlacement::ResourceGroup(_)), .. }) | Self::Address(ReservedAddress { resource_group: Some(_), .. }), Capacity::Azure(_))
-            | (Self::Disk(Disk { placement: Some(DiskPlacement::StoragePool(_)), .. }), Capacity::Incus(_)) => None,
-            (Self::Disk(Disk { placement: Some(_), .. }), _) => Some("placement"),
-            (Self::Address(ReservedAddress { resource_group: Some(_), .. }), _) => Some("resourceGroup"),
-            _ => None,
+    fn options(self) -> impl Iterator<Item = (&'static str, AssetOption)> {
+        let stated = match self {
+            Self::Disk(Disk { slot, placement, .. }) => [
+                slot.as_ref().map(|slot| ("slot", if matches!(slot, DiskSlot::Lun(_)) { AssetOption::Lun } else { AssetOption::Device })),
+                placement.as_ref().map(|placement| ("placement", if matches!(placement, DiskPlacement::ResourceGroup(_)) { AssetOption::ResourceGroup } else { AssetOption::StoragePool })),
+                None,
+            ],
+            Self::Address(ReservedAddress { resource_group, interface, family, origin, .. }) => [
+                resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::ResourceGroup)),
+                interface.as_ref().map(|_| ("interface", AssetOption::Interface)),
+                (*family == AddressFamily::Ipv6 && *origin == Origin::Create).then_some(("family", AssetOption::Ipv6)),
+            ],
+            Self::Snapshot(_) | Self::Image(_) => [None; 3],
         };
-        let attachment = match (self, capacity) {
-            (Self::Disk(Disk { slot: Some(DiskSlot::Lun(_)), .. }), Capacity::Aws(_) | Capacity::Google(_) | Capacity::Incus(_) | Capacity::Digitalocean(_))
-            | (Self::Disk(Disk { slot: Some(DiskSlot::Device(_)), .. }), Capacity::Azure(_) | Capacity::Digitalocean(_)) => Some("slot"),
-            (Self::Address(ReservedAddress { interface: Some(_), .. }), Capacity::Digitalocean(_)) => Some("interface"),
-            _ => None,
-        };
-        let family = matches!((self, capacity), (Self::Address(ReservedAddress { family: AddressFamily::Ipv6, origin: Origin::Create, .. }), Capacity::Aws(_) | Capacity::Google(_)));
-        [placement, attachment, family.then_some("family")].into_iter().flatten()
+        stated.into_iter().flatten()
     }
 
     const fn unstated(self) -> Option<(&'static str, &'static str)> {
@@ -460,11 +442,9 @@ impl<'environment> Asset<'environment> {
 
 // --- [DISKS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Block storage that outlives its machine.", transform = Annotation::Builder { name: "disk", module: "zirbana", positional: vec!["id"] })]
+#[record]
+#[schemars(description = "Block storage that outlives its machine.", transform = builder(&["id"]))]
 pub struct Disk {
-    #[schemars(description = "Unique disk name within its environment. The serialized ID starts with `disk:`.", transform = Annotation::Identity)]
     pub id: Id<{ Kind::Disk }>,
     #[schemars(description = "Machine to attach the disk to. It also selects the provider account and location.")]
     pub on: Id<{ Kind::Machine }>,
@@ -473,7 +453,6 @@ pub struct Disk {
     #[schemars(description = "Snapshot whose contents a new disk starts with.")]
     pub snapshot: Option<Id<{ Kind::Snapshot }>> = None,
     #[schemars(description = "Keep the disk in the machine's location without attaching it.")]
-    #[serde(default)]
     pub detached: bool = false,
     pub slot: Option<DiskSlot> = None,
     pub placement: Option<DiskPlacement> = None,
@@ -485,27 +464,23 @@ pub struct Disk {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[record]
 #[schemars(description = "Position at which the provider attaches the disk.")]
 pub enum DiskSlot {
     Device(String),
     Lun(u32),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[record]
 #[schemars(description = "Azure resource group or Incus storage pool that holds the disk.")]
 pub enum DiskPlacement {
     ResourceGroup(String),
     StoragePool(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Point-in-time copy of a disk.", transform = Annotation::Builder { name: "diskSnapshot", module: "zirbana", positional: vec!["id", "source"] })]
+#[record]
+#[schemars(description = "Point-in-time copy of a disk.", transform = builder(&["id", "source"]))]
 pub struct DiskSnapshot {
-    #[schemars(description = "Unique snapshot name within its environment. The serialized ID starts with `snapshot:`.", transform = Annotation::Identity)]
     pub id: Id<{ Kind::Snapshot }>,
     pub source: SnapshotSource,
     #[schemars(description = "Credential variable prefix for the snapshot. Omit to use the account selected by `source`.")]
@@ -516,7 +491,7 @@ pub struct DiskSnapshot {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record]
 #[serde(untagged, expecting = "expected a declared disk to capture, or the machine in whose account and location an existing snapshot is")]
 #[schemars(description = "Disk to capture. For a snapshot that already exists, a machine in its account and location also locates it.")]
 pub enum SnapshotSource {
@@ -526,24 +501,19 @@ pub enum SnapshotSource {
 
 // --- [ADDRESSES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Public address that outlives its machine.", transform = Annotation::Builder { name: "reservedAddress", module: "zirbana", positional: vec!["id"] })]
+#[record]
+#[schemars(description = "Public address that outlives its machine.", transform = builder(&["id"]))]
 pub struct ReservedAddress {
-    #[schemars(description = "Unique address name within its environment. The serialized ID starts with `address:`.", transform = Annotation::Identity)]
     pub id: Id<{ Kind::Address }>,
     #[schemars(description = "Machine to assign the address to. It also selects the provider account and location.")]
     pub on: Id<{ Kind::Machine }>,
     #[schemars(description = "Address family of a new address. Defaults to IPv4.")]
-    #[serde(default)]
     pub family: AddressFamily = AddressFamily::Ipv4,
     #[schemars(description = "Reserve the address in the machine's location without assigning it.")]
-    #[serde(default)]
     pub detached: bool = false,
     #[schemars(description = "Provider network interface ID. Specify it when the machine has no unique primary interface.")]
     pub interface: Option<String> = None,
     #[schemars(description = "Azure resource group for the public address. Omit elsewhere.")]
-    #[serde(rename = "resourceGroup")]
     pub resource_group: Option<String> = None,
     #[schemars(description = "Credential variable prefix for the address. Omit to use the account selected by `on`.")]
     pub credential: Option<VariableName> = None,
@@ -553,8 +523,7 @@ pub struct ReservedAddress {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[words(Default)]
 pub enum AddressFamily {
     #[default]
     Ipv4,
@@ -563,12 +532,9 @@ pub enum AddressFamily {
 
 // --- [IMAGES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "MachineImage", description = "Machine image captured from a boot disk.")]
-#[schemars(transform = Annotation::Builder { name: "machineImage", module: "zirbana", positional: vec!["id", "machine"] })]
+#[record]
+#[schemars(rename = "MachineImage", description = "Machine image captured from a boot disk.", transform = builder(&["id", "machine"]))]
 pub struct Image {
-    #[schemars(description = "Unique image name within its environment. The serialized ID starts with `image:`.", transform = Annotation::Identity)]
     pub id: Id<{ Kind::Image }>,
     #[schemars(description = "Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.")]
     pub machine: Id<{ Kind::Machine }>,
@@ -582,29 +548,34 @@ pub struct Image {
 
 pub(crate) fn check_assets(environment: &Environment) -> Vec<Refusal> {
     let assets = &environment.assets().map(|asset| (asset.address(), asset)).collect::<BTreeMap<_, _>>();
-    let origin = |asset: Asset<'_>| {
-        let machine = environment.machine(asset.machine()?).filter(|machine| asset.supported_by(&machine.capacity))?;
-        let ProviderScope { credential, location } = machine.capacity.provider_scope()?;
-        Some((&machine.capacity, asset.credential_scope().or(credential).cloned(), location))
+    let offered = |asset: Asset<'_>| {
+        let offering = environment.machine(asset.machine()?)?.capacity.offering().filter(|offering| offering.assets.contains(&asset.address().kind()))?;
+        Some((asset.credential_scope().or(offering.scope.credential).cloned(), offering))
     };
     let looped = &cycles(assets.iter().filter_map(|(address, asset)| assets.get_key_value(&asset.dependency()?).map(|(target, _)| (address, target))));
     let refused = environment.asset_sites().flat_map(|(at, asset)| {
         let address = asset.address();
-        let located = origin(asset);
-        let unsupported = |machine: &Machine| (!asset.supported_by(&machine.capacity)).then(|| format!("{} has no `{address}`", machine.capacity));
-        let unheld = asset.machine().and_then(|id| environment.absent(id).or_else(|| unsupported(environment.machine(id)?)));
+        let held = offered(asset);
+        let unheld = asset.machine().and_then(|id| match environment.machine(id) {
+            None => environment.absent(id),
+            Some(machine) => held.is_none().then(|| format!("{} has no `{address}`", machine.capacity)),
+        });
         let source = asset.dependency().and_then(|dependency| {
             let Some(&source) = assets.get(&dependency) else { return environment.absent(dependency) };
             let place = source.dependency().map_or(Some(source), |target| assets.get(&target).copied());
-            let apart = located.as_ref().zip(place.and_then(origin)).is_some_and(|((_, credential, location), (_, held, from))| *credential != held || !source.compatible_with(from, *location));
+            let apart = held
+                .as_ref()
+                .zip(place.and_then(offered))
+                .is_some_and(|((credential, offering), (owner, from))| *credential != owner || !source.compatible_with(from.scope.location, offering.scope.location));
             let circular = looped.contains(&address).then(|| format!("`{address}` is made from itself"));
             circular.or_else(|| apart.then(|| format!("`{dependency}` is at another provider, account or location than `{address}`")))
         });
-        let field = if matches!(asset, Asset::Disk(_)) { "snapshot" } else { "source" };
-        let options = located.iter().flat_map(|(capacity, ..)| asset.unsupported(capacity)).map(|option| (option, format!("`{address}` takes no such option at its provider")));
-        let unstated = asset.unstated().map(|(option, reason)| (option, reason.to_owned()));
-        let faults = [unheld.map(|reason| (asset.holder(), reason)), source.map(|reason| (field, reason)), unstated].into_iter().flatten().chain(options);
-        faults.map(|(option, reason)| at.key(option).refuse(reason)).collect::<Vec<_>>()
+        let options = held.iter().flat_map(|(_, offering)| asset.options().filter(|(_, option)| !offering.options.contains(option)));
+        let options = options.map(|(field, _)| (field, format!("`{address}` takes no such option at its provider"))).collect_vec();
+        let unstated = asset.unstated().map(|(field, reason)| (field, reason.to_owned()));
+        let origin = if matches!(asset, Asset::Disk(_)) { "snapshot" } else { "source" };
+        let faults = [unheld.map(|reason| (asset.holder(), reason)), source.map(|reason| (origin, reason)), unstated];
+        faults.into_iter().flatten().chain(options).map(move |(field, reason)| at.key(field).refuse(reason))
     });
     refused.collect()
 }

@@ -5,9 +5,9 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["GoogleCloudSql", "GoogleCompute", "GoogleZone", "cloud_sql", "compute", "dns", "storage", "vpc"]
+__all__ = ["CloudSql", "Compute", "Zone", "cloud_sql", "compute", "dns", "storage", "vpc"]
 
-class GoogleCloudSql(TypedDict):
+class CloudSql(TypedDict):
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable."""
 
     credential: NotRequired[str]
@@ -18,7 +18,7 @@ class GoogleCloudSql(TypedDict):
     tier: str
     """The Cloud SQL instance tier."""
 
-class GoogleCompute(TypedDict):
+class Compute(TypedDict):
     """A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing."""
 
     credential: NotRequired[str]
@@ -36,7 +36,7 @@ class GoogleCompute(TypedDict):
     zone: str
     """The Compute Engine zone."""
 
-class GoogleZone(TypedDict):
+class Zone(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
@@ -45,7 +45,7 @@ class GoogleZone(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
-    """Zone domain, serialized as `zone:<domain>`."""
+    """Domain of the zone. The document writes it as `zone:<domain>`."""
     project: str
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
@@ -89,7 +89,7 @@ def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zi
     """Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
 
     Args:
-        domain: Zone domain, serialized as `zone:<domain>`.
+        domain: Domain of the zone. The document writes it as `zone:<domain>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.

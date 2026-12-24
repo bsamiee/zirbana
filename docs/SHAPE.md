@@ -32,7 +32,7 @@ export default backend('guestbook', api, production);
 
 Put the Node project in `api`, its desired schema in `api/sql` and its queries in `api/queries`. Bind `api` to a variable when another declaration needs to refer to it. Removing the production environment leaves local development available. Declaring processes replaces the implicit web process.
 
-Pass machines, instances, containers and daemons to a named environment. It runs all apps unless `apps` selects a subset. Put place rules, routes, disks, networks, overrides and backups beside them in any order. To group databases on one server, pass `instance('postgres', 'primary', { serves: [api] })` to the environment. Each database keeps its own roles and data.
+Pass machines, instances, containers and daemons to a named environment. It runs all apps unless `apps` selects a subset. Put place rules, routes, disks, networks, overrides, telemetry and backups beside them in any order. Pass subnets to `vpc`, static routes and a NAT gateway to `subnet`, and `acme` to `ingress` the same way. To group databases on one server, pass `instance('postgres', 'primary', { serves: [api] })` to the environment. Each database keeps its own roles and data.
 
 Local development uses app requests by default. To group local databases, pass `local(instance('postgres', 'development', { serves: [api] }))` to `backend` alongside `production`. Include local containers and daemons in the same `local` call.
 
@@ -48,7 +48,7 @@ Local development uses app requests by default. To group local databases, pass `
 - Pass strings for plain settings and `secret()` for runtime secrets. Build variables refer to plain settings by key
 - Build a [document](../crates/definition/project/project.rs) in Rust. Use [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/) from .NET
 
-`zirbana plan` names each choice whose provisioning is unavailable, and `apply` changes nothing while one remains.
+`zirbana plan` names each choice whose provisioning is unavailable, and `apply` withholds what depends on one.
 
 | [INDEX] | [CHOICE]                             | [DEPLOYMENT]                                                                   |
 | :-----: | :----------------------------------- | :----------------------------------------------------------------------------- |

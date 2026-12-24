@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::machine::Asset;
 use zirbana::names::{Domain, Name};
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_state::StateFailure;
 use zirbana_state::records::{Fingerprint, Revision};
 
@@ -52,7 +52,6 @@ pub enum OperationAction {
     Retire,
     Retain,
     Publish,
-    Drain,
     Backup,
     Rollback,
 }
@@ -89,8 +88,10 @@ pub enum OperationTarget {
     Preview { repository: NonZero<u64>, pull: NonZero<u64>, environment: Id<{ Kind::Environment }> },
     #[display("route {_0}")]
     Route(#[serde_as(as = "DisplayFromStr")] Domain),
-    #[display("ingress on {_0}")]
-    Ingress(Id<{ Kind::Machine }>),
+    #[display("routes of {owner} on {machine}")]
+    Ingress { machine: Id<{ Kind::Machine }>, owner: Address },
+    #[display("{_0}")]
+    App(Id<{ Kind::App }>),
     #[display("container {identity} on {machine} engine {engine}")]
     Container { machine: Id<{ Kind::Machine }>, engine: String, identity: String },
     #[display("Docker network {identity} on {machine} engine {engine}")]
@@ -142,13 +143,36 @@ impl From<Asset<'_>> for OperationTarget {
     }
 }
 
+impl OperationTarget {
+    pub(crate) const fn kind(&self) -> Kind {
+        match self {
+            Self::ManagedDatabase(_) => Kind::Instance,
+            Self::Machine(_) | Self::Retirement(_) => Kind::Machine,
+            Self::Gateway(_) | Self::GuestForwarding(_) => Kind::Forwarding,
+            Self::VirtualNetwork(_) => Kind::Network,
+            Self::InternetAccess(_) => Kind::Membership,
+            Self::Subnet { .. } => Kind::Subnet,
+            Self::Peering { .. } => Kind::Peering,
+            Self::Tunnel { .. } => Kind::Tunnel,
+            Self::Nat { .. } => Kind::Gateway,
+            Self::SubnetRouteTable { .. } => Kind::RouteTable,
+            Self::Disk(_) => Kind::Disk,
+            Self::Snapshot(_) => Kind::Snapshot,
+            Self::Address(_) => Kind::Address,
+            Self::Image(_) => Kind::Image,
+            Self::Route(_) => Kind::Route,
+            _ => Kind::Release,
+        }
+    }
+}
+
 impl OperationId {
     pub(crate) const fn is_release(&self) -> bool { matches!((&self.target, self.action), (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback)) }
 
     const fn belongs_to_release(&self) -> bool {
         matches!(
             (&self.target, self.action),
-            (OperationTarget::Release | OperationTarget::Artifact { .. } | OperationTarget::ArtifactReplica { .. } | OperationTarget::Process { .. }, _)
+            (OperationTarget::Release | OperationTarget::App(_) | OperationTarget::Artifact { .. } | OperationTarget::ArtifactReplica { .. } | OperationTarget::Process { .. }, _)
                 | (OperationTarget::Machine(_), OperationAction::Apply)
         )
     }
@@ -201,6 +225,9 @@ pub enum NativeReceipt {
         id: String,
         predecessor: Option<String>,
     },
+    Workloads {
+        containers: Vec<String>,
+    },
     Preview {
         #[serde_as(as = "DisplayFromStr")]
         commit: ObjectId,
@@ -251,6 +278,7 @@ impl NativeReceipt {
             | (Self::ProviderOperation { locator: held, .. }, Self::ProviderOperation { locator: next, .. })
             | (Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. }, Self::Machine { identity: next } | Self::ProviderAllocation { identity: next, .. }) => held == next,
             (_, Self::Removed)
+            | (Self::Workloads { .. }, Self::Workloads { .. })
             | (Self::ReleaseGuard { .. } | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. }, Self::ReleaseGuard { .. })
             | (Self::Route { .. }, Self::Route { .. })
             | (Self::ProviderOperation { .. }, Self::ProviderAllocation { .. })
@@ -314,7 +342,7 @@ impl Operation {
             | OperationTarget::Retirement(machine)
             | OperationTarget::Gateway(machine)
             | OperationTarget::GuestForwarding(machine)
-            | OperationTarget::Ingress(machine)
+            | OperationTarget::Ingress { machine, .. }
             | OperationTarget::Process { machine, .. }
             | OperationTarget::Container { machine, .. }
             | OperationTarget::Network { machine, .. } => Some(machine.name()),

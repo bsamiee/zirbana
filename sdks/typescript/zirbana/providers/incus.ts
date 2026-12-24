@@ -2,17 +2,17 @@
 
 import {build} from "#/values";
 
-export type IncusEndpoint = {
+export type Endpoint = {
     readonly unix: string;
 } | {
     readonly https: string;
 };
 
 /** Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing. */
-export type IncusMachine = {
+export type Machine = {
     readonly cpus?: number;
     readonly credential?: string;
-    readonly endpoint: IncusEndpoint;
+    readonly endpoint: Endpoint;
     /** The image fingerprint or alias. */
     readonly image?: string;
     /** VM memory limit in bytes. */
@@ -25,8 +25,8 @@ export type IncusMachine = {
 };
 
 /** Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing. */
-function machine(options: IncusMachine): {
-    readonly "incus.machine": IncusMachine;
+function machine(options: Machine): {
+    readonly "incus.machine": Machine;
 };
 function machine(...stated: unknown[]): unknown {
     return build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, stated);

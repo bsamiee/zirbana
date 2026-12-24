@@ -33,6 +33,7 @@ zirbana-machine = { path = "crates/hosts/machine", version = "=0.0.0" }
 zirbana-monitoring = { path = "crates/observability/monitoring", version = "=0.0.0" }
 zirbana-telemetry = { path = "crates/observability/telemetry", version = "=0.0.0" }
 zirbana-mcp = { path = "crates/infrastructure/mcp", version = "=0.0.0" }
+zirbana-provisioning = { path = "crates/infrastructure/provisioning", version = "=0.0.0" }
 zirbana-placement = { path = "crates/infrastructure/placement", version = "=0.0.0" }
 zirbana-leases = { path = "crates/hosts/leases", version = "=0.0.0" }
 zirbana-secret-stores = { path = "crates/security/secret-stores", version = "=0.0.0" }
@@ -267,6 +268,7 @@ toml_edit = { version = "0.25.22", default-features = false, features = ["displa
 
 tokio-stream = { version = "0.1.19", default-features = false }
 globset = { version = "0.4.22", default-features = false }
+regex = { version = "1.13.2", default-features = false, features = ["std"] }
 email_address = { version = "0.3.1", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal = { version = "1.1.0", default-features = false }

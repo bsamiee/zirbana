@@ -46,8 +46,8 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     let text = document([
         app(
             "api",
-            r#","resources":{"db":{"postgres":{}},"archive":{"postgres":{}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}},
-                "transcoded":{"receive":{"queue":{"name":"transcoded","retention":"1d"},"database":"db"}},"events":{"stream":{"retention":"5d","from":"archive"}}}"#,
+            r#","resources":{"db":{"postgres":{}},"archive":{"postgres":{}},"uploads":{"queue":{"name":"uploads","retention":"3d","database":"db"}},
+                "transcoded":{"receive":{"queue":{"name":"transcoded","retention":"1d"},"database":"db"}},"events":{"stream":{"retention":"5d","database":"archive"}}}"#,
         ),
         app(
             "media",

@@ -3,7 +3,7 @@
 import {build} from "#/values";
 
 /** Publish the route through a Cloudflare tunnel. */
-export type CloudflareTunnel = {
+export type Tunnel = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -18,7 +18,7 @@ export type CloudflareTunnel = {
     readonly protect?: boolean;
 };
 
-export type CloudflareZone = {
+export type Zone = {
     /** The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain. */
     readonly account?: string;
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
@@ -28,15 +28,15 @@ export type CloudflareZone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Zone domain, serialized as `zone:<domain>`. */
+    /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
 };
 
 /** Publish the route through a Cloudflare tunnel. */
-function tunnel(options?: CloudflareTunnel): {
-    readonly "cloudflare.tunnel": CloudflareTunnel;
+function tunnel(options?: Tunnel): {
+    readonly "cloudflare.tunnel": Tunnel;
 };
 function tunnel(...stated: unknown[]): unknown {
     return build({"builder":"cloudflare.tunnel","kind":"Edge","tag":"cloudflare.tunnel"}, stated);
@@ -65,10 +65,10 @@ function r2(...stated: unknown[]): unknown {
 /**
  * Cloudflare zone located by exact domain and optional account.
  *
- * @param domain Zone domain, serialized as `zone:<domain>`.
+ * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function zone(domain: string, options?: Omit<CloudflareZone, "id">): {
-    readonly "cloudflare.zone": CloudflareZone;
+function zone(domain: string, options?: Omit<Zone, "id">): {
+    readonly "cloudflare.zone": Zone;
 };
 function zone(...stated: unknown[]): unknown {
     return build({"builder":"cloudflare.zone","kind":"Zone","tag":"cloudflare.zone","arguments":["id"],"identity":["id","zone"]}, stated);

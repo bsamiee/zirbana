@@ -314,7 +314,7 @@ async fn retire_edge(
 async fn serving<'environment>(named: &'environment Environment, accounts: &Accounts, authority: &Observation<Zone>) -> Result<(&'environment DnsZone, ZoneClient), DeploymentError> {
     let declared = named.zone.iter().chain(named.routes.iter().filter_map(|route| route.zone.as_ref()));
     let mut failure = None;
-    for zone in declared.filter(|zone| zone.id().domain.as_ref().eq_ignore_ascii_case(&authority.observed.domain)).collect::<BTreeSet<_>>() {
+    for zone in declared.filter(|zone| zone.id().domain.as_ref().eq_ignore_ascii_case(&authority.observed.domain)).sorted().dedup() {
         match accounts.zone_client(zone).await {
             Ok(bound) if bound.is(authority) => return Ok((zone, bound)),
             Ok(_) => {}

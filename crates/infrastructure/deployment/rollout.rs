@@ -1,14 +1,14 @@
 use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
 use serde::Serialize;
-use serde_with::serde_as;
-use zirbana::literal;
+use serde_with::{DisplayFromStr, serde_as};
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{LOCAL, Segment};
+use zirbana::reference::Address;
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
@@ -28,10 +28,22 @@ use crate::state::DeploymentIdentity;
 #[serde(rename_all = "camelCase")]
 pub struct Applied {
     pub plan: Plan,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[serde_as]
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outcome {
     pub release: Option<DeploymentIdentity>,
+    pub released: BTreeSet<Name>,
+    pub removed: BTreeSet<Name>,
     pub machines: BTreeMap<Name, MachineApplied>,
-    #[serde_as(serialize_as = "Vec<(_, ErrorReport)>")]
-    pub failures: Vec<(Name, DeploymentError)>,
+    #[serde_as(serialize_as = "BTreeMap<DisplayFromStr, _>")]
+    pub withheld: BTreeMap<Address, BTreeSet<Address>>,
+    #[serde_as(serialize_as = "Vec<ErrorReport>")]
+    pub failures: Vec<DeploymentError>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,7 +87,7 @@ impl ApplyReport {
     #[must_use]
     pub fn into_failure(self) -> Option<DeploymentError> {
         match self {
-            Self::Applied(applied) => DeploymentError::each(Segment::Machine, applied.failures).err(),
+            Self::Applied(applied) => DeploymentError::all(applied.outcome.failures).err(),
             Self::PartialPlan(plan) => Some(DeploymentError::PartialPlan(plan)),
         }
     }
@@ -92,8 +104,9 @@ impl fmt::Display for ApplyReport {
 
 impl fmt::Display for Applied {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}", self.plan)?;
-        for (machine, outcome) in &self.machines {
+        let Self { plan, outcome: Outcome { released, removed, machines, withheld, .. } } = self;
+        write!(out, "{plan}")?;
+        for (machine, outcome) in machines {
             for PublishedService { instance, port, endpoint } in &outcome.services {
                 writeln!(out, "{machine} {instance} port {port} at {endpoint} on {}", outcome.host)?;
             }
@@ -104,7 +117,10 @@ impl fmt::Display for Applied {
                 }
             }
         }
-        Ok(())
+        released.iter().try_for_each(|app| writeln!(out, "app {app} released"))?;
+        removed.iter().try_for_each(|app| writeln!(out, "app {app} removed"))?;
+        withheld.iter().filter(|(_, needs)| !needs.is_empty()).try_for_each(|(address, needs)| writeln!(out, "{address} waits for {}", needs.iter().format(", ")))?;
+        withheld.iter().filter(|(_, needs)| needs.is_empty()).try_for_each(|(address, _)| writeln!(out, "{address} is pending, as the run ended first"))
     }
 }
 
@@ -117,8 +133,8 @@ pub async fn apply(run: &Run, document: &Document, environment: &Target, host: &
     run.bounded(async || {
         let local = LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?;
         let (plan, started) = Box::pin(local.start()).await?;
-        let failures = started.err().map(|error| (literal!(Name, LOCAL), error)).into_iter().collect();
-        Ok(Applied { plan, release: None, machines: BTreeMap::new(), failures })
+        let failures = started.err().into_iter().collect();
+        Ok(Applied { plan, outcome: Outcome { failures, ..Outcome::default() } })
     })
     .await
 }

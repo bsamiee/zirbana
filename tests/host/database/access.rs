@@ -88,7 +88,7 @@ export default backend('{backend}', {apps}, local(instance('postgres', '{postgre
         fs_err::write(host.root.join("backend.ts"), source)?;
         let run = Run::new("apply", host.started).with_parallel(NonZero::new(2));
         let applied = Box::pin(defined(&run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), &Target::Local, &host)).await)).await?;
-        applied.failures.into_iter().next().map_or(Ok(()), |(_, failure)| Err(failure.into()))
+        applied.outcome.failures.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
     }
 
     async fn project(&mut self, apps: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
@@ -285,7 +285,7 @@ async fn sends_commit_and_roll_back_with_writes_to_the_selected_database(#[value
         other: &'pool PgPool,
     }
     let apps = [
-        ("billing", "ledger: postgres(), notices: queue('uploads', { from: 'audit' }), audit: postgres(), charges: queue('invoices', { from: 'ledger' })"),
+        ("billing", "ledger: postgres(), notices: queue('uploads', { database: 'audit' }), audit: postgres(), charges: queue('invoices', { database: 'ledger' })"),
         ("media", "store: postgres(), inbox: receive(queue('uploads'))"),
         ("api", "outgoing: queue('uploads'), tasks: queue(), db: postgres()"),
         ("desk", "sales: receive(queue('invoices'))"),

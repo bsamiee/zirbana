@@ -7,7 +7,7 @@ use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use oci_client::client::ClientConfig;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Arch, Descriptor, Digest, ImageIndexBuilder, MediaType, Os, Platform, SCHEMA_VERSION};
+use oci_spec::image::{Descriptor, Digest, ImageIndexBuilder, MediaType, Platform, SCHEMA_VERSION};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 #[cfg(feature = "layout")]
@@ -78,17 +78,6 @@ pub struct InspectedImage {
 
 impl InspectedImage {
     pub fn variant(&self, platform: &Platform) -> Result<&Variant, RegistryError> { select(&self.variants, platform) }
-
-    #[must_use]
-    pub fn linux_architectures(&self) -> Vec<Arch> {
-        self.variants
-            .iter()
-            .filter(|variant| variant.platform.os() == &Os::Linux)
-            .map(|variant| variant.platform.architecture().clone())
-            .unique_by(Arch::to_string)
-            .sorted_by_cached_key(Arch::to_string)
-            .collect()
-    }
 }
 
 pub struct Client {
@@ -129,9 +118,22 @@ impl Client {
 
     // --- [READING]
 
-    pub async fn inspect_all<'read>(&self, references: impl IntoIterator<Item = &'read Reference>) -> HashMap<&'read Reference, Result<InspectedImage, RegistryError>> {
+    pub async fn resolve_all<'read>(&self, references: impl IntoIterator<Item = &'read Reference>) -> HashMap<&'read Reference, Result<(PinnedImage, Vec<Platform>), RegistryError>> {
         let distinct = references.into_iter().collect::<HashSet<_>>();
-        future::join_all(distinct.into_iter().map(async |reference| (reference, self.inspect(reference).await))).await.into_iter().collect()
+        future::join_all(distinct.into_iter().map(async |reference| (reference, self.resolve(reference).await))).await.into_iter().collect()
+    }
+
+    pub async fn resolve(&self, reference: &Reference) -> Result<(PinnedImage, Vec<Platform>), RegistryError> {
+        self.read(reference, None, async |repository| {
+            let document = repository.read(&repository.reference).await?;
+            let image = PinnedImage::new(&repository.reference, document.digest.clone(), repository.credential.clone());
+            let platforms = match document.platforms() {
+                Some(platforms) => platforms,
+                None => variants(&repository, document, None).await?.into_iter().map(|variant| variant.platform).collect(),
+            };
+            Ok((image, platforms))
+        })
+        .await
     }
 
     pub async fn inspect(&self, reference: &Reference) -> Result<InspectedImage, RegistryError> {

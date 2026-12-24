@@ -6,15 +6,15 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 ## [01]-[EXECUTABLE_CHANGES]
 
-Carry a build between runners. In `deployment/application` and `containers/build`, capture source, context, target platforms, generated app files and dependencies. Publish each result by digest. A second runner can deploy it without the original checkout or a second build. Include each host program's bytes, target platform, arguments and supervisor scope in the review.
+Run every operation through one graph. Named apply, with the previews and promotions that use it, runs on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move local apply, rollback, ingress moves between machines and removal onto it, and delete the order each of them keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
 
-Extend `deployment/plan`, `deployment/machines` and `deployment/network` to describe provisioning and traffic changes. Give each new machine, address and route a producer. Resolve the native identity and host key from the recorded result. Resume after a lost supplier reply without ordering a second machine or switching traffic early.
+Save every change in a plan. Extend `deployment/plan` from published images on existing hosts to new machines, networks, source builds, services beyond PostgreSQL, queues, streams and daemons. Include each host program's bytes, target platform, arguments and supervisor scope in the review.
+
+Carry a build between runners. `containers/build` publishes a captured source by digest and `containers/registry` copies it. In `deployment/release`, publish to the declared `registry` so a second runner deploys without the checkout or another build.
 
 Allow a team to select one app in `deployment/requests`, `cli/` and `infrastructure/mcp`. Carry the [selection](../crates/infrastructure/placement/README.md#02-selections) of `infrastructure/placement` through plans, claims and execution, and observe every running workload that holds capacity. Show the affected consumers of a shared service, including senders in other apps.
 
-Generalize from those operations. Move shared scheduling, typed outputs, event reporting and dependency selection to `infrastructure/provisioning`. Use it for local apply, deployment, promotion, previews, rollback, moves and removal. Preserve capability-specific observation and recovery. A provider SDK stays in its capability package. Each effect reports its reason, interruption, costs, data impact and result.
-
-State and concurrency. Narrow the claims of `deployment/` from the environment to the addresses a change writes and reads, so unrelated apps deploy concurrently. Keep each resource's receipt, outputs, inputs and account in its record, and match a resumed plan to those records. Let `definition/project` select Google Cloud Storage, Azure Blob or PostgreSQL for state. Add commands in `cli/` that move state between stores, change its readers and settle a request with a lost reply. Seal saved plans to those readers.
+State and concurrency. Narrow the claims of `deployment/` from the environment to the addresses a change writes and reads, so unrelated apps deploy concurrently. Keep each resource's receipt, outputs, inputs and account in the record the graph writes, match a resumed plan to those records, and delete the request journal in `deployment/provisioning`. Open the Google Cloud Storage, Azure Blob and PostgreSQL stores a definition names for state, in `deployment/accounts`. Add commands in `cli/` that move state between stores, change its readers and settle a request with a lost reply. Seal saved plans to those readers.
 
 Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Show in the plan what `cloud/accounts` discovers in an account, with its owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
@@ -26,15 +26,17 @@ Install a matching engine and create a project. Finish the npm, PyPI, NuGet and 
 
 Continue deployment after the laptop disconnects. Run a controller and machine agent through `deployment/worker` and `hosts/service-manager`. Persist schedules, event cursors, deadlines and missed occurrences. Select a hosted controller when there is no machine.
 
+Run a task on a schedule. In `definition/project` and `deployment/application`, accept a cron expression beside the release and new-database triggers. Record each occurrence with its output and exit status, and state what happens to a missed one.
+
 Report deliveries through a destination outage. In `deployment/worker` and `messaging/jobs/postgres`, show each relay's current failure, pending work, conflicting receipts and last durable position per source. A machine restart must resume each route independently. Extend `deployment/requests/daemons` beyond status and restart to show versions, logs, restart history and partial changes across machines.
 
 Replace a replica while serving traffic. Share replacement and recovery in `containers/docker`. Use native health and exit events, readiness, restart limits and separate traffic drain and termination budgets. Honor ordering and limits under launchd and systemd.
 
-Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback.
+Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback. Judge compatibility per app, including after its machine was replaced. Remove containers and images once no retained release needs them.
 
-Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement.
+Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement. Move ingress to another machine, and withdraw the records of a machine its supplier no longer has.
 
-Issue and renew certificates. In `networking/dns` and `networking/certificates`, create, delegate and transfer zones, support RFC 2136 and provider records, perform ACME DNS challenges, publish the certificate and renew before expiry.
+Issue and renew certificates. In `networking/dns` and `networking/certificates`, create, delegate and transfer zones, support DNSSEC, RFC 2136 and provider records, perform ACME DNS challenges, publish the certificate and renew before expiry.
 
 Apply network access grants. Derive cloud firewalls and host nftables rules in `networking/virtual-networks` and `hosts/machine`. Preserve operator access during changes. Make ingress, private links, fixed egress and provider charges visible.
 
@@ -42,7 +44,7 @@ Change a busy database safely. In `databases/postgres/schema`, add explicit rena
 
 Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Archive key-value stores through the `databases/valkey` snapshot. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
 
-Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo.
+Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo. Deploy separate previews at the same time.
 
 Diagnose an outage without an attached client. In `observability/telemetry` and `observability/monitoring`, connect persistent collection, external probes, objectives, dashboards, alert delivery, silencing and status pages. Show missing series and delayed samples.
 
@@ -56,15 +58,19 @@ Evaluate a declared operating policy. In `deployment/plan` and `deployment/inven
 
 Definition and native extensions. Implement the [target interface](SHAPE.md) in `definition/project` and `definition/bindings`. Preserve typed app keys, source positions, omission and provider outputs. Add native resources with typed properties, import, replacement and drift. Give an explicit action a request identity and result. Keep transient values out of plans, reports and journals.
 
-Share a resource contract across independently packaged apps. Build on [single-resource readers and aggregate loading](design/definition.md#05-app_access) in `definition/configuration` and `sdks/`. A Python library and a TypeScript package should accept the connection their caller supplies without importing that app's generated file. Preserve producer and consumer roles when the library is published. Report a changed capability at its caller when regenerating.
+Pass values under the names a program reads. In `definition/project` and `deployment/application`, set environment variables of an app or container from resource outputs, plain settings and secrets. Name a secret as its store does and share it between apps. Select an existing Doppler project.
 
-Add C# and Rust definition discovery in `deployment/definition`. Extend scoped fixtures to C#, Rust and services beyond PostgreSQL so tests inherit the same grants, schema and extensions as a deployed app. Match teardown to the lifetime of the language's owning scope. Automation clients should observe progress, resume by operation ID and read partial results after a disconnect.
+Give workloads storage and size. Mount declared volumes in processes and containers. In `hosts/machine`, format, mount and grow a declared disk that a volume or service instance uses. State memory and CPU per environment in its place rules, and memory, CPU, settings and volume per service instance. `infrastructure/placement` accounts for each of them.
+
+Share a resource contract across independently packaged apps. Build on [single-resource readers and aggregate loading](design/definition.md#06-app_access) in `definition/configuration` and `sdks/`. A Python library and a TypeScript package should accept the connection their caller supplies without importing that app's generated file. Preserve producer and consumer roles when the library is published. Report a changed capability at its caller when regenerating.
+
+Add C# and Rust definition discovery in `deployment/definition`. Extend scoped fixtures to C#, Rust and services beyond PostgreSQL so tests inherit the same grants, schema and extensions as a deployed app. Match teardown to the lifetime of the language's owning scope. Give each request in `deployment/requests` a typed answer, publish its schema in `infrastructure/mcp` and generate typed SDK calls from it. Automation clients observe progress, resume by operation ID and read partial results after a disconnect.
 
 Development. In `deployment/development`, start one process and its dependencies, sync changed files, distinguish rebuilds from restarts and clone durable volumes for a new checkout. Show live resources and ownership in the dashboard. Work from the app directory and keep concurrent checkouts isolated.
 
-Build and distribution. In `containers/build/ecosystems`, cover npm, Yarn, Bun, pip and Poetry using their native lockfiles. Translate application inputs to BuildKit LLB. The library already accepts a native solve request. Add per-platform builders and portable caches. In `containers/registry`, promote indexes by digest across hosted registries, retain references and transfer missing layers over SSH.
+Build and distribution. In `containers/build/ecosystems`, cover npm, Yarn, Bun, pip and Poetry using their native lockfiles. Accept the module that receives generated files from a Python app whose build backend does not state it. Translate application inputs to BuildKit LLB. The library already accepts a native solve request. Add per-platform builders and portable caches. In `containers/registry`, promote indexes by digest across hosted registries, retain references and transfer missing layers over SSH.
 
-Extend [Rust subscriptions, workflow steps, signals and schedules](../crates/messaging/jobs/README.md) to the other SDKs, starting with [TypeScript and Python queue clients](design/jobs-and-streams.md). Start with a subscriber that reconnects at its durable position and reports expired history. Preserve 64-bit offsets, headers and cancellation reasons through each language. A workflow resumed after a crash reuses recorded results and reports a changed sequence before repeating a side effect. Expose replay, dead letters, priority, batches, child workflows and per-key concurrency.
+Extend [Rust subscriptions, workflow steps, signals and schedules](../crates/messaging/jobs/README.md) to the other SDKs, starting with [TypeScript and Python queue clients](design/jobs-and-streams.md). Start with a subscriber that reconnects at its durable position and reports expired history. Let a handler reject a job, delay its retry and decode a typed message. Preserve 64-bit offsets, headers and cancellation reasons through each language. A workflow resumed after a crash reuses recorded results and reports a changed sequence before repeating a side effect. Expose replay, dead letters, priority, batches, child workflows and per-key concurrency.
 
 ## [04]-[SUPPLIERS_AND_DATA]
 
@@ -72,9 +78,9 @@ New suppliers need a selectable account, capabilities, observed native state and
 
 Compute. In `cloud/compute`, price bundled local disks where a supplier reports billable capacity and units. Keep unsupported shapes unpriced. Expose prepaid terms, renewal and cancellation. Add OVHcloud, Scaleway, Vultr and Linode with disks and networking.
 
-Native clients. In `cloud/accounts` and the owning capability, use maintained SDKs and generate missing clients from published specifications. Keep pagination, asynchronous operations and error classification with the provider. Route account selection independently for each service.
+Native clients. In `cloud/accounts` and the owning capability, use maintained SDKs and generate missing clients from published specifications. Keep pagination, asynchronous operations and error classification with the provider. Name accounts per supplier in the backend and environment, and override one per resource.
 
-PostgreSQL. In `databases/managed-databases`, match extension versions, prerequisites, preloads and grants to the supplier's offer before ordering. Reconcile the result against the actual server catalog in `databases/postgres`. Cover schema, private access, jobs and recovery on DigitalOcean. Then let a deployment order RDS, Cloud SQL and Azure Flexible Server through the lifecycle the library has, and add Neon and Supabase.
+PostgreSQL. In `databases/managed-databases`, match extension versions, prerequisites, preloads and grants to the supplier's offer before ordering. Reconcile the result against the actual server catalog in `databases/postgres`. Cover schema, private access, jobs and recovery on DigitalOcean. Then let a deployment order RDS, Cloud SQL and Azure Flexible Server through the lifecycle the library has, and add Neon and Supabase. Connect over the declared private network, restrict sources and give apps the certificate authority of their server. Accept a database the team runs elsewhere from a secret, with its readers, queries and fixtures.
 
 Extend the [named SQL queries](design/postgresql.md) available to Node and Python apps to Rust and .NET. Use `databases/postgres/statements` for catalog evidence and `definition/configuration` for each driver. Carry custom codecs, schema identity and evidence for nullability through generation. A changed signature, missing privilege or ambiguous overload must identify the app, database, file and offending expression. Cover an extension operator and an overloaded function with a custom result type. Keep the native transaction in the caller's hands.
 
@@ -90,7 +96,7 @@ Analytics and search. Add `databases/clickhouse` and `databases/search` for colu
 
 Messaging. In `messaging/brokers` and `messaging/jobs`, relay committed work to SQS, Pub/Sub, Service Bus, Cloudflare Queues and NATS. Support ordered streams on NATS, Kafka, Kinesis and Event Hubs. Persist offsets, deduplicate redelivery by event identity and show lag per consumer.
 
-Networks and edge. Extend `networking/mesh-networks`, `virtual-networks` and `edge` for enrollment, plain WireGuard, private DNS, cross-account peering, private endpoints, load balancing, tunnels, CDN, signed playback and fixed egress. Reconcile routes before retiring the old path.
+Networks and edge. Extend `networking/mesh-networks`, `virtual-networks` and `edge` for enrollment, plain WireGuard, private DNS, cross-account peering, private endpoints, load balancing, tunnels, CDN, signed playback and fixed egress. Support additional address ranges and IPv6 per network, and cache policy and purge per route. Reconcile routes before retiring the old path.
 
 ## [05]-[COMPANY_SERVICES]
 

@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio::runtime::Builder;
 use zirbana_docker::ContainerSpec;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Plan, Resource, Step};
+use zirbana_docker::projects::plan::{Change, Plan, Progress, Resource, Step};
 use zirbana_placement::resources::Os;
 
 use super::{Failure, IMAGE, PROJECT, SEARCH, owned, pinned, row, search, spec_of, tools};
@@ -38,7 +38,7 @@ proptest! {
             needs: needs.iter().map(|&need| Resource::Container(named(need))).collect(),
         });
         let (ended, running) = (RefCell::new(Vec::new()), RefCell::new(0_usize));
-        let applied = Plan { steps: steps.collect() }.execute(bound, async |change: Change| {
+        let applying = Plan { steps: steps.collect() }.execute(bound, async |change: Change| {
             let Change::Remove { id: name, .. } = &change else { return Err(NEVec::new(String::new())) };
             *running.borrow_mut() += 1;
             let busy = *running.borrow();
@@ -48,13 +48,16 @@ proptest! {
             let fails = name.parse::<usize>().ok().and_then(|position| stated.get(position)).is_some_and(|(fails, _)| *fails);
             if fails { Err(NEVec::new(name.clone())) } else { Ok(outputs(&change)) }
         });
-        let failures = Builder::new_current_thread().build()?.block_on(applied).err().into_iter().flatten().collect::<BTreeSet<_>>();
+        let Progress { failed, withheld, .. } = Builder::new_current_thread().build()?.block_on(applying);
+        let failures = failed.into_iter().map(|(_, failure)| failure).collect::<BTreeSet<_>>();
+        let withheld = withheld.iter().map(|resource| resource.name().to_owned()).collect::<BTreeSet<_>>();
         let ended = ended.into_inner();
         prop_assert!(ended.iter().all(|(_, busy)| *busy <= bound.get()), "a bound of {} over {:?}", bound, ended);
         let order = ended.into_iter().enumerate().map(|(turn, (name, _))| (name, turn)).collect::<BTreeMap<_, _>>();
         let select = |wanted: fn(&(bool, bool)) -> bool| reached.iter().enumerate().filter(|(_, state)| wanted(state)).map(|(position, _)| named(position)).collect::<BTreeSet<_>>();
         prop_assert_eq!(order.keys().cloned().collect::<BTreeSet<_>>(), select(|&(runs, _)| runs));
         prop_assert_eq!(failures, select(|&(runs, fails)| runs && fails));
+        prop_assert_eq!(withheld, select(|&(runs, _)| !runs));
         prop_assert!(needs.iter().enumerate().all(|(position, needs)| order.get(&named(position)).is_none_or(|turn| needs.iter().all(|&need| order.get(&named(need)).is_some_and(|earlier| earlier < turn)))));
     }
 }
@@ -100,7 +103,7 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(#[case] r
         changes.borrow_mut().push(label.clone());
         if fails { Err(NEVec::new(label)) } else { Ok(outputs(&change)) }
     });
-    let failed = outcome.await.err().map_or_default(Vec::from);
+    let failed = outcome.await.failed.into_iter().map(|(_, failure)| failure).collect::<Vec<_>>();
     let mut ran = changes.into_inner();
     let turn = |label: &str| ran.iter().position(|done| done == label);
     assert!(turn("create search").is_none_or(|created| turn("remove old") < Some(created)), "the port is free before {SEARCH} starts: {ran:?}");

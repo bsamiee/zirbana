@@ -499,6 +499,7 @@ impl Server<'_> {
 }
 
 impl Server<'_> {
+    #[cfg_attr(not(feature = "docker"), expect(clippy::unused_async, reason = "Only a container is measured"))]
     async fn measured(&self) -> Result<LiveState, PostgresError> {
         #[cfg(feature = "docker")]
         if let Some(container) = self.endpoints.container {

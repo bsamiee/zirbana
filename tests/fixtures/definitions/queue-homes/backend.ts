@@ -4,7 +4,7 @@ import { azure } from 'zirbana/azure';
 import { cloudflare } from 'zirbana/cloudflare';
 
 const orders = postgres();
-const invoices = queue('invoices', { from: orders });
+const invoices = queue('invoices', { database: orders });
 const ledger = postgres({
     structure: './sql/ledger',
     extensions: ['btree_gin', { name: 'vector', version: '0.8.7' }],

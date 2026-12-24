@@ -1,5 +1,6 @@
 use core::fmt;
 
+use itertools::Itertools;
 use oci_spec::image::{Arch, Os, Platform};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -40,6 +41,12 @@ pub fn matches(available: &Platform, wanted: &Platform) -> bool {
         })
     }
     (available.os(), available.architecture(), variant(available)) == (wanted.os(), wanted.architecture(), variant(wanted))
+}
+
+#[must_use]
+pub fn linux_architectures(platforms: &[Platform]) -> Vec<Arch> {
+    let architectures = platforms.iter().filter(|platform| platform.os() == &Os::Linux).map(|platform| platform.architecture().clone());
+    architectures.unique_by(Arch::to_string).sorted_by_cached_key(Arch::to_string).collect()
 }
 
 #[must_use]

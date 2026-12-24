@@ -9,15 +9,17 @@ use bollard::models::{
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
-use zirbana_docker::containers::is_running;
-use zirbana_docker::projects::replacement::Retention;
+use zirbana_docker::containers::{is_running, name_of};
+use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ContainerSpec, Docker, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy};
 
 use super::publication::BackendLocation;
-use super::refused;
+use super::{LOADS_WITHIN, observation_deadline, observe_until, refused};
 use crate::DeploymentError;
 use crate::containers::{pinned, read_file, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
@@ -29,8 +31,6 @@ use crate::services::traefik::{ADMINISTRATION, USER};
 const DIRECTORY: &str = "/var/lib/traefik";
 
 pub(super) const RESOLVER: &str = "public";
-
-pub(super) const ROUTES: &str = "routes";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -93,7 +93,7 @@ impl Host for ProxyContainer<'_> {
     }
 }
 
-pub(super) struct Gateway<'deployment> {
+pub(crate) struct Gateway<'deployment> {
     pub docker: &'deployment Docker,
     pub project: &'deployment Project,
     pub owner: &'deployment Id<{ Kind::Machine }>,
@@ -102,20 +102,35 @@ pub(super) struct Gateway<'deployment> {
 }
 
 impl<'deployment> Gateway<'deployment> {
-    pub(super) fn new(docker: &'deployment Docker, project: &'deployment Project, owner: &'deployment Id<{ Kind::Machine }>) -> Self {
+    pub(crate) fn new(docker: &'deployment Docker, project: &'deployment Project, owner: &'deployment Id<{ Kind::Machine }>) -> Self {
         Self { docker, project, owner, name: proxy_name(project), bridge: project.network().name }
     }
 
     // --- [CONTAINERS]
 
-    pub(super) async fn container(&self, (public, private): (&[IpAddr], &BTreeSet<IpAddr>), certificates: Option<&Acme>) -> Result<String, DeploymentError> {
-        let volume = format!("{}.state", self.name);
-        if retained_proxy(self.docker, self.project).await?.is_some() && self.docker.volume(&volume).await?.is_none() {
-            return Err(refused(self.owner.name(), format!("retained ingress state {volume} is missing")));
+    pub(super) async fn listening(&self, observed: &Observation, addresses: (&[IpAddr], &BTreeSet<IpAddr>), certificates: Option<&Acme>) -> Result<(String, LoadedConfiguration), DeploymentError> {
+        let answered = async {
+            let proxy = self.container(observed, addresses, certificates).await?;
+            let loaded = observe_until(observation_deadline(LOADS_WITHIN)?, async || Ok(serving(self.docker, &proxy).loaded().await.ok())).await?;
+            Ok((proxy, loaded))
+        };
+        match Box::pin(answered).await {
+            Ok(listening) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&listening.0)) => Ok(listening),
+            Ok(listening) => Ok(self.docker.settle(self.project, &self.name, Handover::Complete).await.map(|()| listening)?),
+            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &self.name, Handover::RollBack)).await.map_err(DeploymentError::from)),
         }
-        let marks = [NAMESPACE.key(Label::Name), NAMESPACE.key(WorkloadLabel::Ingress)].map(|label| (label, self.name.clone()));
-        let labels = self.project.labels().into_iter().chain(marks).collect();
-        self.docker.ensure_volume(&self.project.namespace, VolumeCreateRequest { name: Some(volume.clone()), labels: Some(labels), ..VolumeCreateRequest::default() }).await?;
+    }
+
+    fn held<'observed>(&self, observed: &'observed Observation) -> Option<&'observed ContainerInspectResponse> { observed.containers.iter().find(|held| name_of(held) == Some(&self.name)) }
+
+    async fn container(&self, observed: &Observation, (public, private): (&[IpAddr], &BTreeSet<IpAddr>), certificates: Option<&Acme>) -> Result<String, DeploymentError> {
+        let volume = format!("{}.state", self.name);
+        if !observed.volumes.iter().any(|held| held.name == volume) {
+            self.held(observed).is_none().ok_or_else(|| refused(self.owner.name(), format!("retained ingress state {volume} is missing")))?;
+            let marks = [NAMESPACE.key(Label::Name), NAMESPACE.key(WorkloadLabel::Ingress)].map(|label| (label, self.name.clone()));
+            let labels = self.project.labels().into_iter().chain(marks).collect();
+            self.docker.ensure_volume(&self.project.namespace, VolumeCreateRequest { name: Some(volume.clone()), labels: Some(labels), ..VolumeCreateRequest::default() }).await?;
+        }
         let public = public
             .iter()
             .map(|address| match address {
@@ -151,10 +166,10 @@ impl<'deployment> Gateway<'deployment> {
             }),
             ..ContainerCreateBody::default()
         };
-        self.converge(&self.name, ServiceEngine::Traefik, body).await
+        self.converge(observed, &self.name, ServiceEngine::Traefik, body).await
     }
 
-    pub(super) async fn converge(&self, name: &str, engine: ServiceEngine, mut body: ContainerCreateBody) -> Result<String, DeploymentError> {
+    pub(super) async fn converge(&self, observed: &Observation, name: &str, engine: ServiceEngine, mut body: ContainerCreateBody) -> Result<String, DeploymentError> {
         let host = body.host_config.get_or_insert_default();
         host.network_mode = Some(self.bridge.clone());
         host.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
@@ -162,7 +177,7 @@ impl<'deployment> Gateway<'deployment> {
         body.labels = Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Ingress), name.to_owned()), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
         let retention = if name == self.name { Retention::Keep } else { Retention::Remove };
         let spec = ContainerSpec { project: self.project.clone(), name: name.to_owned(), identity: name.to_owned(), image: pinned(engine.image()), body, retention, .. };
-        Ok(self.docker.converge(&spec).await?)
+        Ok(self.docker.converge_from(&spec, observed).await?)
     }
 
     // --- [BACKENDS]

@@ -15,97 +15,71 @@ use zirbana::route::Edge;
 use zirbana_accounts::{Lookup, Observation, Progress, Recorded, Supplier};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::Zone;
-use zirbana_docker::{Docker, Project};
+use zirbana_docker::{Docker, Project, projects};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 use zirbana_edge::{Connector, Tunnel};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_state::records::Revision;
 
-use super::dns;
 use super::gateway::{Entry, Gateway};
+use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, allocation, refused};
 use crate::state::{Claim, Snapshot};
-use crate::{DeploymentError, ownership};
 
 // --- [CONNECTORS] ----------------------------------------------------------------------
 
-#[derive(Debug)]
-struct Connection {
-    tunnel: Recorded,
-    origins: BTreeMap<String, Option<Url>>,
-    routes: Vec<Route>,
-}
-
-#[derive(Debug)]
-struct Route {
-    host: Domain,
-    zone: DnsZone,
-    tunnels: Tunnels,
+#[derive(Debug, Clone)]
+pub(crate) struct Entrance {
+    hostname: String,
     cache_rules: CacheRules,
     caches: bool,
 }
 
-pub(super) async fn published(
-    gateway: &Gateway<'_>,
-    routes: &[(&Domain, &DnsZone, &Edge)],
-    (claim, revision): (&Claim, Revision),
-    accounts: &Accounts,
-    deadline: Instant,
-) -> Result<(), DeploymentError> {
-    for connection in prepared(gateway, routes, &Provisioning { claim, revision, deadline: Some(deadline) }, accounts).await? {
-        serve(gateway, &connection, (claim, revision), accounts, deadline).await?;
+impl Entrance {
+    pub(super) fn record(&self, host: &Domain) -> Result<RecordSet, DeploymentError> { Ok(RecordSet::parse(host.as_ref(), "CNAME", Ttl::Automatic, [self.hostname.as_str()])?.proxied()?) }
+
+    pub(super) async fn cache(&self, host: &Domain, owner: Uuid) -> Result<(), DeploymentError> {
+        Ok(if self.caches { self.cache_rules.respect_origin(host.as_ref(), owner).await.map(drop) } else { self.cache_rules.delete(host.as_ref(), owner).await }?)
     }
-    Ok(())
 }
 
-async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)], run: &Provisioning<'_>, accounts: &Accounts) -> Result<Vec<Connection>, DeploymentError> {
+pub(super) async fn opened(
+    (gateway, observed): (&Gateway<'_>, &projects::Observation),
+    declared: &[(&Domain, &DnsZone, &Edge)],
+    run: &Provisioning<'_>,
+    accounts: &Accounts,
+) -> Result<BTreeMap<Domain, Entrance>, DeploymentError> {
     let project = gateway.project;
     let origin = Url::parse(&format!("http://{}:{}", gateway.name, Entry::Edge.port())).map_err(io::Error::other)?;
     let prepared = stream::iter(declared)
-        .then(async |&(domain, zone, Edge::Tunnel(tunnel))| {
+        .then(async |&(host, zone, Edge::Tunnel(tunnel))| {
             let (tunnels, cache_rules) = accounts.edge(zone, tunnel).await?;
-            Ok::<_, DeploymentError>(Route { host: domain.clone(), zone: zone.clone(), tunnels, cache_rules, caches: tunnel.cache })
+            Ok::<_, DeploymentError>((tunnels.id(), [(host, tunnels, cache_rules, tunnel.cache)]))
         })
         .try_collect::<Vec<_>>()
         .await?;
-    let groups = grouped::<_, _, Vec<_>>(prepared.into_iter().map(|route| (route.tunnels.id(), [route])));
-    let mut connections = Vec::new();
-    for (account, routes) in groups {
-        let Some(Route { tunnels, .. }) = routes.first() else { continue };
+    let mut entrances = BTreeMap::new();
+    for (account, routes) in grouped::<_, _, Vec<_>>(prepared) {
+        let Some((_, tunnels, ..)) = routes.first() else { continue };
         let target = OperationTarget::Tunnel { account, name: project.to_string() };
-        let Some(tunnel) = allocate(tunnels, &target, run).await? else { continue };
-        let owner = allocation(&run.state(), &target)?.map(|held| held.owner);
-        let origins = routes.iter().map(|route| (route.host.to_string(), Some(origin.clone()))).collect();
-        connections.push(Connection { tunnel: Recorded { identity: tunnel.identity, owner }, origins, routes });
-    }
-    Ok(connections)
-}
-
-async fn serve(gateway: &Gateway<'_>, connection: &Connection, (claim, revision): (&Claim, Revision), accounts: &Accounts, deadline: Instant) -> Result<(), DeploymentError> {
-    let Some(Route { tunnels, .. }) = connection.routes.first() else { return Ok(()) };
-    let run = async |connector: Connector| {
-        let body = ContainerCreateBody {
-            cmd: Some(connector.arguments),
-            env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
-            ..ContainerCreateBody::default()
+        let tunnel = allocate(tunnels, &target, run).await?.ok_or_else(|| refused(&target, "is not ready"))?;
+        let recorded = Recorded { identity: tunnel.identity, owner: allocation(&run.state(), &target)?.map(|held| held.owner) };
+        let origins = routes.iter().map(|(host, ..)| (host.to_string(), Some(origin.clone()))).collect();
+        let connect = async |connector: Connector| {
+            let body = ContainerCreateBody {
+                cmd: Some(connector.arguments),
+                env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
+                ..ContainerCreateBody::default()
+            };
+            gateway.converge(observed, &connector_name(&gateway.name, &recorded.identity.id), ServiceEngine::Cloudflared, body).await.map(drop)
         };
-        gateway.converge(&connector_name(&gateway.name, &connection.tunnel.identity.id), ServiceEngine::Cloudflared, body).await.map(drop)
-    };
-    let remaining = || deadline.saturating_duration_since(Instant::now());
-    let served = Box::pin(tunnels.serve(&connection.tunnel, &connection.origins, Uuid::new_v4(), run, remaining())).await?;
-    let owner = ownership::owner(gateway.project);
-    for Route { host, zone, cache_rules, caches, .. } in &connection.routes {
-        let record = RecordSet::parse(host.as_ref(), "CNAME", Ttl::Automatic, [served.observed.hostname.as_str()])?.proxied()?;
-        if *caches {
-            cache_rules.respect_origin(host.as_ref(), owner).await?;
-        } else {
-            cache_rules.delete(host.as_ref(), owner).await?;
-        }
-        dns::published((gateway.project, gateway.owner), (host, zone), dns::Destination::Records(vec![record]), claim, revision, accounts, remaining()).await?;
+        let remaining = run.deadline.map_or(super::LOADS_WITHIN, |deadline| deadline.saturating_duration_since(Instant::now()));
+        let served = Box::pin(tunnels.serve(&recorded, &origins, Uuid::new_v4(), connect, remaining)).await?;
+        entrances
+            .extend(routes.iter().map(|(host, _, cache_rules, caches)| ((*host).clone(), Entrance { hostname: served.observed.hostname.clone(), cache_rules: cache_rules.clone(), caches: *caches })));
     }
-    Ok(())
+    Ok(entrances)
 }
 
 async fn allocate(tunnels: &Tunnels, target: &OperationTarget, run: &Provisioning<'_>) -> Result<Option<Observation<Tunnel>>, DeploymentError> {
@@ -189,5 +163,5 @@ pub(crate) async fn account_client(named: &Environment, accounts: &Accounts, acc
 pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let (OperationAction::Create, OperationTarget::Tunnel { account, .. }) = (id.action, &id.target) else { return Ok(false) };
     let Some(client) = account_client(named, accounts, *account).await? else { return Ok(false) };
-    Ok(allocate(&client, &id.target, &Provisioning { claim, revision: id.revision, deadline: None }).await?.is_some())
+    Ok(allocate(&client, &id.target, &Provisioning::observing(claim, id.revision)).await?.is_some())
 }

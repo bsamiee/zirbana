@@ -4,12 +4,12 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["Cron", "GitHubDelivery", "PreviewPolicy", "Repository", "delivery"]
+__all__ = ["Cron", "Delivery", "PreviewPolicy", "Repository", "delivery"]
 
 type Cron = str
 """A five-field GitHub Actions cron expression."""
 
-class GitHubDelivery(TypedDict):
+class Delivery(TypedDict):
     """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
 
     branch: NotRequired[str]
@@ -31,9 +31,8 @@ class PreviewPolicy(TypedDict):
     lifetime: zirbana.Duration
     """Maximum lifetime from pull request creation."""
 
-class Repository(TypedDict):
-    name: str
-    owner: str
+type Repository = str
+"""GitHub repository as `<owner>/<name>`."""
 
 def delivery(production: zirbana.Environment, /, *, branch: str | None = None, drift: Cron | None = None, preview: PreviewPolicy | None = None, repository: Repository | None = None, runner: str | None = None) -> zirbana.DeliveryGithubDelivery:
     """GitHub delivery settings. By default, use the Git repository's origin and default branch.

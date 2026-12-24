@@ -11,7 +11,6 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgSslMode;
-use tokio::time::{Instant, timeout_at};
 use url::Host;
 use uuid::Uuid;
 use zirbana::errors::{Refusal, Site};
@@ -29,7 +28,6 @@ use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
 use zirbana_postgres::{DatabaseSpec, Endpoints};
-use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -129,6 +127,8 @@ impl core::fmt::Display for Change {
 
 impl Change {
     pub(crate) const fn configuration(&self) -> &Configuration { &self.intent.configuration }
+
+    pub(crate) const fn is_order(&self) -> bool { !matches!(self.action, OperationAction::Retain) }
 
     pub(crate) async fn observe(
         backend: &Name,
@@ -381,9 +381,6 @@ impl Cluster<'_> {
             let pool = held.iter().find(|pool| pool.is_owned_by(owner));
             pool.map(|pool| (pool, Recorded { identity: pool.identity.clone(), owner: Some(owner) }))
         };
-        for (_, pool) in recorded.keys().filter(|database| !databases.iter().any(|wanted| wanted.name == **database)).filter_map(|database| kept(database)) {
-            pools.remove(&pool, attempt).await?;
-        }
         let sizes = spec.pooled_connections(&observed, bound);
         let stored = InstanceRecord { name, instance: record };
         let named = futures::stream::iter(&databases).then(async |&DatabaseSpec { name: database, .. }| {
@@ -416,36 +413,36 @@ pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine
     }
 }
 
-pub(crate) async fn reconcile(
-    changes: &BTreeMap<Name, Change>,
-    instances: &[Instance<InstancePlacement>],
-    accounts: &Accounts,
-    revision: Revision,
-    claim: &Claim,
-    (bound, deadline): (NonZero<usize>, Instant),
-) -> Result<(BTreeMap<Name, HostedEndpoint>, Vec<(Name, DeploymentError)>), DeploymentError> {
-    let mut endpoints = BTreeMap::new();
-    let mut failures = Vec::new();
-    for instance in instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))) {
-        let name = instance.name();
-        let apply = async {
-            unsupported(instance).map_or(Ok(()), |refused| Err(refuse(name, refused.reason)))?;
-            let change = changes.get(name).ok_or_else(|| refuse(name, "the managed database has no reviewed operation"))?;
-            change.require_offer(instance)?;
-            let configuration = &change.intent.configuration;
-            let team = configuration.account(accounts).await?;
-            let managed = Cluster { name, configuration, team: &team };
-            let (cluster, attempt) = managed.acquire(&Provisioning { claim, revision, deadline: Some(deadline) }, change).await?;
-            let (host, port, pools) = managed.share(instance, &cluster, attempt, claim, bound).await?;
-            Ok::<_, DeploymentError>(HostedEndpoint { host, port, pool: Some(PostgresPool::Named(pools)), reader: None, region: cluster.location.region, tls: Tls::Require })
-        };
-        match timeout_at(deadline, apply).await.unwrap_or_else(|_| Err(refuse(name, "the hosted database did not converge before the deadline"))) {
-            Ok(endpoint) => drop(endpoints.insert(name.clone(), endpoint)),
-            Err(error @ DeploymentError::Store(_)) => return Err(error),
-            Err(error) => failures.push((name.clone(), error)),
+pub(crate) async fn converge(change: &Change, instance: &Instance<InstancePlacement>, accounts: &Accounts, run: &Provisioning<'_>, bound: NonZero<usize>) -> Result<HostedEndpoint, DeploymentError> {
+    let name = instance.name();
+    unsupported(instance).map_or(Ok(()), |refused| Err(refuse(name, refused.reason)))?;
+    change.require_offer(instance)?;
+    let configuration = &change.intent.configuration;
+    let team = configuration.account(accounts).await?;
+    let managed = Cluster { name, configuration, team: &team };
+    let (cluster, attempt) = managed.acquire(run, change).await?;
+    let (host, port, pools) = managed.share(instance, &cluster, attempt, run.claim, bound).await?;
+    Ok(HostedEndpoint { host, port, pool: Some(PostgresPool::Named(pools)), reader: None, region: cluster.location.region, tls: Tls::Require })
+}
+
+pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
+    let recorded = state.contents.record.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
+    recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
+}
+
+pub(crate) async fn release_pools(change: &Change, name: &Name, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
+    let target = OperationTarget::ManagedDatabase(name.clone());
+    let held = allocation(state, &target)?.ok_or_else(|| refused(&target, "has no recorded database allocation"))?;
+    let team = change.intent.configuration.account(accounts).await?;
+    let pools: &dyn Supplier<Pool> = &team;
+    let server = held.identity.as_ref().map(|identity| identity.id.as_str());
+    for pool in pools.discover().try_filter(|pool| ready(Some(pool.observed.server.as_str()) == server)).try_collect::<Vec<_>>().await? {
+        let owner = unclaimed.iter().map(|database| Uuid::new_v5(&held.owner, database.as_bytes())).find(|owner| pool.is_owned_by(*owner));
+        if owner.is_some() {
+            pools.remove(&Recorded { identity: pool.identity.clone(), owner }, held.owner).await?;
         }
     }
-    Ok((endpoints, failures))
+    Ok(())
 }
 
 pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<Machine>>, offers: &BTreeMap<Name, Offer>, state: &Snapshot) -> Result<(), DeploymentError> {
@@ -476,7 +473,7 @@ pub(crate) async fn repair(accounts: &Accounts, claim: &Claim, id: &OperationId)
     let Some(plan) = intent::<Request>(&claim.state(), id)? else { return Ok(false) };
     let team = plan.configuration.account(accounts).await?;
     let cluster = Cluster { name, configuration: &plan.configuration, team: &team };
-    let run = Provisioning { claim, revision: id.revision, deadline: None };
+    let run = Provisioning::observing(claim, id.revision);
     Ok(cluster.change(&run, id, &plan).await?.is_some())
 }
 

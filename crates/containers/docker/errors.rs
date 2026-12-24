@@ -86,6 +86,8 @@ pub enum DockerError {
     Conflict(NEVec<Conflict>),
     #[error("{resource} changed since it was observed")]
     InputChanged { resource: Resource },
+    #[error("{resource} stays as it was, as a change it needs failed")]
+    Withheld { resource: Resource },
     #[error("Docker could not publish host port {port} because it is already allocated")]
     PortAllocated { port: NonZero<u16>, source: Error },
     #[error("container `{name}` is not ready: {reason}")]

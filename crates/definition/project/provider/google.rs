@@ -1,13 +1,11 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
+use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
+use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "GoogleCompute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing.")]
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "google.Compute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing.")]
 pub struct Compute {
     #[schemars(description = "The Google Cloud project ID.")]
     pub project: String,
@@ -16,19 +14,31 @@ pub struct Compute {
     #[schemars(description = "The Compute Engine machine type name.")]
     pub machine_type: String,
     #[schemars(description = "The source image resource path for the boot disk.")]
-    pub image: Option<String>,
+    pub image: Option<String> = None,
     #[schemars(description = "An existing network resource path. Omit when a subnetwork identifies its network.")]
-    pub network: Option<String>,
-    pub subnetwork: Option<String>,
-    #[serde(default)]
-    pub external_ip: bool,
+    pub network: Option<String> = None,
+    pub subnetwork: Option<String> = None,
+    pub external_ip: bool = false,
     #[schemars(description = "Credential variable prefix for Google Cloud.")]
-    pub credential: Option<VariableName>,
+    pub credential: Option<VariableName> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "GoogleCloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.")]
+impl Compute {
+    pub(crate) fn offering(&self) -> Offering<'_> {
+        Offering {
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, zone: &self.zone } },
+            launches: self.image.is_some(),
+            login: Login::Unprivileged,
+            unattached: self.network.is_none() && self.subnetwork.is_none(),
+            private: !self.external_ip,
+            options: &[AssetOption::Device, AssetOption::Interface],
+            ..
+        }
+    }
+}
+
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "google.CloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.")]
 pub struct CloudSql {
     #[schemars(description = "The Google Cloud project ID.")]
     pub project: String,
@@ -36,12 +46,11 @@ pub struct CloudSql {
     pub region: String,
     #[schemars(description = "The Cloud SQL instance tier.")]
     pub tier: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub credential: Option<VariableName>,
+    pub credential: Option<VariableName> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "Google")]
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "google.Zone")]
 pub struct Zone {
     pub project: String,
 }
