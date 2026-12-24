@@ -212,6 +212,16 @@ impl Environment {
 
     pub(crate) async fn discard(&self, keys: Vec<Path>) { drop(join_all(keys.iter().map(|key| self.store.remove(key))).await); }
 
+    pub(crate) async fn clear(&self) -> Result<(), StateFailure> {
+        let (head, mut copied) = (self.head(), Vec::new());
+        for key in self.store.list(&self.root).await?.into_iter().filter(|key| *key != head) {
+            let fence = self.store.read(&key).await?.is_some_and(|found| found.bytes == CLOSED);
+            copied.extend((!fence).then_some(key));
+        }
+        self.discard(copied).await;
+        Ok(())
+    }
+
     // --- [PRESENCE]
 
     pub(crate) async fn attend(&self, claim: Uuid, lease: Duration) -> Result<Box<dyn Any + Send + Sync>, StateFailure> {

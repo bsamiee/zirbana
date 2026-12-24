@@ -1,6 +1,3 @@
-use zirbana_state::Files;
-use zirbana_state::records::Fingerprint;
-use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use core::error::Error;
 use core::future::pending;
 use core::net::Ipv4Addr;
@@ -38,10 +35,12 @@ use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{WorkloadLabel, labelled, project, unit};
-use zirbana_deployment::record::Deployed;
+use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
+use zirbana_state::Files;
+use zirbana_state::records::Fingerprint;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};

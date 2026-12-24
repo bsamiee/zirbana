@@ -25,13 +25,13 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [remote](../crates/infrastructure/deployment/remote.rs) handles named machines. [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
 
-[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
+[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns, and [journal](../crates/infrastructure/deployment/journal.rs) the operations it requested. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
 Direct `apply` plans from current inputs. A [saved deployment](../crates/infrastructure/deployment/plan/saved.rs) binds a named environment to the reviewed definition, engine, state, schema files, image digests, placement and live resource identities. The executor observes the targets again and claims the observed state before acting. The journal distinguishes an interrupted execution from an unrelated change. [Releases](design/releases.md) describes the current limits.
 
 ## [03]-[INTERRUPTION_AND_OWNERSHIP]
 
-[State](../crates/infrastructure/state/) stores a snapshot, release history and ordered journal per environment. A local file lock or conditional write to a dedicated S3-compatible bucket grants one writer. A bucket claim can outlive its process. A saved plan compares its state basis to the complete snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
+[State](../crates/infrastructure/state/) claims addresses, appends requests and keeps one record per address over any store with conditional writes. Holders of unrelated addresses write at the same time. Deployment claims the whole environment and stores its own operation journal in those records. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
 [Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Each implementation determines which identifiers survive replacement, which requests can be retried and how a lost reply can be recovered.
 
@@ -62,7 +62,7 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 |  [13]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
 |  [14]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
 
-Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, state, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
+Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
 
 ## [05]-[PLANNED_EXECUTION]
 

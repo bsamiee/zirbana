@@ -23,7 +23,10 @@ async fn state_moves_with_one_active_store() -> Result<(), Box<dyn core::error::
     let open = claim.intend("web".into(), "create".into(), Intent::new(json!(1)), (), Timestamp::UNIX_EPOCH).await?;
     assert_matches!(laptop.transfer::<Services>("production", &team, &holder("bob")).await, Err(StateFailure::Held { .. }));
     claim.release().await?;
+    let paused = laptop.claim::<Services>("production", writing("api"), &holder("eve")).await?;
+    laptop.take_over("production", ["api".to_owned()]).await?;
     laptop.transfer::<Services>("production", &team, &holder("bob")).await?;
+    assert_matches!(paused.require_current().await, Err(StateFailure::Ended { .. }), "a move keeps an earlier holder fenced");
     assert_matches!(laptop.claim::<Services>("production", writing("web"), &holder("ann")).await, Err(StateFailure::Moved { to, .. }) if to.contains("InMemory"));
     let moved = team.claim::<Services>("production", writing("web"), &holder("ann")).await?;
     moved.receive(open, Reply::Accepted("w1".into())).await?;

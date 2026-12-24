@@ -1,40 +1,89 @@
 # [STATE]
 
-`zirbana-state` keeps any serializable value for each environment of a project, with its releases and a journal of requests, in local files or an S3-compatible bucket. One claim writes at a time, and a program that stops midway finds what it had sent.
+`zirbana-state` lets programs change one environment at the same time. Each program claims the addresses it writes, records a request before sending it, and reads back what an interrupted run left open. State is kept in local files, an S3-compatible bucket, Google Cloud Storage, Azure Blob Storage or PostgreSQL.
 
 ```rust
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use zirbana::names::Name;
-use zirbana_state::environment::{ClaimStore, Holder};
-use zirbana_state::errors::StateFailure;
+use jiff::Timestamp;
+use object_store::path::Path;
+use serde_json::{Value, json};
+use zirbana_state::records::Intent;
+use zirbana_state::{Environments, Files, Holder, Model, Scope, StateFailure};
 
-async fn count_deployment(folder: PathBuf, project: Name, environment: &Name, holder: &Holder) -> Result<u64, StateFailure> {
-    let store = ClaimStore::File { store: folder, backend: project };
-    let mut claim = store.open::<u64>(environment, holder).await?;
-    let deployments = claim
-        .update(|state| {
-            state.contents += 1;
-            Ok::<_, StateFailure>(state.contents)
-        })
-        .await?;
-    claim.release().await?;
-    Ok(deployments)
+#[derive(Debug, Clone, PartialEq)]
+struct Services;
+
+impl Model for Services {
+    type Account = String;
+    type Action = String;
+    type Address = String;
+    type Basis = ();
+    type Inputs = Value;
+    type Outputs = Value;
+    type Receipt = String;
+}
+
+async fn create_database(folder: PathBuf, holder: &Holder, create: impl AsyncFn(uuid::Uuid) -> String) -> Result<(), StateFailure> {
+    let environments = Environments { store: Arc::new(Files::new(folder)), prefix: Path::from("shop"), key: None, lease: core::time::Duration::from_mins(1) };
+    let claim = environments.claim::<Services>("production", Scope::write(["database".to_owned()]), holder).await?;
+    let intent = Intent::new(json!({ "size": "small" }));
+    let request = claim.intend("database".to_owned(), "create".to_owned(), intent, (), Timestamp::now()).await?;
+    claim.dispatch(request, Timestamp::now()).await?;
+    let native = create(request).await;
+    claim.complete(request, Some(native), Some(json!({ "port": 5432 })), Timestamp::now()).await?;
+    claim.release().await
 }
 ```
 
-- `ClaimStore::read` reads without a claim
-- `Snapshot::basis` identifies the complete snapshot. `Claim::require_basis` refuses a plan if the snapshot changed
-- `Claim::update` writes every change of its closure together, and the claim shows them once they are stored
-- `Claim::reconcile` reads the stored state after a write with a lost reply
-- `Claim::intend` records a request before it is sent and returns the same request ID when it is sent again
-- `Operation::sequence` gives the order in which requests were recorded across revisions
-- `Claim::receive` keeps the provider's receipt, and `Claim::complete` ends the request
-- `ClaimStore::inspect` lists revisions and the holder, and `revision` reads a retained one
-- `environment::Exposed` writes the secrets of a value, which `secrecy` leaves out
+`Model` names the types a program records. Addresses form a hierarchy, and `String` addresses use `/` between parts.
 
-File claims end with the process holding them. Bucket claims use conditional writes and stay after a crash. Call `bucket::Store::unlock` once the holder stops.
+## [01]-[CLAIMS]
 
-Bucket claims finish a staged archive before writing new state. Each revision has one archive object.
+- `claim` refuses an address that another holder writes, or reads while this claim would write it, and names that holder
+- `state` shows the claimed addresses alone. `update` stores every change of its closure together and refuses an address outside the claim
+- Each change is a separate record beside a small head, so its cost follows its own size. `release` and `checkpoint` merge them
+- `require_current` refuses once the claim ended. Call it before a change that cannot be repeated
+- Local claims end with their process. Remote claims renew while their process runs
+- `lease` sets how long an unrenewed remote claim holds its addresses, by the store's clock
+- `take_over` ends the claims on the named addresses at once. A later write by their holders is refused
 
-Bucket records are sealed with age. `StateKey` takes an identity or a file of identities. The first identity seals records and each identity can open them. Put a new identity first and call `Claim::rekey` to seal state and its history again.
+## [02]-[REQUESTS]
+
+- `intend` returns the open request of an address when its action and intent are equal, and refuses while a different one is open
+- Settled requests give way, so the next `intend` starts a new one
+- `receive` keeps a native receipt. `Receipt::follows` and `Receipt::completes` decide which receipts a request accepts and which one completes it
+- `complete` settles a request as applied and writes the address's record. Without outputs, it removes the record
+- `finish` settles a request as rejected, or as an operator found it: `Absent`, or `Found` with the receipt of the existing object
+- `record` holds the last applied intent, receipt and outputs of an address. A record with `protected` set stays until an applied change clears it
+- `rename` moves a record, its requests and the dependencies on it to another address
+
+## [03]-[PLANS_AND_RELEASES]
+
+- `basis` describes every address a snapshot holds. Take it from `within(scope)` when making a plan, and pass it to `require_basis` before applying
+- `require_basis` accepts an address that changed through requests of the same plan, so an interrupted plan can resume
+- `begin_release` and `commit_release` name the addresses a release covers. `applied` and `pending` read the release of one address
+- Checkpoints keep open requests, those made since the last applied release and those a retained release names
+- `forget_release` drops a release that nothing uses
+
+## [04]-[STORES]
+
+| [INDEX] | [STORE]                   | [VALUE]                                            |
+| :-----: | :------------------------ | :------------------------------------------------- |
+|  [01]   | Local files               | `Files::new(folder)`                               |
+|  [02]   | S3-compatible bucket      | `object_store::aws::AmazonS3`                      |
+|  [03]   | Google Cloud Storage      | `object_store::gcp::GoogleCloudStorage`            |
+|  [04]   | Azure Blob Storage        | `object_store::azure::MicrosoftAzure`              |
+|  [05]   | PostgreSQL 18 or later    | `Postgres::open(pool)` with the `postgres` feature |
+|  [06]   | Another conditional store | `impl Store`                                        |
+
+Opening an environment for the first time repeats a write that its store must refuse. If the store accepts it, `claim` returns `StateFailure::Unconditional`.
+
+`transfer` moves an environment to another store. It copies the state, closes the origin and then opens the destination, so one of them accepts claims at most. Run it again after an interruption. Later claims on the origin return `StateFailure::Moved`.
+
+## [05]-[READERS]
+
+Set `key` to seal records. A `StateKey` is a file of post-quantum [age](https://age-encryption.org) identities, as `age-keygen -pq` prints them. `share` replaces the readers of an environment and encrypts its state with a new key, so each reader keeps a private identity and a removed one cannot read later state.
+
+`Readers::seal` seals a file such as a saved plan to the same readers, and `StateKey::open` opens it. Holders, addresses and readers stay readable in the head.

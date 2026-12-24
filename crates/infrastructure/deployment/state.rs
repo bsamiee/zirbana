@@ -81,7 +81,7 @@ impl Snapshot {
     pub fn history(&self) -> impl DoubleEndedIterator<Item = &DeploymentIdentity> { self.releases.iter().rev() }
 
     pub fn abandon_release(&mut self, at: Timestamp) {
-        self.pending = None;
+        (self.pending, self.execution) = (None, None);
         self.journal.replace_releases(None, at);
     }
 
@@ -109,7 +109,7 @@ impl Snapshot {
         }
         self.journal.begin(&id, at, None, receipt)?;
         self.journal.replace_releases(Some(revision), at);
-        self.pending = Some(identity);
+        (self.pending, self.execution) = (Some(identity), None);
         Ok(id)
     }
 
@@ -121,8 +121,6 @@ impl Snapshot {
         self.releases.extend((self.applied() != Some(&identity)).then(|| identity.clone()));
         Ok(identity)
     }
-
-    // --- [ADDRESSES]
 
     fn split(self) -> BTreeMap<OperationTarget, Self> {
         let Self { contents, pending, releases, journal, execution, release_key } = self;

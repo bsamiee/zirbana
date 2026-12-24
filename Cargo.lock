@@ -9679,7 +9679,6 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
- "age",
  "aws-sdk-iam",
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -9700,6 +9699,7 @@ dependencies = [
  "jsonrpsee-types",
  "microlp",
  "nonempty-collections",
+ "object_store",
  "oci-client",
  "oci-spec",
  "plist",

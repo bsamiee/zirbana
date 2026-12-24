@@ -3,6 +3,7 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::OptionFuture;
 use nonempty_collections::NEVec;
 use serde::Serialize;
 use serde_with::serde_as;
@@ -186,15 +187,18 @@ pub(crate) async fn applied_services(
         Ok((record, operations))
     })
     .await?;
+    let recording = async |claim: &Claim| {
+        claim
+            .update(|state| {
+                state.contents.record = record.clone();
+                Ok::<_, DeploymentError>(())
+            })
+            .await
+    };
+    OptionFuture::from((!names.is_empty()).then(|| seeds::claimed((document, project), host, recording))).await.transpose()?;
+    NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
     if !names.is_empty() {
         seeds::claimed((document, project), host, async |claim| {
-            claim
-                .update(|state| {
-                    state.contents.record = record.clone();
-                    Ok::<_, DeploymentError>(())
-                })
-                .await?;
-            NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
             let revision = Revision::new(host.started);
             let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, claim).await;
             let (created, failures) = services.reconcile(docker, &record, &BTreeSet::new(), recording).await?;

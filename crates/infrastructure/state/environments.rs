@@ -137,10 +137,7 @@ impl Environments {
         while let Some(head) = arrived.value.clone().filter(|head| head.standing != Standing::Active) {
             arrived.replace(Head { standing: Standing::Active, ..head }).await?;
         }
-        let mut copied = origin.store.list(&origin.root).await?;
-        copied.retain(|key| *key != origin.head());
-        origin.discard(copied).await;
-        Ok(())
+        origin.clear().await
     }
 }
 

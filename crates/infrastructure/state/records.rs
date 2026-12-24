@@ -328,13 +328,13 @@ impl<M: Model> Snapshot<M> {
     }
 
     pub fn complete(&mut self, request: Uuid, receipt: Option<M::Receipt>, outputs: Option<M::Outputs>, at: Timestamp) -> Result<(), StateFailure> {
-        let held = self.request_mut(request)?;
+        let (held, stands) = (self.request_mut(request)?, outputs.is_some());
         receipt.map_or(Ok(()), |receipt| held.receive(receipt))?;
-        held.settle(Outcome::Applied, at)?;
-        let stands = outputs.is_some();
-        held.outputs = outputs.unwrap_or_default();
-        let held = held.clone();
-        self.set(held.address.clone(), stands.then(|| held.into()))
+        let settled = held.settle(Outcome::Applied, at)?.then(|| {
+            held.outputs = outputs.unwrap_or_default();
+            held.clone()
+        });
+        settled.map_or(Ok(()), |settled| self.set(settled.address.clone(), stands.then(|| settled.into())))
     }
 
     fn request_mut(&mut self, id: Uuid) -> Result<&mut Request<M>, StateFailure> {
@@ -344,25 +344,36 @@ impl<M: Model> Snapshot<M> {
     // --- [RECORDS]
 
     pub fn set(&mut self, address: M::Address, record: Option<Record<M>>) -> Result<(), StateFailure> {
-        let held = self.record(&address);
-        match (held, record) {
-            (Some(held), None) if held.intent.protected => return Err(StateFailure::conflict(&address, "is protected. Apply a change that clears its protection before removing it")),
-            (_, None) => drop(self.records.remove(&address)),
-            (Some(held), Some(next)) if serde_json::to_vec(held)? == serde_json::to_vec(&next)? => (),
-            (_, Some(next)) => drop(self.records.insert(address, Arc::new(next))),
+        match (self.record(&address), record) {
+            (Some(held), None) if held.intent.protected => Err(StateFailure::conflict(&address, "is protected. Apply a change that clears its protection before removing it")),
+            (Some(held), Some(next)) if serde_json::to_vec(held)? == serde_json::to_vec(&next)? => Ok(()),
+            (_, None) => {
+                self.records.remove(&address);
+                Ok(())
+            }
+            (_, Some(next)) => {
+                self.records.insert(address, Arc::new(next));
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     pub fn rename(&mut self, from: &M::Address, to: &M::Address) -> Result<(), StateFailure> {
         self.records.contains_key(to).then_some(()).map_or(Ok(()), |()| Err(StateFailure::conflict(to, format_args!("already has a record, so {from} cannot take its address"))))?;
-        let moved = |address: &mut M::Address| *address = to.clone();
-        self.requests.values_mut().filter(|request| request.address == *from).for_each(|request| moved(&mut Arc::make_mut(request).address));
-        self.records.values_mut().filter(|record| record.intent.dependencies.contains(from)).for_each(|record| {
-            let dependencies = &mut Arc::make_mut(record).intent.dependencies;
-            dependencies.remove(from);
-            dependencies.insert(to.clone());
-        });
+        let moved = |addresses: &mut BTreeSet<M::Address>| addresses.remove(from) && addresses.insert(to.clone());
+        for request in self.requests.values_mut().filter(|request| request.address == *from || request.intent.dependencies.contains(from)) {
+            let request = Arc::make_mut(request);
+            moved(&mut request.intent.dependencies);
+            if request.address == *from {
+                request.address.clone_from(to);
+            }
+        }
+        for record in self.records.values_mut().filter(|record| record.intent.dependencies.contains(from)) {
+            moved(&mut Arc::make_mut(record).intent.dependencies);
+        }
+        for release in self.releases.values_mut().filter(|release| release.addresses.contains(from)) {
+            moved(&mut Arc::make_mut(release).addresses);
+        }
         let record = self.records.remove(from);
         self.records.extend(record.map(|record| (to.clone(), record)));
         Ok(())

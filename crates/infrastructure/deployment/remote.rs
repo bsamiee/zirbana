@@ -50,7 +50,7 @@ pub(crate) async fn environment_store(document: &Document, host: &Host, held: &S
                 .names
                 .get(ROOT_KEY)
                 .and_then(|value| value.expose_secret().trim().parse::<StateKey>().ok())
-                .ok_or_else(|| DeploymentError::Unsupported { target: backend.clone(), reason: format!("{ROOT_KEY} must contain an age identity to open the state bucket") })?;
+                .ok_or_else(|| DeploymentError::Unsupported { target: backend.clone(), reason: format!("{ROOT_KEY} must contain a post-quantum age identity to open the state bucket") })?;
             Ok(ClaimStore::new(store(bucket, &held.names).await?, backend, Some(root)))
         }
     }

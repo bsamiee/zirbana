@@ -27,6 +27,9 @@ fn a_request_belongs_to_its_address() -> Result<(), StateFailure> {
     let second = state.intend(address, "create".into(), size(1), (), AT)?;
     assert_ne!(second, first, "a settled request gives way to a new one, so drift can be repaired");
     assert_eq!(state.request(first).map(|request| request.outputs.len()), Some(1), "a settled request keeps its outputs for the plan that resumes it");
+    state.complete(second, Some(Reply::Ready("db-2".into())), Some([].into()), AT)?;
+    state.complete(first, Some(Reply::Ready("db-1".into())), Some([].into()), AT)?;
+    assert_eq!(state.record(&"database".into()).and_then(|record| record.request), Some(second), "repeating an older completion leaves the later record in place");
     Ok(())
 }
 
